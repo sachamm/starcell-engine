@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -145,16 +145,61 @@ function isBenignMissionCodeProperty(key: string, child: unknown): boolean {
   return false;
 }
 
-function inspectJsonForExecutableCode(value: unknown, jsonPath: string, findings: string[], relPath: string): void {
+function inspectJsonValues(
+  value: unknown,
+  jsonPath: string,
+  findings: string[],
+  relPath: string,
+  isEngineArea: boolean,
+  allowlist: ReadonlySet<string>,
+  denylist: HashedDenylist,
+  singleSet: ReadonlySet<string>,
+  multiSet: ReadonlySet<string>,
+  matchedHashes: Set<string>,
+): void {
   if (typeof value === "string") {
     if (EXECUTABLE_JSON_VALUE_RE.test(value)) {
       findings.push(`${relPath} (${jsonPath}): suspicious executable JS/TS snippet inside JSON value`);
+    }
+    // Also scan decoded JSON string values for path/IP patterns & hashed denylist (catches \uXXXX / \\ escapes).
+    for (const rule of FORBIDDEN_PATTERNS) {
+      if (rule.scope === "engine_only" && !isEngineArea) {
+        continue;
+      }
+      if (allowlist.has(rule.id)) {
+        continue;
+      }
+      if (rule.regex.test(value)) {
+        findings.push(`${relPath} (${jsonPath}): decoded JSON string matched forbidden pattern (${rule.label})`);
+      }
+    }
+    if (!allowlist.has("hashed_denylist")) {
+      scanTextWithHashedDenylist(
+        `${relPath} (${jsonPath})`,
+        value,
+        denylist,
+        singleSet,
+        multiSet,
+        matchedHashes,
+        findings,
+      );
     }
     return;
   }
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) {
-      inspectJsonForExecutableCode(value[i], `${jsonPath}[${i}]`, findings, relPath);
+      inspectJsonValues(
+        value[i],
+        `${jsonPath}[${i}]`,
+        findings,
+        relPath,
+        isEngineArea,
+        allowlist,
+        denylist,
+        singleSet,
+        multiSet,
+        matchedHashes,
+      );
     }
     return;
   }
@@ -163,7 +208,55 @@ function inspectJsonForExecutableCode(value: unknown, jsonPath: string, findings
       if (EXECUTABLE_JSON_KEYS.has(key) && !isBenignMissionCodeProperty(key, child)) {
         findings.push(`${relPath} (${jsonPath}.${key}): forbidden executable key "${key}" inside JSON`);
       }
-      inspectJsonForExecutableCode(child, `${jsonPath}.${key}`, findings, relPath);
+      inspectJsonValues(
+        child,
+        `${jsonPath}.${key}`,
+        findings,
+        relPath,
+        isEngineArea,
+        allowlist,
+        denylist,
+        singleSet,
+        multiSet,
+        matchedHashes,
+      );
+    }
+  }
+}
+
+function scanTextWithHashedDenylist(
+  label: string,
+  text: string,
+  denylist: HashedDenylist,
+  singleSet: ReadonlySet<string>,
+  multiSet: ReadonlySet<string>,
+  matchedHashes: Set<string>,
+  findings: string[],
+): void {
+  const tokens = text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const w1 = tokens[i]!;
+    const h1 = sha256Hex(w1);
+    if (singleSet.has(h1) && !matchedHashes.has(h1)) {
+      matchedHashes.add(h1);
+      findings.push(`${label}: matched hashed clean-room denylist entry (${h1.slice(0, 12)}…)`);
+    }
+
+    let phrase = w1;
+    const maxLen = Math.min(denylist.maxPhraseWords, tokens.length - i);
+    for (let len = 2; len <= maxLen; len += 1) {
+      phrase = `${phrase} ${tokens[i + len - 1]!}`;
+      const hm = sha256Hex(phrase);
+      if (multiSet.has(hm) && !matchedHashes.has(hm)) {
+        matchedHashes.add(hm);
+        findings.push(`${label}: matched hashed clean-room denylist phrase (${hm.slice(0, 12)}…)`);
+      }
     }
   }
 }
@@ -199,39 +292,22 @@ export function scanContentForCleanRoomViolations(
   }
 
   // Hashed denylist check (single-word and multi-word sliding windows)
+  const singleSet = new Set(denylist.singleWordHashes);
+  const multiSet = new Set(denylist.multiWordHashes);
+  const matchedHashes = new Set<string>();
   if (!allowlist.has("hashed_denylist") && !isScannerSelf) {
-    const singleSet = new Set(denylist.singleWordHashes);
-    const multiSet = new Set(denylist.multiWordHashes);
-    const tokens = content
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, " ")
-      .trim()
-      .split(/\s+/)
-      .filter((t) => t.length > 0);
-
-    const matchedHashes = new Set<string>();
-    for (let i = 0; i < tokens.length; i += 1) {
-      const w1 = tokens[i]!;
-      const h1 = sha256Hex(w1);
-      if (singleSet.has(h1) && !matchedHashes.has(h1)) {
-        matchedHashes.add(h1);
-        findings.push(`${normalizedPath}: matched hashed clean-room denylist entry (${h1.slice(0, 12)}…)`);
-      }
-
-      let phrase = w1;
-      const maxLen = Math.min(denylist.maxPhraseWords, tokens.length - i);
-      for (let len = 2; len <= maxLen; len += 1) {
-        phrase = `${phrase} ${tokens[i + len - 1]!}`;
-        const hm = sha256Hex(phrase);
-        if (multiSet.has(hm) && !matchedHashes.has(hm)) {
-          matchedHashes.add(hm);
-          findings.push(`${normalizedPath}: matched hashed clean-room denylist phrase (${hm.slice(0, 12)}…)`);
-        }
-      }
-    }
+    scanTextWithHashedDenylist(
+      normalizedPath,
+      content,
+      denylist,
+      singleSet,
+      multiSet,
+      matchedHashes,
+      findings,
+    );
   }
 
-  // Executable JSON check (for data/schema/fixture JSON; package.json scripts intentionally contain CLI commands)
+  // Decoded JSON string & executable JSON check (for data/schema/fixture JSON)
   if (
     normalizedPath.endsWith(".json") &&
     normalizedPath !== "package.json" &&
@@ -239,13 +315,79 @@ export function scanContentForCleanRoomViolations(
   ) {
     try {
       const parsed: unknown = JSON.parse(content);
-      inspectJsonForExecutableCode(parsed, "$", findings, normalizedPath);
+      inspectJsonValues(
+        parsed,
+        "$",
+        findings,
+        normalizedPath,
+        isEngineArea,
+        allowlist,
+        denylist,
+        singleSet,
+        multiSet,
+        matchedHashes,
+      );
     } catch {
       findings.push(`${normalizedPath}: invalid JSON file`);
     }
   }
 
   return findings;
+}
+
+const BINARY_MEDIA_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".ico",
+  ".bmp",
+  ".tif",
+  ".tiff",
+  ".pdf",
+  ".mp3",
+  ".wav",
+  ".ogg",
+  ".mp4",
+  ".webm",
+  ".woff",
+  ".woff2",
+  ".ttf",
+  ".otf",
+  ".zip",
+  ".tar",
+  ".gz",
+  ".vmod",
+]);
+
+const IGNORED_SCAN_DIRS = new Set(["node_modules", "dist", ".git"]);
+
+function collectFilesInDir(rootDir: string, dirRel: string, out: string[]): void {
+  const absDir = path.resolve(rootDir, dirRel);
+  if (!existsSync(absDir)) {
+    return;
+  }
+  const stat = lstatSync(absDir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return;
+  }
+  for (const entry of readdirSync(absDir)) {
+    if (IGNORED_SCAN_DIRS.has(entry)) {
+      continue;
+    }
+    const childRel = `${dirRel}/${entry}`;
+    const childAbs = path.resolve(rootDir, childRel);
+    const childStat = lstatSync(childAbs);
+    if (childStat.isSymbolicLink()) {
+      continue;
+    }
+    if (childStat.isDirectory()) {
+      collectFilesInDir(rootDir, childRel, out);
+    } else if (childStat.isFile()) {
+      out.push(childRel);
+    }
+  }
 }
 
 function getTrackedFiles(rootDir: string): string[] {
@@ -263,6 +405,7 @@ function getTrackedFiles(rootDir: string): string[] {
 export function runCleanRoomCheck(rootDir: string): { readonly scannedCount: number; readonly findings: readonly string[] } {
   const denylist = loadHashedDenylist(rootDir);
   const trackedFiles = getTrackedFiles(rootDir);
+  const trackedSet = new Set(trackedFiles.map((f) => f.replaceAll("\\", "/")));
   const findings: string[] = [];
 
   for (const rel of trackedFiles) {
@@ -285,7 +428,24 @@ export function runCleanRoomCheck(rootDir: string): { readonly scannedCount: num
     findings.push(...scanContentForCleanRoomViolations(rel, content, denylist));
   }
 
-  return { scannedCount: trackedFiles.length, findings };
+  // Also scan untracked binary/media assets under assets/ and examples/ (R1-P3-15).
+  const assetScanFiles: string[] = [];
+  collectFilesInDir(rootDir, "assets", assetScanFiles);
+  collectFilesInDir(rootDir, "examples", assetScanFiles);
+  for (const rel of assetScanFiles) {
+    const normalized = rel.replaceAll("\\", "/");
+    if (trackedSet.has(normalized)) {
+      continue;
+    }
+    const abs = path.resolve(rootDir, normalized);
+    const ext = path.extname(normalized).toLowerCase();
+    const buf = readFileSync(abs);
+    if (buf.includes(0) || BINARY_MEDIA_EXTENSIONS.has(ext)) {
+      findings.push(`${normalized}: unexpected untracked binary/media asset under assets/ or examples/`);
+    }
+  }
+
+  return { scannedCount: trackedFiles.length + assetScanFiles.filter((f) => !trackedSet.has(f.replaceAll("\\", "/"))).length, findings };
 }
 
 const isMain =
