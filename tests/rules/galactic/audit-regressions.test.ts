@@ -22,6 +22,7 @@ import {
   CONCEALED_CHOICE_ID,
   evaluateGalacticVictory,
   executeGalacticEventEffects,
+  extractGalacticEventSelectionMaps,
   finishInsurgentPlayerTurn,
   finishResourceAdministrationStage,
   type GalacticState,
@@ -545,7 +546,10 @@ describe("Galactic audit — unbound effect targets", () => {
   });
 
   it("heals nobody when a same_stack heal has no discoverer", () => {
-    const base = createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" });
+    const base: GalacticState = {
+      ...createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" }),
+      activeRole: "hegemony",
+    };
     const state: GalacticState = {
       ...base,
       operatives: {
@@ -808,7 +812,10 @@ describe("Galactic audit — Resource Administration", () => {
   });
 
   it("skips taxation automatically when the scheduled province cannot be taxed", () => {
-    const base = createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" });
+    const base: GalacticState = {
+      ...createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" }),
+      activeRole: "hegemony",
+    };
     const taxable = resolveGalacticEventStage(base).state;
     assert.equal(buildGalacticPrompt(taxable, "p")?.kind, "galactic.declareTaxation");
 
@@ -1200,7 +1207,10 @@ describe("Galactic audit — Strategic Assignment query", () => {
 
 describe("Galactic audit — per-seat Galactic Event choices & multi-stat", () => {
   it("redacts concealed opponent IDs per seat and enforces seat binding across multi-seat events", () => {
-    const base = createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" });
+    const base: GalacticState = {
+      ...createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" }),
+      activeRole: "hegemony",
+    };
     const state: GalacticState = {
       ...base,
       activeRole: "insurgent",
@@ -1242,42 +1252,39 @@ describe("Galactic audit — per-seat Galactic Event choices & multi-stat", () =
     assert.equal(p0.choiceKind, "eliminate_enemy_units");
     assert.deepEqual(p0.options, [CONCEALED_CHOICE_ID]);
 
-    // Wrong seat rejected
-    const wrongSeat = submitGalacticEventSeatChoice(
+    // Mismatched event definition is rejected
+    const wrongEvent = submitGalacticEventSeatChoice(
       state,
-      eventDef,
+      { ...eventDef, id: "ge_other" },
       s0,
-      { chooserRole: "hegemony", selectedIds: [CONCEALED_CHOICE_ID] },
-      scope,
+      { chooserRole: "insurgent", selectedIds: [CONCEALED_CHOICE_ID] },
     );
+    assert.equal(wrongEvent.ok, false);
+
+    // Wrong seat rejected
+    const wrongSeat = submitGalacticEventSeatChoice(state, eventDef, s0, {
+      chooserRole: "hegemony",
+      selectedIds: [CONCEALED_CHOICE_ID],
+    });
     assert.equal(wrongSeat.ok, false);
 
     // Concealed unit ID guess rejected identically to unknown ID
-    const guess = submitGalacticEventSeatChoice(
-      state,
-      eventDef,
-      s0,
-      { chooserRole: "insurgent", selectedIds: ["u_heg_a"] },
-      scope,
-    );
-    const bogus = submitGalacticEventSeatChoice(
-      state,
-      eventDef,
-      s0,
-      { chooserRole: "insurgent", selectedIds: ["u_nope"] },
-      scope,
-    );
+    const guess = submitGalacticEventSeatChoice(state, eventDef, s0, {
+      chooserRole: "insurgent",
+      selectedIds: ["u_heg_a"],
+    });
+    const bogus = submitGalacticEventSeatChoice(state, eventDef, s0, {
+      chooserRole: "insurgent",
+      selectedIds: ["u_nope"],
+    });
     assert.equal(guess.ok, false);
     assert.deepEqual(guess, bogus);
 
-    // Insurgent picks opaque concealed entry -> advances to Hegemony's choose_one
-    const s1Res = submitGalacticEventSeatChoice(
-      state,
-      eventDef,
-      s0,
-      { chooserRole: "insurgent", selectedIds: [CONCEALED_CHOICE_ID] },
-      scope,
-    );
+    // Insurgent picks opaque concealed entry without repeating scope -> session retains scope
+    const s1Res = submitGalacticEventSeatChoice(state, eventDef, s0, {
+      chooserRole: "insurgent",
+      selectedIds: [CONCEALED_CHOICE_ID],
+    });
     assert.equal(s1Res.ok, true);
     if (!s1Res.ok) return;
     const p1 = buildSeatGalacticEventPrompt(state, s1Res.session)!;
@@ -1285,13 +1292,10 @@ describe("Galactic audit — per-seat Galactic Event choices & multi-stat", () =
     assert.equal(p1.choiceKind, "choose_one");
     assert.deepEqual(p1.options, ["opt_tax", "opt_aid"]);
 
-    const s2Res = submitGalacticEventSeatChoice(
-      state,
-      eventDef,
-      s1Res.session,
-      { chooserRole: "hegemony", selectedIds: ["opt_tax"] },
-      scope,
-    );
+    const s2Res = submitGalacticEventSeatChoice(state, eventDef, s1Res.session, {
+      chooserRole: "hegemony",
+      selectedIds: ["opt_tax"],
+    });
     assert.equal(s2Res.ok, true);
     if (!s2Res.ok) return;
     assert.equal(s2Res.session.pendingChoice, null);
@@ -1302,6 +1306,91 @@ describe("Galactic audit — per-seat Galactic Event choices & multi-stat", () =
       1,
     );
     assert.equal(finalState.resources.hegemony, state.resources.hegemony + 2);
+
+    // Authoritative replay with extracted selection maps reproduces the exact RNG state (single concealed draw)
+    const extracted = extractGalacticEventSelectionMaps(s2Res.session);
+    assert.deepEqual(extracted.chosenUnitIdsByEventId?.[eventDef.id], [CONCEALED_CHOICE_ID]);
+    const replayed = executeGalacticEventEffects(state, eventDef, {
+      ...scope,
+      chosenUnitIds: extracted.chosenUnitIdsByEventId?.[eventDef.id] as readonly string[],
+      chosenOptionId: extracted.chosenOptionIdByEventId?.[eventDef.id] as string,
+    }).state;
+    assert.deepEqual(replayed.rng, finalState.rng);
+    assert.ok(replayed.rng.streams.setup.draws > state.rng.streams.setup.draws);
+    assert.deepEqual(replayed.units, finalState.units);
+  });
+
+  it("rejects oversized named submissions so one seat cannot pre-fill an opposing seat's overlapping choice", () => {
+    const base: GalacticState = {
+      ...createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" }),
+      activeRole: "hegemony",
+    };
+    const overlappingEvent: GalacticEventDef = {
+      id: "ge_overlap",
+      name: "Overlapping Directives",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "galactic_event",
+      effects: [
+        {
+          kind: "choose_one",
+          chooser: "phasing",
+          onNoneFeasible: "skip",
+          options: [
+            {
+              id: "shared_a",
+              effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 1 }],
+            },
+            {
+              id: "shared_b",
+              effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 }],
+            },
+          ],
+        },
+        {
+          kind: "choose_one",
+          chooser: "non_phasing",
+          onNoneFeasible: "skip",
+          options: [
+            {
+              id: "shared_a",
+              effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 1 }],
+            },
+            {
+              id: "shared_b",
+              effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 3 }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const s0 = beginGalacticEventChoiceSession(base, overlappingEvent);
+    assert.equal(buildSeatGalacticEventPrompt(base, s0)?.chooserRole, "hegemony");
+
+    // Oversized submission attempting to supply both seats' choices is rejected
+    const oversized = submitGalacticEventSeatChoice(base, overlappingEvent, s0, {
+      chooserRole: "hegemony",
+      selectedIds: ["shared_a", "shared_a"],
+    });
+    assert.equal(oversized.ok, false);
+
+    // Valid single submission advances to insurgent's own prompt
+    const s1 = submitGalacticEventSeatChoice(base, overlappingEvent, s0, {
+      chooserRole: "hegemony",
+      selectedIds: ["shared_b"],
+    });
+    assert.equal(s1.ok, true);
+    if (!s1.ok) return;
+    assert.equal(buildSeatGalacticEventPrompt(base, s1.session)?.chooserRole, "insurgent");
+    const s2 = submitGalacticEventSeatChoice(base, overlappingEvent, s1.session, {
+      chooserRole: "insurgent",
+      selectedIds: ["shared_b"],
+    });
+    assert.equal(s2.ok, true);
+    if (!s2.ok) return;
+    assert.equal(s2.session.result?.state.resources.hegemony, base.resources.hegemony + 2);
+    assert.equal(s2.session.result?.state.resources.insurgent, base.resources.insurgent + 3);
   });
 
   it("collects multiple modify_stat choices via chosenStats array through smoke-tiers and resolveGalacticEventStage", () => {
@@ -1321,7 +1410,10 @@ describe("Galactic audit — per-seat Galactic Event choices & multi-stat", () =
       targetPhase: "galactic_event",
       effects: [boost, boost],
     };
-    const base = createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" });
+    const base: GalacticState = {
+      ...createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" }),
+      activeRole: "hegemony",
+    };
     const state: GalacticState = {
       ...base,
       activeRole: "hegemony",
