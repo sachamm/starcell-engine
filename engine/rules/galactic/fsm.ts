@@ -24,6 +24,7 @@ import {
   clearPhaseDisabledOperatives,
   enforceGalacticCampRemovalForPlanets,
   executeGalacticEventEffects,
+  expireGalacticOperativeStatModifiers,
   type GalacticEventSelectionMaps,
   recomputeGalacticPlanetsControl,
 } from "./events.js";
@@ -35,6 +36,7 @@ import type {
   GalacticEnvironState,
   GalacticOperativeState,
   GalacticPlanetState,
+  GalacticStage,
   GalacticState,
   GalacticStepResult,
   GalacticUnitState,
@@ -205,6 +207,20 @@ export function applySetupDeploy(
   }
 
   const finishedSetup = action.role === "insurgent";
+  const countNonReserve = (role: "hegemony" | "insurgent"): number =>
+    Object.values(updatedOperatives).filter(
+      (op) => op.role === role && op.lane !== "eliminated" && op.lane !== "reserve",
+    ).length;
+  const startingOperativeCountByRole = {
+    hegemony:
+      action.role === "hegemony"
+        ? countNonReserve("hegemony")
+        : (state.startingOperativeCountByRole?.hegemony ?? countNonReserve("hegemony")),
+    insurgent:
+      action.role === "insurgent"
+        ? countNonReserve("insurgent")
+        : (state.startingOperativeCountByRole?.insurgent ?? countNonReserve("insurgent")),
+  };
   const deployedPlanetIds = new Set(action.unitPlacements.map((u) => u.planetId));
   const nextPlanets =
     deployedPlanetIds.size > 0
@@ -216,6 +232,7 @@ export function applySetupDeploy(
     units: updatedUnits,
     unitPool: updatedPool,
     operatives: updatedOperatives,
+    startingOperativeCountByRole,
     nextUnitSeq,
     setupStage: finishedSetup ? "complete" : "setup_deploy_insurgent",
     stage: finishedSetup ? "galactic_event" : "setup",
@@ -268,6 +285,7 @@ export function resolveGalacticEventStage(
     purchaseCompletedByRole: { hegemony: false, insurgent: false },
     pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
   };
+  nextState = expireGalacticOperativeStatModifiers(nextState, { expirePhase: true });
 
   if (topId !== undefined) {
     const def = state.galacticEvents.catalog[topId];
@@ -447,7 +465,14 @@ function decrementHqCooldown(state: GalacticState): GalacticState {
 /**
  * Clears per-Player-Turn transient disturbance flags, phase-duration disables, and pending resource thefts.
  */
-function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
+function clearPlayerTurnTransientFlags(
+  state: GalacticState,
+  options?: {
+    readonly expiredSourceIds?: ReadonlySet<EntityId>;
+    readonly nextTurn?: number;
+    readonly nextStage?: GalacticStage;
+  },
+): GalacticState {
   const updatedOperatives: Record<EntityId, GalacticOperativeState> = {};
   for (const [id, op] of Object.entries(state.operatives)) {
     updatedOperatives[id] = {
@@ -475,15 +500,25 @@ function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
     updatedEnvirons = nextEnvirons;
   }
 
-  return {
-    ...state,
-    environs: updatedEnvirons,
-    operatives: updatedOperatives,
-    pendingResourceTheft: null,
-    pendingQuestioningResolution: null,
-    pendingOrbitalStrike: null,
-    pendingSpecialQuest: null,
-  };
+  return expireGalacticOperativeStatModifiers(
+    {
+      ...state,
+      environs: updatedEnvirons,
+      operatives: updatedOperatives,
+      pendingResourceTheft: null,
+      pendingQuestioningResolution: null,
+      pendingOrbitalStrike: null,
+      pendingSpecialQuest: null,
+    },
+    {
+      expirePhase: true,
+      ...(options?.expiredSourceIds !== undefined
+        ? { expiredSourceIds: options.expiredSourceIds }
+        : {}),
+      ...(options?.nextTurn !== undefined ? { nextTurn: options.nextTurn } : {}),
+      ...(options?.nextStage !== undefined ? { nextStage: options.nextStage } : {}),
+    },
+  );
 }
 
 /**
@@ -503,7 +538,9 @@ export function finishInsurgentPlayerTurn(
   const nextStage = state.stage === "pt1_insurgent" ? "pt2_hegemony" : "pt4_hegemony";
   const nextTurnSlot = state.stage === "pt1_insurgent" ? 2 : 4;
 
-  let nextState = decrementHqCooldown(clearPlayerTurnTransientFlags(state));
+  let nextState = decrementHqCooldown(
+    clearPlayerTurnTransientFlags(state, { nextTurn: state.turn, nextStage }),
+  );
   nextState = {
     ...nextState,
     stage: nextStage,
@@ -551,6 +588,7 @@ export function runHegemonyCheckpoint(
     readonly chosenOptionIdByEventId?: GalacticEventSelectionMaps["chosenOptionIdByEventId"];
     readonly chosenUnitIdsByEventId?: GalacticEventSelectionMaps["chosenUnitIdsByEventId"];
     readonly chosenOperativeIdsByEventId?: GalacticEventSelectionMaps["chosenOperativeIdsByEventId"];
+    readonly chosenStatByEventId?: GalacticEventSelectionMaps["chosenStatByEventId"];
   },
 ): GalacticStepResult {
   const isMidTurn = state.stage === "pt2_hegemony" || state.stage === "mid_turn_checkpoint";
@@ -699,7 +737,8 @@ export function runHegemonyCheckpoint(
   const eventChoiceOptions: GalacticEventChoiceOptions | undefined =
     options?.chosenOptionIdByEventId !== undefined ||
     options?.chosenUnitIdsByEventId !== undefined ||
-    options?.chosenOperativeIdsByEventId !== undefined
+    options?.chosenOperativeIdsByEventId !== undefined ||
+    options?.chosenStatByEventId !== undefined
       ? {
           ...(options.chosenOptionIdByEventId !== undefined
             ? { chosenOptionIdByEventId: options.chosenOptionIdByEventId }
@@ -709,6 +748,9 @@ export function runHegemonyCheckpoint(
             : {}),
           ...(options.chosenOperativeIdsByEventId !== undefined
             ? { chosenOperativeIdsByEventId: options.chosenOperativeIdsByEventId }
+            : {}),
+          ...(options.chosenStatByEventId !== undefined
+            ? { chosenStatByEventId: options.chosenStatByEventId }
             : {}),
         }
       : undefined;
@@ -784,6 +826,7 @@ export function runHegemonyCheckpoint(
   // Expire `until_game_turn_end` Galactic Events strictly at PT4 End-of-Turn Checkpoint.
   // `permanent` Galactic Events persist across turns.
   let nextGalacticEvents = current.galacticEvents;
+  let expiredEventIdsSet: ReadonlySet<EntityId> | undefined;
   if (isEndOfTurn) {
     const remainingActive: ActiveGalacticEventRecord[] = [];
     const newlyExpiredIds: EntityId[] = [];
@@ -795,6 +838,7 @@ export function runHegemonyCheckpoint(
       }
     }
     const expiredSet = new Set(newlyExpiredIds);
+    expiredEventIdsSet = expiredSet;
     const remainingModifiers =
       current.galacticEvents.activeEventModifiers?.filter((m) => !expiredSet.has(m.eventId));
     nextGalacticEvents = {
@@ -841,13 +885,20 @@ export function runHegemonyCheckpoint(
   }
 
   current = enforceGalacticCampRemovalForPlanets(
-    clearPlayerTurnTransientFlags({
-      ...current,
-      planets: updatedPlanets,
-      environs: updatedEnvirons,
-      units: updatedUnits,
-      galacticEvents: nextGalacticEvents,
-    }),
+    clearPlayerTurnTransientFlags(
+      {
+        ...current,
+        planets: updatedPlanets,
+        environs: updatedEnvirons,
+        units: updatedUnits,
+        galacticEvents: nextGalacticEvents,
+      },
+      {
+        ...(expiredEventIdsSet !== undefined ? { expiredSourceIds: expiredEventIdsSet } : {}),
+        nextTurn: isEndOfTurn ? current.turn + 1 : current.turn,
+        nextStage: isEndOfTurn ? "galactic_event" : "pt3_insurgent",
+      },
+    ),
     Object.keys(current.planets),
   );
 

@@ -7,6 +7,7 @@
 import type { Condition, Effect, GalacticEventDef, PlanetarySecretDef, StatKey } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
 import type {
+  CombatMode,
   EntityId,
   EnvironId,
   MissionCode,
@@ -24,10 +25,12 @@ import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/pla
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import type {
   ActiveGalacticEventModifier,
+  GalacticActiveStatModifier,
   GalacticEnvironState,
   GalacticMissionPhaseFlags,
   GalacticOperativeState,
   GalacticPlanetState,
+  GalacticStage,
   GalacticState,
   GalacticStepResult,
   GalacticUnitState,
@@ -41,7 +44,8 @@ export interface RequiredPlayerChoice {
     | "eliminate_enemy_units"
     | "subvert_enemy_units"
     | "wound_operative"
-    | "kill_operatives";
+    | "kill_operatives"
+    | "modify_stat";
   readonly chooser: "phasing" | "non_phasing" | "owner";
   readonly chooserRole: Role;
   readonly choiceIndex: number;
@@ -58,6 +62,7 @@ export interface GalacticEventSelectionMaps {
   readonly chosenOperativeIdsByEventId?: Readonly<
     Record<EntityId, readonly OperativeId[] | readonly (readonly OperativeId[])[]>
   >;
+  readonly chosenStatByEventId?: Readonly<Record<EntityId, StatKey>>;
 }
 
 export interface EliminatedUnitDisclosure {
@@ -122,6 +127,7 @@ export interface EffectExecutionScope {
   readonly chosenUnitIdGroups?: readonly (readonly UnitId[])[];
   readonly chosenOperativeIds?: readonly OperativeId[];
   readonly chosenOperativeIdGroups?: readonly (readonly OperativeId[])[];
+  readonly chosenStat?: StatKey;
   readonly deferPlayerChoices?: boolean;
   readonly actorKind?: "operative_group" | "camp";
   readonly missionCode?: MissionCode;
@@ -285,8 +291,25 @@ export function syncPendingQuestioningResolution(
   return pending;
 }
 
-function getOperativeStatValue(op: GalacticOperativeState, stat: StatKey): number {
+const OWNER_CHOICE_STATS: readonly StatKey[] = [
+  "combat",
+  "endurance",
+  "intelligence",
+  "leadership",
+  "diplomacy",
+  "navigation",
+  "hiding",
+  "search",
+  "evasion",
+];
+
+export function getBaseGalacticOperativeStat(
+  op: GalacticOperativeState,
+  stat: StatKey | "spaceLeadership",
+): number {
   switch (stat) {
+    case "spaceLeadership":
+      return op.spaceLeadership;
     case "intelligence":
       return op.intelligence;
     case "navigation":
@@ -311,6 +334,116 @@ function getOperativeStatValue(op: GalacticOperativeState, stat: StatKey): numbe
     case "wound_reduction":
       return 0;
   }
+}
+
+export function getEffectiveGalacticOperativeStat(
+  op: GalacticOperativeState,
+  stat: StatKey | "spaceLeadership",
+  options?: {
+    readonly combatSide?: "attacker" | "defender";
+    readonly combatMode?: CombatMode;
+    readonly searcherKind?: "military" | "operative";
+    readonly missionCode?: MissionCode;
+  },
+): number {
+  const modStat: StatKey = stat === "spaceLeadership" ? "leadership" : stat;
+  let base = getBaseGalacticOperativeStat(op, stat);
+  if (stat === "combat") {
+    base = Math.max(0, base - op.wounds);
+  }
+  let bonus = 0;
+  for (const mod of op.activeStatModifiers ?? []) {
+    if (mod.stat !== modStat) {
+      continue;
+    }
+    if (
+      mod.combatSide !== undefined &&
+      mod.combatSide !== "any" &&
+      (options?.combatSide === undefined || mod.combatSide !== options.combatSide)
+    ) {
+      continue;
+    }
+    if (
+      mod.combatModeFilter !== undefined &&
+      mod.combatModeFilter !== "any" &&
+      (options?.combatMode === undefined || mod.combatModeFilter !== options.combatMode)
+    ) {
+      continue;
+    }
+    if (
+      mod.searcherKinds !== undefined &&
+      (options?.searcherKind === undefined || !mod.searcherKinds.includes(options.searcherKind))
+    ) {
+      continue;
+    }
+    if (
+      mod.missionCodeFilter !== undefined &&
+      (options?.missionCode === undefined || !mod.missionCodeFilter.includes(options.missionCode))
+    ) {
+      continue;
+    }
+    bonus += mod.delta;
+  }
+  return Math.max(0, base + bonus);
+}
+
+export function expireGalacticOperativeStatModifiers(
+  state: GalacticState,
+  options?: {
+    readonly expirePhase?: boolean;
+    readonly expiredSourceIds?: ReadonlySet<EntityId>;
+    readonly nextTurn?: number;
+    readonly nextStage?: GalacticStage;
+  },
+): GalacticState {
+  const checkTurn = options?.nextTurn ?? state.turn;
+  const checkStage = options?.nextStage ?? state.stage;
+  const expirePhase = options?.expirePhase === true;
+  const expiredSourceIds = options?.expiredSourceIds;
+  let changed = false;
+  const updatedOperatives: Record<OperativeId, GalacticOperativeState> = {};
+
+  for (const [oid, op] of Object.entries(state.operatives)) {
+    const mods = op.activeStatModifiers;
+    if (mods === undefined || mods.length === 0) {
+      updatedOperatives[oid] = op;
+      continue;
+    }
+    const kept = mods.filter((mod) => {
+      if (expiredSourceIds !== undefined && expiredSourceIds.has(mod.sourceId)) {
+        return false;
+      }
+      if (
+        expirePhase &&
+        (mod.duration === "phase" || mod.duration === "combat" || mod.duration === "combat_round")
+      ) {
+        return false;
+      }
+      if (mod.duration === "until_next_same_segment" && mod.expiresAtTurn !== undefined) {
+        if (
+          checkTurn > mod.expiresAtTurn ||
+          (checkTurn === mod.expiresAtTurn &&
+            (mod.expiresAtStage === undefined || mod.expiresAtStage === checkStage))
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+    if (kept.length !== mods.length) {
+      changed = true;
+      if (kept.length === 0) {
+        const { activeStatModifiers: _removed, ...rest } = op;
+        updatedOperatives[oid] = rest;
+      } else {
+        updatedOperatives[oid] = { ...op, activeStatModifiers: kept };
+      }
+    } else {
+      updatedOperatives[oid] = op;
+    }
+  }
+
+  return changed ? { ...state, operatives: updatedOperatives } : state;
 }
 
 function getScopedEnvirons(
@@ -419,7 +552,8 @@ export function clearPhaseDisabledOperatives(state: GalacticState): GalacticStat
       updatedOperatives[oid] = op;
     }
   }
-  return changed ? { ...state, operatives: updatedOperatives } : state;
+  const cleared = changed ? { ...state, operatives: updatedOperatives } : state;
+  return expireGalacticOperativeStatModifiers(cleared, { expirePhase: true });
 }
 
 function oppositeRole(role: Role): Role {
@@ -642,7 +776,7 @@ function evaluateGalacticCondition(
           op.role === enemyRole &&
           op.lane === "military_stack" &&
           op.environId === scope.environId &&
-          (op.leadership ?? op.spaceLeadership) > 0,
+          getEffectiveGalacticOperativeStat(op, "leadership") > 0,
       );
     }
     case "friendly_prisoner_present":
@@ -659,13 +793,16 @@ function evaluateGalacticCondition(
         return scopedPlanetId === undefined || op.planetId === scopedPlanetId;
       });
     case "active_operatives_lte_starting_count": {
-      if (scope?.startingOperativeCount === undefined) {
-        return false;
-      }
+      const startingCount =
+        scope?.startingOperativeCount ??
+        state.startingOperativeCountByRole?.[actorRole] ??
+        Object.values(state.operatives).filter(
+          (op) => op.role === actorRole && op.lane !== "reserve",
+        ).length;
       const activeCount = Object.values(state.operatives).filter(
         (op) => op.role === actorRole && op.lane !== "eliminated" && op.lane !== "reserve",
       ).length;
-      return activeCount <= scope.startingOperativeCount;
+      return activeCount <= startingCount;
     }
     case "possession_deck_nonempty":
       return scope?.possessionDeckNonempty === true;
@@ -703,14 +840,25 @@ function evaluateGalacticCondition(
       if (actors.length === 0) {
         return false;
       }
-      return actors.some((op) => getOperativeStatValue(op, condition.stat) >= condition.min);
+      const statOpts =
+        scope?.missionCode !== undefined ? { missionCode: scope.missionCode } : undefined;
+      return actors.some(
+        (op) => getEffectiveGalacticOperativeStat(op, condition.stat, statOpts) >= condition.min,
+      );
     }
     case "group_any_min_stat": {
       const actors = getScopedGroupOperatives();
       if (actors.length === 0) {
         return false;
       }
-      return actors.some((op) => getOperativeStatValue(op, condition.stat) >= condition.min);
+      const statOpts =
+        scope?.missionCode !== undefined ? { missionCode: scope.missionCode } : undefined;
+      return actors.some((op) => {
+        const value = condition.useEffective
+          ? getEffectiveGalacticOperativeStat(op, condition.stat, statOpts)
+          : getBaseGalacticOperativeStat(op, condition.stat);
+        return value >= condition.min;
+      });
     }
     case "actor_has_tag": {
       const actors = getScopedActorOperatives();
@@ -854,8 +1002,11 @@ export function buildEventChoiceScope(
   const hasOps =
     options.chosenOperativeIdsByEventId !== undefined &&
     Object.hasOwn(options.chosenOperativeIdsByEventId, eventId);
+  const hasStat =
+    options.chosenStatByEventId !== undefined &&
+    Object.hasOwn(options.chosenStatByEventId, eventId);
 
-  if (!hasOption && !hasUnits && !hasOps) {
+  if (!hasOption && !hasUnits && !hasOps && !hasStat) {
     return undefined;
   }
 
@@ -891,6 +1042,7 @@ export function buildEventChoiceScope(
     ...optionFields,
     ...unitFields,
     ...operativeFields,
+    ...(hasStat ? { chosenStat: options.chosenStatByEventId![eventId]! } : {}),
   };
 }
 
@@ -2014,6 +2166,13 @@ function applySingleGalacticEffect(
       if (scope?.environId === undefined) {
         return { ok: true, state };
       }
+      const inheritDetected = Object.values(state.operatives).some(
+        (o) =>
+          o.role === actorRole &&
+          o.lane === "mission_stack" &&
+          o.environId === scope.environId &&
+          o.detected,
+      );
       const updatedOps = { ...state.operatives };
       let freed = 0;
       for (const oid of Object.keys(state.operatives).sort(compareOrdinal)) {
@@ -2025,6 +2184,7 @@ function applySingleGalacticEffect(
         updatedOps[oid] = {
           ...op,
           lane: "mission_stack",
+          detected: inheritDetected,
           guardedByOperativeId: null,
           disturbedThisTurn: false,
           suspendedQuestioningHealingPending: false,
@@ -2206,7 +2366,7 @@ function applySingleGalacticEffect(
 
       const op = state.operatives[targetId]!;
       const nextWounds = op.wounds + Math.max(0, effect.wounds);
-      const eliminated = nextWounds >= op.maxEndurance;
+      const eliminated = nextWounds >= getEffectiveGalacticOperativeStat(op, "endurance");
       updatedOps[targetId] = {
         ...op,
         wounds: nextWounds,
@@ -2386,7 +2546,7 @@ function applySingleGalacticEffect(
         updatedOps[oid] = {
           ...op,
           lane: "eliminated",
-          wounds: op.maxEndurance,
+          wounds: Math.max(op.wounds, getEffectiveGalacticOperativeStat(op, "endurance")),
           planetId: null,
           environId: null,
         };
@@ -2483,6 +2643,136 @@ function applySingleGalacticEffect(
         };
       }
       return { ok: true, state: { ...state, operatives: updatedOps } };
+    }
+
+    case "modify_stat": {
+      const targetIdSet = new Set<OperativeId>();
+      if (scope?.actorOperativeId !== undefined) {
+        const actorOp = Object.hasOwn(state.operatives, scope.actorOperativeId)
+          ? state.operatives[scope.actorOperativeId]
+          : undefined;
+        if (actorOp !== undefined && isOperativeActiveDeployed(actorOp)) {
+          targetIdSet.add(actorOp.id);
+        }
+        if (effect.appliesTo === "owner_force") {
+          for (const oid of Object.keys(state.operatives)) {
+            const op = state.operatives[oid]!;
+            if (
+              op.role === actorRole &&
+              isOperativeActiveDeployed(op) &&
+              matchesLocationScope(op, scope)
+            ) {
+              targetIdSet.add(oid);
+            }
+          }
+        }
+      } else if (scope?.missionGroupOperativeIds !== undefined) {
+        for (const oid of scope.missionGroupOperativeIds) {
+          const op = Object.hasOwn(state.operatives, oid) ? state.operatives[oid] : undefined;
+          if (op !== undefined && op.role === actorRole && isOperativeActiveDeployed(op)) {
+            targetIdSet.add(oid);
+          }
+        }
+      } else {
+        for (const oid of Object.keys(state.operatives)) {
+          const op = state.operatives[oid]!;
+          if (
+            op.role === actorRole &&
+            isOperativeActiveDeployed(op) &&
+            matchesLocationScope(op, scope)
+          ) {
+            targetIdSet.add(oid);
+          }
+        }
+      }
+
+      const targetIds = [...targetIdSet].sort(compareOrdinal);
+      if (targetIds.length === 0) {
+        return { ok: true, state };
+      }
+
+      let resolvedStat: StatKey;
+      if (effect.stat === "owner_choice") {
+        const feasibleStats = OWNER_CHOICE_STATS.filter((candidateStat) =>
+          effect.requireBasePositive !== true
+            ? true
+            : targetIds.some(
+                (oid) => getBaseGalacticOperativeStat(state.operatives[oid]!, candidateStat) > 0,
+              ),
+        );
+        if (feasibleStats.length === 0) {
+          return { ok: true, state };
+        }
+        if (
+          feasibleStats.length === 1 &&
+          (scope?.chosenStat === undefined || scope.chosenStat === feasibleStats[0])
+        ) {
+          resolvedStat = feasibleStats[0]!;
+        } else if (scope?.chosenStat !== undefined && feasibleStats.includes(scope.chosenStat)) {
+          resolvedStat = scope.chosenStat;
+        } else {
+          return {
+            ok: false,
+            missingChoice: {
+              kind: "modify_stat",
+              chooser: "owner",
+              chooserRole: actorRole,
+              choiceIndex: 0,
+              requiredCount: 1,
+              feasibleOptionIds: feasibleStats,
+              reason: `modify_stat (owner_choice) for event "${eventId}" requires an explicit chosenStat among: ${feasibleStats.join(", ")}.`,
+            },
+          };
+        }
+      } else {
+        resolvedStat = effect.stat;
+      }
+
+      const updatedOps = { ...state.operatives };
+      let changed = false;
+      for (const oid of targetIds) {
+        const op = state.operatives[oid]!;
+        if (
+          effect.requireBasePositive === true &&
+          getBaseGalacticOperativeStat(op, resolvedStat) <= 0
+        ) {
+          continue;
+        }
+        const existing = op.activeStatModifiers ?? [];
+        const modifier: GalacticActiveStatModifier = Object.freeze({
+          id: `${eventId}:${state.turn}:${state.stage}:${resolvedStat}:${existing.length}`,
+          sourceId: eventId,
+          stat: resolvedStat,
+          delta: effect.delta,
+          duration: effect.duration,
+          appliesTo: effect.appliesTo,
+          ...(effect.duration === "until_next_same_segment"
+            ? {
+                expiresAtTurn: state.turn + 1,
+                expiresAtStage: state.stage,
+                expiresAtPhase: state.subPhase,
+              }
+            : {}),
+          ...(effect.combatSide !== undefined ? { combatSide: effect.combatSide } : {}),
+          ...(effect.combatModeFilter !== undefined
+            ? { combatModeFilter: effect.combatModeFilter }
+            : {}),
+          ...(effect.searcherKinds !== undefined ? { searcherKinds: effect.searcherKinds } : {}),
+          ...(effect.missionCodeFilter !== undefined
+            ? { missionCodeFilter: effect.missionCodeFilter }
+            : {}),
+          ...(effect.stage !== undefined ? { stage: effect.stage } : {}),
+          ...(effect.includeBoostableTraits !== undefined
+            ? { includeBoostableTraits: effect.includeBoostableTraits }
+            : {}),
+        });
+        updatedOps[oid] = {
+          ...op,
+          activeStatModifiers: [...existing, modifier],
+        };
+        changed = true;
+      }
+      return { ok: true, state: changed ? { ...state, operatives: updatedOps } : state };
     }
 
     default:
@@ -2644,6 +2934,7 @@ export function executePlanetarySecretEffects(
     readonly chosenUnitIdGroups?: readonly (readonly UnitId[])[];
     readonly chosenOperativeIds?: readonly OperativeId[];
     readonly chosenOperativeIdGroups?: readonly (readonly OperativeId[])[];
+    readonly chosenStat?: StatKey;
     readonly deferPlayerChoices?: boolean;
   },
 ): GalacticEffectExecutionResult {
@@ -2675,6 +2966,7 @@ export function executePlanetarySecretEffects(
     ...(context.chosenOperativeIdGroups !== undefined
       ? { chosenOperativeIdGroups: context.chosenOperativeIdGroups }
       : {}),
+    ...(context.chosenStat !== undefined ? { chosenStat: context.chosenStat } : {}),
     ...(context.deferPlayerChoices !== undefined
       ? { deferPlayerChoices: context.deferPlayerChoices }
       : {}),

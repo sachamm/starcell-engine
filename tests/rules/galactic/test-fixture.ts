@@ -432,6 +432,14 @@ export function createGalacticTestState(options?: {
     },
     units: {},
     operatives,
+    startingOperativeCountByRole: {
+      hegemony: Object.values(operatives).filter(
+        (op) => op.role === "hegemony" && op.lane !== "eliminated" && op.lane !== "reserve",
+      ).length,
+      insurgent: Object.values(operatives).filter(
+        (op) => op.role === "insurgent" && op.lane !== "eliminated" && op.lane !== "reserve",
+      ).length,
+    },
     galacticEvents: {
       catalog: galacticEventCatalog,
       drawPile: ["ge_immediate", "ge_turn", "ge_perm"],

@@ -1508,4 +1508,90 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.deepEqual(res.beats[0]?.detail["eliminatedUnit"], expectedDisclosure);
     assert.deepEqual(res.detail?.["eliminatedUnit"], expectedDisclosure);
   });
+
+  it("inherits runningTerritorialSchedule.weights in endOfGameScoring when planetClassWeights is omitted", () => {
+    const customWeights = {
+      centralSeat: 5,
+      firstProvinceCapital: 4,
+      otherCapital: 3,
+      starFaringHomeworld: 2,
+      standardPlanet: 2,
+    };
+    const customAst = {
+      instantPredicates: [],
+      runningTerritorialSchedule: {
+        id: "custom_running",
+        role: "insurgent" as const,
+        evaluationWindow: "end_of_hegemony_player_turn" as const,
+        threshold: 100,
+        weights: customWeights,
+      },
+      endOfGameScoring: {
+        id: "custom_deadline",
+        turnDeadline: 20,
+        evaluationWindow: "end_of_game_turn" as const,
+        deadlineScoreThreshold: { role: "insurgent" as const, minScore: 2 },
+        tieBreaker: "hegemony" as const,
+        schedules: [
+          {
+            scoringRole: "insurgent" as const,
+            metric: "controlled_planets_weighted" as const,
+            subject: { kind: "all_planets" as const },
+            weight: 1,
+          },
+        ],
+      },
+      terminalPrecedence: ["custom_running", "custom_deadline"],
+    };
+
+    const base = createGalacticTestState({ turn: 20, turnLimit: 20 });
+    const state = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_05: {
+          ...base.planets["p_05"]!,
+          controlState: "insurgent_controlled" as const,
+          actualController: "insurgent" as const,
+        },
+      },
+      victoryConditionAst: customAst,
+    };
+
+    const authOutcome = evaluateGalacticVictory(state, "end_of_game_turn");
+    assert.equal(authOutcome?.winner, "insurgent");
+    assert.equal(authOutcome?.reason, "custom_deadline");
+    assert.equal(authOutcome?.insurgentTerritorialVp, 2);
+
+    const queryOutcome = explainGalacticVictory({
+      viewerRole: "insurgent",
+      turn: 20,
+      turnLimit: 20,
+      turnSlot: 4,
+      evaluationWindow: "end_of_game_turn",
+      hqMode: "fixed_baseline",
+      knownHqRevealed: false,
+      planets: Object.values(state.planets).map((p) => ({
+        planetId: p.id,
+        isDestroyed: p.politicalState === "destroyed",
+        controlState: p.controlState,
+        actualController: p.actualController,
+        loyalty: p.loyalty,
+        isCentralGovernmentSeat: p.isCentralGovernmentSeat,
+        isFirstProvinceCapital: p.isFirstProvinceCapital,
+        isProvincialCapital: p.isProvincialCapital,
+        isStarFaringHomeworld: p.isStarFaringHomeworld,
+      })),
+      operatives: Object.values(state.operatives).map((op) => ({
+        id: op.id,
+        role: op.role,
+        lane: op.lane,
+      })),
+      victoryConditionAst: customAst,
+    });
+    assert.equal(queryOutcome.kind, "exact");
+    assert.equal(queryOutcome.value.projectedWinnerNow, "insurgent");
+    assert.equal(queryOutcome.value.projectedReasonNow, "custom_deadline");
+    assert.equal(queryOutcome.value.insurgentTerritorialVp, 2);
+  });
 });

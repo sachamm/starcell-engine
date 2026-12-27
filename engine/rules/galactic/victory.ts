@@ -160,9 +160,10 @@ function evaluateScoringScheduleEntry(
     readonly planetClassWeights?: PlanetClassWeightsDef;
     readonly cap?: number;
   },
+  fallbackWeights: PlanetClassWeightsDef = DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
 ): number {
   let raw = 0;
-  const weights = entry.planetClassWeights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
+  const weights = entry.planetClassWeights ?? fallbackWeights;
 
   switch (entry.metric) {
     case "controlled_planets_weighted": {
@@ -408,7 +409,11 @@ export function evaluateGalacticVictory(
       if (window === "end_of_game_turn" && state.turn >= eog.turnDeadline) {
         const scoresByRole: Record<Role, number> = { insurgent: 0, hegemony: 0 };
         for (const entry of eog.schedules) {
-          scoresByRole[entry.scoringRole] += evaluateScoringScheduleEntry(state, entry);
+          scoresByRole[entry.scoringRole] += evaluateScoringScheduleEntry(
+            state,
+            entry,
+            territorialWeights,
+          );
         }
 
         let winner: Role;

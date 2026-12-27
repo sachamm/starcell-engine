@@ -7,16 +7,19 @@ import type {
   Effect,
   GalacticEventDef,
   PlanetarySecretDef,
+  StatKey,
   StrategicAssignmentDef,
   UnitTemplateDef,
   VictoryConditionAstDef,
 } from "../../core/campaign.js";
 import type { HqMode, RulesetConfig } from "../../core/config.js";
 import type {
+  CombatMode,
   EntityId,
   EnvironId,
   EnvironType,
   LoyaltyLevel,
+  MissionCode,
   OperativeId,
   PdbLevel,
   PdbStatus,
@@ -198,6 +201,24 @@ export interface GalacticUnitState {
   readonly revealedUntilTurnEnd?: boolean;
 }
 
+export interface GalacticActiveStatModifier {
+  readonly id: EntityId;
+  readonly sourceId: EntityId;
+  readonly stat: StatKey;
+  readonly delta: number;
+  readonly duration: "passive" | "combat_round" | "combat" | "phase" | "until_next_same_segment";
+  readonly appliesTo: "owner" | "owner_force";
+  readonly expiresAtTurn?: number;
+  readonly expiresAtStage?: GalacticStage;
+  readonly expiresAtPhase?: string;
+  readonly combatSide?: "attacker" | "defender" | "any";
+  readonly combatModeFilter?: CombatMode | "any";
+  readonly searcherKinds?: readonly ("military" | "operative")[];
+  readonly missionCodeFilter?: readonly MissionCode[];
+  readonly stage?: "before_firefight_multiplier";
+  readonly includeBoostableTraits?: boolean;
+}
+
 export interface GalacticOperativeState {
   readonly id: OperativeId;
   readonly role: Role;
@@ -224,6 +245,7 @@ export interface GalacticOperativeState {
   readonly disturbedThisTurn: boolean;
   readonly healingConsumedThisTurn?: boolean;
   readonly suspendedQuestioningHealingPending: boolean;
+  readonly activeStatModifiers?: readonly GalacticActiveStatModifier[];
 }
 
 export interface ActiveGalacticEventRecord {
@@ -386,6 +408,7 @@ export interface GalacticState {
   readonly unitPool: Readonly<Record<UnitTemplateId, number>>;
   readonly units: Readonly<Record<UnitId, GalacticUnitState>>;
   readonly operatives: Readonly<Record<OperativeId, GalacticOperativeState>>;
+  readonly startingOperativeCountByRole?: Readonly<Record<Role, number>>;
   readonly galacticEvents: GalacticEventDeckState;
   readonly strategicAssignments: StrategicAssignmentState;
   readonly planetarySecretCatalog: Readonly<Record<EntityId, PlanetarySecretDef>>;
@@ -487,6 +510,7 @@ export interface RevealAssignmentAction {
   readonly chosenOperativeIdsByEventId?: Readonly<
     Record<EntityId, readonly OperativeId[] | readonly (readonly OperativeId[])[]>
   >;
+  readonly chosenStatByEventId?: Readonly<Record<EntityId, StatKey>>;
 }
 
 export interface ReconstructAssignmentsAction {
@@ -516,6 +540,7 @@ export interface RevealSecretAction {
   readonly chosenUnitIdGroups?: readonly (readonly UnitId[])[];
   readonly chosenOperativeIds?: readonly OperativeId[];
   readonly chosenOperativeIdGroups?: readonly (readonly OperativeId[])[];
+  readonly chosenStat?: StatKey;
   readonly viaOrbitalIntel?: boolean;
   readonly discoverySource?: "opposing_search" | "archive";
 }

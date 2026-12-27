@@ -268,6 +268,7 @@ export function validateRevealSecret(
       ...(action.chosenOperativeIdGroups !== undefined
         ? { chosenOperativeIdGroups: action.chosenOperativeIdGroups }
         : {}),
+      ...(action.chosenStat !== undefined ? { chosenStat: action.chosenStat } : {}),
     });
     if (missingChoice !== null) {
       return {
@@ -334,6 +335,7 @@ export function applyRevealSecret(
       ...(action.chosenOperativeIdGroups !== undefined
         ? { chosenOperativeIdGroups: action.chosenOperativeIdGroups }
         : {}),
+      ...(action.chosenStat !== undefined ? { chosenStat: action.chosenStat } : {}),
     });
     workingState = exec.state;
     appliedEffectKinds = exec.appliedEffectKinds;
@@ -563,7 +565,8 @@ function extractEventSelectionMaps(
   if (
     action.chosenOptionIdByEventId === undefined &&
     action.chosenUnitIdsByEventId === undefined &&
-    action.chosenOperativeIdsByEventId === undefined
+    action.chosenOperativeIdsByEventId === undefined &&
+    action.chosenStatByEventId === undefined
   ) {
     return undefined;
   }
@@ -576,6 +579,9 @@ function extractEventSelectionMaps(
       : {}),
     ...(action.chosenOperativeIdsByEventId !== undefined
       ? { chosenOperativeIdsByEventId: action.chosenOperativeIdsByEventId }
+      : {}),
+    ...(action.chosenStatByEventId !== undefined
+      ? { chosenStatByEventId: action.chosenStatByEventId }
       : {}),
   };
 }

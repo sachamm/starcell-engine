@@ -15,6 +15,7 @@ import { clampRoleResources } from "./economy.js";
 import {
   eliminateGalacticUnitWithReveal,
   type EliminatedUnitDisclosure,
+  getEffectiveGalacticOperativeStat,
   recomputeGalacticPlanetsControl,
 } from "./events.js";
 import { applyHegemonyHqIntelGain } from "./hq-fixed.js";
@@ -883,8 +884,11 @@ export function resolveOrbitalStrikeWithRoll(
   }
 
   const op = state.operatives[action.operativeId]!;
-  const attrValue =
-    action.attributeUsed === "spaceLeadership" ? op.spaceLeadership : op.navigation;
+  const attrValue = getEffectiveGalacticOperativeStat(
+    op,
+    action.attributeUsed === "spaceLeadership" ? "spaceLeadership" : "navigation",
+    { missionCode: "J" },
+  );
   const difficulty = computeOrbitalStrikeDifficulty(state, action.targetPlanetId);
 
   let roll: number;
@@ -932,7 +936,7 @@ export function resolveOrbitalStrikeWithRoll(
   } else {
     outcomeBand = "zero_success_counterfire";
     const nextWounds = op.wounds + 1;
-    const eliminated = nextWounds >= op.maxEndurance;
+    const eliminated = nextWounds >= getEffectiveGalacticOperativeStat(op, "endurance");
     updatedOp = {
       ...op,
       wounds: nextWounds,

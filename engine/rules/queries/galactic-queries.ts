@@ -916,9 +916,10 @@ function evaluateQueryScoringScheduleEntry(
     readonly cap?: number;
   },
   hqRevealedValue: boolean,
+  fallbackWeights: PlanetClassWeightsDef = DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
 ): number {
   let raw = 0;
-  const weights = entry.planetClassWeights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
+  const weights = entry.planetClassWeights ?? fallbackWeights;
 
   switch (entry.metric) {
     case "controlled_planets_weighted": {
@@ -1184,6 +1185,7 @@ export function explainGalacticVictory(
               input,
               entry,
               hqRevealedValue,
+              weights,
             );
           }
 

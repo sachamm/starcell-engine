@@ -5,17 +5,24 @@ import {
   applyGalacticAction,
   applyHegemonyHqIntelGain,
   applyLocalUprisingMilitia,
+  applySetupDeploy,
   applyTier3HqDestruction,
   areStrategicAssignmentRestrictionsActive,
+  authorizeOrbitalStrikeAttempt,
   buildGalacticPrompt,
   computeGalacticTerritorialVp,
   computeOrbitalStrikeDifficulty,
   executeGalacticEventEffects,
   executePlanetarySecretEffects,
   finishInsurgentPlayerTurn,
+  finishResourceAdministrationStage,
+  getBaseGalacticOperativeStat,
+  getEffectiveGalacticOperativeStat,
   isHegemonySystemMovementAllowedByAssignment,
   isOperativeExcludedByQuestioning,
   recomputeGalacticPlanetControl,
+  resolveGalacticEventStage,
+  resolveOrbitalStrikeWithRoll,
   runHegemonyCheckpoint,
   selectFixedBaselineHq,
   validateFixedBaselineHqSelection,
@@ -3334,5 +3341,495 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(afterCapture.pendingQuestioningResolution, null);
     assert.equal(isOperativeExcludedByQuestioning(afterCapture, "op_heg_guard"), false);
     assert.equal(buildGalacticPrompt(afterCapture, "p-after-capture"), null);
+  });
+
+  it("tracks starting roster counts, inherits mission-stack detection on free_prisoners, and executes modify_stat with duration expiry and ERR-19", () => {
+    // 1. active_operatives_lte_starting_count via galactic.revealSecret, applySetupDeploy, and Galactic Event
+    const rosterSecret = {
+      id: "sec_roster_gate",
+      name: "Cell Integrity",
+      secretType: "cache" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: { kind: "active_operatives_lte_starting_count" as const },
+          then: [{ kind: "record_popular_surge" as const }],
+        },
+      ],
+    };
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+    });
+    const secretBase = {
+      ...base,
+      subPhase: "opposing_search_start",
+      planetarySecretCatalog: { ...base.planetarySecretCatalog, sec_roster_gate: rosterSecret },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_roster_gate",
+          secretType: "cache" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+      planets: {
+        ...base.planets,
+        p_18: { ...base.planets["p_18"]!, popularSurgeEnvironId: null },
+      },
+      operatives: {
+        ...base.operatives,
+        op_ins_1: { ...base.operatives["op_ins_1"]!, planetId: "p_18", environId: "env_p_18" },
+      },
+    };
+    const revealedUnchanged = applyGalacticAction(secretBase, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      environId: "env_p_18",
+      discovererOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(revealedUnchanged.planets["p_18"]?.popularSurgeEnvironId, "env_p_18");
+
+    // Exceed starting count -> condition fails
+    const overRosterState = {
+      ...secretBase,
+      operatives: {
+        ...secretBase.operatives,
+        op_ins_extra: {
+          ...secretBase.operatives["op_ins_1"]!,
+          id: "op_ins_extra",
+        },
+      },
+    };
+    const revealedOverRoster = applyGalacticAction(overRosterState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      environId: "env_p_18",
+      discovererOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(revealedOverRoster.planets["p_18"]?.popularSurgeEnvironId, null);
+
+    // applySetupDeploy records startingOperativeCountByRole for deployed role
+    const setupState = createGalacticTestState({
+      stage: "setup",
+      setupStage: "setup_deploy_insurgent",
+    });
+    const deployed = applySetupDeploy(
+      {
+        ...setupState,
+        activeRole: "insurgent",
+        operatives: {
+          ...setupState.operatives,
+          op_ins_res: {
+            ...setupState.operatives["op_ins_1"]!,
+            id: "op_ins_res",
+            planetId: null,
+            environId: null,
+            lane: "reserve" as const,
+          },
+        },
+      },
+      {
+        kind: "galactic.setupDeploy",
+        role: "insurgent",
+        unitPlacements: [],
+        operativePlacements: [
+          { operativeId: "op_ins_res", planetId: "p_05", environId: "env_p_05" },
+        ],
+      },
+    ).state;
+    assert.equal(deployed.startingOperativeCountByRole?.insurgent, 3);
+
+    // Galactic Event stage evaluates active_operatives_lte_starting_count using state.startingOperativeCountByRole
+    const eventDef = {
+      id: "ge_roster_check",
+      name: "Roster Check",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: { kind: "active_operatives_lte_starting_count" as const },
+          then: [{ kind: "set_intel_objective" as const }],
+        },
+      ],
+    };
+    const eventBase = {
+      ...base,
+      stage: "galactic_event" as const,
+      galacticEvents: {
+        ...base.galacticEvents,
+        catalog: { ...base.galacticEvents.catalog, ge_roster_check: eventDef },
+        drawPile: ["ge_roster_check"],
+      },
+    };
+    const afterEventHeg = resolveGalacticEventStage(eventBase).state;
+    assert.equal(afterEventHeg.intelObjectiveAchievedByRole?.hegemony, true);
+
+    const afterEventOver = resolveGalacticEventStage({
+      ...eventBase,
+      operatives: {
+        ...eventBase.operatives,
+        op_heg_extra: { ...eventBase.operatives["op_heg_1"]!, id: "op_heg_extra" },
+      },
+    }).state;
+    assert.equal(afterEventOver.intelObjectiveAchievedByRole?.hegemony ?? false, false);
+
+    // 2. free_prisoners inherits mission_stack detection state from co-located friendly operatives
+    const freeSecret = {
+      id: "sec_free_inherit",
+      name: "Prison Break",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "free_prisoners" as const, maxCount: 1, scope: "environ" as const }],
+    };
+    const detectCheckEvent = {
+      id: "ge_detect_check",
+      name: "Detect Check",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: { kind: "detected_enemy_operative_present" as const, scope: "environ" as const },
+          then: [{ kind: "record_popular_surge" as const }],
+        },
+      ],
+    };
+    const detectedStackState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_prisoner: {
+          ...base.operatives["op_ins_prisoner"]!,
+          detected: false,
+        },
+        op_ins_stack_det: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_stack_det",
+          planetId: "p_01",
+          environId: "env_p_01",
+          lane: "mission_stack" as const,
+          detected: true,
+        },
+      },
+      planets: {
+        ...base.planets,
+        p_01: { ...base.planets["p_01"]!, popularSurgeEnvironId: null },
+      },
+    };
+    const freedDetected = executePlanetarySecretEffects(detectedStackState, freeSecret, {
+      planetId: "p_01",
+      environId: "env_p_01",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(freedDetected.operatives["op_ins_prisoner"]?.lane, "mission_stack");
+    assert.equal(freedDetected.operatives["op_ins_prisoner"]?.detected, true);
+    const afterDetectYes = executeGalacticEventEffects(
+      {
+        ...freedDetected,
+        operatives: {
+          ...freedDetected.operatives,
+          op_ins_stack_det: { ...freedDetected.operatives["op_ins_stack_det"]!, planetId: "p_05", environId: "env_p_05" },
+        },
+      },
+      detectCheckEvent,
+      { planetId: "p_01", environId: "env_p_01", actorRole: "hegemony" },
+    ).state;
+    assert.equal(afterDetectYes.planets["p_01"]?.popularSurgeEnvironId, "env_p_01");
+
+    const undetectedStackState = {
+      ...detectedStackState,
+      operatives: {
+        ...detectedStackState.operatives,
+        op_ins_prisoner: { ...base.operatives["op_ins_prisoner"]!, detected: true },
+        op_ins_stack_det: { ...detectedStackState.operatives["op_ins_stack_det"]!, detected: false },
+      },
+    };
+    const freedUndetected = executePlanetarySecretEffects(undetectedStackState, freeSecret, {
+      planetId: "p_01",
+      environId: "env_p_01",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(freedUndetected.operatives["op_ins_prisoner"]?.detected, false);
+
+    // 3. modify_stat executes directly (Orbital Strike +2 navigation, phase/passive/until_next_same_segment expiry, ERR-19, owner_choice, actor/group min stat)
+    const navBoostSecret = {
+      id: "sec_nav_boost",
+      name: "Hyperspace Charts",
+      secretType: "cache" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "modify_stat" as const,
+          stat: "navigation" as const,
+          delta: 2,
+          appliesTo: "owner" as const,
+          duration: "phase" as const,
+        },
+      ],
+    };
+    const navState = {
+      ...base,
+      subPhase: "opposing_search_start",
+      planetarySecretCatalog: { ...base.planetarySecretCatalog, sec_nav_boost: navBoostSecret },
+      planetarySecrets: {
+        p_05: {
+          planetId: "p_05",
+          secretId: "sec_nav_boost",
+          secretType: "cache" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    const boosted = applyGalacticAction(navState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_05",
+      environId: "env_p_05",
+      discovererOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(boosted.galacticEvents.activeEventModifiers?.length ?? 0, 0);
+    assert.equal(getBaseGalacticOperativeStat(boosted.operatives["op_ins_1"]!, "navigation"), 3);
+    assert.equal(getEffectiveGalacticOperativeStat(boosted.operatives["op_ins_1"]!, "navigation"), 5);
+
+    // actor_min_stat & group_any_min_stat respect useEffective vs base
+    const statCondEvent = (useEffective: boolean) => ({
+      id: `ge_stat_${String(useEffective)}`,
+      name: "Nav Gate",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: {
+            kind: "group_any_min_stat" as const,
+            stat: "navigation" as const,
+            min: 4,
+            useEffective,
+          },
+          then: [{ kind: "record_popular_surge" as const }],
+        },
+      ],
+    });
+    assert.equal(
+      executeGalacticEventEffects(boosted, statCondEvent(true), {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+        missionGroupOperativeIds: ["op_ins_1"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      "env_p_05",
+    );
+    assert.equal(
+      executeGalacticEventEffects(boosted, statCondEvent(false), {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+        missionGroupOperativeIds: ["op_ins_1"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      undefined,
+    );
+    const actorMinEvent = {
+      id: "ge_actor_min",
+      name: "Actor Nav Gate",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: {
+            kind: "actor_min_stat" as const,
+            stat: "navigation" as const,
+            min: 4,
+          },
+          then: [{ kind: "record_popular_surge" as const }],
+        },
+      ],
+    };
+    assert.equal(
+      executeGalacticEventEffects(boosted, actorMinEvent, {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+        actorOperativeId: "op_ins_1",
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      "env_p_05",
+    );
+    assert.equal(
+      executeGalacticEventEffects(navState, actorMinEvent, {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+        actorOperativeId: "op_ins_1",
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      undefined,
+    );
+
+    // Orbital Strike on p_05 (PDB 1 up -> difficulty 7): roll 2 + effective nav 5 = 7 -> full_success
+    const strikeAuth = authorizeOrbitalStrikeAttempt(boosted, {
+      actorRole: "insurgent",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_05",
+      targetEnvironId: "env_p_05",
+    }).state;
+    const strikeRes = resolveOrbitalStrikeWithRoll(
+      strikeAuth,
+      {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+        attributeUsed: "navigation",
+      },
+      2,
+    );
+    assert.equal(strikeRes.detail?.["outcomeBand"], "full_success");
+    assert.equal(strikeRes.detail?.["total"], 7);
+    assert.equal(strikeRes.detail?.["difficulty"], 7);
+
+    // Phase-duration modifier expires after finishInsurgentPlayerTurn
+    const afterPt1 = finishInsurgentPlayerTurn(boosted).state;
+    assert.equal(getEffectiveGalacticOperativeStat(afterPt1.operatives["op_ins_1"]!, "navigation"), 3);
+
+    // Passive persists across turns; until_next_same_segment expires entering Turn 4 pt1_insurgent
+    const durationSecret = {
+      ...navBoostSecret,
+      id: "sec_durations",
+      effects: [
+        {
+          kind: "modify_stat" as const,
+          stat: "intelligence" as const,
+          delta: 1,
+          appliesTo: "owner" as const,
+          duration: "passive" as const,
+        },
+        {
+          kind: "modify_stat" as const,
+          stat: "navigation" as const,
+          delta: 2,
+          appliesTo: "owner" as const,
+          duration: "until_next_same_segment" as const,
+        },
+      ],
+    };
+    let durState = executePlanetarySecretEffects(
+      { ...base, turn: 3, stage: "pt1_insurgent" },
+      durationSecret,
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent", actorOperativeId: "op_ins_1" },
+    ).state;
+    assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 5);
+    durState = finishInsurgentPlayerTurn(durState).state; // T3 PT2
+    assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 5);
+    durState = runHegemonyCheckpoint(durState).state; // T3 PT3
+    assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 5);
+    durState = finishInsurgentPlayerTurn(durState).state; // T3 PT4
+    assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 5);
+    durState = runHegemonyCheckpoint(durState).state; // T4 galactic_event
+    assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 5);
+    durState = resolveGalacticEventStage({
+      ...durState,
+      galacticEvents: { ...durState.galacticEvents, drawPile: [] },
+    }).state; // T4 resource_administration
+    assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 5);
+    durState = finishResourceAdministrationStage({ ...durState, upkeepCompletedThisTurn: true }).state; // T4 strategic_assignment
+    assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 5);
+    durState = applyGalacticAction(durState, { kind: "galactic.revealAssignment" }).state; // T4 pt1_insurgent
+    assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 3);
+    assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "intelligence"), 4);
+
+    // ERR-19: requireBasePositive skips 0-rated base stat (diplomacy omitted -> 0)
+    const err19Secret = {
+      ...navBoostSecret,
+      id: "sec_err19",
+      effects: [
+        {
+          kind: "modify_stat" as const,
+          stat: "diplomacy" as const,
+          delta: 2,
+          requireBasePositive: true,
+          appliesTo: "owner" as const,
+          duration: "passive" as const,
+        },
+      ],
+    };
+    const afterErr19 = executePlanetarySecretEffects(base, err19Secret, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+      actorOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(getEffectiveGalacticOperativeStat(afterErr19.operatives["op_ins_1"]!, "diplomacy"), 0);
+    assert.equal(afterErr19.operatives["op_ins_1"]?.activeStatModifiers, undefined);
+
+    // owner_choice requires explicit chosenStat and applies it
+    const ownerChoiceSecret = {
+      ...navBoostSecret,
+      id: "sec_owner_choice",
+      effects: [
+        {
+          kind: "modify_stat" as const,
+          stat: "owner_choice" as const,
+          delta: 2,
+          requireBasePositive: true,
+          appliesTo: "owner" as const,
+          duration: "passive" as const,
+        },
+      ],
+    };
+    const choiceState = {
+      ...navState,
+      planetarySecretCatalog: { ...navState.planetarySecretCatalog, sec_owner_choice: ownerChoiceSecret },
+      planetarySecrets: {
+        p_05: { ...navState.planetarySecrets["p_05"]!, secretId: "sec_owner_choice" },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(choiceState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_05",
+        environId: "env_p_05",
+        discovererOperativeId: "op_ins_1",
+      }).valid,
+      false,
+    );
+    const afterChoice = applyGalacticAction(choiceState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_05",
+      environId: "env_p_05",
+      discovererOperativeId: "op_ins_1",
+      chosenStat: "intelligence",
+    }).state;
+    assert.equal(getEffectiveGalacticOperativeStat(afterChoice.operatives["op_ins_1"]!, "intelligence"), 5);
   });
 });
