@@ -974,3 +974,221 @@ test("R1-P3-17 & Item 18: computeActualController honors RulesetConfig tableOver
     finalVp: { insurgent: 14, hegemony: -14 },
   });
 });
+
+test("Pre-review regressions: keyed maps, shared-template twin-world, nested prompt sanitization, full replay with continuation, legacy mid-barrier hash, divergent undo checkpoint, malformed window, unsafe revision, and boardless save", async () => {
+  const templates = makeTemplates();
+
+  // 1. Keyed maps and malformed ID arrays in event projection
+  const boardKeyed = makeBoard({ hegUnitId: "u_heg_alpha", hegTemplateId: "heg_patrol" });
+  const keyedEvents: DomainEvent[] = [
+    {
+      id: "e_keyed",
+      seq: 1,
+      turn: 1,
+      phase: "military_combat",
+      kind: "combat.losses",
+      actorRole: "hegemony",
+      visibility: "public",
+      payload: {
+        lossesByUnit: { u_heg_alpha: 2, u_public: 1 },
+        unitIds: [{ unitId: "u_heg_alpha", hiddenReason: "secret" }, "u_public"],
+      },
+    },
+  ];
+  const projKeyed = projectEventsForRole(keyedEvents, "insurgent", 0, {
+    board: boardKeyed,
+    unitTemplatesById: templates,
+  });
+  assert.deepEqual(projKeyed[0]?.data["lossesByUnit"], { u_public: 1 });
+  assert.deepEqual(projKeyed[0]?.data["unitIds"], ["u_public"]);
+
+  // 2. Shared template between a visible unit and a separate concealed unit does NOT leak composition
+  const baseBoard = makeBoard({ hegUnitId: "u_heg_concealed", hegTemplateId: "heg_line" });
+  const visibleUnit = {
+    id: "u_heg_vis",
+    templateId: "heg_patrol",
+    role: "hegemony" as const,
+    environId: "env_01",
+    status: "on_map" as const,
+    originEnvironId: null,
+    movedThisSegment: false,
+    reactedThisSegment: false,
+    revealed: true,
+  };
+  const boardNoConcealedPatrol: StarSystemBoardState = {
+    ...baseBoard,
+    units: { ...baseBoard.units, u_heg_vis: visibleUnit },
+  };
+  const boardWithConcealedPatrol: StarSystemBoardState = {
+    ...baseBoard,
+    units: {
+      ...baseBoard.units,
+      u_heg_vis: visibleUnit,
+      u_heg_hidden_patrol: { ...visibleUnit, id: "u_heg_hidden_patrol", revealed: false },
+    },
+  };
+  const visEvent: DomainEvent[] = [
+    {
+      id: "e_vis",
+      seq: 1,
+      turn: 1,
+      phase: "military_combat",
+      kind: "combat.unit_revealed",
+      actorRole: "hegemony",
+      visibility: "public",
+      payload: { unitId: "u_heg_vis", templateId: "heg_patrol" },
+    },
+  ];
+  const projVisA = projectEventsForRole(visEvent, "insurgent", 0, {
+    board: boardNoConcealedPatrol,
+    unitTemplatesById: templates,
+  });
+  const projVisB = projectEventsForRole(visEvent, "insurgent", 0, {
+    board: boardWithConcealedPatrol,
+    unitTemplatesById: templates,
+  });
+  assert.deepEqual(projVisA, projVisB);
+  assert.equal(projVisA[0]?.data["templateId"], "heg_patrol");
+
+  // 3. Nested unauthorized fields stripped from structured prompt options
+  const cleanOpts = projectPromptContext("event.chooseOption", {
+    environId: "env_01",
+    options: [
+      { id: "opt_a", label: "Option A", frameId: "internal_7", secretNote: "hidden" },
+      "opt_b",
+    ],
+  });
+  assert.deepEqual(cleanOpts, {
+    environId: "env_01",
+    options: [{ id: "opt_a", label: "Option A" }, "opt_b"],
+  });
+
+  // 4. Full verifyReplay succeeds even after setAgentContinuation(...)
+  const modA = createMockDomainModuleA();
+  const modB = createMockDomainModuleB();
+  const kernel = composeRulesKernel([modA, modB], createMockRuleContext(), createMockIntentKernel());
+  const startState = makeState();
+  const host = new LocalGameHost(startState, {
+    kernel,
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  const ins = host.createSeatClient("insurgent");
+  const v0 = await ins.getView();
+  assert.equal(
+    (
+      await ins.submit({
+        expectedView: v0.view,
+        promptId: v0.observed.visiblePrompts![0]!.promptId,
+        action: { kind: "ops.reorganize", payload: {} },
+      })
+    ).ok,
+    true,
+  );
+  host.setAgentContinuation({ agentId: "heuristic_v1", memory: { turn: 1 } });
+  const fullReplay = verifyReplay(
+    host.getReplayRecord(),
+    new LocalGameHost(startState, {
+      kernel,
+      replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+    }),
+  );
+  assert.equal(fullReplay.ok, true);
+
+  // 5. Legacy mid-barrier save (without stateHashVersion, hashing GameState only) still imports cleanly
+  const lossFrame: LossAllocationFrame = {
+    kind: "loss_allocation",
+    frameId: "loss_legacy",
+    context: "military_combat",
+    environId: "env_01",
+    eligibleUnitSnapshot: { insurgent: ["u1"], hegemony: ["u2"] },
+    lossCeiling: { insurgent: 1, hegemony: 1 },
+    maxFeasibleRemoval: { insurgent: 1, hegemony: 1 },
+    simultaneousSelections: {},
+    applied: false,
+  };
+  const simState = makeState({
+    phase: "military_combat",
+    frameStack: [lossFrame],
+    activeDecisionWindow: {
+      mode: "simultaneous",
+      barrierId: "bar_legacy",
+      prompts: [
+        { promptId: "p_i", role: "insurgent", kind: "loss.allocate", context: {} },
+        { promptId: "p_h", role: "hegemony", kind: "loss.allocate", context: {} },
+      ],
+    },
+    pendingDecisions: [
+      { role: "insurgent", kind: "loss.allocate", promptId: "p_i" },
+      { role: "hegemony", kind: "loss.allocate", promptId: "p_h" },
+    ],
+  });
+  const legacyHost = new LocalGameHost(simState, {
+    kernel,
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  const legacySnap: AuthoritativeSaveSnapshot = {
+    header: legacyHost.getReplayHeader(),
+    state: simState,
+    stateHash: computeStateHash(simState),
+    barrierCommitments: {
+      barrierId: "bar_legacy",
+      actions: { insurgent: { kind: "loss.allocate", payload: { remove: ["u1"] } } },
+    },
+    undoState: null,
+    replayPosition: 0,
+  };
+  const parsedLegacy = deserializeSaveBlob(serializeSaveBlob(legacySnap));
+  assert.equal(parsedLegacy.barrierCommitments?.barrierId, "bar_legacy");
+
+  // 6. Divergent-branch same-seed undo checkpoint rejected
+  const savedAfterMove = host.exportSave();
+  const snapAfterMove = JSON.parse(savedAfterMove.encoded) as Record<string, unknown>;
+  const divergentCpState = makeState({
+    secretBase: { locationId: "env_99_divergent", revealed: false },
+  });
+  snapAfterMove["undoState"] = {
+    checkpoint: {
+      role: "insurgent",
+      checkpointViewRevision: 0,
+      checkpointAuthoritativeRevision: 0,
+      state: divergentCpState,
+    },
+    blockedReason: null,
+  };
+  assert.throws(
+    () => deserializeSaveBlob(serializeSaveBlob(snapAfterMove as unknown as AuthoritativeSaveSnapshot)),
+    (e: unknown) => e instanceof ReplayValidationError && e.code === "UNDO_LINEAGE_MISMATCH",
+  );
+
+  // 7. Malformed simultaneous window with persisted barrierCommitments throws ReplayValidationError (not TypeError)
+  const malformedWinSnap = JSON.parse(JSON.stringify(legacySnap)) as Record<string, unknown>;
+  (malformedWinSnap["state"] as Record<string, unknown>)["activeDecisionWindow"] = {
+    mode: "simultaneous",
+    barrierId: "bar_legacy",
+    prompts: null,
+  };
+  assert.throws(
+    () => deserializeSaveBlob(serializeSaveBlob(malformedWinSnap as unknown as AuthoritativeSaveSnapshot)),
+    (e: unknown) => e instanceof ReplayValidationError && e.code === "INVARIANT_VIOLATION",
+  );
+
+  // 8. Unsafe integer revision rejected immediately without hanging
+  const unsafeRevState = makeState({ revision: 9007199254740992 });
+  const unsafeInv = checkStateInvariants(unsafeRevState);
+  assert.equal(unsafeInv.ok, false);
+  if (!unsafeInv.ok) {
+    assert.equal(unsafeInv.violations.some((v) => v.code === "INVALID_REVISION"), true);
+  }
+
+  // 9. Boardless save rejected when importing into a board-backed Phase 1 host (leaving live host intact)
+  const liveBefore = host.getStateSnapshot();
+  const boardlessSnap = JSON.parse(savedAfterMove.encoded) as Record<string, unknown>;
+  delete (boardlessSnap["state"] as Record<string, unknown>)["board"];
+  boardlessSnap["stateHash"] = computeStateHash(boardlessSnap["state"] as GameState);
+  delete boardlessSnap["stateHashesByRevision"];
+  assert.throws(
+    () => host.importSave(serializeSaveBlob(boardlessSnap as unknown as AuthoritativeSaveSnapshot)),
+    (e: unknown) => e instanceof ReplayValidationError && e.code === "INVALID_PHASE1_STATE",
+  );
+  assert.deepEqual(host.getStateSnapshot(), liveBefore);
+});

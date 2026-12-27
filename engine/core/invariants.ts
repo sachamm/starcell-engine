@@ -296,16 +296,16 @@ export function checkStateInvariants(
       message: "GameState.secretBase must be an object with boolean revealed.",
     });
   }
-  if (!Number.isInteger(state.revision) || state.revision < 0) {
+  if (!Number.isSafeInteger(state.revision) || state.revision < 0) {
     violations.push({
       code: "INVALID_REVISION",
-      message: "Authoritative revision must be a non-negative integer.",
+      message: "Authoritative revision must be a non-negative safe integer.",
     });
   }
-  if (!Number.isInteger(state.turn) || state.turn < 1) {
+  if (!Number.isSafeInteger(state.turn) || state.turn < 1) {
     violations.push({
       code: "INVALID_TURN",
-      message: "Game turn must be an integer >= 1.",
+      message: "Game turn must be a safe integer >= 1.",
     });
   }
 
@@ -319,10 +319,10 @@ export function checkStateInvariants(
       let prevSeq = 0;
       for (const rawEvt of state.events) {
         const seq = isPlainRecord(rawEvt) ? rawEvt["seq"] : undefined;
-        if (typeof seq !== "number" || !Number.isInteger(seq) || seq <= prevSeq) {
+        if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= prevSeq) {
           violations.push({
             code: "EVENT_SEQ_NOT_MONOTONIC",
-            message: `Event sequence numbers must be strictly monotonically increasing positive integers (got ${String(seq)} after ${prevSeq}).`,
+            message: `Event sequence numbers must be strictly monotonically increasing positive safe integers (got ${String(seq)} after ${prevSeq}).`,
           });
           break;
         }
@@ -340,10 +340,10 @@ export function checkStateInvariants(
     } else {
       for (const role of ["insurgent", "hegemony"] as const) {
         const rev = state.viewRevisions[role];
-        if (!Number.isInteger(rev) || rev < 0) {
+        if (!Number.isSafeInteger(rev) || rev < 0) {
           violations.push({
             code: "INVALID_VIEW_REVISION",
-            message: `viewRevisions.${role} must be a non-negative integer.`,
+            message: `viewRevisions.${role} must be a non-negative safe integer.`,
           });
         }
       }

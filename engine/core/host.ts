@@ -374,18 +374,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#stateHashesByRevision[this.#state.revision] = this.#computeCurrentStateHash(
       this.#state,
       this.#barrierCommitments,
-      this.#agentContinuation,
     );
   }
 
   #computeCurrentStateHash(
     state: GameState,
     barrier: BarrierCommitments | null,
-    agentContinuation: Readonly<Record<string, unknown>> | undefined,
   ): string {
     return computeStateHash(state, {
       barrierCommitments: barrier,
-      ...(agentContinuation !== undefined ? { agentContinuation } : {}),
     });
   }
 
@@ -544,11 +541,6 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   setAgentContinuation(continuation: Readonly<Record<string, unknown>> | undefined): void {
     this.#agentContinuation =
       continuation !== undefined ? deepCloneJson(continuation) : undefined;
-    this.#stateHashesByRevision[this.#state.revision] = this.#computeCurrentStateHash(
-      this.#state,
-      this.#barrierCommitments,
-      this.#agentContinuation,
-    );
   }
 
   getUndoStatusForRole(role: Role): UndoStatus {
@@ -641,7 +633,6 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#stateHashesByRevision[committed.revision] = this.#computeCurrentStateHash(
         committed,
         null,
-        this.#agentContinuation,
       );
 
       this.#notifyRoles(changedRoles, beforeEventCursors);
@@ -908,7 +899,6 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       const committedHash = this.#computeCurrentStateHash(
         committedState,
         workingBarrier,
-        this.#agentContinuation,
       );
       this.#state = committedState;
       this.#barrierCommitments = workingBarrier;
@@ -980,7 +970,6 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       const committedHash = this.#computeCurrentStateHash(
         undoneState,
         null,
-        this.#agentContinuation,
       );
       this.#state = undoneState;
       this.#barrierCommitments = null;
@@ -1098,7 +1087,6 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const stateHash = this.#computeCurrentStateHash(
       stateClone,
       barrierClone,
-      effectiveAgentContinuation,
     );
     const stateHashesByRevision: Record<number, string> = {
       ...this.#stateHashesByRevision,
@@ -1108,6 +1096,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       header,
       state: stateClone,
       stateHash,
+      stateHashVersion: 2,
       barrierCommitments: barrierClone,
       undoState: deepCloneJson(this.#undoState),
       replayPosition: stateClone.actionLog.length,
@@ -1140,6 +1129,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       campaignVersion: header.campaignVersion,
       campaignFingerprint: header.campaignFingerprint,
       scenarioId: header.scenarioId,
+      ...(this.#state.board !== undefined ? { requireBoard: true } : {}),
       ...(this.#expectedDeckMultiset !== undefined
         ? { invariants: { expectedDeckMultiset: this.#expectedDeckMultiset } }
         : {}),
@@ -1267,6 +1257,20 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
    * In Phase 1 kernel mode, rejects incomplete/malformed command records with no legacy fallback (R1-P2-10).
    */
   replayRecordedAction(record: RecordedAction): { readonly ok: boolean; readonly error?: string } {
+    if (
+      record === null ||
+      typeof record !== "object" ||
+      (record.role !== "insurgent" && record.role !== "hegemony") ||
+      record.action === null ||
+      typeof record.action !== "object" ||
+      typeof record.action.type !== "string"
+    ) {
+      return {
+        ok: false,
+        error: "INVALID_ACTION: Malformed replay command record.",
+      };
+    }
+
     if (record.action.type === "system.undo") {
       const viewRev = this.getViewRevision(record.role);
       const res = this.undoForRole(record.role, { role: record.role, revision: viewRev });
@@ -1276,6 +1280,12 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     if (this.#kernel !== undefined) {
       if (
         record.gameAction === undefined ||
+        record.gameAction === null ||
+        typeof record.gameAction !== "object" ||
+        typeof record.gameAction.kind !== "string" ||
+        record.gameAction.payload === null ||
+        typeof record.gameAction.payload !== "object" ||
+        Array.isArray(record.gameAction.payload) ||
         typeof record.promptId !== "string" ||
         record.promptId.length === 0
       ) {
@@ -1330,7 +1340,6 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     return this.#computeCurrentStateHash(
       this.#state,
       this.#barrierCommitments,
-      this.#agentContinuation,
     );
   }
 

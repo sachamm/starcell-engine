@@ -178,7 +178,6 @@ export function computeCanonicalHash(value: unknown): string {
 
 export interface StateHashContinuation {
   readonly barrierCommitments?: BarrierCommitments | null;
-  readonly agentContinuation?: Readonly<Record<string, unknown>> | null;
 }
 
 export interface SeatPromptTokenSnapshot {
@@ -190,8 +189,10 @@ export interface SeatPromptTokenSnapshot {
 
 /**
  * Computes the semantic state hash of authoritative `GameState` plus any active
- * pending simultaneous commitments or host continuation state (R1-P2-11).
- * Excludes embedded replay history (`actionLog`) and any self-referential hash field.
+ * pending simultaneous commitments (R1-P2-11).
+ * Excludes embedded replay history (`actionLog`) and host-local `agentContinuation`
+ * (which is integrity-protected by the save blob checksum so replay verification
+ * remains 100% deterministic).
  */
 export function computeStateHash(
   state: GameState,
@@ -200,15 +201,12 @@ export function computeStateHash(
   const { actionLog: _actionLog, ...withoutReplayHistory } = state;
   const hasBarrier =
     continuation?.barrierCommitments !== undefined && continuation.barrierCommitments !== null;
-  const hasAgentCont =
-    continuation?.agentContinuation !== undefined && continuation.agentContinuation !== null;
-  if (!hasBarrier && !hasAgentCont) {
+  if (!hasBarrier) {
     return computeCanonicalHash(withoutReplayHistory);
   }
   return computeCanonicalHash({
     state: withoutReplayHistory,
-    ...(hasBarrier ? { barrierCommitments: continuation.barrierCommitments } : {}),
-    ...(hasAgentCont ? { agentContinuation: continuation.agentContinuation } : {}),
+    barrierCommitments: continuation.barrierCommitments,
   });
 }
 
@@ -226,6 +224,7 @@ export interface AuthoritativeSaveSnapshot {
   readonly header: ReplayHeader;
   readonly state: GameState;
   readonly stateHash: string;
+  readonly stateHashVersion?: 2;
   readonly barrierCommitments: BarrierCommitments | null;
   readonly undoState: SerializedUndoState | null;
   readonly replayPosition: number;
@@ -244,6 +243,7 @@ export interface SaveValidationExpectations {
   readonly campaignVersion?: string;
   readonly campaignFingerprint?: string;
   readonly scenarioId?: string;
+  readonly requireBoard?: boolean;
   readonly invariants?: InvariantCheckOptions;
 }
 
@@ -453,7 +453,13 @@ export function deserializeSaveBlob(
     );
   }
 
-  // Validate required Phase 1 fields when board is present or deck multiset is expected (R1-P1-4).
+  // Validate required Phase 1 fields when board is expected/present or deck multiset is expected (R1-P1-4, P2-9).
+  if (expected?.requireBoard === true && state.board === undefined) {
+    throw new ReplayValidationError(
+      "INVALID_PHASE1_STATE",
+      "Phase 1 save snapshot is missing required board state.",
+    );
+  }
   if (state.board !== undefined) {
     if (!isPlainRecord(state.viewRevisions)) {
       throw new ReplayValidationError(
@@ -477,6 +483,16 @@ export function deserializeSaveBlob(
     throw new ReplayValidationError(
       "INVALID_PHASE1_STATE",
       "Save snapshot missing required actionDeck.",
+    );
+  }
+
+  // Validate committed-boundary conservation and frame/prompt structural invariants BEFORE
+  // inspecting activeDecisionWindow.prompts or barrierCommitments (prevents native TypeErrors).
+  const inv = checkStateInvariants(state, expected?.invariants);
+  if (!inv.ok) {
+    throw new ReplayValidationError(
+      "INVARIANT_VIOLATION",
+      `Save snapshot failed invariant checks: ${inv.violations.map((v) => v.code).join(", ")}.`,
     );
   }
 
@@ -585,25 +601,18 @@ export function deserializeSaveBlob(
     );
   }
 
-  // Validate committed-boundary conservation and frame/prompt invariants.
-  const inv = checkStateInvariants(state, expected?.invariants);
-  if (!inv.ok) {
-    throw new ReplayValidationError(
-      "INVARIANT_VIOLATION",
-      `Save snapshot failed invariant checks: ${inv.violations.map((v) => v.code).join(", ")}.`,
-    );
-  }
-
-  // Verify semantic state hash (including pending simultaneous commitments and continuation).
+  // Verify semantic state hash (including pending simultaneous commitments, with legacy v1 fallback).
   const declaredHash = snap["stateHash"];
   if (typeof declaredHash !== "string" || !SHA256_HEX_RE.test(declaredHash)) {
     throw new ReplayValidationError("INVALID_STATE_HASH", "Save snapshot missing valid stateHash.");
   }
-  const actualHash = computeStateHash(state, {
-    barrierCommitments,
-    ...(agentContinuation !== undefined ? { agentContinuation } : {}),
-  });
-  if (actualHash !== declaredHash) {
+  const actualHash = computeStateHash(state, { barrierCommitments });
+  const hashVersion = snap["stateHashVersion"];
+  const legacyHashMatches =
+    hashVersion === undefined &&
+    barrierCommitments !== null &&
+    computeStateHash(state) === declaredHash;
+  if (actualHash !== declaredHash && !legacyHashMatches) {
     throw new ReplayValidationError(
       "STATE_HASH_MISMATCH",
       "Deserialized state hash does not match recorded stateHash.",
@@ -614,7 +623,7 @@ export function deserializeSaveBlob(
   if (snap["replayPosition"] !== undefined) {
     if (
       typeof snap["replayPosition"] !== "number" ||
-      !Number.isInteger(snap["replayPosition"]) ||
+      !Number.isSafeInteger(snap["replayPosition"]) ||
       snap["replayPosition"] !== state.actionLog.length
     ) {
       throw new ReplayValidationError(
@@ -625,7 +634,50 @@ export function deserializeSaveBlob(
   }
   const replayPosition = state.actionLog.length;
 
-  // Validate undoState checkpoint lineage & turn consistency (R1-P1-4).
+  // Validate optional persisted stateHashesByRevision history BEFORE undo checkpoint lineage check.
+  let stateHashesByRevision: Readonly<Record<number, string>> | undefined;
+  if (snap["stateHashesByRevision"] !== undefined) {
+    if (!isPlainRecord(snap["stateHashesByRevision"])) {
+      throw new ReplayValidationError(
+        "INVALID_STATE_HASH_HISTORY",
+        "stateHashesByRevision must be a plain object.",
+      );
+    }
+    const validatedHistory: Record<number, string> = {};
+    for (const [revKey, hashVal] of Object.entries(snap["stateHashesByRevision"])) {
+      const revNum = Number(revKey);
+      if (
+        !/^(?:0|[1-9][0-9]*)$/.test(revKey) ||
+        !Number.isSafeInteger(revNum) ||
+        revNum > state.revision
+      ) {
+        throw new ReplayValidationError(
+          "INVALID_STATE_HASH_HISTORY",
+          `Invalid or out-of-range revision key "${revKey}" in stateHashesByRevision.`,
+        );
+      }
+      if (typeof hashVal !== "string" || !SHA256_HEX_RE.test(hashVal)) {
+        throw new ReplayValidationError(
+          "INVALID_STATE_HASH_HISTORY",
+          `Invalid hash for revision ${revKey} in stateHashesByRevision.`,
+        );
+      }
+      validatedHistory[revNum] = hashVal;
+    }
+    if (
+      validatedHistory[state.revision] !== undefined &&
+      validatedHistory[state.revision] !== actualHash &&
+      !(legacyHashMatches && validatedHistory[state.revision] === declaredHash)
+    ) {
+      throw new ReplayValidationError(
+        "STATE_HASH_MISMATCH",
+        "stateHashesByRevision entry for current revision does not match stateHash.",
+      );
+    }
+    stateHashesByRevision = validatedHistory;
+  }
+
+  // Validate undoState checkpoint lineage, viewRevision, action history, and historical hash (R1-P1-4, P2-6).
   let undoState: SerializedUndoState | null = null;
   if (snap["undoState"] !== undefined && snap["undoState"] !== null) {
     const rawUndo = snap["undoState"];
@@ -647,10 +699,10 @@ export function deserializeSaveBlob(
         typeof rawCp["role"] !== "string" ||
         !VALID_ROLES.has(rawCp["role"]) ||
         typeof rawCp["checkpointViewRevision"] !== "number" ||
-        !Number.isInteger(rawCp["checkpointViewRevision"]) ||
+        !Number.isSafeInteger(rawCp["checkpointViewRevision"]) ||
         rawCp["checkpointViewRevision"] < 0 ||
         typeof rawCp["checkpointAuthoritativeRevision"] !== "number" ||
-        !Number.isInteger(rawCp["checkpointAuthoritativeRevision"]) ||
+        !Number.isSafeInteger(rawCp["checkpointAuthoritativeRevision"]) ||
         rawCp["checkpointAuthoritativeRevision"] < 0 ||
         !isPlainRecord(rawCp["state"])
       ) {
@@ -666,11 +718,12 @@ export function deserializeSaveBlob(
           "Undo checkpoint authoritative revision is inconsistent with snapshot revision.",
         );
       }
+      const cpOwnViewRev = cpState.viewRevisions?.[cpRole] ?? cpState.revision;
       const currentSeatViewRev = state.viewRevisions?.[cpRole] ?? state.revision;
-      if (cpViewRev > currentSeatViewRev) {
+      if (cpViewRev !== cpOwnViewRev || cpViewRev > currentSeatViewRev) {
         throw new ReplayValidationError(
           "UNDO_LINEAGE_MISMATCH",
-          "Undo checkpoint viewRevision exceeds current seat viewRevision.",
+          "Undo checkpoint viewRevision is inconsistent with checkpoint or current seat viewRevision.",
         );
       }
       if (
@@ -702,46 +755,33 @@ export function deserializeSaveBlob(
           `Undo checkpoint failed invariants: ${cpInv.violations.map((v) => v.code).join(", ")}.`,
         );
       }
+      // Verify action-history prefix lineage
+      if (cpState.actionLog.length > state.actionLog.length) {
+        throw new ReplayValidationError(
+          "UNDO_LINEAGE_MISMATCH",
+          "Undo checkpoint actionLog is longer than current snapshot actionLog.",
+        );
+      }
+      for (let i = 0; i < cpState.actionLog.length; i += 1) {
+        if (canonicalStringify(cpState.actionLog[i]) !== canonicalStringify(state.actionLog[i])) {
+          throw new ReplayValidationError(
+            "UNDO_LINEAGE_MISMATCH",
+            "Undo checkpoint actionLog diverges from snapshot action history.",
+          );
+        }
+      }
+      // Verify historical state hash if present in stateHashesByRevision
+      if (stateHashesByRevision !== undefined) {
+        const expectedCpHash = stateHashesByRevision[cpAuthRev];
+        if (expectedCpHash !== undefined && computeStateHash(cpState) !== expectedCpHash) {
+          throw new ReplayValidationError(
+            "UNDO_LINEAGE_MISMATCH",
+            "Undo checkpoint state hash does not match recorded historical stateHash.",
+          );
+        }
+      }
     }
     undoState = deepCloneJson(rawUndo as unknown as SerializedUndoState);
-  }
-
-  // Validate optional persisted stateHashesByRevision history (R1-P2-11).
-  let stateHashesByRevision: Readonly<Record<number, string>> | undefined;
-  if (snap["stateHashesByRevision"] !== undefined) {
-    if (!isPlainRecord(snap["stateHashesByRevision"])) {
-      throw new ReplayValidationError(
-        "INVALID_STATE_HASH_HISTORY",
-        "stateHashesByRevision must be a plain object.",
-      );
-    }
-    const validatedHistory: Record<number, string> = {};
-    for (const [revKey, hashVal] of Object.entries(snap["stateHashesByRevision"])) {
-      const revNum = Number(revKey);
-      if (!/^(?:0|[1-9][0-9]*)$/.test(revKey) || !Number.isSafeInteger(revNum)) {
-        throw new ReplayValidationError(
-          "INVALID_STATE_HASH_HISTORY",
-          `Invalid revision key "${revKey}" in stateHashesByRevision.`,
-        );
-      }
-      if (typeof hashVal !== "string" || !SHA256_HEX_RE.test(hashVal)) {
-        throw new ReplayValidationError(
-          "INVALID_STATE_HASH_HISTORY",
-          `Invalid hash for revision ${revKey} in stateHashesByRevision.`,
-        );
-      }
-      validatedHistory[revNum] = hashVal;
-    }
-    if (
-      validatedHistory[state.revision] !== undefined &&
-      validatedHistory[state.revision] !== actualHash
-    ) {
-      throw new ReplayValidationError(
-        "STATE_HASH_MISMATCH",
-        "stateHashesByRevision entry for current revision does not match stateHash.",
-      );
-    }
-    stateHashesByRevision = validatedHistory;
   }
 
   // Validate optional promptTokenState (R1-P2-9).
@@ -760,12 +800,13 @@ export function deserializeSaveBlob(
     }
     for (const r of ["insurgent", "hegemony"] as const) {
       const seq = rawPts["nextSeqByRole"][r];
-      if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0) {
+      if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) {
         throw new ReplayValidationError(
           "INVALID_CONTINUATION",
           `Invalid promptTokenState.nextSeqByRole.${r}.`,
         );
       }
+      const prefix = r === "insurgent" ? "seat_ins_" : "seat_heg_";
       const active = rawPts["activeTokenByRole"][r];
       if (active !== null) {
         if (
@@ -773,11 +814,18 @@ export function deserializeSaveBlob(
           typeof active["internalPromptId"] !== "string" ||
           active["internalPromptId"].length === 0 ||
           typeof active["publicToken"] !== "string" ||
-          active["publicToken"].length === 0
+          !active["publicToken"].startsWith(prefix)
         ) {
           throw new ReplayValidationError(
             "INVALID_CONTINUATION",
             `Invalid promptTokenState.activeTokenByRole.${r}.`,
+          );
+        }
+        const tokenNum = Number(active["publicToken"].slice(prefix.length));
+        if (!Number.isSafeInteger(tokenNum) || tokenNum < 1 || tokenNum > seq) {
+          throw new ReplayValidationError(
+            "INVALID_CONTINUATION",
+            `promptTokenState.activeTokenByRole.${r} sequence exceeds nextSeqByRole.`,
           );
         }
       }
@@ -792,6 +840,7 @@ export function deserializeSaveBlob(
       rng: restoredRng,
     },
     stateHash: actualHash,
+    stateHashVersion: 2,
     barrierCommitments,
     undoState,
     replayPosition,
@@ -850,6 +899,14 @@ export function verifyReplay(
   }
 
   const initialState = hostDriver.getStateSnapshot();
+  if (!Number.isSafeInteger(initialState.revision) || initialState.revision < 0) {
+    return {
+      ok: false,
+      code: "INVALID_REVISION",
+      message: "Replay driver initial revision must be a non-negative safe integer.",
+      failedAtRevision: 0,
+    };
+  }
 
   // Bind replay header (campaign, scenario, seed, rules/config) to the replay driver (R1-P2-10).
   if (initialState.campaignId !== replay.header.campaignId) {
@@ -959,11 +1016,11 @@ export function verifyReplay(
     }
   }
 
-  // Require contiguous revision coverage through the expected terminal revision when hashes are provided (R1-P2-10).
+  // Require contiguous revision coverage through the expected terminal revision when hashes are provided (R1-P2-10, P2-8).
   if (replay.stateHashesByRevision !== undefined) {
     const declaredRevs = Object.keys(replay.stateHashesByRevision)
       .map((k) => Number(k))
-      .filter((n) => Number.isInteger(n));
+      .filter((n) => Number.isSafeInteger(n) && n >= 0);
     const maxDeclaredRev = declaredRevs.reduce((max, n) => Math.max(max, n), initialState.revision);
     if (maxDeclaredRev > expectedRevision) {
       return {
@@ -973,7 +1030,9 @@ export function verifyReplay(
         failedAtRevision: expectedRevision,
       };
     }
-    for (let rev = initialState.revision; rev <= expectedRevision; rev += 1) {
+    const stepCount = replay.actions.length;
+    for (let offset = 0; offset <= stepCount; offset += 1) {
+      const rev = initialState.revision + offset;
       if (replay.stateHashesByRevision[rev] === undefined) {
         return {
           ok: false,

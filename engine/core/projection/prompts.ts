@@ -70,9 +70,88 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "turn.replaceTransport": new Set(["eligibleOperativeIds", "planetId", "environId"]),
 };
 
+const ALLOWED_OPTION_ITEM_KEYS = new Set([
+  "id",
+  "label",
+  "enabled",
+  "disabledReason",
+  "description",
+]);
+
+function isForbiddenNestedPromptKey(key: string): boolean {
+  return (
+    key === "frameId" ||
+    key === "barrierId" ||
+    key === "transactionId" ||
+    key === "authoritativeRevision" ||
+    key.startsWith("internal") ||
+    key.startsWith("private") ||
+    key.startsWith("hidden") ||
+    key.startsWith("secret")
+  );
+}
+
+function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unknown {
+  if (depth > 4) {
+    return undefined;
+  }
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (Array.isArray(value)) {
+    if (key === "options") {
+      const out: unknown[] = [];
+      for (const item of value) {
+        if (typeof item === "string") {
+          out.push(item);
+        } else if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+          const cleanOpt: Record<string, unknown> = {};
+          for (const [optKey, optVal] of Object.entries(item as Record<string, unknown>)) {
+            if (ALLOWED_OPTION_ITEM_KEYS.has(optKey) && optVal !== undefined) {
+              const sanitized = sanitizePromptContextValue(optKey, optVal, depth + 1);
+              if (sanitized !== undefined) {
+                cleanOpt[optKey] = sanitized;
+              }
+            }
+          }
+          if (Object.keys(cleanOpt).length > 0) {
+            out.push(cleanOpt);
+          }
+        }
+      }
+      return out;
+    }
+    const out: unknown[] = [];
+    for (const item of value) {
+      const sanitized = sanitizePromptContextValue(key, item, depth + 1);
+      if (sanitized !== undefined) {
+        out.push(sanitized);
+      }
+    }
+    return out;
+  }
+  if (typeof value === "object") {
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (isForbiddenNestedPromptKey(k) || v === undefined) {
+        continue;
+      }
+      const sanitized = sanitizePromptContextValue(k, v, depth + 1);
+      if (sanitized !== undefined) {
+        clean[k] = sanitized;
+      }
+    }
+    return clean;
+  }
+  return undefined;
+}
+
 /**
  * Projects prompt context strictly through the explicit per-kind allowlist contract,
- * stripping internal frame IDs, barrier IDs, and unauthorized fields.
+ * stripping internal frame IDs, barrier IDs, and unauthorized top-level or nested fields.
  */
 export function projectPromptContext(
   kind: DecisionKind,
@@ -87,7 +166,10 @@ export function projectPromptContext(
     if (!allowedKeys.has(key) || value === undefined) {
       continue;
     }
-    projected[key] = deepCloneJson(value);
+    const sanitized = sanitizePromptContextValue(key, value, 0);
+    if (sanitized !== undefined) {
+      projected[key] = deepCloneJson(sanitized);
+    }
   }
   return projected;
 }
