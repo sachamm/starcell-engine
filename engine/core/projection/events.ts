@@ -111,6 +111,16 @@ function buildConcealedUnitSets(
     for (const id of fromBoard) {
       concealedUnitIds.add(id);
     }
+  }
+  if (options?.unitTemplatesById !== undefined) {
+    // Derive sensitive enemy templates strictly from the fixed public catalog (independent of hidden board roster)
+    // so free-text/key/patch redaction is observationally invariant to concealed enemy unit composition.
+    for (const [tplId, tpl] of options.unitTemplatesById.entries()) {
+      if (tpl.role !== viewerRole && tpl.hiddenStrength && tplId.length > 0) {
+        concealedTemplateIds.add(tplId);
+      }
+    }
+  } else if (options?.board !== undefined) {
     for (const id of concealedUnitIds) {
       const unit = options.board.units[id];
       if (unit !== undefined && unit.templateId.length > 0) {
@@ -159,27 +169,13 @@ function collectSummaryConcealedTemplates(
   _text: string,
   _event: DomainEvent,
   _viewerRole: Role,
-  concealedUnitIds: ReadonlySet<EntityId>,
+  _concealedUnitIds: ReadonlySet<EntityId>,
   concealedTemplateIds: ReadonlySet<string>,
-  board?: StarSystemBoardState,
+  _board?: StarSystemBoardState,
 ): ReadonlySet<string> {
-  const out = new Set<string>();
-  if (concealedUnitIds.size === 0 && concealedTemplateIds.size === 0) {
-    return out;
-  }
-  // Never grant summary-wide template exemptions in free-text summaries; always redact all concealed enemy templates.
-  for (const tplId of concealedTemplateIds) {
-    out.add(tplId);
-  }
-  if (board !== undefined) {
-    for (const unitId of concealedUnitIds) {
-      const unit = board.units[unitId];
-      if (unit !== undefined) {
-        out.add(unit.templateId);
-      }
-    }
-  }
-  return out;
+  // Use the catalog-derived concealedTemplateIds set directly so summary redaction is
+  // independent of which concealed enemy templates are currently present on the board.
+  return concealedTemplateIds;
 }
 
 function isInternalKey(key: string): boolean {

@@ -743,7 +743,7 @@ test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only r
   assert.equal(JSON.stringify(anchorProj).includes("heg_patrol"), false);
 
   // Pre-review P1 (round 2): shared template on parent visible anchor MUST NOT leak concealed template into nested record or overlapping-ID summary
-  const boardShared = {
+  const boardShared: StarSystemBoardState = {
     ...board,
     units: {
       ...board.units,
@@ -791,6 +791,39 @@ test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only r
   assert.equal(nestedProj[0]?.summary.includes("heg_patrol"), false);
   assert.equal(nestedBeats[0]?.summary.includes("heg_patrol"), false);
   assert.equal(JSON.stringify(nestedProj[0]?.data["nestedConcealed"]).includes("heg_patrol"), false);
+
+  // Pre-review P1 (paired-state observational equivalence): swapping a concealed unit's template produces BIT-IDENTICAL projections
+  const boardSharedAlt = {
+    ...boardShared,
+    units: {
+      ...boardShared.units,
+      u_heg_1: { ...boardShared.units["u_heg_1"]!, templateId: "heg_line" },
+    },
+  };
+  const altTemplates = new Map(templates);
+  altTemplates.set("heg_line", {
+    ...templates.get("heg_patrol")!,
+    id: "heg_line",
+    name: "Line",
+  });
+  const projWorldA = projectEventsForRole(nestedLeakEvents, "insurgent", 0, {
+    board: boardShared,
+    unitTemplatesById: altTemplates,
+  });
+  const projWorldB = projectEventsForRole(nestedLeakEvents, "insurgent", 0, {
+    board: boardSharedAlt,
+    unitTemplatesById: altTemplates,
+  });
+  const beatsWorldA = materializeBeatsForRole(nestedLeakEvents, "insurgent", 0, {
+    board: boardShared,
+    unitTemplatesById: altTemplates,
+  });
+  const beatsWorldB = materializeBeatsForRole(nestedLeakEvents, "insurgent", 0, {
+    board: boardSharedAlt,
+    unitTemplatesById: altTemplates,
+  });
+  assert.deepEqual(projWorldA, projWorldB);
+  assert.deepEqual(beatsWorldA, beatsWorldB);
 
   // Pre-review P2: duplicate pendingDecision cannot satisfy a 2-prompt simultaneous barrier window
   const dupBarrierState = makeState({
