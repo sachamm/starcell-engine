@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { canonicalStringify } from "../../../engine/core/canonical.js";
 import {
+  advanceGalacticSubPhase,
   applyGalacticAction,
   applyLocalUprisingMilitia,
   buildGalacticPrompt,
@@ -1834,5 +1835,68 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       adjustments: [],
     }).state;
     assert.equal(state.resourceAdminSubStage, "done");
+  });
+
+  it("applies movement-targeted Galactic Events at most once per Player Turn stage", () => {
+    const moveShiftEvent = {
+      id: "ge_move_shift",
+      name: "Transit Disruption",
+      targetPhase: "movement",
+      visibility: "public" as const,
+      duration: "until_game_turn_end" as const,
+      effects: [
+        {
+          kind: "shift_loyalty" as const,
+          delta: 1,
+          direction: "toward_insurgent" as const,
+          allowTriggerRebellion: false,
+        },
+      ],
+    };
+    const base = createGalacticTestState({
+      turn: 2,
+      stage: "strategic_assignment",
+      setupStage: "complete",
+    });
+    const activeState = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_05: { ...base.planets["p_05"]!, loyalty: 0 as const },
+      },
+      galacticEvents: {
+        ...base.galacticEvents,
+        catalog: { ...base.galacticEvents.catalog, ge_move_shift: moveShiftEvent },
+        activeEvents: [
+          {
+            eventId: "ge_move_shift",
+            name: "Transit Disruption",
+            duration: "until_game_turn_end" as const,
+            drawnOnTurn: 2,
+            targetPhase: "movement",
+          },
+        ],
+      },
+    };
+
+    // Entering PT1 shifts loyalty 0 -> -1 once; advancing subPhase to "movement" must not double-fire
+    let s = applyGalacticAction(activeState, { kind: "galactic.revealAssignment" }).state;
+    assert.equal(s.planets["p_05"]?.loyalty, -1);
+    s = advanceGalacticSubPhase(s, "movement").state;
+    assert.equal(s.planets["p_05"]?.loyalty, -1);
+
+    // Entering PT2 shifts once more (-1 -> -2); advancing PT2 subPhase to "movement" must not double-fire
+    s = {
+      ...s,
+      planets: {
+        ...s.planets,
+        p_05: { ...s.planets["p_05"]!, loyalty: 0 as const },
+      },
+    };
+    s = finishInsurgentPlayerTurn(s).state;
+    assert.equal(s.stage, "pt2_hegemony");
+    assert.equal(s.planets["p_05"]?.loyalty, -1);
+    s = advanceGalacticSubPhase(s, "movement").state;
+    assert.equal(s.planets["p_05"]?.loyalty, -1);
   });
 });

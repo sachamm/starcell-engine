@@ -20,6 +20,7 @@ import {
   findRequiredPlayerChoiceOptions,
   type GalacticEventSelectionMaps,
   getEffectiveGalacticOperativeStat,
+  makeGalacticStageEventKey,
   recomputeGalacticPlanetsControl,
   syncPendingQuestioningResolution,
 } from "./events.js";
@@ -642,6 +643,7 @@ export function validateRevealAssignment(
   let workingState = clearPhaseDisabledOperatives(workingBase);
   const selectionMaps = extractEventSelectionMaps(action);
   const pt1Phases = ["pt1_insurgent", "player_turn", "movement"];
+  const firedKeys = new Set(workingState.galacticEvents.firedEventKeysThisStage ?? []);
   for (const active of workingState.galacticEvents.activeEvents) {
     const def = workingState.galacticEvents.catalog[active.eventId];
     if (
@@ -649,6 +651,9 @@ export function validateRevealAssignment(
       def.effects.length === 0 ||
       (def.targetPhase !== "any" && !pt1Phases.includes(def.targetPhase))
     ) {
+      continue;
+    }
+    if (firedKeys.has(makeGalacticStageEventKey(workingState, def.id))) {
       continue;
     }
     const baseScope = buildEventChoiceScope(def.id, selectionMaps);

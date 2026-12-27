@@ -588,6 +588,27 @@ function isOperativeActiveDeployed(op: GalacticOperativeState): boolean {
 }
 
 /**
+ * Mirrors shared `isOperativeDetectedForTargeting`: military_stack operatives are
+ * always logically detected for targeting regardless of their stored `detected` flag.
+ */
+export function isGalacticOperativeDetectedForTargeting(op: GalacticOperativeState): boolean {
+  if (op.lane === "military_stack") {
+    return true;
+  }
+  if (op.lane === "mission_stack") {
+    return op.detected;
+  }
+  return false;
+}
+
+export function makeGalacticStageEventKey(
+  state: Pick<GalacticState, "turn" | "playerTurnOrdinal" | "stage">,
+  eventId: EntityId,
+): string {
+  return `${state.turn}:${state.playerTurnOrdinal}:${state.stage}:${eventId}`;
+}
+
+/**
  * Clears dangling questioning and guard references after prisoners are freed or operatives eliminated.
  */
 export function clearDanglingQuestioningReferences(
@@ -984,7 +1005,7 @@ function evaluateGalacticCondition(
       }
       const enemyRole = oppositeRole(actorRole);
       return Object.values(state.operatives).some((op) => {
-        if (op.role !== enemyRole || !isOperativeActiveDeployed(op) || !op.detected) {
+        if (op.role !== enemyRole || !isGalacticOperativeDetectedForTargeting(op)) {
           return false;
         }
         if (condition.scope === "environ") {
@@ -2870,9 +2891,10 @@ function applySingleGalacticEffect(
             )
           : null;
       const updatedOps = { ...state.operatives };
+      const touchedEnvirons = new Set<string>();
       for (const oid of Object.keys(state.operatives).sort(compareOrdinal)) {
         const op = state.operatives[oid]!;
-        if (op.lane === "eliminated" || op.lane === "reserve") {
+        if (op.lane !== "mission_stack") {
           continue;
         }
         if (missionGroupSet !== null) {
@@ -2894,8 +2916,26 @@ function applySingleGalacticEffect(
             : effect.scope === "phasing_in_environ"
               ? op.role === actorRole
               : true;
-        if (matchesRole && !op.detected) {
-          updatedOps[oid] = { ...op, detected: true };
+        if (matchesRole) {
+          if (!op.detected) {
+            updatedOps[oid] = { ...op, detected: true };
+          }
+          if (op.environId !== null) {
+            touchedEnvirons.add(`${op.environId}:${op.role}`);
+          }
+        }
+      }
+      if (touchedEnvirons.size > 0) {
+        for (const oid of Object.keys(updatedOps).sort(compareOrdinal)) {
+          const op = updatedOps[oid]!;
+          if (
+            op.lane === "mission_stack" &&
+            !op.detected &&
+            op.environId !== null &&
+            touchedEnvirons.has(`${op.environId}:${op.role}`)
+          ) {
+            updatedOps[oid] = { ...op, detected: true };
+          }
         }
       }
       return { ok: true, state: { ...state, operatives: updatedOps } };
@@ -2918,7 +2958,7 @@ function applySingleGalacticEffect(
             op.lane !== "reserve" &&
             !op.disabled &&
             inLocation &&
-            (!effect.targetFilter.detected || op.detected)
+            (!effect.targetFilter.detected || isGalacticOperativeDetectedForTargeting(op))
           );
         });
       const targetId: OperativeId | undefined =
@@ -3413,6 +3453,10 @@ export function applyActiveGalacticEventsForPhase(
   options?: GalacticEventSelectionMaps,
 ): GalacticStepResult {
   const phaseList = typeof phases === "string" ? [phases] : phases;
+  const stagePrefix = `${state.turn}:${state.playerTurnOrdinal}:${state.stage}:`;
+  const firedSet = new Set(
+    (state.galacticEvents.firedEventKeysThisStage ?? []).filter((k) => k.startsWith(stagePrefix)),
+  );
   let current = state;
   const beats: PresentationBeat[] = [];
 
@@ -3424,10 +3468,22 @@ export function applyActiveGalacticEventsForPhase(
     if (!doesEventTargetPhaseMatch(def.targetPhase, phaseList)) {
       continue;
     }
+    const eventKey = makeGalacticStageEventKey(current, def.id);
+    if (firedSet.has(eventKey)) {
+      continue;
+    }
 
     const scope = buildEventChoiceScope(def.id, options);
     const exec = executeGalacticEventEffects(current, def, scope);
     current = exec.state;
+    firedSet.add(eventKey);
+    current = {
+      ...current,
+      galacticEvents: {
+        ...current.galacticEvents,
+        firedEventKeysThisStage: [...firedSet],
+      },
+    };
 
     const beatRes = appendPresentationBeat(current, {
       kind: "galactic.event_effects_applied",

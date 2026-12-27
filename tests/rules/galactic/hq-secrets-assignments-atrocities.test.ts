@@ -4369,4 +4369,131 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(freedSelected.operatives["op_ins_p2"]?.detected, true);
     assert.equal(freedSelected.operatives["op_ins_p1"]?.lane, "prisoner");
   });
+
+  it("propagates mission-group detection to co-located mission_stack operatives and treats military_stack as detected for targeting", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+    });
+
+    // 1. Mission-group detection propagates to friendly co-located mission_stack operatives
+    const detectGroupSecret = {
+      id: "sec_detect_group",
+      name: "Sensor Sweep",
+      secretType: "trap" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "detect_operatives" as const, scope: "mission_group" as const }],
+    };
+    const contagionState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_a: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_a",
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "mission_stack" as const,
+          detected: false,
+        },
+        op_ins_b: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_b",
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "mission_stack" as const,
+          detected: false,
+        },
+      },
+    };
+    const afterContagion = executePlanetarySecretEffects(contagionState, detectGroupSecret, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+      missionGroupOperativeIds: ["op_ins_a"],
+    }).state;
+    assert.equal(afterContagion.operatives["op_ins_a"]?.detected, true);
+    assert.equal(afterContagion.operatives["op_ins_b"]?.detected, true);
+
+    // military_stack operative in missionGroupOperativeIds does NOT spread detection to mission_stack
+    const milNoContagionState = {
+      ...contagionState,
+      operatives: {
+        ...contagionState.operatives,
+        op_ins_mil: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_mil",
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "military_stack" as const,
+          detected: false,
+        },
+      },
+    };
+    const afterMilGroup = executePlanetarySecretEffects(milNoContagionState, detectGroupSecret, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+      missionGroupOperativeIds: ["op_ins_mil"],
+    }).state;
+    assert.equal(afterMilGroup.operatives["op_ins_mil"]?.detected, false);
+    assert.equal(afterMilGroup.operatives["op_ins_a"]?.detected, false);
+    assert.equal(afterMilGroup.operatives["op_ins_b"]?.detected, false);
+
+    // 2. military_stack operative with detected: false is treated as detected for targeting and conditions
+    const milTargetState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_heg_1: {
+          ...base.operatives["op_heg_1"]!,
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "military_stack" as const,
+          detected: false,
+          disabled: false,
+        },
+      },
+      planets: {
+        ...base.planets,
+        p_05: { ...base.planets["p_05"]!, popularSurgeEnvironId: null },
+      },
+    };
+    const milDetectCondEvent = {
+      id: "ge_mil_detect_cond",
+      name: "Exposed Officer",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: { kind: "detected_enemy_operative_present" as const, scope: "environ" as const },
+          then: [
+            { kind: "record_popular_surge" as const },
+            {
+              kind: "disable_enemy_operative" as const,
+              targetFilter: { detected: true, samePlanet: false },
+              duration: "phase" as const,
+              soleCombatantRule: "victor_choice_capture_or_kill" as const,
+            },
+          ],
+        },
+      ],
+    };
+    const afterMilTarget = executeGalacticEventEffects(milTargetState, milDetectCondEvent, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+      designatedTargetOperativeId: "op_heg_1",
+    }).state;
+    assert.equal(afterMilTarget.planets["p_05"]?.popularSurgeEnvironId, "env_p_05");
+    assert.equal(afterMilTarget.operatives["op_heg_1"]?.disabled, true);
+    assert.equal(afterMilTarget.operatives["op_heg_1"]?.disabledUntilPhaseEnd, true);
+  });
 });

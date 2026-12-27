@@ -270,6 +270,7 @@ export interface GalacticEventDeckState {
   readonly activeEvents: readonly ActiveGalacticEventRecord[];
   readonly resolvedEventIds: readonly EntityId[];
   readonly activeEventModifiers?: readonly ActiveGalacticEventModifier[];
+  readonly firedEventKeysThisStage?: readonly string[];
 }
 
 export interface StrategicAssignmentState {
