@@ -17,6 +17,7 @@ import { lookupSearchCell } from "../../engine/rules/tables/search.js";
 import { computeInsurgentVp, evaluateInstantVictory, evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
 import { compileRuleset } from "../../engine/rules/compile.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
+import { ws3bDomainModule } from "../../engine/rules/missions/module.js";
 import {
   buildLegalActionSpace,
   determinize,
@@ -2404,5 +2405,140 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.ok(res.outcome !== null);
     assert.equal(res.outcome.winner, authOutcome.winner);
     assert.equal(res.outcome.finalVp.insurgent, 3);
+  });
+
+  it("5068694012 & 5068694017 + full audit: enumerates authoritative payloads for opcombat.resolveDisabled, opcombat.engage, opcombat.posture, search.*, and all Star System prompt kinds", () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const { host } = createStarSystemSession(campaign, "scn_flashpoint", "prompt-audit-seed");
+
+    // Place Hegemony forces so units & operatives are deployed on the board
+    const initView = host.getRoleView("hegemony");
+    const initObsV2 = host.getObservedStateV2("hegemony");
+    const rules: PublicRules = {
+      rulesHash: "prompt_audit_test",
+      ruleset: initView.catalog.ruleset,
+      catalog: initView.catalog,
+    };
+    const initReq = host.getWireDecisionRequest("hegemony");
+    if (initReq) {
+      const firstAction = buildLegalActionSpace(initObsV2, rules, {
+        kind: initReq.kind,
+        context: initReq.context,
+      }).enumerate()[0];
+      assert.ok(firstAction !== undefined);
+      assert.equal(
+        host.submitSessionDecision("hegemony", {
+          decisionToken: initReq.decisionToken,
+          action: { kind: firstAction.type as typeof initReq.kind, payload: firstAction.data ?? {} },
+        }).ok,
+        true,
+      );
+    }
+
+    const roleView = host.getRoleView("hegemony");
+    const obsV2 = host.getObservedStateV2("hegemony");
+    const intentKernel = createIntentKernel();
+    const envWithHegOp = obsV2.planets
+      .flatMap((p) => p.environs)
+      .find((e) => e.operatives.some((o) => o.role === "hegemony"));
+    const firstEnv = envWithHegOp ?? obsV2.planets[0]!.environs[0]!;
+    const hegOpId = firstEnv.operatives.find((o) => o.role === "hegemony")?.id ?? "op_1";
+
+    // 1. 5068694012: opcombat.resolveDisabled MUST emit { choice: "capture" | "kill" } (NEVER outcome)
+    const resolveDisabledActions = buildLegalActionSpace(obsV2, rules, {
+      kind: "opcombat.resolveDisabled",
+      context: {},
+    }).enumerate();
+    assert.deepEqual(
+      resolveDisabledActions.map((a) => a.data),
+      [{ choice: "capture" }, { choice: "kill" }],
+    );
+
+    // 2. 5068694017: opcombat.engage with passAllowed: true includes { pass: true } and NEVER { engage: false }
+    const engageOptional = buildLegalActionSpace(obsV2, rules, {
+      kind: "opcombat.engage",
+      context: { passAllowed: true, allowedModes: ["firefight"], environId: firstEnv.id },
+    }).enumerate();
+    assert.equal(engageOptional.some((a) => a.data?.["pass"] === true), true);
+    assert.equal(engageOptional.some((a) => "engage" in (a.data ?? {})), false);
+
+    // 3. 5068694017: opcombat.engage with passAllowed: false OMITS { pass: true }
+    const engageMandatory = buildLegalActionSpace(obsV2, rules, {
+      kind: "opcombat.engage",
+      context: { passAllowed: false, allowedModes: ["hand_to_hand"], environId: firstEnv.id },
+    }).enumerate();
+    assert.equal(engageMandatory.some((a) => a.data?.["pass"] === true), false);
+    assert.equal(engageMandatory.length, 2);
+
+    // 4. Full prompt-kind matrix validated against IntentKernel AND ws3bDomainModule.intentValidators
+    const auditedPrompts: readonly {
+      readonly kind: import("../../engine/core/client.js").DecisionKind;
+      readonly context: Readonly<Record<string, unknown>>;
+    }[] = [
+      { kind: "opcombat.resolveDisabled", context: {} },
+      { kind: "opcombat.engage", context: { passAllowed: true, allowedModes: ["firefight", "hand_to_hand"], environId: firstEnv.id } },
+      { kind: "opcombat.engage", context: { passAllowed: false, allowedModes: ["firefight"], environId: firstEnv.id } },
+      { kind: "opcombat.posture", context: { breakOffPolicy: "normal", round: 1, environId: firstEnv.id } },
+      { kind: "opcombat.posture", context: { breakOffPolicy: "never", round: 1, environId: firstEnv.id } },
+      { kind: "opcombat.posture", context: { breakOffPolicy: "not_first_round", round: 1, environId: firstEnv.id } },
+      { kind: "opcombat.allocateWounds", context: { targetOperativeIds: [hegOpId], requiredWounds: 2 } },
+      { kind: "search.declare", context: { environId: firstEnv.id, remainingSearchTypes: ["operative", "military"] } },
+      { kind: "search.respond", context: { environId: firstEnv.id } },
+      { kind: "base.detect", context: {} },
+      { kind: "base.fire", context: {} },
+      { kind: "combat.declare", context: { environId: firstEnv.id } },
+      { kind: "combat.order", context: { eligibleEnvironIds: [firstEnv.id] } },
+      { kind: "combat.nameLeader", context: { environId: firstEnv.id } },
+      { kind: "missions.drawOrStop", context: { canStopEarly: true } },
+      { kind: "missions.drawOrStop", context: { canStopEarly: false } },
+      { kind: "missions.bankOrContinue", context: {} },
+      { kind: "missions.rearrange", context: {} },
+      { kind: "missions.assign", context: {} },
+      { kind: "missions.chooseEnviron", context: { eligibleEnvironIds: [firstEnv.id] } },
+      { kind: "missions.bonusOrder", context: { groupIds: ["grp_1"] } },
+      { kind: "missions.chooseTarget", context: { eligibleTargetIds: ["tgt_1"] } },
+      { kind: "event.chooseForce", context: {} },
+      { kind: "event.chooseOption", context: { options: ["opt_a", "opt_b"] } },
+      { kind: "rebellion.attack", context: { eligibleCombatEnvironIds: [firstEnv.id] } },
+      { kind: "rebellion.purchase", context: { environId: firstEnv.id, availableFp: 2 } },
+      { kind: "turn.replaceTransport", context: { eligibleOperativeIds: [hegOpId] } },
+      { kind: "custody.assignGuard", context: { prisonerId: "op_pris", eligibleGuardIds: [hegOpId] } },
+      { kind: "custody.reassignTransport", context: { transportId: "tr_1", eligibleOwnerIds: [hegOpId] } },
+      { kind: "reward.assign", context: { eligibleOperativeIds: [hegOpId] } },
+      { kind: "ops.prisoners", context: {} },
+      { kind: "ops.reorganize", context: { eligibleEnvironIds: [firstEnv.id] } },
+      { kind: "turn.heal", context: {} },
+      { kind: "item.respond", context: { triggerKey: "generic" } },
+      { kind: "camp.sweep", context: { eligibleEnvironIds: [] } },
+    ];
+
+    for (const p of auditedPrompts) {
+      const actions = buildLegalActionSpace(obsV2, rules, p).enumerate();
+      assert.ok(actions.length > 0, `Expected non-empty actions for ${p.kind}`);
+      const prompt = { promptId: "p_audit", role: "hegemony" as const, kind: p.kind, context: p.context };
+      const ws3bValidator = ws3bDomainModule.intentValidators?.[p.kind];
+      for (const action of actions) {
+        assert.equal(action.type, p.kind);
+        const gameAction = { kind: p.kind, payload: action.data ?? {} };
+        const kv = intentKernel.validateIntent(roleView.observed, prompt, gameAction, roleView.catalog);
+        assert.equal(
+          kv.valid,
+          true,
+          `IntentKernel rejected enumerated ${p.kind} payload ${JSON.stringify(action.data)}: ${kv.valid ? "ok" : kv.reason}`,
+        );
+        if (ws3bValidator !== undefined) {
+          const mv = ws3bValidator(roleView.observed, prompt, gameAction, roleView.catalog);
+          assert.equal(
+            mv.valid,
+            true,
+            `ws3bDomainModule rejected enumerated ${p.kind} payload ${JSON.stringify(action.data)}: ${mv.valid ? "ok" : mv.reason}`,
+          );
+        }
+      }
+    }
   });
 });

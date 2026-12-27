@@ -323,11 +323,51 @@ export function buildLegalActionSpace(
         const remaining = Array.isArray(ctx["remainingSearchTypes"])
           ? (ctx["remainingSearchTypes"] as readonly string[])
           : ["operative", "military"];
+        const consumed = new Set<string>(
+          Array.isArray(ctx["consumedSearcherIds"])
+            ? (ctx["consumedSearcherIds"] as readonly string[])
+            : [],
+        );
+        const env = envId !== undefined ? allEnvirons.find((e) => e.id === envId) : undefined;
+        const eligibleOps =
+          env !== undefined
+            ? env.operatives.filter(
+                (o) =>
+                  o.role === role &&
+                  (o.lane === "mission_stack" || o.lane === "military_stack") &&
+                  !o.disabledThisPhase &&
+                  !consumed.has(o.id),
+              )
+            : [];
+        const searcherIds = eligibleOps.map((o) => o.id);
+        const leaderId =
+          eligibleOps.find((o) => {
+            const c = rules.catalog.characters.find((x) => x.id === o.id);
+            return c !== undefined && c.leadership >= 1;
+          })?.id ?? null;
+
         for (const st of remaining) {
-          actions.push({
-            type: "search.declare",
-            data: { searchType: st, ...(envId !== undefined ? { environId: envId } : {}) },
-          });
+          if (st === "operative") {
+            if (searcherIds.length > 0) {
+              actions.push({
+                type: "search.declare",
+                data: {
+                  searchType: "operative",
+                  searcherIds,
+                  ...(envId !== undefined ? { environId: envId } : {}),
+                },
+              });
+            }
+          } else if (st === "military") {
+            actions.push({
+              type: "search.declare",
+              data: {
+                searchType: "military",
+                leaderId,
+                ...(envId !== undefined ? { environId: envId } : {}),
+              },
+            });
+          }
         }
         actions.push({
           type: "search.declare",
@@ -336,17 +376,34 @@ export function buildLegalActionSpace(
         return createLegalActionSpace(actions);
       }
 
+      case "hq.setupSelect": {
+        for (const env of allEnvirons) {
+          actions.push({ type: "hq.setupSelect", data: { environId: env.id } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
       case "hq.sweep": {
         if (role === "hegemony" && hqMode === "relocatable_extension") {
           for (const env of allEnvirons) {
+            const ownMilIds = env.military
+              .filter((m) => m.role === "hegemony" && m.kind === "revealed_unit")
+              .map((m) => (m.kind === "revealed_unit" ? m.unitId : ""));
+            const ownOpIds = env.operatives
+              .filter((o) => o.role === "hegemony" && o.lane !== "eliminated")
+              .map((o) => o.id);
             const hasOwnMilitary = env.military.some((m) => m.role === "hegemony");
-            const hasOwnOperative = env.operatives.some(
-              (o) => o.role === "hegemony" && o.lane !== "eliminated",
-            );
+            const hasOwnOperative = ownOpIds.length > 0;
             if (hasOwnMilitary || hasOwnOperative) {
+              const mode = hasOwnOperative ? "character" : "military";
+              const searcherIds = hasOwnOperative ? ownOpIds : ownMilIds;
               actions.push({
                 type: "hq.sweep",
-                data: { environId: env.id, mode: hasOwnOperative ? "character" : "military" },
+                data: {
+                  environId: env.id,
+                  mode,
+                  ...(searcherIds.length > 0 ? { searcherIds } : {}),
+                },
               });
             }
           }
@@ -453,6 +510,12 @@ export function buildLegalActionSpace(
 
       case "base.detect": {
         actions.push({ type: "base.detect", data: { attempt: true } });
+        if (
+          rules.ruleset.corrections.detectionDeclineMode ===
+          "optional_decline_clears_on_departure"
+        ) {
+          actions.push({ type: "base.detect", data: { attempt: false } });
+        }
         return createLegalActionSpace(actions);
       }
 
@@ -462,34 +525,262 @@ export function buildLegalActionSpace(
         return createLegalActionSpace(actions);
       }
 
+      case "combat.nameLeader": {
+        const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+        actions.push({ type: "combat.nameLeader", data: { leaderId: null } });
+        if (envId !== null) {
+          const env = allEnvirons.find((e) => e.id === envId);
+          if (env !== undefined) {
+            for (const op of env.operatives) {
+              if (
+                op.role === role &&
+                (op.lane === "mission_stack" || op.lane === "military_stack") &&
+                !op.disabledThisPhase
+              ) {
+                const c = rules.catalog.characters.find((x) => x.id === op.id);
+                if (c !== undefined && c.leadership >= 1) {
+                  actions.push({ type: "combat.nameLeader", data: { leaderId: op.id } });
+                }
+              }
+            }
+          }
+        }
+        return createLegalActionSpace(actions);
+      }
+
       case "search.respond": {
-        actions.push({ type: "search.respond", data: { engage: true } });
-        actions.push({ type: "search.respond", data: { engage: false } });
+        actions.push({ type: "search.respond", data: { declaredItemIds: [] } });
         return createLegalActionSpace(actions);
       }
 
       case "opcombat.engage": {
-        actions.push({
-          type: "opcombat.engage",
-          data: { engage: true, mode: "firefight", objective: "capture" },
-        });
-        actions.push({
-          type: "opcombat.engage",
-          data: { engage: true, mode: "firefight", objective: "kill" },
-        });
-        actions.push({ type: "opcombat.engage", data: { engage: false } });
+        const passAllowed = ctx["passAllowed"] === true;
+        const allowedModes = Array.isArray(ctx["allowedModes"])
+          ? (ctx["allowedModes"] as readonly string[])
+          : ["hand_to_hand", "firefight"];
+        if (passAllowed) {
+          actions.push({ type: "opcombat.engage", data: { pass: true } });
+        }
+        for (const mode of allowedModes) {
+          actions.push({
+            type: "opcombat.engage",
+            data: { mode, objective: "kill" },
+          });
+          actions.push({
+            type: "opcombat.engage",
+            data: { mode, objective: "capture" },
+          });
+        }
         return createLegalActionSpace(actions);
       }
 
       case "opcombat.posture": {
-        actions.push({ type: "opcombat.posture", data: { withdraw: false } });
-        actions.push({ type: "opcombat.posture", data: { withdraw: true } });
+        const breakPolicy =
+          typeof ctx["breakOffPolicy"] === "string" ? ctx["breakOffPolicy"] : "normal";
+        const round = typeof ctx["round"] === "number" ? ctx["round"] : 1;
+        const breakAllowed =
+          breakPolicy === "never" ? false : breakPolicy === "not_first_round" ? round > 1 : true;
+        actions.push({ type: "opcombat.posture", data: { breakOff: "none" } });
+        if (breakAllowed) {
+          actions.push({ type: "opcombat.posture", data: { breakOff: "inactive_only" } });
+          actions.push({ type: "opcombat.posture", data: { breakOff: "all" } });
+        }
         return createLegalActionSpace(actions);
       }
 
       case "opcombat.resolveDisabled": {
-        actions.push({ type: "opcombat.resolveDisabled", data: { outcome: "capture" } });
-        actions.push({ type: "opcombat.resolveDisabled", data: { outcome: "kill" } });
+        actions.push({ type: "opcombat.resolveDisabled", data: { choice: "capture" } });
+        actions.push({ type: "opcombat.resolveDisabled", data: { choice: "kill" } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "opcombat.allocateWounds": {
+        const targets = Array.isArray(ctx["targetOperativeIds"])
+          ? (ctx["targetOperativeIds"] as readonly string[])
+          : [];
+        const rawWounds = ctx["requiredWounds"];
+        const requiredWounds =
+          typeof rawWounds === "number" &&
+          Number.isSafeInteger(rawWounds) &&
+          rawWounds >= 0 &&
+          rawWounds <= 100
+            ? rawWounds
+            : 0;
+        if (targets.length > 0 && requiredWounds > 0) {
+          const evenMap: Record<string, number> = {};
+          for (const id of targets) evenMap[id] = 0;
+          for (let i = 0; i < requiredWounds; i += 1) {
+            const tid = targets[i % targets.length]!;
+            evenMap[tid] = (evenMap[tid] ?? 0) + 1;
+          }
+          actions.push({ type: "opcombat.allocateWounds", data: { allocations: evenMap } });
+          for (const tid of targets) {
+            actions.push({
+              type: "opcombat.allocateWounds",
+              data: { allocations: { [tid]: requiredWounds } },
+            });
+          }
+        } else {
+          actions.push({ type: "opcombat.allocateWounds", data: { allocations: {} } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "missions.drawOrStop": {
+        actions.push({ type: "missions.drawOrStop", data: { decision: "draw" } });
+        if (ctx["canStopEarly"] === true) {
+          actions.push({ type: "missions.drawOrStop", data: { decision: "stop" } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "missions.bankOrContinue": {
+        actions.push({ type: "missions.bankOrContinue", data: { decision: "bank" } });
+        actions.push({ type: "missions.bankOrContinue", data: { decision: "continue" } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "missions.rearrange": {
+        actions.push({
+          type: "missions.rearrange",
+          data: { possessionAssignments: {}, transportAssignments: {} },
+        });
+        return createLegalActionSpace(actions);
+      }
+
+      case "missions.assign": {
+        actions.push({ type: "missions.assign", data: { assignments: [] } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "missions.chooseEnviron": {
+        const eligibleEnvs = Array.isArray(ctx["eligibleEnvironIds"])
+          ? (ctx["eligibleEnvironIds"] as readonly string[])
+          : allEnvirons.map((e) => e.id);
+        for (const environId of eligibleEnvs) {
+          actions.push({ type: "missions.chooseEnviron", data: { environId } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "missions.bonusOrder": {
+        const groupIds = Array.isArray(ctx["groupIds"])
+          ? (ctx["groupIds"] as readonly string[])
+          : [];
+        actions.push({ type: "missions.bonusOrder", data: { groupIds: [...groupIds] } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "missions.chooseTarget": {
+        const eligibleTargets = Array.isArray(ctx["eligibleTargetIds"])
+          ? (ctx["eligibleTargetIds"] as readonly string[])
+          : [];
+        for (const targetId of eligibleTargets) {
+          actions.push({ type: "missions.chooseTarget", data: { targetId } });
+        }
+        if (actions.length === 0) {
+          actions.push({ type: "missions.chooseTarget", data: {} });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "event.chooseForce": {
+        actions.push({ type: "event.chooseForce", data: { force: "squad" } });
+        actions.push({ type: "event.chooseForce", data: { force: "operatives" } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "event.chooseOption": {
+        const rawOpts = Array.isArray(ctx["options"])
+          ? (ctx["options"] as readonly string[])
+          : ["default"];
+        for (const optionId of rawOpts) {
+          actions.push({ type: "event.chooseOption", data: { optionId } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "rebellion.attack": {
+        actions.push({ type: "rebellion.attack", data: { pass: true } });
+        const envIds = Array.isArray(ctx["eligibleCombatEnvironIds"])
+          ? (ctx["eligibleCombatEnvironIds"] as readonly string[])
+          : [];
+        for (const environId of envIds) {
+          actions.push({ type: "rebellion.attack", data: { environId, pass: false } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "rebellion.purchase": {
+        const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : undefined;
+        actions.push({
+          type: "rebellion.purchase",
+          data: { ...(envId !== undefined ? { environId: envId } : {}), unitTemplateIds: [] },
+        });
+        return createLegalActionSpace(actions);
+      }
+
+      case "turn.replaceTransport": {
+        actions.push({ type: "turn.replaceTransport", data: { operativeId: null } });
+        const ops = Array.isArray(ctx["eligibleOperativeIds"])
+          ? (ctx["eligibleOperativeIds"] as readonly string[])
+          : [];
+        for (const operativeId of ops) {
+          actions.push({ type: "turn.replaceTransport", data: { operativeId } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "custody.assignGuard": {
+        const prisonerId = typeof ctx["prisonerId"] === "string" ? ctx["prisonerId"] : undefined;
+        const eligibleGuardIds = Array.isArray(ctx["eligibleGuardIds"])
+          ? (ctx["eligibleGuardIds"] as readonly string[])
+          : [];
+        if (prisonerId !== undefined) {
+          for (const guardId of eligibleGuardIds) {
+            actions.push({ type: "custody.assignGuard", data: { prisonerId, guardId } });
+          }
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "custody.reassignTransport": {
+        const transportId = typeof ctx["transportId"] === "string" ? ctx["transportId"] : undefined;
+        const eligibleOwnerIds = Array.isArray(ctx["eligibleOwnerIds"])
+          ? (ctx["eligibleOwnerIds"] as readonly string[])
+          : [];
+        if (transportId !== undefined) {
+          actions.push({
+            type: "custody.reassignTransport",
+            data: { transportId, ownerOperativeId: null },
+          });
+          for (const ownerOperativeId of eligibleOwnerIds) {
+            actions.push({
+              type: "custody.reassignTransport",
+              data: { transportId, ownerOperativeId },
+            });
+          }
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "reward.assign": {
+        const eligibleOps = Array.isArray(ctx["eligibleOperativeIds"])
+          ? (ctx["eligibleOperativeIds"] as readonly string[])
+          : [];
+        for (const recipientOperativeId of eligibleOps) {
+          actions.push({ type: "reward.assign", data: { recipientOperativeId } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "ops.prisoners": {
+        actions.push({ type: "ops.prisoners", data: { assignments: [] } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "ops.reorganize": {
+        actions.push({ type: "ops.reorganize", data: {} });
         return createLegalActionSpace(actions);
       }
 
