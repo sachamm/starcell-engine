@@ -29,6 +29,22 @@ import { SCHEMA_IDS, validateAgainstSchema } from "./validate-schemas.js";
 
 export { filterActionCardLettersForTier, SCHEMA_IDS, validateAgainstSchema };
 
+export const SUPPORTED_SCHEMA_VERSIONS = ["0.1.0", "0.2.0"] as const;
+export type SupportedSchemaVersion = (typeof SUPPORTED_SCHEMA_VERSIONS)[number];
+
+/**
+ * Browser-safe validation for `assets/ui/theme-tokens.json` against `schemas/theme-tokens.schema.json`.
+ */
+export function validateThemeTokens(
+  data: unknown,
+): ValidationResult<Readonly<Record<string, string>>> {
+  const errors = validateAgainstSchema("themeTokens", data, "themeTokens");
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return { ok: true, value: data as Readonly<Record<string, string>> };
+}
+
 export interface ValidationSuccess<T> {
   readonly ok: true;
   readonly value: T;

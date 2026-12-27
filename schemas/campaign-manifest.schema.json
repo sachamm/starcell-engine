@@ -19,8 +19,8 @@
   "properties": {
     "schemaVersion": {
       "type": "string",
-      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
-      "description": "SemVer version of the Starcell campaign data contract."
+      "enum": ["0.1.0", "0.2.0"],
+      "description": "Supported Starcell campaign data contract version (0.1.0 or 0.2.0)."
     },
     "id": {
       "type": "string",

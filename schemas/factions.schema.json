@@ -55,6 +55,31 @@
             "primaryHex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
             "accentHex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" }
           }
+        },
+        "resourceCap": { "type": "integer", "minimum": 0 },
+        "assetRefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "crest": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
+            "banner": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
+            "themeTokens": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
+        },
+        "aiPersonalityPresets": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "iron_garrison",
+              "hunter_killer",
+              "political_technocrat",
+              "shadow_cell",
+              "mass_uprising",
+              "strike_vanguard"
+            ]
+          }
         }
       }
     }

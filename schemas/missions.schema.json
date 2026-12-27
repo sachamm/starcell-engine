@@ -80,6 +80,25 @@
           "minItems": 1,
           "uniqueItems": true,
           "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RulesetTier" }
+        },
+        "actionDrawMode": {
+          "type": "string",
+          "enum": ["environ_size", "bonus_only", "alternate_draw", "direct_check"]
+        },
+        "checkAttribute": {
+          "type": "string",
+          "enum": ["combat", "endurance", "intelligence", "leadership", "groundLeadership", "spaceLeadership", "diplomacy", "navigation", "evasion"]
+        },
+        "triggersRebellionOnAbort": { "type": "boolean" },
+        "triggersRebellionOnAttempt": { "type": "boolean" },
+        "disturbsPrisoner": { "type": "boolean" },
+        "repeatableOnPlanet": { "type": "boolean" },
+        "assetRefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "icon": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
         }
       }
     }

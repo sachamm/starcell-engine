@@ -88,6 +88,13 @@
           }
         },
         "capabilities": { "$ref": "#/$defs/RulesCapabilities" },
+        "variantProfile": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/VariantProfile" },
+        "hqMode": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/HqMode" },
+        "hqConcealmentModifier": { "type": "integer", "minimum": 0 },
+        "hqRelocationCooldownPlayerTurns": { "type": "integer", "minimum": 1 },
+        "hqRelocationInterruptionCooldownPlayerTurns": { "type": "integer", "minimum": 1 },
+        "allowStationaryOrbitalInterception": { "type": "boolean" },
+        "purchaseDeploymentMode": { "type": "string", "enum": ["tier_source_specific", "surface_only"] },
         "tableOverrides": {
           "type": "object",
           "additionalProperties": {
@@ -359,6 +366,177 @@
             "insurgent": { "$ref": "#/$defs/InstantVictoryPredicate" },
             "hegemony": { "$ref": "#/$defs/InstantVictoryPredicate" }
           }
+        },
+        "activeProvinceIds": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "expectedTurnBand": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "victoryConditionAst": { "$ref": "#/$defs/VictoryConditionAST" },
+        "assetRefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "scenarioMap": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
+            "briefingArt": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
+        }
+      }
+    },
+    "PlanetClassWeights": {
+      "type": "object",
+      "required": ["centralSeat", "firstProvinceCapital", "otherCapital", "starFaringHomeworld", "standardPlanet"],
+      "additionalProperties": false,
+      "properties": {
+        "centralSeat": { "type": "integer" },
+        "firstProvinceCapital": { "type": "integer" },
+        "otherCapital": { "type": "integer" },
+        "starFaringHomeworld": { "type": "integer" },
+        "standardPlanet": { "type": "integer" }
+      }
+    },
+    "ScoringMetric": {
+      "type": "string",
+      "enum": [
+        "controlled_planets_weighted",
+        "political_loyalty_delta",
+        "operatives_eliminated",
+        "operatives_captured",
+        "intel_mission_vp_capped",
+        "named_planet_subset_controlled",
+        "hq_revealed_status",
+        "rebellions_active"
+      ]
+    },
+    "SubjectSelector": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "all_planets" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "planetIds"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "named_planet_ids" },
+            "planetIds": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "role"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "all_role_operatives" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "role"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "role" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" }
+          }
+        }
+      ]
+    },
+    "VictoryConditionAST": {
+      "type": "object",
+      "required": ["instantPredicates", "terminalPrecedence"],
+      "additionalProperties": false,
+      "properties": {
+        "instantPredicates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "winner", "evaluationWindow", "condition"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+              "winner": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+              "evaluationWindow": {
+                "type": "string",
+                "enum": ["immediate", "end_of_hegemony_player_turn", "end_of_game_turn"]
+              },
+              "condition": { "$ref": "#/$defs/InstantVictoryPredicate" }
+            }
+          }
+        },
+        "runningTerritorialSchedule": {
+          "type": "object",
+          "required": ["id", "role", "evaluationWindow", "threshold", "weights"],
+          "additionalProperties": false,
+          "properties": {
+            "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+            "evaluationWindow": {
+              "type": "string",
+              "enum": ["end_of_hegemony_player_turn", "end_of_game_turn"]
+            },
+            "threshold": { "type": "integer", "minimum": 1 },
+            "weights": { "$ref": "#/$defs/PlanetClassWeights" }
+          }
+        },
+        "endOfGameScoring": {
+          "type": "object",
+          "required": ["id", "turnDeadline", "evaluationWindow", "tieBreaker", "schedules"],
+          "additionalProperties": false,
+          "properties": {
+            "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+            "turnDeadline": { "type": "integer", "minimum": 1 },
+            "evaluationWindow": { "const": "end_of_game_turn" },
+            "deadlineScoreThreshold": {
+              "type": "object",
+              "required": ["role", "minScore"],
+              "additionalProperties": false,
+              "properties": {
+                "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+                "minScore": { "type": "integer" }
+              }
+            },
+            "tieBreaker": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+            "schedules": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["scoringRole", "metric", "subject", "weight"],
+                "additionalProperties": false,
+                "properties": {
+                  "scoringRole": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+                  "metric": { "$ref": "#/$defs/ScoringMetric" },
+                  "subject": { "$ref": "#/$defs/SubjectSelector" },
+                  "weight": { "type": "integer" },
+                  "planetClassWeights": { "$ref": "#/$defs/PlanetClassWeights" },
+                  "cap": { "type": "integer", "minimum": 0 }
+                }
+              }
+            }
+          }
+        },
+        "terminalPrecedence": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
         }
       }
     }

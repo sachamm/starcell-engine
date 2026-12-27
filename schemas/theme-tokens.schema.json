@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/theme-tokens.schema.json",
+  "title": "Starcell Campaign Theme Tokens",
+  "description": "Strict allowlist of --sc-* CSS custom properties with safe 6-digit hex colors only (forbidding retired #D64045 and CSS injection).",
+  "type": "object",
+  "additionalProperties": false,
+  "minProperties": 1,
+  "properties": {
+    "--sc-surface-canvas": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-surface-shell": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-surface-panel": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-surface-briefing-fill": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-surface-counter-fill": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-text-primary": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-text-counter": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-text-secondary": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-insurgent-stroke": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-insurgent-highlight": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-insurgent-badge-fill": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-hegemony-stroke": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-hegemony-badge-fill": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-accent-authority": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-route-jump": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-hazard-badge-fill": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-hazard-stroke": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-status-unrest": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-status-rebellion": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-status-alert": { "$ref": "#/$defs/SafeHexColor" },
+    "--sc-status-ready": { "$ref": "#/$defs/SafeHexColor" }
+  },
+  "$defs": {
+    "SafeHexColor": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$",
+      "not": {
+        "pattern": "^#[Dd]64045$"
+      },
+      "description": "Strict 6-digit hex color; retired #D64045 is forbidden."
+    }
+  }
+}
