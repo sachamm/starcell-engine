@@ -11,7 +11,7 @@
 import type { ActionPayload } from "../../core/actions.js";
 import type { PlanetClassWeightsDef, ScenarioDef, VictoryScheduleDef } from "../../core/campaign.js";
 import type { PublicCatalog } from "../../core/catalog.js";
-import type { HqMode, RulesetConfig, RulesTier } from "../../core/config.js";
+import type { HqMode, RuleTableMap, RulesetConfig, RulesTier } from "../../core/config.js";
 import type { DecisionKind } from "../../core/decisions.js";
 import type { EnvironId, OperativeId, PlanetId, Role, UnitId, UnitTemplateId } from "../../core/ids.js";
 import type {
@@ -166,6 +166,8 @@ export interface RulesState {
   >;
   readonly galacticVpThreshold?: number;
   readonly galacticPlanetClassWeights?: PlanetClassWeightsDef;
+  readonly tableOverrides?: Partial<RuleTableMap>;
+  readonly persistInspectedMobileVisibility?: boolean;
   readonly planetOrder: readonly PlanetId[];
   readonly planets: Readonly<Record<PlanetId, RulesPlanetState>>;
   readonly environs: Readonly<Record<EnvironId, RulesEnvironState>>;

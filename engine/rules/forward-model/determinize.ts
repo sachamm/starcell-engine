@@ -412,6 +412,12 @@ export function determinize(
       ? { operativeIntelligenceById }
       : {}),
     ...(Object.keys(operativeStatsById).length > 0 ? { operativeStatsById } : {}),
+    ...(rules.ruleset.tableOverrides !== undefined
+      ? { tableOverrides: deepCloneJson(rules.ruleset.tableOverrides) }
+      : {}),
+    ...(rules.ruleset.variantFlags.persistInspectedMobileVisibility === true
+      ? { persistInspectedMobileVisibility: true }
+      : {}),
     planetOrder,
     planets,
     environs,

@@ -377,16 +377,87 @@ export function adaptV1Agent(
 }
 
 function toMinimalCompatObserved(obs: ObservedStateV2): import("../../core/projection/types.js").ObservedState {
+  const planets: import("../../core/projection/types.js").ObservedPlanet[] = obs.planets.map(
+    (p) => ({
+      id: p.id,
+      controlState: p.controlState as import("../../core/ids.js").PlanetControlState,
+      actualController: p.actualController as import("../../core/ids.js").ActualController,
+      loyalty: p.loyalty as import("../../core/ids.js").LoyaltyLevel | null,
+      coupMarker: p.coupMarker,
+      pdbLevel: p.pdbLevel as import("../../core/ids.js").PdbLevel,
+      pdbStatus: p.pdbStatus as import("../../core/ids.js").PdbStatus,
+      popularSurgeEnvironId: p.popularSurgeEnvironId,
+      environs: p.environs.map((e) => ({
+        id: e.id,
+        planetId: e.planetId,
+        military: e.military.map((m) =>
+          m.kind === "revealed_unit"
+            ? {
+                kind: "revealed_unit" as const,
+                unitId: m.unitId,
+                templateId: m.templateId,
+                role: m.role,
+                environCombat: m.environCombat,
+                mobile: m.mobile,
+              }
+            : {
+                kind: "concealed_stack" as const,
+                role: m.role,
+                environId: m.environId,
+                count: m.count,
+              },
+        ),
+        operatives: deepCloneJson(e.operatives),
+        missionGroups: deepCloneJson(e.missionGroups),
+        hasInsurgentCamp: e.hasInsurgentCamp,
+        reactionStatus: e.reactionStatus,
+      })),
+    }),
+  );
+
+  const knownSecretBaseLocationId =
+    obs.hq.mode === "disabled"
+      ? null
+      : obs.hq.role === "insurgent"
+        ? obs.hq.locationEnvironId
+        : obs.hq.mode === "fixed_baseline"
+          ? obs.hq.disclosedLocationEnvironId
+          : null;
+  const secretBaseRevealed =
+    obs.hq.mode === "disabled"
+      ? false
+      : obs.hq.role === "insurgent"
+        ? obs.hq.hqRevealed
+        : obs.hq.mode === "fixed_baseline"
+          ? obs.hq.disclosedLocationEnvironId !== null
+          : false;
+
   return {
     viewerRole: obs.viewerRole,
     campaignId: obs.campaignId,
     scenarioId: obs.scenarioId,
-    revision: 0,
+    revision: obs.obsSeq,
+    viewRevision: obs.obsSeq,
     turn: obs.turn,
     phase: obs.phase,
     pendingDecisions: [],
-    knownSecretBaseLocationId: null,
-    secretBaseRevealed: false,
-    actionCount: 0,
+    knownSecretBaseLocationId,
+    secretBaseRevealed,
+    actionCount: obs.obsSeq,
+    turnContext: {
+      turn: obs.turn,
+      turnLimit: obs.turnLimit,
+      activeTurnRole: obs.activeTurnRole,
+      phase: obs.phase,
+      intelObjective: {
+        insurgent: obs.intelObjective.insurgent,
+        hegemony: obs.intelObjective.hegemony,
+      },
+    },
+    planets,
+    ...(obs.deckSummary !== null ? { deckSummary: deepCloneJson(obs.deckSummary) } : {}),
+    ...(obs.terminalOutcome !== null
+      ? { terminalOutcome: deepCloneJson(obs.terminalOutcome) }
+      : {}),
   };
 }

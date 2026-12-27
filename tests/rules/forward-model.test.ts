@@ -17,6 +17,8 @@ import { lookupSearchCell } from "../../engine/rules/tables/search.js";
 import { computeInsurgentVp, evaluateInstantVictory, evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
 import { compileRuleset } from "../../engine/rules/compile.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
+import { handleHqInitiateRelocation } from "../../engine/rules/hq/decisions.js";
+import { createInitialHqState } from "../../engine/rules/hq/relocatable.js";
 import { ws3bDomainModule } from "../../engine/rules/missions/module.js";
 import {
   buildLegalActionSpace,
@@ -3103,5 +3105,410 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(evt.data["defenderLossPoints"], 3);
     assert.equal(res.state.units["u_heg_str3"], undefined, "Hegemony strength-3 unit must be eliminated by 1/3 on 2-1");
     assert.ok(res.state.units["u_ins_str3"] !== undefined, "Insurgent strength-3 unit must survive 1 loss point");
+  });
+
+  it("5068849371: resolves operative-only foot movement (moves operative, consumes movement, clears detected)", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_runner",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: true,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+            {
+              id: "env_1_b",
+              planetId: "planet_1",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("op-foot-move-seed", 1, 1));
+    const res = step(
+      sim,
+      {
+        type: "ops.move",
+        data: {
+          mode: "foot",
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_1_b",
+          passengerIds: ["op_runner"],
+        },
+      },
+      new RngChanceSource(deriveDecisionRng("op-foot-move-seed", 2, 1)),
+    );
+
+    assert.equal(res.state.environs["env_1_a"]!.operatives.length, 0);
+    assert.equal(res.state.environs["env_1_b"]!.operatives.length, 1);
+    const movedOp = res.state.environs["env_1_b"]!.operatives[0]!;
+    assert.equal(movedOp.id, "op_runner");
+    assert.equal(movedOp.environId, "env_1_b");
+    assert.equal(movedOp.actedThisTurn, true);
+    assert.equal(movedOp.detected, false, "Surface/foot movement must clear detected");
+    assert.equal(res.events.some((e) => e.kind === "operative.moved"), true);
+
+    // Attempting to move the same operative again in the same segment must be rejected/no-op
+    const resAgain = step(
+      res.state,
+      {
+        type: "ops.move",
+        data: {
+          mode: "foot",
+          originEnvironId: "env_1_b",
+          destinationEnvironId: "env_1_a",
+          passengerIds: ["op_runner"],
+        },
+      },
+      new RngChanceSource(deriveDecisionRng("op-foot-move-seed", 3, 1)),
+    );
+    assert.equal(resAgain.state.environs["env_1_b"]!.operatives.length, 1);
+    assert.equal(resAgain.state.environs["env_1_a"]!.operatives.length, 0);
+  });
+
+  it("5068849376: preserves configured tableOverrides in rollout military combat", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      ruleset: {
+        ...baseRules.ruleset,
+        tableOverrides: {
+          militaryCrt: {
+            "1-1:1": "0/9",
+          },
+        },
+      },
+    };
+
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "military_combat",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "neither",
+          loyalty: 0,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_ins_str3",
+                  templateId: "tpl_ins_heavy",
+                  role: "insurgent",
+                  environCombat: 3,
+                  mobile: true,
+                },
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_heg_str3",
+                  templateId: "tpl_heg_heavy",
+                  role: "hegemony",
+                  environCombat: 3,
+                  mobile: true,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("override-crt-seed", 1, 1));
+    // Equal strength 3 vs 3 on die 1 (index 0): default 1-1:1 is "4/0", override is "0/9"!
+    const res = step(
+      sim,
+      { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
+      EnumeratingChanceSource.withFixedChoices([0]),
+    );
+    const evt = res.events.find((e) => e.kind === "combat.resolved");
+    assert.ok(evt !== undefined);
+    assert.equal(evt.data["attackerLossPoints"], 0);
+    assert.equal(evt.data["defenderLossPoints"], 9);
+    assert.ok(res.state.units["u_ins_str3"] !== undefined);
+    assert.equal(res.state.units["u_heg_str3"], undefined);
+  });
+
+  it("5068849381: includes transportId and pilotId on hq.initiateRelocation actions accepted by handleHqInitiateRelocation()", () => {
+    const baseRules = makeRules("province", "relocatable_extension");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        characters: [
+          {
+            id: "op_pilot",
+            name: "Pilot",
+            role: "insurgent",
+            combat: 2,
+            endurance: 3,
+            intelligence: 2,
+            navigation: 2,
+            leadership: 1,
+          },
+        ] as never,
+      },
+    };
+    const baseObs = makeObservedFixture("province", "relocatable_extension", "insurgent", 2);
+    const envOrigin = baseObs.planets[0]!.environs[0]!;
+    const envDest = baseObs.planets[1]!.environs[0]!;
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "hq_transit_init",
+      activeTurnRole: "insurgent",
+      hq: {
+        mode: "relocatable_extension",
+        role: "insurgent",
+        destroyed: false,
+        locationEnvironId: envOrigin.id,
+        locationPlanetId: envOrigin.planetId,
+        hqRevealed: false,
+        inTransitDestinationPlanetId: null,
+        cooldownRemainingPlayerTurns: 0,
+        privateBalance: 6,
+      },
+      planets: baseObs.planets.map((p, idx) =>
+        idx === 0
+          ? {
+              ...p,
+              environs: [
+                {
+                  ...envOrigin,
+                  operatives: [
+                    {
+                      id: "op_pilot",
+                      role: "insurgent",
+                      environId: envOrigin.id,
+                      lane: "mission_stack",
+                      wounds: 0,
+                      detected: false,
+                      actedThisTurn: false,
+                      disabledThisPhase: false,
+                      ownedPossessionIds: [],
+                      possessionCount: 0,
+                      transportId: "tr_courier",
+                      guardedById: null,
+                    },
+                  ],
+                },
+              ],
+            }
+          : {
+              ...p,
+              environs: [{ ...envDest, military: [] }],
+            },
+      ),
+    };
+
+    const actions = buildLegalActionSpace(obs, rules, {
+      kind: "hq.initiateRelocation",
+      context: {},
+    }).enumerate();
+    const relocAction = actions.find((a) => a.type === "hq.initiateRelocation" && a.data?.["pass"] !== true);
+    assert.ok(relocAction !== undefined, "Expected non-pass hq.initiateRelocation action");
+    assert.equal(relocAction.data?.["transportId"], "tr_courier");
+    assert.equal(relocAction.data?.["pilotId"], "op_pilot");
+    assert.equal(relocAction.data?.["destinationEnvironId"], envDest.id);
+
+    const hqState = {
+      ...createInitialHqState({
+        tier: "province",
+        mode: "relocatable_extension",
+        startingPrivateBalance: 6,
+      }),
+      locationEnvironId: envOrigin.id,
+      locationPlanetId: envOrigin.planetId,
+    };
+    const res = handleHqInitiateRelocation(
+      hqState,
+      {
+        destinationEnvironId: relocAction.data!["destinationEnvironId"] as string,
+        transportId: relocAction.data!["transportId"] as string,
+        pilotId: relocAction.data!["pilotId"] as string,
+      },
+      {
+        sites: [
+          {
+            environId: envOrigin.id,
+            planetId: envOrigin.planetId,
+            systemId: "sys_1",
+            hqForbiddenSystem: false,
+            isPopulationHomeworld: false,
+            hasActiveSecret: false,
+            isHqEligible: true,
+            occupiedByHegemonyMilitary: false,
+            previouslySwept: false,
+            hidingCapacity: 2,
+            searchModifier: 0,
+          },
+          {
+            environId: envDest.id,
+            planetId: envDest.planetId,
+            systemId: "sys_1",
+            hqForbiddenSystem: false,
+            isPopulationHomeworld: false,
+            hasActiveSecret: false,
+            isHqEligible: true,
+            occupiedByHegemonyMilitary: false,
+            previouslySwept: false,
+            hidingCapacity: 2,
+            searchModifier: 0,
+          },
+        ],
+        transports: [
+          {
+            transportId: "tr_courier",
+            pilotId: "op_pilot",
+            pilotNavigation: 2,
+            pilotOwnsTransport: true,
+            transportDamaged: false,
+          },
+        ],
+        currentTurn: 1,
+        currentPlayerTurnOrdinal: 1,
+        isStartOfInsurgentCharacterMovement: true,
+      },
+      false,
+    );
+    assert.equal(res.ok, true, `Expected handleHqInitiateRelocation acceptance, got ${JSON.stringify(res)}`);
+  });
+
+  it("5068849386: expires temporary military combat disclosure on surviving concealed units (rotating concealedHandle)", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        units: [
+          {
+            id: "tpl_heg_heavy",
+            name: "Heg Heavy",
+            role: "hegemony",
+            environCombat: 3,
+            mobile: true,
+            hiddenStrength: true,
+            forcePointCost: 3,
+            availableTiers: ["star_system"],
+          },
+        ] as never,
+      },
+    };
+
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "military_combat",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "neither",
+          loyalty: 0,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_ins_str3",
+                  templateId: "tpl_ins_heavy",
+                  role: "insurgent",
+                  environCombat: 3,
+                  mobile: true,
+                },
+                {
+                  kind: "concealed_stack",
+                  role: "hegemony",
+                  environId: "env_1_a",
+                  count: 1,
+                  handle: "c_initial_1",
+                  firstObservedSeq: 0,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(
+      obs,
+      rules,
+      { concealedUnits: { "env_1_a::hegemony": ["tpl_heg_heavy"] } },
+      deriveDecisionRng("reconceal-combat-seed", 1, 1),
+    );
+    // Equal strength 3 vs 3 on die 3 (index 2): 1-1:3 is "2/1" -> neither strength-3 unit is eliminated!
+    const res = step(
+      sim,
+      { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
+      EnumeratingChanceSource.withFixedChoices([2]),
+    );
+
+    const postObs = projectSimStateForSide(res.state, "insurgent");
+    const hegMil = postObs.planets[0]!.environs[0]!.military.filter((m) => m.role === "hegemony");
+    assert.equal(hegMil.length, 1);
+    assert.equal(hegMil[0]!.kind, "concealed_stack", "Surviving concealed defender must reconceal after combat");
+    if (hegMil[0]!.kind === "concealed_stack") {
+      assert.notEqual(hegMil[0]!.handle, "c_initial_1", "Reconcealed stack handle must rotate");
+    }
   });
 });

@@ -358,4 +358,178 @@ describe("Phase 3.0 PlayerAgentV2, Keyed AgentRng, adaptV1Agent & Deterministic 
     assert.deepEqual(nextRest.action, nextCont.action);
     assert.deepEqual(restored.snapshot(), continuous.snapshot());
   });
+
+  it("5068849390: adaptV1Agent preserves public board (planets, deckSummary, turnContext) when adapting V2 observations without legacyObserved", async () => {
+    let seenPlanets = 0;
+    let seenDeckDrawCount = -1;
+    let seenActiveRole: string | undefined;
+
+    const boardInspectingPhase0Agent = {
+      id: "board-inspector",
+      role: "insurgent" as const,
+      chooseAction(
+        obs: import("../../engine/core/projection/types.js").ObservedState,
+        legal: readonly import("../../engine/core/actions.js").ActionPayload[],
+      ) {
+        seenPlanets = obs.planets?.length ?? 0;
+        seenDeckDrawCount = obs.deckSummary?.drawPileCount ?? -1;
+        seenActiveRole = obs.turnContext?.activeTurnRole;
+        // Pick action targeting the planet with concealed enemy presence
+        const targetPlanet = obs.planets?.find((p) =>
+          p.environs.some((e) => e.military.some((m) => m.kind === "concealed_stack" && m.role === "hegemony")),
+        );
+        if (targetPlanet !== undefined) {
+          const match = legal.find((a) => a.data?.["targetPlanetId"] === targetPlanet.id);
+          if (match !== undefined) return match;
+        }
+        return legal[legal.length - 1]!;
+      },
+    };
+
+    const obsV2: ObservedStateV2 = {
+      ...makeBaseObserved(3),
+      deckSummary: {
+        drawPileCount: 12,
+        discardPileCount: 4,
+        resolvingCount: 0,
+        reservedBonusCount: 1,
+      },
+      planets: [
+        {
+          id: "planet_alpha",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_alpha_1",
+              planetId: "planet_alpha",
+              military: [
+                {
+                  kind: "concealed_stack",
+                  role: "hegemony",
+                  environId: "env_alpha_1",
+                  count: 2,
+                  handle: "h_1",
+                  firstObservedSeq: 1,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const legal = createLegalActionSpace([
+      { type: "ops.move", data: { targetPlanetId: "planet_alpha" } },
+      { type: "advance_phase", data: { fromPhase: "movement" } },
+    ]);
+
+    const wrapped = adaptV1Agent(boardInspectingPhase0Agent, { stateless: true });
+    const rules = makePublicRules();
+    const profile: AiProfileConfig = {
+      difficulty: "standard",
+      budget: DEFAULT_WORK_BUDGETS.standard,
+    };
+    wrapped.init(
+      rules,
+      {
+        role: "insurgent",
+        campaignId: "camp_test",
+        scenarioId: "scen_test",
+        initialObserved: obsV2,
+      },
+      profile,
+    );
+
+    // Pure V2 path (NO legacyObserved)
+    const pureV2Res = await wrapped.decide(
+      {
+        promptOrdinal: 1,
+        kind: "ops.move",
+        deadlinePhase: "movement",
+        context: {},
+        legalActions: legal,
+        observed: obsV2,
+      },
+      createDecisionContext("board-compat-seed", 3, 1, profile.budget),
+    );
+
+    assert.equal(seenPlanets, 1);
+    assert.equal(seenDeckDrawCount, 12);
+    assert.equal(seenActiveRole, "insurgent");
+    assert.equal(pureV2Res.action.data?.["targetPlanetId"], "planet_alpha");
+
+    // Legacy path (WITH explicit legacyObserved) must select the exact same action
+    const legacyObserved: import("../../engine/core/projection/types.js").ObservedState = {
+      viewerRole: "insurgent",
+      campaignId: "camp_test",
+      scenarioId: "scen_test",
+      revision: 3,
+      turn: 1,
+      phase: "movement",
+      pendingDecisions: [],
+      knownSecretBaseLocationId: null,
+      secretBaseRevealed: false,
+      actionCount: 3,
+      turnContext: {
+        turn: 1,
+        turnLimit: 10,
+        activeTurnRole: "insurgent",
+        phase: "movement",
+        intelObjective: { insurgent: false, hegemony: false },
+      },
+      deckSummary: {
+        drawPileCount: 12,
+        discardPileCount: 4,
+        resolvingCount: 0,
+        reservedBonusCount: 1,
+      },
+      planets: [
+        {
+          id: "planet_alpha",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_alpha_1",
+              planetId: "planet_alpha",
+              military: [{ kind: "concealed_stack", role: "hegemony", environId: "env_alpha_1", count: 2 }],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const legacyRes = await wrapped.decide(
+      {
+        promptOrdinal: 2,
+        kind: "ops.move",
+        deadlinePhase: "movement",
+        context: {},
+        legalActions: legal,
+        observed: obsV2,
+        legacyObserved,
+      },
+      createDecisionContext("board-compat-seed", 3, 2, profile.budget),
+    );
+    assert.deepEqual(pureV2Res.action, legacyRes.action);
+  });
 });

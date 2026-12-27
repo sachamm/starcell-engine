@@ -77,6 +77,61 @@ export function createLegalActionSpace(actions: readonly ActionPayload[]): Legal
   };
 }
 
+function enumerateEligibleHqTransports(
+  obs: ObservedStateV2,
+  rules: PublicRules,
+  promptContext?: Readonly<Record<string, unknown>>,
+): readonly { readonly transportId: string; readonly pilotId: string }[] {
+  const pairs: { readonly transportId: string; readonly pilotId: string }[] = [];
+  const seen = new Set<string>();
+
+  if (Array.isArray(promptContext?.["transports"])) {
+    for (const raw of promptContext["transports"]) {
+      const rec = raw as Record<string, unknown>;
+      if (
+        typeof rec?.["transportId"] === "string" &&
+        typeof rec?.["pilotId"] === "string" &&
+        rec["transportDamaged"] !== true &&
+        rec["pilotOwnsTransport"] !== false &&
+        (typeof rec["pilotNavigation"] !== "number" || rec["pilotNavigation"] >= 1)
+      ) {
+        const key = `${rec["transportId"]}::${rec["pilotId"]}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          pairs.push({ transportId: rec["transportId"], pilotId: rec["pilotId"] });
+        }
+      }
+    }
+    if (pairs.length > 0) return pairs;
+  }
+
+  for (const planet of obs.planets) {
+    for (const env of planet.environs) {
+      for (const op of env.operatives) {
+        if (
+          op.role !== "insurgent" ||
+          op.transportId === null ||
+          op.disabledThisPhase ||
+          op.actedThisTurn ||
+          (op.lane !== "mission_stack" && op.lane !== "military_stack")
+        ) {
+          continue;
+        }
+        const ch = rules.catalog.characters.find((c) => c.id === op.id);
+        if (ch !== undefined && ch.navigation < 1) {
+          continue;
+        }
+        const key = `${op.transportId}::${op.id}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          pairs.push({ transportId: op.transportId, pilotId: op.id });
+        }
+      }
+    }
+  }
+  return pairs;
+}
+
 function enumerateTaxationActions(
   obs: ObservedStateV2,
   rules: PublicRules,
@@ -424,14 +479,22 @@ export function buildLegalActionSpace(
         ) {
           const cost = obs.tier === "galactic" ? 4 : 2;
           const balance = obs.hq.privateBalance ?? cost;
-          if (balance >= cost) {
+          const transports = enumerateEligibleHqTransports(obs, rules, ctx);
+          if (balance >= cost && transports.length > 0) {
             for (const env of allEnvirons) {
               const hasHegemonyMilitary = env.military.some((m) => m.role === "hegemony");
               if (!hasHegemonyMilitary && env.id !== obs.hq.locationEnvironId) {
-                actions.push({
-                  type: "hq.initiateRelocation",
-                  data: { destinationEnvironId: env.id, destinationPlanetId: env.planetId },
-                });
+                for (const tr of transports) {
+                  actions.push({
+                    type: "hq.initiateRelocation",
+                    data: {
+                      destinationEnvironId: env.id,
+                      destinationPlanetId: env.planetId,
+                      transportId: tr.transportId,
+                      pilotId: tr.pilotId,
+                    },
+                  });
+                }
               }
             }
           }
@@ -916,14 +979,22 @@ export function buildLegalActionSpace(
   ) {
     const cost = obs.tier === "galactic" ? 4 : 2;
     const balance = obs.hq.privateBalance ?? cost;
-    if (balance >= cost) {
+    const transports = enumerateEligibleHqTransports(obs, rules);
+    if (balance >= cost && transports.length > 0) {
       for (const env of allEnvirons) {
         const hasHegemonyMilitary = env.military.some((m) => m.role === "hegemony");
         if (!hasHegemonyMilitary && env.id !== obs.hq.locationEnvironId) {
-          actions.push({
-            type: "hq.initiateRelocation",
-            data: { destinationEnvironId: env.id, destinationPlanetId: env.planetId },
-          });
+          for (const tr of transports) {
+            actions.push({
+              type: "hq.initiateRelocation",
+              data: {
+                destinationEnvironId: env.id,
+                destinationPlanetId: env.planetId,
+                transportId: tr.transportId,
+                pilotId: tr.pilotId,
+              },
+            });
+          }
         }
       }
     }

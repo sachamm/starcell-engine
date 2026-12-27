@@ -26,6 +26,10 @@ import {
   type TaxRateChoice,
 } from "../queries/galactic-queries.js";
 import {
+  evasionToColumnIndex,
+  lookupDetectionCell,
+} from "../tables/detection.js";
+import {
   buildMilitaryCombatProfile,
   lookupMilitaryCrtCell,
   resolveDefenseFireRoll,
@@ -1223,7 +1227,148 @@ export function step<S extends RulesState>(
       }
 
       if (candidateUnitIds.length === 0) {
-        return { state, events, terminal: false, outcome: null };
+        // Operative-only movement (`mode: "foot"` or `"transport"`) via passengerIds / cohortIds / pilotId (5068849371)
+        const rawOpIds: string[] = [];
+        const seenOpIds = new Set<string>();
+        const pushOpId = (id: unknown): void => {
+          if (typeof id === "string" && !seenOpIds.has(id) && state.units[id] === undefined) {
+            seenOpIds.add(id);
+            rawOpIds.push(id);
+          }
+        };
+        if (typeof data["pilotId"] === "string") pushOpId(data["pilotId"]);
+        if (Array.isArray(data["passengerIds"])) {
+          for (const id of data["passengerIds"]) pushOpId(id);
+        }
+        if (Array.isArray(data["cohortIds"])) {
+          for (const id of data["cohortIds"]) pushOpId(id);
+        }
+        if (rawOpIds.length === 0) {
+          return { state, events, terminal: false, outcome: null };
+        }
+
+        const requestedOriginId =
+          typeof data["originEnvironId"] === "string" ? data["originEnvironId"] : undefined;
+        let opSrcEnv: RulesEnvironState | undefined =
+          requestedOriginId !== undefined ? state.environs[requestedOriginId] : undefined;
+        if (opSrcEnv === undefined) {
+          for (const env of Object.values(state.environs)) {
+            if (env.operatives.some((o) => rawOpIds.includes(o.id))) {
+              opSrcEnv = env;
+              break;
+            }
+          }
+        }
+        if (opSrcEnv === undefined || opSrcEnv.id === dstEnv.id) {
+          return { state, events, terminal: false, outcome: null };
+        }
+
+        const moverOps = opSrcEnv.operatives.filter(
+          (o) =>
+            seenOpIds.has(o.id) &&
+            !o.actedThisTurn &&
+            !o.disabledThisPhase &&
+            (o.lane === "mission_stack" || o.lane === "military_stack"),
+        );
+        if (moverOps.length === 0) {
+          return { state, events, terminal: false, outcome: null };
+        }
+
+        const moverRole = moverOps[0]!.role;
+        const sameRoleOps = moverOps.filter((o) => o.role === moverRole);
+        const mode =
+          typeof data["mode"] === "string"
+            ? data["mode"]
+            : opSrcEnv.planetId === dstEnv.planetId
+              ? "foot"
+              : "transport";
+
+        // Foot movement cannot cross planets
+        if (mode === "foot" && opSrcEnv.planetId !== dstEnv.planetId) {
+          return { state, events, terminal: false, outcome: null };
+        }
+
+        let detectedOnArrival = false;
+        let eliminatedInTransit = false;
+        if (opSrcEnv.planetId !== dstEnv.planetId) {
+          const dstPlanet = state.planets[dstEnv.planetId];
+          if (
+            dstPlanet !== undefined &&
+            dstPlanet.actualController !== moverRole &&
+            dstPlanet.actualController !== "neither" &&
+            dstPlanet.pdbStatus === "up"
+          ) {
+            const evasion = typeof data["evasion"] === "number" ? data["evasion"] : 3;
+            const detDie = chance.resolve(makeDieRollNode(`detect_${dstEnv.planetId}`, 6));
+            const detCell = lookupDetectionCell(
+              evasionToColumnIndex(evasion),
+              detDie,
+              state.tableOverrides,
+            );
+            events.push({
+              kind: "detection.resolved",
+              data: {
+                planetId: dstEnv.planetId,
+                die: detDie,
+                outcome: detCell.outcome,
+              },
+            });
+            if (detCell.outcome === "E") {
+              eliminatedInTransit = true;
+            } else if (detCell.outcome === "D" || detCell.outcome === "Dd") {
+              detectedOnArrival = true;
+            }
+          }
+        }
+
+        const movedOpIdSet = new Set(sameRoleOps.map((o) => o.id));
+        const nextSrcOps = opSrcEnv.operatives.filter((o) => !movedOpIdSet.has(o.id));
+        let nextEliminated = state.eliminatedOperativesByRole;
+        let nextDstOps = dstEnv.operatives;
+
+        if (eliminatedInTransit) {
+          const curElim = nextEliminated ?? { insurgent: 0, hegemony: 0 };
+          nextEliminated = {
+            insurgent:
+              curElim.insurgent + (moverRole === "insurgent" ? sameRoleOps.length : 0),
+            hegemony:
+              curElim.hegemony + (moverRole === "hegemony" ? sameRoleOps.length : 0),
+          };
+        } else {
+          const arrivedOps = sameRoleOps.map((o) => ({
+            ...o,
+            environId: toEnvironId,
+            actedThisTurn: true,
+            detected: mode === "foot" ? false : detectedOnArrival,
+          }));
+          nextDstOps = [...dstEnv.operatives, ...arrivedOps];
+        }
+
+        const nextEnvirons: RulesState["environs"] = {
+          ...state.environs,
+          [opSrcEnv.id]: { ...opSrcEnv, operatives: nextSrcOps },
+          ...(eliminatedInTransit ? {} : { [dstEnv.id]: { ...dstEnv, operatives: nextDstOps } }),
+        };
+
+        const nextState = {
+          ...state,
+          ...clearDecisionMetadata(state),
+          obsSeq: state.obsSeq + 1,
+          environs: nextEnvirons,
+          ...(nextEliminated !== undefined ? { eliminatedOperativesByRole: nextEliminated } : {}),
+        } as S;
+
+        events.push({
+          kind: "operative.moved",
+          data: {
+            operativeIds: sameRoleOps.map((o) => o.id),
+            fromEnvironId: opSrcEnv.id,
+            toEnvironId,
+            mode,
+            eliminatedInTransit,
+          },
+        });
+        return { state: nextState, events, terminal: false, outcome: null };
       }
 
       const requestedOriginId =
@@ -1288,7 +1433,7 @@ export function step<S extends RulesState>(
             (planet.pdbLevel === 1 || planet.pdbLevel === 2)
           ) {
             const die = chance.resolve(makeDieRollNode(`pdb_fire_${leg}_${planetId}`, 6));
-            const df = resolveDefenseFireRoll(planet.pdbLevel as PdbLevel, die);
+            const df = resolveDefenseFireRoll(planet.pdbLevel as PdbLevel, die, state.tableOverrides);
             if (
               df.resultingBaseLevel !== planet.pdbLevel ||
               df.resultingBaseStatus !== planet.pdbStatus
@@ -1527,19 +1672,16 @@ export function step<S extends RulesState>(
 
       // Resolve BOTH attacker and defender losses from a SINGLE CRT roll (5068510482, 6 branches).
       const combatRoll = chance.resolve(makeDieRollNode(`combat_${environId}`, 6));
-      const crtCell = lookupMilitaryCrtCell(profile.finalColumnIndex, combatRoll);
+      const crtCell = lookupMilitaryCrtCell(
+        profile.finalColumnIndex,
+        combatRoll,
+        state.tableOverrides,
+      );
       const defenderLossPoints = crtCell.defenderLoss;
       const attackerLossPoints = crtCell.attackerLoss;
 
       const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
       const removedIds = new Set<UnitId>();
-
-      for (const u of insUnits) {
-        nextUnits[u.id] = u.revealed ? u : { ...u, revealed: true };
-      }
-      for (const u of hegUnits) {
-        nextUnits[u.id] = u.revealed ? u : { ...u, revealed: true };
-      }
 
       // Whole-unit casualty fulfillment: maximize fulfilled strength without exceeding lossPoints.
       for (const victimId of selectWholeUnitCasualties(defenderUnits, defenderLossPoints)) {
@@ -1549,6 +1691,25 @@ export function step<S extends RulesState>(
       for (const victimId of selectWholeUnitCasualties(attackerUnits, attackerLossPoints)) {
         removedIds.add(victimId);
         delete nextUnits[victimId];
+      }
+
+      // Expire temporary combat disclosure on surviving originally-concealed units (5068849386):
+      // reconceal with a rotated handle unless `persistInspectedMobileVisibility && unit.mobile`.
+      const nextSeq = state.obsSeq + 1;
+      for (const u of [...insUnits, ...hegUnits]) {
+        if (removedIds.has(u.id)) continue;
+        if (!u.revealed) {
+          if (state.persistInspectedMobileVisibility === true && u.mobile) {
+            nextUnits[u.id] = { ...u, revealed: true };
+          } else {
+            nextUnits[u.id] = {
+              ...u,
+              revealed: false,
+              concealedHandle: `${u.concealedHandle ?? "c"}_r${nextSeq}`,
+              concealedFirstObservedSeq: nextSeq,
+            };
+          }
+        }
       }
 
       const nextEnv: RulesEnvironState = {
@@ -1684,7 +1845,11 @@ export function step<S extends RulesState>(
         computedHidingValue = (env?.hidingCapacity ?? 1) + Math.max(0, targetCount - 1);
       }
 
-      const searchCell = lookupSearchCell(computedSearchValue, computedHidingValue);
+      const searchCell = lookupSearchCell(
+        computedSearchValue,
+        computedHidingValue,
+        state.tableOverrides,
+      );
       const die = searchCell.consumesRng
         ? chance.resolve(makeDieRollNode(`search_${environId}`, 6))
         : undefined;
@@ -1819,7 +1984,7 @@ export function step<S extends RulesState>(
           const diff = attackerRating - defenderRating;
           const colIdx = differentialToOperativeColumnIndex(diff);
           const combatDie = chance.resolve(makeDieRollNode(`opcombat_${environId}`, 6));
-          const crtCell = lookupOperativeCrtCell(colIdx, combatDie);
+          const crtCell = lookupOperativeCrtCell(colIdx, combatDie, state.tableOverrides);
 
           const removedOpIds = new Set<string>();
           const updatedOps = [...nextOps];
