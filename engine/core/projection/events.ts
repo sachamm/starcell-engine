@@ -155,18 +155,10 @@ function redactStringSecrets(
   return result;
 }
 
-function hasExactEntityToken(text: string, token: string): boolean {
-  if (token.length === 0 || text.length === 0) {
-    return false;
-  }
-  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`).test(text);
-}
-
 function collectSummaryConcealedTemplates(
-  text: string,
+  _text: string,
   _event: DomainEvent,
-  viewerRole: Role,
+  _viewerRole: Role,
   concealedUnitIds: ReadonlySet<EntityId>,
   concealedTemplateIds: ReadonlySet<string>,
   board?: StarSystemBoardState,
@@ -175,29 +167,14 @@ function collectSummaryConcealedTemplates(
   if (concealedUnitIds.size === 0 && concealedTemplateIds.size === 0) {
     return out;
   }
-  // Only exempt a template if the summary has NO concealed unit token AND explicitly mentions a verified visible unit by exact token boundary.
-  const visibleAnchoredTemplates = new Set<string>();
-  if (board !== undefined && !containsAnyToken(text, concealedUnitIds)) {
-    for (const unit of Object.values(board.units)) {
-      if (
-        !concealedUnitIds.has(unit.id) &&
-        unit.id.length > 0 &&
-        hasExactEntityToken(text, unit.id) &&
-        (unit.role === viewerRole || unit.revealed)
-      ) {
-        visibleAnchoredTemplates.add(unit.templateId);
-      }
-    }
-  }
+  // Never grant summary-wide template exemptions in free-text summaries; always redact all concealed enemy templates.
   for (const tplId of concealedTemplateIds) {
-    if (!visibleAnchoredTemplates.has(tplId)) {
-      out.add(tplId);
-    }
+    out.add(tplId);
   }
   if (board !== undefined) {
     for (const unitId of concealedUnitIds) {
       const unit = board.units[unitId];
-      if (unit !== undefined && !visibleAnchoredTemplates.has(unit.templateId)) {
+      if (unit !== undefined) {
         out.add(unit.templateId);
       }
     }

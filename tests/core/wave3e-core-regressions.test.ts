@@ -773,7 +773,7 @@ test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only r
         unitId: "u_heg_vis",
         templateId: "heg_patrol",
         label: "Concealed reinforcement: heg_patrol",
-        actorSummary: "u_heg_vis_extra spotted heg_patrol",
+        actorSummary: "u_heg_vis moved. Concealed reinforcement: heg_patrol",
         nestedConcealed: { unitId: "u_heg_1", label: "Concealed heg_patrol" },
       },
     },
@@ -782,9 +782,14 @@ test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only r
     board: boardShared,
     unitTemplatesById: templates,
   });
+  const nestedBeats = materializeBeatsForRole(nestedLeakEvents, "insurgent", 0, {
+    board: boardShared,
+    unitTemplatesById: templates,
+  });
   assert.equal(nestedProj[0]?.data["templateId"], "heg_patrol");
   assert.equal(String(nestedProj[0]?.data["label"] ?? "").includes("heg_patrol"), false);
   assert.equal(nestedProj[0]?.summary.includes("heg_patrol"), false);
+  assert.equal(nestedBeats[0]?.summary.includes("heg_patrol"), false);
   assert.equal(JSON.stringify(nestedProj[0]?.data["nestedConcealed"]).includes("heg_patrol"), false);
 
   // Pre-review P2: duplicate pendingDecision cannot satisfy a 2-prompt simultaneous barrier window
