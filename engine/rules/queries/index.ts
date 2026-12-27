@@ -957,6 +957,32 @@ export function createRulesQuerySet(
           return { kind: "unknown", reason: "incomplete_draft" };
         }
 
+        let attackStat: "combat" | "intelligence" = "combat";
+        let surpriseShift = 0;
+        let attackerCombat: number | null = null;
+        let fixedCol: number | undefined;
+        let resolvedCreature = undefined;
+
+        if (source === "creature" || source === "security_drones") {
+          const envDef = findEnvironDef(catalog, params.environId);
+          const resolvedCreatureId =
+            params.creatureId ??
+            (typeof promptCtx?.["creatureId"] === "string"
+              ? (promptCtx["creatureId"] as CreatureId)
+              : envDef?.creatureId !== null && envDef?.creatureId !== undefined
+                ? envDef.creatureId
+                : undefined);
+          resolvedCreature =
+            resolvedCreatureId !== undefined
+              ? catalog.creatures.find((cr) => cr.id === resolvedCreatureId)
+              : undefined;
+          if (resolvedCreature === undefined) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          attackStat = resolvedCreature.attackStat;
+        }
+
+        let negateCreatureSurprise = false;
         let defenderCombat = 0;
         let defenderRole: Role = view.viewerRole;
         for (const id of defenderIds) {
@@ -964,7 +990,8 @@ export function createRulesQuerySet(
           const c = findChar(catalog, id);
           if (op !== undefined) defenderRole = op.role;
           if (op !== undefined && c !== undefined && !op.disabledThisPhase) {
-            defenderCombat += Math.max(0, c.combat - op.wounds);
+            const raw = getBaseStat(c, attackStat);
+            defenderCombat += attackStat === "combat" ? Math.max(0, raw - op.wounds) : raw;
           }
         }
         for (const itemId of params.declaredItemIds ?? []) {
@@ -975,19 +1002,22 @@ export function createRulesQuerySet(
             for (const eff of m.effects) {
               if (
                 eff.kind === "modify_stat" &&
-                eff.stat === "combat" &&
+                eff.stat === attackStat &&
                 (eff.combatSide === undefined || eff.combatSide === "any" || eff.combatSide === "defender") &&
                 (eff.combatModeFilter === undefined || eff.combatModeFilter === "any" || eff.combatModeFilter === mode)
               ) {
                 defenderCombat += eff.delta;
+              } else if (
+                eff.kind === "override_rule_flag" &&
+                eff.flag === "negate_creature_surprise"
+              ) {
+                negateCreatureSurprise = true;
               }
             }
           }
         }
 
         const enemyRole = oppositeRole(defenderRole);
-        let attackerCombat: number | null = null;
-        let fixedCol: number | undefined;
 
         if (source === "squad") {
           const hasConcealedEnemy = loc.environ.military.some(
@@ -1034,27 +1064,13 @@ export function createRulesQuerySet(
           }
           attackerCombat = sum;
         } else if (source === "creature" || source === "security_drones") {
-          const envDef = findEnvironDef(catalog, params.environId);
-          const resolvedCreatureId =
-            params.creatureId ??
-            (typeof promptCtx?.["creatureId"] === "string"
-              ? (promptCtx["creatureId"] as CreatureId)
-              : envDef?.creatureId !== null && envDef?.creatureId !== undefined
-                ? envDef.creatureId
-                : undefined);
-          const creature =
-            resolvedCreatureId !== undefined
-              ? catalog.creatures.find((cr) => cr.id === resolvedCreatureId)
-              : undefined;
-          if (creature === undefined) {
-            return { kind: "unknown", reason: "incomplete_draft" };
-          }
+          const creature = resolvedCreature!;
           const promptCreatureId =
             typeof promptCtx?.["creatureId"] === "string"
               ? (promptCtx["creatureId"] as CreatureId)
               : undefined;
           const promptMatchesCreature =
-            promptCtx !== undefined && promptCreatureId === resolvedCreatureId;
+            promptCtx !== undefined && promptCreatureId === creature.id;
           const round =
             params.round ??
             (promptMatchesCreature &&
@@ -1069,11 +1085,16 @@ export function createRulesQuerySet(
             Number.isFinite(promptCtx["creatureWounds"])
               ? promptCtx["creatureWounds"]
               : undefined);
-          if (creature.growth !== undefined && round === undefined) {
+          const hasSurpriseShift =
+            creature.surpriseShift !== undefined && creature.surpriseShift !== 0;
+          if ((creature.growth !== undefined || hasSurpriseShift) && round === undefined) {
             return { kind: "unknown", reason: "incomplete_draft" };
           }
           if (creature.woundsReduceStrength === true && creatureWounds === undefined) {
             return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          if (round === 1 && hasSurpriseShift && !negateCreatureSurprise) {
+            surpriseShift = creature.surpriseShift!;
           }
           let effCombat = creature.combat;
           if (
@@ -1125,7 +1146,7 @@ export function createRulesQuerySet(
         }
         const diff = attackerCombat - defenderCombat;
         const baseCol = fixedCol !== undefined ? clampOpcColumn(fixedCol) : operativeDiffBaseColumn(diff);
-        const shift = objective === "capture" ? -2 : 0;
+        const shift = (objective === "capture" ? -2 : 0) + surpriseShift;
         finalCol = clampOpcColumn(baseCol + shift);
       }
 

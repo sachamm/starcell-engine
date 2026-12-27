@@ -3779,7 +3779,7 @@ test("Codex P2-4: previewBreakOff matches computeCreatureEffectiveStats, returns
   );
   assert.deepEqual(boMissingRound, { kind: "unknown", reason: "incomplete_draft" });
 
-  // strengthReducedByGroupStat: 8 - max(Int=5) = 3 vs defender 4 -> diff -1
+  // strengthReducedByGroupStat + attackStat="intelligence": 8 - max(Int=5) = 3 vs defender Int 5 -> diff -2
   const boMental = queries.previewBreakOff(
     makeView({ creatureId: "cr_mental" }),
     catalog,
@@ -3787,8 +3787,9 @@ test("Codex P2-4: previewBreakOff matches computeCreatureEffectiveStats, returns
   );
   assert.equal(boMental.kind, "exact");
   if (boMental.kind === "exact") {
-    const expected = lookupBreakOffThresholdsBrowser(operativeDiffBaseColumn(-1));
+    const expected = lookupBreakOffThresholdsBrowser(operativeDiffBaseColumn(-2));
     assert.equal(boMental.value.activeThreshold, expected.active);
+    assert.equal(boMental.value.inactiveThreshold, expected.inactive);
   }
 
   // Pre-review P2: explicit creatureId mismatch MUST NOT inherit another creature's prompt wounds or round
@@ -4021,4 +4022,137 @@ test("PR #9 Codex P2-3: missions.rearrange enforces one-transport-per-operative 
   assert.equal(afterChained.state.board!.operatives["op_ins_01"]!.transportId, "tr_ins_courier_b");
   assert.equal(afterChained.state.board!.operatives["op_ins_02"]!.transportId, null);
   assert.equal(afterChained.state.board!.operatives["op_ins_03"]!.transportId, tr1Id);
+});
+
+test("PR #9 Codex P2 (f9dc0a1): previewBreakOff uses creature.attackStat for defense and applies round-1 surpriseShift", () => {
+  const baseCatalog = createSyntheticPublicCatalog();
+  const baseView = DECISION_FIXTURES["opcombat.posture"].observed;
+  const mentalCreature = {
+    id: "cr_mental_5",
+    name: "Psionic Stalker",
+    attackStat: "intelligence" as const,
+    combat: 5,
+    endurance: 4,
+    combatMode: "hand_to_hand" as const,
+    breakOff: "normal" as const,
+  };
+  const surpriseCreature = {
+    id: "cr_ambush",
+    name: "Ambush Beast",
+    attackStat: "combat" as const,
+    combat: 4,
+    endurance: 4,
+    combatMode: "hand_to_hand" as const,
+    breakOff: "normal" as const,
+    surpriseShift: 2,
+  };
+  const catalog = {
+    ...baseCatalog,
+    creatures: [mentalCreature, surpriseCreature],
+    characters: [
+      {
+        id: "op_ins_1",
+        name: "Thinker",
+        role: "insurgent" as const,
+        combat: 1,
+        endurance: 4,
+        intelligence: 5,
+        leadership: 0,
+        diplomacy: 1,
+        navigation: 1,
+      },
+    ],
+  };
+  const makeView = (promptContext: Record<string, unknown>): ObservedState => ({
+    ...baseView,
+    planets: (baseView.planets ?? []).map((p) => ({
+      ...p,
+      environs: p.environs.map((e) =>
+        e.id === "env_01"
+          ? {
+              ...e,
+              operatives: [
+                {
+                  id: "op_ins_1",
+                  role: "insurgent" as const,
+                  environId: "env_01",
+                  lane: "mission_stack" as const,
+                  wounds: 0,
+                  detected: true,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  guardedById: null,
+                  transportId: null,
+                },
+              ],
+            }
+          : e,
+      ),
+    })),
+    visiblePrompts: [
+      {
+        promptId: "prm_bo_attack_stat",
+        role: "insurgent",
+        kind: "opcombat.posture",
+        context: {
+          environId: "env_01",
+          source: "creature",
+          mode: "hand_to_hand",
+          objective: "kill",
+          defenderIds: ["op_ins_1"],
+          ...promptContext,
+        },
+      },
+    ],
+  });
+
+  const queries = createRulesQuerySet();
+
+  // Strength-5 mental creature vs defender Combat 1 / Intelligence 5 -> diff 0 (Int), thresholds 3/4 (not Combat diff +4 -> 2/3)
+  const boMental = queries.previewBreakOff(
+    makeView({ creatureId: "cr_mental_5" }),
+    catalog,
+    { environId: "env_01", attempt: "all" },
+  );
+  assert.equal(boMental.kind, "exact");
+  if (boMental.kind === "exact") {
+    const expected = lookupBreakOffThresholdsBrowser(operativeDiffBaseColumn(0));
+    assert.equal(boMental.value.activeThreshold, expected.active);
+    assert.equal(boMental.value.inactiveThreshold, expected.inactive);
+  }
+
+  // surpriseShift: +2 on round 1, 0 on round 2, unknown when round missing
+  const boSurpriseR1 = queries.previewBreakOff(
+    makeView({ creatureId: "cr_ambush", round: 1 }),
+    catalog,
+    { environId: "env_01", attempt: "all" },
+  );
+  assert.equal(boSurpriseR1.kind, "exact");
+  if (boSurpriseR1.kind === "exact") {
+    // 4 vs defender Combat 1 -> diff +3 (base col +2..+3), +2 surpriseShift -> +2 columns
+    const expected = lookupBreakOffThresholdsBrowser(operativeDiffBaseColumn(3) + 2);
+    assert.equal(boSurpriseR1.value.activeThreshold, expected.active);
+    assert.equal(boSurpriseR1.value.inactiveThreshold, expected.inactive);
+  }
+
+  const boSurpriseR2 = queries.previewBreakOff(
+    makeView({ creatureId: "cr_ambush", round: 2 }),
+    catalog,
+    { environId: "env_01", attempt: "all" },
+  );
+  assert.equal(boSurpriseR2.kind, "exact");
+  if (boSurpriseR2.kind === "exact") {
+    const expected = lookupBreakOffThresholdsBrowser(operativeDiffBaseColumn(3));
+    assert.equal(boSurpriseR2.value.activeThreshold, expected.active);
+    assert.equal(boSurpriseR2.value.inactiveThreshold, expected.inactive);
+  }
+
+  const boSurpriseNoRound = queries.previewBreakOff(
+    makeView({ creatureId: "cr_ambush" }),
+    catalog,
+    { environId: "env_01", attempt: "all" },
+  );
+  assert.deepEqual(boSurpriseNoRound, { kind: "unknown", reason: "incomplete_draft" });
 });
