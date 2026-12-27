@@ -650,15 +650,21 @@ export function validateEmergencyMove(
   }
   if (
     state.ruleset.variantFlags.restrictEmergencyCrossProvinceMove &&
-    action.fromProvinceId !== action.toProvinceId
+    action.fromProvinceId !== action.toProvinceId &&
+    !isHegemonySystemMovementAllowedByAssignment(state, action.destinationPlanetId)
   ) {
     return {
       valid: false,
-      reason: "Variant flag restricts emergency cross-province movement.",
+      reason:
+        "VAR-OB-04 restricts cross-province emergency movement strictly to assignment-permitted worlds (named provinces, provincial capitals, star-faring homeworlds, or Central Government Seat).",
     };
   }
-  const destPlanet = state.planets[action.destinationPlanetId];
-  const destEnviron = state.environs[action.destinationEnvironId];
+  const destPlanet = Object.hasOwn(state.planets, action.destinationPlanetId)
+    ? state.planets[action.destinationPlanetId]
+    : undefined;
+  const destEnviron = Object.hasOwn(state.environs, action.destinationEnvironId)
+    ? state.environs[action.destinationEnvironId]
+    : undefined;
   if (destPlanet === undefined || destPlanet.politicalState === "destroyed") {
     return { valid: false, reason: `Invalid or destroyed destination planet "${action.destinationPlanetId}".` };
   }
@@ -678,7 +684,7 @@ export function validateEmergencyMove(
       return { valid: false, reason: `Duplicate unit "${unitId}" in emergency move.` };
     }
     seenUnits.add(unitId);
-    const unit = state.units[unitId];
+    const unit = Object.hasOwn(state.units, unitId) ? state.units[unitId] : undefined;
     if (unit === undefined || unit.role !== "hegemony" || unit.status !== "on_map") {
       return { valid: false, reason: `Unit "${unitId}" is not an active Hegemony unit on map.` };
     }

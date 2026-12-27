@@ -6,6 +6,7 @@ import {
   buildGalacticPrompt,
   computeGalacticTerritorialVp,
   executeGalacticEventEffects,
+  executePlanetarySecretEffects,
   finishInsurgentPlayerTurn,
   finishResourceAdministrationStage,
   isOperativeExcludedByQuestioning,
@@ -847,32 +848,107 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
 
     state = {
       ...state,
-      stage: "galactic_event",
-      galacticEvents: {
-        ...state.galacticEvents,
-        catalog: {
-          ...state.galacticEvents.catalog,
-          ge_free: {
-            id: "ge_free",
-            name: "Detention Breakout",
-            targetPhase: "galactic_event",
-            visibility: "public",
-            duration: "immediate",
-            effects: [{ kind: "free_prisoners", maxCount: 1, scope: "environ" }],
-          },
+      activeRole: "insurgent",
+      operatives: {
+        ...state.operatives,
+        op_heg_prisoner_a: {
+          ...state.operatives["op_ins_prisoner"]!,
+          id: "op_heg_prisoner_a",
+          role: "hegemony",
+          lane: "prisoner",
+          guardedByOperativeId: null,
         },
-        drawPile: ["ge_free"],
       },
     };
 
-    state = resolveGalacticEventStage(state).state;
+    const freeSecret = {
+      id: "sec_free_friendly",
+      name: "Detention Breakout",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "free_prisoners" as const, maxCount: 1, scope: "environ" as const }],
+    };
+
+    state = executePlanetarySecretEffects(state, freeSecret, {
+      planetId: "p_01",
+      environId: "env_p_01",
+      actorRole: "insurgent",
+    }).state;
+    // Friendly prisoner released; lexicographically earlier enemy prisoner stays captive
     assert.equal(state.operatives["op_ins_prisoner"]?.lane, "mission_stack");
     assert.equal(state.operatives["op_ins_prisoner"]?.guardedByOperativeId, null);
+    assert.equal(state.operatives["op_heg_prisoner_a"]?.lane, "prisoner");
     assert.equal(state.operatives["op_heg_1"]?.questioningPrisonerId, null);
     assert.equal(isOperativeExcludedByQuestioning(state, "op_heg_1"), false);
     assert.equal(isOperativeExcludedByQuestioning(state, "op_ins_prisoner"), false);
     assert.equal(validateOperativeAvailableForMission(state, "op_heg_1", "hegemony").valid, true);
     assert.equal(validateOperativeAvailableForMission(state, "op_ins_prisoner", "insurgent").valid, true);
+  });
+
+  it("evaluates immediate victory right after Galactic Event resolution", () => {
+    const base = createGalacticTestState({
+      turn: 2,
+      stage: "galactic_event",
+      setupStage: "complete",
+    });
+    const state = {
+      ...base,
+      activeRole: "insurgent" as const,
+      hq: {
+        ...base.hq,
+        locationPlanetId: "p_05",
+        locationEnvironId: "env_p_05",
+        revealed: true,
+      },
+      planets: {
+        ...base.planets,
+        p_05: {
+          ...base.planets["p_05"]!,
+          controlState: "insurgent_controlled" as const,
+          actualController: "insurgent" as const,
+          pdbLevel: 1 as const,
+          pdbStatus: "up" as const,
+        },
+      },
+      units: {
+        u_heg_only: {
+          id: "u_heg_only",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+      galacticEvents: {
+        ...base.galacticEvents,
+        catalog: {
+          ...base.galacticEvents.catalog,
+          ge_pdb_drop: {
+            id: "ge_pdb_drop",
+            name: "Grid Blackout",
+            targetPhase: "galactic_event",
+            visibility: "public" as const,
+            duration: "immediate" as const,
+            effects: [{ kind: "set_pdb_status" as const, owner: "opponent" as const, status: "down" as const }],
+          },
+        },
+        drawPile: ["ge_pdb_drop"],
+      },
+    };
+
+    const res = resolveGalacticEventStage(state).state;
+    assert.equal(res.planets["p_05"]?.pdbStatus, "down");
+    assert.equal(res.planets["p_05"]?.actualController, "neither");
+    assert.equal(res.stage, "game_over");
+    assert.equal(res.outcome?.winner, "hegemony");
+    assert.equal(res.outcome?.reason, "instant_exposed_hq_zero_planets");
   });
 
   it("blocks Insurgent purchases and PDB adjustments before compulsory upkeep and uses prototype-safe force-pool counters", () => {

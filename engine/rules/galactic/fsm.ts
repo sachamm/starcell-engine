@@ -42,6 +42,37 @@ export interface RelocationRecheckHook {
   (state: GalacticState): GalacticStepResult;
 }
 
+function finalizeImmediateVictoryIfTriggered(
+  state: GalacticState,
+  beats: readonly PresentationBeat[],
+): GalacticStepResult {
+  if (state.outcome !== null || state.stage === "game_over") {
+    return { state, beats };
+  }
+  const immediateOutcome = evaluateGalacticVictory(state, "immediate");
+  if (immediateOutcome === null) {
+    return { state, beats };
+  }
+  const terminalState: GalacticState = {
+    ...state,
+    stage: "game_over",
+    outcome: immediateOutcome,
+  };
+  const beatRes = appendPresentationBeat(terminalState, {
+    kind: "galactic.victory_achieved",
+    actorRole: immediateOutcome.winner,
+    procedureRoot: "galactic.victory",
+    summary: `${immediateOutcome.winner} won immediately via "${immediateOutcome.reason}" on Turn ${immediateOutcome.turn}.`,
+    detail: {
+      winner: immediateOutcome.winner,
+      reason: immediateOutcome.reason,
+      insurgentTerritorialVp: immediateOutcome.insurgentTerritorialVp,
+      territorialThreshold: immediateOutcome.territorialThreshold,
+    },
+  });
+  return { state: beatRes.state, beats: [...beats, beatRes.beat] };
+}
+
 // ============================================================================
 // 1. Five-Stage Galactic Setup (`galactic.setupDeploy` Stages 4 & 5)
 // ============================================================================
@@ -286,12 +317,20 @@ export function resolveGalacticEventStage(state: GalacticState): GalacticStepRes
     beats.push(beatRes.beat);
   }
 
-  // Trigger any active duration-based Galactic Events targeting `resource_administration`.
-  const adminEventRes = applyActiveGalacticEventsForPhase(nextState, "resource_administration");
-  nextState = adminEventRes.state;
-  beats.push(...adminEventRes.beats);
+  const immediateWinCheck = finalizeImmediateVictoryIfTriggered(nextState, beats);
+  if (immediateWinCheck.state.stage === "game_over") {
+    return immediateWinCheck;
+  }
 
-  return { state: nextState, beats };
+  // Trigger any active duration-based Galactic Events targeting `resource_administration`.
+  const adminEventRes = applyActiveGalacticEventsForPhase(
+    immediateWinCheck.state,
+    "resource_administration",
+  );
+  return finalizeImmediateVictoryIfTriggered(adminEventRes.state, [
+    ...immediateWinCheck.beats,
+    ...adminEventRes.beats,
+  ]);
 }
 
 /**
@@ -357,7 +396,7 @@ export function finishResourceAdministrationStage(state: GalacticState): Galacti
     clearPhaseDisabledOperatives(withBeat),
     "strategic_assignment",
   );
-  return { state: phaseEvents.state, beats: [beat, ...phaseEvents.beats] };
+  return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [beat, ...phaseEvents.beats]);
 }
 
 // ============================================================================
@@ -446,7 +485,7 @@ export function finishInsurgentPlayerTurn(state: GalacticState): GalacticStepRes
     "player_turn",
     "movement",
   ]);
-  return { state: phaseEvents.state, beats: [beat, ...phaseEvents.beats] };
+  return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [beat, ...phaseEvents.beats]);
 }
 
 /**
@@ -739,7 +778,11 @@ export function runHegemonyCheckpoint(
       "player_turn",
       "movement",
     ]);
-    return { state: pt3Events.state, beats: [...beats, beatRes.beat, ...pt3Events.beats] };
+    return finalizeImmediateVictoryIfTriggered(pt3Events.state, [
+      ...beats,
+      beatRes.beat,
+      ...pt3Events.beats,
+    ]);
   }
 
   // End-of-Turn Checkpoint -> Advance Game Turn

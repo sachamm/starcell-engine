@@ -7,6 +7,7 @@ import {
   applyTier3HqDestruction,
   areStrategicAssignmentRestrictionsActive,
   buildGalacticPrompt,
+  computeGalacticTerritorialVp,
   executePlanetarySecretEffects,
   isHegemonySystemMovementAllowedByAssignment,
   selectFixedBaselineHq,
@@ -798,5 +799,143 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       actorRole: "insurgent",
     }).state;
     assert.equal(afterPlanetScoped.units["u_heg_other_env"]?.status, "eliminated");
+  });
+
+  it("wounds strictly the discovering actorOperativeId for target: active_actor even with random chooser", () => {
+    const base = createGalacticTestState({ stage: "pt1_insurgent", setupStage: "complete" });
+    const woundSecret = {
+      id: "sec_actor_trap",
+      name: "Biometric Snare",
+      secretType: "trap" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "wound_operative" as const,
+          target: "active_actor" as const,
+          wounds: 1,
+          chooser: "random" as const,
+        },
+      ],
+    };
+
+    for (let seed = 1; seed <= 20; seed += 1) {
+      const s = {
+        ...createGalacticTestState({ seed, stage: "pt1_insurgent", setupStage: "complete" }),
+        operatives: {
+          op_ins_alpha: {
+            ...base.operatives["op_ins_1"]!,
+            id: "op_ins_alpha",
+            planetId: "p_18",
+            environId: "env_p_18",
+            wounds: 0,
+          },
+          op_ins_zeta: {
+            ...base.operatives["op_ins_1"]!,
+            id: "op_ins_zeta",
+            planetId: "p_18",
+            environId: "env_p_18",
+            wounds: 0,
+          },
+        },
+      };
+      const res = executePlanetarySecretEffects(s, woundSecret, {
+        planetId: "p_18",
+        environId: "env_p_18",
+        actorRole: "insurgent",
+        actorOperativeId: "op_ins_zeta",
+      }).state;
+      assert.equal(res.operatives["op_ins_zeta"]?.wounds, 1);
+      assert.equal(res.operatives["op_ins_alpha"]?.wounds, 0);
+    }
+  });
+
+  it("applies stop_rebellion (ERR-14) to insurgent_controlled planets and enforces VAR-OB-04 emergency move destinations", () => {
+    const base = createGalacticTestState({ turn: 2, stage: "pt1_insurgent", setupStage: "complete" });
+    const insPlanetState = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_18: {
+          ...base.planets["p_18"]!,
+          controlState: "insurgent_controlled" as const,
+          actualController: "insurgent" as const,
+          loyalty: -2 as const,
+        },
+      },
+    };
+    assert.equal(computeGalacticTerritorialVp(insPlanetState, "insurgent"), 1);
+
+    const stopSecret = {
+      id: "sec_pacify",
+      name: "Pacification Broadcast",
+      secretType: "archive_intel" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "stop_rebellion" as const }],
+    };
+    const afterStop = executePlanetarySecretEffects(insPlanetState, stopSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "hegemony",
+    }).state;
+    assert.equal(afterStop.planets["p_18"]?.controlState, "rebellion_stopped");
+    assert.equal(afterStop.planets["p_18"]?.actualController, "neither");
+    assert.equal(computeGalacticTerritorialVp(afterStop, "insurgent"), 0);
+
+    // VAR-OB-04: cross-province emergency move with sa_01 (prov_1, prov_2) permits prov_3 capital (p_03)
+    // and rejects non-capital/non-homeworld prov_3 planet (p_16).
+    const varOb04State = {
+      ...createGalacticTestState({
+        turn: 2,
+        stage: "pt2_hegemony",
+        setupStage: "complete",
+        variantFlags: { restrictEmergencyCrossProvinceMove: true },
+      }),
+      strategicAssignments: {
+        ...base.strategicAssignments,
+        activeCardId: "sa_01", // prov_1, prov_2
+      },
+      units: {
+        u_heg_src: {
+          id: "u_heg_src",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(varOb04State, {
+        kind: "galactic.emergencyMove",
+        unitIds: ["u_heg_src"],
+        fromProvinceId: "prov_1",
+        toProvinceId: "prov_3",
+        destinationPlanetId: "p_03", // provincial capital
+        destinationEnvironId: "env_p_03",
+      }).valid,
+      true,
+    );
+    assert.equal(
+      validateGalacticAction(varOb04State, {
+        kind: "galactic.emergencyMove",
+        unitIds: ["u_heg_src"],
+        fromProvinceId: "prov_1",
+        toProvinceId: "prov_3",
+        destinationPlanetId: "p_16", // non-capital, non-homeworld
+        destinationEnvironId: "env_p_16",
+      }).valid,
+      false,
+    );
   });
 });

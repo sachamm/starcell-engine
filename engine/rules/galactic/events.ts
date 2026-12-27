@@ -598,7 +598,8 @@ function applySingleGalacticEffect(
           effect.allowTriggerRebellion &&
           signedDelta < 0 &&
           planet.loyalty === -2 &&
-          planet.controlState !== "rebellion";
+          (planet.controlState === "hegemony_controlled" ||
+            planet.controlState === "rebellion_stopped");
         if (triggerRebellion) {
           let hasHeg = false;
           let hasIns = false;
@@ -645,7 +646,13 @@ function applySingleGalacticEffect(
       for (const pid of Object.keys(state.planets).sort()) {
         if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
-        if (planet.politicalState !== "active") continue;
+        if (
+          planet.politicalState !== "active" ||
+          (planet.controlState !== "hegemony_controlled" &&
+            planet.controlState !== "rebellion_stopped")
+        ) {
+          continue;
+        }
         let hasHeg = false;
         let hasIns = false;
         for (const u of Object.values(state.units)) {
@@ -673,25 +680,22 @@ function applySingleGalacticEffect(
       for (const pid of Object.keys(state.planets).sort()) {
         if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
-        if (planet.politicalState !== "active" || planet.controlState !== "rebellion") continue;
-        let hasHeg = false;
-        let hasIns = false;
-        for (const u of Object.values(state.units)) {
-          if (u.status !== "on_map" || u.planetId !== pid) continue;
-          if (u.role === "hegemony") hasHeg = true;
-          if (u.role === "insurgent") hasIns = true;
+        if (
+          planet.politicalState !== "active" ||
+          (planet.controlState !== "rebellion" &&
+            planet.controlState !== "insurgent_controlled")
+        ) {
+          continue;
         }
-        const cell = lookupPlanetControlCell(
-          "rebellion_stopped",
-          planet.pdbStatus,
-          classifyMilitaryPresence(hasHeg, hasIns),
+        updatedPlanets[pid] = recomputeGalacticPlanetControl(
+          {
+            ...planet,
+            controlState: "rebellion_stopped",
+            loyalty: -2,
+          },
+          state.units,
           state.ruleset,
         );
-        updatedPlanets[pid] = {
-          ...planet,
-          controlState: "rebellion_stopped",
-          actualController: cell.actualController,
-        };
       }
       return { ...state, planets: updatedPlanets };
     }
@@ -809,7 +813,7 @@ function applySingleGalacticEffect(
       for (const oid of Object.keys(state.operatives).sort()) {
         if (freed >= effect.maxCount) break;
         const op = state.operatives[oid]!;
-        if (op.lane !== "prisoner" || !matchesLocationScope(op, scope)) {
+        if (op.lane !== "prisoner" || op.role !== actorRole || !matchesLocationScope(op, scope)) {
           continue;
         }
         updatedOps[oid] = {
@@ -893,11 +897,21 @@ function applySingleGalacticEffect(
             matchesLocationScope(op, scope)
           );
         });
-      const roleFiltered =
-        effect.target === "active_actor"
-          ? activeIds.filter((oid) => state.operatives[oid]!.role === actorRole)
-          : activeIds;
-      const pool = roleFiltered.length > 0 ? roleFiltered : activeIds;
+      let pool: OperativeId[];
+      if (effect.target === "active_actor" && scope?.actorOperativeId !== undefined) {
+        const actorOp = Object.hasOwn(state.operatives, scope.actorOperativeId)
+          ? state.operatives[scope.actorOperativeId]
+          : undefined;
+        pool =
+          actorOp !== undefined && actorOp.lane !== "eliminated" && actorOp.lane !== "reserve"
+            ? [scope.actorOperativeId]
+            : [];
+      } else if (effect.target === "active_actor") {
+        const roleFiltered = activeIds.filter((oid) => state.operatives[oid]!.role === actorRole);
+        pool = roleFiltered.length > 0 ? roleFiltered : activeIds;
+      } else {
+        pool = activeIds;
+      }
       let nextRng = state.rng;
       let targetId: OperativeId | undefined = pool[0];
       if (effect.chooser === "random" && pool.length > 1) {
