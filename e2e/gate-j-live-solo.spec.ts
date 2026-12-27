@@ -348,6 +348,20 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await expect(page.locator('[data-planet-id="planet_01"]')).toBeVisible();
     await expect(page.locator('[data-planet-id="planet_02"]')).toBeVisible();
 
+    // U-P2-7 & U-P2-16: Verify 1280x720 live shell has zero horizontal/vertical overflow, <=48px header, and footer inside fold
+    const liveLayout = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+      scrollHeight: document.documentElement.scrollHeight,
+      innerHeight: window.innerHeight,
+      headerHeight: document.querySelector("header.sp-header")!.getBoundingClientRect().height,
+      footerBottom: document.querySelector("footer.sp-action-bar")!.getBoundingClientRect().bottom,
+    }));
+    expect(liveLayout.scrollWidth).toBeLessThanOrEqual(liveLayout.innerWidth);
+    expect(liveLayout.scrollHeight).toBeLessThanOrEqual(liveLayout.innerHeight);
+    expect(liveLayout.headerHeight).toBeLessThanOrEqual(48.5);
+    expect(liveLayout.footerBottom).toBeLessThanOrEqual(720);
+
     await page.getByLabel("Playback Speed").selectOption("Skip");
 
     const runResult = await playLiveHumanSteps(page, {
@@ -375,9 +389,10 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     const logCount = await page.locator('[data-testid="causal-event-log"] li').count();
     expect(logCount).toBeGreaterThan(0);
 
-    // R3-P2-3 & R3-P2-6: Save announces "Saved snapshot." with ZERO checksum
+    // R3-P2-3, R3-P2-6 & U-P2-5: Save announces "Saved snapshot." with ZERO checksum AND displays visible toast
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
+    await expect(page.getByTestId("status-toast")).toContainText("Saved snapshot.");
     await assertNoCanaryLeaks(page, consoleLogs, INSURGENT_FORBIDDEN_CANARIES);
 
     const turnBeforeReload = await page.getByTestId("turn-indicator").innerText();
@@ -439,6 +454,102 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony&seed=e2e-live-flash-heg-twin");
     await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
     await assertNoCanaryLeaks(page, consoleLogs, HEGEMONY_FORBIDDEN_CANARIES);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("U-P2-16 Role × Scenario Matrix: Live Solo (Insurgent on scn_flashpoint & Hegemony on scn_spark) + independent agentSeed check", async ({
+    page,
+    browser,
+  }) => {
+    const consoleLogs: string[] = [];
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      consoleLogs.push(msg.text());
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    // 1. Insurgent × scn_flashpoint
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/?mode=live&scenario=scn_flashpoint&role=insurgent&seed=e2e-matrix-ins-flash");
+    await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
+    await expect(page.locator('[data-viewer-role="insurgent"]')).toBeVisible();
+    await expect(page.getByTestId("turn-indicator")).toContainText("Turn 1/7");
+    await page.getByLabel("Playback Speed").selectOption("Skip");
+    const insFlashRun = await playLiveHumanSteps(page, {
+      maxSteps: 6,
+      preferNonDefaultBuilder: true,
+      scanIntermediateDialogCanaries: INSURGENT_FORBIDDEN_CANARIES,
+      consoleLogs,
+    });
+    expect(insFlashRun.submittedSteps).toBeGreaterThanOrEqual(4);
+    expect(insFlashRun.sawOddsCard).toBe(true);
+    await assertNoCanaryLeaks(page, consoleLogs, INSURGENT_FORBIDDEN_CANARIES);
+
+    // 2. Hegemony × scn_spark
+    await page.goto("/?mode=live&scenario=scn_spark&role=hegemony&seed=e2e-matrix-heg-spark");
+    await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
+    await expect(page.locator('[data-viewer-role="hegemony"]')).toBeVisible();
+    await expect(page.getByTestId("turn-indicator")).toContainText("Turn 1/6");
+    await page.getByLabel("Playback Speed").selectOption("Skip");
+    const hegSparkRun = await playLiveHumanSteps(page, {
+      maxSteps: 6,
+      preferNonDefaultBuilder: true,
+      scanIntermediateDialogCanaries: HEGEMONY_FORBIDDEN_CANARIES,
+      consoleLogs,
+    });
+    expect(hegSparkRun.submittedSteps).toBeGreaterThanOrEqual(4);
+    expect(hegSparkRun.sawOddsCard).toBe(true);
+    await assertNoCanaryLeaks(page, consoleLogs, HEGEMONY_FORBIDDEN_CANARIES);
+
+    // 3. U-P2-14: Verify two sessions on the exact same matchSeed generate independent CSPRNG agentSeeds
+    const ctx1 = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const p1 = await ctx1.newPage();
+    const p2 = await ctx2.newPage();
+    try {
+      const sharedMatchSeed = "shared-match-seed-u-p2-14";
+      await Promise.all([
+        p1.goto(`/?mode=live&scenario=scn_spark&role=insurgent&seed=${sharedMatchSeed}`),
+        p2.goto(`/?mode=live&scenario=scn_spark&role=insurgent&seed=${sharedMatchSeed}`),
+      ]);
+      await Promise.all([
+        expect(p1.locator('[data-session-mode="live"]')).toBeVisible(),
+        expect(p2.locator('[data-session-mode="live"]')).toBeVisible(),
+      ]);
+      await Promise.all([
+        p1.getByRole("button", { name: "Save", exact: true }).click(),
+        p2.getByRole("button", { name: "Save", exact: true }).click(),
+      ]);
+      await Promise.all([
+        expect(p1.getByTestId("aria-live-region")).toHaveText("Saved snapshot."),
+        expect(p2.getByTestId("aria-live-region")).toHaveText("Saved snapshot."),
+      ]);
+
+      const readAgentSeed = async (pg: Page): Promise<string | undefined> => {
+        const vals = await pg.evaluate(() => Object.values(window.localStorage));
+        for (const raw of vals) {
+          const env = decodeTrustedSoloSaveEnvelope(raw);
+          if (env?.aiContinuation?.agentSeed !== undefined) {
+            return env.aiContinuation.agentSeed;
+          }
+        }
+        return undefined;
+      };
+      const seedA = await readAgentSeed(p1);
+      const seedB = await readAgentSeed(p2);
+      expect(seedA).toMatch(/^[0-9a-f]{32}$/);
+      expect(seedB).toMatch(/^[0-9a-f]{32}$/);
+      expect(seedA).not.toBe(seedB);
+      expect(seedA).not.toContain(sharedMatchSeed);
+      expect(seedB).not.toContain(sharedMatchSeed);
+    } finally {
+      await ctx1.close();
+      await ctx2.close();
+    }
 
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
@@ -902,6 +1013,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       const snapshotUi = async (p: Page) =>
         p.evaluate(() => ({
           turn: document.querySelector('[data-testid="turn-indicator"]')?.textContent ?? "",
+          deciding: document.querySelector('[data-testid="deciding-role"]')?.textContent ?? "",
           actionBar: document.querySelector('[data-testid="action-bar-summary"]')?.textContent ?? "",
           mapText: document.querySelector("svg")?.textContent ?? "",
           planets: [...document.querySelectorAll("[data-planet-id]")].map((el) => ({
@@ -914,7 +1026,60 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       const uiB = await snapshotUi(pageB);
       expect(uiA).toEqual(uiB);
 
-      // FS3-P2-4: Prove paired seeds actually have differing hidden decks while producing identical initial observations
+      // U-P2-16: Mid-game paired-world non-interference check — advance BOTH worlds through identical
+      // deterministic human decisions (ops.begin_movement -> ops.move -> ops.reorganize) and assert
+      // UI observations stay identical mid-game even though hidden decks differ!
+      await Promise.all([
+        pageA.getByLabel("Playback Speed").selectOption("Skip"),
+        pageB.getByLabel("Playback Speed").selectOption("Skip"),
+      ]);
+      const advanceDeterministicStep = async (p: Page) => {
+        const openBtn = p.locator("footer.sp-action-bar button.sp-btn-primary").first();
+        await expect(openBtn).toBeEnabled({ timeout: 8000 });
+        const passBtn = p.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
+        const prevSeq = Number(
+          (await p.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
+        );
+        if (
+          (await passBtn.count()) > 0 &&
+          (await passBtn.isEnabled()) &&
+          !(await passBtn.innerText()).includes("Skip Beats")
+        ) {
+          await passBtn.click();
+        } else {
+          await openBtn.click();
+          const dlg = p.getByRole("dialog");
+          await expect(dlg).toBeVisible();
+          const firstOpt = dlg
+            .locator('[data-testid="live-legal-options"] button:not([disabled])')
+            .first();
+          if ((await firstOpt.count()) > 0) await firstOpt.click();
+          await dlg.locator(".sp-odds-card button.sp-btn-primary").click();
+          await expect(dlg).toBeHidden({ timeout: 5000 });
+        }
+        await expect(p.getByTestId("aria-live-region")).toHaveAttribute(
+          "data-submit-seq",
+          String(prevSeq + 1),
+          { timeout: 5000 },
+        );
+      };
+
+      for (let step = 0; step < 3; step += 1) {
+        await Promise.all([advanceDeterministicStep(pageA), advanceDeterministicStep(pageB)]);
+        await Promise.all([
+          expect(pageA.locator("footer.sp-action-bar button.sp-btn-primary").first()).toBeEnabled({
+            timeout: 8000,
+          }),
+          expect(pageB.locator("footer.sp-action-bar button.sp-btn-primary").first()).toBeEnabled({
+            timeout: 8000,
+          }),
+        ]);
+        const midUiA = await snapshotUi(pageA);
+        const midUiB = await snapshotUi(pageB);
+        expect(midUiA).toEqual(midUiB);
+      }
+
+      // FS3-P2-4: Prove paired seeds actually have differing hidden decks while producing identical initial & mid-game observations
       await Promise.all([
         pageA.getByRole("button", { name: "Save", exact: true }).click(),
         pageB.getByRole("button", { name: "Save", exact: true }).click(),

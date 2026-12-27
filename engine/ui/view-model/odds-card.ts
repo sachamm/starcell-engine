@@ -1,6 +1,7 @@
 import type {
   Preview,
   PublicReason,
+  Role,
 } from "../../core/client.js";
 import type { ObservedOperative } from "../../core/projection/types.js";
 import type {
@@ -439,6 +440,66 @@ function buildKnowledgeMeta(
   };
 }
 
+export interface ContinueMissionContext {
+  readonly role?: Role;
+  readonly loyaltyLocked?: boolean;
+  readonly missionName?: string;
+  readonly accumulatedLetters?: number;
+}
+
+function formatBoundedFractionRange(
+  a: Fraction,
+  b: Fraction,
+): {
+  readonly pctRangeText: string;
+  readonly fractionRangeText: string;
+  readonly fullText: string;
+} {
+  const fa = formatFraction(a);
+  const fb = formatFraction(b);
+  const aVal = a.denominator > 0 ? a.numerator / a.denominator : 0;
+  const bVal = b.denominator > 0 ? b.numerator / b.denominator : 0;
+  const lo = aVal <= bVal ? fa : fb;
+  const hi = aVal <= bVal ? fb : fa;
+  const pctRangeText =
+    lo.percentage === hi.percentage ? `${lo.percentage}%` : `${lo.percentage}–${hi.percentage}%`;
+  const fractionRangeText =
+    lo.fractionText === hi.fractionText
+      ? lo.fractionText
+      : `${lo.fractionText}–${hi.fractionText}`;
+  return {
+    pctRangeText,
+    fractionRangeText,
+    fullText: `${pctRangeText} (${fractionRangeText})`,
+  };
+}
+
+function formatBoundTargetRange(lowerTarget: string, upperTarget: string): string {
+  return lowerTarget === upperTarget ? upperTarget : `${lowerTarget} – ${upperTarget}`;
+}
+
+function buildBoundedWorking(
+  lowerWorking: ReturnType<typeof mapBreakdownWorking>,
+  upperWorking: ReturnType<typeof mapBreakdownWorking>,
+  extraNotes: readonly string[] = [],
+): OddsCardModel["working"] {
+  return {
+    title: upperWorking.title,
+    baseLabel:
+      lowerWorking.baseLabel === upperWorking.baseLabel
+        ? upperWorking.baseLabel
+        : `${lowerWorking.baseLabel} to ${upperWorking.baseLabel}`,
+    orderedSteps: upperWorking.orderedSteps,
+    finalTarget: formatBoundTargetRange(lowerWorking.finalTarget, upperWorking.finalTarget),
+    notes: [
+      `Lower bound: ${lowerWorking.finalTarget}`,
+      `Upper bound: ${upperWorking.finalTarget}`,
+      ...upperWorking.notes,
+      ...extraNotes,
+    ],
+  };
+}
+
 export function buildOddsCardFromDetection(
   preview: Preview<DetectionOddsPreview>,
   commitLabel: string,
@@ -448,7 +509,36 @@ export function buildOddsCardFromDetection(
   if (preview.kind === "unknown") {
     return buildUnknownCard("Detection Check", preview.reason, commitLabel, enabled, disabledReason);
   }
-  const value = preview.kind === "exact" ? preview.value : preview.upper;
+  if (preview.kind === "bounded") {
+    const lowerWorking = mapBreakdownWorking(preview.lower.breakdown);
+    const upperWorking = mapBreakdownWorking(preview.upper.breakdown);
+    const uRange = formatBoundedFractionRange(preview.lower.outcomes.U, preview.upper.outcomes.U);
+    const dRange = formatBoundedFractionRange(preview.lower.outcomes.D, preview.upper.outcomes.D);
+    const ddRange = formatBoundedFractionRange(preview.lower.outcomes.Dd, preview.upper.outcomes.Dd);
+    const eRange = formatBoundedFractionRange(preview.lower.outcomes.E, preview.upper.outcomes.E);
+
+    return {
+      outcomeBar: {
+        label: `Undetected ${uRange.fullText}`,
+        percentage: null,
+        fractionText: uRange.fractionRangeText,
+        segments: [],
+      },
+      consequences: [
+        `Undetected (U): ${uRange.fullText}`,
+        `Detected (D): ${dRange.fullText}`,
+        `Detected & Damaged (Dd): ${ddRange.fullText}`,
+        `Eliminated (E): ${eRange.fullText}`,
+      ],
+      working: buildBoundedWorking(lowerWorking, upperWorking),
+      knowledge: buildKnowledgeMeta(
+        "bounded",
+        lowerWorking.hasPrivateItems || upperWorking.hasPrivateItems,
+      ),
+      commitAction: { label: commitLabel, enabled, disabledReason },
+    };
+  }
+  const value = preview.value;
   const working = mapBreakdownWorking(value.breakdown);
   const undetected = formatFraction(value.outcomes.U);
   const detected = formatFraction(value.outcomes.D);
@@ -480,7 +570,7 @@ export function buildOddsCardFromDetection(
       finalTarget: working.finalTarget,
       notes: working.notes,
     },
-    knowledge: buildKnowledgeMeta(preview.kind, working.hasPrivateItems),
+    knowledge: buildKnowledgeMeta("exact", working.hasPrivateItems),
     commitAction: { label: commitLabel, enabled, disabledReason },
   };
 }
@@ -494,7 +584,36 @@ export function buildOddsCardFromSearch(
   if (preview.kind === "unknown") {
     return buildUnknownCard("Search Odds", preview.reason, commitLabel, enabled, disabledReason);
   }
-  const value = preview.kind === "exact" ? preview.value : preview.upper;
+  if (preview.kind === "bounded") {
+    const lowerWorking = mapBreakdownWorking(preview.lower.breakdown);
+    const upperWorking = mapBreakdownWorking(preview.upper.breakdown);
+    const foundRange = formatBoundedFractionRange(
+      preview.lower.foundProbability,
+      preview.upper.foundProbability,
+    );
+    const consumesRng = preview.lower.consumesRng || preview.upper.consumesRng;
+
+    return {
+      outcomeBar: {
+        label: `Found ${foundRange.fullText}`,
+        percentage: null,
+        fractionText: foundRange.fractionRangeText,
+        segments: [],
+      },
+      consequences: [
+        consumesRng
+          ? `Bounded search odds: target found on ${foundRange.fractionRangeText} (${foundRange.pctRangeText}).`
+          : `Automatic bounded result: ${foundRange.fullText} (consumes 0 RNG draws).`,
+      ],
+      working: buildBoundedWorking(lowerWorking, upperWorking),
+      knowledge: buildKnowledgeMeta(
+        "bounded",
+        lowerWorking.hasPrivateItems || upperWorking.hasPrivateItems,
+      ),
+      commitAction: { label: commitLabel, enabled, disabledReason },
+    };
+  }
+  const value = preview.value;
   const working = mapBreakdownWorking(value.breakdown);
   const found = formatFraction(value.foundProbability);
   const missedNum = Math.max(0, value.foundProbability.denominator - value.foundProbability.numerator);
@@ -525,7 +644,7 @@ export function buildOddsCardFromSearch(
       finalTarget: working.finalTarget,
       notes: working.notes,
     },
-    knowledge: buildKnowledgeMeta(preview.kind, working.hasPrivateItems),
+    knowledge: buildKnowledgeMeta("exact", working.hasPrivateItems),
     commitAction: { label: commitLabel, enabled, disabledReason },
   };
 }
@@ -629,7 +748,57 @@ export function buildOddsCardFromOperativeCombat(
   if (preview.kind === "unknown") {
     return buildUnknownCard("Operative Combat", preview.reason, commitLabel, enabled, disabledReason);
   }
-  const value = preview.kind === "exact" ? preview.value : preview.upper;
+  if (preview.kind === "bounded") {
+    const lowerWorking = mapBreakdownWorking(preview.lower.breakdown);
+    const upperWorking = mapBreakdownWorking(preview.upper.breakdown);
+    const capRange = formatBoundedFractionRange(
+      preview.lower.captureProbability,
+      preview.upper.captureProbability,
+    );
+    const targetRange = formatBoundTargetRange(lowerWorking.finalTarget, upperWorking.finalTarget);
+    const attMin = Math.min(preview.lower.attackerWoundRange[0], preview.upper.attackerWoundRange[0]);
+    const attMax = Math.max(preview.lower.attackerWoundRange[1], preview.upper.attackerWoundRange[1]);
+    const defMin = Math.min(preview.lower.defenderWoundRange[0], preview.upper.defenderWoundRange[0]);
+    const defMax = Math.max(preview.lower.defenderWoundRange[1], preview.upper.defenderWoundRange[1]);
+    const modeLabel =
+      preview.upper.mode === "firefight" ? "Firefight (2× wounds)" : "Hand-to-Hand";
+    const objLabel = preview.upper.objective === "capture" ? "Capture (−2 cols)" : "Kill";
+    const consequences: string[] = [
+      `${modeLabel} · ${objLabel}`,
+      `Attacker wounds: ${attMin}–${attMax} · Defender wounds: ${defMin}–${defMax}`,
+    ];
+    const shieldMath = preview.upper.orderedShieldMath ?? preview.lower.orderedShieldMath;
+    if (shieldMath !== null) {
+      consequences.push(`Ordered wound math: ${shieldMath}`);
+    }
+    if (preview.upper.objective === "capture") {
+      consequences.push(`Capture chance this round: ${capRange.fullText}`);
+    }
+
+    return {
+      outcomeBar: {
+        label:
+          preview.upper.objective === "capture"
+            ? `Capture ${capRange.fullText}`
+            : `Column ${targetRange}`,
+        percentage: null,
+        fractionText: preview.upper.objective === "capture" ? capRange.fractionRangeText : null,
+        segments: [],
+      },
+      consequences,
+      working: buildBoundedWorking(
+        lowerWorking,
+        upperWorking,
+        shieldMath !== null ? [shieldMath] : [],
+      ),
+      knowledge: buildKnowledgeMeta(
+        "bounded",
+        lowerWorking.hasPrivateItems || upperWorking.hasPrivateItems,
+      ),
+      commitAction: { label: commitLabel, enabled, disabledReason },
+    };
+  }
+  const value = preview.value;
   const working = mapBreakdownWorking(value.breakdown);
   const cap = formatFraction(value.captureProbability);
   const modeLabel = value.mode === "firefight" ? "Firefight (2× wounds)" : "Hand-to-Hand";
@@ -671,7 +840,7 @@ export function buildOddsCardFromOperativeCombat(
       finalTarget: working.finalTarget,
       notes: value.orderedShieldMath !== null ? [...working.notes, value.orderedShieldMath] : working.notes,
     },
-    knowledge: buildKnowledgeMeta(preview.kind, working.hasPrivateItems),
+    knowledge: buildKnowledgeMeta("exact", working.hasPrivateItems),
     commitAction: { label: commitLabel, enabled, disabledReason },
   };
 }
@@ -681,11 +850,97 @@ export function buildOddsCardFromContinueMission(
   commitLabel: string,
   enabled = true,
   disabledReason: string | null = null,
+  context?: ContinueMissionContext,
 ): OddsCardModel {
   if (preview.kind === "unknown") {
     return buildUnknownCard("Mission Banking", preview.reason, commitLabel, enabled, disabledReason);
   }
   const value = preview.kind === "exact" ? preview.value : preview.upper;
+  const isUnlockerCode = value.missionCode === "D" || value.missionCode === "C";
+  const isInsurgentRole = (context?.role ?? "insurgent") === "insurgent";
+  const isLoyaltyUnlocked = context?.loyaltyLocked !== true;
+  const showStartRebellionCopy = isUnlockerCode && isInsurgentRole && isLoyaltyUnlocked;
+
+  if (!showStartRebellionCopy) {
+    const missionLabel =
+      context?.missionName !== undefined && context.missionName.length > 0
+        ? `${context.missionName} (${value.missionCode})`
+        : `Mission ${value.missionCode}`;
+    const bankedLetters = context?.accumulatedLetters ?? value.bankedShift;
+    const boundedSuffix =
+      preview.kind === "bounded" && preview.lower.bankedShift !== preview.upper.bankedShift
+        ? `${Math.min(preview.lower.bankedShift, preview.upper.bankedShift)}–${Math.max(preview.lower.bankedShift, preview.upper.bankedShift)}`
+        : `${bankedLetters}`;
+    const consequences: string[] = [
+      `Bank now to resolve ${missionLabel} with ${boundedSuffix} letter(s), or continue drawing for a higher tier.`,
+      context?.loyaltyLocked === true
+        ? "Planet loyalty is locked under its current control state."
+        : "Continuing risks drawing an abort or counter-event before banking.",
+    ];
+    return {
+      outcomeBar: {
+        label: `${missionLabel} — ${boundedSuffix} letter(s) banked`,
+        percentage: null,
+        fractionText: null,
+        segments: [],
+      },
+      consequences,
+      working: {
+        title: `Continue vs Bank (${missionLabel})`,
+        baseLabel: `${boundedSuffix} letter(s) accumulated`,
+        orderedSteps: [
+          { label: "Mission", deltaText: missionLabel, privateToViewer: false },
+          { label: "Accumulated letters", deltaText: boundedSuffix, privateToViewer: false },
+          ...(context?.role !== undefined
+            ? [
+                {
+                  label: "Faction",
+                  deltaText: context.role === "insurgent" ? "Insurgent" : "Hegemony",
+                  privateToViewer: false,
+                },
+              ]
+            : []),
+        ],
+        finalTarget: `Resolve ${missionLabel} or continue drawing`,
+        notes: [],
+      },
+      knowledge: buildKnowledgeMeta(preview.kind, false),
+      commitAction: { label: commitLabel, enabled, disabledReason },
+    };
+  }
+
+  if (preview.kind === "bounded") {
+    const loCopy = formatContinueMissionCopy(preview.lower);
+    const hiCopy = formatContinueMissionCopy(preview.upper);
+    const minShift = Math.min(preview.lower.bankedShift, preview.upper.bankedShift);
+    const maxShift = Math.max(preview.lower.bankedShift, preview.upper.bankedShift);
+    const shiftText = minShift === maxShift ? `${minShift}` : `${minShift}–${maxShift}`;
+    const minSteps = Math.min(preview.lower.stepsToUnrest, preview.upper.stepsToUnrest);
+    const maxSteps = Math.max(preview.lower.stepsToUnrest, preview.upper.stepsToUnrest);
+    const stepsText = minSteps === maxSteps ? `${minSteps}` : `${minSteps}–${maxSteps}`;
+
+    return {
+      outcomeBar: {
+        label: `Mission ${value.missionCode} — Banked Shift ${shiftText} / ${stepsText} to Unrest`,
+        percentage: null,
+        fractionText: `${shiftText}/${stepsText}`,
+        segments: [],
+      },
+      consequences: loCopy === hiCopy ? [loCopy] : [`Lower bound: ${loCopy}`, `Upper bound: ${hiCopy}`],
+      working: {
+        title: `Continue vs Bank (${value.missionCode})`,
+        baseLabel: `${stepsText} step(s) to Unrest`,
+        orderedSteps: [
+          { label: "Banked loyalty shift", deltaText: shiftText, privateToViewer: false },
+        ],
+        finalTarget: loCopy === hiCopy ? loCopy : `${loCopy} / ${hiCopy}`,
+        notes: [],
+      },
+      knowledge: buildKnowledgeMeta("bounded", false),
+      commitAction: { label: commitLabel, enabled, disabledReason },
+    };
+  }
+
   const conditionalCopy = formatContinueMissionCopy(value);
 
   return {
@@ -718,7 +973,7 @@ export function buildOddsCardFromContinueMission(
       finalTarget: conditionalCopy,
       notes: [],
     },
-    knowledge: buildKnowledgeMeta(preview.kind, false),
+    knowledge: buildKnowledgeMeta("exact", false),
     commitAction: { label: commitLabel, enabled, disabledReason },
   };
 }
@@ -732,7 +987,47 @@ export function buildOddsCardFromMissionSummary(
   if (preview.kind === "unknown") {
     return buildUnknownCard("Mission Summary", preview.reason, commitLabel, enabled, disabledReason);
   }
-  const value = preview.kind === "exact" ? preview.value : preview.upper;
+  if (preview.kind === "bounded") {
+    const lowerWorking = mapBreakdownWorking(preview.lower.breakdown);
+    const upperWorking = mapBreakdownWorking(preview.upper.breakdown);
+    const minDraws = Math.min(preview.lower.bonusDraws, preview.upper.bonusDraws);
+    const maxDraws = Math.max(preview.lower.bonusDraws, preview.upper.bonusDraws);
+    const drawsText = minDraws === maxDraws ? `${minDraws}` : `${minDraws}–${maxDraws}`;
+    const loFirst = preview.lower.singleLetterProbabilities[0];
+    const hiFirst = preview.upper.singleLetterProbabilities[0];
+    const firstRange =
+      loFirst !== undefined && hiFirst !== undefined
+        ? formatBoundedFractionRange(loFirst.probability, hiFirst.probability)
+        : null;
+
+    const consequences: string[] = [`Bonus draws: ${drawsText}`];
+    for (let i = 0; i < preview.upper.singleLetterProbabilities.length; i += 1) {
+      const hiEntry = preview.upper.singleLetterProbabilities[i]!;
+      const loEntry = preview.lower.singleLetterProbabilities[i] ?? hiEntry;
+      const r = formatBoundedFractionRange(loEntry.probability, hiEntry.probability);
+      consequences.push(`>= ${hiEntry.letters} ${preview.upper.missionCode}: ${r.fullText}`);
+    }
+
+    return {
+      outcomeBar: {
+        label:
+          firstRange !== null
+            ? `Mission ${preview.upper.missionCode} (${drawsText} bonus draws) · ${firstRange.fullText}`
+            : `Mission ${preview.upper.missionCode} (${drawsText} bonus draws)`,
+        percentage: null,
+        fractionText: firstRange?.fractionRangeText ?? null,
+        segments: [],
+      },
+      consequences,
+      working: buildBoundedWorking(lowerWorking, upperWorking),
+      knowledge: buildKnowledgeMeta(
+        "bounded",
+        lowerWorking.hasPrivateItems || upperWorking.hasPrivateItems,
+      ),
+      commitAction: { label: commitLabel, enabled, disabledReason },
+    };
+  }
+  const value = preview.value;
   const working = mapBreakdownWorking(value.breakdown);
   const firstProb = value.singleLetterProbabilities[0];
   const formattedFirst = firstProb !== undefined ? formatFraction(firstProb.probability) : null;
@@ -768,7 +1063,7 @@ export function buildOddsCardFromMissionSummary(
       finalTarget: working.finalTarget,
       notes: working.notes,
     },
-    knowledge: buildKnowledgeMeta(preview.kind, working.hasPrivateItems),
+    knowledge: buildKnowledgeMeta("exact", working.hasPrivateItems),
     commitAction: { label: commitLabel, enabled, disabledReason },
   };
 }
@@ -782,7 +1077,48 @@ export function buildOddsCardFromItemUse(
   if (preview.kind === "unknown") {
     return buildUnknownCard("Item Declaration", preview.reason, commitLabel, enabled, disabledReason);
   }
-  const value = preview.kind === "exact" ? preview.value : preview.upper;
+  if (preview.kind === "bounded") {
+    const loProb = preview.lower.breakdownProbability;
+    const hiProb = preview.upper.breakdownProbability;
+    const range =
+      loProb !== null && hiProb !== null
+        ? formatBoundedFractionRange(loProb, hiProb)
+        : null;
+    const isPrivate = preview.lower.privateToViewer || preview.upper.privateToViewer;
+    return {
+      outcomeBar: {
+        label:
+          range !== null
+            ? `Breakdown risk ${range.fullText}`
+            : "Breakdown risk (bounded)",
+        percentage: null,
+        fractionText: range?.fractionRangeText ?? null,
+        segments: [],
+      },
+      consequences: [
+        preview.upper.summary,
+        range !== null
+          ? `Breakdown chance: ${range.fullText}`
+          : "Bounded item effect depending on concealed enemy state.",
+      ],
+      working: {
+        title: `Item ${preview.upper.possessionId} (${preview.upper.modeId})`,
+        baseLabel: isPrivate ? "Undeclared personal item" : "Publicly declared item",
+        orderedSteps: [
+          {
+            label: preview.upper.summary,
+            deltaText: preview.upper.modeId,
+            privateToViewer: isPrivate,
+          },
+        ],
+        finalTarget: preview.upper.modeId,
+        notes: isPrivate ? ["Only you can see this until declared."] : [],
+      },
+      knowledge: buildKnowledgeMeta("bounded", isPrivate),
+      commitAction: { label: commitLabel, enabled, disabledReason },
+    };
+  }
+  const value = preview.value;
   const breakdownProb =
     value.breakdownProbability !== null ? formatFraction(value.breakdownProbability) : null;
 
@@ -818,7 +1154,7 @@ export function buildOddsCardFromItemUse(
       finalTarget: value.modeId,
       notes: value.privateToViewer ? ["Only you can see this until declared."] : [],
     },
-    knowledge: buildKnowledgeMeta(preview.kind, value.privateToViewer),
+    knowledge: buildKnowledgeMeta("exact", value.privateToViewer),
     commitAction: { label: commitLabel, enabled, disabledReason },
   };
 }

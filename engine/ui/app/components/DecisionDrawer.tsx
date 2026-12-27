@@ -16,10 +16,13 @@ import {
   attachDeclaredItemsToDraft,
   buildLiveOddsCard,
   createEmptyComposedDraftState,
+  filterEligibleSelectedItems,
+  formatComposedOptionLabel,
   formatLegalActionLabel,
   isTriggerSuppressedForTurn,
   listEligibleDrawerItemIds,
   resetComposedDraft,
+  resolveCommitButtonLabel,
   resolveComposedBuilder,
   resolveItemRespondTriggerKey,
   selectComposedOption,
@@ -49,9 +52,11 @@ export interface DecisionDrawerProps {
   readonly inputUnlocked: boolean;
   readonly suppressedItemTriggers: SuppressedTriggerMap;
   readonly onToggleSuppressItemTrigger: (triggerId: string, suppressed: boolean) => void;
-  readonly onSubmitAction: (action: GameAction) => void;
+  readonly onSubmitAction: (action: GameAction) => Promise<boolean> | boolean | void;
   readonly onClose: () => void;
   readonly returnFocusEl: HTMLElement | null;
+  readonly fallbackFocusEl?: HTMLElement | null;
+  readonly rejectionMessage?: string | null;
 }
 
 function buildFixturePreviewModelForPrompt(
@@ -176,6 +181,8 @@ export function DecisionDrawer({
   onSubmitAction,
   onClose,
   returnFocusEl,
+  fallbackFocusEl = null,
+  rejectionMessage = null,
 }: DecisionDrawerProps) {
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const isLiveMode = legal !== null;
@@ -187,6 +194,7 @@ export function DecisionDrawer({
   const [continueVariant, setContinueVariant] = useState<
     "unlock_draws" | "unlock_no_draws" | "short_no_unlocker" | "short_with_unlocker"
   >("unlock_draws");
+  const [submitting, setSubmitting] = useState<boolean>(false);
 
   // Live legal action selection state (reset whenever promptId changes)
   const [selectedEnumeratedIdx, setSelectedEnumeratedIdx] = useState<number>(0);
@@ -198,16 +206,57 @@ export function DecisionDrawer({
     setSelectedEnumeratedIdx(0);
     setComposedState(createEmptyComposedDraftState());
     setSelectedItems(isLiveMode ? [] : ["item_personal_shield"]);
+    setSubmitting(false);
   }, [prompt?.promptId, isLiveMode]);
 
   // Shared modal focus trap, Escape close & focus return (Gate J accessibility)
-  useModalFocusTrap(open, drawerRef, onClose, returnFocusEl);
+  useModalFocusTrap(open && prompt !== null, drawerRef, onClose, returnFocusEl, fallbackFocusEl);
 
   const includeInlineItems =
     prompt !== null &&
     (getDecisionPresentation(prompt.kind).inlineItemPanel ||
       prompt.kind === "item.respond" ||
       prompt.kind === "search.respond");
+
+  // U-P2-2: Resolve base draft without items first so eligible item intersection runs BEFORE builder & odds.
+  const baseLiveDraft = useMemo<Readonly<Record<string, unknown>>>(() => {
+    if (legal === null || prompt === null) {
+      return {};
+    }
+    if (legal.mode === "enumerated") {
+      const safeIdx =
+        selectedEnumeratedIdx >= 0 && selectedEnumeratedIdx < legal.actions.length
+          ? selectedEnumeratedIdx
+          : 0;
+      return legal.actions[safeIdx]?.payload ?? {};
+    }
+    return resolveComposedBuilder(legal.builder, composedState, [], false).draft;
+  }, [legal, prompt, selectedEnumeratedIdx, composedState]);
+
+  const eligibleLiveItemIds = useMemo<readonly string[]>(() => {
+    if (!isLiveMode || prompt === null) {
+      return [];
+    }
+    return listEligibleDrawerItemIds(observed, catalog, prompt, baseLiveDraft);
+  }, [isLiveMode, observed, catalog, prompt, baseLiveDraft]);
+
+  const effectiveSelectedItems = useMemo<readonly string[]>(
+    () =>
+      isLiveMode
+        ? filterEligibleSelectedItems(selectedItems, eligibleLiveItemIds)
+        : selectedItems,
+    [isLiveMode, selectedItems, eligibleLiveItemIds],
+  );
+
+  useEffect(() => {
+    if (!isLiveMode) {
+      return;
+    }
+    setSelectedItems((prev) => {
+      const pruned = filterEligibleSelectedItems(prev, eligibleLiveItemIds);
+      return pruned.length === prev.length ? prev : [...pruned];
+    });
+  }, [isLiveMode, eligibleLiveItemIds]);
 
   const liveResolution = useMemo(() => {
     if (legal === null || prompt === null) {
@@ -221,7 +270,7 @@ export function DecisionDrawer({
       const baseAction = legal.actions[safeIdx] ?? null;
       const draft = attachDeclaredItemsToDraft(
         baseAction?.payload ?? {},
-        selectedItems,
+        effectiveSelectedItems,
         includeInlineItems,
       );
       return {
@@ -238,14 +287,14 @@ export function DecisionDrawer({
     const resolved = resolveComposedBuilder(
       legal.builder,
       composedState,
-      selectedItems,
+      effectiveSelectedItems,
       includeInlineItems,
     );
     return {
       mode: "composed" as const,
       ...resolved,
     };
-  }, [legal, prompt, selectedEnumeratedIdx, composedState, selectedItems, includeInlineItems]);
+  }, [legal, prompt, selectedEnumeratedIdx, composedState, effectiveSelectedItems, includeInlineItems]);
 
   if (!open || prompt === null) {
     return null;
@@ -260,9 +309,9 @@ export function DecisionDrawer({
     observed.turn,
   );
 
-  // RC3-P1-1: In live mode, restrict inline item checkboxes strictly to items eligible for this prompt!
+  // RC3-P1-1 & U-P2-2: In live mode, restrict inline item checkboxes strictly to items eligible for this prompt & draft!
   const uniqueOwnedItems = isLiveMode
-    ? listEligibleDrawerItemIds(observed, catalog, prompt, liveResolution?.draft ?? {})
+    ? eligibleLiveItemIds
     : [
         ...new Set(
           (observed.planets ?? [])
@@ -284,6 +333,21 @@ export function DecisionDrawer({
     prompt.kind === "missions.bonusOrder" &&
     bonusOrder.indexOf("R") < bonusOrder.indexOf("D");
 
+  const lastComposedOptionLabel =
+    composedState.history.length > 0
+      ? composedState.history[composedState.history.length - 1]!.optionLabel
+      : null;
+
+  // U-P2-8: Derive commit button label dynamically from the selected action/option
+  const dynamicCommitLabel = isLiveMode
+    ? resolveCommitButtonLabel(
+        prompt.kind,
+        copy.commitLabel,
+        liveResolution?.action ?? null,
+        lastComposedOptionLabel,
+      )
+    : copy.commitLabel;
+
   const previewModel =
     isLiveMode && queries !== null
       ? buildLiveOddsCard(
@@ -293,8 +357,8 @@ export function DecisionDrawer({
           queries,
           liveResolution?.draft ?? {},
           liveResolution?.action ?? null,
-          copy.commitLabel,
-          Boolean(liveResolution?.canCommit && inputUnlocked),
+          dynamicCommitLabel,
+          Boolean(liveResolution?.canCommit && inputUnlocked && !submitting),
           liveResolution?.commitDisabledReason ?? null,
         )
       : buildFixturePreviewModelForPrompt(
@@ -304,40 +368,51 @@ export function DecisionDrawer({
           continueVariant,
         );
 
-  const handleCommit = () => {
-    if (!inputUnlocked) {
+  const handleCommit = async () => {
+    if (!inputUnlocked || submitting) {
       return;
     }
-    if (isLiveMode) {
-      const baseAction = liveResolution?.action;
-      if (baseAction === null || baseAction === undefined) {
+    setSubmitting(true);
+    try {
+      if (isLiveMode) {
+        const baseAction = liveResolution?.action;
+        if (baseAction === null || baseAction === undefined) {
+          return;
+        }
+        const finalAction = attachDeclaredItemsToAction(
+          baseAction,
+          effectiveSelectedItems,
+          includeInlineItems,
+          isSuppressed ? triggerId : null,
+        );
+        const accepted = await Promise.resolve(onSubmitAction(finalAction));
+        // U-P2-5: Keep DecisionDrawer open when submission is rejected
+        if (accepted !== false) {
+          onClose();
+        }
         return;
       }
-      const eligibleSelectedItems = selectedItems.filter((id) => uniqueOwnedItems.includes(id));
-      const finalAction = attachDeclaredItemsToAction(
-        baseAction,
-        eligibleSelectedItems,
-        includeInlineItems,
-        isSuppressed ? triggerId : null,
+      const accepted = await Promise.resolve(
+        onSubmitAction({
+          kind: prompt.kind,
+          payload: {
+            declaredItemIds: [...selectedItems],
+            declaredItems: [...selectedItems],
+            mode: selectedMode,
+            bonusOrder,
+            ...(prompt.kind === "item.respond" && isSuppressed
+              ? { optOut: true, optOutTriggerKey: triggerId, triggerKey: triggerId, triggerId }
+              : {}),
+            summary: `${copy.commitLabel} (${prompt.kind})`,
+          },
+        }),
       );
-      onSubmitAction(finalAction);
-      onClose();
-      return;
+      if (accepted !== false) {
+        onClose();
+      }
+    } finally {
+      setSubmitting(false);
     }
-    onSubmitAction({
-      kind: prompt.kind,
-      payload: {
-        declaredItemIds: [...selectedItems],
-        declaredItems: [...selectedItems],
-        mode: selectedMode,
-        bonusOrder,
-        ...(prompt.kind === "item.respond" && isSuppressed
-          ? { optOut: true, optOutTriggerKey: triggerId, triggerKey: triggerId, triggerId }
-          : {}),
-        summary: `${copy.commitLabel} (${prompt.kind})`,
-      },
-    });
-    onClose();
   };
 
   return (
@@ -371,6 +446,13 @@ export function DecisionDrawer({
 
         <p style="margin:0;">{copy.description}</p>
 
+        {rejectionMessage !== null && rejectionMessage.length > 0 && (
+          <div class="sp-alert-banner" role="alert" data-testid="drawer-rejection-banner">
+            <span class="sp-alert-icon" aria-hidden="true">!</span>
+            <div>{rejectionMessage}</div>
+          </div>
+        )}
+
         {/* Live LegalActionSet Controls (Enumerated or Composed ActionBuilder) */}
         {liveResolution !== null && liveResolution.mode === "enumerated" && (
           <fieldset class="sp-section" aria-label="Legal Actions">
@@ -384,7 +466,7 @@ export function DecisionDrawer({
                   aria-pressed={liveResolution.selectedIdx === idx}
                   onClick={() => setSelectedEnumeratedIdx(idx)}
                 >
-                  {formatLegalActionLabel(action, catalog)}
+                  {formatLegalActionLabel(action, catalog, observed)}
                 </button>
               ))}
             </div>
@@ -407,6 +489,7 @@ export function DecisionDrawer({
               <div style="display:flex;flex-direction:column;gap:6px;" data-testid="live-legal-options">
                 {liveResolution.desc.options.map((opt) => {
                   const isSelected = liveResolution.activeOptionId === opt.id;
+                  const displayLabel = formatComposedOptionLabel(opt, observed, catalog);
                   return (
                     <div key={opt.id} style="display:flex;flex-direction:column;gap:2px;">
                       <button
@@ -417,11 +500,11 @@ export function DecisionDrawer({
                         onClick={() => {
                           const step = liveResolution.desc.step;
                           setComposedState((prev) =>
-                            selectComposedOption(prev, step, opt.id, opt.label, opt.data),
+                            selectComposedOption(prev, step, opt.id, displayLabel, opt.data),
                           );
                         }}
                       >
-                        {opt.label}
+                        {displayLabel}
                       </button>
                       {!opt.enabled && opt.disabledReason !== undefined && (
                         <span class="sp-muted">{opt.disabledReason}</span>
@@ -450,7 +533,10 @@ export function DecisionDrawer({
                 {liveResolution.hasDraftSteps && (
                   <button
                     type="button"
-                    onClick={() => setComposedState(resetComposedDraft())}
+                    onClick={() => {
+                      setComposedState(resetComposedDraft());
+                      setSelectedItems([]);
+                    }}
                   >
                     Reset Draft
                   </button>
@@ -555,7 +641,7 @@ export function DecisionDrawer({
                 >
                   <input
                     type="checkbox"
-                    checked={selectedItems.includes(itemId)}
+                    checked={effectiveSelectedItems.includes(itemId)}
                     onChange={() => toggleItem(itemId)}
                   />
                   <span>{itemNameById.get(itemId) ?? itemId}</span>
@@ -591,22 +677,26 @@ export function DecisionDrawer({
         <OddsCard
           model={previewModel}
           viewerRole={observed.viewerRole}
-          onCommit={handleCommit}
+          onCommit={() => void handleCommit()}
         />
 
         {!isLiveMode && presentation.passLabel !== null && (
           <button
             type="button"
-            disabled={!inputUnlocked}
-            onClick={() => {
-              onSubmitAction({
-                kind: prompt.kind,
-                payload: {
-                  pass: true,
-                  summary: `${presentation.passLabel} (${prompt.kind})`,
-                },
-              });
-              onClose();
+            disabled={!inputUnlocked || submitting}
+            onClick={async () => {
+              const accepted = await Promise.resolve(
+                onSubmitAction({
+                  kind: prompt.kind,
+                  payload: {
+                    pass: true,
+                    summary: `${presentation.passLabel} (${prompt.kind})`,
+                  },
+                }),
+              );
+              if (accepted !== false) {
+                onClose();
+              }
             }}
           >
             {presentation.passLabel}

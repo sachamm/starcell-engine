@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type {
   DecisionKind,
   EventLogEntry,
@@ -17,6 +17,7 @@ import {
   isTriggerSuppressedForTurn,
   mapPhaseToRailStep,
   pruneSuppressedTriggersForTurn,
+  resolveDecidingRole,
   resolveItemRespondTriggerKey,
   resolveTerminalOutcome,
   setTriggerSuppressedForTurn,
@@ -28,6 +29,7 @@ import {
   enqueueViewUpdate,
   PLAYBACK_DELAY_MS,
   PLAYBACK_SPEEDS,
+  resolveBeatDisplaySummary,
   setPlaybackSpeed,
   skipAllPlaybackBeats,
   type PlaybackSpeed,
@@ -152,6 +154,11 @@ export function App({ clientFactory }: AppProps) {
   const [playback, setPlayback] = useState<PlaybackState>(() => createPlaybackState("Normal"));
   const [seededEvents, setSeededEvents] = useState<readonly EventLogEntry[]>([]);
   const [statusMessage, setStatusMessage] = useState<string>("");
+  const [statusToast, setStatusToast] = useState<{
+    readonly message: string;
+    readonly tone: "info" | "error";
+  } | null>(null);
+  const [drawerRejectionMessage, setDrawerRejectionMessage] = useState<string | null>(null);
   const [submitSeq, setSubmitSeq] = useState<number>(0);
 
   const [viewMode, setViewMode] = useState<"map" | "list">("map");
@@ -181,11 +188,24 @@ export function App({ clientFactory }: AppProps) {
 
   const openDrawerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const openHelpTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const actionBarRef = useRef<HTMLElement | null>(null);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
+  const catalogRef = useRef<PublicCatalog | null>(null);
+  catalogRef.current = catalog;
   const lastAutoSuppressedPromptIdRef = useRef<string | null>(null);
   const suppressedEditedPromptIdRef = useRef<string | null>(null);
   const modalOpenRef = useRef<boolean>(false);
   modalOpenRef.current = drawerOpen || helpOpen;
+
+  const notifyUserStatus = useCallback(
+    (message: string, tone: "info" | "error" = "info", showVisibleToast = true) => {
+      setStatusMessage(message);
+      if (showVisibleToast) {
+        setStatusToast({ message, tone });
+      }
+    },
+    [],
+  );
 
   const effectivePersistence = useMemo(() => {
     if (session === null) {
@@ -213,6 +233,8 @@ export function App({ clientFactory }: AppProps) {
     setSession(created);
     setDrawerOpen(false);
     setStatusMessage("");
+    setStatusToast(null);
+    setDrawerRejectionMessage(null);
     setStorageRecoveryMessage(null);
     setSuppressedItemTriggers({});
     setAiStatus({ state: "idle", message: null, failures: 0 });
@@ -220,31 +242,36 @@ export function App({ clientFactory }: AppProps) {
     suppressedEditedPromptIdRef.current = null;
 
     let cancelled = false;
-    void created.client.getView().then(async (roleView) => {
-      if (cancelled) return;
-      setCatalog(roleView.catalog);
-      setPlayback((prev) =>
-        createPlaybackState(prev.speed, roleView.observed, roleView.view),
-      );
-      const firstPlanet = roleView.observed.planets?.[0];
-      const firstEnviron = firstPlanet?.environs[0];
-      if (firstPlanet !== undefined) {
-        setSelectedPlanetId(firstPlanet.id);
-      }
-      if (firstEnviron !== undefined) {
-        setSelectedEnvironId(firstEnviron.id);
-      }
-      const existingEvents = await created.client.getEvents(0);
-      if (!cancelled) {
-        setSeededEvents(existingEvents);
-      }
-    });
+    void created.client
+      .getView()
+      .then(async (roleView) => {
+        if (cancelled) return;
+        catalogRef.current = roleView.catalog;
+        setCatalog(roleView.catalog);
+        setPlayback((prev) =>
+          createPlaybackState(prev.speed, roleView.observed, roleView.view),
+        );
+        const firstPlanet = roleView.observed.planets?.[0];
+        const firstEnviron = firstPlanet?.environs[0];
+        if (firstPlanet !== undefined) {
+          setSelectedPlanetId(firstPlanet.id);
+        }
+        if (firstEnviron !== undefined) {
+          setSelectedEnvironId(firstEnviron.id);
+        }
+        const existingEvents = await created.client.getEvents(0);
+        if (!cancelled) {
+          setSeededEvents(existingEvents);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          notifyUserStatus("Failed to initialize bound seat view.", "error", true);
+        }
+      });
 
     const unsubscribe = created.client.subscribe((update) => {
-      if (update.beats.length > 0) {
-        setStatusMessage("");
-      }
-      setPlayback((prev) => enqueueViewUpdate(prev, update));
+      setPlayback((prev) => enqueueViewUpdate(prev, update, catalogRef.current));
     });
 
     const unsubscribeAiStatus = created.onAiStatusChange?.((nextStatus) => {
@@ -259,7 +286,7 @@ export function App({ clientFactory }: AppProps) {
       unsubscribeAiStatus?.();
       created.dispose?.();
     };
-  }, [clientFactory, sessionMode, seatRole, scenarioId, seed, presetId, fixtureKind]);
+  }, [clientFactory, sessionMode, seatRole, scenarioId, seed, presetId, fixtureKind, notifyUserStatus]);
 
   // Step through queued PresentationBeats according to playback speed
   useEffect(() => {
@@ -268,11 +295,11 @@ export function App({ clientFactory }: AppProps) {
     }
     const delay = PLAYBACK_DELAY_MS[playback.speed];
     if (delay === 0) {
-      setPlayback((prev) => skipAllPlaybackBeats(prev));
+      setPlayback((prev) => skipAllPlaybackBeats(prev, catalogRef.current));
       return;
     }
     const timer = window.setTimeout(() => {
-      setPlayback((prev) => advancePlaybackBeat(prev));
+      setPlayback((prev) => advancePlaybackBeat(prev, catalogRef.current));
     }, delay);
     return () => window.clearTimeout(timer);
   }, [playback.queue.length, playback.speed, playback.applied.length]);
@@ -305,23 +332,29 @@ export function App({ clientFactory }: AppProps) {
   );
 
   const handleSubmitAction = useCallback(
-    async (action: GameAction) => {
+    async (action: GameAction): Promise<boolean> => {
       if (session === null || activePrompt === null || playback.latestView === null) {
-        return;
+        return false;
       }
       const result = await session.client.submit({
         expectedView: playback.latestView as ViewVersion<Role>,
         promptId: activePrompt.promptId,
         action,
       });
-      if (!result.ok) {
-        setStatusMessage(`Submission rejected (${result.code}): ${result.message}`);
-      } else {
-        setStatusMessage(`Submitted ${action.kind}.`);
-      }
       setSubmitSeq((n) => n + 1);
+      if (!result.ok) {
+        const msg = `Submission rejected (${result.code}): ${result.message}`;
+        setDrawerRejectionMessage(msg);
+        notifyUserStatus(msg, "error", true);
+        return false;
+      }
+      setDrawerOpen(false);
+      setDrawerRejectionMessage(null);
+      setStatusMessage(`Submitted ${action.kind}.`);
+      setStatusToast((prev) => (prev?.tone === "error" ? null : prev));
+      return true;
     },
-    [session, activePrompt, playback.latestView],
+    [session, activePrompt, playback.latestView, notifyUserStatus],
   );
 
   const handleUndo = useCallback(async () => {
@@ -330,11 +363,11 @@ export function App({ clientFactory }: AppProps) {
     }
     const result = await session.client.undo(playback.latestView as ViewVersion<Role>);
     if (!result.ok) {
-      setStatusMessage(`Undo unavailable (${result.code}): ${result.message}`);
+      notifyUserStatus(`Undo unavailable (${result.code}): ${result.message}`, "error", true);
     } else {
-      setStatusMessage("Undid last reversible step.");
+      notifyUserStatus("Undid last reversible step.", "info", true);
     }
-  }, [session, playback.latestView]);
+  }, [session, playback.latestView, notifyUserStatus]);
 
   // Turn-scoped pruning for "Don't ask again this turn" item.respond suppressions
   useEffect(() => {
@@ -388,12 +421,12 @@ export function App({ clientFactory }: AppProps) {
 
   const handleExportSave = useCallback(async () => {
     if (effectivePersistence === null) {
-      setStatusMessage("Export unavailable for this session.");
+      notifyUserStatus("Export unavailable for this session.", "error", true);
       return;
     }
     const exported = await effectivePersistence.exportOpaqueDownloadPayload();
     if (!exported.ok) {
-      setStatusMessage(exported.message);
+      notifyUserStatus(exported.message, "error", true);
       return;
     }
     if (typeof window !== "undefined" && typeof document !== "undefined") {
@@ -408,31 +441,31 @@ export function App({ clientFactory }: AppProps) {
         document.body.removeChild(anchor);
         URL.revokeObjectURL(url);
         setStorageRecoveryMessage(null);
-        setStatusMessage("Exported save snapshot file.");
+        notifyUserStatus("Exported save snapshot file.", "info", true);
         return;
       } catch {
-        setStatusMessage("Export failed: unable to initiate file download.");
+        notifyUserStatus("Export failed: unable to initiate file download.", "error", true);
         return;
       }
     }
-    setStatusMessage("Exported save snapshot.");
-  }, [effectivePersistence, scenarioId, seatRole]);
+    notifyUserStatus("Exported save snapshot.", "info", true);
+  }, [effectivePersistence, scenarioId, seatRole, notifyUserStatus]);
 
   const handleSave = useCallback(async () => {
     if (effectivePersistence === null) {
-      setStatusMessage("Local save storage unavailable for this session.");
+      notifyUserStatus("Local save storage unavailable for this session.", "error", true);
       return;
     }
     const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
     const result = await effectivePersistence.saveToLocalSlot(key);
     if (!result.ok) {
-      setStatusMessage(result.message);
+      notifyUserStatus(result.message, "error", true);
       setStorageRecoveryMessage(result.offerExport ? result.message : null);
       return;
     }
     setStorageRecoveryMessage(null);
-    setStatusMessage("Saved snapshot.");
-  }, [effectivePersistence, sessionMode, scenarioId, seatRole]);
+    notifyUserStatus("Saved snapshot.", "info", true);
+  }, [effectivePersistence, sessionMode, scenarioId, seatRole, notifyUserStatus]);
 
   const refreshAfterRestore = useCallback(
     async (verb: "Loaded" | "Imported") => {
@@ -444,62 +477,67 @@ export function App({ clientFactory }: AppProps) {
       lastAutoSuppressedPromptIdRef.current = null;
       suppressedEditedPromptIdRef.current = null;
       setDrawerOpen(false);
+      setDrawerRejectionMessage(null);
       const roleView = await session.client.getView();
       const events = await session.client.getEvents(0);
+      catalogRef.current = roleView.catalog;
       setCatalog(roleView.catalog);
       setSeededEvents(events);
       setStorageRecoveryMessage(null);
       setPlayback((prev) =>
         createPlaybackState(prev.speed, roleView.observed, roleView.view),
       );
-      setStatusMessage(`${verb} snapshot (Turn ${roleView.observed.turn}).`);
+      notifyUserStatus(`${verb} snapshot (Turn ${roleView.observed.turn}).`, "info", true);
     },
-    [session],
+    [session, notifyUserStatus],
   );
 
   const handleLoad = useCallback(async () => {
     if (effectivePersistence === null) {
-      setStatusMessage("Local save storage unavailable for this session.");
+      notifyUserStatus("Local save storage unavailable for this session.", "error", true);
       return;
     }
     const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
     const result = await effectivePersistence.loadFromLocalSlot(key);
     if (!result.ok) {
-      setStatusMessage(result.message);
+      notifyUserStatus(result.message, "error", true);
       return;
     }
     try {
       await refreshAfterRestore("Loaded");
     } catch {
-      setStatusMessage("Load failed: unable to refresh session state.");
+      notifyUserStatus("Load failed: unable to refresh session state.", "error", true);
     }
-  }, [effectivePersistence, sessionMode, scenarioId, seatRole, refreshAfterRestore]);
+  }, [effectivePersistence, sessionMode, scenarioId, seatRole, refreshAfterRestore, notifyUserStatus]);
 
   const handleImportSaveText = useCallback(
     async (raw: string) => {
       if (effectivePersistence === null) {
-        setStatusMessage("Import unavailable for this session.");
+        notifyUserStatus("Import unavailable for this session.", "error", true);
         return;
       }
       const result = await effectivePersistence.importOpaqueDownloadPayload(raw.trim());
       if (!result.ok) {
-        setStatusMessage(result.message);
+        notifyUserStatus(result.message, "error", true);
         return;
       }
       try {
         await refreshAfterRestore("Imported");
       } catch {
-        setStatusMessage("Import failed: unable to refresh session state.");
+        notifyUserStatus("Import failed: unable to refresh session state.", "error", true);
       }
     },
-    [effectivePersistence, refreshAfterRestore],
+    [effectivePersistence, refreshAfterRestore, notifyUserStatus],
   );
 
-  const handleCloseDrawer = useCallback(() => setDrawerOpen(false), []);
+  const handleCloseDrawer = useCallback(() => {
+    setDrawerOpen(false);
+    setDrawerRejectionMessage(null);
+  }, []);
   const handleCloseHelp = useCallback(() => setHelpOpen(false), []);
 
   const handleSpeedChange = useCallback((speed: PlaybackSpeed) => {
-    setPlayback((prev) => setPlaybackSpeed(prev, speed));
+    setPlayback((prev) => setPlaybackSpeed(prev, speed, catalogRef.current));
   }, []);
 
   const handleToggleSuppress = useCallback(
@@ -517,16 +555,40 @@ export function App({ clientFactory }: AppProps) {
     [observed, activePrompt],
   );
 
+  // Keep live shortcut state in a ref so the window keydown listener is never detached across
+  // drawer open/close or prompt transitions (eliminating async useEffect re-attachment races).
+  const shortcutStateRef = useRef({
+    shortcutsEnabled,
+    shortcuts,
+    drawerOpen,
+    helpOpen,
+    activePrompt,
+    inputUnlocked: playback.inputUnlocked,
+    undoAvailable: Boolean(observed?.undoStatus?.available),
+    queueLength: playback.queue.length,
+    handleUndo,
+  });
+  shortcutStateRef.current = {
+    shortcutsEnabled,
+    shortcuts,
+    drawerOpen,
+    helpOpen,
+    activePrompt,
+    inputUnlocked: playback.inputUnlocked,
+    undoAvailable: Boolean(observed?.undoStatus?.available),
+    queueLength: playback.queue.length,
+    handleUndo,
+  };
+
   // Remappable & disableable single-key shortcuts (suspended while any modal is open or inside text fields)
-  useEffect(() => {
-    if (!shortcutsEnabled || drawerOpen || helpOpen) {
-      return;
-    }
+  useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const st = shortcutStateRef.current;
       if (
+        !st.shortcutsEnabled ||
         modalOpenRef.current ||
-        drawerOpen ||
-        helpOpen ||
+        st.drawerOpen ||
+        st.helpOpen ||
         document.querySelector('[role="dialog"][aria-modal="true"]') !== null
       ) {
         return;
@@ -545,35 +607,49 @@ export function App({ clientFactory }: AppProps) {
         return;
       }
       const key = e.key.toLowerCase();
-      if (key === shortcuts.toggleView) {
+      if (key === st.shortcuts.toggleView) {
         e.preventDefault();
         setViewMode((prev) => (prev === "map" ? "list" : "map"));
-      } else if (key === shortcuts.openDecision && activePrompt !== null) {
+      } else if (key === st.shortcuts.openDecision && st.activePrompt !== null && st.inputUnlocked) {
         e.preventDefault();
         setDrawerOpen(true);
-      } else if (key === shortcuts.undo && observed?.undoStatus?.available) {
+      } else if (key === st.shortcuts.undo && st.undoAvailable) {
         e.preventDefault();
-        void handleUndo();
-      } else if (key === shortcuts.skipPlayback && playback.queue.length > 0) {
+        void st.handleUndo();
+      } else if (key === st.shortcuts.skipPlayback && st.queueLength > 0) {
         e.preventDefault();
-        setPlayback((prev) => skipAllPlaybackBeats(prev));
-      } else if (e.key === shortcuts.openHelp || key === shortcuts.openHelp) {
+        setPlayback((prev) => skipAllPlaybackBeats(prev, catalogRef.current));
+      } else if (e.key === st.shortcuts.openHelp || key === st.shortcuts.openHelp) {
         e.preventDefault();
         setHelpOpen(true);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    shortcutsEnabled,
-    shortcuts,
-    drawerOpen,
-    helpOpen,
-    activePrompt,
-    observed?.undoStatus?.available,
-    handleUndo,
-    playback.queue.length,
-  ]);
+  }, []);
+
+  // Close decision drawer automatically if the active prompt clears externally
+  useEffect(() => {
+    if (activePrompt === null && drawerOpen) {
+      setDrawerOpen(false);
+    }
+  }, [activePrompt, drawerOpen]);
+
+  // U-P2-6: When the next prompt unlocks while focus is resting on the action-bar fallback or body,
+  // cleanly transfer focus to the newly unlocked decision trigger button.
+  useEffect(() => {
+    if (!playback.inputUnlocked || activePrompt === null || drawerOpen || helpOpen) {
+      return;
+    }
+    const trigger = openDrawerTriggerRef.current;
+    if (trigger === null || trigger.disabled) {
+      return;
+    }
+    const activeEl = document.activeElement;
+    if (activeEl === actionBarRef.current || activeEl === document.body) {
+      trigger.focus();
+    }
+  }, [playback.inputUnlocked, activePrompt?.promptId, drawerOpen, helpOpen]);
 
   if (observed === null || catalog === null) {
     return (
@@ -584,7 +660,8 @@ export function App({ clientFactory }: AppProps) {
   }
 
   const activeTurnRole = observed.turnContext?.activeTurnRole ?? observed.viewerRole;
-  const decidingRole = activePrompt?.role ?? activeTurnRole;
+  // U-P2-11: Compute "Who Decides" from observed.pendingDecisions[0]?.role first
+  const decidingRole = resolveDecidingRole(observed);
   const liveVictoryPreview =
     session?.queries !== undefined ? session.queries.explainVictory(observed, catalog) : null;
   const vpInfo =
@@ -594,7 +671,15 @@ export function App({ clientFactory }: AppProps) {
           threshold: liveVictoryPreview.value.vpThreshold,
         }
       : computeInsurgentVp(observed, catalog);
-  const liveAnnouncement = statusMessage || playback.lastAnnouncement;
+  const beatAnnouncement =
+    playback.currentBeat !== null
+      ? resolveBeatDisplaySummary(
+          playback.currentBeat.kind,
+          playback.currentBeat.summary,
+          playback.currentBeat.detail,
+          catalog,
+        )
+      : playback.lastAnnouncement;
 
   return (
     <div
@@ -602,7 +687,7 @@ export function App({ clientFactory }: AppProps) {
       data-viewer-role={observed.viewerRole}
       data-session-mode={sessionMode}
     >
-      {/* Polite ARIA live region for dice / beat / result announcements */}
+      {/* U-P2-4: Dedicated polite ARIA live region for action/save/load/undo/rejection status */}
       <div
         class="sr-only"
         role="status"
@@ -611,7 +696,18 @@ export function App({ clientFactory }: AppProps) {
         data-testid="aria-live-region"
         data-submit-seq={String(submitSeq)}
       >
-        {liveAnnouncement}
+        {statusMessage}
+      </div>
+
+      {/* U-P2-3 & U-P2-4: Separate polite ARIA live region for formatted game beat results */}
+      <div
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="aria-beat-region"
+      >
+        {beatAnnouncement}
       </div>
 
       {/* 48px Header */}
@@ -772,7 +868,9 @@ export function App({ clientFactory }: AppProps) {
                   void file
                     .text()
                     .then((text) => handleImportSaveText(text))
-                    .catch(() => setStatusMessage("Import failed: unable to read selected file."));
+                    .catch(() =>
+                      notifyUserStatus("Import failed: unable to read selected file.", "error", true),
+                    );
                 }}
               />
             </>
@@ -979,8 +1077,33 @@ export function App({ clientFactory }: AppProps) {
         </div>
       )}
 
+      {/* U-P2-5: Visible non-blocking status/toast banner for Save, Load, Undo, Import & Rejections */}
+      {statusToast !== null && (
+        <div
+          class={`sp-toast sp-toast-${statusToast.tone}`}
+          role={statusToast.tone === "error" ? "alert" : "status"}
+          data-testid="status-toast"
+          data-tone={statusToast.tone}
+        >
+          <span class="sp-toast-message">{statusToast.message}</span>
+          <button
+            type="button"
+            class="sp-toast-dismiss"
+            aria-label="Dismiss notification"
+            onClick={() => setStatusToast(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* 64px Bottom Action Bar */}
-      <footer class="sp-action-bar" aria-label="Action bar">
+      <footer
+        ref={actionBarRef}
+        tabIndex={-1}
+        class="sp-action-bar"
+        aria-label="Action bar"
+      >
         <div class="sp-action-summary" data-testid="action-bar-summary">
           {observed.phase === "game_over" ? (
             (() => {
@@ -1020,7 +1143,7 @@ export function App({ clientFactory }: AppProps) {
           {playback.queue.length > 0 && (
             <button
               type="button"
-              onClick={() => setPlayback((prev) => skipAllPlaybackBeats(prev))}
+              onClick={() => setPlayback((prev) => skipAllPlaybackBeats(prev, catalogRef.current))}
             >
               Skip Beats
             </button>
@@ -1078,9 +1201,11 @@ export function App({ clientFactory }: AppProps) {
         inputUnlocked={playback.inputUnlocked}
         suppressedItemTriggers={suppressedItemTriggers}
         onToggleSuppressItemTrigger={handleToggleSuppress}
-        onSubmitAction={(action) => void handleSubmitAction(action)}
+        onSubmitAction={handleSubmitAction}
         onClose={handleCloseDrawer}
         returnFocusEl={openDrawerTriggerRef.current}
+        fallbackFocusEl={actionBarRef.current}
+        rejectionMessage={drawerRejectionMessage}
       />
 
       {/* Accessible Help & Shortcuts Dialog */}
@@ -1092,6 +1217,7 @@ export function App({ clientFactory }: AppProps) {
         onUpdateShortcut={(key, val) => setShortcuts((prev) => ({ ...prev, [key]: val }))}
         onClose={handleCloseHelp}
         returnFocusEl={openHelpTriggerRef.current}
+        fallbackFocusEl={actionBarRef.current}
       />
     </div>
   );

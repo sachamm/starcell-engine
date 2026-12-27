@@ -4,25 +4,52 @@ import { useLayoutEffect, useRef } from "preact/hooks";
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
+function isElementFocusable(el: HTMLElement | null): el is HTMLElement {
+  if (el === null || !el.isConnected) {
+    return false;
+  }
+  if ("disabled" in el && (el as HTMLButtonElement).disabled) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Shared accessible modal keyboard controller:
  * - Moves focus into the dialog on open
  * - Traps Tab / Shift+Tab strictly within dialog focusables
  * - Closes on Escape
- * - Restores focus to `returnFocusEl` on close (open -> closed transition)
+ * - Restores focus to `returnFocusEl` on close, falling back to `fallbackFocusEl`
+ *   (or the action bar) so focus never drops to `document.body`.
  */
 export function useModalFocusTrap(
   open: boolean,
   containerRef: RefObject<HTMLElement | null>,
   onClose: () => void,
   returnFocusEl: HTMLElement | null,
+  fallbackFocusEl: HTMLElement | null = null,
 ): void {
   const wasOpenRef = useRef<boolean>(false);
 
   useLayoutEffect(() => {
     if (!open) {
-      if (wasOpenRef.current && returnFocusEl !== null) {
-        returnFocusEl.focus();
+      if (wasOpenRef.current) {
+        if (isElementFocusable(returnFocusEl)) {
+          returnFocusEl.focus();
+        }
+        if (
+          document.activeElement === null ||
+          document.activeElement === document.body
+        ) {
+          if (fallbackFocusEl !== null && fallbackFocusEl.isConnected) {
+            fallbackFocusEl.focus();
+          } else {
+            const stableFallback = document.querySelector<HTMLElement>(
+              'footer.sp-action-bar, main button:not([disabled]), header button:not([disabled])',
+            );
+            stableFallback?.focus();
+          }
+        }
       }
       wasOpenRef.current = false;
       return;
@@ -73,5 +100,5 @@ export function useModalFocusTrap(
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open, containerRef, onClose, returnFocusEl]);
+  }, [open, containerRef, onClose, returnFocusEl, fallbackFocusEl]);
 }

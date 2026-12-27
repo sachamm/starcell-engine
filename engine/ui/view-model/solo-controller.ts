@@ -82,6 +82,11 @@ export interface SoloAgentContinuationBridge {
   set(continuation: Readonly<Record<string, unknown>> | undefined): void;
 }
 
+export interface SoloAgentSeedBridge {
+  get(): string | undefined;
+  set(seed: string | undefined): void;
+}
+
 export interface SoloTimerScheduler {
   schedule(callback: () => void, delayMs: number): unknown;
   cancel(handle: unknown): void;
@@ -123,14 +128,35 @@ const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
 const DEFAULT_MAX_STALE_REVISIONS = 4;
 const SOLO_BLOB_PREFIX = "solo_v1:";
 
+/**
+ * Generates an independent 128-bit lowercase hex agentSeed from a caller-provided
+ * CSPRNG byte filler (e.g. browser `crypto.getRandomValues`), strictly decoupled
+ * from `matchSeed` (ADR 0004 D3 / V9).
+ */
+export function createIndependentAgentSeed(
+  fillRandomBytes: (bytes: Uint8Array) => Uint8Array,
+): string {
+  const bytes = new Uint8Array(16);
+  fillRandomBytes(bytes);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
 export function exportAiContinuationEnvelope(
   agent: SoloAiAgentLike,
+  agentSeed?: string,
 ): AiContinuationEnvelope | undefined {
+  const seedField =
+    typeof agentSeed === "string" && agentSeed.length > 0 ? { agentSeed } : {};
   if (typeof agent.exportState === "function") {
     return {
       format: "exportState",
       agentId: agent.id,
       policyVersion: agent.policyVersion ?? "v1",
+      ...seedField,
       state: agent.exportState(),
     };
   }
@@ -139,6 +165,7 @@ export function exportAiContinuationEnvelope(
       format: "snapshotMemory",
       agentId: agent.id,
       policyVersion: agent.policyVersion ?? "v1",
+      ...seedField,
       state: agent.snapshotMemory(),
     };
   }
@@ -226,12 +253,14 @@ function parseEmbeddedAgentContinuation(
   const format = raw["format"];
   const agentId = raw["agentId"];
   const policyVersion = raw["policyVersion"];
+  const agentSeed = raw["agentSeed"];
   if (
     (format !== "exportState" && format !== "snapshotMemory") ||
     typeof agentId !== "string" ||
     agentId.length === 0 ||
     typeof policyVersion !== "string" ||
     policyVersion.length === 0 ||
+    (agentSeed !== undefined && typeof agentSeed !== "string") ||
     !("state" in raw)
   ) {
     return { kind: "invalid" };
@@ -242,6 +271,7 @@ function parseEmbeddedAgentContinuation(
       format,
       agentId,
       policyVersion,
+      ...(typeof agentSeed === "string" && agentSeed.length > 0 ? { agentSeed } : {}),
       state: raw["state"],
     },
   };
@@ -253,6 +283,7 @@ async function transactionalRestoreHostAndAi(
   aiAgent: SoloAiAgentLike | undefined,
   aiContinuation: AiContinuationEnvelope | undefined,
   agentContinuationBridge?: SoloAgentContinuationBridge,
+  agentSeedBridge?: SoloAgentSeedBridge,
 ): Promise<void> {
   if (aiAgent !== undefined && aiContinuation !== undefined) {
     const compatErr = validateAiContinuationCompatibility(aiAgent, aiContinuation);
@@ -266,10 +297,11 @@ async function transactionalRestoreHostAndAi(
   let prevHostBlob: OpaqueSaveBlob | null = null;
   let prevAiEnvelope: AiContinuationEnvelope | undefined;
   const prevBridgeContinuation = agentContinuationBridge?.get();
+  const prevAgentSeed = agentSeedBridge?.get();
   if (agentContinuationBridge !== undefined || (aiAgent !== undefined && aiContinuation !== undefined)) {
     prevHostBlob = await hostStorage.exportSave();
     if (aiAgent !== undefined) {
-      prevAiEnvelope = exportAiContinuationEnvelope(aiAgent);
+      prevAiEnvelope = exportAiContinuationEnvelope(aiAgent, prevAgentSeed);
       if (aiContinuation !== undefined && prevAiEnvelope === undefined) {
         throw new Error("Unable to capture AI rollback state before import.");
       }
@@ -306,6 +338,9 @@ async function transactionalRestoreHostAndAi(
       }
       restoreAiContinuationEnvelope(aiAgent, effectiveContinuation);
       agentContinuationBridge?.set(effectiveContinuation as unknown as Readonly<Record<string, unknown>>);
+      if (effectiveContinuation.agentSeed !== undefined) {
+        agentSeedBridge?.set(effectiveContinuation.agentSeed);
+      }
     }
   } catch (err) {
     // Roll back both host and AI to pre-import snapshot on any failure
@@ -319,6 +354,13 @@ async function transactionalRestoreHostAndAi(
     if (agentContinuationBridge !== undefined) {
       try {
         agentContinuationBridge.set(prevBridgeContinuation);
+      } catch {
+        // Best-effort rollback
+      }
+    }
+    if (agentSeedBridge !== undefined) {
+      try {
+        agentSeedBridge.set(prevAgentSeed);
       } catch {
         // Best-effort rollback
       }
@@ -350,10 +392,15 @@ export function createSoloSessionStorageWrapper(
   aiAgent: SoloAiAgentLike,
   onAfterImport?: () => void,
   agentContinuationBridge?: SoloAgentContinuationBridge,
+  agentSeed?: string | SoloAgentSeedBridge,
 ): SessionStorageClient {
+  const seedBridge: SoloAgentSeedBridge | undefined =
+    typeof agentSeed === "string"
+      ? { get: () => agentSeed, set: () => {} }
+      : agentSeed;
   return {
     exportSave: async (): Promise<OpaqueSaveBlob> => {
-      const aiContinuation = exportAiContinuationEnvelope(aiAgent);
+      const aiContinuation = exportAiContinuationEnvelope(aiAgent, seedBridge?.get());
       if (agentContinuationBridge !== undefined) {
         agentContinuationBridge.set(
           aiContinuation !== undefined
@@ -406,6 +453,7 @@ export function createSoloSessionStorageWrapper(
           aiAgent,
           rawAiCont as AiContinuationEnvelope | undefined,
           agentContinuationBridge,
+          seedBridge,
         );
       } else {
         await transactionalRestoreHostAndAi(
@@ -414,6 +462,7 @@ export function createSoloSessionStorageWrapper(
           aiAgent,
           undefined,
           agentContinuationBridge,
+          seedBridge,
         );
       }
       onAfterImport?.();
@@ -424,11 +473,16 @@ export function createSoloSessionStorageWrapper(
 export function createTrustedLocalPersistence(options: {
   readonly hostStorage: SessionStorageClient;
   readonly aiAgent?: SoloAiAgentLike;
+  readonly agentSeed?: string | SoloAgentSeedBridge;
   readonly agentContinuationBridge?: SoloAgentContinuationBridge;
   readonly getDefaultStorage: () => SoloStorageLike | null;
   readonly onAfterImport?: () => void;
 }): SoloLocalPersistenceClient {
-  const { hostStorage, aiAgent, agentContinuationBridge, getDefaultStorage, onAfterImport } = options;
+  const { hostStorage, aiAgent, agentSeed, agentContinuationBridge, getDefaultStorage, onAfterImport } = options;
+  const seedBridge: SoloAgentSeedBridge | undefined =
+    typeof agentSeed === "string"
+      ? { get: () => agentSeed, set: () => {} }
+      : agentSeed;
 
   const resolveStorage = (override?: SoloStorageLike): SoloStorageLike | null => {
     if (override !== undefined) {
@@ -457,7 +511,7 @@ export function createTrustedLocalPersistence(options: {
       }
       try {
         const aiContinuation =
-          aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent) : undefined;
+          aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent, seedBridge?.get()) : undefined;
         // RC3-P2-4: Only overwrite agentContinuationBridge when aiAgent is present;
         // preserve existing bridge continuation when aiAgent is absent!
         if (aiAgent !== undefined && agentContinuationBridge !== undefined) {
@@ -539,6 +593,7 @@ export function createTrustedLocalPersistence(options: {
           aiAgent,
           decoded.aiContinuation,
           agentContinuationBridge,
+          seedBridge,
         );
         onAfterImport?.();
         return { ok: true };
@@ -555,7 +610,7 @@ export function createTrustedLocalPersistence(options: {
     async exportOpaqueDownloadPayload() {
       try {
         const aiContinuation =
-          aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent) : undefined;
+          aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent, seedBridge?.get()) : undefined;
         // RC3-P2-4: Preserve existing bridge continuation when aiAgent is absent!
         if (aiAgent !== undefined && agentContinuationBridge !== undefined) {
           agentContinuationBridge.set(
@@ -591,6 +646,7 @@ export function createTrustedLocalPersistence(options: {
           aiAgent,
           decoded.aiContinuation,
           agentContinuationBridge,
+          seedBridge,
         );
         onAfterImport?.();
         return { ok: true };
