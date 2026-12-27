@@ -22,8 +22,12 @@ import type {
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type RulesetConfig } from "./config.js";
 import type { DecisionKind, DecisionWindow, PendingDecision, VisiblePrompt } from "./decisions.js";
 import type { DomainEvent, EventLogEntry } from "./events.js";
-import type { CardId, EntityId, PromptId, Role, UnitTemplateId } from "./ids.js";
-import { checkStateInvariants, validateRevealGrants } from "./invariants.js";
+import type { CardId, EntityId, PromptId, Role, ScenarioId, UnitTemplateId } from "./ids.js";
+import {
+  checkStateInvariants,
+  validateRevealGrants,
+  type InvariantCheckOptions,
+} from "./invariants.js";
 import { LocalSeatClient, LocalSessionStorageClient } from "./local-client.js";
 import {
   collectConcealedEnemyUnitIds,
@@ -52,6 +56,8 @@ import {
   validateRecordedAction,
   verifyReplay,
   type AuthoritativeSaveSnapshot,
+  type LegacyEventVisibilityReconstructionContext,
+  type LegacyEventVisibilityReconstructionResult,
   type ProjectedRoleHistorySnapshot,
   type ReplayHostDriver,
   type SaveValidationExpectations,
@@ -128,6 +134,7 @@ export interface LocalGameHostOptions {
   readonly undoAllowlist?: ReadonlySet<DecisionKind>;
   readonly expectedDeckMultiset?: readonly CardId[];
   readonly replayHeader?: Partial<ReplayHeader>;
+  readonly createGenesisState?: (seed: string, scenarioId: ScenarioId) => GameState;
   readonly onFaultTestHook?: (stage: TransactionStage, workingState: GameState) => void;
 }
 
@@ -316,6 +323,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   readonly #undoAllowlist: ReadonlySet<DecisionKind>;
   readonly #expectedDeckMultiset: readonly CardId[] | undefined;
   readonly #replayHeaderOverrides: Partial<ReplayHeader> | undefined;
+  readonly #createGenesisState: ((seed: string, scenarioId: ScenarioId) => GameState) | undefined;
   readonly #onFaultTestHook:
     | ((stage: TransactionStage, workingState: GameState) => void)
     | undefined;
@@ -373,6 +381,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#undoAllowlist = DEFAULT_UNDO_ALLOWLIST;
       this.#expectedDeckMultiset = undefined;
       this.#replayHeaderOverrides = undefined;
+      this.#createGenesisState = undefined;
       this.#onFaultTestHook = undefined;
       this.#catalog = buildFallbackCatalog(clonedInitial);
     } else {
@@ -386,6 +395,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ? [...reducerOrOptions.expectedDeckMultiset]
         : undefined;
       this.#replayHeaderOverrides = reducerOrOptions.replayHeader;
+      this.#createGenesisState = reducerOrOptions.createGenesisState;
       this.#onFaultTestHook = reducerOrOptions.onFaultTestHook;
       this.#catalog = reducerOrOptions.catalog
         ? deepCloneJson(reducerOrOptions.catalog)
@@ -506,10 +516,16 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       return;
     }
     this.#onFaultTestHook?.("during_event_materialization", occurrenceState);
-    // Validate transient revealGrants BEFORE materializing any event (TA-P1-4).
+    // Validate transient revealGrants (including turn expiry) BEFORE materializing any event (TA-P1-4, F3).
     const grantViolations = validateRevealGrants(
       occurrenceState.revealGrants,
       occurrenceState.board,
+      {
+        ...(Number.isSafeInteger(occurrenceState.turn) ? { currentTurn: occurrenceState.turn } : {}),
+        keepMobileRevealed: this.#getRulesetConfig().variantFlags.keepMobileRevealed,
+        ...(occurrenceState.board !== undefined ? { units: occurrenceState.board.units } : {}),
+        unitTemplatesById: this.#unitTemplatesById,
+      },
     );
     if (grantViolations.length > 0) {
       throw new Error(
@@ -759,7 +775,19 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     return {
       ...(state.board !== undefined ? { board: state.board } : {}),
       unitTemplatesById: this.#unitTemplatesById,
+      keepMobileRevealed: this.#getRulesetConfig().variantFlags.keepMobileRevealed,
+      currentTurn: state.turn,
       ...(state.revealGrants !== undefined ? { revealGrants: state.revealGrants } : {}),
+    };
+  }
+
+  #buildInvariantCheckOptions(): InvariantCheckOptions {
+    return {
+      ...(this.#expectedDeckMultiset !== undefined
+        ? { expectedDeckMultiset: this.#expectedDeckMultiset }
+        : {}),
+      keepMobileRevealed: this.#getRulesetConfig().variantFlags.keepMobileRevealed,
+      unitTemplatesById: this.#unitTemplatesById,
     };
   }
 
@@ -912,11 +940,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         return { ok: false, code: "ENGINE_FAULT", message: STATIC_ERROR_MESSAGES.ENGINE_FAULT };
       }
       const nextStateBase = run.state;
-      const inv = checkStateInvariants(nextStateBase, {
-        ...(this.#expectedDeckMultiset !== undefined
-          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
-          : {}),
-      });
+      const inv = checkStateInvariants(nextStateBase, this.#buildInvariantCheckOptions());
       if (!inv.ok) {
         return { ok: false, code: "ENGINE_FAULT", message: STATIC_ERROR_MESSAGES.ENGINE_FAULT };
       }
@@ -944,11 +968,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         },
         stagedHistory,
       );
-      const postInv = checkStateInvariants(committed, {
-        ...(this.#expectedDeckMultiset !== undefined
-          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
-          : {}),
-      });
+      const postInv = checkStateInvariants(committed, this.#buildInvariantCheckOptions());
       if (!postInv.ok) {
         return { ok: false, code: "ENGINE_FAULT", message: STATIC_ERROR_MESSAGES.ENGINE_FAULT };
       }
@@ -1186,11 +1206,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       };
 
       // 7. Validate committed-boundary stage invariants
-      const inv = checkStateInvariants(workingState, {
-        ...(this.#expectedDeckMultiset !== undefined
-          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
-          : {}),
-      });
+      const inv = checkStateInvariants(workingState, this.#buildInvariantCheckOptions());
       if (!inv.ok) {
         return makeSeatError("ENGINE_FAULT");
       }
@@ -1268,11 +1284,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       );
 
       // Re-validate committed state AFTER viewRevision increments and visibility attachment (TA-P2-11).
-      const postInv = checkStateInvariants(committedState, {
-        ...(this.#expectedDeckMultiset !== undefined
-          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
-          : {}),
-      });
+      const postInv = checkStateInvariants(committedState, this.#buildInvariantCheckOptions());
       if (!postInv.ok) {
         return makeSeatError("ENGINE_FAULT");
       }
@@ -1374,11 +1386,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         this.#undoState.checkpoint,
       );
 
-      const inv = checkStateInvariants(undoneState, {
-        ...(this.#expectedDeckMultiset !== undefined
-          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
-          : {}),
-      });
+      const inv = checkStateInvariants(undoneState, this.#buildInvariantCheckOptions());
       if (!inv.ok) {
         return makeSeatError("ENGINE_FAULT");
       }
@@ -1387,11 +1395,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#stageRemainingEvents(stagedHistory, undoneState);
       const committedUndoneState = this.#attachEventVisibility(undoneState, stagedHistory);
 
-      const postInv = checkStateInvariants(committedUndoneState, {
-        ...(this.#expectedDeckMultiset !== undefined
-          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
-          : {}),
-      });
+      const postInv = checkStateInvariants(committedUndoneState, this.#buildInvariantCheckOptions());
       if (!postInv.ok) {
         return makeSeatError("ENGINE_FAULT");
       }
@@ -1558,11 +1562,16 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const expectations: SaveValidationExpectations = {
       ...baseExpectations,
       unitTemplatesById: baseExpectations.unitTemplatesById ?? this.#unitTemplatesById,
+      keepMobileRevealed:
+        baseExpectations.keepMobileRevealed ??
+        this.#getRulesetConfig().variantFlags.keepMobileRevealed,
       undoAllowlist: baseExpectations.undoAllowlist ?? this.#undoAllowlist,
       ...(this.#kernel !== undefined
         ? {
             verifyUndoCheckpointTransition: (ctx: UndoCheckpointVerificationContext) =>
               this.#verifyUndoCheckpointInSandbox(ctx),
+            reconstructLegacyEventVisibility: (ctx: LegacyEventVisibilityReconstructionContext) =>
+              this.#reconstructLegacyV2SaveViaGenesis(ctx),
           }
         : {}),
     };
@@ -1606,78 +1615,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       }
     }
 
-    // When the save originates from this host's genesis state, verify full deterministic replay
-    // parity (hashes, occurrence-time visibility, projectedHistory, lastKnown, and undo status).
-    if (
-      this.#kernel !== undefined &&
-      candidateState.revision > 0 &&
-      candidateHashes[0] === this.#initialGenesisHash
-    ) {
-      const genesisSandbox = new LocalGameHost(deepCloneJson(this.#initialGenesisState), {
-        kernel: this.#kernel,
-        catalog: this.#catalog,
-        sessionMode: this.#sessionMode,
-        humanRole: this.#humanRole,
-        undoAllowlist: this.#undoAllowlist,
-        ...(this.#expectedDeckMultiset !== undefined
-          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
-          : {}),
-        ...(this.#replayHeaderOverrides !== undefined
-          ? { replayHeader: this.#replayHeaderOverrides }
-          : {}),
-      });
-      const verified = verifyReplay(
-        {
-          header: snapshot.header,
-          actions: candidateState.actionLog,
-          stateHashesByRevision: candidateHashes,
-        },
-        genesisSandbox,
+    // F1: Whenever a rules kernel is installed, ALWAYS verify against an independently established
+    // authoritative genesis state (never skip verification when stateHashesByRevision[0] differs!).
+    if (this.#kernel !== undefined) {
+      this.#verifyAgainstAuthoritativeGenesis(
+        snapshot,
+        candidateState,
+        candidateHashes,
       );
-      if (!verified.ok) {
-        throw new ReplayValidationError(
-          "INVALID_CONTINUATION",
-          `Save import deterministic replay verification failed: ${verified.code}: ${verified.message}`,
-        );
-      }
-      if (genesisSandbox.getStateHash() !== snapshot.stateHash) {
-        throw new ReplayValidationError(
-          "INVALID_CONTINUATION",
-          "Replayed genesis state hash does not match imported snapshot.",
-        );
-      }
-      const replaySnap = genesisSandbox.getStateSnapshot();
-      if (
-        canonicalStringify(replaySnap.eventVisibilityBySeq ?? null) !==
-        canonicalStringify(candidateState.eventVisibilityBySeq ?? null)
-      ) {
-        throw new ReplayValidationError(
-          "INVALID_CONTINUATION",
-          "Imported eventVisibilityBySeq diverges from deterministic replay.",
-        );
-      }
-      if (
-        canonicalStringify(replaySnap.lastKnownByRole ?? null) !==
-        canonicalStringify(candidateState.lastKnownByRole ?? null)
-      ) {
-        throw new ReplayValidationError(
-          "INVALID_CONTINUATION",
-          "Imported lastKnownByRole diverges from deterministic replay.",
-        );
-      }
-      if (snapshot.projectedHistory !== undefined) {
-        for (const r of CANONICAL_ROLE_ORDER) {
-          if (
-            canonicalStringify(genesisSandbox.getEventsForRole(r, 0)) !==
-            canonicalStringify(snapshot.projectedHistory.eventsByRole[r])
-          ) {
-            throw new ReplayValidationError(
-              "INVALID_CONTINUATION",
-              `Imported projectedHistory events for role "${r}" diverge from deterministic replay.`,
-            );
-          }
-        }
-      }
     }
 
     const stagedHistory = this.#stageImportedProjectedHistory(
@@ -1830,13 +1775,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       if (
         this.#undoState.checkpoint === null ||
         this.#undoState.checkpoint.role !== record.role ||
+        record.turn !== this.#undoState.checkpoint.state.turn ||
+        record.phase !== this.#undoState.checkpoint.state.phase ||
         record.action.data?.["restoredCheckpointRevision"] !==
           this.#undoState.checkpoint.checkpointAuthoritativeRevision
       ) {
         return {
           ok: false,
           error:
-            "INVALID_ACTION: Recorded undo restoredCheckpointRevision does not match live checkpoint.",
+            "INVALID_ACTION: Recorded undo turn/phase/restoredCheckpointRevision does not match live checkpoint.",
         };
       }
       const viewRev = this.getViewRevision(record.role);
@@ -1887,6 +1834,293 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       action: record.action,
     });
     return res.ok ? { ok: true } : { ok: false, error: `${res.code}: ${res.message}` };
+  }
+
+  #buildSandboxHostOptions(header: ReplayHeader): LocalGameHostOptions {
+    const sandboxHeaderOverrides: Partial<ReplayHeader> = {
+      ...(this.#replayHeaderOverrides !== undefined
+        ? deepCloneJson(this.#replayHeaderOverrides)
+        : {}),
+      scenarioId: header.scenarioId,
+      rng: deepCloneJson(header.rng),
+    };
+    return {
+      kernel: this.#kernel!,
+      catalog: this.#catalog,
+      sessionMode: this.#sessionMode,
+      humanRole: this.#humanRole,
+      undoAllowlist: this.#undoAllowlist,
+      ...(this.#expectedDeckMultiset !== undefined
+        ? { expectedDeckMultiset: this.#expectedDeckMultiset }
+        : {}),
+      replayHeader: sandboxHeaderOverrides,
+      ...(this.#createGenesisState !== undefined
+        ? { createGenesisState: this.#createGenesisState }
+        : {}),
+    };
+  }
+
+  #resolveAuthoritativeGenesis(header: ReplayHeader): {
+    readonly state: GameState;
+    readonly hash: string;
+    readonly hostOptions: LocalGameHostOptions;
+  } {
+    if (this.#kernel === undefined) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "No rules kernel available to establish authoritative genesis state.",
+      );
+    }
+    if (header.campaignId !== this.#initialGenesisState.campaignId) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "Imported save campaignId does not match host genesis campaignId.",
+      );
+    }
+    const hostOptions = this.#buildSandboxHostOptions(header);
+    if (
+      header.scenarioId === this.#initialGenesisState.scenarioId &&
+      header.rng.seed === this.#initialGenesisState.rng.seed
+    ) {
+      return {
+        state: deepCloneJson(this.#initialGenesisState),
+        hash: this.#initialGenesisHash,
+        hostOptions,
+      };
+    }
+    if (this.#createGenesisState !== undefined) {
+      let built: GameState;
+      try {
+        built = deepCloneJson(this.#createGenesisState(header.rng.seed, header.scenarioId));
+      } catch (err) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          `Failed to reconstruct authoritative genesis state: ${err instanceof Error ? err.message : "unknown error"}.`,
+        );
+      }
+      if (
+        built.revision !== 0 ||
+        built.campaignId !== header.campaignId ||
+        built.scenarioId !== header.scenarioId ||
+        built.rng.seed !== header.rng.seed
+      ) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          "Reconstructed genesis state does not match imported save header identity.",
+        );
+      }
+      const gHost = new LocalGameHost(built, hostOptions);
+      return {
+        state: gHost.getStateSnapshot(),
+        hash: gHost.getStateHash(),
+        hostOptions,
+      };
+    }
+    throw new ReplayValidationError(
+      "INVALID_CONTINUATION",
+      "Cannot independently establish authoritative genesis state for imported save seed/scenario.",
+    );
+  }
+
+  #getProjectedHistorySnapshot(): ProjectedRoleHistorySnapshot {
+    return {
+      projectionVersion: CURRENT_PROJECTION_POLICY_VERSION,
+      eventsByRole: {
+        insurgent: deepCloneJson(this.#projectedEventsByRole.insurgent),
+        hegemony: deepCloneJson(this.#projectedEventsByRole.hegemony),
+      },
+      beatsByRole: {
+        insurgent: deepCloneJson(this.#projectedBeatsByRole.insurgent),
+        hegemony: deepCloneJson(this.#projectedBeatsByRole.hegemony),
+      },
+      projectedEventCount: this.#projectedEventCount,
+    };
+  }
+
+  #verifyAgainstAuthoritativeGenesis(
+    snapshot: AuthoritativeSaveSnapshot,
+    candidateState: GameState,
+    candidateHashes: Readonly<Record<number, string>>,
+  ): void {
+    const genesis = this.#resolveAuthoritativeGenesis(snapshot.header);
+    if (candidateHashes[0] !== genesis.hash) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "Imported save genesis hash (revision 0) does not match authoritative genesis state.",
+      );
+    }
+    const genesisSandbox = new LocalGameHost(deepCloneJson(genesis.state), genesis.hostOptions);
+    if (candidateState.revision > 0) {
+      const verified = verifyReplay(
+        {
+          header: snapshot.header,
+          actions: candidateState.actionLog,
+          stateHashesByRevision: candidateHashes,
+        },
+        genesisSandbox,
+      );
+      if (!verified.ok) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          `Save import deterministic replay verification failed: ${verified.code}: ${verified.message}`,
+        );
+      }
+    }
+    if (genesisSandbox.getStateHash() !== snapshot.stateHash) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "Authoritative genesis replay state hash does not match imported snapshot.",
+      );
+    }
+    const replaySnap = genesisSandbox.getStateSnapshot();
+    if (
+      canonicalStringify(replaySnap.eventVisibilityBySeq ?? null) !==
+      canonicalStringify(candidateState.eventVisibilityBySeq ?? null)
+    ) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "Imported eventVisibilityBySeq diverges from deterministic replay.",
+      );
+    }
+    if (
+      canonicalStringify(replaySnap.lastKnownByRole ?? null) !==
+      canonicalStringify(candidateState.lastKnownByRole ?? null)
+    ) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "Imported lastKnownByRole diverges from deterministic replay.",
+      );
+    }
+    if (snapshot.projectedHistory !== undefined) {
+      const replayedHistory = genesisSandbox.#getProjectedHistorySnapshot();
+      for (const r of CANONICAL_ROLE_ORDER) {
+        if (
+          canonicalStringify(replayedHistory.eventsByRole[r]) !==
+          canonicalStringify(snapshot.projectedHistory.eventsByRole[r])
+        ) {
+          throw new ReplayValidationError(
+            "INVALID_CONTINUATION",
+            `Imported projectedHistory events for role "${r}" diverge from deterministic replay.`,
+          );
+        }
+        if (
+          canonicalStringify(replayedHistory.beatsByRole[r]) !==
+          canonicalStringify(snapshot.projectedHistory.beatsByRole[r])
+        ) {
+          throw new ReplayValidationError(
+            "INVALID_CONTINUATION",
+            `Imported projectedHistory beats for role "${r}" diverge from deterministic replay.`,
+          );
+        }
+      }
+    }
+  }
+
+  #reconstructLegacyV2SaveViaGenesis(
+    ctx: LegacyEventVisibilityReconstructionContext,
+  ): LegacyEventVisibilityReconstructionResult {
+    try {
+      const genesis = this.#resolveAuthoritativeGenesis(ctx.header);
+      const genesisSandbox = new LocalGameHost(deepCloneJson(genesis.state), genesis.hostOptions);
+      const stripVis = (st: GameState): GameState => {
+        const { eventVisibilityBySeq: _vis, ...rest } = st;
+        return rest;
+      };
+      const genesisStrippedHash = computeStateHash(stripVis(genesisSandbox.getStateSnapshot()), {
+        barrierCommitments: null,
+      });
+      if (ctx.state.revision > 0 && ctx.stateHashesByRevision?.[0] === undefined) {
+        return {
+          ok: false,
+          message: "Legacy v2 save is missing required revision 0 state hash for replay migration.",
+        };
+      }
+      if (
+        ctx.stateHashesByRevision?.[0] !== undefined &&
+        ctx.stateHashesByRevision[0] !== genesisStrippedHash &&
+        ctx.stateHashesByRevision[0] !== genesis.hash
+      ) {
+        return {
+          ok: false,
+          message: "Legacy v2 save revision 0 hash does not match authoritative genesis state.",
+        };
+      }
+      for (const rec of ctx.state.actionLog) {
+        const stepRes = genesisSandbox.replayRecordedAction(rec);
+        if (!stepRes.ok) {
+          return {
+            ok: false,
+            message: `Legacy v2 save failed replay at revision ${rec.revision}: ${stepRes.error ?? "unknown error"}.`,
+          };
+        }
+        if (ctx.stateHashesByRevision?.[rec.revision] !== undefined) {
+          const stepStrippedHash = computeStateHash(stripVis(genesisSandbox.getStateSnapshot()), {
+            barrierCommitments: genesisSandbox.#barrierCommitments,
+          });
+          if (
+            ctx.stateHashesByRevision[rec.revision] !== stepStrippedHash &&
+            ctx.stateHashesByRevision[rec.revision] !== genesisSandbox.getStateHash()
+          ) {
+            return {
+              ok: false,
+              message: `Legacy v2 save hash mismatch at revision ${rec.revision}.`,
+            };
+          }
+        }
+      }
+      const finalReplayState = genesisSandbox.getStateSnapshot();
+      const finalStrippedHash = computeStateHash(stripVis(finalReplayState), {
+        barrierCommitments: genesisSandbox.#barrierCommitments,
+      });
+      if (finalStrippedHash !== ctx.stateHash) {
+        return {
+          ok: false,
+          message: "Legacy v2 save final state hash diverges from authoritative deterministic replay.",
+        };
+      }
+      if (
+        canonicalStringify(finalReplayState.lastKnownByRole ?? null) !==
+        canonicalStringify(ctx.state.lastKnownByRole ?? null)
+      ) {
+        return {
+          ok: false,
+          message: "Legacy v2 save lastKnownByRole diverges from deterministic replay.",
+        };
+      }
+      const replayedHistory = genesisSandbox.#getProjectedHistorySnapshot();
+      for (const r of CANONICAL_ROLE_ORDER) {
+        if (
+          canonicalStringify(replayedHistory.eventsByRole[r]) !==
+          canonicalStringify(ctx.persistedProjectedHistory.eventsByRole[r])
+        ) {
+          return {
+            ok: false,
+            message: `Legacy v2 save projectedHistory events for role "${r}" diverge from deterministic replay.`,
+          };
+        }
+        if (
+          canonicalStringify(replayedHistory.beatsByRole[r]) !==
+          canonicalStringify(ctx.persistedProjectedHistory.beatsByRole[r])
+        ) {
+          return {
+            ok: false,
+            message: `Legacy v2 save projectedHistory beats for role "${r}" diverge from deterministic replay.`,
+          };
+        }
+      }
+      return {
+        ok: true,
+        upgradedState: finalReplayState,
+        upgradedStateHash: genesisSandbox.getStateHash(),
+        upgradedStateHashesByRevision: genesisSandbox.getStateHashesByRevision(),
+        upgradedProjectedHistory: replayedHistory,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : "Failed to reconstruct legacy v2 event visibility.",
+      };
+    }
   }
 
   #verifyUndoCheckpointInSandbox(

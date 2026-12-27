@@ -30,7 +30,7 @@ import type {
   UnitState,
 } from "../core/state.js";
 import type { FrameStepInput, PhaseDriver, RuleContext } from "./contracts.js";
-import { pruneMissionGroupsToActiveMembers } from "./effects/helpers.js";
+import { classifyReorganizePayload, pruneMissionGroupsToActiveMembers } from "./effects/helpers.js";
 import { expireModifiersForPhase } from "./effects/interpreter.js";
 import { runInterphase } from "./interphase.js";
 import { isInsurgentCampUsable, resolveCampSweep } from "./missions/camp-sweep.js";
@@ -1234,20 +1234,18 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 (payload["missionStackOperativeIds"] as readonly OperativeId[] | undefined) ?? [];
               const militaryStackIds =
                 (payload["militaryStackOperativeIds"] as readonly OperativeId[] | undefined) ?? [];
-              const confirmAll =
-                payload["pass"] === true &&
-                envId === undefined &&
-                missionStackIds.length === 0 &&
-                militaryStackIds.length === 0;
+              const reorgClass = classifyReorganizePayload(payload);
+              const confirmAll = reorgClass.kind === "pass";
 
-              // TB-P2-3: Enforce exact prompted environId (and absent from reorganizedEnvironIds)
-              // to prevent 2-environ round-trip detection clearing.
+              // TB-P2-3 & F10: Enforce exact prompted environId and mutually exclusive pass: true
+              // to prevent 2-environ round-trip detection clearing or mixed pass/action bypasses.
               if (
-                !confirmAll &&
-                (envId === undefined ||
-                  !Object.hasOwn(board.environs, envId) ||
-                  (expectedReorgEnvId !== null && envId !== expectedReorgEnvId) ||
-                  prevDone.includes(envId))
+                reorgClass.kind === "invalid" ||
+                (!confirmAll &&
+                  (envId === undefined ||
+                    !Object.hasOwn(board.environs, envId) ||
+                    (expectedReorgEnvId !== null && envId !== expectedReorgEnvId) ||
+                    prevDone.includes(envId)))
               ) {
                 const retryDoneSet = new Set(prevDone);
                 const remainingReorgEnvs = Object.keys(board.environs)
@@ -2178,7 +2176,15 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               }
 
               // Commit ONLY if every submitted assignment passed validation & prerequisites.
+              // F9: Canonically sort approved assignments by (environId, missionCode, isCamp)
+              // before allocating generated mission-group IDs so submission order cannot alter RNG.
               if (rejectedCount === 0) {
+                approved.sort(
+                  (a, b) =>
+                    compareOrdinal(a.environId, b.environId) ||
+                    compareOrdinal(a.missionCode, b.missionCode) ||
+                    Number(a.isCamp) - Number(b.isCamp),
+                );
                 for (const item of approved) {
                   const gid = `grp_${activeRole}_${nextEntitySeq}`;
                   if (Object.hasOwn(nextGroups, gid)) {

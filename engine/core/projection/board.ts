@@ -24,6 +24,7 @@ export interface BoardProjectionOptions {
   readonly ruleset?: RulesetConfig;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
   readonly keepMobileRevealed?: boolean;
+  readonly currentTurn?: number;
   readonly possessionCountsVisible?: boolean;
   readonly revealGrants?: readonly RevealGrant[];
 }
@@ -96,6 +97,7 @@ export function projectPlanets(
           ...(options.keepMobileRevealed !== undefined
             ? { keepMobileRevealed: options.keepMobileRevealed }
             : {}),
+          ...(options.currentTurn !== undefined ? { currentTurn: options.currentTurn } : {}),
           ...(options.revealGrants !== undefined ? { revealGrants: options.revealGrants } : {}),
         }),
         operatives: projectEnvironOperatives(board, env.id, viewerRole, {
@@ -105,6 +107,10 @@ export function projectPlanets(
           ...(options.unitTemplatesById !== undefined
             ? { unitTemplatesById: options.unitTemplatesById }
             : {}),
+          ...(options.keepMobileRevealed !== undefined
+            ? { keepMobileRevealed: options.keepMobileRevealed }
+            : {}),
+          ...(options.currentTurn !== undefined ? { currentTurn: options.currentTurn } : {}),
           ...(options.revealGrants !== undefined ? { revealGrants: options.revealGrants } : {}),
         }),
         missionGroups: projectEnvironMissionGroups(board, env.id, viewerRole),

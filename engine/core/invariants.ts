@@ -6,16 +6,21 @@ import {
   GENERATED_PROMPT_ID_RE,
   parseAllocatedIdSuffix,
 } from "./allocators.js";
+import type { UnitTemplateDef } from "./campaign.js";
 import { compareOrdinal } from "./canonical.js";
 import { ALL_DECISION_KINDS, type DecisionWindow } from "./decisions.js";
 import { ALL_FRAME_KINDS, type ResolutionFrame, type ResolutionFrameKind } from "./frames.js";
-import type { CardId, EntityId, Role } from "./ids.js";
+import type { CardId, EntityId, Role, UnitTemplateId } from "./ids.js";
 import {
   countVisibleEventsForRole,
   hasTokenBoundaryMatch,
   validateLastKnownDisclosedFact,
 } from "./projection/events.js";
-import { hasActiveRevealGrant } from "./projection/military.js";
+import {
+  hasActiveRevealGrant,
+  isRevealGrantExpired,
+  type RevealGrantActiveOptions,
+} from "./projection/military.js";
 import { restoreRng } from "./rng.js";
 import type { DeckZonesState, GameState, StarSystemBoardState } from "./state.js";
 
@@ -145,6 +150,7 @@ function checkAllocatedIdBound(
 export function validateRevealGrants(
   revealGrants: unknown,
   board?: StarSystemBoardState,
+  options?: RevealGrantActiveOptions,
 ): InvariantViolation[] {
   const violations: InvariantViolation[] = [];
   if (revealGrants === undefined) {
@@ -265,6 +271,29 @@ export function validateRevealGrants(
             code: "REVEAL_GRANT_INVALID",
             message: "end_of_turn RevealGrant must specify a safe integer turn >= 1.",
           });
+        } else if (
+          typeof targetEntityId === "string" &&
+          targetEntityId.length > 0 &&
+          typeof viewerRole === "string" &&
+          VALID_ROLES.has(viewerRole) &&
+          isRevealGrantExpired(
+            {
+              id: typeof id === "string" ? id : "",
+              targetEntityId,
+              viewerRole: viewerRole as Role,
+              expiry: { kind: "end_of_turn", turn: expiry["turn"] },
+            },
+            {
+              ...options,
+              ...(hasUsableBoard ? { units: board.units } : {}),
+            },
+          )
+        ) {
+          violations.push({
+            code: "REVEAL_GRANT_EXPIRED",
+            message: `end_of_turn RevealGrant expiring on turn ${expiry["turn"]} is expired on turn ${options?.currentTurn}.`,
+            entityIds: [targetEntityId],
+          });
         }
       } else {
         violations.push({
@@ -297,6 +326,8 @@ export type InvariantCheckResult =
 
 export interface InvariantCheckOptions {
   readonly expectedDeckMultiset?: readonly CardId[];
+  readonly keepMobileRevealed?: boolean;
+  readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
 }
 
 const IN_TRANSIT_ALLOWED_FRAMES: ReadonlySet<ResolutionFrameKind> = new Set([
@@ -923,9 +954,20 @@ export function checkStateInvariants(
     });
   }
 
+  const grantActiveOptions: RevealGrantActiveOptions = {
+    ...(Number.isSafeInteger(state.turn) ? { currentTurn: state.turn } : {}),
+    ...(options.keepMobileRevealed !== undefined
+      ? { keepMobileRevealed: options.keepMobileRevealed }
+      : {}),
+    ...(boardIsObject && isPlainRecord(state.board!.units) ? { units: state.board!.units } : {}),
+    ...(options.unitTemplatesById !== undefined
+      ? { unitTemplatesById: options.unitTemplatesById }
+      : {}),
+  };
   const revealGrantViolations = validateRevealGrants(
     state.revealGrants,
     boardIsObject ? state.board : undefined,
+    grantActiveOptions,
   );
   violations.push(...revealGrantViolations);
   const validGrantsForDisclosure =
@@ -994,12 +1036,21 @@ export function checkStateInvariants(
                   message: `eventVisibilityBySeq[${seqKey}].${role} references unknown unit "${rawId}".`,
                   entityIds: [rawId],
                 });
-              } else if (state.board!.units[rawId]!.role === role) {
-                violations.push({
-                  code: "EVENT_VISIBILITY_INVALID",
-                  message: `eventVisibilityBySeq[${seqKey}].${role} cannot conceal friendly unit "${rawId}".`,
-                  entityIds: [rawId],
-                });
+              } else {
+                const referencedUnit: unknown = state.board!.units[rawId];
+                if (!isPlainRecord(referencedUnit)) {
+                  violations.push({
+                    code: "EVENT_VISIBILITY_INVALID",
+                    message: `eventVisibilityBySeq[${seqKey}].${role} references malformed unit entry "${rawId}".`,
+                    entityIds: [rawId],
+                  });
+                } else if (referencedUnit["role"] === role) {
+                  violations.push({
+                    code: "EVENT_VISIBILITY_INVALID",
+                    message: `eventVisibilityBySeq[${seqKey}].${role} cannot conceal friendly unit "${rawId}".`,
+                    entityIds: [rawId],
+                  });
+                }
               }
             }
           }
@@ -1113,6 +1164,7 @@ export function checkStateInvariants(
             typeof entityId === "string" &&
             entityId.length > 0 &&
             Object.hasOwn(state.board!.units, entityId) &&
+            isPlainRecord(state.board!.units[entityId]) &&
             state.board!.units[entityId]!.role !== role &&
             typeof observedSeq === "number" &&
             Number.isSafeInteger(observedSeq) &&
@@ -1123,7 +1175,12 @@ export function checkStateInvariants(
             if (observedSeq === 0) {
               const initiallyVisible =
                 enemyUnit.revealed === true ||
-                hasActiveRevealGrant(validGrantsForDisclosure, entityId, role);
+                hasActiveRevealGrant(
+                  validGrantsForDisclosure,
+                  entityId,
+                  role,
+                  grantActiveOptions,
+                );
               if (!initiallyVisible) {
                 violations.push({
                   code: "LAST_KNOWN_UNAUTHORIZED_FACT",
@@ -1175,6 +1232,7 @@ export function checkStateInvariants(
                 fk,
                 fv,
                 boardUsableForLastKnown ? state.board : undefined,
+                options.unitTemplatesById,
               );
               if (!factCheck.ok) {
                 violations.push({
@@ -1527,13 +1585,23 @@ export function checkStateInvariants(
         } else {
           environOwnerPlanet.set(envId, planet.id);
         }
-        const envObj = board.environs[envId];
-        if (envObj !== undefined && envObj.planetId !== planet.id) {
-          violations.push({
-            code: "PLANET_ENVIRON_OWNERSHIP_MISMATCH",
-            message: `Planet "${planet.id}" lists environ "${envId}", but environ.planetId is "${envObj.planetId}".`,
-            entityIds: [planet.id, envId],
-          });
+        const envObj: unknown = Object.hasOwn(board.environs, envId)
+          ? board.environs[envId]
+          : undefined;
+        if (envObj !== undefined) {
+          if (!isPlainRecord(envObj)) {
+            violations.push({
+              code: "BOARD_MALFORMED",
+              message: `Planet "${planet.id}" references malformed environ entry "${envId}".`,
+              entityIds: [planet.id, envId],
+            });
+          } else if (envObj["planetId"] !== planet.id) {
+            violations.push({
+              code: "PLANET_ENVIRON_OWNERSHIP_MISMATCH",
+              message: `Planet "${planet.id}" lists environ "${envId}", but environ.planetId is "${String(envObj["planetId"])}".`,
+              entityIds: [planet.id, envId],
+            });
+          }
         }
       }
       if (
@@ -1734,17 +1802,25 @@ export function checkStateInvariants(
             entityIds: [op.id, op.transportId],
           });
         } else {
-          const tr = board.transports[op.transportId]!;
-          if (op.lane === "eliminated" || op.lane === "reserve") {
+          const tr: unknown = Object.hasOwn(board.transports, op.transportId)
+            ? board.transports[op.transportId]
+            : undefined;
+          if (!isPlainRecord(tr)) {
+            violations.push({
+              code: "OPERATIVE_INVALID_TRANSPORT",
+              message: `Operative "${op.id}" references malformed transport entry "${op.transportId}".`,
+              entityIds: [op.id, op.transportId],
+            });
+          } else if (op.lane === "eliminated" || op.lane === "reserve") {
             violations.push({
               code: "OPERATIVE_INVALID_TRANSPORT",
               message: `Operative "${op.id}" in lane "${op.lane}" must not hold transport "${op.transportId}".`,
               entityIds: [op.id, op.transportId],
             });
-          } else if (tr.zone === "deck" || tr.zone === "removed") {
+          } else if (tr["zone"] === "deck" || tr["zone"] === "removed") {
             violations.push({
               code: "OPERATIVE_INVALID_TRANSPORT",
-              message: `Operative "${op.id}" references transport "${op.transportId}" in zone "${tr.zone}".`,
+              message: `Operative "${op.id}" references transport "${op.transportId}" in zone "${String(tr["zone"])}".`,
               entityIds: [op.id, op.transportId],
             });
           }
@@ -1760,47 +1836,67 @@ export function checkStateInvariants(
             entityIds: [op.id, op.guardedById],
           });
         } else {
-          const guardOp = board.operatives[op.guardedById];
-          const guardUnit = board.units[op.guardedById];
-          if (guardOp === undefined && guardUnit === undefined) {
+          const rawGuardOp: unknown = Object.hasOwn(board.operatives, op.guardedById)
+            ? board.operatives[op.guardedById]
+            : undefined;
+          const rawGuardUnit: unknown = Object.hasOwn(board.units, op.guardedById)
+            ? board.units[op.guardedById]
+            : undefined;
+          if (rawGuardOp === undefined && rawGuardUnit === undefined) {
             violations.push({
               code: "OPERATIVE_INVALID_GUARD",
               message: `Prisoner "${op.id}" references missing guard "${op.guardedById}".`,
               entityIds: [op.id, op.guardedById],
             });
-          } else if (guardOp !== undefined) {
-            const validGuardLane =
-              guardOp.lane === "military_stack" ||
-              guardOp.lane === "mission_stack" ||
-              guardOp.lane === "in_transit";
-            if (
-              guardOp.role === op.role ||
-              !validGuardLane ||
-              (op.lane === "prisoner" &&
-                guardOp.lane !== "in_transit" &&
-                guardOp.environId !== op.environId)
-            ) {
+          } else if (rawGuardOp !== undefined) {
+            if (!isPlainRecord(rawGuardOp)) {
               violations.push({
                 code: "OPERATIVE_INVALID_GUARD",
-                message: `Prisoner "${op.id}" has invalid operative guard "${op.guardedById}".`,
+                message: `Prisoner "${op.id}" references malformed operative guard "${op.guardedById}".`,
                 entityIds: [op.id, op.guardedById],
               });
+            } else {
+              const validGuardLane =
+                rawGuardOp["lane"] === "military_stack" ||
+                rawGuardOp["lane"] === "mission_stack" ||
+                rawGuardOp["lane"] === "in_transit";
+              if (
+                rawGuardOp["role"] === op.role ||
+                !validGuardLane ||
+                (op.lane === "prisoner" &&
+                  rawGuardOp["lane"] !== "in_transit" &&
+                  rawGuardOp["environId"] !== op.environId)
+              ) {
+                violations.push({
+                  code: "OPERATIVE_INVALID_GUARD",
+                  message: `Prisoner "${op.id}" has invalid operative guard "${op.guardedById}".`,
+                  entityIds: [op.id, op.guardedById],
+                });
+              }
             }
-          } else if (guardUnit !== undefined) {
-            const validUnitStatus =
-              guardUnit.status === "on_map" || guardUnit.status === "in_transit";
-            if (
-              guardUnit.role === op.role ||
-              !validUnitStatus ||
-              (op.lane === "prisoner" &&
-                guardUnit.status === "on_map" &&
-                guardUnit.environId !== op.environId)
-            ) {
+          } else if (rawGuardUnit !== undefined) {
+            if (!isPlainRecord(rawGuardUnit)) {
               violations.push({
                 code: "OPERATIVE_INVALID_GUARD",
-                message: `Prisoner "${op.id}" has invalid military unit guard "${op.guardedById}".`,
+                message: `Prisoner "${op.id}" references malformed military unit guard "${op.guardedById}".`,
                 entityIds: [op.id, op.guardedById],
               });
+            } else {
+              const validUnitStatus =
+                rawGuardUnit["status"] === "on_map" || rawGuardUnit["status"] === "in_transit";
+              if (
+                rawGuardUnit["role"] === op.role ||
+                !validUnitStatus ||
+                (op.lane === "prisoner" &&
+                  rawGuardUnit["status"] === "on_map" &&
+                  rawGuardUnit["environId"] !== op.environId)
+              ) {
+                violations.push({
+                  code: "OPERATIVE_INVALID_GUARD",
+                  message: `Prisoner "${op.id}" has invalid military unit guard "${op.guardedById}".`,
+                  entityIds: [op.id, op.guardedById],
+                });
+              }
             }
           }
         }

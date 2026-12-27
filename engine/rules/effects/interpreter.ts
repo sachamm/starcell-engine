@@ -41,7 +41,53 @@ import {
   requireBoard,
   resolveChooserRole,
 } from "./helpers.js";
-import type { EffectEvalContext, EffectExecutionResult, EffectSideEffect } from "./types.js";
+import type { EffectEvalContext, EffectChoices, EffectExecutionResult, EffectSideEffect } from "./types.js";
+
+interface MutableChoiceBox {
+  current: EffectChoices | undefined;
+}
+
+function cloneEffectChoices(choices: EffectChoices | undefined): EffectChoices | undefined {
+  if (choices === undefined) {
+    return undefined;
+  }
+  return {
+    ...(choices.chosenOptionId !== undefined ? { chosenOptionId: choices.chosenOptionId } : {}),
+    ...(choices.chosenUnitIds !== undefined ? { chosenUnitIds: [...choices.chosenUnitIds] } : {}),
+    ...(choices.chosenOperativeIds !== undefined
+      ? { chosenOperativeIds: [...choices.chosenOperativeIds] }
+      : {}),
+    ...(choices.chosenPossessionIds !== undefined
+      ? { chosenPossessionIds: [...choices.chosenPossessionIds] }
+      : {}),
+    ...(choices.chosenStat !== undefined ? { chosenStat: choices.chosenStat } : {}),
+    ...(choices.chosenTransportId !== undefined
+      ? { chosenTransportId: choices.chosenTransportId }
+      : {}),
+    ...(choices.chosenTargetOperativeId !== undefined
+      ? { chosenTargetOperativeId: choices.chosenTargetOperativeId }
+      : {}),
+    ...(choices.chosenSubvertOptionIndex !== undefined
+      ? { chosenSubvertOptionIndex: choices.chosenSubvertOptionIndex }
+      : {}),
+  };
+}
+
+function consumeChoiceKeys(box: MutableChoiceBox, keys: readonly (keyof EffectChoices)[]): void {
+  if (box.current === undefined) {
+    return;
+  }
+  const next: Record<string, unknown> = { ...box.current };
+  for (const key of keys) {
+    delete next[key];
+  }
+  box.current = Object.keys(next).length > 0 ? (next as EffectChoices) : undefined;
+}
+
+function withBoxChoices(ctx: EffectEvalContext, box: MutableChoiceBox): EffectEvalContext {
+  const { choices: _prev, ...rest } = ctx;
+  return box.current !== undefined ? { ...rest, choices: box.current } : rest;
+}
 
 function disposeOperativePossessions(
   state: GameState,
@@ -291,6 +337,7 @@ function executeSingleEffect(
   effect: Effect,
   state: GameState,
   ctx: EffectEvalContext,
+  choiceBox: MutableChoiceBox,
 ): EffectExecutionResult {
   const board = requireBoard(state);
   const { campaign } = ctx.ruleContext;
@@ -302,7 +349,7 @@ function executeSingleEffect(
     case "conditional": {
       const cond = evaluateCondition(effect.when, state, ctx);
       const branch = cond ? effect.then : (effect.else ?? []);
-      return executeEffectsInternal(branch, state, ctx);
+      return executeEffectsInternal(branch, state, ctx, choiceBox);
     }
 
     case "choose_one": {
@@ -337,6 +384,9 @@ function executeSingleEffect(
         ctx.choices?.chosenOptionId !== undefined
           ? feasible.find((o) => o.id === ctx.choices!.chosenOptionId)
           : undefined;
+      if (ctx.choices?.chosenOptionId !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenOptionId"]);
+      }
       let nextState = state;
       if (selected === undefined) {
         if (effect.chooser === "random" && feasible.length > 1) {
@@ -347,7 +397,7 @@ function executeSingleEffect(
           selected = feasible[0]!;
         }
       }
-      return executeEffectsInternal(selected.effects, nextState, ctx);
+      return executeEffectsInternal(selected.effects, nextState, withBoxChoices(ctx, choiceBox), choiceBox);
     }
 
     case "roll_table": {
@@ -362,7 +412,7 @@ function executeSingleEffect(
       if (row === undefined) {
         return { state: nextState, sideEffects: [], pendingFrames: [], events: [ev.event] };
       }
-      const sub = executeEffectsInternal(row.effects, nextState, ctx);
+      const sub = executeEffectsInternal(row.effects, nextState, ctx, choiceBox);
       return {
         state: sub.state,
         sideEffects: sub.sideEffects,
@@ -676,6 +726,7 @@ function executeSingleEffect(
             selectedIds.push(id);
           }
         }
+        consumeChoiceKeys(choiceBox, ["chosenUnitIds", "chosenOperativeIds", "chosenSubvertOptionIndex"]);
       } else if (effect.chooser === "random") {
         const pool = [...candidates];
         while (selectedIds.length < effect.maxUnits && pool.length > 0) {
@@ -840,6 +891,12 @@ function executeSingleEffect(
             chosenUnits.push(u);
           }
         }
+      }
+      if (
+        ctx.choices?.chosenSubvertOptionIndex !== undefined ||
+        (ctx.choices?.chosenUnitIds !== undefined && ctx.choices.chosenUnitIds.length > 0)
+      ) {
+        consumeChoiceKeys(choiceBox, ["chosenUnitIds", "chosenOperativeIds", "chosenSubvertOptionIndex"]);
       }
       for (const u of chosenOpt.matchingUnits) {
         if (chosenUnits.length >= chosenOpt.count) break;
@@ -1138,6 +1195,9 @@ function executeSingleEffect(
 
       const requestedRecipient = ctx.choices?.chosenOperativeIds?.[0];
       const fallbackRecipient = requestedRecipient ?? ctx.actorOperativeId ?? groupMembers[0];
+      if (requestedRecipient !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds"]);
+      }
       if (fallbackRecipient === undefined) return { state, sideEffects: [], pendingFrames: [], events: [] };
 
       let nextState = state;
@@ -1229,6 +1289,7 @@ function executeSingleEffect(
             chosenIds.push(id);
           }
         }
+        consumeChoiceKeys(choiceBox, ["chosenPossessionIds"]);
       } else if (effect.chooser === "random") {
         const pool = [...owned];
         while (chosenIds.length < effect.count && pool.length > 0) {
@@ -1300,6 +1361,9 @@ function executeSingleEffect(
         ctx.choices?.chosenTransportId !== undefined
           ? (available.find((t) => t.id === ctx.choices!.chosenTransportId) ?? available[0]!)
           : available[0]!;
+      if (ctx.choices?.chosenTransportId !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenTransportId"]);
+      }
 
       const nextState: GameState = {
         ...state,
@@ -1424,6 +1488,7 @@ function executeSingleEffect(
             chosenIds.push(id);
           }
         }
+        consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
       }
       for (const p of prisoners) {
         if (chosenIds.length >= effect.maxCount) break;
@@ -1510,6 +1575,7 @@ function executeSingleEffect(
         for (const id of ctx.choices.chosenOperativeIds) {
           if (cSet.has(id) && toKill.length < effect.count) toKill.push(id);
         }
+        consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
         for (const id of candidates) {
           if (toKill.length >= effect.count) break;
           if (!toKill.includes(id)) toKill.push(id);
@@ -1626,6 +1692,7 @@ function executeSingleEffect(
       let targetId: OperativeId;
       if (ctx.choices?.chosenOperativeIds?.[0] !== undefined && candidates.includes(ctx.choices.chosenOperativeIds[0])) {
         targetId = ctx.choices.chosenOperativeIds[0];
+        consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
       } else if (effect.chooser === "random" && candidates.length > 1) {
         const draw = nextInt(nextState.rng, 0, candidates.length - 1, "dice");
         nextState = { ...nextState, rng: draw.next };
@@ -1748,6 +1815,9 @@ function executeSingleEffect(
         candidates.includes(ctx.choices.chosenTargetOperativeId)
           ? ctx.choices.chosenTargetOperativeId
           : candidates[0]!;
+      if (ctx.choices?.chosenTargetOperativeId !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenTargetOperativeId"]);
+      }
 
       const targetOp = board.operatives[targetId]!;
       const nextState: GameState = {
@@ -2021,6 +2091,9 @@ function executeSingleEffect(
 
       const resolvedStat: StatKey =
         effect.stat === "owner_choice" ? (ctx.choices?.chosenStat ?? "combat") : effect.stat;
+      if (effect.stat === "owner_choice" && ctx.choices?.chosenStat !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenStat"]);
+      }
 
       // ERR-19: stimulant_booster cannot boost a 0-rated stat
       if (effect.requireBasePositive === true && getBaseStat(charDef, resolvedStat) <= 0) {
@@ -2095,6 +2168,7 @@ function executeEffectsInternal(
   effects: readonly Effect[],
   state: GameState,
   ctx: EffectEvalContext,
+  choiceBox: MutableChoiceBox,
 ): EffectExecutionResult {
   let currentState = state;
   const sideEffects: EffectSideEffect[] = [];
@@ -2103,7 +2177,8 @@ function executeEffectsInternal(
 
   for (let idx = 0; idx < effects.length; idx += 1) {
     const effect = effects[idx]!;
-    const res = executeSingleEffect(effect, currentState, ctx);
+    const stepCtx = withBoxChoices(ctx, choiceBox);
+    const res = executeSingleEffect(effect, currentState, stepCtx, choiceBox);
     currentState = res.state;
     sideEffects.push(...res.sideEffects);
     pendingFrames.push(...res.pendingFrames);
@@ -2160,10 +2235,14 @@ export function executeEffects(
     ctx.boundBaseController ??
     (planetId !== undefined ? getActualController(board, planetId) : undefined);
 
+  const choiceBox: MutableChoiceBox = {
+    current: cloneEffectChoices(ctx.choices),
+  };
+
   const boundCtx: EffectEvalContext =
     boundBaseController !== undefined ? { ...ctx, boundBaseController } : ctx;
 
-  return executeEffectsInternal(effects, state, boundCtx);
+  return executeEffectsInternal(effects, state, boundCtx, choiceBox);
 }
 
 /**

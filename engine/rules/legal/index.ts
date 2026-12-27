@@ -6,6 +6,7 @@ import type {
   VisiblePrompt,
 } from "../../core/client.js";
 import type { MissionCode } from "../../core/ids.js";
+import { classifyReorganizePayload } from "../effects/helpers.js";
 import { oppositeRole } from "../queries/tables.js";
 import { evaluateObservedMissionPrerequisites } from "./mission-prerequisites.js";
 
@@ -1651,7 +1652,9 @@ export function createIntentKernel(): IntentKernel {
           });
 
           const validateReorg = (draft: Readonly<Record<string, unknown>>): string | null => {
-            if (draft["pass"] === true) return null;
+            const reorgClass = classifyReorganizePayload(draft);
+            if (reorgClass.kind === "invalid") return reorgClass.reason;
+            if (reorgClass.kind === "pass") return null;
             const promptedEnvId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
             const eligibleReorgEnvIds = Array.isArray(ctx["eligibleEnvironIds"])
               ? (ctx["eligibleEnvironIds"] as readonly unknown[]).filter(

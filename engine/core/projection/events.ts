@@ -13,6 +13,8 @@ export interface EventProjectionOptions {
   readonly overrideConcealedEnemyUnitIds?: ReadonlySet<EntityId>;
   readonly board?: StarSystemBoardState;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
+  readonly keepMobileRevealed?: boolean;
+  readonly currentTurn?: number;
   readonly revealGrants?: readonly RevealGrant[];
 }
 
@@ -174,6 +176,10 @@ function buildConcealedUnitSets(
         ...(options.unitTemplatesById !== undefined
           ? { unitTemplatesById: options.unitTemplatesById }
           : {}),
+        ...(options.keepMobileRevealed !== undefined
+          ? { keepMobileRevealed: options.keepMobileRevealed }
+          : {}),
+        ...(options.currentTurn !== undefined ? { currentTurn: options.currentTurn } : {}),
         ...(options.revealGrants !== undefined ? { revealGrants: options.revealGrants } : {}),
       });
       for (const id of fromBoard) {
@@ -282,36 +288,96 @@ export function hasTokenBoundaryMatch(text: string, token: string): boolean {
   return false;
 }
 
+function findNextLongestTokenMatch(
+  text: string,
+  pos: number,
+  sortedSecrets: readonly string[],
+  sortedVisible: readonly string[],
+): { readonly kind: "secret" | "visible"; readonly len: number } | null {
+  let bestSecretLen = 0;
+  for (const secret of sortedSecrets) {
+    if (matchesAtAlphaNumBoundary(text, secret, pos)) {
+      bestSecretLen = secret.length;
+      break;
+    }
+  }
+  let bestVisibleLen = 0;
+  for (const vis of sortedVisible) {
+    if (matchesAtAlphaNumBoundary(text, vis, pos)) {
+      bestVisibleLen = vis.length;
+      break;
+    }
+  }
+  // Equal-length conflicts always resolve in favor of concealment.
+  if (bestSecretLen > 0 && bestSecretLen >= bestVisibleLen) {
+    return { kind: "secret", len: bestSecretLen };
+  }
+  if (bestVisibleLen > 0) {
+    const visibleEnd = pos + bestVisibleLen;
+    // Do not consume a shorter visible prefix past an interior boundary where a secret extends further.
+    for (let p = pos + 1; p < visibleEnd; p += 1) {
+      for (const secret of sortedSecrets) {
+        if (p + secret.length <= visibleEnd) {
+          break;
+        }
+        if (matchesAtAlphaNumBoundary(text, secret, p)) {
+          return null;
+        }
+      }
+    }
+    return { kind: "visible", len: bestVisibleLen };
+  }
+  return null;
+}
+
+function scanAndRedactTokens(
+  text: string,
+  secretTokens: ReadonlySet<string>,
+  preservedVisibleTokens: readonly string[],
+  stopOnFirstSecret: boolean,
+): { readonly matched: boolean; readonly text: string } {
+  if (secretTokens.size === 0 || text.length === 0) {
+    return { matched: false, text };
+  }
+  const sortedSecrets = [...secretTokens].sort((a, b) => b.length - a.length);
+  const sortedVisible = [...preservedVisibleTokens].sort((a, b) => b.length - a.length);
+  let out = "";
+  let pos = 0;
+  let matched = false;
+
+  while (pos < text.length) {
+    const hit = findNextLongestTokenMatch(text, pos, sortedSecrets, sortedVisible);
+    if (hit !== null) {
+      if (hit.kind === "secret") {
+        matched = true;
+        if (stopOnFirstSecret) {
+          return { matched: true, text };
+        }
+        out += "concealed unit";
+        pos += hit.len;
+        continue;
+      }
+      if (!stopOnFirstSecret) {
+        out += text.slice(pos, pos + hit.len);
+      }
+      pos += hit.len;
+      continue;
+    }
+    if (!stopOnFirstSecret) {
+      out += text[pos]!;
+    }
+    pos += 1;
+  }
+
+  return { matched, text: matched && !stopOnFirstSecret ? out : text };
+}
+
 function containsAnyToken(
   text: string,
   tokens: ReadonlySet<string>,
   preservedVisibleTokens: readonly string[] = [],
 ): boolean {
-  if (tokens.size === 0 || text.length === 0) {
-    return false;
-  }
-  const sortedSecret = [...tokens].sort((a, b) => b.length - a.length);
-  let pos = 0;
-  while (pos < text.length) {
-    let matchedVisibleLen = 0;
-    for (const vis of preservedVisibleTokens) {
-      if (matchesAtAlphaNumBoundary(text, vis, pos)) {
-        matchedVisibleLen = vis.length;
-        break;
-      }
-    }
-    if (matchedVisibleLen > 0) {
-      pos += matchedVisibleLen;
-      continue;
-    }
-    for (const secret of sortedSecret) {
-      if (matchesAtAlphaNumBoundary(text, secret, pos)) {
-        return true;
-      }
-    }
-    pos += 1;
-  }
-  return false;
+  return scanAndRedactTokens(text, tokens, preservedVisibleTokens, true).matched;
 }
 
 function redactStringSecrets(
@@ -329,45 +395,7 @@ function redactStringSecrets(
       secretTokens.add(tplId);
     }
   }
-  if (secretTokens.size === 0) {
-    return text;
-  }
-  const sortedSecrets = [...secretTokens].sort((a, b) => b.length - a.length);
-  let out = "";
-  let pos = 0;
-  let changed = false;
-
-  while (pos < text.length) {
-    let matchedVisible: string | undefined;
-    for (const vis of preservedVisibleTokens) {
-      if (matchesAtAlphaNumBoundary(text, vis, pos)) {
-        matchedVisible = vis;
-        break;
-      }
-    }
-    if (matchedVisible !== undefined) {
-      out += matchedVisible;
-      pos += matchedVisible.length;
-      continue;
-    }
-    let matchedSecret: string | undefined;
-    for (const secret of sortedSecrets) {
-      if (matchesAtAlphaNumBoundary(text, secret, pos)) {
-        matchedSecret = secret;
-        break;
-      }
-    }
-    if (matchedSecret !== undefined) {
-      out += "concealed unit";
-      pos += matchedSecret.length;
-      changed = true;
-      continue;
-    }
-    out += text[pos]!;
-    pos += 1;
-  }
-
-  return changed ? out : text;
+  return scanAndRedactTokens(text, secretTokens, preservedVisibleTokens, false).text;
 }
 
 function collectSummaryConcealedTemplates(
@@ -1131,6 +1159,15 @@ const VALID_LAST_KNOWN_UNIT_STATUSES = new Set([
   "eliminated",
   "pool",
 ]);
+const VALID_LAST_KNOWN_UNIT_CATEGORIES = new Set([
+  "militia",
+  "patrol",
+  "line",
+  "insurgent_garrison",
+  "insurgent_mobile",
+  "space",
+  "elite",
+]);
 const VALID_LAST_KNOWN_OPERATIVE_LANES = new Set([
   "military_stack",
   "mission_stack",
@@ -1141,31 +1178,59 @@ const VALID_LAST_KNOWN_OPERATIVE_LANES = new Set([
 ]);
 const VALID_LAST_KNOWN_ROLES = new Set(["insurgent", "hegemony"]);
 
+function isPlainRecordValue(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 /**
- * Validates exact runtime type, range, enum membership, and entity-kind applicability
- * for a single `LastKnownSnapshot.disclosedFacts` entry.
+ * Validates exact runtime type, range, enum membership, entity-kind applicability,
+ * and authoritative template parity (when `unitTemplatesById` is supplied) for a single
+ * `LastKnownSnapshot.disclosedFacts` entry.
  */
 export function validateLastKnownDisclosedFact(
   entityId: EntityId,
   key: string,
   value: unknown,
   board?: StarSystemBoardState,
+  unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   if (!ALLOWED_LAST_KNOWN_FACT_KEYS.has(key)) {
     return { ok: false, reason: `unauthorized disclosedFact key "${key}"` };
   }
   const hasBoard = board !== undefined;
-  const isUnit = hasBoard && Object.hasOwn(board.units, entityId);
-  const isOp = hasBoard && Object.hasOwn(board.operatives, entityId);
-  const isTransport = hasBoard && Object.hasOwn(board.transports, entityId);
+  const rawUnit =
+    hasBoard && isPlainRecordValue(board.units) && Object.hasOwn(board.units, entityId)
+      ? board.units[entityId]
+      : undefined;
+  const rawOp =
+    hasBoard && isPlainRecordValue(board.operatives) && Object.hasOwn(board.operatives, entityId)
+      ? board.operatives[entityId]
+      : undefined;
+  const rawTransport =
+    hasBoard && isPlainRecordValue(board.transports) && Object.hasOwn(board.transports, entityId)
+      ? board.transports[entityId]
+      : undefined;
+  const isUnit = isPlainRecordValue(rawUnit);
+  const isOp = isPlainRecordValue(rawOp);
+  const isTransport = isPlainRecordValue(rawTransport);
+  const unitRecord = isUnit ? rawUnit : undefined;
+  const unitTemplateId =
+    unitRecord !== undefined && typeof unitRecord["templateId"] === "string"
+      ? unitRecord["templateId"]
+      : undefined;
+  const unitTemplate =
+    unitTemplateId !== undefined ? unitTemplatesById?.get(unitTemplateId) : undefined;
 
   switch (key) {
     case "templateId":
       if (typeof value !== "string" || value.length === 0) {
         return { ok: false, reason: "templateId must be a non-empty string" };
       }
-      if (hasBoard && (!isUnit || board.units[entityId]!.templateId !== value)) {
+      if (hasBoard && (!isUnit || unitTemplateId !== value)) {
         return { ok: false, reason: "templateId does not match authoritative unit template" };
+      }
+      if (unitTemplatesById !== undefined && hasBoard && isUnit && !unitTemplatesById.has(value)) {
+        return { ok: false, reason: `unknown unit template "${value}"` };
       }
       return { ok: true };
     case "environCombat":
@@ -1176,22 +1241,53 @@ export function validateLastKnownDisclosedFact(
       if (hasBoard && !isUnit) {
         return { ok: false, reason: `${key} applies only to military units` };
       }
+      if (unitTemplatesById !== undefined && hasBoard && isUnit) {
+        if (unitTemplate === undefined) {
+          return { ok: false, reason: `cannot verify ${key} without authoritative unit template` };
+        }
+        if (value !== unitTemplate[key]) {
+          return { ok: false, reason: `${key} does not match authoritative unit template` };
+        }
+      }
       return { ok: true };
     case "mobile":
-    case "revealed":
       if (typeof value !== "boolean") {
-        return { ok: false, reason: `${key} must be a boolean` };
+        return { ok: false, reason: "mobile must be a boolean" };
       }
       if (hasBoard && !isUnit) {
-        return { ok: false, reason: `${key} applies only to military units` };
+        return { ok: false, reason: "mobile applies only to military units" };
+      }
+      if (unitTemplatesById !== undefined && hasBoard && isUnit) {
+        if (unitTemplate === undefined) {
+          return { ok: false, reason: "cannot verify mobile without authoritative unit template" };
+        }
+        if (value !== unitTemplate.mobile) {
+          return { ok: false, reason: "mobile does not match authoritative unit template" };
+        }
+      }
+      return { ok: true };
+    case "revealed":
+      if (typeof value !== "boolean") {
+        return { ok: false, reason: "revealed must be a boolean" };
+      }
+      if (hasBoard && !isUnit) {
+        return { ok: false, reason: "revealed applies only to military units" };
       }
       return { ok: true };
     case "category":
-      if (typeof value !== "string" || value.length === 0) {
-        return { ok: false, reason: "category must be a non-empty string" };
+      if (typeof value !== "string" || !VALID_LAST_KNOWN_UNIT_CATEGORIES.has(value)) {
+        return { ok: false, reason: `invalid unit category "${String(value)}"` };
       }
       if (hasBoard && !isUnit) {
         return { ok: false, reason: "category applies only to military units" };
+      }
+      if (unitTemplatesById !== undefined && hasBoard && isUnit) {
+        if (unitTemplate === undefined) {
+          return { ok: false, reason: "cannot verify category without authoritative unit template" };
+        }
+        if (value !== unitTemplate.category) {
+          return { ok: false, reason: "category does not match authoritative unit template" };
+        }
       }
       return { ok: true };
     case "status":
@@ -1207,13 +1303,13 @@ export function validateLastKnownDisclosedFact(
         return { ok: false, reason: `invalid role "${String(value)}"` };
       }
       if (hasBoard) {
-        if (isUnit && board.units[entityId]!.role !== value) {
+        if (isUnit && unitRecord!["role"] !== value) {
           return { ok: false, reason: "role does not match unit role" };
         }
-        if (isOp && board.operatives[entityId]!.role !== value) {
+        if (isOp && rawOp["role"] !== value) {
           return { ok: false, reason: "role does not match operative role" };
         }
-        if (isTransport && board.transports[entityId]!.role !== value) {
+        if (isTransport && rawTransport["role"] !== value) {
           return { ok: false, reason: "role does not match transport role" };
         }
       }
@@ -1269,6 +1365,7 @@ export function projectLastKnownForRole(
   secretBase?: SecretBaseState,
   unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>,
   revealGrants?: readonly RevealGrant[],
+  keepMobileRevealed?: boolean,
 ): LastKnownSnapshot[] {
   if (!Array.isArray(snapshots) || snapshots.length === 0) {
     return [];
@@ -1313,6 +1410,7 @@ export function projectLastKnownForRole(
       snap.observedSeq === 0 &&
       board !== undefined &&
       Object.hasOwn(board.units, snap.entityId) &&
+      isPlainRecordValue(board.units[snap.entityId]) &&
       board.units[snap.entityId]!.role !== viewerRole
     ) {
       const unit = board.units[snap.entityId]!;
@@ -1320,6 +1418,8 @@ export function projectLastKnownForRole(
       if (
         !isUnitVisibleToViewer(unit, viewerRole, template, {
           ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
+          ...(keepMobileRevealed !== undefined ? { keepMobileRevealed } : {}),
+          currentTurn,
           ...(revealGrants !== undefined ? { revealGrants } : {}),
         })
       ) {
@@ -1343,7 +1443,7 @@ export function projectLastKnownForRole(
     }
     const cleanFacts: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(snap.disclosedFacts)) {
-      if (!validateLastKnownDisclosedFact(snap.entityId, k, v, board).ok) {
+      if (!validateLastKnownDisclosedFact(snap.entityId, k, v, board, unitTemplatesById).ok) {
         continue;
       }
       if (

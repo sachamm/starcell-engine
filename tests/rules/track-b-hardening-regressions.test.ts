@@ -31,6 +31,7 @@ import { buildSearchProfile, handleSearchFrame } from "../../engine/rules/operat
 import { evaluateDominoCascade } from "../../engine/rules/province/domino.js";
 import {
   creditProvinceForcePoints,
+  deployProvinceReinforcement,
   getAuthoritativeForcePoints,
   purchaseProvinceUnits,
   upgradeProvincePdb,
@@ -2099,4 +2100,356 @@ test("TB-P2-4: purchaseProvinceUnits rejects omitted template and mismatched tem
   });
   assert.equal(mismatch.ok, false);
   if (!mismatch.ok) assert.equal(mismatch.code, "TEMPLATE_ID_MISMATCH");
+});
+
+test("F8: consecutive deferred wound_operative choices consume each response once and prompt for each target", () => {
+  const baseCampaign = loadSandbox();
+  const baseCard = baseCampaign.events[0]!;
+  const doubleWoundEvent = {
+    id: "evt_f8_double_wound",
+    tags: [] as const,
+    targetScope: "environ" as const,
+    effects: [
+      {
+        kind: "choose_one" as const,
+        chooser: "phasing" as const,
+        onNoneFeasible: "skip" as const,
+        options: [
+          {
+            id: "double_wound",
+            effects: [
+              { kind: "wound_operative" as const, chooser: "phasing" as const, target: "any_mission_operative_in_environ" as const, wounds: 1 },
+              { kind: "wound_operative" as const, chooser: "phasing" as const, target: "any_mission_operative_in_environ" as const, wounds: 1 },
+            ],
+          },
+          {
+            id: "skip_all",
+            effects: [],
+          },
+        ],
+      },
+    ],
+  };
+  const patchedCard = {
+    ...baseCard,
+    urban: { ...baseCard.urban, event: doubleWoundEvent },
+    special: { ...baseCard.special, event: doubleWoundEvent },
+    wild: { ...baseCard.wild, event: doubleWoundEvent },
+  };
+  const patchedCampaign: CampaignPack = {
+    ...baseCampaign,
+    events: [patchedCard, ...baseCampaign.events.slice(1)],
+  };
+  const kernel = createStarSystemKernel(patchedCampaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const base = createStarSystemGameState({
+    campaign: patchedCampaign,
+    scenarioId: "scn_spark",
+    seed: "00000000000000000000000000000008",
+  });
+  const board = base.board!;
+  const envId = Object.keys(board.environs)[0]!;
+  const insOps = Object.values(board.operatives).filter((o) => o.role === "insurgent");
+  assert.ok(insOps.length >= 2);
+  const op1 = insOps[0]!.id;
+  const op2 = insOps[1]!.id;
+  const state: GameState = {
+    ...base,
+    phase: "mission",
+    activeTurnRole: "insurgent",
+    board: {
+      ...board,
+      activeTurnPhase: "mission",
+      operatives: {
+        ...board.operatives,
+        [op1]: { ...board.operatives[op1]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+        [op2]: { ...board.operatives[op2]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+      },
+      missionGroups: {
+        grp_f8: {
+          id: "grp_f8",
+          role: "insurgent",
+          environId: envId,
+          missionCode: "D",
+          memberIds: [op1, op2],
+          targetOperativeId: null,
+          isCamp: false,
+          declaredPossessionIds: [],
+          accumulatedLetters: 0,
+          banked: false,
+          aborted: false,
+          completed: false,
+          searchedThisPhase: false,
+        },
+      },
+    },
+  };
+  const cardFrame: MissionCardFrame = {
+    kind: "mission_card",
+    frameId: "mc_f8",
+    environId: envId,
+    cardId: patchedCard.id,
+    eventCursor: 0,
+    letterCursor: 0,
+    processedTargetIds: [],
+    pendingMultiGroupCompletionIds: [],
+  };
+
+  // Step 1: emits event.chooseOption
+  const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+  assert.equal(s1.step.kind, "await");
+  assert.ok(s1.step.kind === "await" && s1.step.decision.mode === "single" && s1.step.decision.prompt.kind === "event.chooseOption");
+
+  // Step 2: choose double_wound -> emits FIRST missions.chooseTarget
+  const s2 = handleMissionCardFrame(s1.state, s1.step.frame as MissionCardFrame, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "event.chooseOption", payload: { optionId: "double_wound" } },
+  });
+  assert.equal(s2.step.kind, "await");
+  assert.ok(s2.step.kind === "await" && s2.step.decision.mode === "single" && s2.step.decision.prompt.kind === "missions.chooseTarget");
+
+  // Step 3: pick op1 -> wounds op1 ONCE and emits SECOND missions.chooseTarget (does NOT reuse op1!)
+  const s3 = handleMissionCardFrame(s2.state, s2.step.frame as MissionCardFrame, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "missions.chooseTarget", payload: { targetId: op1 } },
+  });
+  assert.equal(s3.step.kind, "await");
+  assert.ok(s3.step.kind === "await" && s3.step.decision.mode === "single" && s3.step.decision.prompt.kind === "missions.chooseTarget");
+  assert.equal(s3.state.board!.operatives[op1]!.wounds, 1);
+  assert.equal(s3.state.board!.operatives[op2]!.wounds, 0);
+
+  // Step 4: pick op2 -> wounds op2 ONCE and continues cleanly
+  const s4 = handleMissionCardFrame(s3.state, s3.step.frame as MissionCardFrame, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "missions.chooseTarget", payload: { targetId: op2 } },
+  });
+  assert.equal(s4.step.kind, "continue");
+  assert.equal(s4.state.board!.operatives[op1]!.wounds, 1);
+  assert.equal(s4.state.board!.operatives[op2]!.wounds, 1);
+});
+
+test("F9: assignment order ([R, D] vs [D, R]) yields identical group IDs and random-group event outcomes", () => {
+  const baseCampaign = loadSandbox();
+  const baseCard = baseCampaign.events[0]!;
+  const randomGroupEvent = {
+    id: "evt_f9_random_grp",
+    tags: [] as const,
+    targetScope: "random_mission_group" as const,
+    effects: [{ kind: "wound_operative" as const, chooser: "random" as const, target: "mission_group" as const, wounds: 1 }],
+  };
+  const patchedCard = {
+    ...baseCard,
+    urban: { ...baseCard.urban, event: randomGroupEvent },
+    special: { ...baseCard.special, event: randomGroupEvent },
+    wild: { ...baseCard.wild, event: randomGroupEvent },
+  };
+  const patchedCampaign: CampaignPack = {
+    ...baseCampaign,
+    events: [patchedCard, ...baseCampaign.events.slice(1)],
+  };
+  const kernel = createStarSystemKernel(patchedCampaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const base = createStarSystemGameState({
+    campaign: patchedCampaign,
+    scenarioId: "scn_spark",
+    seed: "00000000000000000000000000000009",
+  });
+  const board = base.board!;
+  const envId = Object.keys(board.environs).sort()[0]!;
+  const planetId = board.environs[envId]!.planetId;
+  const insOps = Object.values(board.operatives).filter((o) => o.role === "insurgent");
+  assert.ok(insOps.length >= 2);
+  const op1 = insOps[0]!.id;
+  const op2 = insOps[1]!.id;
+  const assignState: GameState = {
+    ...base,
+    phase: "mission",
+    activeTurnRole: "insurgent",
+    board: {
+      ...board,
+      activeTurnPhase: "mission",
+      planets: {
+        ...board.planets,
+        [planetId]: { ...board.planets[planetId]!, controlState: "hegemony_controlled", loyalty: -2 },
+      },
+      operatives: {
+        ...board.operatives,
+        [op1]: { ...board.operatives[op1]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+        [op2]: { ...board.operatives[op2]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+      },
+      selectedMissionEnvironId: envId,
+    } as GameState["board"] & { selectedMissionEnvironId: string },
+  };
+
+  const assignR = { environId: envId, missionCode: "R" as const, memberIds: [op1] };
+  const assignD = { environId: envId, missionCode: "D" as const, memberIds: [op2] };
+
+  const resRD = kernel.phaseDriver.advance(assignState, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "missions.assign", payload: { assignments: [assignR, assignD] } },
+  });
+  const resDR = kernel.phaseDriver.advance(assignState, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "missions.assign", payload: { assignments: [assignD, assignR] } },
+  });
+  assert.deepEqual(resRD.state.board!.missionGroups, resDR.state.board!.missionGroups);
+
+  const cardFrame: MissionCardFrame = {
+    kind: "mission_card",
+    frameId: "mc_f9",
+    environId: envId,
+    cardId: patchedCard.id,
+    eventCursor: 0,
+    letterCursor: 0,
+    processedTargetIds: [],
+    pendingMultiGroupCompletionIds: [],
+  };
+  const evtRD = handleMissionCardFrame(resRD.state, cardFrame, services, { kind: "enter" });
+  const evtDR = handleMissionCardFrame(resDR.state, cardFrame, services, { kind: "enter" });
+  assert.equal(evtRD.state.board!.operatives[op1]!.wounds, evtDR.state.board!.operatives[op1]!.wounds);
+  assert.equal(evtRD.state.board!.operatives[op2]!.wounds, evtDR.state.board!.operatives[op2]!.wounds);
+});
+
+test("F10: ops.reorganize rejects mixed pass: true + environ/stack fields in both validator and handler", () => {
+  const campaign = loadSandbox();
+  const kernel = createStarSystemKernel(campaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const base = createStarSystemGameState({ campaign, scenarioId: "scn_spark", seed: "00000000000000000000000000000010" });
+  const board = base.board!;
+  const envIds = Object.keys(board.environs).sort();
+  const [env1, env2] = envIds;
+  assert.ok(env1 && env2);
+  const insOp = Object.values(board.operatives).find((o) => o.role === "insurgent")!;
+  const insUnit = Object.values(board.units).find((u) => u.role === "insurgent")!;
+  const state: GameState = {
+    ...base,
+    phase: "movement",
+    activeTurnRole: "insurgent",
+    board: {
+      ...board,
+      activeTurnPhase: "movement",
+      units: { ...board.units, [insUnit.id]: { ...insUnit, status: "on_map", environId: env1 } },
+      operatives: {
+        ...board.operatives,
+        [insOp.id]: { ...insOp, environId: env1, lane: "military_stack", detected: true },
+      },
+      currentReorgEnvironId: env1,
+    } as GameState["board"] & { currentReorgEnvironId: string },
+  };
+  const catalog = new LocalGameHost(state, { kernel }).getRoleView("insurgent").catalog;
+  const obs = projectStateForSide(state, "insurgent", {
+    ruleset: kernel.context.ruleset.config,
+    unitTemplatesById: new Map(campaign.units.map((u) => [u.id, u])),
+  });
+  const mixedSame = {
+    pass: true,
+    environId: env1,
+    missionStackOperativeIds: [insOp.id],
+    militaryStackOperativeIds: [],
+  };
+  const mixedOther = { pass: true, environId: env2 };
+
+  for (const payload of [mixedSame, mixedOther]) {
+    const check = kernel.intents.validateIntent(
+      obs,
+      {
+        promptId: "p_f10",
+        role: "insurgent",
+        kind: "ops.reorganize",
+        context: { environId: env1, eligibleEnvironIds: [env1] },
+      },
+      { kind: "ops.reorganize", payload },
+      catalog,
+    );
+    assert.equal(check.valid, false);
+  }
+  const handlerRes = kernel.phaseDriver.advance(state, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "ops.reorganize", payload: mixedSame },
+  });
+  assert.equal(handlerRes.state.board!.operatives[insOp.id]!.lane, "military_stack");
+  assert.equal(handlerRes.step.kind, "await");
+});
+
+test("F11 & F12: purchaseProvinceUnits enforces authoritative unitCatalog precedence and own-property force pools", () => {
+  const provState: ProvinceState = {
+    clock: createInitialProvinceClock(),
+    hqMode: "relocatable_extension",
+    allowStationaryOrbitalInterception: false,
+    economy: {
+      forcePointsByRole: { insurgent: 10, hegemony: 10 },
+      poolRemainingByTemplate: { reg_unit: 5 },
+      pendingOffMapReinforcements: [
+        {
+          id: "reinf_ctor",
+          role: "insurgent",
+          unitTemplateId: "constructor",
+          count: 1,
+          elite: false,
+          entrySystemId: "sys_1",
+        },
+      ],
+    },
+    planets: {
+      p_1: {
+        planetId: "p_1",
+        systemId: "sys_1",
+        provinceId: "prov_1",
+        controlState: "insurgent_controlled",
+        loyalty: -2,
+        pdbLevel: 0,
+        pdbStatus: "up",
+        pdbTemporarilySuppressed: false,
+        isProvincialCapital: false,
+        starFaringPopulations: [],
+        orbitalRescueUsedThisPhase: false,
+        sovereignId: null,
+      },
+    },
+    spaceUnits: {},
+    spaceOperatives: {},
+    sovereigns: {},
+    hq: createInitialHqState({ mode: "relocatable_extension", tier: "province", startingPrivateBalance: 10 }),
+  };
+
+  // F11: conflicting inline unitTemplate cannot override authoritative unitCatalog
+  const conflict = purchaseProvinceUnits(provState, {
+    role: "insurgent",
+    unitTemplateId: "reg_unit",
+    count: 1,
+    unitForcePointCost: 0,
+    deploymentSource: "uprising_militia",
+    unitCatalog: [
+      { id: "reg_unit", role: "insurgent", category: "insurgent_mobile", forcePointCost: 5 },
+    ],
+    unitTemplate: { id: "reg_unit", role: "insurgent", category: "militia", forcePointCost: 0 },
+  });
+  assert.equal(conflict.ok, false);
+  if (!conflict.ok) assert.equal(conflict.code, "CONFLICTING_UNIT_TEMPLATE");
+
+  // F12: inherited "constructor" property is rejected cleanly without writing NaN
+  const ctorPurchase = purchaseProvinceUnits(provState, {
+    role: "insurgent",
+    unitTemplateId: "constructor",
+    count: 1,
+    unitForcePointCost: 2,
+    deploymentSource: "non_hq_purchase",
+    unitTemplate: { id: "constructor", role: "insurgent", category: "insurgent_mobile", forcePointCost: 2 },
+  });
+  assert.equal(ctorPurchase.ok, false);
+  if (!ctorPurchase.ok) assert.equal(ctorPurchase.code, "FORCE_POOL_EXHAUSTED");
+
+  const ctorReinf = deployProvinceReinforcement(provState, {
+    reinforcementId: "reinf_ctor",
+    role: "insurgent",
+    targetPlanetId: "p_1",
+  });
+  assert.equal(ctorReinf.ok, false);
+  if (!ctorReinf.ok) assert.equal(ctorReinf.code, "FORCE_POOL_EXHAUSTED");
 });

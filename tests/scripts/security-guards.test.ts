@@ -61,18 +61,21 @@ test("C-P2-10: check-boundaries extracts ImportEqualsDeclaration and rejects uns
     `Expected unsupported module-loading form violation, got: ${JSON.stringify(violations)}`,
   );
 
-  // TA-P3: bracket element-access module loading forms also rejected
+  // TA-P3 & F13: bracket element-access and parenthesized module loading forms also rejected
   const bracketParsed = extractModuleSpecifiersDetailed(
     "engine/core/bracket.ts",
     [
       'const a = process["getBuiltinModule"]("node:fs");',
       'const b = globalThis["require"]("node:path");',
       'const c = mod[`createRequire`]("node:url");',
+      'const d = (globalThis["require"])("node:fs");',
+      'const e = ((process)["getBuiltinModule"])("node:fs");',
     ].join("\n"),
   );
-  assert.equal(bracketParsed.unsupportedModuleLoads.length, 3);
+  assert.equal(bracketParsed.unsupportedModuleLoads.length, 5);
   assert.ok(bracketParsed.specifiers.includes("node:fs"));
   assert.ok(bracketParsed.specifiers.includes("node:path"));
+  assert.ok(bracketParsed.specifiers.includes("node:url"));
 });
 
 test("C-P2-11: check-licenses strictly parses complete SPDX expressions and check-clean-room inspects uppercase .JSON files", () => {
@@ -92,9 +95,13 @@ test("C-P2-11: check-licenses strictly parses complete SPDX expressions and chec
   assert.equal(isLicenseExpressionAllowed("MIT OR"), false);
   assert.equal(isLicenseExpressionAllowed("MIT or ISC"), false);
   assert.equal(isLicenseExpressionAllowed("MIT WITH Classpath-exception-2.0"), false);
-  // TA-P3: malformed/invented identifiers in optional OR branches rejected
+  // TA-P3 & F14: malformed/invented identifiers and bare DocumentRef in optional OR branches rejected
   assert.equal(isLicenseExpressionAllowed("MIT OR GPL++"), false);
   assert.equal(isLicenseExpressionAllowed("MIT OR FakeLicense-99"), false);
+  assert.equal(isLicenseExpressionAllowed("MIT OR GPL-Bogus"), false);
+  assert.equal(isLicenseExpressionAllowed("MIT OR GPL-99.9"), false);
+  assert.equal(isLicenseExpressionAllowed("MIT OR DocumentRef-foo"), false);
+  assert.equal(isLicenseExpressionAllowed("MIT OR DocumentRef-doc1:LicenseRef-custom"), true);
 
   // Clean-room scanner must inspect .JSON / .Json case-insensitively
   const denylist = loadHashedDenylist(process.cwd());
@@ -201,6 +208,14 @@ test("C-P2-12: sanitize-svg enforces strict XML/CSS rules and both sanitize-svg 
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>.x{--a:"\\22 /*";background:url(evil.svg);--b:"*/"}</style></svg>';
   assert.ok(
     sanitizeSvgContent("assets/maps/hex-escaped-quote.svg", hexEscapedQuoteBypass).some((v) =>
+      v.includes("forbidden external or non-fragment CSS url"),
+    ),
+  );
+  // F7: escaped quote outside a string in normal mode must NOT open a string and mask external url()
+  const normalModeEscapedQuote =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>.x{--a:\\";fill:url(evil.svg);/* " */}</style></svg>';
+  assert.ok(
+    sanitizeSvgContent("assets/maps/normal-escaped-quote.svg", normalModeEscapedQuote).some((v) =>
       v.includes("forbidden external or non-fragment CSS url"),
     ),
   );

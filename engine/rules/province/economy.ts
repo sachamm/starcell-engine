@@ -167,13 +167,55 @@ function isLocalUprisingMilitiaTemplate(
   return tpl.category === "insurgent_garrison" || tpl.category === "militia";
 }
 
+function templatesConflict(
+  catalogTpl: Pick<
+    UnitTemplateDef,
+    "id" | "role" | "category" | "forcePointCost" | "recruitmentCategory"
+  >,
+  inlineTpl: Pick<
+    UnitTemplateDef,
+    "id" | "role" | "category" | "forcePointCost" | "recruitmentCategory"
+  >,
+): boolean {
+  return (
+    catalogTpl.id !== inlineTpl.id ||
+    catalogTpl.role !== inlineTpl.role ||
+    catalogTpl.category !== inlineTpl.category ||
+    catalogTpl.forcePointCost !== inlineTpl.forcePointCost ||
+    catalogTpl.recruitmentCategory !== inlineTpl.recruitmentCategory
+  );
+}
+
+function readForcePoolRemaining(
+  pool: Readonly<Record<string, number>>,
+  templateId: string,
+): { readonly ok: true; readonly remaining: number } | ProvinceValidationError {
+  if (!Object.hasOwn(pool, templateId)) {
+    return {
+      ok: false,
+      code: "FORCE_POOL_EXHAUSTED",
+      message: `Force pool has no entry for ${templateId}.`,
+    };
+  }
+  const value = pool[templateId];
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    return {
+      ok: false,
+      code: "INVALID_FORCE_POOL",
+      message: `Force pool entry for ${templateId} must be a non-negative safe integer.`,
+    };
+  }
+  return { ok: true, remaining: value };
+}
+
 /**
- * `province.purchaseUnits` (R-P2-15 & R-P2-16):
- * - Derives deployment source & unit cost authoritatively on host when template/catalog is provided.
+ * `province.purchaseUnits` (R-P2-15, R-P2-16, F11, F12):
+ * - When `unitCatalog` is supplied, resolves strictly from `unitCatalog` and rejects conflicting
+ *   inline `unitTemplate` definitions. Inline-only `unitTemplate` authority is for trusted host callers.
  * - Restricts `uprising_militia` strictly to Insurgent local uprising militia/garrison templates.
  * - Enforces Tier 2 permanent HQ destruction (`hq.destroyed || hq.hqOriginDeploymentsProhibited`)
  *   against HQ-origin deployments (even if caller claims another source while targeting HQ).
- * - Debits from the single unified authoritative FP balance.
+ * - Requires own-property safe-integer force-pool entries and debits unified authoritative FP balance.
  */
 export function purchaseProvinceUnits(
   state: ProvinceState,
@@ -187,10 +229,30 @@ export function purchaseProvinceUnits(
     };
   }
 
-  // Authoritatively look up unit template (required — never trust caller cost or skip eligibility).
-  const resolvedTemplate =
-    input.unitTemplate ??
-    input.unitCatalog?.find((u) => u.id === input.unitTemplateId);
+  // Authoritatively resolve unit template: catalog takes strict precedence when supplied (F11).
+  let resolvedTemplate:
+    | Pick<UnitTemplateDef, "id" | "role" | "category" | "forcePointCost" | "recruitmentCategory">
+    | undefined;
+  if (input.unitCatalog !== undefined) {
+    const catalogTemplate = input.unitCatalog.find((u) => u.id === input.unitTemplateId);
+    if (catalogTemplate === undefined) {
+      return {
+        ok: false,
+        code: "UNIT_TEMPLATE_NOT_IN_CATALOG",
+        message: `Unit template "${input.unitTemplateId}" was not found in authoritative unitCatalog.`,
+      };
+    }
+    if (input.unitTemplate !== undefined && templatesConflict(catalogTemplate, input.unitTemplate)) {
+      return {
+        ok: false,
+        code: "CONFLICTING_UNIT_TEMPLATE",
+        message: `Inline unitTemplate conflicts with authoritative unitCatalog entry for "${input.unitTemplateId}".`,
+      };
+    }
+    resolvedTemplate = catalogTemplate;
+  } else {
+    resolvedTemplate = input.unitTemplate;
+  }
 
   if (resolvedTemplate === undefined) {
     return {
@@ -270,7 +332,14 @@ export function purchaseProvinceUnits(
     };
   }
 
-  const poolRemaining = state.economy.poolRemainingByTemplate[input.unitTemplateId] ?? 0;
+  const poolCheck = readForcePoolRemaining(
+    state.economy.poolRemainingByTemplate,
+    input.unitTemplateId,
+  );
+  if (!poolCheck.ok) {
+    return poolCheck;
+  }
+  const poolRemaining = poolCheck.remaining;
   if (poolRemaining < input.count) {
     return {
       ok: false,
@@ -326,7 +395,9 @@ export function upgradeProvincePdb(
 ):
   | { readonly ok: true; readonly state: ProvinceState; readonly costPaid: number }
   | ProvinceValidationError {
-  const planet = state.planets[input.planetId];
+  const planet = Object.hasOwn(state.planets, input.planetId)
+    ? state.planets[input.planetId]
+    : undefined;
   if (planet === undefined) {
     return { ok: false, code: "UNKNOWN_PLANET", message: `Unknown planet ${input.planetId}.` };
   }
@@ -402,7 +473,9 @@ export function deployProvinceReinforcement(
       message: `Reinforcement ${input.reinforcementId} not found for ${input.role}.`,
     };
   }
-  const targetPlanet = state.planets[input.targetPlanetId];
+  const targetPlanet = Object.hasOwn(state.planets, input.targetPlanetId)
+    ? state.planets[input.targetPlanetId]
+    : undefined;
   if (targetPlanet === undefined) {
     return { ok: false, code: "UNKNOWN_PLANET", message: `Unknown planet ${input.targetPlanetId}.` };
   }
@@ -422,7 +495,14 @@ export function deployProvinceReinforcement(
       message: `Reinforcement ${input.reinforcementId} must enter via system ${reinf.entrySystemId}, not ${targetPlanet.systemId}.`,
     };
   }
-  const poolRemaining = state.economy.poolRemainingByTemplate[reinf.unitTemplateId] ?? 0;
+  const poolCheck = readForcePoolRemaining(
+    state.economy.poolRemainingByTemplate,
+    reinf.unitTemplateId,
+  );
+  if (!poolCheck.ok) {
+    return poolCheck;
+  }
+  const poolRemaining = poolCheck.remaining;
   if (poolRemaining < reinf.count) {
     return {
       ok: false,

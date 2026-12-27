@@ -40,25 +40,67 @@ type SpdxAst =
   | { readonly kind: "and"; readonly left: SpdxAst; readonly right: SpdxAst };
 
 const SPDX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9.-]*\+?$/;
+const LICENSE_REF_RE = /^LicenseRef-[A-Za-z0-9.-]+$/;
+const DOCUMENT_LICENSE_REF_RE = /^DocumentRef-[A-Za-z0-9.-]+:LicenseRef-[A-Za-z0-9.-]+$/;
+
+const KNOWN_BANNED_SPDX_IDS: ReadonlySet<string> = new Set([
+  "GPL-1.0",
+  "GPL-1.0+",
+  "GPL-1.0-only",
+  "GPL-1.0-or-later",
+  "GPL-2.0",
+  "GPL-2.0+",
+  "GPL-2.0-only",
+  "GPL-2.0-or-later",
+  "GPL-3.0",
+  "GPL-3.0+",
+  "GPL-3.0-only",
+  "GPL-3.0-or-later",
+  "LGPL-2.0",
+  "LGPL-2.0+",
+  "LGPL-2.0-only",
+  "LGPL-2.0-or-later",
+  "LGPL-2.1",
+  "LGPL-2.1+",
+  "LGPL-2.1-only",
+  "LGPL-2.1-or-later",
+  "LGPL-3.0",
+  "LGPL-3.0+",
+  "LGPL-3.0-only",
+  "LGPL-3.0-or-later",
+  "AGPL-1.0",
+  "AGPL-1.0-only",
+  "AGPL-1.0-or-later",
+  "AGPL-3.0",
+  "AGPL-3.0+",
+  "AGPL-3.0-only",
+  "AGPL-3.0-or-later",
+  "MPL-1.0",
+  "MPL-1.1",
+  "MPL-2.0",
+  "MPL-2.0-no-copyleft-exception",
+]);
 
 function isValidSpdxLeafId(id: string): boolean {
-  if (!SPDX_ID_RE.test(id)) {
-    return false;
-  }
   if (id.includes("--") || id.endsWith("-") || id.endsWith(".")) {
     return false;
   }
-  if (id.startsWith("DocumentRef-") || id.startsWith("LicenseRef-")) {
-    return id.length > id.indexOf("-") + 1;
+  // Strict SPDX custom-reference syntax: bare DocumentRef-foo (without :LicenseRef-...) is rejected.
+  if (id.startsWith("DocumentRef-")) {
+    return DOCUMENT_LICENSE_REF_RE.test(id);
   }
-  // Reject invented/unrecognized license identifiers even in optional OR branches.
-  if (
+  if (id.startsWith("LicenseRef-")) {
+    return LICENSE_REF_RE.test(id);
+  }
+  if (!SPDX_ID_RE.test(id)) {
+    return false;
+  }
+  // Separate identifier validity from policy matching: only exact recognized SPDX IDs are valid.
+  return (
     ALLOWED_LICENSES.has(id) ||
-    BANNED_LICENSE_RE.test(id)
-  ) {
-    return true;
-  }
-  return KNOWN_OTHER_SPDX_IDS.has(id);
+    KNOWN_BANNED_SPDX_IDS.has(id) ||
+    KNOWN_OTHER_SPDX_IDS.has(id)
+  );
 }
 
 const KNOWN_OTHER_SPDX_IDS: ReadonlySet<string> = new Set([

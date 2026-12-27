@@ -12,7 +12,15 @@ import type {
 export interface MilitaryProjectionOptions {
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
   readonly keepMobileRevealed?: boolean;
+  readonly currentTurn?: number;
   readonly revealGrants?: readonly RevealGrant[];
+}
+
+export interface RevealGrantActiveOptions {
+  readonly currentTurn?: number;
+  readonly keepMobileRevealed?: boolean;
+  readonly units?: Readonly<Record<UnitId, UnitState>>;
+  readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
 }
 
 export type RevealExpiryTrigger =
@@ -21,17 +29,58 @@ export type RevealExpiryTrigger =
   | { readonly kind: "end_of_turn"; readonly turn: number };
 
 /**
- * Returns true iff at least one active RevealGrant authorizes `viewerRole` to inspect `entityId`.
+ * Returns true iff `grant` is an `end_of_turn` grant whose expiry turn is strictly earlier
+ * than `options.currentTurn` and which is NOT explicitly preserved by `keepMobileRevealed`
+ * for a mobile unit template.
+ */
+export function isRevealGrantExpired(
+  grant: RevealGrant,
+  options?: RevealGrantActiveOptions,
+): boolean {
+  if (grant.expiry.kind !== "end_of_turn") {
+    return false;
+  }
+  if (options?.currentTurn === undefined || !Number.isSafeInteger(options.currentTurn)) {
+    return false;
+  }
+  if (grant.expiry.turn >= options.currentTurn) {
+    return false;
+  }
+  if (
+    options.keepMobileRevealed === true &&
+    options.units !== undefined &&
+    Object.hasOwn(options.units, grant.targetEntityId)
+  ) {
+    const unit = options.units[grant.targetEntityId];
+    if (unit !== null && typeof unit === "object" && !Array.isArray(unit)) {
+      const template = options.unitTemplatesById?.get(unit.templateId);
+      if (template?.mobile === true) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns true iff at least one active, non-expired RevealGrant authorizes `viewerRole`
+ * to inspect `entityId`.
  */
 export function hasActiveRevealGrant(
   grants: readonly RevealGrant[] | undefined,
   entityId: EntityId,
   viewerRole: Role,
+  options?: RevealGrantActiveOptions,
 ): boolean {
   if (grants === undefined || grants.length === 0) {
     return false;
   }
-  return grants.some((g) => g.targetEntityId === entityId && g.viewerRole === viewerRole);
+  return grants.some(
+    (g) =>
+      g.targetEntityId === entityId &&
+      g.viewerRole === viewerRole &&
+      !isRevealGrantExpired(g, options),
+  );
 }
 
 export interface ExpireRevealGrantsOptions {
@@ -97,7 +146,18 @@ export function isUnitVisibleToViewer(
   if (unit.revealed) {
     return true;
   }
-  if (hasActiveRevealGrant(options.revealGrants, unit.id, viewerRole)) {
+  if (
+    hasActiveRevealGrant(options.revealGrants, unit.id, viewerRole, {
+      ...(options.currentTurn !== undefined ? { currentTurn: options.currentTurn } : {}),
+      ...(options.keepMobileRevealed !== undefined
+        ? { keepMobileRevealed: options.keepMobileRevealed }
+        : {}),
+      units: { [unit.id]: unit },
+      ...(options.unitTemplatesById !== undefined
+        ? { unitTemplatesById: options.unitTemplatesById }
+        : {}),
+    })
+  ) {
     return true;
   }
   // If template explicitly marks hiddenStrength: false, unit is publicly visible.

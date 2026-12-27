@@ -13,9 +13,11 @@ import {
 } from "../../engine/core/projection/index.js";
 import {
   computeStateHash,
+  CURRENT_PROJECTION_POLICY_VERSION,
   deserializeSaveBlob,
   ReplayValidationError,
   serializeSaveBlob,
+  validateRecordedAction,
   verifyReplay,
   type AuthoritativeSaveSnapshot,
 } from "../../engine/core/replay.js";
@@ -2005,4 +2007,548 @@ test("TA-P2-8, TA-P2-9, TA-P2-10, TA-P2-11, TA-P2-12: allocator bounds, own-prop
     () => deserializeSaveBlob(serializeSaveBlob(baseSnap as unknown as AuthoritativeSaveSnapshot)),
     (e: unknown) => e instanceof ReplayValidationError,
   );
+});
+
+test("F1, F2, F3, F4, F5, F6, F15: genesis hash enforcement, lastKnown template auth, expired grant rejection, longest-match redaction, undo record checks, null entity guards, and v2->v3 replay migration", async () => {
+  const templates = makeTemplates();
+  const catalogWithUnits = {
+    ...new LocalGameHost(makeState()).getRoleView("insurgent").catalog,
+    units: [...templates.values()],
+  };
+
+  // --- Shared temp-reveal kernel for F1 & F15 ---
+  const makeTempRevealKernel = () => {
+    const stabHandler: FrameHandler<"stabilization"> = (state, frame) => {
+      const b = state.board!;
+      if ((state.events?.length ?? 0) === 0) {
+        return {
+          state: {
+            ...state,
+            board: { ...b, allocators: { ...b.allocators, nextEventSeq: 11 } },
+            events: [
+              {
+                id: "evt_10",
+                seq: 10,
+                turn: 1,
+                phase: "movement",
+                kind: "ops.encounter",
+                actorRole: "hegemony",
+                visibility: "public",
+                payload: {
+                  unitId: "u_heg_1",
+                  templateId: "heg_patrol",
+                  summary: "Encounter with u_heg_1",
+                },
+              },
+            ],
+          },
+          step: { kind: "continue", frame },
+        };
+      }
+      return {
+        state: {
+          ...state,
+          board: {
+            ...b,
+            units: { ...b.units, u_heg_1: { ...b.units["u_heg_1"]!, revealed: false } },
+            allocators: { ...b.allocators, nextEventSeq: 12, nextPromptSeq: 12 },
+          },
+          revealGrants: [],
+          events: [
+            ...(state.events ?? []),
+            {
+              id: "evt_11",
+              seq: 11,
+              turn: 1,
+              phase: "movement",
+              kind: "combat.followup",
+              actorRole: "hegemony",
+              visibility: "public",
+              payload: {
+                unitId: "u_heg_1",
+                causalParentGlobalSeq: 10,
+                summary: "Follow-up with u_heg_1",
+              },
+            },
+          ],
+        },
+        step: {
+          kind: "await",
+          frame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: "prompt_11",
+              role: "insurgent",
+              kind: "ops.reorganize",
+              context: { environId: "env_01" },
+            },
+          },
+        },
+      };
+    };
+    const modA = createMockDomainModuleA();
+    const modB = createMockDomainModuleB();
+    return composeRulesKernel(
+      [
+        {
+          ...modA,
+          handlers: { ...modA.handlers, stabilization: stabHandler },
+          phaseDriver: {
+            advance(state) {
+              return {
+                state,
+                step: {
+                  kind: "continue",
+                  frame: {
+                    kind: "stabilization",
+                    frameId: "stab_f1",
+                    pendingCustodyIds: [],
+                    pendingTransportReassignments: [],
+                    pendingStackOverflowEnvironIds: [],
+                    controlFixpointPending: false,
+                    instantVictoryCheckPending: false,
+                  },
+                },
+              };
+            },
+          },
+        },
+        modB,
+      ],
+      createMockRuleContext(),
+      createMockIntentKernel(),
+    );
+  };
+
+  const grant: RevealGrant = {
+    id: "grant_1",
+    targetEntityId: "u_heg_1",
+    viewerRole: "insurgent",
+    expiry: { kind: "end_of_combat", combatId: "cbt_1" },
+  };
+  const kernelF1 = makeTempRevealKernel();
+  const hostF1 = new LocalGameHost(makeState({ revealGrants: [grant] }), {
+    kernel: kernelF1,
+    catalog: catalogWithUnits,
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  const insF1 = hostF1.createSeatClient("insurgent");
+  const fv0 = await insF1.getView();
+  assert.equal(
+    (
+      await insF1.submit({
+        expectedView: fv0.view,
+        promptId: fv0.observed.visiblePrompts![0]!.promptId,
+        action: { kind: "ops.reorganize", payload: {} },
+      })
+    ).ok,
+    true,
+  );
+  const validSave = hostF1.exportSave();
+  assert.equal(CURRENT_PROJECTION_POLICY_VERSION, 3);
+
+  // F1: tampering eventVisibilityBySeq, regenerating projectedHistory, AND replacing stateHashesByRevision[0] MUST fail
+  const f1Tampered = JSON.parse(validSave.encoded) as Record<string, unknown>;
+  const f1State = f1Tampered["state"] as GameState;
+  const forgedVis: Record<number, { readonly insurgent: readonly string[]; readonly hegemony: readonly string[] }> = {
+    10: { insurgent: [], hegemony: [] },
+    11: { insurgent: [], hegemony: [] },
+  };
+  const f1ForgedState: GameState = { ...f1State, eventVisibilityBySeq: forgedVis };
+  const f1InsEvents = projectEventsForRole(f1ForgedState.events, "insurgent", 0, {
+    ...(f1ForgedState.board !== undefined ? { board: f1ForgedState.board } : {}),
+    unitTemplatesById: templates,
+    overrideConcealedEnemyUnitIds: new Set(),
+  });
+  const f1InsBeats = materializeBeatsForRole(f1ForgedState.events, "insurgent", 0, {
+    ...(f1ForgedState.board !== undefined ? { board: f1ForgedState.board } : {}),
+    unitTemplatesById: templates,
+    overrideConcealedEnemyUnitIds: new Set(),
+  });
+  const f1Ph = f1Tampered["projectedHistory"] as Record<string, Record<string, unknown>>;
+  f1Ph["eventsByRole"]!["insurgent"] = f1InsEvents;
+  f1Ph["beatsByRole"]!["insurgent"] = f1InsBeats;
+  f1Tampered["state"] = f1ForgedState;
+  f1Tampered["stateHash"] = computeStateHash(f1ForgedState);
+  f1Tampered["stateHashesByRevision"] = {
+    0: "f".repeat(64),
+    1: f1Tampered["stateHash"] as string,
+  };
+  const hostF1Target = new LocalGameHost(makeState({ revealGrants: [grant] }), {
+    kernel: kernelF1,
+    catalog: catalogWithUnits,
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  assert.throws(
+    () => hostF1Target.importSave(serializeSaveBlob(f1Tampered as unknown as AuthoritativeSaveSnapshot)),
+    (e: unknown) => e instanceof ReplayValidationError && e.code === "INVALID_CONTINUATION",
+  );
+
+  // F1: rev-0 tampered save on kernel host is also rejected
+  const hostRev0 = new LocalGameHost(makeState(), {
+    kernel: kernelF1,
+    catalog: catalogWithUnits,
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  const rev0Forged = JSON.parse(hostRev0.exportSave().encoded) as Record<string, unknown>;
+  const rev0State = rev0Forged["state"] as Record<string, unknown>;
+  rev0State["lastKnownByRole"] = {
+    insurgent: [
+      {
+        entityId: "u_heg_1",
+        observedTurn: 1,
+        observedSeq: 0,
+        observedEnviron: "env_01",
+        disclosedFacts: { templateId: "heg_patrol" },
+      },
+    ],
+    hegemony: [],
+  };
+  rev0Forged["stateHash"] = computeStateHash(rev0State as unknown as GameState);
+  rev0Forged["stateHashesByRevision"] = { 0: rev0Forged["stateHash"] as string };
+  assert.throws(
+    () => hostRev0.importSave(serializeSaveBlob(rev0Forged as unknown as AuthoritativeSaveSnapshot)),
+    (e: unknown) => e instanceof ReplayValidationError,
+  );
+
+  // F15: legacy projectionVersion 2 save WITHOUT eventVisibilityBySeq fails closed standalone,
+  // migrates cleanly to v3 on kernel-backed importSave via deterministic replay, and rejects tampered v2 history
+  const legacyV2 = JSON.parse(validSave.encoded) as Record<string, unknown>;
+  const legacyV2State = deepCloneJson(legacyV2["state"] as Record<string, unknown>);
+  delete legacyV2State["eventVisibilityBySeq"];
+  const legacyV2Genesis = makeState({ revealGrants: [grant] });
+  const { eventVisibilityBySeq: _dropVis, ...legacyGenStripped } = legacyV2Genesis;
+  const legacyV2Hash1 = computeStateHash(legacyV2State as unknown as GameState);
+  legacyV2["state"] = legacyV2State;
+  legacyV2["stateHash"] = legacyV2Hash1;
+  legacyV2["stateHashesByRevision"] = {
+    0: computeStateHash(legacyGenStripped as GameState),
+    1: legacyV2Hash1,
+  };
+  (legacyV2["projectedHistory"] as Record<string, unknown>)["projectionVersion"] = 2;
+  const legacyV2Blob = serializeSaveBlob(legacyV2 as unknown as AuthoritativeSaveSnapshot);
+
+  // Standalone (no kernel) fails closed
+  assert.throws(
+    () => deserializeSaveBlob(legacyV2Blob, { unitTemplatesById: templates }),
+    (e: unknown) => e instanceof ReplayValidationError && e.code === "INVALID_CONTINUATION",
+  );
+  // Kernel-backed import reconstructs occurrence visibility and upgrades re-export to v3
+  const hostV2Mig = new LocalGameHost(makeState({ revealGrants: [grant] }), {
+    kernel: kernelF1,
+    catalog: catalogWithUnits,
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  hostV2Mig.importSave(legacyV2Blob);
+  assert.equal(hostV2Mig.getEventsForRole("insurgent", 0)[0]?.data["unitId"], "u_heg_1");
+  assert.equal(JSON.stringify(hostV2Mig.getEventsForRole("insurgent", 0)[1]).includes("u_heg_1"), false);
+  const reexportedV3 = JSON.parse(hostV2Mig.exportSave().encoded) as Record<string, unknown>;
+  assert.equal(
+    (reexportedV3["projectedHistory"] as Record<string, unknown>)["projectionVersion"],
+    3,
+  );
+  // Tampered v2 projectedHistory is rejected during replay migration
+  const tamperedV2 = JSON.parse(legacyV2Blob.encoded) as Record<string, unknown>;
+  ((tamperedV2["projectedHistory"] as Record<string, Record<string, Record<string, unknown>[]>>)["eventsByRole"]!["insurgent"]![1]!)["data"] = {
+    unitId: "u_heg_1",
+    causalParentSeq: 1,
+  };
+  assert.throws(
+    () => hostV2Mig.importSave(serializeSaveBlob(tamperedV2 as unknown as AuthoritativeSaveSnapshot)),
+    (e: unknown) => e instanceof ReplayValidationError && e.code === "INVALID_CONTINUATION",
+  );
+
+  // F2: fabricated lastKnownByRole facts (category: "FAKE", environCombat: 99 vs template 1) are rejected
+  const f2Host = new LocalGameHost(makeState(), { catalog: catalogWithUnits });
+  const f2Snap = JSON.parse(f2Host.exportSave().encoded) as Record<string, unknown>;
+  const f2State = f2Snap["state"] as Record<string, unknown>;
+  f2State["board"] = makeBoard({
+    units: {
+      u_heg_1: { ...makeBoard().units["u_heg_1"]!, revealed: true },
+    },
+  });
+  f2State["lastKnownByRole"] = {
+    insurgent: [
+      {
+        entityId: "u_heg_1",
+        observedTurn: 1,
+        observedSeq: 0,
+        observedEnviron: "env_01",
+        disclosedFacts: {
+          templateId: "heg_patrol",
+          category: "FAKE",
+          environCombat: 99,
+        },
+      },
+    ],
+    hegemony: [],
+  };
+  const f2Inv = checkStateInvariants(f2State as unknown as GameState, { unitTemplatesById: templates });
+  assert.equal(f2Inv.ok, false);
+  const f2Obs = projectStateForSide(f2State as unknown as GameState, "insurgent", {
+    unitTemplatesById: templates,
+  });
+  assert.deepEqual(f2Obs.lastKnown?.[0]?.disclosedFacts, { templateId: "heg_patrol" });
+  f2Snap["stateHash"] = computeStateHash(f2State as unknown as GameState);
+  f2Snap["stateHashesByRevision"] = { 0: f2Snap["stateHash"] as string };
+  assert.throws(
+    () => f2Host.importSave(serializeSaveBlob(f2Snap as unknown as AuthoritativeSaveSnapshot)),
+    (e: unknown) => e instanceof ReplayValidationError,
+  );
+
+  // F3: expired end_of_turn reveal grant (turn 1) on turn 2 fails invariants, projection, and event staging
+  const nonMobileTemplates = new Map<string, UnitTemplateDef>([
+    [
+      "heg_patrol",
+      {
+        ...templates.get("heg_patrol")!,
+        mobile: false,
+      },
+    ],
+  ]);
+  const expiredGrantState = makeState({
+    turn: 2,
+    revealGrants: [
+      {
+        id: "grant_exp",
+        targetEntityId: "u_heg_1",
+        viewerRole: "insurgent",
+        expiry: { kind: "end_of_turn", turn: 1 },
+      },
+    ],
+  });
+  const f3Inv = checkStateInvariants(expiredGrantState, {
+    keepMobileRevealed: false,
+    unitTemplatesById: nonMobileTemplates,
+  });
+  assert.equal(f3Inv.ok, false);
+  if (!f3Inv.ok) {
+    assert.ok(f3Inv.violations.some((v) => v.code === "REVEAL_GRANT_EXPIRED"));
+  }
+  const f3Obs = projectStateForSide(expiredGrantState, "insurgent", {
+    unitTemplatesById: nonMobileTemplates,
+  });
+  const f3Mil = f3Obs.planets?.[0]?.environs[0]?.military ?? [];
+  assert.equal(
+    f3Mil.some((m) => m.kind === "revealed_unit" && m.unitId === "u_heg_1"),
+    false,
+  );
+  // Authorized mobile persistence with keepMobileRevealed: true stays valid
+  const mobileGrantState = makeState({
+    turn: 2,
+    revealGrants: [
+      {
+        id: "grant_mob",
+        targetEntityId: "u_heg_1",
+        viewerRole: "insurgent",
+        expiry: { kind: "end_of_turn", turn: 1 },
+      },
+    ],
+  });
+  assert.equal(
+    checkStateInvariants(mobileGrantState, {
+      keepMobileRevealed: true,
+      unitTemplatesById: templates,
+    }).ok,
+    true,
+  );
+
+  // F4: shorter visible prefix u_heg must NOT defeat redaction of longer concealed u_heg_1
+  const prefixBoard = makeBoard({
+    units: {
+      u_heg: {
+        id: "u_heg",
+        templateId: "heg_line",
+        role: "hegemony",
+        environId: "env_01",
+        status: "on_map",
+        originEnvironId: null,
+        movedThisSegment: false,
+        reactedThisSegment: false,
+        revealed: true,
+      },
+      u_heg_1: {
+        id: "u_heg_1",
+        templateId: "heg_patrol",
+        role: "hegemony",
+        environId: "env_01",
+        status: "on_map",
+        originEnvironId: null,
+        movedThisSegment: false,
+        reactedThisSegment: false,
+        revealed: false,
+      },
+    },
+  });
+  const prefixProj = projectEventsForRole(
+    [
+      {
+        id: "evt_prefix",
+        seq: 1,
+        turn: 1,
+        phase: "movement",
+        kind: "movement.resolved",
+        actorRole: "hegemony",
+        visibility: "public",
+        payload: {
+          summary: "loss_u_heg_1-moved while u_heg held",
+          loss_u_heg_1: 1,
+        },
+      },
+    ],
+    "insurgent",
+    0,
+    { board: prefixBoard, unitTemplatesById: templates },
+  );
+  assert.equal(prefixProj[0]?.summary, "loss_concealed unit-moved while u_heg held");
+  assert.equal("loss_u_heg_1" in (prefixProj[0]?.data ?? {}), false);
+
+  // F5: extra top-level undo record field & mismatched turn/phase in direct replayRecordedAction rejected
+  const extraFieldUndo = validateRecordedAction(
+    {
+      revision: 2,
+      turn: 1,
+      phase: "movement",
+      role: "insurgent",
+      restoredCheckpointRevision: 55,
+      action: { type: "system.undo", data: { restoredCheckpointRevision: 0 } },
+    },
+    { expectedRevision: 2, requirePhase1: true },
+  );
+  assert.equal(extraFieldUndo.ok, false);
+
+  const modA = createMockDomainModuleA();
+  const revKernelF5 = composeRulesKernel(
+    [
+      {
+        ...modA,
+        phaseDriver: {
+          advance(state) {
+            const b = state.board!;
+            const nextSeq = b.allocators.nextPromptSeq;
+            return {
+              state: {
+                ...state,
+                secretBase: { locationId: "env_01", revealed: false },
+                board: { ...b, allocators: { ...b.allocators, nextPromptSeq: nextSeq + 1 } },
+              },
+              step: {
+                kind: "await",
+                frame: {
+                  kind: "stabilization",
+                  frameId: `stab_f5_${nextSeq}`,
+                  pendingCustodyIds: [],
+                  pendingTransportReassignments: [],
+                  pendingStackOverflowEnvironIds: [],
+                  controlFixpointPending: false,
+                  instantVictoryCheckPending: false,
+                },
+                decision: {
+                  mode: "single",
+                  prompt: {
+                    promptId: `prompt_${nextSeq}`,
+                    role: "insurgent",
+                    kind: "ops.reorganize",
+                    context: { environId: "env_01" },
+                  },
+                },
+              },
+            };
+          },
+        },
+      },
+      createMockDomainModuleB(),
+    ],
+    createMockRuleContext(),
+    createMockIntentKernel(),
+  );
+  const f5Host = new LocalGameHost(makeState(), {
+    kernel: revKernelF5,
+    sessionMode: "solo",
+    humanRole: "insurgent",
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  const f5Ins = f5Host.createSeatClient("insurgent");
+  const f5v0 = await f5Ins.getView();
+  assert.equal(
+    (
+      await f5Ins.submit({
+        expectedView: f5v0.view,
+        promptId: f5v0.observed.visiblePrompts![0]!.promptId,
+        action: { kind: "ops.reorganize", payload: {} },
+      })
+    ).ok,
+    true,
+  );
+  const badTurnUndo = f5Host.replayRecordedAction({
+    revision: 2,
+    turn: 404,
+    phase: "movement",
+    role: "insurgent",
+    action: { type: "system.undo", data: { restoredCheckpointRevision: 0 } },
+  });
+  assert.equal(badTurnUndo.ok, false);
+  const badPhaseUndo = f5Host.replayRecordedAction({
+    revision: 2,
+    turn: 1,
+    phase: "wrong",
+    role: "insurgent",
+    action: { type: "system.undo", data: { restoredCheckpointRevision: 0 } },
+  });
+  assert.equal(badPhaseUndo.ok, false);
+
+  // F6: null referenced entities in board maps produce invariant violations, never TypeError
+  const nullUnitVis = makeState({
+    events: [
+      {
+        id: "evt_n",
+        seq: 1,
+        turn: 1,
+        phase: "movement",
+        kind: "movement.resolved",
+        actorRole: "hegemony",
+        visibility: "public",
+        payload: {},
+      },
+    ],
+    eventVisibilityBySeq: { 1: { insurgent: ["u_null"], hegemony: [] } },
+    board: makeBoard({
+      units: { u_null: null as unknown as StarSystemBoardState["units"][string] },
+    }),
+  });
+  assert.equal(checkStateInvariants(nullUnitVis).ok, false);
+
+  const nullEnvPlanet = makeState({
+    board: makeBoard({
+      environs: { env_01: null as unknown as StarSystemBoardState["environs"][string] },
+    }),
+  });
+  assert.equal(checkStateInvariants(nullEnvPlanet).ok, false);
+
+  const nullTransportOp = makeState({
+    board: makeBoard({
+      transports: { tr_null: null as unknown as StarSystemBoardState["transports"][string] },
+      operatives: {
+        ...makeBoard().operatives,
+        op_ins_1: { ...makeBoard().operatives["op_ins_1"]!, transportId: "tr_null" },
+      },
+    }),
+  });
+  assert.equal(checkStateInvariants(nullTransportOp).ok, false);
+
+  const nullGuardPrisoner = makeState({
+    board: makeBoard({
+      units: { u_null: null as unknown as StarSystemBoardState["units"][string] },
+      operatives: {
+        ...makeBoard().operatives,
+        op_ins_1: {
+          ...makeBoard().operatives["op_ins_1"]!,
+          lane: "prisoner",
+          guardedById: "u_null",
+        },
+      },
+    }),
+  });
+  assert.equal(checkStateInvariants(nullGuardPrisoner).ok, false);
 });

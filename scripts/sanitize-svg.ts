@@ -489,16 +489,61 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
   return { elements, styleBlocks, textNodes, errors };
 }
 
-function stripCssCommentsStringAware(
+interface CssSegment {
+  readonly kind: "normal" | "string";
+  readonly raw: string;
+}
+
+function isCssHexDigit(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 70) ||
+    (code >= 97 && code <= 102)
+  );
+}
+
+function consumeCssEscape(css: string, backslashIndex: number): number {
+  let i = backslashIndex + 1;
+  if (i >= css.length) {
+    return i;
+  }
+  if (isCssHexDigit(css[i]!)) {
+    let hexCount = 0;
+    while (i < css.length && hexCount < 6 && isCssHexDigit(css[i]!)) {
+      i += 1;
+      hexCount += 1;
+    }
+    if (i < css.length) {
+      if (css[i] === "\r" && css[i + 1] === "\n") {
+        i += 2;
+      } else if (
+        css[i] === " " ||
+        css[i] === "\t" ||
+        css[i] === "\n" ||
+        css[i] === "\r" ||
+        css[i] === "\f"
+      ) {
+        i += 1;
+      }
+    }
+    return i;
+  }
+  return i + 1;
+}
+
+function tokenizeCssSegments(
   relPath: string,
   cssInput: string,
   contextLabel: string,
   violations: string[],
-): string {
-  // Single-pass CSS tokenizer tracking normal, single-quoted string, double-quoted string, and comment states.
-  // Comments are recognized ONLY outside strings, honoring backslash escapes inside strings.
-  let out = "";
+): CssSegment[] {
+  // Unified single-pass CSS tokenizer (normal / single-quoted / double-quoted / comment).
+  // Consumes backslash escapes in normal mode BEFORE recognizing quote or comment delimiters
+  // so escaped quotes like \" outside strings never open a string (F7).
+  const segments: CssSegment[] = [];
   let state: "normal" | "single" | "double" | "comment" = "normal";
+  let buf = "";
   let i = 0;
 
   while (i < cssInput.length) {
@@ -506,24 +551,27 @@ function stripCssCommentsStringAware(
     const next = cssInput[i + 1];
 
     if (state === "normal") {
+      if (ch === "\\" && next !== undefined && next !== "\n" && next !== "\r" && next !== "\f") {
+        const end = consumeCssEscape(cssInput, i);
+        buf += cssInput.slice(i, end);
+        i = end;
+        continue;
+      }
       if (ch === "/" && next === "*") {
         state = "comment";
         i += 2;
         continue;
       }
-      if (ch === "'") {
-        state = "single";
-        out += ch;
+      if (ch === "'" || ch === '"') {
+        if (buf.length > 0) {
+          segments.push({ kind: "normal", raw: buf });
+          buf = "";
+        }
+        state = ch === "'" ? "single" : "double";
         i += 1;
         continue;
       }
-      if (ch === '"') {
-        state = "double";
-        out += ch;
-        i += 1;
-        continue;
-      }
-      out += ch;
+      buf += ch;
       i += 1;
       continue;
     }
@@ -531,7 +579,7 @@ function stripCssCommentsStringAware(
     if (state === "comment") {
       if (ch === "*" && next === "/") {
         state = "normal";
-        out += " ";
+        buf += " ";
         i += 2;
         continue;
       }
@@ -542,22 +590,40 @@ function stripCssCommentsStringAware(
     // Inside single- or double-quoted string
     const quoteChar = state === "single" ? "'" : '"';
     if (ch === "\\") {
-      if (next !== undefined) {
-        out += ch + next;
+      if (next === "\r" && cssInput[i + 2] === "\n") {
+        i += 3;
+        continue;
+      }
+      if (next === "\n" || next === "\r" || next === "\f") {
         i += 2;
         continue;
       }
-      out += ch;
+      if (next !== undefined) {
+        const end = consumeCssEscape(cssInput, i);
+        buf += cssInput.slice(i, end);
+        i = end;
+        continue;
+      }
+      buf += ch;
       i += 1;
       continue;
     }
     if (ch === quoteChar) {
+      segments.push({ kind: "string", raw: buf });
+      buf = "";
       state = "normal";
-      out += ch;
       i += 1;
       continue;
     }
-    out += ch;
+    if (ch === "\n" || ch === "\r" || ch === "\f") {
+      violations.push(`${relPath} (${contextLabel}): malformed CSS (unescaped newline in string)`);
+      segments.push({ kind: "string", raw: buf });
+      buf = "";
+      state = "normal";
+      i += 1;
+      continue;
+    }
+    buf += ch;
     i += 1;
   }
 
@@ -565,58 +631,20 @@ function stripCssCommentsStringAware(
     violations.push(`${relPath} (${contextLabel}): malformed CSS (unclosed comment)`);
   } else if (state === "single" || state === "double") {
     violations.push(`${relPath} (${contextLabel}): malformed CSS (unclosed string)`);
-  }
-  return out;
-}
-
-interface CssSegment {
-  readonly kind: "normal" | "string";
-  readonly raw: string;
-}
-
-function splitCssSegments(commentFreeCss: string): CssSegment[] {
-  const segments: CssSegment[] = [];
-  let i = 0;
-  let normalStart = 0;
-
-  while (i < commentFreeCss.length) {
-    const ch = commentFreeCss[i]!;
-    if (ch === '"' || ch === "'") {
-      if (i > normalStart) {
-        segments.push({ kind: "normal", raw: commentFreeCss.slice(normalStart, i) });
-      }
-      const quote = ch;
-      const strStart = i + 1;
-      i += 1;
-      while (i < commentFreeCss.length) {
-        const sc = commentFreeCss[i]!;
-        if (sc === "\\" && i + 1 < commentFreeCss.length) {
-          i += 2;
-          continue;
-        }
-        if (sc === quote) {
-          break;
-        }
-        i += 1;
-      }
-      const strEnd = i;
-      segments.push({ kind: "string", raw: commentFreeCss.slice(strStart, strEnd) });
-      i += 1;
-      normalStart = i;
-      continue;
+    if (buf.length > 0) {
+      segments.push({ kind: "string", raw: buf });
+      buf = "";
     }
-    i += 1;
   }
-  if (normalStart < commentFreeCss.length) {
-    segments.push({ kind: "normal", raw: commentFreeCss.slice(normalStart) });
+  if (state === "normal" && buf.length > 0) {
+    segments.push({ kind: "normal", raw: buf });
   }
   return segments;
 }
 
 function checkCssContent(relPath: string, rawCss: string, contextLabel: string, violations: string[]): void {
-  // Strip comments ONCE on raw CSS (CSS escapes never create comment delimiters per CSS Syntax Level 3).
-  const commentFree = stripCssCommentsStringAware(relPath, rawCss, contextLabel, violations);
-  const segments = splitCssSegments(commentFree);
+  // Single unified tokenization pass strips comments and splits normal/string segments consistently.
+  const segments = tokenizeCssSegments(relPath, rawCss, contextLabel, violations);
 
   // Decode CSS escapes strictly inside each normal/string segment independently so a hex-escaped
   // quote (e.g. \22) inside a string can NEVER close the string or create comments.

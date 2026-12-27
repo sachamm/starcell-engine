@@ -9,6 +9,8 @@ import type { ObservedOperative } from "./types.js";
 export interface OperativeProjectionOptions {
   readonly possessionCountsVisible?: boolean;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
+  readonly keepMobileRevealed?: boolean;
+  readonly currentTurn?: number;
   readonly revealGrants?: readonly RevealGrant[];
 }
 
@@ -58,6 +60,10 @@ export function projectEnvironOperatives(
     ...(options.unitTemplatesById !== undefined
       ? { unitTemplatesById: options.unitTemplatesById }
       : {}),
+    ...(options.keepMobileRevealed !== undefined
+      ? { keepMobileRevealed: options.keepMobileRevealed }
+      : {}),
+    ...(options.currentTurn !== undefined ? { currentTurn: options.currentTurn } : {}),
     ...(options.revealGrants !== undefined ? { revealGrants: options.revealGrants } : {}),
   };
 

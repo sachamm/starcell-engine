@@ -47,6 +47,14 @@ function collectSourceFiles(dirPath: string): string[] {
   return out;
 }
 
+function unwrapParens(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  while (ts.isParenthesizedExpression(cur)) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
 export function extractModuleSpecifiersDetailed(
   filePath: string,
   content: string,
@@ -68,51 +76,50 @@ export function extractModuleSpecifiersDetailed(
       }
     } else if (ts.isImportEqualsDeclaration(node)) {
       if (ts.isExternalModuleReference(node.moduleReference)) {
-        const expr = node.moduleReference.expression;
+        const expr = unwrapParens(node.moduleReference.expression);
         if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
           specifiers.push(expr.text);
         } else {
           unsupportedModuleLoads.push(node.getText(sf));
         }
       }
-    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-      const arg = node.arguments[0];
-      if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
-        specifiers.push(arg.text);
-      } else {
-        unresolvedDynamicImports.push(arg ? arg.getText(sf) : "<empty>");
-      }
     } else if (ts.isCallExpression(node)) {
-      if (ts.isIdentifier(node.expression) && node.expression.text === "require") {
-        const arg = node.arguments[0];
-        if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
-          specifiers.push(arg.text);
+      const callee = unwrapParens(node.expression);
+      const firstArg = node.arguments[0] !== undefined ? unwrapParens(node.arguments[0]) : undefined;
+      if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+        if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
+          specifiers.push(firstArg.text);
+        } else {
+          unresolvedDynamicImports.push(firstArg ? firstArg.getText(sf) : "<empty>");
+        }
+      } else if (ts.isIdentifier(callee) && callee.text === "require") {
+        if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
+          specifiers.push(firstArg.text);
         }
         unsupportedModuleLoads.push(node.getText(sf));
       } else if (
-        ts.isPropertyAccessExpression(node.expression) &&
-        (node.expression.name.text === "require" ||
-          node.expression.name.text === "getBuiltinModule" ||
-          node.expression.name.text === "createRequire")
+        ts.isPropertyAccessExpression(callee) &&
+        (callee.name.text === "require" ||
+          callee.name.text === "getBuiltinModule" ||
+          callee.name.text === "createRequire")
       ) {
-        const arg = node.arguments[0];
-        if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
-          specifiers.push(arg.text);
+        if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
+          specifiers.push(firstArg.text);
         }
         unsupportedModuleLoads.push(node.getText(sf));
-      } else if (
-        ts.isElementAccessExpression(node.expression) &&
-        (ts.isStringLiteral(node.expression.argumentExpression) ||
-          ts.isNoSubstitutionTemplateLiteral(node.expression.argumentExpression)) &&
-        (node.expression.argumentExpression.text === "require" ||
-          node.expression.argumentExpression.text === "getBuiltinModule" ||
-          node.expression.argumentExpression.text === "createRequire")
-      ) {
-        const arg = node.arguments[0];
-        if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
-          specifiers.push(arg.text);
+      } else if (ts.isElementAccessExpression(callee)) {
+        const keyExpr = unwrapParens(callee.argumentExpression);
+        if (
+          (ts.isStringLiteral(keyExpr) || ts.isNoSubstitutionTemplateLiteral(keyExpr)) &&
+          (keyExpr.text === "require" ||
+            keyExpr.text === "getBuiltinModule" ||
+            keyExpr.text === "createRequire")
+        ) {
+          if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
+            specifiers.push(firstArg.text);
+          }
+          unsupportedModuleLoads.push(node.getText(sf));
         }
-        unsupportedModuleLoads.push(node.getText(sf));
       }
     } else if (ts.isImportTypeNode(node)) {
       if (ts.isLiteralTypeNode(node.argument)) {

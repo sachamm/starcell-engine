@@ -14,6 +14,7 @@ import {
   hasTokenBoundaryMatch,
   isUnitVisibleToViewer,
   materializeSingleEventForRole,
+  validateLastKnownDisclosedFact,
 } from "./projection/index.js";
 import type {
   AgentContinuationState,
@@ -27,6 +28,22 @@ import type { UndoBarrierReason } from "./undo.js";
 import { DEFAULT_UNDO_ALLOWLIST, type SerializedUndoState } from "./undo-runtime.js";
 
 const VALID_ROLES: ReadonlySet<string> = new Set(["insurgent", "hegemony"]);
+const ALLOWED_UNDO_RECORD_KEYS: ReadonlySet<string> = new Set([
+  "revision",
+  "turn",
+  "phase",
+  "role",
+  "action",
+]);
+const DYNAMIC_LAST_KNOWN_FACT_KEYS: ReadonlySet<string> = new Set([
+  "status",
+  "revealed",
+  "wounds",
+  "detected",
+  "lane",
+  "possessionCount",
+  "damaged",
+]);
 const VALID_DECISION_KINDS: ReadonlySet<string> = new Set(ALL_DECISION_KINDS);
 const VALID_UNDO_REASONS: ReadonlySet<UndoBarrierReason> = new Set([
   "no_reversible_checkpoint",
@@ -116,15 +133,20 @@ export function validateRecordedAction(
 
   const isUndo = action["type"] === "system.undo";
   if (isUndo) {
-    if (
-      rawRecord["gameAction"] !== undefined ||
-      rawRecord["promptId"] !== undefined ||
-      action["promptId"] !== undefined
-    ) {
+    for (const key of Object.keys(rawRecord)) {
+      if (!ALLOWED_UNDO_RECORD_KEYS.has(key)) {
+        return {
+          ok: false,
+          code: "INVALID_ACTION",
+          message: `Undo command record at revision ${revision} contains unexpected top-level field "${key}".`,
+        };
+      }
+    }
+    if (action["promptId"] !== undefined) {
       return {
         ok: false,
         code: "INVALID_ACTION",
-        message: `Undo command record at revision ${revision} must not include gameAction or promptId.`,
+        message: `Undo command record at revision ${revision} must not include promptId.`,
       };
     }
     for (const key of Object.keys(action)) {
@@ -453,7 +475,13 @@ export class ReplayValidationError extends Error {
   }
 }
 
-export const CURRENT_PROJECTION_POLICY_VERSION = 2 as const;
+/**
+ * Projection policy version for persisted `projectedHistory`.
+ * - v3 requires authoritative occurrence-time `state.eventVisibilityBySeq` for every historical board event.
+ * - Legacy v2 saves lacking `eventVisibilityBySeq` can only be imported via trusted deterministic replay
+ *   reconstruction (`SaveValidationExpectations.reconstructLegacyEventVisibility`); otherwise import fails closed.
+ */
+export const CURRENT_PROJECTION_POLICY_VERSION = 3 as const;
 
 export interface ProjectedRoleHistorySnapshot {
   readonly projectionVersion: typeof CURRENT_PROJECTION_POLICY_VERSION;
@@ -461,6 +489,29 @@ export interface ProjectedRoleHistorySnapshot {
   readonly beatsByRole: Readonly<Record<Role, readonly PresentationBeat[]>>;
   readonly projectedEventCount: number;
 }
+
+export interface LegacyEventVisibilityReconstructionContext {
+  readonly header: ReplayHeader;
+  readonly state: GameState;
+  readonly barrierCommitments: BarrierCommitments | null;
+  readonly stateHash: string;
+  readonly stateHashesByRevision: Readonly<Record<number, string>> | undefined;
+  readonly persistedProjectedHistory: {
+    readonly eventsByRole: Readonly<Record<Role, readonly unknown[]>>;
+    readonly beatsByRole: Readonly<Record<Role, readonly unknown[]>>;
+    readonly projectedEventCount: number;
+  };
+}
+
+export type LegacyEventVisibilityReconstructionResult =
+  | {
+      readonly ok: true;
+      readonly upgradedState: GameState;
+      readonly upgradedStateHash: string;
+      readonly upgradedStateHashesByRevision: Readonly<Record<number, string>>;
+      readonly upgradedProjectedHistory: ProjectedRoleHistorySnapshot;
+    }
+  | { readonly ok: false; readonly message: string };
 
 export interface AuthoritativeSaveSnapshot {
   readonly header: ReplayHeader;
@@ -499,10 +550,14 @@ export interface SaveValidationExpectations {
   readonly requireBoard?: boolean;
   readonly invariants?: InvariantCheckOptions;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
+  readonly keepMobileRevealed?: boolean;
   readonly undoAllowlist?: ReadonlySet<DecisionKind>;
   readonly verifyUndoCheckpointTransition?: (
     ctx: UndoCheckpointVerificationContext,
   ) => { readonly ok: true } | { readonly ok: false; readonly message: string };
+  readonly reconstructLegacyEventVisibility?: (
+    ctx: LegacyEventVisibilityReconstructionContext,
+  ) => LegacyEventVisibilityReconstructionResult;
 }
 
 /**
@@ -761,7 +816,15 @@ export function deserializeSaveBlob(
 
   // Validate committed-boundary conservation and frame/prompt structural invariants BEFORE
   // inspecting activeDecisionWindow.prompts or barrierCommitments (prevents native TypeErrors).
-  const inv = checkStateInvariants(normalizedState, expected?.invariants);
+  const inv = checkStateInvariants(normalizedState, {
+    ...expected?.invariants,
+    ...(expected?.unitTemplatesById !== undefined
+      ? { unitTemplatesById: expected.unitTemplatesById }
+      : {}),
+    ...(expected?.keepMobileRevealed !== undefined
+      ? { keepMobileRevealed: expected.keepMobileRevealed }
+      : {}),
+  });
   if (!inv.ok) {
     throw new ReplayValidationError(
       "INVARIANT_VIOLATION",
@@ -1435,7 +1498,11 @@ export function deserializeSaveBlob(
   // Validate persisted projectedHistory (immutable per-role events & beats materialized at occurrence).
   // Current-version (v2) saves MUST provide valid projectedHistory matching authoritative events 1:1
   // so historical events are never reconstructed against later-revealed visibility.
+  let finalNormalizedState: GameState = normalizedState;
+  let finalActualHash = actualHash;
+  let finalStateHashesByRevision = stateHashesByRevision;
   let projectedHistory: ProjectedRoleHistorySnapshot | undefined;
+  let reconstructedFromLegacyV2 = false;
   const authoritativeEvents = state.events ?? [];
   if (isCurrentVersionSave && snap["projectedHistory"] === undefined) {
     throw new ReplayValidationError(
@@ -1445,9 +1512,10 @@ export function deserializeSaveBlob(
   }
   if (snap["projectedHistory"] !== undefined) {
     const rawPh = snap["projectedHistory"];
+    const phVersion = isPlainRecord(rawPh) ? rawPh["projectionVersion"] : undefined;
     if (
       !isPlainRecord(rawPh) ||
-      rawPh["projectionVersion"] !== CURRENT_PROJECTION_POLICY_VERSION ||
+      (phVersion !== CURRENT_PROJECTION_POLICY_VERSION && phVersion !== 2) ||
       !isPlainRecord(rawPh["eventsByRole"]) ||
       !isPlainRecord(rawPh["beatsByRole"]) ||
       !Array.isArray(rawPh["eventsByRole"]["insurgent"]) ||
@@ -1464,139 +1532,188 @@ export function deserializeSaveBlob(
       );
     }
 
-    const expectedVisibleByRole: Record<Role, readonly EventLogEntry[] | DomainEvent[]> = {
-      insurgent: authoritativeEvents.filter(
-        (evt) => evt.visibility === "public" || evt.visibility === "insurgent",
-      ),
-      hegemony: authoritativeEvents.filter(
-        (evt) => evt.visibility === "public" || evt.visibility === "hegemony",
-      ),
-    };
-
-    for (const r of ["insurgent", "hegemony"] as const) {
-      const expectedVisible = expectedVisibleByRole[r] as readonly DomainEvent[];
-      const persistedEvents = rawPh["eventsByRole"][r] as unknown[];
-      const persistedBeats = rawPh["beatsByRole"][r] as unknown[];
-      if (
-        persistedEvents.length !== expectedVisible.length ||
-        persistedBeats.length !== expectedVisible.length
-      ) {
+    if (
+      phVersion === 2 &&
+      normalizedState.board !== undefined &&
+      authoritativeEvents.length > 0 &&
+      normalizedState.eventVisibilityBySeq === undefined
+    ) {
+      if (expected?.reconstructLegacyEventVisibility === undefined) {
         throw new ReplayValidationError(
           "INVALID_CONTINUATION",
-          `projectedHistory for role "${r}" length does not match authoritative visible events.`,
+          "Legacy projectionVersion 2 save with historical events lacks eventVisibilityBySeq and requires trusted deterministic replay verification.",
         );
       }
+      const reconstructed = expected.reconstructLegacyEventVisibility({
+        header,
+        state: deepCloneJson(normalizedState),
+        barrierCommitments,
+        stateHash: actualHash,
+        stateHashesByRevision,
+        persistedProjectedHistory: {
+          eventsByRole: {
+            insurgent: deepCloneJson(rawPh["eventsByRole"]["insurgent"] as unknown[]),
+            hegemony: deepCloneJson(rawPh["eventsByRole"]["hegemony"] as unknown[]),
+          },
+          beatsByRole: {
+            insurgent: deepCloneJson(rawPh["beatsByRole"]["insurgent"] as unknown[]),
+            hegemony: deepCloneJson(rawPh["beatsByRole"]["hegemony"] as unknown[]),
+          },
+          projectedEventCount: rawPh["projectedEventCount"] as number,
+        },
+      });
+      if (!reconstructed.ok) {
+        throw new ReplayValidationError("INVALID_CONTINUATION", reconstructed.message);
+      }
+      finalNormalizedState = deepCloneJson(reconstructed.upgradedState);
+      finalActualHash = reconstructed.upgradedStateHash;
+      finalStateHashesByRevision = deepCloneJson(reconstructed.upgradedStateHashesByRevision);
+      projectedHistory = deepCloneJson(reconstructed.upgradedProjectedHistory);
+      reconstructedFromLegacyV2 = true;
+    }
 
-      const board = normalizedState.board;
-      const unitTemplatesById = expected?.unitTemplatesById;
+    if (!reconstructedFromLegacyV2) {
+      const expectedVisibleByRole: Record<Role, readonly EventLogEntry[] | DomainEvent[]> = {
+        insurgent: authoritativeEvents.filter(
+          (evt) => evt.visibility === "public" || evt.visibility === "insurgent",
+        ),
+        hegemony: authoritativeEvents.filter(
+          (evt) => evt.visibility === "public" || evt.visibility === "hegemony",
+        ),
+      };
 
-      const globalToLocal = new Map<number, number>();
-      for (let i = 0; i < expectedVisible.length; i += 1) {
-        const authEvt = expectedVisible[i]!;
-        const localSeq = i + 1;
-        globalToLocal.set(authEvt.seq, localSeq);
-        const rawParentGlobal = authEvt.payload["causalParentGlobalSeq"];
-        const expectedCausalParent =
-          typeof rawParentGlobal === "number" ? (globalToLocal.get(rawParentGlobal) ?? null) : null;
-
-        const entry = persistedEvents[i];
+      for (const r of ["insurgent", "hegemony"] as const) {
+        const expectedVisible = expectedVisibleByRole[r] as readonly DomainEvent[];
+        const persistedEvents = rawPh["eventsByRole"][r] as unknown[];
+        const persistedBeats = rawPh["beatsByRole"][r] as unknown[];
         if (
-          !isPlainRecord(entry) ||
-          entry["seq"] !== localSeq ||
-          entry["kind"] !== authEvt.kind ||
-          entry["turn"] !== authEvt.turn ||
-          entry["phase"] !== authEvt.phase ||
-          entry["actorRole"] !== authEvt.actorRole ||
-          typeof entry["summary"] !== "string" ||
-          !isPlainRecord(entry["data"]) ||
-          entry["causalParentSeq"] !== expectedCausalParent
+          persistedEvents.length !== expectedVisible.length ||
+          persistedBeats.length !== expectedVisible.length
         ) {
           throw new ReplayValidationError(
             "INVALID_CONTINUATION",
-            `projectedHistory.eventsByRole.${r}[${i}] does not match authoritative event.`,
+            `projectedHistory for role "${r}" length does not match authoritative visible events.`,
           );
         }
 
-        const beat = persistedBeats[i];
-        if (
-          !isPlainRecord(beat) ||
-          beat["beatId"] !== `beat_${localSeq}` ||
-          beat["seq"] !== localSeq ||
-          beat["kind"] !== authEvt.kind ||
-          beat["actorRole"] !== authEvt.actorRole ||
-          beat["summary"] !== entry["summary"] ||
-          beat["procedureRoot"] !== extractProcedureRoot(authEvt) ||
-          beat["causalParentSeq"] !== expectedCausalParent ||
-          !isPlainRecord(beat["detail"]) ||
-          !Array.isArray(beat["patches"])
-        ) {
-          throw new ReplayValidationError(
-            "INVALID_CONTINUATION",
-            `projectedHistory.beatsByRole.${r}[${i}] does not match authoritative event.`,
-          );
-        }
-        for (const patch of beat["patches"] as unknown[]) {
+        const board = normalizedState.board;
+        const unitTemplatesById = expected?.unitTemplatesById;
+
+        const globalToLocal = new Map<number, number>();
+        for (let i = 0; i < expectedVisible.length; i += 1) {
+          const authEvt = expectedVisible[i]!;
+          const localSeq = i + 1;
+          globalToLocal.set(authEvt.seq, localSeq);
+          const rawParentGlobal = authEvt.payload["causalParentGlobalSeq"];
+          const expectedCausalParent =
+            typeof rawParentGlobal === "number" ? (globalToLocal.get(rawParentGlobal) ?? null) : null;
+
+          const entry = persistedEvents[i];
           if (
-            !isPlainRecord(patch) ||
-            typeof patch["kind"] !== "string" ||
-            !ALLOWED_BOARD_PATCH_KINDS.has(patch["kind"]) ||
-            !Array.isArray(patch["entityIds"]) ||
-            !(patch["entityIds"] as unknown[]).every((id) => typeof id === "string") ||
-            !isPlainRecord(patch["detail"])
+            !isPlainRecord(entry) ||
+            entry["seq"] !== localSeq ||
+            entry["kind"] !== authEvt.kind ||
+            entry["turn"] !== authEvt.turn ||
+            entry["phase"] !== authEvt.phase ||
+            entry["actorRole"] !== authEvt.actorRole ||
+            typeof entry["summary"] !== "string" ||
+            !isPlainRecord(entry["data"]) ||
+            entry["causalParentSeq"] !== expectedCausalParent
           ) {
             throw new ReplayValidationError(
               "INVALID_CONTINUATION",
-              `projectedHistory.beatsByRole.${r}[${i}] contains malformed or unauthorized patch.`,
+              `projectedHistory.eventsByRole.${r}[${i}] does not match authoritative event.`,
             );
           }
-        }
 
-        // Strict authoritative occurrence-time projection verification (TA-P1-1, TA-P2-6).
-        // Zero final-board, prefix, blanket-revealed, or lastKnown heuristics are allowed.
-        const persistedEntryCanon = canonicalStringify(entry);
-        const persistedBeatCanon = canonicalStringify(beat);
-        let overrideConcealed: ReadonlySet<EntityId> | undefined;
-        if (board !== undefined) {
-          const visMap = normalizedState.eventVisibilityBySeq;
-          if (visMap === undefined || !Object.hasOwn(visMap, authEvt.seq)) {
+          const beat = persistedBeats[i];
+          if (
+            !isPlainRecord(beat) ||
+            beat["beatId"] !== `beat_${localSeq}` ||
+            beat["seq"] !== localSeq ||
+            beat["kind"] !== authEvt.kind ||
+            beat["actorRole"] !== authEvt.actorRole ||
+            beat["summary"] !== entry["summary"] ||
+            beat["procedureRoot"] !== extractProcedureRoot(authEvt) ||
+            beat["causalParentSeq"] !== expectedCausalParent ||
+            !isPlainRecord(beat["detail"]) ||
+            !Array.isArray(beat["patches"])
+          ) {
             throw new ReplayValidationError(
               "INVALID_CONTINUATION",
-              `Missing authoritative occurrence-time eventVisibilityBySeq for event seq ${authEvt.seq}.`,
+              `projectedHistory.beatsByRole.${r}[${i}] does not match authoritative event.`,
             );
           }
-          overrideConcealed = new Set<EntityId>(visMap[authEvt.seq]![r]);
-        }
+          for (const patch of beat["patches"] as unknown[]) {
+            if (
+              !isPlainRecord(patch) ||
+              typeof patch["kind"] !== "string" ||
+              !ALLOWED_BOARD_PATCH_KINDS.has(patch["kind"]) ||
+              !Array.isArray(patch["entityIds"]) ||
+              !(patch["entityIds"] as unknown[]).every((id) => typeof id === "string") ||
+              !isPlainRecord(patch["detail"])
+            ) {
+              throw new ReplayValidationError(
+                "INVALID_CONTINUATION",
+                `projectedHistory.beatsByRole.${r}[${i}] contains malformed or unauthorized patch.`,
+              );
+            }
+          }
 
-        const expectedProj = materializeSingleEventForRole(
-          authEvt,
-          r,
-          localSeq,
-          globalToLocal,
-          {
-            ...(board !== undefined ? { board } : {}),
-            ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
-            ...(normalizedState.revealGrants !== undefined
-              ? { revealGrants: normalizedState.revealGrants }
-              : {}),
-            ...(overrideConcealed !== undefined
-              ? { overrideConcealedEnemyUnitIds: overrideConcealed }
-              : {}),
-          },
-        );
-        if (
-          persistedEntryCanon !== canonicalStringify(expectedProj.entry) ||
-          persistedBeatCanon !== canonicalStringify(expectedProj.beat)
-        ) {
-          throw new ReplayValidationError(
-            "INVALID_CONTINUATION",
-            `projectedHistory for role "${r}" at seq ${localSeq} does not match authoritative occurrence-time projection.`,
+          // Strict authoritative occurrence-time projection verification (TA-P1-1, TA-P2-6).
+          // Zero final-board, prefix, blanket-revealed, or lastKnown heuristics are allowed.
+          const persistedEntryCanon = canonicalStringify(entry);
+          const persistedBeatCanon = canonicalStringify(beat);
+          let overrideConcealed: ReadonlySet<EntityId> | undefined;
+          if (board !== undefined) {
+            const visMap = normalizedState.eventVisibilityBySeq;
+            if (visMap === undefined || !Object.hasOwn(visMap, authEvt.seq)) {
+              throw new ReplayValidationError(
+                "INVALID_CONTINUATION",
+                `Missing authoritative occurrence-time eventVisibilityBySeq for event seq ${authEvt.seq}.`,
+              );
+            }
+            overrideConcealed = new Set<EntityId>(visMap[authEvt.seq]![r]);
+          }
+
+          const expectedProj = materializeSingleEventForRole(
+            authEvt,
+            r,
+            localSeq,
+            globalToLocal,
+            {
+              ...(board !== undefined ? { board } : {}),
+              ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
+              ...(expected?.keepMobileRevealed !== undefined
+                ? { keepMobileRevealed: expected.keepMobileRevealed }
+                : {}),
+              currentTurn: authEvt.turn,
+              ...(normalizedState.revealGrants !== undefined
+                ? { revealGrants: normalizedState.revealGrants }
+                : {}),
+              ...(overrideConcealed !== undefined
+                ? { overrideConcealedEnemyUnitIds: overrideConcealed }
+                : {}),
+            },
           );
+          if (
+            persistedEntryCanon !== canonicalStringify(expectedProj.entry) ||
+            persistedBeatCanon !== canonicalStringify(expectedProj.beat)
+          ) {
+            throw new ReplayValidationError(
+              "INVALID_CONTINUATION",
+              `projectedHistory for role "${r}" at seq ${localSeq} does not match authoritative occurrence-time projection.`,
+            );
+          }
         }
       }
+      projectedHistory = {
+        ...deepCloneJson(rawPh as unknown as ProjectedRoleHistorySnapshot),
+        projectionVersion: CURRENT_PROJECTION_POLICY_VERSION,
+      };
     }
-    projectedHistory = deepCloneJson(rawPh as unknown as ProjectedRoleHistorySnapshot);
   } else if (authoritativeEvents.length === 0) {
-    // Legacy save with zero events migrates cleanly to v2 with an explicit empty projectedHistory.
+    // Legacy save with zero events migrates cleanly with an explicit empty projectedHistory.
     projectedHistory = {
       projectionVersion: CURRENT_PROJECTION_POLICY_VERSION,
       eventsByRole: { insurgent: [], hegemony: [] },
@@ -1605,31 +1722,81 @@ export function deserializeSaveBlob(
     };
   }
 
-  // Verify every lastKnownByRole entry for an enemy unit has a verified disclosure basis (TA-P1-3).
-  if (normalizedState.board !== undefined && normalizedState.lastKnownByRole !== undefined) {
-    const lkBoard = normalizedState.board;
+  // Verify every lastKnownByRole snapshot has valid template-authenticated facts and disclosure basis (TA-P1-3, F2).
+  if (finalNormalizedState.board !== undefined && finalNormalizedState.lastKnownByRole !== undefined) {
+    const lkBoard = finalNormalizedState.board;
     const lkTemplates = expected?.unitTemplatesById;
     for (const r of ["insurgent", "hegemony"] as const) {
-      for (const lkSnap of normalizedState.lastKnownByRole[r]) {
-        if (!Object.hasOwn(lkBoard.units, lkSnap.entityId)) {
-          continue;
-        }
-        const unit = lkBoard.units[lkSnap.entityId]!;
-        if (unit.role === r) {
-          continue;
-        }
-        if (lkSnap.observedSeq === 0) {
-          const visible = isUnitVisibleToViewer(unit, r, lkTemplates?.get(unit.templateId), {
-            ...(lkTemplates !== undefined ? { unitTemplatesById: lkTemplates } : {}),
-            ...(normalizedState.revealGrants !== undefined
-              ? { revealGrants: normalizedState.revealGrants }
-              : {}),
-          });
-          if (!visible) {
+      for (const lkSnap of finalNormalizedState.lastKnownByRole[r]) {
+        for (const [fk, fv] of Object.entries(lkSnap.disclosedFacts)) {
+          const factCheck = validateLastKnownDisclosedFact(
+            lkSnap.entityId,
+            fk,
+            fv,
+            lkBoard,
+            lkTemplates,
+          );
+          if (!factCheck.ok) {
             throw new ReplayValidationError(
               "INVALID_CONTINUATION",
-              `lastKnownByRole.${r} snapshot at observedSeq 0 lacks initial disclosure basis for unit "${lkSnap.entityId}".`,
+              `lastKnownByRole.${r} snapshot fact "${fk}" for "${lkSnap.entityId}" failed authentication: ${factCheck.reason}.`,
             );
+          }
+        }
+
+        const isEnemyUnit =
+          Object.hasOwn(lkBoard.units, lkSnap.entityId) &&
+          isPlainRecord(lkBoard.units[lkSnap.entityId]) &&
+          lkBoard.units[lkSnap.entityId]!.role !== r;
+
+        if (lkSnap.observedSeq === 0) {
+          if (isEnemyUnit) {
+            const unit = lkBoard.units[lkSnap.entityId]!;
+            const visible = isUnitVisibleToViewer(unit, r, lkTemplates?.get(unit.templateId), {
+              ...(lkTemplates !== undefined ? { unitTemplatesById: lkTemplates } : {}),
+              ...(expected?.keepMobileRevealed !== undefined
+                ? { keepMobileRevealed: expected.keepMobileRevealed }
+                : {}),
+              currentTurn: finalNormalizedState.turn,
+              ...(finalNormalizedState.revealGrants !== undefined
+                ? { revealGrants: finalNormalizedState.revealGrants }
+                : {}),
+            });
+            if (!visible) {
+              throw new ReplayValidationError(
+                "INVALID_CONTINUATION",
+                `lastKnownByRole.${r} snapshot at observedSeq 0 lacks initial disclosure basis for unit "${lkSnap.entityId}".`,
+              );
+            }
+            if (finalNormalizedState.revision === 0) {
+              if (
+                lkSnap.observedEnviron !== null &&
+                lkSnap.observedEnviron !== unit.environId
+              ) {
+                throw new ReplayValidationError(
+                  "INVALID_CONTINUATION",
+                  `lastKnownByRole.${r} snapshot observedEnviron at revision 0 does not match unit "${lkSnap.entityId}".`,
+                );
+              }
+              if (
+                Object.hasOwn(lkSnap.disclosedFacts, "status") &&
+                lkSnap.disclosedFacts["status"] !== unit.status
+              ) {
+                throw new ReplayValidationError(
+                  "INVALID_CONTINUATION",
+                  `lastKnownByRole.${r} snapshot status at revision 0 does not match unit "${lkSnap.entityId}".`,
+                );
+              }
+              if (
+                Object.hasOwn(lkSnap.disclosedFacts, "revealed") &&
+                lkSnap.disclosedFacts["revealed"] !== unit.revealed
+              ) {
+                throw new ReplayValidationError(
+                  "INVALID_CONTINUATION",
+                  `lastKnownByRole.${r} snapshot revealed flag at revision 0 does not match unit "${lkSnap.entityId}".`,
+                );
+              }
+            }
           }
         } else {
           const projEvt = projectedHistory?.eventsByRole[r][lkSnap.observedSeq - 1];
@@ -1644,14 +1811,43 @@ export function deserializeSaveBlob(
               `lastKnownByRole.${r} snapshot at observedSeq ${lkSnap.observedSeq} does not match a verified event.`,
             );
           }
+          const projEvtCanon = canonicalStringify(projEvt);
+          const projBeatCanon = canonicalStringify(projBeat);
           const disclosesEntity =
-            hasTokenBoundaryMatch(canonicalStringify(projEvt), lkSnap.entityId) ||
-            hasTokenBoundaryMatch(canonicalStringify(projBeat), lkSnap.entityId);
+            hasTokenBoundaryMatch(projEvtCanon, lkSnap.entityId) ||
+            hasTokenBoundaryMatch(projBeatCanon, lkSnap.entityId);
           if (!disclosesEntity) {
             throw new ReplayValidationError(
               "INVALID_CONTINUATION",
-              `lastKnownByRole.${r} snapshot for unit "${lkSnap.entityId}" lacks viewer disclosure at observedSeq ${lkSnap.observedSeq}.`,
+              `lastKnownByRole.${r} snapshot for entity "${lkSnap.entityId}" lacks viewer disclosure at observedSeq ${lkSnap.observedSeq}.`,
             );
+          }
+          if (
+            lkSnap.observedEnviron !== null &&
+            !hasTokenBoundaryMatch(projEvtCanon, lkSnap.observedEnviron) &&
+            !hasTokenBoundaryMatch(projBeatCanon, lkSnap.observedEnviron)
+          ) {
+            throw new ReplayValidationError(
+              "INVALID_CONTINUATION",
+              `lastKnownByRole.${r} snapshot observedEnviron "${lkSnap.observedEnviron}" lacks evidence at observedSeq ${lkSnap.observedSeq}.`,
+            );
+          }
+          for (const [fk, fv] of Object.entries(lkSnap.disclosedFacts)) {
+            if (!DYNAMIC_LAST_KNOWN_FACT_KEYS.has(fk)) {
+              continue;
+            }
+            const evtData = projEvt.data;
+            const beatDetail = projBeat.detail;
+            const corroborated =
+              (Object.hasOwn(evtData, fk) && canonicalStringify(evtData[fk]) === canonicalStringify(fv)) ||
+              (Object.hasOwn(beatDetail, fk) &&
+                canonicalStringify(beatDetail[fk]) === canonicalStringify(fv));
+            if (!corroborated) {
+              throw new ReplayValidationError(
+                "INVALID_CONTINUATION",
+                `lastKnownByRole.${r} dynamic fact "${fk}" for "${lkSnap.entityId}" lacks occurrence evidence at observedSeq ${lkSnap.observedSeq}.`,
+              );
+            }
           }
         }
       }
@@ -1660,13 +1856,15 @@ export function deserializeSaveBlob(
 
   return {
     header,
-    state: normalizedState,
-    stateHash: actualHash,
+    state: finalNormalizedState,
+    stateHash: finalActualHash,
     stateHashVersion: 2,
     barrierCommitments,
     undoState,
     replayPosition,
-    ...(stateHashesByRevision !== undefined ? { stateHashesByRevision } : {}),
+    ...(finalStateHashesByRevision !== undefined
+      ? { stateHashesByRevision: finalStateHashesByRevision }
+      : {}),
     ...(promptTokenState !== undefined ? { promptTokenState } : {}),
     ...(projectedHistory !== undefined ? { projectedHistory } : {}),
     ...(agentContinuations !== undefined ? { agentContinuations } : {}),

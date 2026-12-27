@@ -601,3 +601,35 @@ export function clearDanglingPrisonerGuards(state: GameState): GameState {
     },
   };
 }
+
+export type ReorganizePayloadClassification =
+  | { readonly kind: "pass" }
+  | { readonly kind: "reorganize" }
+  | { readonly kind: "invalid"; readonly reason: string };
+
+/**
+ * Shared validator for `ops.reorganize` payloads ensuring `pass: true` is strictly
+ * mutually exclusive with environ and operative stack assignment fields (F10).
+ */
+export function classifyReorganizePayload(
+  payload: Readonly<Record<string, unknown>>,
+): ReorganizePayloadClassification {
+  const passVal = payload["pass"];
+  if (passVal !== undefined && typeof passVal !== "boolean") {
+    return { kind: "invalid", reason: "Reorganize pass must be a boolean." };
+  }
+  const hasReorgFields =
+    payload["environId"] !== undefined ||
+    payload["missionStackOperativeIds"] !== undefined ||
+    payload["militaryStackOperativeIds"] !== undefined;
+  if (passVal === true) {
+    if (hasReorgFields) {
+      return {
+        kind: "invalid",
+        reason: "pass: true cannot be combined with environId or stack assignment fields.",
+      };
+    }
+    return { kind: "pass" };
+  }
+  return { kind: "reorganize" };
+}

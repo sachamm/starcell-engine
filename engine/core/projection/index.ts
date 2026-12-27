@@ -29,10 +29,12 @@ import {
   collectConcealedEnemyUnitIds,
   expireRevealGrants,
   hasActiveRevealGrant,
+  isRevealGrantExpired,
   isUnitVisibleToViewer,
   projectEnvironMilitary,
   type ExpireRevealGrantsOptions,
   type RevealExpiryTrigger,
+  type RevealGrantActiveOptions,
 } from "./military.js";
 import { projectEnvironMissionGroups } from "./missions.js";
 import { projectEnvironOperatives } from "./operatives.js";
@@ -106,6 +108,7 @@ export function projectStateForSide(
     state.secretBase,
     options.unitTemplatesById,
     state.revealGrants,
+    options.ruleset?.variantFlags.keepMobileRevealed,
   );
 
   let eliminatedOperativeCountsByRole: Readonly<Record<Role, number>> | undefined;
@@ -140,6 +143,7 @@ export function projectStateForSide(
                 possessionCountsVisible: options.ruleset.visibility.possessionCountsVisible,
               }
             : {}),
+          currentTurn: state.turn,
           ...(state.revealGrants !== undefined ? { revealGrants: state.revealGrants } : {}),
         })
       : undefined;
@@ -222,6 +226,7 @@ export {
   extractProcedureRoot,
   hasActiveRevealGrant,
   hasTokenBoundaryMatch,
+  isRevealGrantExpired,
   isUnitVisibleToViewer,
   materializeBeatsForRole,
   materializeSingleEventForRole,
@@ -240,5 +245,6 @@ export {
   type ExpireRevealGrantsOptions,
   type PromptProjectionOptions,
   type RevealExpiryTrigger,
+  type RevealGrantActiveOptions,
 };
 export * from "./types.js";
