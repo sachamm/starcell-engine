@@ -1,0 +1,905 @@
+/**
+ * Planetary Secrets, 14-Card Strategic Assignments, and Atrocities
+ * (`docs/RULES_SPEC_T3.md` §4).
+ */
+
+import type { EntityId, EnvironId, PlanetId, Role, UnitId } from "../../core/ids.js";
+import { clampLoyalty } from "../queries/galactic-queries.js";
+import { appendPresentationBeat, makePatch } from "./beats.js";
+import { applyTier3HqDestruction } from "./hq-fixed.js";
+import type {
+  ArchiveRemoveTrapAction,
+  DeclareAtrocityAction,
+  EmergencyMoveAction,
+  GalacticEnvironState,
+  GalacticOperativeState,
+  GalacticPlanetState,
+  GalacticState,
+  GalacticStepResult,
+  GalacticUnitState,
+  GalacticValidationResult,
+  PlacedPlanetarySecretState,
+  ReconstructAssignmentsAction,
+  RevealAssignmentAction,
+  RevealSecretAction,
+  SetupArrangeAssignmentsAction,
+  SetupPlaceSecretsAction,
+} from "./types.js";
+
+export const STRATEGIC_ASSIGNMENT_DECK_SIZE = 14;
+
+// ============================================================================
+// 1. Planetary Secrets (`galactic.setupPlaceSecrets`, `galactic.revealSecret`,
+//    `galactic.archiveRemoveTrap`)
+// ============================================================================
+
+export function validatePlaceSecrets(
+  state: GalacticState,
+  action: SetupPlaceSecretsAction,
+): GalacticValidationResult {
+  if (state.setupStage !== "setup_place_secrets") {
+    return { valid: false, reason: "Secrets may only be placed during Stage 1 of Galactic Setup." };
+  }
+  const seenPlanets = new Set<PlanetId>();
+  const seenSecrets = new Set<EntityId>();
+  for (const placement of action.placements) {
+    if (seenPlanets.has(placement.planetId)) {
+      return { valid: false, reason: `Duplicate secret placement on planet "${placement.planetId}".` };
+    }
+    if (seenSecrets.has(placement.secretId)) {
+      return { valid: false, reason: `Duplicate secretId "${placement.secretId}".` };
+    }
+    seenPlanets.add(placement.planetId);
+    seenSecrets.add(placement.secretId);
+
+    const planet = state.planets[placement.planetId];
+    if (planet === undefined || !planet.secretEligible || planet.politicalState === "destroyed") {
+      return { valid: false, reason: `Planet "${placement.planetId}" is not eligible for a Planetary Secret.` };
+    }
+    if (state.planetarySecretCatalog[placement.secretId] === undefined) {
+      return { valid: false, reason: `Unknown planetary secret "${placement.secretId}".` };
+    }
+  }
+  return { valid: true };
+}
+
+export function applyPlaceSecrets(
+  state: GalacticState,
+  action: SetupPlaceSecretsAction,
+): GalacticStepResult {
+  const validation = validatePlaceSecrets(state, action);
+  if (!validation.valid) {
+    throw new Error(validation.reason);
+  }
+
+  const placed: Record<PlanetId, PlacedPlanetarySecretState> = { ...state.planetarySecrets };
+  for (const placement of action.placements) {
+    const def = state.planetarySecretCatalog[placement.secretId]!;
+    placed[placement.planetId] = Object.freeze({
+      planetId: placement.planetId,
+      secretId: def.id,
+      secretType: def.secretType,
+      revealed: false,
+      inspectedByRoles: [],
+      permanentlyRemoved: false,
+      removableByArchive: def.removableByArchive,
+      rebellionResourceExempt: def.rebellionResourceExempt,
+      oneShot: def.oneShot,
+      consumed: false,
+    });
+  }
+
+  const nextState: GalacticState = {
+    ...state,
+    planetarySecrets: placed,
+    setupStage: "setup_arrange_assignments",
+    activeRole: "hegemony",
+  };
+
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.secrets_placed",
+    actorRole: null,
+    procedureRoot: "galactic.setup",
+    summary: `Placed ${action.placements.length} unrevealed Planetary Secret(s) on eligible planets.`,
+    detail: { count: action.placements.length },
+    patches:
+      action.placements.length > 0
+        ? [makePatch("secrets_placed", action.placements.map((p) => p.planetId))]
+        : [],
+  });
+
+  return { state: withBeat, beats: [beat] };
+}
+
+/**
+ * Normal Planetary Secret reveal (including orbital-intelligence traits/objects)
+ * occurs strictly at the START of the Opposing Search phase during an Insurgent Player Turn —
+ * NEVER mid-movement and NEVER during a Hegemony Player Turn.
+ */
+export function validateRevealSecret(
+  state: GalacticState,
+  action: RevealSecretAction,
+): GalacticValidationResult {
+  const isInsurgentTurn =
+    state.activeRole === "insurgent" &&
+    (state.stage === "pt1_insurgent" || state.stage === "pt3_insurgent");
+  if (!isInsurgentTurn || state.subPhase !== "opposing_search_start") {
+    return {
+      valid: false,
+      reason:
+        "Planetary Secrets (including orbital-intelligence reveals) resolve strictly at the start of Opposing Search during an Insurgent Player Turn — never mid-movement.",
+    };
+  }
+
+  const placed = state.planetarySecrets[action.planetId];
+  if (placed === undefined || placed.permanentlyRemoved) {
+    return { valid: false, reason: `No active Planetary Secret exists on planet "${action.planetId}".` };
+  }
+  if (placed.revealed) {
+    return { valid: false, reason: `Planetary Secret on planet "${action.planetId}" is already revealed.` };
+  }
+  return { valid: true };
+}
+
+export function applyRevealSecret(
+  state: GalacticState,
+  action: RevealSecretAction,
+): GalacticStepResult {
+  const validation = validateRevealSecret(state, action);
+  if (!validation.valid) {
+    throw new Error(validation.reason);
+  }
+
+  const placed = state.planetarySecrets[action.planetId]!;
+  const updatedSecret: PlacedPlanetarySecretState = Object.freeze({
+    ...placed,
+    revealed: true,
+    inspectedByRoles: Array.from(new Set<Role>([...placed.inspectedByRoles, "insurgent", "hegemony"])),
+    consumed: placed.oneShot,
+  });
+
+  // If an archive_intel secret discovers an archive-removable trap elsewhere or on this planet,
+  // or if a trap is discovered via archive_intel, queue mandatory archive trap removal when applicable.
+  const archiveTrapTarget =
+    placed.secretType === "trap" && placed.removableByArchive ? action.planetId : state.pendingArchiveTrapPlanetId;
+
+  const nextState: GalacticState = {
+    ...state,
+    planetarySecrets: {
+      ...state.planetarySecrets,
+      [action.planetId]: updatedSecret,
+    },
+    pendingArchiveTrapPlanetId: archiveTrapTarget,
+  };
+
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.secret_revealed",
+    actorRole: "insurgent",
+    procedureRoot: "galactic.opposing_search_start",
+    summary: `Planetary Secret "${placed.secretId}" (${placed.secretType}) revealed on planet "${action.planetId}".`,
+    detail: {
+      planetId: action.planetId,
+      secretId: placed.secretId,
+      secretType: placed.secretType,
+      viaOrbitalIntel: Boolean(action.viaOrbitalIntel),
+    },
+    patches: [makePatch("secret_revealed", [action.planetId])],
+  });
+
+  return { state: withBeat, beats: [beat] };
+}
+
+/**
+ * Mandatory total permanent removal of an archive-discovered trap (`passLabel: null`).
+ */
+export function validateArchiveRemoveTrap(
+  state: GalacticState,
+  action: ArchiveRemoveTrapAction,
+): GalacticValidationResult {
+  const placed = state.planetarySecrets[action.planetId];
+  if (placed === undefined) {
+    return { valid: false, reason: `No Planetary Secret found on planet "${action.planetId}".` };
+  }
+  if (placed.permanentlyRemoved) {
+    return { valid: false, reason: `Trap on planet "${action.planetId}" is already permanently removed.` };
+  }
+  if (placed.secretType !== "trap" || !placed.removableByArchive) {
+    return {
+      valid: false,
+      reason: `Secret on planet "${action.planetId}" is not an archive-removable trap.`,
+    };
+  }
+  return { valid: true };
+}
+
+export function applyArchiveRemoveTrap(
+  state: GalacticState,
+  action: ArchiveRemoveTrapAction,
+): GalacticStepResult {
+  const validation = validateArchiveRemoveTrap(state, action);
+  if (!validation.valid) {
+    throw new Error(validation.reason);
+  }
+
+  const placed = state.planetarySecrets[action.planetId]!;
+  const removedSecret: PlacedPlanetarySecretState = Object.freeze({
+    ...placed,
+    revealed: true,
+    permanentlyRemoved: true,
+    consumed: true,
+  });
+
+  const nextState: GalacticState = {
+    ...state,
+    planetarySecrets: {
+      ...state.planetarySecrets,
+      [action.planetId]: removedSecret,
+    },
+    pendingArchiveTrapPlanetId:
+      state.pendingArchiveTrapPlanetId === action.planetId ? null : state.pendingArchiveTrapPlanetId,
+  };
+
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.archive_trap_removed",
+    actorRole: "insurgent",
+    procedureRoot: "galactic.planetary_secrets",
+    summary: `Archive-discovered trap "${placed.secretId}" on planet "${action.planetId}" permanently removed.`,
+    detail: {
+      planetId: action.planetId,
+      secretId: placed.secretId,
+      permanentlyRemoved: true,
+    },
+    patches: [makePatch("secret_permanently_removed", [action.planetId])],
+  });
+
+  return { state: withBeat, beats: [beat] };
+}
+
+// ============================================================================
+// 2. 14-Card Strategic Assignments (`galactic.setupArrangeAssignments`,
+//    `galactic.revealAssignment`, `galactic.reconstructAssignments`,
+//    `galactic.emergencyMove`)
+// ============================================================================
+
+export function validateArrangeAssignments(
+  state: GalacticState,
+  action: SetupArrangeAssignmentsAction,
+): GalacticValidationResult {
+  if (state.setupStage !== "setup_arrange_assignments") {
+    return {
+      valid: false,
+      reason: "Strategic Assignment queue arrangement occurs during Stage 2 of Galactic Setup.",
+    };
+  }
+  return validateAssignmentDeckPermutation(state, action.orderedCardIds);
+}
+
+function validateAssignmentDeckPermutation(
+  state: GalacticState,
+  orderedCardIds: readonly EntityId[],
+): GalacticValidationResult {
+  const catalogIds = Object.keys(state.strategicAssignments.catalog);
+  const expectedSize =
+    catalogIds.length === STRATEGIC_ASSIGNMENT_DECK_SIZE
+      ? STRATEGIC_ASSIGNMENT_DECK_SIZE
+      : catalogIds.length;
+
+  if (orderedCardIds.length !== expectedSize) {
+    return {
+      valid: false,
+      reason: `Strategic Assignment queue must contain exactly ${expectedSize} cards (received ${orderedCardIds.length}).`,
+    };
+  }
+  const seen = new Set<EntityId>();
+  for (const id of orderedCardIds) {
+    if (seen.has(id)) {
+      return { valid: false, reason: `Duplicate Strategic Assignment card "${id}".` };
+    }
+    if (state.strategicAssignments.catalog[id] === undefined) {
+      return { valid: false, reason: `Unknown Strategic Assignment card "${id}".` };
+    }
+    seen.add(id);
+  }
+  return { valid: true };
+}
+
+export function applyArrangeAssignments(
+  state: GalacticState,
+  action: SetupArrangeAssignmentsAction,
+): GalacticStepResult {
+  const validation = validateArrangeAssignments(state, action);
+  if (!validation.valid) {
+    throw new Error(validation.reason);
+  }
+
+  const nextSetupStage =
+    state.hq.mode === "disabled" ? "setup_deploy_hegemony" : "setup_select_hq";
+  const nextActiveRole = state.hq.mode === "disabled" ? "hegemony" : "insurgent";
+
+  const nextState: GalacticState = {
+    ...state,
+    setupStage: nextSetupStage,
+    activeRole: nextActiveRole,
+    strategicAssignments: {
+      ...state.strategicAssignments,
+      queueOrder: [...action.orderedCardIds],
+      nextIndex: 0,
+      activeCardId: null,
+      insurgentPeekedCardId: null,
+    },
+  };
+
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.assignments_arranged",
+    actorRole: "hegemony",
+    procedureRoot: "galactic.setup",
+    summary: `Hegemony privately arranged ${action.orderedCardIds.length} Strategic Assignment cards.`,
+    detail: { count: action.orderedCardIds.length },
+  });
+
+  return { state: withBeat, beats: [beat] };
+}
+
+/**
+ * Checks whether Strategic Assignment restrictions are currently active.
+ * Normative timing: restrictions stay active through the remainder of the Game Turn
+ * in which HQ disclosure occurs, and lift strictly at the NEXT Game Turn's Strategic Assignment Stage.
+ */
+export function areStrategicAssignmentRestrictionsActive(state: GalacticState): boolean {
+  if (state.strategicAssignments.restrictionsLifted) {
+    return false;
+  }
+  return true;
+}
+
+export function validateRevealAssignment(
+  state: GalacticState,
+  _action: RevealAssignmentAction,
+): GalacticValidationResult {
+  if (state.stage !== "strategic_assignment") {
+    return {
+      valid: false,
+      reason: "Strategic Assignment reveal is only valid during the Strategic Assignment Stage.",
+    };
+  }
+  const shouldLiftNow =
+    state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn;
+  if (!shouldLiftNow && state.strategicAssignments.nextIndex >= state.strategicAssignments.queueOrder.length) {
+    return {
+      valid: false,
+      reason: "14-card Strategic Assignment deck is exhausted; reconstructAssignments is required first.",
+    };
+  }
+  return { valid: true };
+}
+
+export function applyRevealAssignment(
+  state: GalacticState,
+  action: RevealAssignmentAction,
+): GalacticStepResult {
+  const validation = validateRevealAssignment(state, action);
+  if (!validation.valid) {
+    throw new Error(validation.reason);
+  }
+
+  // Lift restrictions strictly at the next Game Turn's Strategic Assignment Stage after HQ disclosure.
+  const shouldLiftNow =
+    state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn;
+
+  if (shouldLiftNow) {
+    const nextState: GalacticState = {
+      ...state,
+      stage: "pt1_insurgent",
+      turnSlot: 1,
+      activeRole: "insurgent",
+      strategicAssignments: {
+        ...state.strategicAssignments,
+        restrictionsLifted: true,
+        insurgentPeekedCardId: null,
+        emergencyMoveUsedThisTurn: false,
+      },
+    };
+
+    const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+      kind: "galactic.assignments_lifted",
+      actorRole: "hegemony",
+      procedureRoot: "galactic.strategic_assignment",
+      summary: `Strategic Assignment restrictions lifted on Turn ${state.turn} (HQ was disclosed on Turn ${state.hq.disclosedOnTurn}).`,
+      detail: {
+        hqDisclosedOnTurn: state.hq.disclosedOnTurn,
+        liftedOnTurn: state.turn,
+      },
+    });
+    return { state: withBeat, beats: [beat] };
+  }
+
+  const cardId = state.strategicAssignments.queueOrder[state.strategicAssignments.nextIndex]!;
+  const card = state.strategicAssignments.catalog[cardId]!;
+
+  const nextState: GalacticState = {
+    ...state,
+    stage: "pt1_insurgent",
+    turnSlot: 1,
+    activeRole: "insurgent",
+    strategicAssignments: {
+      ...state.strategicAssignments,
+      activeCardId: cardId,
+      nextIndex: state.strategicAssignments.nextIndex + 1,
+      // Peek expires once that card becomes active.
+      insurgentPeekedCardId:
+        state.strategicAssignments.insurgentPeekedCardId === cardId
+          ? null
+          : state.strategicAssignments.insurgentPeekedCardId,
+      emergencyMoveUsedThisTurn: false,
+    },
+  };
+
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.assignment_revealed",
+    actorRole: "hegemony",
+    procedureRoot: "galactic.strategic_assignment",
+    summary: `Revealed Strategic Assignment "${card.name ?? card.id}" (${card.provinceIds.join(" <-> ")}).`,
+    detail: {
+      cardId,
+      provinceIds: card.provinceIds,
+      remainingInQueue:
+        nextState.strategicAssignments.queueOrder.length - nextState.strategicAssignments.nextIndex,
+    },
+  });
+
+  return { state: withBeat, beats: [beat] };
+}
+
+export function validateReconstructAssignments(
+  state: GalacticState,
+  action: ReconstructAssignmentsAction,
+): GalacticValidationResult {
+  if (state.stage !== "strategic_assignment") {
+    return {
+      valid: false,
+      reason: "Strategic Assignment reconstruction occurs during the Strategic Assignment Stage.",
+    };
+  }
+  if (state.strategicAssignments.nextIndex < state.strategicAssignments.queueOrder.length) {
+    return {
+      valid: false,
+      reason: "Strategic Assignment deck is not yet exhausted.",
+    };
+  }
+  return validateAssignmentDeckPermutation(state, action.orderedCardIds);
+}
+
+export function applyReconstructAssignments(
+  state: GalacticState,
+  action: ReconstructAssignmentsAction,
+): GalacticStepResult {
+  const validation = validateReconstructAssignments(state, action);
+  if (!validation.valid) {
+    throw new Error(validation.reason);
+  }
+
+  const nextState: GalacticState = {
+    ...state,
+    strategicAssignments: {
+      ...state.strategicAssignments,
+      queueOrder: [...action.orderedCardIds],
+      nextIndex: 0,
+      activeCardId: null,
+      reconstructionCount: state.strategicAssignments.reconstructionCount + 1,
+      insurgentPeekedCardId: null,
+    },
+  };
+
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.assignments_reconstructed",
+    actorRole: "hegemony",
+    procedureRoot: "galactic.strategic_assignment",
+    summary: `Hegemony reconstructed the exhausted ${action.orderedCardIds.length}-card Strategic Assignment queue.`,
+    detail: {
+      reconstructionCount: nextState.strategicAssignments.reconstructionCount,
+      cardCount: action.orderedCardIds.length,
+    },
+  });
+
+  return { state: withBeat, beats: [beat] };
+}
+
+/**
+ * Checks whether a Hegemony movement into `destinationPlanetId` is permitted by
+ * the active Strategic Assignment card (free cross-movement in its 2 named provinces,
+ * or restricted outside to systems containing a provincial capital, star-faring homeworld,
+ * or Central Government Seat).
+ */
+export function isHegemonySystemMovementAllowedByAssignment(
+  state: GalacticState,
+  destinationPlanetId: PlanetId,
+): boolean {
+  if (!areStrategicAssignmentRestrictionsActive(state)) {
+    return true;
+  }
+  const planet = state.planets[destinationPlanetId];
+  if (planet === undefined) {
+    return false;
+  }
+  const activeCard =
+    state.strategicAssignments.activeCardId !== null
+      ? state.strategicAssignments.catalog[state.strategicAssignments.activeCardId]
+      : undefined;
+  if (activeCard !== undefined && activeCard.provinceIds.includes(planet.provinceId)) {
+    return true;
+  }
+
+  // Outside named provinces: restricted to systems containing a provincial capital,
+  // star-faring homeworld, or Central Government Seat.
+  const system = state.systems[planet.systemId];
+  if (system === undefined) {
+    return false;
+  }
+  return system.planetIds.some((pid) => {
+    const p = state.planets[pid];
+    return (
+      p !== undefined &&
+      (p.isProvincialCapital || p.isCentralGovernmentSeat || p.isStarFaringHomeworld)
+    );
+  });
+}
+
+export function validateEmergencyMove(
+  state: GalacticState,
+  action: EmergencyMoveAction,
+): GalacticValidationResult {
+  if (action.unitIds.length === 0) {
+    return { valid: false, reason: "Emergency move requires at least one Hegemony unit." };
+  }
+  if (state.strategicAssignments.emergencyMoveUsedThisTurn) {
+    return { valid: false, reason: "Emergency movement exception has already been used this turn." };
+  }
+  if (
+    state.ruleset.variantFlags.restrictEmergencyCrossProvinceMove &&
+    action.fromProvinceId !== action.toProvinceId
+  ) {
+    return {
+      valid: false,
+      reason: "Variant flag restricts emergency cross-province movement.",
+    };
+  }
+  const destPlanet = state.planets[action.destinationPlanetId];
+  const destEnviron = state.environs[action.destinationEnvironId];
+  if (destPlanet === undefined || destPlanet.politicalState === "destroyed") {
+    return { valid: false, reason: `Invalid or destroyed destination planet "${action.destinationPlanetId}".` };
+  }
+  if (destPlanet.provinceId !== action.toProvinceId) {
+    return {
+      valid: false,
+      reason: `Destination planet "${action.destinationPlanetId}" is not in province "${action.toProvinceId}".`,
+    };
+  }
+  if (destEnviron === undefined || destEnviron.planetId !== destPlanet.id || destEnviron.devastated) {
+    return { valid: false, reason: `Invalid or devastated destination environ "${action.destinationEnvironId}".` };
+  }
+
+  for (const unitId of action.unitIds) {
+    const unit = state.units[unitId];
+    if (unit === undefined || unit.role !== "hegemony" || unit.status !== "on_map") {
+      return { valid: false, reason: `Unit "${unitId}" is not an active Hegemony unit on map.` };
+    }
+    if (unit.provinceId !== action.fromProvinceId) {
+      return {
+        valid: false,
+        reason: `Unit "${unitId}" is not located in origin province "${action.fromProvinceId}".`,
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
+export function applyEmergencyMove(
+  state: GalacticState,
+  action: EmergencyMoveAction,
+): GalacticStepResult {
+  const validation = validateEmergencyMove(state, action);
+  if (!validation.valid) {
+    throw new Error(validation.reason);
+  }
+
+  const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
+  for (const unitId of action.unitIds) {
+    const unit = updatedUnits[unitId]!;
+    updatedUnits[unitId] = {
+      ...unit,
+      provinceId: action.toProvinceId,
+      planetId: action.destinationPlanetId,
+      environId: action.destinationEnvironId,
+    };
+  }
+
+  const nextState: GalacticState = {
+    ...state,
+    units: updatedUnits,
+    strategicAssignments: {
+      ...state.strategicAssignments,
+      emergencyMoveUsedThisTurn: true,
+    },
+  };
+
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.emergency_move",
+    actorRole: "hegemony",
+    procedureRoot: "galactic.strategic_assignment",
+    summary: `Hegemony executed emergency move of ${action.unitIds.length} unit(s) to "${action.destinationPlanetId}".`,
+    detail: {
+      unitIds: action.unitIds,
+      fromProvinceId: action.fromProvinceId,
+      toProvinceId: action.toProvinceId,
+      destinationPlanetId: action.destinationPlanetId,
+      destinationEnvironId: action.destinationEnvironId,
+    },
+    patches: [makePatch("units_moved", action.unitIds)],
+  });
+
+  return { state: withBeat, beats: [beat] };
+}
+
+// ============================================================================
+// 3. Atrocities (`galactic.declareAtrocity`)
+// ============================================================================
+
+export function validateDeclareAtrocity(
+  state: GalacticState,
+  action: DeclareAtrocityAction,
+): GalacticValidationResult {
+  if (!state.atrocityOpportunity.active) {
+    return { valid: false, reason: "No active event-triggered Atrocity opportunity is open." };
+  }
+  if (state.atrocityOpportunity.usedThisOpportunity) {
+    return {
+      valid: false,
+      reason: "At most 1 atrocity may be declared per event-triggered opportunity.",
+    };
+  }
+
+  const planet = state.planets[action.planetId];
+  if (planet === undefined || planet.politicalState === "destroyed") {
+    return { valid: false, reason: `Planet "${action.planetId}" is invalid or already destroyed.` };
+  }
+
+  if (
+    state.atrocityOpportunity.planetId !== null &&
+    state.atrocityOpportunity.planetId !== action.planetId
+  ) {
+    return {
+      valid: false,
+      reason: `Atrocity target planet "${action.planetId}" does not match opportunity location "${state.atrocityOpportunity.planetId}".`,
+    };
+  }
+
+  const unit = state.units[action.unitId];
+  if (unit === undefined || unit.status !== "on_map" || unit.role !== action.actorRole) {
+    return { valid: false, reason: `Acting unit "${action.unitId}" is not an active ${action.actorRole} unit.` };
+  }
+  if (unit.planetId !== action.planetId) {
+    return { valid: false, reason: `Acting unit "${action.unitId}" must be located at target planet "${action.planetId}".` };
+  }
+
+  const tpl = state.unitTemplates[unit.templateId];
+  if (tpl === undefined || !tpl.atrocityCapabilities.includes(action.atrocityKind)) {
+    return {
+      valid: false,
+      reason: `Unit "${action.unitId}" lacks atrocity capability "${action.atrocityKind}".`,
+    };
+  }
+
+  if (action.atrocityKind === "devastate_environ") {
+    if (action.environId === null) {
+      return { valid: false, reason: "devastate_environ requires a non-null target environId." };
+    }
+    const env = state.environs[action.environId];
+    if (env === undefined || env.planetId !== action.planetId) {
+      return { valid: false, reason: `Invalid target environ "${action.environId}" for planet "${action.planetId}".` };
+    }
+  }
+
+  // Revealed-HQ rule: if targeting the Insurgent HQ environ/planet while HQ is unrevealed,
+  // an atrocity cannot specifically target an unrevealed HQ unless the planet/environ is targeted legitimately.
+  // (Targeting planet/environ is allowed; HQ destruction occurs if HQ is located there and revealed or planet destroyed.)
+
+  return { valid: true };
+}
+
+export function applyDeclareAtrocity(
+  state: GalacticState,
+  action: DeclareAtrocityAction,
+): GalacticStepResult {
+  const validation = validateDeclareAtrocity(state, action);
+  if (!validation.valid) {
+    throw new Error(validation.reason);
+  }
+
+  const targetPlanet = state.planets[action.planetId]!;
+  const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
+  const updatedEnvirons: Record<EnvironId, GalacticEnvironState> = { ...state.environs };
+  const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
+  const updatedOperatives: Record<EntityId, GalacticOperativeState> = { ...state.operatives };
+
+  const eliminatedUnitIds: UnitId[] = [];
+  const woundedOperativeIds: EntityId[] = [];
+  const backlashPlanetIds: PlanetId[] = [];
+  let hqHit = false;
+
+  if (action.atrocityKind === "destroy_planet") {
+    // Irreversible planet destruction: politicalState = "destroyed", 0 territorial VP.
+    updatedPlanets[action.planetId] = {
+      ...targetPlanet,
+      politicalState: "destroyed",
+      actualController: "neither",
+      pdbLevel: 0,
+      pdbStatus: "down",
+      suppressedUntilTurn: null,
+    };
+
+    for (const eid of targetPlanet.environIds) {
+      const env = updatedEnvirons[eid];
+      if (env !== undefined) {
+        updatedEnvirons[eid] = { ...env, devastated: true, suppressed: true };
+      }
+    }
+
+    // All non-acting military units and operatives on the destroyed planet are eliminated.
+    for (const unit of Object.values(state.units)) {
+      if (unit.status === "on_map" && unit.planetId === action.planetId && unit.id !== action.unitId) {
+        updatedUnits[unit.id] = {
+          ...unit,
+          status: "eliminated",
+          provinceId: null,
+          planetId: null,
+          environId: null,
+        };
+        eliminatedUnitIds.push(unit.id);
+      }
+    }
+    for (const op of Object.values(state.operatives)) {
+      if (op.planetId === action.planetId && op.lane !== "eliminated") {
+        updatedOperatives[op.id] = {
+          ...op,
+          lane: "eliminated",
+          planetId: null,
+          environId: null,
+          wounds: op.maxEndurance,
+        };
+        woundedOperativeIds.push(op.id);
+      }
+    }
+
+    // Province-wide loyalty backlash (-2 toward unrest on all surviving planets in province).
+    for (const p of Object.values(updatedPlanets)) {
+      if (p.provinceId === targetPlanet.provinceId && p.id !== targetPlanet.id && p.politicalState === "active") {
+        const nextLoyalty = clampLoyalty(p.loyalty - 2);
+        updatedPlanets[p.id] = { ...p, loyalty: nextLoyalty };
+        backlashPlanetIds.push(p.id);
+      }
+    }
+
+    if (state.hq.locationPlanetId === action.planetId && !state.hq.destroyed) {
+      hqHit = true;
+    }
+  } else {
+    // devastate_environ: devastates environ, applies persistent suppression, inflicts military losses & operative wounds,
+    // and triggers loyalty backlash (-2 on target planet, -1 across province).
+    const environId = action.environId!;
+    const env = updatedEnvirons[environId]!;
+    updatedEnvirons[environId] = {
+      ...env,
+      devastated: true,
+      suppressed: true,
+    };
+
+    updatedPlanets[action.planetId] = {
+      ...targetPlanet,
+      loyalty: clampLoyalty(targetPlanet.loyalty - 2),
+      suppressedUntilTurn: state.turn + 1,
+    };
+    backlashPlanetIds.push(action.planetId);
+
+    for (const p of Object.values(updatedPlanets)) {
+      if (p.provinceId === targetPlanet.provinceId && p.id !== targetPlanet.id && p.politicalState === "active") {
+        updatedPlanets[p.id] = { ...p, loyalty: clampLoyalty(p.loyalty - 1) };
+        backlashPlanetIds.push(p.id);
+      }
+    }
+
+    // Eliminate up to 2 enemy military units in the devastated environ.
+    let lossesApplied = 0;
+    for (const unit of Object.values(state.units)) {
+      if (
+        lossesApplied < 2 &&
+        unit.status === "on_map" &&
+        unit.environId === environId &&
+        unit.role !== action.actorRole
+      ) {
+        updatedUnits[unit.id] = {
+          ...unit,
+          status: "eliminated",
+          provinceId: null,
+          planetId: null,
+          environId: null,
+        };
+        eliminatedUnitIds.push(unit.id);
+        lossesApplied += 1;
+      }
+    }
+
+    // Inflict 1 wound to operatives in the devastated environ (eliminating if wounds >= maxEndurance).
+    for (const op of Object.values(state.operatives)) {
+      if (op.environId === environId && op.lane !== "eliminated") {
+        const nextWounds = op.wounds + 1;
+        const eliminated = nextWounds >= op.maxEndurance;
+        updatedOperatives[op.id] = {
+          ...op,
+          wounds: nextWounds,
+          lane: eliminated ? "eliminated" : op.lane,
+          planetId: eliminated ? null : op.planetId,
+          environId: eliminated ? null : op.environId,
+        };
+        woundedOperativeIds.push(op.id);
+      }
+    }
+
+    if (state.hq.revealed && state.hq.locationEnvironId === environId && !state.hq.destroyed) {
+      hqHit = true;
+    }
+  }
+
+  let nextState: GalacticState = {
+    ...state,
+    planets: updatedPlanets,
+    environs: updatedEnvirons,
+    units: updatedUnits,
+    operatives: updatedOperatives,
+    atrocityOpportunity: {
+      ...state.atrocityOpportunity,
+      usedThisOpportunity: true,
+    },
+    atrocityHistory: [
+      ...state.atrocityHistory,
+      Object.freeze({
+        turn: state.turn,
+        playerTurnOrdinal: state.playerTurnOrdinal,
+        actorRole: action.actorRole,
+        atrocityKind: action.atrocityKind,
+        planetId: action.planetId,
+        environId: action.environId,
+        unitId: action.unitId,
+      }),
+    ],
+  };
+
+  const beats = [];
+  const beatRes = appendPresentationBeat(nextState, {
+    kind: "galactic.atrocity_resolved",
+    actorRole: action.actorRole,
+    procedureRoot: "galactic.atrocities",
+    summary: `${action.actorRole} executed ${action.atrocityKind} on planet "${action.planetId}".`,
+    detail: {
+      atrocityKind: action.atrocityKind,
+      planetId: action.planetId,
+      environId: action.environId,
+      missionInterrupted: true,
+      eliminatedUnitIds,
+      woundedOperativeIds,
+      backlashPlanetIds,
+      irreversibleDestruction: action.atrocityKind === "destroy_planet",
+    },
+    patches: [makePatch("atrocity_applied", [action.planetId, ...backlashPlanetIds])],
+  });
+  nextState = beatRes.state;
+  beats.push(beatRes.beat);
+
+  if (hqHit) {
+    const hqDestruction = applyTier3HqDestruction(nextState);
+    nextState = hqDestruction.state;
+    beats.push(...hqDestruction.beats);
+  }
+
+  return { state: nextState, beats };
+}

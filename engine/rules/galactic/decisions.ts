@@ -1,0 +1,390 @@
+/**
+ * Typed definitions, legal prompt builders, validators, and handlers for all
+ * 18 Tier 3 Galactic `DecisionKind`s (`docs/RULES_SPEC_T3.md` §6.2).
+ */
+
+import type { Role } from "../../core/ids.js";
+import {
+  applyAdjustPdbPosture,
+  applyDeclareTaxation,
+  applyPayUpkeep,
+  applyPurchaseUnits,
+  validateAdjustPdbPosture,
+  validateDeclareTaxation,
+  validatePayUpkeep,
+  validatePurchaseUnits,
+} from "./economy.js";
+import { applySetupDeploy, validateSetupDeploy } from "./fsm.js";
+import {
+  applyChooseIntelReward,
+  applyOrbitalStrike,
+  applyQuestionPrisoner,
+  applyResourceTheft,
+  applySpecialQuest,
+  validateChooseIntelReward,
+  validateOrbitalStrike,
+  validateQuestionPrisoner,
+  validateResourceTheft,
+  validateSpecialQuest,
+} from "./missions.js";
+import {
+  applyArchiveRemoveTrap,
+  applyArrangeAssignments,
+  applyDeclareAtrocity,
+  applyEmergencyMove,
+  applyPlaceSecrets,
+  applyReconstructAssignments,
+  applyRevealAssignment,
+  applyRevealSecret,
+  validateArchiveRemoveTrap,
+  validateArrangeAssignments,
+  validateDeclareAtrocity,
+  validateEmergencyMove,
+  validatePlaceSecrets,
+  validateReconstructAssignments,
+  validateRevealAssignment,
+  validateRevealSecret,
+} from "./secrets-assignments-atrocities.js";
+import type {
+  GalacticAction,
+  GalacticDecisionKind,
+  GalacticDecisionPrompt,
+  GalacticState,
+  GalacticStepResult,
+  GalacticValidationResult,
+} from "./types.js";
+import { GALACTIC_DECISION_KINDS } from "./types.js";
+
+export interface GalacticDecisionSpec<K extends GalacticDecisionKind = GalacticDecisionKind> {
+  readonly kind: K;
+  readonly subsystem: string;
+  readonly defaultRole: Role | "active";
+  readonly mandatory: boolean;
+  readonly passLabel: string | null;
+  validate(
+    state: GalacticState,
+    action: Extract<GalacticAction, { readonly kind: K }>,
+  ): GalacticValidationResult;
+  handle(
+    state: GalacticState,
+    action: Extract<GalacticAction, { readonly kind: K }>,
+  ): GalacticStepResult;
+}
+
+export type GalacticDecisionRegistry = {
+  readonly [K in GalacticDecisionKind]: GalacticDecisionSpec<K>;
+};
+
+export const GALACTIC_DECISION_REGISTRY: GalacticDecisionRegistry = Object.freeze({
+  "galactic.setupPlaceSecrets": {
+    kind: "galactic.setupPlaceSecrets",
+    subsystem: "galactic_setup",
+    defaultRole: "insurgent",
+    mandatory: true,
+    passLabel: null,
+    validate: validatePlaceSecrets,
+    handle: applyPlaceSecrets,
+  },
+  "galactic.setupArrangeAssignments": {
+    kind: "galactic.setupArrangeAssignments",
+    subsystem: "galactic_setup",
+    defaultRole: "hegemony",
+    mandatory: true,
+    passLabel: null,
+    validate: validateArrangeAssignments,
+    handle: applyArrangeAssignments,
+  },
+  "galactic.setupDeploy": {
+    kind: "galactic.setupDeploy",
+    subsystem: "galactic_setup",
+    defaultRole: "active",
+    mandatory: true,
+    passLabel: null,
+    validate: validateSetupDeploy,
+    handle: applySetupDeploy,
+  },
+  "galactic.declareTaxation": {
+    kind: "galactic.declareTaxation",
+    subsystem: "galactic_economy",
+    defaultRole: "hegemony",
+    mandatory: true,
+    passLabel: null,
+    validate: validateDeclareTaxation,
+    handle: applyDeclareTaxation,
+  },
+  "galactic.payUpkeep": {
+    kind: "galactic.payUpkeep",
+    subsystem: "galactic_economy",
+    defaultRole: "hegemony",
+    mandatory: true,
+    passLabel: null,
+    validate: validatePayUpkeep,
+    handle: applyPayUpkeep,
+  },
+  "galactic.purchaseUnits": {
+    kind: "galactic.purchaseUnits",
+    subsystem: "galactic_economy",
+    defaultRole: "active",
+    mandatory: false,
+    passLabel: "Skip Purchases",
+    validate: validatePurchaseUnits,
+    handle: applyPurchaseUnits,
+  },
+  "galactic.adjustPdbPosture": {
+    kind: "galactic.adjustPdbPosture",
+    subsystem: "galactic_economy",
+    defaultRole: "active",
+    mandatory: false,
+    passLabel: "Keep Current PDB Posture",
+    validate: validateAdjustPdbPosture,
+    handle: applyAdjustPdbPosture,
+  },
+  "galactic.revealAssignment": {
+    kind: "galactic.revealAssignment",
+    subsystem: "strategic_assignments",
+    defaultRole: "hegemony",
+    mandatory: true,
+    passLabel: null,
+    validate: validateRevealAssignment,
+    handle: applyRevealAssignment,
+  },
+  "galactic.reconstructAssignments": {
+    kind: "galactic.reconstructAssignments",
+    subsystem: "strategic_assignments",
+    defaultRole: "hegemony",
+    mandatory: true,
+    passLabel: null,
+    validate: validateReconstructAssignments,
+    handle: applyReconstructAssignments,
+  },
+  "galactic.emergencyMove": {
+    kind: "galactic.emergencyMove",
+    subsystem: "strategic_assignments",
+    defaultRole: "hegemony",
+    mandatory: false,
+    passLabel: "Decline Emergency Move",
+    validate: validateEmergencyMove,
+    handle: applyEmergencyMove,
+  },
+  "galactic.revealSecret": {
+    kind: "galactic.revealSecret",
+    subsystem: "planetary_secrets",
+    defaultRole: "insurgent",
+    mandatory: true,
+    passLabel: null,
+    validate: validateRevealSecret,
+    handle: applyRevealSecret,
+  },
+  "galactic.archiveRemoveTrap": {
+    kind: "galactic.archiveRemoveTrap",
+    subsystem: "planetary_secrets",
+    defaultRole: "insurgent",
+    mandatory: true,
+    passLabel: null,
+    validate: validateArchiveRemoveTrap,
+    handle: applyArchiveRemoveTrap,
+  },
+  "galactic.declareAtrocity": {
+    kind: "galactic.declareAtrocity",
+    subsystem: "atrocities",
+    defaultRole: "active",
+    mandatory: false,
+    passLabel: "Decline Atrocity",
+    validate: validateDeclareAtrocity,
+    handle: applyDeclareAtrocity,
+  },
+  "galactic.questionPrisoner": {
+    kind: "galactic.questionPrisoner",
+    subsystem: "galactic_missions",
+    defaultRole: "hegemony",
+    mandatory: false,
+    passLabel: "Skip Questioning",
+    validate: validateQuestionPrisoner,
+    handle: applyQuestionPrisoner,
+  },
+  "galactic.chooseIntelReward": {
+    kind: "galactic.chooseIntelReward",
+    subsystem: "galactic_missions",
+    defaultRole: "insurgent",
+    mandatory: true,
+    passLabel: null,
+    validate: validateChooseIntelReward,
+    handle: applyChooseIntelReward,
+  },
+  "galactic.orbitalStrike": {
+    kind: "galactic.orbitalStrike",
+    subsystem: "galactic_missions",
+    defaultRole: "active",
+    mandatory: false,
+    passLabel: "Abort Strike",
+    validate: validateOrbitalStrike,
+    handle: applyOrbitalStrike,
+  },
+  "galactic.resourceTheft": {
+    kind: "galactic.resourceTheft",
+    subsystem: "galactic_missions",
+    defaultRole: "insurgent",
+    mandatory: false,
+    passLabel: "Skip Resource Theft",
+    validate: validateResourceTheft,
+    handle: applyResourceTheft,
+  },
+  "galactic.specialQuest": {
+    kind: "galactic.specialQuest",
+    subsystem: "galactic_missions",
+    defaultRole: "insurgent",
+    mandatory: false,
+    passLabel: "Defer Quest",
+    validate: validateSpecialQuest,
+    handle: applySpecialQuest,
+  },
+});
+
+export function validateGalacticAction(
+  state: GalacticState,
+  action: GalacticAction,
+): GalacticValidationResult {
+  const spec = GALACTIC_DECISION_REGISTRY[action.kind] as GalacticDecisionSpec<typeof action.kind>;
+  return spec.validate(state, action as never);
+}
+
+export function applyGalacticAction(
+  state: GalacticState,
+  action: GalacticAction,
+): GalacticStepResult {
+  const spec = GALACTIC_DECISION_REGISTRY[action.kind] as GalacticDecisionSpec<typeof action.kind>;
+  return spec.handle(state, action as never);
+}
+
+/**
+ * Builds the canonical legal prompt for the current GalacticState stage, if a
+ * Tier 3 decision is currently required.
+ */
+export function buildGalacticPrompt(
+  state: GalacticState,
+  promptId: string,
+): GalacticDecisionPrompt | null {
+  if (state.outcome !== null || state.stage === "game_over") {
+    return null;
+  }
+
+  if (state.pendingArchiveTrapPlanetId !== null) {
+    return Object.freeze({
+      promptId,
+      role: "insurgent",
+      kind: "galactic.archiveRemoveTrap",
+      passLabel: null,
+      context: Object.freeze({ planetId: state.pendingArchiveTrapPlanetId }),
+    });
+  }
+
+  if (state.pendingIntelRewardRole === "insurgent") {
+    return Object.freeze({
+      promptId,
+      role: "insurgent",
+      kind: "galactic.chooseIntelReward",
+      passLabel: null,
+      context: Object.freeze({ role: "insurgent" }),
+    });
+  }
+
+  if (state.stage === "setup") {
+    if (state.setupStage === "setup_place_secrets") {
+      return Object.freeze({
+        promptId,
+        role: "insurgent",
+        kind: "galactic.setupPlaceSecrets",
+        passLabel: null,
+        context: Object.freeze({ setupStage: state.setupStage }),
+      });
+    }
+    if (state.setupStage === "setup_arrange_assignments") {
+      return Object.freeze({
+        promptId,
+        role: "hegemony",
+        kind: "galactic.setupArrangeAssignments",
+        passLabel: null,
+        context: Object.freeze({
+          setupStage: state.setupStage,
+          cardCount: Object.keys(state.strategicAssignments.catalog).length,
+        }),
+      });
+    }
+    if (
+      state.setupStage === "setup_deploy_hegemony" ||
+      state.setupStage === "setup_deploy_insurgent"
+    ) {
+      const role: Role = state.setupStage === "setup_deploy_hegemony" ? "hegemony" : "insurgent";
+      return Object.freeze({
+        promptId,
+        role,
+        kind: "galactic.setupDeploy",
+        passLabel: null,
+        context: Object.freeze({ setupStage: state.setupStage, role }),
+      });
+    }
+    return null;
+  }
+
+  if (state.stage === "resource_administration") {
+    if (state.resourceAdminSubStage === "taxation" && state.turn > 1) {
+      return Object.freeze({
+        promptId,
+        role: "hegemony",
+        kind: "galactic.declareTaxation",
+        passLabel: null,
+        context: Object.freeze({ turn: state.turn }),
+      });
+    }
+    if (state.resourceAdminSubStage === "upkeep") {
+      return Object.freeze({
+        promptId,
+        role: "hegemony",
+        kind: "galactic.payUpkeep",
+        passLabel: null,
+        context: Object.freeze({ turn: state.turn, resources: state.resources.hegemony }),
+      });
+    }
+    if (state.resourceAdminSubStage === "purchase") {
+      return Object.freeze({
+        promptId,
+        role: state.activeRole,
+        kind: "galactic.purchaseUnits",
+        passLabel: "Skip Purchases",
+        context: Object.freeze({ turn: state.turn, role: state.activeRole }),
+      });
+    }
+    if (state.resourceAdminSubStage === "pdb_posture") {
+      return Object.freeze({
+        promptId,
+        role: state.activeRole,
+        kind: "galactic.adjustPdbPosture",
+        passLabel: "Keep Current PDB Posture",
+        context: Object.freeze({ turn: state.turn, role: state.activeRole }),
+      });
+    }
+  }
+
+  if (state.stage === "strategic_assignment") {
+    const shouldLift =
+      state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn;
+    const exhausted =
+      !shouldLift &&
+      state.strategicAssignments.nextIndex >= state.strategicAssignments.queueOrder.length;
+    return Object.freeze({
+      promptId,
+      role: "hegemony",
+      kind: exhausted ? "galactic.reconstructAssignments" : "galactic.revealAssignment",
+      passLabel: null,
+      context: Object.freeze({
+        turn: state.turn,
+        exhausted,
+        willLiftRestrictions: shouldLift,
+      }),
+    });
+  }
+
+  return null;
+}
+
+export { GALACTIC_DECISION_KINDS };

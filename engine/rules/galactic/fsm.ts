@@ -1,0 +1,538 @@
+/**
+ * 5-Stage Galactic Setup & 9-Stage 4-Player-Turn Galactic FSM
+ * (`docs/RULES_SPEC_T3.md` §1).
+ *
+ * Key normative invariants:
+ * - `playerTurnOrdinal` increments monotonically across the entire match (`1, 2, 3, 4, 5, ...`).
+ * - `turnSlot` cycles `1..4` within each Game Turn:
+ *   `1`: Insurgent PT1, `2`: Hegemony PT2, `3`: Insurgent PT3, `4`: Hegemony PT4.
+ * - Stage 1 Galactic Event draw is non-recycling, public, and emits a non-blocking
+ *   `PresentationBeat` (NEVER a blocking `DecisionKind`).
+ *   Event durations: `immediate`, `until_game_turn_end`, `permanent`.
+ * - PT2 Mid-Turn Checkpoint & PT4 End-of-Turn Checkpoint execute in strict sub-step order:
+ *   (1) `relocation_recheck` -> (2) `control_and_cleanup` -> (3) `victory_evaluation` -> (4) `cooldown_decrement`.
+ */
+
+import type { EntityId, PlanetId, UnitId } from "../../core/ids.js";
+import type { PresentationBeat } from "../../core/presentation.js";
+import { appendPresentationBeat, makePatch } from "./beats.js";
+import type {
+  ActiveGalacticEventRecord,
+  GalacticCheckpointSubStep,
+  GalacticOperativeState,
+  GalacticPlanetState,
+  GalacticState,
+  GalacticStepResult,
+  GalacticUnitState,
+  GalacticValidationResult,
+  SetupDeployAction,
+} from "./types.js";
+import { evaluateGalacticVictory } from "./victory.js";
+
+export interface RelocationRecheckHook {
+  (state: GalacticState): GalacticStepResult;
+}
+
+// ============================================================================
+// 1. Five-Stage Galactic Setup (`galactic.setupDeploy` Stages 4 & 5)
+// ============================================================================
+
+export function validateSetupDeploy(
+  state: GalacticState,
+  action: SetupDeployAction,
+): GalacticValidationResult {
+  const expectedRole =
+    state.setupStage === "setup_deploy_hegemony"
+      ? "hegemony"
+      : state.setupStage === "setup_deploy_insurgent"
+        ? "insurgent"
+        : null;
+
+  if (expectedRole === null) {
+    return {
+      valid: false,
+      reason: `galactic.setupDeploy is not valid during setup stage "${state.setupStage}".`,
+    };
+  }
+  if (action.role !== expectedRole) {
+    return {
+      valid: false,
+      reason: `Expected setup deployment for "${expectedRole}", received "${action.role}".`,
+    };
+  }
+
+  for (const u of action.unitPlacements) {
+    const tpl = state.unitTemplates[u.unitTemplateId];
+    if (tpl === undefined || tpl.role !== action.role) {
+      return { valid: false, reason: `Invalid unit template "${u.unitTemplateId}" for ${action.role}.` };
+    }
+    const planet = state.planets[u.planetId];
+    const env = state.environs[u.environId];
+    if (planet === undefined || env === undefined || env.planetId !== planet.id) {
+      return { valid: false, reason: `Invalid placement location "${u.planetId}/${u.environId}".` };
+    }
+  }
+
+  for (const opPlacement of action.operativePlacements) {
+    const op = state.operatives[opPlacement.operativeId];
+    if (op === undefined || op.role !== action.role) {
+      return { valid: false, reason: `Invalid operative "${opPlacement.operativeId}" for ${action.role}.` };
+    }
+    const planet = state.planets[opPlacement.planetId];
+    const env = state.environs[opPlacement.environId];
+    if (planet === undefined || env === undefined || env.planetId !== planet.id) {
+      return { valid: false, reason: `Invalid operative location "${opPlacement.planetId}/${opPlacement.environId}".` };
+    }
+  }
+
+  return { valid: true };
+}
+
+export function applySetupDeploy(
+  state: GalacticState,
+  action: SetupDeployAction,
+): GalacticStepResult {
+  const validation = validateSetupDeploy(state, action);
+  if (!validation.valid) {
+    throw new Error(validation.reason);
+  }
+
+  let nextUnitSeq = state.nextUnitSeq;
+  const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
+  const updatedPool = { ...state.unitPool };
+  const updatedOperatives: Record<EntityId, GalacticOperativeState> = { ...state.operatives };
+
+  for (const u of action.unitPlacements) {
+    const planet = state.planets[u.planetId]!;
+    const unitId = `gal-unit-${nextUnitSeq}`;
+    nextUnitSeq += 1;
+    updatedUnits[unitId] = {
+      id: unitId,
+      templateId: u.unitTemplateId,
+      role: action.role,
+      provinceId: planet.provinceId,
+      planetId: planet.id,
+      environId: u.environId,
+      status: "on_map",
+      revealed: false,
+    };
+    if ((updatedPool[u.unitTemplateId] ?? 0) > 0) {
+      updatedPool[u.unitTemplateId] = updatedPool[u.unitTemplateId]! - 1;
+    }
+  }
+
+  for (const opPlacement of action.operativePlacements) {
+    const op = updatedOperatives[opPlacement.operativeId]!;
+    updatedOperatives[op.id] = {
+      ...op,
+      planetId: opPlacement.planetId,
+      environId: opPlacement.environId,
+      lane: "mission_stack",
+    };
+  }
+
+  const finishedSetup = action.role === "insurgent";
+  const nextState: GalacticState = {
+    ...state,
+    units: updatedUnits,
+    unitPool: updatedPool,
+    operatives: updatedOperatives,
+    nextUnitSeq,
+    setupStage: finishedSetup ? "complete" : "setup_deploy_insurgent",
+    stage: finishedSetup ? "galactic_event" : "setup",
+    activeRole: finishedSetup ? "hegemony" : "insurgent",
+  };
+
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.setup_deployed",
+    actorRole: action.role,
+    procedureRoot: "galactic.setup",
+    summary: `${action.role} completed initial Galactic setup deployment (${action.unitPlacements.length} units, ${action.operativePlacements.length} operatives).`,
+    detail: {
+      role: action.role,
+      setupComplete: finishedSetup,
+    },
+  });
+
+  return { state: withBeat, beats: [beat] };
+}
+
+// ============================================================================
+// 2. Stage 1: Non-Recycling Public Galactic Event (`PresentationBeat` only)
+// ============================================================================
+
+/**
+ * Draws the top non-recycling Galactic Event card and emits a public, non-blocking
+ * `PresentationBeat` (NEVER opens a blocking `DecisionKind`).
+ * Advances FSM into Stage 2 (`resource_administration`), skipping taxation on Turn 1.
+ */
+export function resolveGalacticEventStage(state: GalacticState): GalacticStepResult {
+  if (state.stage !== "galactic_event") {
+    throw new Error(`Cannot resolve Galactic Event stage from stage "${state.stage}".`);
+  }
+
+  const [topId, ...restPile] = state.galacticEvents.drawPile;
+  const beats: PresentationBeat[] = [];
+  let activeEvents = state.galacticEvents.activeEvents;
+  let resolvedEventIds = state.galacticEvents.resolvedEventIds;
+
+  let nextState: GalacticState = {
+    ...state,
+    stage: "resource_administration",
+    activeRole: "hegemony",
+    // Taxation is strictly excluded on Turn 1; start directly at upkeep on Turn 1.
+    resourceAdminSubStage: state.turn === 1 ? "upkeep" : "taxation",
+    upkeepCompletedThisTurn: false,
+  };
+
+  if (topId !== undefined) {
+    const def = state.galacticEvents.catalog[topId];
+    if (def !== undefined) {
+      if (def.duration === "immediate") {
+        resolvedEventIds = [...resolvedEventIds, def.id];
+      } else {
+        const record: ActiveGalacticEventRecord = Object.freeze({
+          eventId: def.id,
+          name: def.name,
+          duration: def.duration,
+          drawnOnTurn: state.turn,
+        });
+        activeEvents = [...activeEvents, record];
+      }
+
+      nextState = {
+        ...nextState,
+        galacticEvents: {
+          ...state.galacticEvents,
+          drawPile: restPile,
+          activeEvents,
+          resolvedEventIds,
+        },
+      };
+
+      const beatRes = appendPresentationBeat(nextState, {
+        kind: "galactic.event_disclosed",
+        actorRole: null,
+        procedureRoot: "galactic.event_stage",
+        summary: `Galactic Event "${def.name}" (${def.duration}) drawn for Turn ${state.turn}.`,
+        detail: {
+          eventId: def.id,
+          name: def.name,
+          duration: def.duration,
+          targetPhase: def.targetPhase,
+          visibility: "public",
+          blockingDecision: false,
+          remainingDeckCount: restPile.length,
+        },
+        patches: [makePatch("galactic_event_active", [def.id])],
+      });
+      nextState = beatRes.state;
+      beats.push(beatRes.beat);
+    }
+  } else {
+    const beatRes = appendPresentationBeat(nextState, {
+      kind: "galactic.event_deck_empty",
+      actorRole: null,
+      procedureRoot: "galactic.event_stage",
+      summary: `Galactic Event deck is empty on Turn ${state.turn} (non-recycling).`,
+      detail: { blockingDecision: false, remainingDeckCount: 0 },
+    });
+    nextState = beatRes.state;
+    beats.push(beatRes.beat);
+  }
+
+  return { state: nextState, beats };
+}
+
+/**
+ * Transitions from Resource Administration into Stage 3 (Strategic Assignment Stage).
+ */
+export function finishResourceAdministrationStage(state: GalacticState): GalacticStepResult {
+  if (state.stage !== "resource_administration") {
+    throw new Error(`Cannot finish Resource Administration from stage "${state.stage}".`);
+  }
+  if (!state.upkeepCompletedThisTurn) {
+    throw new Error("Compulsory upkeep must be resolved before exiting Resource Administration.");
+  }
+
+  const nextState: GalacticState = {
+    ...state,
+    stage: "strategic_assignment",
+    activeRole: "hegemony",
+    resourceAdminSubStage: "done",
+  };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.stage_advanced",
+    actorRole: "hegemony",
+    procedureRoot: "galactic.fsm",
+    summary: `Turn ${state.turn}: Entered Strategic Assignment Stage.`,
+    detail: { from: "resource_administration", to: "strategic_assignment" },
+  });
+  return { state: withBeat, beats: [beat] };
+}
+
+// ============================================================================
+// 3. Four-Player-Turn Progression & PT2 / PT4 Checkpoints
+// ============================================================================
+
+/**
+ * Decrements HQ relocation cooldown by 1 (clamped at 0).
+ */
+function decrementHqCooldown(state: GalacticState): GalacticState {
+  if (state.hq.cooldownRemainingPlayerTurns <= 0) {
+    return state;
+  }
+  return {
+    ...state,
+    hq: {
+      ...state.hq,
+      cooldownRemainingPlayerTurns: state.hq.cooldownRemainingPlayerTurns - 1,
+    },
+  };
+}
+
+/**
+ * Clears per-Player-Turn transient disturbance flags on operatives.
+ */
+function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
+  const updatedOperatives: Record<EntityId, GalacticOperativeState> = {};
+  for (const [id, op] of Object.entries(state.operatives)) {
+    updatedOperatives[id] = {
+      ...op,
+      disturbedThisTurn: false,
+    };
+  }
+  return { ...state, operatives: updatedOperatives };
+}
+
+/**
+ * Ends an Insurgent Player Turn (PT1 -> PT2, or PT3 -> PT4):
+ * - Increments monotonic `playerTurnOrdinal`.
+ * - Decrements HQ cooldown by 1 at end of Player Turn.
+ * - Advances `turnSlot` (`1 -> 2` or `3 -> 4`) and switches `activeRole` to `"hegemony"`.
+ */
+export function finishInsurgentPlayerTurn(state: GalacticState): GalacticStepResult {
+  if (state.stage !== "pt1_insurgent" && state.stage !== "pt3_insurgent") {
+    throw new Error(`Cannot finish Insurgent Player Turn from stage "${state.stage}".`);
+  }
+
+  const nextStage = state.stage === "pt1_insurgent" ? "pt2_hegemony" : "pt4_hegemony";
+  const nextTurnSlot = state.stage === "pt1_insurgent" ? 2 : 4;
+
+  let nextState = decrementHqCooldown(clearPlayerTurnTransientFlags(state));
+  nextState = {
+    ...nextState,
+    stage: nextStage,
+    turnSlot: nextTurnSlot,
+    playerTurnOrdinal: state.playerTurnOrdinal + 1,
+    activeRole: "hegemony",
+    subPhase: "start",
+  };
+
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.player_turn_advanced",
+    actorRole: "hegemony",
+    procedureRoot: "galactic.fsm",
+    summary: `Turn ${nextState.turn} PT${nextTurnSlot} (ordinal #${nextState.playerTurnOrdinal}): Hegemony Player Turn.`,
+    detail: {
+      turn: nextState.turn,
+      turnSlot: nextTurnSlot,
+      playerTurnOrdinal: nextState.playerTurnOrdinal,
+      activeRole: "hegemony",
+    },
+  });
+
+  return { state: withBeat, beats: [beat] };
+}
+
+/**
+ * Executes the PT2 Mid-Turn Checkpoint or PT4 End-of-Turn Checkpoint in STRICT sub-step order:
+ * 1. `relocation_recheck` — `relocatable_extension` destination recheck & completion hook
+ * 2. `control_and_cleanup` — control conversion, suppression cleanup, and (on PT4) `until_game_turn_end` Galactic Event expiry
+ * 3. `victory_evaluation` — Galactic `VictoryConditionAST` evaluation (`end_of_hegemony_player_turn` / `end_of_game_turn`)
+ * 4. `cooldown_decrement` — cooldown decrement by 1
+ * -> On PT2: advances to PT3 (`turnSlot: 3`, `playerTurnOrdinal + 1`).
+ * -> On PT4: advances to next Game Turn (`turn + 1`, `stage: "galactic_event"`, `turnSlot: 1`, `playerTurnOrdinal + 1`).
+ */
+export function runHegemonyCheckpoint(
+  state: GalacticState,
+  options?: {
+    readonly relocationRecheckHook?: RelocationRecheckHook;
+  },
+): GalacticStepResult {
+  const isMidTurn = state.stage === "pt2_hegemony" || state.stage === "mid_turn_checkpoint";
+  const isEndOfTurn = state.stage === "pt4_hegemony" || state.stage === "end_of_turn_checkpoint";
+
+  if (!isMidTurn && !isEndOfTurn) {
+    throw new Error(`Cannot run Hegemony checkpoint from stage "${state.stage}".`);
+  }
+
+  const beats: PresentationBeat[] = [];
+  const executedSubSteps: GalacticCheckpointSubStep[] = [];
+  let current: GalacticState = {
+    ...state,
+    stage: isMidTurn ? "mid_turn_checkpoint" : "end_of_turn_checkpoint",
+  };
+
+  // Sub-step 1: `relocation_recheck`
+  executedSubSteps.push("relocation_recheck");
+  if (options?.relocationRecheckHook !== undefined) {
+    const recheckRes = options.relocationRecheckHook(current);
+    current = recheckRes.state;
+    beats.push(...recheckRes.beats);
+  } else if (
+    current.hq.mode === "relocatable_extension" &&
+    current.hq.inTransitDestinationEnvironId !== null &&
+    current.hq.inTransitDestinationPlanetId !== null
+  ) {
+    // Default hook completion if destination planet is still active
+    const destPlanet = current.planets[current.hq.inTransitDestinationPlanetId];
+    if (destPlanet !== undefined && destPlanet.politicalState === "active") {
+      current = {
+        ...current,
+        hq: {
+          ...current.hq,
+          locationEnvironId: current.hq.inTransitDestinationEnvironId,
+          locationPlanetId: current.hq.inTransitDestinationPlanetId,
+          inTransitDestinationEnvironId: null,
+          inTransitDestinationPlanetId: null,
+        },
+      };
+    }
+  }
+
+  // Sub-step 2: `control_and_cleanup`
+  executedSubSteps.push("control_and_cleanup");
+  const updatedPlanets: Record<PlanetId, GalacticPlanetState> = {};
+  for (const [pid, planet] of Object.entries(current.planets)) {
+    const suppressionExpired =
+      isEndOfTurn && planet.suppressedUntilTurn !== null && current.turn >= planet.suppressedUntilTurn;
+    const nextControlState =
+      planet.controlState === "rebellion_stopped" && planet.actualController === "hegemony"
+        ? "hegemony_controlled"
+        : planet.controlState;
+    updatedPlanets[pid] = {
+      ...planet,
+      controlState: nextControlState,
+      suppressedUntilTurn: suppressionExpired ? null : planet.suppressedUntilTurn,
+    };
+  }
+
+  // Expire `until_game_turn_end` Galactic Events strictly at PT4 End-of-Turn Checkpoint.
+  // `permanent` Galactic Events persist across turns.
+  let nextGalacticEvents = current.galacticEvents;
+  if (isEndOfTurn) {
+    const remainingActive: ActiveGalacticEventRecord[] = [];
+    const newlyExpiredIds: EntityId[] = [];
+    for (const ev of current.galacticEvents.activeEvents) {
+      if (ev.duration === "until_game_turn_end") {
+        newlyExpiredIds.push(ev.eventId);
+      } else {
+        remainingActive.push(ev);
+      }
+    }
+    nextGalacticEvents = {
+      ...current.galacticEvents,
+      activeEvents: remainingActive,
+      resolvedEventIds: [...current.galacticEvents.resolvedEventIds, ...newlyExpiredIds],
+    };
+  }
+
+  current = clearPlayerTurnTransientFlags({
+    ...current,
+    planets: updatedPlanets,
+    galacticEvents: nextGalacticEvents,
+  });
+
+  // Sub-step 3: `victory_evaluation`
+  executedSubSteps.push("victory_evaluation");
+  const evalWindow = isEndOfTurn ? "end_of_game_turn" : "end_of_hegemony_player_turn";
+  const victoryOutcome = evaluateGalacticVictory(current, evalWindow);
+
+  // Sub-step 4: `cooldown_decrement`
+  executedSubSteps.push("cooldown_decrement");
+  current = decrementHqCooldown(current);
+
+  const checkpointEntry = Object.freeze({
+    turn: current.turn,
+    turnSlot: current.turnSlot,
+    subSteps: Object.freeze([...executedSubSteps]),
+  });
+
+  if (victoryOutcome !== null) {
+    current = {
+      ...current,
+      stage: "game_over",
+      outcome: victoryOutcome,
+      checkpointLog: [...current.checkpointLog, checkpointEntry],
+    };
+    const beatRes = appendPresentationBeat(current, {
+      kind: "galactic.victory_achieved",
+      actorRole: victoryOutcome.winner,
+      procedureRoot: "galactic.checkpoint",
+      summary: `${victoryOutcome.winner} won the Galactic match via "${victoryOutcome.reason}" on Turn ${victoryOutcome.turn}.`,
+      detail: {
+        winner: victoryOutcome.winner,
+        reason: victoryOutcome.reason,
+        insurgentTerritorialVp: victoryOutcome.insurgentTerritorialVp,
+        territorialThreshold: victoryOutcome.territorialThreshold,
+        subSteps: executedSubSteps,
+      },
+    });
+    return { state: beatRes.state, beats: [...beats, beatRes.beat] };
+  }
+
+  if (isMidTurn) {
+    current = {
+      ...current,
+      stage: "pt3_insurgent",
+      turnSlot: 3,
+      playerTurnOrdinal: current.playerTurnOrdinal + 1,
+      activeRole: "insurgent",
+      subPhase: "start",
+      checkpointLog: [...current.checkpointLog, checkpointEntry],
+    };
+    const beatRes = appendPresentationBeat(current, {
+      kind: "galactic.mid_turn_checkpoint_complete",
+      actorRole: null,
+      procedureRoot: "galactic.checkpoint",
+      summary: `Turn ${current.turn} Mid-Turn Checkpoint complete; advancing to PT3 (Insurgent, ordinal #${current.playerTurnOrdinal}).`,
+      detail: {
+        turn: current.turn,
+        turnSlot: 3,
+        playerTurnOrdinal: current.playerTurnOrdinal,
+        subSteps: executedSubSteps,
+      },
+    });
+    return { state: beatRes.state, beats: [...beats, beatRes.beat] };
+  }
+
+  // End-of-Turn Checkpoint -> Advance Game Turn
+  current = {
+    ...current,
+    turn: current.turn + 1,
+    stage: "galactic_event",
+    turnSlot: 1,
+    playerTurnOrdinal: current.playerTurnOrdinal + 1,
+    activeRole: "hegemony",
+    subPhase: "start",
+    upkeepCompletedThisTurn: false,
+    resourceAdminSubStage: "taxation",
+    checkpointLog: [...current.checkpointLog, checkpointEntry],
+  };
+
+  const beatRes = appendPresentationBeat(current, {
+    kind: "galactic.end_of_turn_checkpoint_complete",
+    actorRole: null,
+    procedureRoot: "galactic.checkpoint",
+    summary: `End-of-Turn Checkpoint complete; advancing to Game Turn ${current.turn} (ordinal #${current.playerTurnOrdinal}).`,
+    detail: {
+      turn: current.turn,
+      turnSlot: 1,
+      playerTurnOrdinal: current.playerTurnOrdinal,
+      subSteps: executedSubSteps,
+    },
+  });
+
+  return { state: beatRes.state, beats: [...beats, beatRes.beat] };
+}

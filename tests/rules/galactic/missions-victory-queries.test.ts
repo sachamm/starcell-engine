@@ -1,0 +1,383 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  applyGalacticAction,
+  computeGalacticTerritorialVp,
+  evaluateGalacticVictory,
+  GALACTIC_DECISION_KINDS,
+  GALACTIC_DECISION_REGISTRY,
+  isOperativeExcludedByQuestioning,
+  isPrisonerHealingBlocked,
+  resolveGalacticIntelligenceCompletion,
+  validateGalacticAction,
+} from "../../../engine/rules/galactic/index.js";
+import {
+  createGalacticRulesQuerySet,
+  explainGalacticVictory,
+  explainStrategicAssignment,
+  explainUpkeepObligations,
+  GALACTIC_QUERY_NAMES,
+  previewAtrocityBacklash,
+  previewTaxation,
+} from "../../../engine/rules/queries/galactic-queries.js";
+import { createGalacticTestState } from "./test-fixture.js";
+
+describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queries", () => {
+  it("exports all 18 Tier 3 DecisionKinds and 5 Tier 3 pure queries", () => {
+    assert.equal(GALACTIC_DECISION_KINDS.length, 18);
+    assert.equal(Object.keys(GALACTIC_DECISION_REGISTRY).length, 18);
+    assert.equal(GALACTIC_QUERY_NAMES.length, 5);
+    const qs = createGalacticRulesQuerySet();
+    for (const name of GALACTIC_QUERY_NAMES) {
+      assert.equal(typeof qs[name], "function");
+    }
+  });
+
+  it("resolves all 5 Tier 3 Galactic missions (questionPrisoner, chooseIntelReward role-split, resourceTheft, orbitalStrike, specialQuest)", () => {
+    let state = createGalacticTestState({
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+      insurgentResources: 195,
+    });
+    state = {
+      ...state,
+      hq: { ...state.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05" },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_cache",
+          secretType: "cache",
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+      units: {
+        u_heg_hidden: {
+          id: "u_heg_hidden",
+          templateId: "heg_vet",
+          role: "hegemony",
+          provinceId: "prov_1",
+          planetId: "p_06",
+          environId: "env_p_06",
+          status: "on_map",
+          revealed: false,
+        },
+      },
+    };
+
+    // 1. Question Prisoner: start excludes guard/prisoner & disturbs prisoner (blocking healing)
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "start",
+    }).state;
+    assert.equal(isOperativeExcludedByQuestioning(state, "op_heg_1"), true);
+    assert.equal(isOperativeExcludedByQuestioning(state, "op_heg_guard"), true);
+    assert.equal(isOperativeExcludedByQuestioning(state, "op_ins_prisoner"), true);
+    assert.equal(isPrisonerHealingBlocked(state, "op_ins_prisoner"), true);
+
+    // Suspended questioning allows owner-controlled healing choice
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "suspend_and_heal_choice",
+      allowPrisonerHealing: true,
+    }).state;
+    assert.equal(state.operatives["op_ins_prisoner"]?.wounds, 1);
+
+    // Resolving questioning yields Hegemony automatic 2-planet HQ intel exclusion
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "resolve",
+    }).state;
+    assert.equal(state.hq.intelGainCount, 1);
+    assert.equal(state.hq.excludedPlanetFacts.length, 2);
+
+    // 2. Galactic Intelligence role-split: Hegemony gets automatic exclusions (no interactive picker)
+    state = resolveGalacticIntelligenceCompletion(state, "hegemony").state;
+    assert.equal(state.pendingIntelRewardRole, null);
+    assert.equal(state.hq.intelGainCount, 2);
+    assert.equal(state.hq.excludedPlanetFacts.length, 4);
+
+    // Insurgent gets 3-way reward picker: peek next unrevealed Strategic Assignment card ONLY (role-private)
+    state = resolveGalacticIntelligenceCompletion(state, "insurgent").state;
+    assert.equal(state.pendingIntelRewardRole, "insurgent");
+    state = applyGalacticAction(state, {
+      kind: "galactic.chooseIntelReward",
+      reward: { kind: "peek_next_assignment" },
+    }).state;
+    assert.equal(state.strategicAssignments.insurgentPeekedCardId, "sa_01");
+    assert.equal(state.pendingIntelRewardRole, null);
+
+    // 3. Resource Theft respects 199 cap
+    state = applyGalacticAction(state, {
+      kind: "galactic.resourceTheft",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_01",
+      amountStolen: 10,
+      deductFromHegemony: true,
+    }).state;
+    assert.equal(state.resources.insurgent, 199);
+
+    // 4. Orbital Strike: partial suppression vs zero-success counterfire/exposure
+    const partial = applyGalacticAction(state, {
+      kind: "galactic.orbitalStrike",
+      actorRole: "insurgent",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_06",
+      targetEnvironId: "env_p_06",
+      attributeUsed: "navigation", // 3
+      difficulty: 8,
+      forcedRoll: 4, // 4 + 3 = 7 (>= 6, < 8 -> partial_suppression)
+    });
+    assert.equal(partial.detail?.["outcomeBand"], "partial_suppression");
+    assert.equal(partial.state.environs["env_p_06"]?.suppressed, true);
+    assert.equal(partial.state.operatives["op_ins_1"]?.detected, false);
+
+    const zeroSuccess = applyGalacticAction(state, {
+      kind: "galactic.orbitalStrike",
+      actorRole: "insurgent",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_06",
+      targetEnvironId: "env_p_06",
+      attributeUsed: "navigation",
+      difficulty: 8,
+      forcedRoll: 1, // 1 + 3 = 4 (< 6 -> zero_success_counterfire)
+    });
+    assert.equal(zeroSuccess.detail?.["outcomeBand"], "zero_success_counterfire");
+    assert.equal(zeroSuccess.state.operatives["op_ins_1"]?.detected, true);
+    assert.equal(zeroSuccess.state.operatives["op_ins_1"]?.wounds, 1);
+
+    // 5. Special Quest prerequisites, progression flags, and rewards
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.specialQuest",
+        questId: "quest_2",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        requiredFlags: ["quest_1_done"],
+      }).valid,
+      false,
+    );
+    state = applyGalacticAction(state, {
+      kind: "galactic.specialQuest",
+      questId: "quest_1",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_05",
+      setFlags: ["quest_1_done"],
+    }).state;
+    assert.equal(state.questProgress.flags["quest_1_done"], true);
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.specialQuest",
+        questId: "quest_2",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        requiredFlags: ["quest_1_done"],
+      }).valid,
+      true,
+    );
+  });
+
+  it("evaluates closed VictoryConditionAST: non-stacking planetClassWeights, 26 VP threshold, Turn 20 deadline, exposed-HQ conjunction, and terminalPrecedence", () => {
+    let state = createGalacticTestState({ turn: 10, turnLimit: 20 });
+
+    // p_01 is BOTH centralSeat AND firstProvinceCapital AND provincialCapital -> scores ONLY 5 VP (non-stacking!)
+    // p_02 is otherCapital -> 4 VP
+    // p_03 is otherCapital -> 4 VP
+    // p_04 is starFaringHomeworld -> 3 VP
+    // p_05..p_14 (10 standard planets) -> 10 * 1 = 10 VP
+    // Total = 5 + 4 + 4 + 3 + 10 = 26 VP!
+    const planets = { ...state.planets };
+    for (let i = 1; i <= 14; i += 1) {
+      const pid = `p_${String(i).padStart(2, "0")}`;
+      planets[pid] = {
+        ...planets[pid]!,
+        actualController: "insurgent",
+        controlState: "insurgent_controlled",
+      };
+    }
+    state = { ...state, planets };
+    assert.equal(computeGalacticTerritorialVp(state, "insurgent"), 26);
+
+    // At PT2/PT4 checkpoint (end_of_hegemony_player_turn), Insurgent wins at >= 26 VP
+    const territorialWin = evaluateGalacticVictory(state, "end_of_hegemony_player_turn");
+    assert.equal(territorialWin?.winner, "insurgent");
+    assert.equal(territorialWin?.reason, "insurgent_territorial_threshold");
+
+    // Exposed-HQ conjunction: HQ revealed alone while controlling >= 1 planet NEVER wins
+    const hqRevealedWithPlanet: typeof state = {
+      ...state,
+      hq: { ...state.hq, revealed: true },
+    };
+    assert.equal(evaluateGalacticVictory(hqRevealedWithPlanet, "immediate"), null);
+
+    // Exact conjunction: hqRevealed === true AND insurgentControlledPlanetCount === 0 -> Hegemony instant win
+    const zeroPlanetsState = createGalacticTestState({ turn: 10, turnLimit: 20 });
+    const exposedZero: typeof zeroPlanetsState = {
+      ...zeroPlanetsState,
+      hq: { ...zeroPlanetsState.hq, revealed: true },
+    };
+    const exposedWin = evaluateGalacticVictory(exposedZero, "immediate");
+    assert.equal(exposedWin?.winner, "hegemony");
+    assert.equal(exposedWin?.reason, "instant_exposed_hq_zero_planets");
+
+    // Variant flag disableExposedHqInstantDefeat disables exposed-HQ instant defeat
+    const variantDisabled = createGalacticTestState({
+      turn: 10,
+      turnLimit: 20,
+      variantFlags: { disableExposedHqInstantDefeat: true },
+    });
+    assert.equal(
+      evaluateGalacticVictory(
+        { ...variantDisabled, hq: { ...variantDisabled.hq, revealed: true } },
+        "immediate",
+      ),
+      null,
+    );
+
+    // terminalPrecedence: instant_all_operatives_neutralized beats instant_exposed_hq_zero_planets
+    const allOpsNeutralized: typeof exposedZero = {
+      ...exposedZero,
+      operatives: {
+        ...exposedZero.operatives,
+        op_ins_1: { ...exposedZero.operatives["op_ins_1"]!, lane: "eliminated" },
+      },
+    };
+    const precedenceWin = evaluateGalacticVictory(allOpsNeutralized, "immediate");
+    assert.equal(precedenceWin?.winner, "hegemony");
+    assert.equal(precedenceWin?.reason, "instant_all_operatives_neutralized");
+
+    // Turn 20 deadline with < 26 VP -> Hegemony wins
+    const deadlineState = createGalacticTestState({ turn: 20, turnLimit: 20 });
+    const deadlineWin = evaluateGalacticVictory(deadlineState, "end_of_game_turn");
+    assert.equal(deadlineWin?.winner, "hegemony");
+    assert.equal(deadlineWin?.reason, "turn_deadline_hegemony");
+  });
+
+  it("computes exact previews/explanations for all 5 Tier 3 pure queries", () => {
+    const taxPreview = previewTaxation({
+      turn: 2,
+      provinceId: "prov_2",
+      provincialCapitalLost: false,
+      centralGovernmentSeatLost: false,
+      currentHegemonyResources: 95,
+      planets: [
+        { planetId: "p_09", taxValue: 5, loyalty: 0, controlState: "hegemony_controlled" },
+        { planetId: "p_10", taxValue: 5, loyalty: 0, controlState: "hegemony_controlled" },
+      ],
+      ratesByPlanetId: { p_09: "full", p_10: "reduced" },
+    });
+    assert.equal(taxPreview.kind, "exact");
+    assert.equal(taxPreview.value.totalCollectedRaw, 8); // 5 + ceil(5/2)=3
+    assert.equal(taxPreview.value.resultingHegemonyResources, 99);
+
+    const upkeepExp = explainUpkeepObligations({
+      role: "hegemony",
+      availableResources: 0,
+      units: [
+        {
+          unitId: "u1",
+          templateId: "heg_elite",
+          role: "hegemony",
+          upkeepCost: 3,
+          unpaidUpkeepBehavior: "replace_or_remove",
+          replacementUnitId: "heg_vet",
+        },
+      ],
+      pdbs: [{ planetId: "p_01", pdbLevel: 2, upkeepCost: 2 }],
+      forcePoolCounts: { heg_vet: 1 },
+    });
+    assert.equal(upkeepExp.kind, "exact");
+    assert.equal(upkeepExp.value.selectionValid, true);
+    assert.equal(upkeepExp.value.unpaidUnits[0]?.outcome, "downgrade_to_veteran");
+    assert.equal(upkeepExp.value.unpaidPdbs[0]?.toLevel, 1);
+
+    // Unaffordable selected upkeep is flagged explicitly (parity with validatePayUpkeep)
+    const unaffordableUpkeep = explainUpkeepObligations({
+      role: "hegemony",
+      availableResources: 4,
+      units: [
+        { unitId: "u1", templateId: "heg_elite", role: "hegemony", upkeepCost: 3 },
+        { unitId: "u2", templateId: "heg_elite", role: "hegemony", upkeepCost: 3 },
+      ],
+      pdbs: [],
+      forcePoolCounts: {},
+      selectedPaidUnitIds: ["u1", "u2"],
+    });
+    assert.equal(unaffordableUpkeep.kind, "exact");
+    assert.equal(unaffordableUpkeep.value.selectionValid, false);
+    assert.ok(unaffordableUpkeep.value.selectionInvalidReason !== null);
+
+    const assignExp = explainStrategicAssignment({
+      turn: 3,
+      activeCard: { id: "sa_01", name: "Directive 1", provinceIds: ["prov_1", "prov_2"] },
+      hqDisclosedOnTurn: 3,
+      deckExhausted: false,
+      remainingCardsInQueue: 13,
+      candidateProvinceId: "prov_3",
+      candidateSystemHasCapitalOrSeatOrHomeworld: false,
+    });
+    assert.equal(assignExp.kind, "exact");
+    assert.equal(assignExp.value.restrictionsActive, true);
+    assert.equal(assignExp.value.restrictionsLiftTurn, 4);
+    assert.equal(assignExp.value.restrictedMovementAllowedInCandidateSystem, false);
+
+    const atrocityPrev = previewAtrocityBacklash({
+      atrocityKind: "destroy_planet",
+      planetId: "p_05",
+      environId: null,
+      planetIsDestroyed: false,
+      planetCurrentLoyalty: 0,
+      planetWasInsurgentControlled: true,
+      planetCurrentVpValue: 4,
+      actingUnitCapabilities: ["destroy_planet"],
+      opportunityAlreadyUsed: false,
+      targetHasRevealedHq: true,
+      affectedProvincePlanetIds: ["p_06", "p_07"],
+      militaryUnitsInTarget: 2,
+      operativesInTarget: 1,
+    });
+    assert.equal(atrocityPrev.kind, "exact");
+    assert.equal(atrocityPrev.value.eligible, true);
+    assert.equal(atrocityPrev.value.resultingPlanetVp, 0);
+    assert.equal(atrocityPrev.value.irreversiblePlanetDestruction, true);
+
+    const victoryExp = explainGalacticVictory({
+      viewerRole: "hegemony",
+      turn: 5,
+      turnLimit: 20,
+      turnSlot: 2,
+      evaluationWindow: "end_of_hegemony_player_turn",
+      hqMode: "relocatable_extension",
+      knownHqRevealed: true,
+      planets: [
+        {
+          planetId: "p_01",
+          isDestroyed: false,
+          controlState: "insurgent_controlled",
+          actualController: "insurgent",
+          loyalty: -2,
+          isCentralGovernmentSeat: true,
+          isFirstProvinceCapital: true,
+          isProvincialCapital: true,
+          isStarFaringHomeworld: false,
+        },
+      ],
+      operatives: [{ id: "op_ins_1", role: "insurgent", lane: "mission_stack" }],
+    });
+    assert.equal(victoryExp.kind, "exact");
+    assert.equal(victoryExp.value.insurgentTerritorialVp, 5);
+    // Under relocatable_extension for Hegemony viewer, live HQ status is hidden (null)
+    assert.equal(victoryExp.value.exposedHqZeroPlanetsEligible, null);
+  });
+});

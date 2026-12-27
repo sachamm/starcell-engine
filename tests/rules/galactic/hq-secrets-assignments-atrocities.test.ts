@@ -1,0 +1,350 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  applyGalacticAction,
+  applyHegemonyHqIntelGain,
+  applyLocalUprisingMilitia,
+  applyTier3HqDestruction,
+  areStrategicAssignmentRestrictionsActive,
+  buildGalacticPrompt,
+  isHegemonySystemMovementAllowedByAssignment,
+  selectFixedBaselineHq,
+  validateFixedBaselineHqSelection,
+  validateGalacticAction,
+} from "../../../engine/rules/galactic/index.js";
+import { createGalacticTestState } from "./test-fixture.js";
+
+describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & Atrocities", () => {
+  it("enforces fixed_baseline HQ placement exclusions, automatic 8th vs 9th intel gain disclosure, and PDB restore non-disclosure", () => {
+    let state = createGalacticTestState({ hqMode: "fixed_baseline" });
+    state = applyGalacticAction(state, {
+      kind: "galactic.setupPlaceSecrets",
+      placements: [{ planetId: "p_18", secretId: "sec_trap" }],
+    }).state;
+    state = applyGalacticAction(state, {
+      kind: "galactic.setupArrangeAssignments",
+      orderedCardIds: Object.keys(state.strategicAssignments.catalog),
+    }).state;
+
+    // Forbidden system (p_01), population homeworld (p_04), secret-bearing planet (p_18), and devastated environ are ineligible
+    assert.equal(validateFixedBaselineHqSelection(state, "env_p_01").valid, false);
+    assert.equal(validateFixedBaselineHqSelection(state, "env_p_04").valid, false);
+    assert.equal(validateFixedBaselineHqSelection(state, "env_p_18").valid, false);
+    const withDevastatedEnv: typeof state = {
+      ...state,
+      environs: {
+        ...state.environs,
+        env_p_05: { ...state.environs["env_p_05"]!, devastated: true },
+      },
+    };
+    assert.equal(validateFixedBaselineHqSelection(withDevastatedEnv, "env_p_05").valid, false);
+
+    // Valid HQ selection at p_05
+    state = selectFixedBaselineHq(state, "env_p_05").state;
+    assert.equal(state.hq.locationPlanetId, "p_05");
+    assert.equal(state.hq.revealed, false);
+
+    // 8 automatic Hegemony intel gains -> 16 distinct non-HQ candidate planet exclusions, still NOT revealed
+    for (let i = 1; i <= 8; i += 1) {
+      const res = applyHegemonyHqIntelGain(state);
+      state = res.state;
+      assert.equal(state.hq.intelGainCount, i);
+      assert.equal(state.hq.revealed, false);
+    }
+    assert.equal(state.hq.excludedPlanetFacts.length, 16);
+    const excludedSet = new Set(state.hq.excludedPlanetFacts.map((f) => f.planetId));
+    assert.equal(excludedSet.size, 16);
+    assert.equal(excludedSet.has("p_05"), false);
+
+    // 9th intel gain forces mandatory HQ disclosure
+    const ninth = applyHegemonyHqIntelGain(state);
+    state = ninth.state;
+    assert.equal(state.hq.intelGainCount, 9);
+    assert.equal(state.hq.revealed, true);
+    assert.equal(ninth.detail?.["forcedDisclosure"], true);
+
+    // Restoring a down PDB at HQ does NOT reveal HQ; upgrading HQ PDB level DOES reveal HQ
+    let pdbState = createGalacticTestState({
+      hqMode: "fixed_baseline",
+      stage: "resource_administration",
+      setupStage: "complete",
+    });
+    pdbState = {
+      ...pdbState,
+      hq: { ...pdbState.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05", revealed: false },
+      planets: {
+        ...pdbState.planets,
+        p_05: { ...pdbState.planets["p_05"]!, pdbLevel: 1, pdbStatus: "down" },
+      },
+    };
+    pdbState = applyGalacticAction(pdbState, {
+      kind: "galactic.adjustPdbPosture",
+      role: "insurgent",
+      adjustments: [{ planetId: "p_05", action: "restore_down", resourceCost: 0 }],
+    }).state;
+    assert.equal(pdbState.planets["p_05"]?.pdbStatus, "up");
+    assert.equal(pdbState.hq.revealed, false);
+
+    // Upgrading HQ PDB level using resource-track points reveals HQ
+    pdbState = applyGalacticAction(pdbState, {
+      kind: "galactic.adjustPdbPosture",
+      role: "insurgent",
+      adjustments: [{ planetId: "p_05", action: "upgrade_level", resourceCost: 4 }],
+    }).state;
+    assert.equal(pdbState.planets["p_05"]?.pdbLevel, 2);
+    assert.equal(pdbState.hq.revealed, true);
+
+    // Deploying a resource-track unit at HQ also reveals HQ
+    let deployState = createGalacticTestState({
+      hqMode: "fixed_baseline",
+      stage: "resource_administration",
+      setupStage: "complete",
+    });
+    deployState = {
+      ...deployState,
+      hq: { ...deployState.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05", revealed: false },
+    };
+    deployState = applyGalacticAction(deployState, {
+      kind: "galactic.purchaseUnits",
+      role: "insurgent",
+      purchases: [{ unitTemplateId: "ins_urban_cell", planetId: "p_05", environId: "env_p_05" }],
+    }).state;
+    assert.equal(deployState.hq.revealed, true);
+  });
+
+  it("enforces permanent Tier 3 HQ destruction rule for both fixed_baseline and relocatable_extension while preserving uprising militia", () => {
+    for (const hqMode of ["fixed_baseline", "relocatable_extension"] as const) {
+      let state = createGalacticTestState({
+        hqMode,
+        stage: "resource_administration",
+        setupStage: "complete",
+        insurgentResources: 75,
+      });
+      state = {
+        ...state,
+        hq: {
+          ...state.hq,
+          locationPlanetId: "p_05",
+          locationEnvironId: "env_p_05",
+          inTransitDestinationPlanetId: hqMode === "relocatable_extension" ? "p_06" : null,
+          inTransitDestinationEnvironId: hqMode === "relocatable_extension" ? "env_p_06" : null,
+        },
+      };
+
+      state = applyTier3HqDestruction(state).state;
+      assert.equal(state.resources.insurgent, 0);
+      assert.equal(state.hq.destroyed, true);
+      assert.equal(state.hq.inTransitDestinationPlanetId, null);
+      assert.equal(state.hq.resourcePurchasesPermanentlyProhibited, true);
+
+      // Even if Insurgent later gains resources, Resource Track purchases (including HQ-only elites) are permanently barred
+      const withLaterResources: typeof state = {
+        ...state,
+        resources: { ...state.resources, insurgent: 50 },
+      };
+      assert.equal(
+        validateGalacticAction(withLaterResources, {
+          kind: "galactic.purchaseUnits",
+          role: "insurgent",
+          purchases: [{ unitTemplateId: "ins_hq_elite", planetId: "p_05", environId: "env_p_05" }],
+        }).valid,
+        false,
+      );
+
+      // Local uprising militia spawns remain preserved!
+      const afterMilitia = applyLocalUprisingMilitia(state, {
+        planetId: "p_06",
+        environId: "env_p_06",
+        militiaTemplateId: "ins_militia",
+        militiaCount: 2,
+        galacticResourceCredit: 5,
+      }).state;
+      assert.equal(Object.values(afterMilitia.units).filter((u) => u.templateId === "ins_militia").length, 2);
+    }
+  });
+
+  it("enforces Planetary Secret reveal timing (opposing_search_start on Insurgent turn only) and mandatory archive trap removal", () => {
+    let state = createGalacticTestState({ stage: "pt1_insurgent", setupStage: "complete" });
+    state = {
+      ...state,
+      activeRole: "insurgent",
+      subPhase: "movement",
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_trap",
+          secretType: "trap",
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: true,
+          rebellionResourceExempt: true,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+
+    // Mid-movement reveal (even via orbital intel) is strictly rejected
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        viaOrbitalIntel: true,
+      }).valid,
+      false,
+    );
+
+    // Valid at start of Opposing Search during Insurgent Player Turn
+    state = { ...state, subPhase: "opposing_search_start" };
+    state = applyGalacticAction(state, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      viaOrbitalIntel: true,
+    }).state;
+    assert.equal(state.planetarySecrets["p_18"]?.revealed, true);
+    assert.equal(state.pendingArchiveTrapPlanetId, "p_18");
+
+    // Mandatory archive trap removal prompt has passLabel: null
+    const prompt = buildGalacticPrompt(state, "p-trap");
+    assert.equal(prompt?.kind, "galactic.archiveRemoveTrap");
+    assert.equal(prompt?.passLabel, null);
+
+    state = applyGalacticAction(state, {
+      kind: "galactic.archiveRemoveTrap",
+      planetId: "p_18",
+    }).state;
+    assert.equal(state.planetarySecrets["p_18"]?.permanentlyRemoved, true);
+    assert.equal(state.pendingArchiveTrapPlanetId, null);
+  });
+
+  it("keeps Strategic Assignment restrictions active through the Game Turn of HQ disclosure and lifts strictly at next Game Turn's Strategic Assignment Stage", () => {
+    let state = createGalacticTestState({
+      turn: 3,
+      stage: "strategic_assignment",
+      setupStage: "complete",
+    });
+
+    // HQ disclosed on Turn 3 -> restrictions remain active through Turn 3!
+    state = {
+      ...state,
+      hq: { ...state.hq, revealed: true, disclosedOnTurn: 3 },
+    };
+    state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
+    assert.equal(areStrategicAssignmentRestrictionsActive(state), true);
+    assert.equal(state.strategicAssignments.activeCardId, "sa_01"); // prov_1, prov_2
+
+    // Movement in prov_1 / prov_2 allowed; non-capital/non-homeworld in prov_3 (p_16) blocked; capital in prov_3 (p_03) allowed
+    assert.equal(isHegemonySystemMovementAllowedByAssignment(state, "p_05"), true);
+    assert.equal(isHegemonySystemMovementAllowedByAssignment(state, "p_16"), false);
+    assert.equal(isHegemonySystemMovementAllowedByAssignment(state, "p_03"), true);
+
+    // Advance to Turn 4 Strategic Assignment Stage -> restrictions lift strictly here
+    state = { ...state, turn: 4, stage: "strategic_assignment" };
+    state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
+    assert.equal(areStrategicAssignmentRestrictionsActive(state), false);
+    assert.equal(isHegemonySystemMovementAllowedByAssignment(state, "p_16"), true);
+
+    // Exhausted 14-card deck triggers reconstruction
+    let exhaustedState = createGalacticTestState({
+      turn: 15,
+      stage: "strategic_assignment",
+      setupStage: "complete",
+    });
+    exhaustedState = {
+      ...exhaustedState,
+      strategicAssignments: {
+        ...exhaustedState.strategicAssignments,
+        nextIndex: 14,
+      },
+    };
+    assert.equal(buildGalacticPrompt(exhaustedState, "p-rec")?.kind, "galactic.reconstructAssignments");
+    exhaustedState = applyGalacticAction(exhaustedState, {
+      kind: "galactic.reconstructAssignments",
+      orderedCardIds: Object.keys(exhaustedState.strategicAssignments.catalog),
+    }).state;
+    assert.equal(exhaustedState.strategicAssignments.nextIndex, 0);
+    assert.equal(exhaustedState.strategicAssignments.reconstructionCount, 1);
+  });
+
+  it("enforces Atrocities capability checks, max 1/opportunity, backlash/suppression, and irreversible planet destruction (0 VP)", () => {
+    let state = createGalacticTestState({
+      turn: 4,
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+    });
+    state = {
+      ...state,
+      atrocityOpportunity: {
+        active: true,
+        triggerRole: "insurgent",
+        planetId: "p_05",
+        environId: "env_p_05",
+        usedThisOpportunity: false,
+      },
+      units: {
+        u_elite: {
+          id: "u_elite",
+          templateId: "heg_elite", // has devastate_environ ONLY
+          role: "hegemony",
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map",
+          revealed: true,
+        },
+        u_dread: {
+          id: "u_dread",
+          templateId: "heg_dreadnought", // has devastate_environ + destroy_planet
+          role: "hegemony",
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map",
+          revealed: true,
+        },
+      },
+    };
+
+    // Elite lacks destroy_planet capability
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.declareAtrocity",
+        actorRole: "hegemony",
+        unitId: "u_elite",
+        atrocityKind: "destroy_planet",
+        planetId: "p_05",
+        environId: null,
+      }).valid,
+      false,
+    );
+
+    // Dreadnought executes destroy_planet -> irreversible destroyed state + province backlash (-2)
+    state = applyGalacticAction(state, {
+      kind: "galactic.declareAtrocity",
+      actorRole: "hegemony",
+      unitId: "u_dread",
+      atrocityKind: "destroy_planet",
+      planetId: "p_05",
+      environId: null,
+    }).state;
+
+    assert.equal(state.planets["p_05"]?.politicalState, "destroyed");
+    assert.equal(state.planets["p_05"]?.actualController, "neither");
+    assert.equal(state.planets["p_06"]?.loyalty, -2); // province backlash
+    assert.equal(state.atrocityOpportunity.usedThisOpportunity, true);
+
+    // Second atrocity in same opportunity is rejected (max 1/opportunity)
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.declareAtrocity",
+        actorRole: "hegemony",
+        unitId: "u_dread",
+        atrocityKind: "devastate_environ",
+        planetId: "p_05",
+        environId: "env_p_05",
+      }).valid,
+      false,
+    );
+  });
+});

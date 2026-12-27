@@ -1,0 +1,457 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  applyGalacticAction,
+  applyLocalUprisingMilitia,
+  buildGalacticPrompt,
+  finishInsurgentPlayerTurn,
+  finishResourceAdministrationStage,
+  resolveGalacticEventStage,
+  runHegemonyCheckpoint,
+  selectFixedBaselineHq,
+  validateGalacticAction,
+} from "../../../engine/rules/galactic/index.js";
+import { createGalacticTestState } from "./test-fixture.js";
+
+describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
+  it("runs the 5-stage Galactic Setup sequence and advances into Turn 1 Galactic Event", () => {
+    let state = createGalacticTestState();
+    assert.equal(buildGalacticPrompt(state, "p1")?.kind, "galactic.setupPlaceSecrets");
+
+    // Stage 1: Place planetary secrets
+    state = applyGalacticAction(state, {
+      kind: "galactic.setupPlaceSecrets",
+      placements: [
+        { planetId: "p_18", secretId: "sec_trap" },
+        { planetId: "p_19", secretId: "sec_cache" },
+      ],
+    }).state;
+    assert.equal(state.setupStage, "setup_arrange_assignments");
+    assert.equal(buildGalacticPrompt(state, "p2")?.kind, "galactic.setupArrangeAssignments");
+
+    // Stage 2: Hegemony privately arranges all 14 Strategic Assignment cards
+    const cardIds = Object.keys(state.strategicAssignments.catalog);
+    state = applyGalacticAction(state, {
+      kind: "galactic.setupArrangeAssignments",
+      orderedCardIds: [...cardIds].reverse(),
+    }).state;
+    assert.equal(state.setupStage, "setup_select_hq");
+
+    // Stage 3: Insurgent secret HQ selection strictly before opposing deployment
+    state = selectFixedBaselineHq(state, "env_p_05").state;
+    assert.equal(state.hq.locationPlanetId, "p_05");
+    assert.equal(state.hq.revealed, false);
+    assert.equal(state.setupStage, "setup_deploy_hegemony");
+
+    // Stage 4: Hegemony deployment
+    state = applyGalacticAction(state, {
+      kind: "galactic.setupDeploy",
+      role: "hegemony",
+      unitPlacements: [{ unitTemplateId: "heg_elite", planetId: "p_01", environId: "env_p_01" }],
+      operativePlacements: [{ operativeId: "op_heg_1", planetId: "p_01", environId: "env_p_01" }],
+    }).state;
+    assert.equal(state.setupStage, "setup_deploy_insurgent");
+
+    // Stage 5: Insurgent deployment -> enters Stage 1 Galactic Event
+    state = applyGalacticAction(state, {
+      kind: "galactic.setupDeploy",
+      role: "insurgent",
+      unitPlacements: [{ unitTemplateId: "ins_urban_cell", planetId: "p_05", environId: "env_p_05" }],
+      operativePlacements: [{ operativeId: "op_ins_1", planetId: "p_05", environId: "env_p_05" }],
+    }).state;
+    assert.equal(state.setupStage, "complete");
+    assert.equal(state.stage, "galactic_event");
+  });
+
+  it("executes 9-stage 4-Player-Turn FSM, non-recycling Galactic Event PresentationBeats, and strict PT2/PT4 checkpoint sub-step ordering", () => {
+    let state = createGalacticTestState({ stage: "galactic_event", setupStage: "complete", turn: 1 });
+    state = {
+      ...state,
+      hq: { ...state.hq, cooldownRemainingPlayerTurns: 4 },
+    };
+
+    // Turn 1 Stage 1: Immediate Galactic Event (non-blocking PresentationBeat)
+    const ev1 = resolveGalacticEventStage(state);
+    state = ev1.state;
+    assert.equal(ev1.beats.length, 1);
+    assert.equal(ev1.beats[0]?.kind, "galactic.event_disclosed");
+    assert.equal(ev1.beats[0]?.detail["blockingDecision"], false);
+    assert.equal(state.galacticEvents.resolvedEventIds.includes("ge_immediate"), true);
+    assert.equal(state.galacticEvents.activeEvents.length, 0);
+    // Turn 1 skips taxation and goes straight to upkeep
+    assert.equal(state.resourceAdminSubStage, "upkeep");
+
+    // Pay upkeep & advance to Strategic Assignment -> PT1
+    state = applyGalacticAction(state, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
+    }).state;
+    state = finishResourceAdministrationStage(state).state;
+    assert.equal(state.stage, "strategic_assignment");
+
+    state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
+    assert.equal(state.stage, "pt1_insurgent");
+    assert.equal(state.turnSlot, 1);
+    assert.equal(state.playerTurnOrdinal, 1);
+
+    // PT1 -> PT2 (cooldown 4 -> 3)
+    state = finishInsurgentPlayerTurn(state).state;
+    assert.equal(state.stage, "pt2_hegemony");
+    assert.equal(state.turnSlot, 2);
+    assert.equal(state.playerTurnOrdinal, 2);
+    assert.equal(state.hq.cooldownRemainingPlayerTurns, 3);
+
+    // PT2 Mid-Turn Checkpoint -> PT3 (cooldown 3 -> 2)
+    state = runHegemonyCheckpoint(state).state;
+    assert.equal(state.stage, "pt3_insurgent");
+    assert.equal(state.turnSlot, 3);
+    assert.equal(state.playerTurnOrdinal, 3);
+    assert.equal(state.hq.cooldownRemainingPlayerTurns, 2);
+    assert.deepEqual(state.checkpointLog[0]?.subSteps, [
+      "relocation_recheck",
+      "control_and_cleanup",
+      "victory_evaluation",
+      "cooldown_decrement",
+    ]);
+
+    // PT3 -> PT4 (cooldown 2 -> 1)
+    state = finishInsurgentPlayerTurn(state).state;
+    assert.equal(state.stage, "pt4_hegemony");
+    assert.equal(state.turnSlot, 4);
+    assert.equal(state.playerTurnOrdinal, 4);
+    assert.equal(state.hq.cooldownRemainingPlayerTurns, 1);
+
+    // PT4 End-of-Turn Checkpoint -> Turn 2 Stage 1 (cooldown 1 -> 0)
+    state = runHegemonyCheckpoint(state).state;
+    assert.equal(state.turn, 2);
+    assert.equal(state.stage, "galactic_event");
+    assert.equal(state.turnSlot, 1);
+    assert.equal(state.playerTurnOrdinal, 5);
+    assert.equal(state.hq.cooldownRemainingPlayerTurns, 0);
+    assert.deepEqual(state.checkpointLog[1]?.subSteps, [
+      "relocation_recheck",
+      "control_and_cleanup",
+      "victory_evaluation",
+      "cooldown_decrement",
+    ]);
+
+    // Turn 2 draws `until_game_turn_end` event; Turn 3 draws `permanent` event; verify expiry vs persistence
+    state = resolveGalacticEventStage(state).state;
+    assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_turn"), true);
+    state = applyGalacticAction(state, { kind: "galactic.payUpkeep", paidUnitIds: [], paidPdbPlanetIds: [] }).state;
+    state = finishResourceAdministrationStage(state).state;
+    state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    // Still active after PT2 mid-turn checkpoint
+    assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_turn"), true);
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    // Expired at PT4 end-of-turn checkpoint (non-recycling)
+    assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_turn"), false);
+    assert.equal(state.galacticEvents.resolvedEventIds.includes("ge_turn"), true);
+
+    // Turn 3 draws `permanent` event which persists across PT4
+    state = resolveGalacticEventStage(state).state;
+    assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_perm"), true);
+    state = applyGalacticAction(state, { kind: "galactic.payUpkeep", paidUnitIds: [], paidPdbPlanetIds: [] }).state;
+    state = finishResourceAdministrationStage(state).state;
+    state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_perm"), true);
+  });
+
+  it("enforces taxation Turn 1 exclusion, province schedule, single-collection limit, ceil(50%) reduced rounding, loyalty shifts, capital-loss & Central-Seat lockouts, and 99 cap", () => {
+    const turn1 = createGalacticTestState({ turn: 1, stage: "resource_administration" });
+    const t1Val = validateGalacticAction(turn1, {
+      kind: "galactic.declareTaxation",
+      provinceId: "prov_1",
+      ratesByPlanetId: {},
+    });
+    assert.equal(t1Val.valid, false);
+
+    // Turn 2 schedules slot 1 (prov_1): attempting unscheduled prov_2 is rejected
+    const turn2 = createGalacticTestState({ turn: 2, stage: "resource_administration" });
+    assert.equal(
+      validateGalacticAction(turn2, {
+        kind: "galactic.declareTaxation",
+        provinceId: "prov_2",
+        ratesByPlanetId: {},
+      }).valid,
+      false,
+    );
+
+    // Turn 3 schedules slot 2 (prov_2: planets p_09..p_15, odd taxValue 5, even taxValue 4)
+    let state = createGalacticTestState({
+      turn: 3,
+      stage: "resource_administration",
+      hegemonyResources: 90,
+    });
+    state = applyGalacticAction(state, {
+      kind: "galactic.declareTaxation",
+      provinceId: "prov_2",
+      ratesByPlanetId: {
+        p_09: "full", // tax 5, loyalty 0 -> -1
+        p_10: "reduced", // ceil(4/2)=2, loyalty 0 -> 0
+        p_11: "reduced", // ceil(5/2)=3, loyalty 0 -> 0
+        p_12: "waived", // tax 0, loyalty 0 -> +1
+        p_13: "waived", // tax 0, loyalty 0 -> +1
+        p_14: "waived",
+        p_15: "waived",
+      },
+    }).state;
+    // Raw tax = 5 + 2 + 3 = 10; 90 + 10 = 100 -> capped at 99!
+    assert.equal(state.resources.hegemony, 99);
+    assert.equal(state.planets["p_09"]?.loyalty, -1);
+    assert.equal(state.planets["p_10"]?.loyalty, 0);
+    assert.equal(state.planets["p_11"]?.loyalty, 0);
+    assert.equal(state.planets["p_12"]?.loyalty, 1);
+
+    // Repeated taxation in the same turn is rejected
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.declareTaxation",
+        provinceId: "prov_2",
+        ratesByPlanetId: {},
+      }).valid,
+      false,
+    );
+
+    // Provincial Capital loss locks taxation AND PDB posture changes in that province
+    const capLostBase = createGalacticTestState({ turn: 3, stage: "resource_administration" });
+    const capLost: typeof capLostBase = {
+      ...capLostBase,
+      planets: {
+        ...capLostBase.planets,
+        p_02: { ...capLostBase.planets["p_02"]!, actualController: "insurgent" },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(capLost, {
+        kind: "galactic.declareTaxation",
+        provinceId: "prov_2",
+        ratesByPlanetId: {},
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(capLost, {
+        kind: "galactic.adjustPdbPosture",
+        role: "hegemony",
+        adjustments: [{ planetId: "p_09", action: "set_down" }],
+      }).valid,
+      false,
+    );
+
+    // Central Government Seat loss reduces taxation to 0 across ALL provinces
+    const seatLost = createGalacticTestState({
+      turn: 3,
+      stage: "resource_administration",
+      hegemonyResources: 10,
+    });
+    const seatLostState: typeof seatLost = {
+      ...seatLost,
+      planets: {
+        ...seatLost.planets,
+        p_01: { ...seatLost.planets["p_01"]!, actualController: "insurgent" },
+      },
+    };
+    const resSeatLost = applyGalacticAction(seatLostState, {
+      kind: "galactic.declareTaxation",
+      provinceId: "prov_2",
+      ratesByPlanetId: { p_09: "full", p_11: "reduced" },
+    }).state;
+    assert.equal(resSeatLost.resources.hegemony, 10);
+  });
+
+  it("enforces compulsory upkeep before purchases, elite veteran downgrade -> pool-empty removal, L2->L1 PDB drop, and Insurgent urban/wild recruitmentCategory", () => {
+    let state = createGalacticTestState({
+      turn: 2,
+      stage: "resource_administration",
+      hegemonyResources: 0,
+      insurgentResources: 195,
+    });
+    // Place 2 Hegemony elites on map and set veteran pool to 1
+    state = {
+      ...state,
+      unitPool: { ...state.unitPool, heg_vet: 1 },
+      units: {
+        u_e1: {
+          id: "u_e1",
+          templateId: "heg_elite",
+          role: "hegemony",
+          provinceId: "prov_1",
+          planetId: "p_01",
+          environId: "env_p_01",
+          status: "on_map",
+          revealed: true,
+        },
+        u_e2: {
+          id: "u_e2",
+          templateId: "heg_elite",
+          role: "hegemony",
+          provinceId: "prov_1",
+          planetId: "p_01",
+          environId: "env_p_01",
+          status: "on_map",
+          revealed: true,
+        },
+        u_ins: {
+          id: "u_ins",
+          templateId: "ins_urban_cell",
+          role: "insurgent",
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map",
+          revealed: false,
+        },
+      },
+    };
+
+    // Purchase before upkeep is rejected for Hegemony
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.purchaseUnits",
+        role: "hegemony",
+        purchases: [],
+      }).valid,
+      false,
+    );
+
+    // Pay 0 upkeep: u_e1 downgrades to heg_vet (pool 1->0), u_e2 removed permanently (pool empty),
+    // L2 PDB on p_01 drops to L1, Insurgent unit is exempt from upkeep.
+    state = applyGalacticAction(state, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: [],
+    }).state;
+    assert.equal(state.units["u_e1"]?.templateId, "heg_vet");
+    assert.equal(state.units["u_e1"]?.status, "on_map");
+    assert.equal(state.units["u_e2"]?.status, "eliminated");
+    assert.equal(state.planets["p_01"]?.pdbLevel, 1);
+    assert.equal(state.units["u_ins"]?.status, "on_map");
+
+    // Insurgent urban/wild restriction applies strictly to purchased unit's recruitmentCategory
+    // (deploying an urban unit into a wild environ is ALLOWED if declared urban, but rejected if declared wild)
+    const wildDeployWrongCategory = validateGalacticAction(state, {
+      kind: "galactic.purchaseUnits",
+      role: "insurgent",
+      purchases: [
+        {
+          unitTemplateId: "ins_urban_cell",
+          planetId: "p_06", // env_p_06 is wild terrain
+          environId: "env_p_06",
+          recruitmentCategoryDeclared: "wild",
+        },
+      ],
+    });
+    assert.equal(wildDeployWrongCategory.valid, false);
+
+    const wildDeployMatchingCategory = validateGalacticAction(state, {
+      kind: "galactic.purchaseUnits",
+      role: "insurgent",
+      purchases: [
+        {
+          unitTemplateId: "ins_urban_cell",
+          planetId: "p_06", // wild terrain, but unit recruitmentCategory is urban
+          environId: "env_p_06",
+          recruitmentCategoryDeclared: "urban",
+        },
+      ],
+    });
+    assert.equal(wildDeployMatchingCategory.valid, true);
+
+    // Incompatible recruitment source (uprising-only militia) rejected on Resource Track purchase
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.purchaseUnits",
+        role: "insurgent",
+        purchases: [{ unitTemplateId: "ins_militia", planetId: "p_05", environId: "env_p_05" }],
+      }).valid,
+      false,
+    );
+
+    // Local uprising militia rejects non-uprising / Hegemony templates
+    assert.throws(() =>
+      applyLocalUprisingMilitia(state, {
+        planetId: "p_05",
+        environId: "env_p_05",
+        militiaTemplateId: "heg_elite",
+        militiaCount: 1,
+        galacticResourceCredit: 5,
+      }),
+    );
+
+    // PDB posture rejects opposing-controlled planet, duplicate batch entries, and understated cost
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.adjustPdbPosture",
+        role: "insurgent",
+        adjustments: [{ planetId: "p_01", action: "set_down" }],
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.adjustPdbPosture",
+        role: "hegemony",
+        adjustments: [
+          { planetId: "p_05", action: "upgrade_level" },
+          { planetId: "p_05", action: "upgrade_level" },
+        ],
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.adjustPdbPosture",
+        role: "hegemony",
+        adjustments: [{ planetId: "p_05", action: "upgrade_level", resourceCost: 0 }],
+      }).valid,
+      false,
+    );
+
+    // Local uprising militia credits Galactic resources capped at 199, respecting secret exemptions
+    const afterUprising = applyLocalUprisingMilitia(state, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      militiaTemplateId: "ins_militia",
+      militiaCount: 2,
+      galacticResourceCredit: 20,
+    }).state;
+    assert.equal(afterUprising.resources.insurgent, 199);
+
+    // Secret with rebellionResourceExempt: true blocks Galactic resource credit while still spawning militia
+    const withExemptSecret: typeof state = {
+      ...state,
+      resources: { ...state.resources, insurgent: 10 },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_trap",
+          secretType: "trap",
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: true,
+          rebellionResourceExempt: true,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    const afterExemptUprising = applyLocalUprisingMilitia(withExemptSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      militiaTemplateId: "ins_militia",
+      militiaCount: 1,
+      galacticResourceCredit: 15,
+    }).state;
+    assert.equal(afterExemptUprising.resources.insurgent, 10);
+  });
+});
