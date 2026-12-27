@@ -49,7 +49,18 @@ starcell-engine/
 - [Engine Architecture](docs/ARCHITECTURE.md)
 - [Campaign Data Contract](docs/DATA_CONTRACT.md)
 - [ADR 0001: Clean-Room Engine / Campaign Separation](docs/ADR/0001-clean-room-separation.md)
+- [ADR 0002: TypeScript + Web Stack with PvP-Ready Boundaries](docs/ADR/0002-typescript-web-pvp-ready-stack.md)
 - [Contributing Guidelines](CONTRIBUTING.md)
+
+## Development
+
+Requires **Node.js 22+**.
+
+```bash
+npm install
+npm run check            # typecheck + build + tests + manifest validation + clean-room scan
+npm run validate:campaign -- ../freehold-protocol
+```
 
 ## Licensing
 

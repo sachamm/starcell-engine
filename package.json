@@ -1,0 +1,33 @@
+{
+  "name": "starcell-engine",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Clean-room, data-driven galactic insurgency strategy game engine with dual-side AI.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/engine/index.d.ts",
+      "import": "./dist/engine/index.js"
+    }
+  },
+  "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "npm run clean && tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "validate:campaign": "npm run build && node dist/scripts/validate-campaign.js",
+    "check:clean-room": "npm run build && node dist/scripts/check-clean-room.js",
+    "check": "npm run typecheck && npm run build && node --test dist/tests/*.test.js && node dist/scripts/validate-campaign.js && node dist/scripts/check-clean-room.js"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "typescript": "^5.8.3"
+  }
+}

@@ -6,21 +6,18 @@ This plan executes **Approach #3**: building **Starcell Engine** as a clean-room
 
 - [x] Establish separate repositories: `starcell-engine` (engine) and `freehold-protocol` (first Rebel campaign).
 - [x] Document clean-room & legal boundaries, MIT license, and initial data contract.
-- [ ] **ADR 0002: Select primary implementation stack** (evaluate TypeScript/Web for zero-install browser + desktop Electron/Tauri reach, vs. Python/Rust/Godot; prioritize fast headless simulation for AI self-play and clean UI separation).
-- [ ] Set up CI pipeline: unit tests, schema validation, linting, and clean-room/originality checks.
+- [x] **ADR 0002: Select primary implementation stack** — Pure TypeScript (strict ESM) headless engine + Web UI (optional Tauri desktop wrapper), with PvP-ready `GameHost` / `ObservedState` / `pendingDecisions` / host-side PRNG boundaries.
+- [x] Scaffold TypeScript workspace, manifest schema validator, core PvP-ready contracts, unit tests, clean-room check, and CI pipeline.
 
 ## Phase 1 — Core Simulation & Data Loader
 
 Goal: Load any valid campaign pack and execute deterministic turns headlessly.
 
-- [ ] Finalize JSON Schemas for campaign packs (`campaign.json`, galaxy graph, factions, operatives, missions, units, events, scenarios).
-- [ ] Build `engine/loader` with strict schema validation and helpful diagnostics.
-- [ ] Build `engine/core`:
-  - Immutable or cleanly snapshotted `GameState` (save/load, undo, full replay log).
-  - Seeded PRNG for 100% reproducible simulations and bug reports.
-  - Turn & phase state machine (strategic operations, mission assignment, search/detection, mission resolution, combat, loyalty/political updates, victory check).
-  - **Observer / Fog-of-War projection** (`projectStateForSide(state, side)`) so neither a human UI nor an AI ever sees hidden opponent data (e.g., unrevealed Rebel secret base, hidden unit rosters).
-- [ ] Validate against `examples/minimal-sandbox/` (a lore-free 2-system test scenario).
+- [ ] Expand JSON Schemas for full campaign packs (`galaxy`, `factions`, `characters`, `missions`, `events`, `units`, `scenarios`) beyond the root `campaign.json` manifest.
+- [x] Initial `engine/loader` manifest validator (`schemas/campaign-manifest.schema.json` via Ajv 2020-12) and path-containment guard.
+- [x] Initial `engine/core` PvP-ready foundations (`GameState`, deterministic host-side PRNG, `projectStateForSide`, `LocalGameHost` with revision checks & `pendingDecisions`).
+- [ ] Complete `engine/core` turn/phase state machine and full replay serializer.
+- [ ] Validate full scenario loading against `examples/minimal-sandbox/` (a lore-free 2-system test scenario).
 
 ## Phase 2 — Core Asymmetric Mechanics (`engine/rules`)
 
