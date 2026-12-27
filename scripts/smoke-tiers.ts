@@ -747,6 +747,17 @@ export function buildInitialGalacticStateFromCampaign(
   const insPoolLimits =
     campaign.factions.factions.find((f) => f.role === "insurgent")?.unitPoolLimits ?? {};
 
+  const authoredStartingUnitCounts = new Map<UnitTemplateId, number>();
+  for (const entry of [
+    ...scenario.startingForces.hegemony.units,
+    ...scenario.startingForces.insurgent.units,
+  ]) {
+    authoredStartingUnitCounts.set(
+      entry.unitTemplateId,
+      (authoredStartingUnitCounts.get(entry.unitTemplateId) ?? 0) + Math.max(0, entry.count),
+    );
+  }
+
   for (const u of campaign.units) {
     if (!u.availableTiers.includes("galactic")) continue;
     const recCat =
@@ -769,7 +780,11 @@ export function buildInitialGalacticStateFromCampaign(
       atrocityCapabilities: u.atrocityCapabilities ?? [],
     };
     const configuredLimit = u.role === "hegemony" ? hegPoolLimits[u.id] : insPoolLimits[u.id];
-    unitPool[u.id] = configuredLimit !== undefined ? configuredLimit : 6;
+    const authoredCount = authoredStartingUnitCounts.get(u.id) ?? 0;
+    unitPool[u.id] =
+      configuredLimit !== undefined
+        ? Math.max(configuredLimit, authoredCount)
+        : Math.max(6, authoredCount);
   }
 
   // Operatives (preserve scenario active & reserve rosters; exclude unlisted characters)
@@ -876,14 +891,19 @@ export function buildInitialGalacticStateFromCampaign(
       ? "setup_place_secrets"
       : Object.keys(assignmentCatalog).length > 0
         ? "setup_arrange_assignments"
-        : "setup_select_hq";
+        : compiled.hqMode === "disabled"
+          ? "setup_deploy_hegemony"
+          : "setup_select_hq";
 
   return {
     turn: 1,
     turnLimit: Math.max(1, scenario.turnLimit),
     turnSlot: 1,
     playerTurnOrdinal: 1,
-    activeRole: startStage === "setup_arrange_assignments" ? "hegemony" : "insurgent",
+    activeRole:
+      startStage === "setup_arrange_assignments" || startStage === "setup_deploy_hegemony"
+        ? "hegemony"
+        : "insurgent",
     setupStage: startStage,
     stage: "setup",
     subPhase: "start",
@@ -926,7 +946,7 @@ export function buildInitialGalacticStateFromCampaign(
     planetarySecretCatalog: secretCatalog,
     planetarySecrets: {},
     hq: {
-      mode: compiled.hqMode === "disabled" ? "fixed_baseline" : compiled.hqMode,
+      mode: compiled.hqMode,
       locationPlanetId: null,
       locationEnvironId: null,
       inTransitDestinationPlanetId: null,
@@ -1291,6 +1311,95 @@ export function buildEventOptionsForState(
   return outMaps;
 }
 
+export function buildSetupDeployUnitPlacements(
+  state: GalacticState,
+  scenario: ScenarioDef,
+  role: Role,
+): readonly {
+  readonly unitTemplateId: UnitTemplateId;
+  readonly planetId: PlanetId;
+  readonly environId: EnvironId;
+}[] {
+  const activeEnvirons = Object.values(state.environs)
+    .filter((e) => !e.devastated && state.planets[e.planetId]?.politicalState === "active")
+    .sort((a, b) => compareOrdinal(a.id, b.id));
+  if (activeEnvirons.length === 0) {
+    return [];
+  }
+
+  const controlledEnvirons = activeEnvirons.filter(
+    (e) => state.planets[e.planetId]?.actualController === role,
+  );
+  const uncontrolledOrOther = activeEnvirons.filter(
+    (e) => state.planets[e.planetId]?.actualController !== role,
+  );
+  const orderedEnvirons = [
+    ...(role === "insurgent" ? [...controlledEnvirons].reverse() : controlledEnvirons),
+    ...(role === "insurgent" ? [...uncontrolledOrOther].reverse() : uncontrolledOrOther),
+  ];
+
+  const remainingCapByEnv = new Map<EnvironId, number>();
+  for (const env of orderedEnvirons) {
+    let existing = 0;
+    for (const u of Object.values(state.units)) {
+      if (u.status === "on_map" && u.role === role && u.environId === env.id) {
+        existing += 1;
+      }
+    }
+    const maxCap = env.size !== undefined ? env.size : Number.MAX_SAFE_INTEGER;
+    remainingCapByEnv.set(env.id, Math.max(0, maxCap - existing));
+  }
+
+  const remainingPool = new Map<UnitTemplateId, number>();
+  for (const [tplId, count] of Object.entries(state.unitPool)) {
+    remainingPool.set(tplId, count);
+  }
+
+  const placements: {
+    readonly unitTemplateId: UnitTemplateId;
+    readonly planetId: PlanetId;
+    readonly environId: EnvironId;
+  }[] = [];
+  let cursor = 0;
+  for (const entry of scenario.startingForces[role].units) {
+    const tpl = Object.hasOwn(state.unitTemplates, entry.unitTemplateId)
+      ? state.unitTemplates[entry.unitTemplateId]
+      : undefined;
+    if (tpl === undefined || tpl.role !== role || entry.count <= 0) {
+      continue;
+    }
+    for (let i = 0; i < entry.count; i += 1) {
+      const poolLeft = remainingPool.get(entry.unitTemplateId) ?? 0;
+      if (poolLeft <= 0) {
+        break;
+      }
+      let chosenEnv: GalacticEnvironState | undefined;
+      for (let offset = 0; offset < orderedEnvirons.length; offset += 1) {
+        const candidate = orderedEnvirons[(cursor + offset) % orderedEnvirons.length]!;
+        if ((remainingCapByEnv.get(candidate.id) ?? 0) > 0) {
+          chosenEnv = candidate;
+          cursor = (cursor + offset + 1) % orderedEnvirons.length;
+          break;
+        }
+      }
+      if (chosenEnv === undefined) {
+        return placements;
+      }
+      remainingPool.set(entry.unitTemplateId, poolLeft - 1);
+      remainingCapByEnv.set(
+        chosenEnv.id,
+        (remainingCapByEnv.get(chosenEnv.id) ?? 0) - 1,
+      );
+      placements.push({
+        unitTemplateId: entry.unitTemplateId,
+        planetId: chosenEnv.planetId,
+        environId: chosenEnv.id,
+      });
+    }
+  }
+  return placements;
+}
+
 function runGalacticSingleSeed(
   campaign: CampaignPack,
   scenario: ScenarioDef,
@@ -1354,6 +1463,14 @@ function runGalacticSingleSeed(
     }
 
     if (state.stage === "setup" && state.setupStage === "setup_select_hq") {
+      if (state.hq.mode === "disabled") {
+        state = {
+          ...state,
+          setupStage: "setup_deploy_hegemony",
+          activeRole: "hegemony",
+        };
+        continue;
+      }
       const eligiblePlanets = Object.keys(state.planets)
         .sort(compareOrdinal)
         .filter((pid) => isPlanetHqEligible(state, pid));
@@ -1422,26 +1539,10 @@ function runGalacticSingleSeed(
         }
         case "galactic.setupDeploy": {
           const role = prompt.role;
-          const availableTemplates = Object.values(state.unitTemplates)
-            .filter((t) => t.role === role && (state.unitPool[t.id] ?? 0) > 0)
-            .sort((a, b) => compareOrdinal(a.id, b.id));
           const activeEnvirons = Object.values(state.environs)
             .filter((e) => !e.devastated && state.planets[e.planetId]?.politicalState === "active")
             .sort((a, b) => compareOrdinal(a.id, b.id));
-          const unitPlacements: {
-            readonly unitTemplateId: UnitTemplateId;
-            readonly planetId: PlanetId;
-            readonly environId: EnvironId;
-          }[] = [];
-          if (availableTemplates.length > 0 && activeEnvirons.length > 0) {
-            const tpl = availableTemplates[0]!;
-            const env = activeEnvirons[role === "hegemony" ? 0 : activeEnvirons.length - 1]!;
-            unitPlacements.push({
-              unitTemplateId: tpl.id,
-              planetId: env.planetId,
-              environId: env.id,
-            });
-          }
+          const unitPlacements = buildSetupDeployUnitPlacements(state, scenario, role);
           const roleOps = Object.values(state.operatives)
             .filter(
               (o) =>

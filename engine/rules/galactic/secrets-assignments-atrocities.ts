@@ -244,6 +244,7 @@ function collectSecretContextRequirements(
         break;
       case "detected_enemy_operative_present":
       case "friendly_prisoner_present":
+      case "enemy_prisoner_present":
         if (condition.scope === "environ") {
           requiresEnviron = true;
         }

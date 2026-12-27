@@ -32,6 +32,7 @@ import { executeEffects } from "../../engine/rules/effects/interpreter.js";
 import {
   advanceGalacticSubPhase,
   applyActiveGalacticEventsForPhase,
+  applyGalacticAction,
   buildGalacticPrompt,
   evaluateGalacticCondition,
   executeGalacticEventEffects,
@@ -44,6 +45,7 @@ import * as rulesQueries from "../../engine/rules/queries/index.js";
 import {
   buildEventOptionsForState,
   buildInitialGalacticStateFromCampaign,
+  buildSetupDeployUnitPlacements,
   runTierSmoke,
 } from "../../scripts/smoke-tiers.js";
 import {
@@ -1808,4 +1810,255 @@ test("Phase 2D regression: Star System entry points reject province and galactic
       (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_TIER",
     );
   }
+});
+
+// ============================================================================
+// 8. Codex PR #8 Review Round 4 Regressions
+// ============================================================================
+
+test("Phase 2D regression: smoke-tiers deploys authored starting military units and tracks unitPool", () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const hegUnits = base.units.filter((u) => u.role === "hegemony");
+  assert.ok(hegUnits.length >= 2);
+  const tpl1 = hegUnits[0]!.id;
+  const tpl2 = hegUnits[1]!.id;
+
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({ ...s, provinceId: "prov_alpha" })),
+    },
+    units: base.units.map((u) => ({
+      ...u,
+      availableTiers: ["star_system", "province", "galactic"],
+    })),
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_authored_units",
+        activeProvinceIds: ["prov_alpha"],
+        startingForces: {
+          hegemony: {
+            units: [
+              { unitTemplateId: tpl1, count: 2 },
+              { unitTemplateId: tpl2, count: 1 },
+            ],
+            operativeIds: [],
+            transportIds: [],
+          },
+          insurgent: {
+            units: [],
+            operativeIds: [],
+            transportIds: [],
+            possessionIds: [],
+          },
+        },
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "disabled" },
+      },
+    ],
+  };
+
+  const scenario = campaign.scenarios[0]!;
+  const initState = buildInitialGalacticStateFromCampaign(campaign, scenario, 1);
+  assert.equal(initState.setupStage, "setup_deploy_hegemony");
+  assert.equal(initState.activeRole, "hegemony");
+  assert.equal(initState.hq.mode, "disabled");
+
+  const hegPlacements = buildSetupDeployUnitPlacements(initState, scenario, "hegemony");
+  assert.deepEqual(
+    hegPlacements.map((p) => p.unitTemplateId),
+    [tpl1, tpl1, tpl2],
+  );
+  const insPlacements = buildSetupDeployUnitPlacements(initState, scenario, "insurgent");
+  assert.deepEqual(insPlacements, []);
+
+  const beforePool1 = initState.unitPool[tpl1]!;
+  const beforePool2 = initState.unitPool[tpl2]!;
+  const afterHeg = applyGalacticAction(initState, {
+    kind: "galactic.setupDeploy",
+    role: "hegemony",
+    unitPlacements: hegPlacements,
+    operativePlacements: [],
+  }).state;
+  const afterIns = applyGalacticAction(afterHeg, {
+    kind: "galactic.setupDeploy",
+    role: "insurgent",
+    unitPlacements: insPlacements,
+    operativePlacements: [],
+  }).state;
+
+  const deployedUnits = Object.values(afterIns.units).filter((u) => u.status === "on_map");
+  assert.equal(deployedUnits.length, 3);
+  assert.equal(deployedUnits.filter((u) => u.role === "hegemony").length, 3);
+  assert.equal(deployedUnits.filter((u) => u.role === "insurgent").length, 0);
+  assert.equal(afterIns.unitPool[tpl1], beforePool1 - 2);
+  assert.equal(afterIns.unitPool[tpl2], beforePool2 - 1);
+});
+
+test("Phase 2D regression: enemy_prisoner_present (environ scope) requires discovery context on Planetary Secrets", () => {
+  const base = createSyntheticGalacticState([]);
+  const secretDef = {
+    id: "sec_prisoner_check",
+    name: "Detention Ledger",
+    secretType: "archive_intel" as const,
+    revealTiming: "insurgent_opposing_search_start" as const,
+    privateToDiscoverer: false,
+    removableByArchive: false,
+    oneShot: true,
+    rebellionResourceExempt: false,
+    effects: [
+      {
+        kind: "conditional" as const,
+        when: { kind: "enemy_prisoner_present" as const, scope: "environ" as const },
+        then: [
+          {
+            kind: "adjust_resource" as const,
+            target: "insurgent" as const,
+            currency: "resources" as const,
+            delta: -1,
+          },
+        ],
+      },
+    ],
+  };
+
+  const state: GalacticState = {
+    ...base,
+    stage: "pt1_insurgent",
+    subPhase: "opposing_search_start",
+    activeRole: "insurgent",
+    resources: { hegemony: 10, insurgent: 20 },
+    planets: {
+      ...base.planets,
+      planet_01: { ...base.planets["planet_01"]!, environIds: ["env_01", "env_02"] },
+    },
+    environs: {
+      ...base.environs,
+      env_02: {
+        id: "env_02",
+        planetId: "planet_01",
+        environType: "wild",
+        size: 3,
+        isHqEligible: false,
+        devastated: false,
+        suppressed: false,
+      },
+    },
+    operatives: {
+      ...base.operatives,
+      op_ins_2: {
+        ...base.operatives["op_ins_active"]!,
+        id: "op_ins_2",
+        environId: "env_02",
+      },
+      op_heg_prisoner: {
+        ...base.operatives["op_heg_active"]!,
+        id: "op_heg_prisoner",
+        lane: "prisoner",
+        environId: "env_01",
+      },
+    },
+    planetarySecretCatalog: { [secretDef.id]: secretDef },
+    planetarySecrets: {
+      planet_01: {
+        planetId: "planet_01",
+        secretId: secretDef.id,
+        secretType: secretDef.secretType,
+        revealed: false,
+        inspectedByRoles: [],
+        permanentlyRemoved: false,
+        removableByArchive: false,
+        rebellionResourceExempt: false,
+        oneShot: true,
+        consumed: false,
+      },
+    },
+  };
+
+  // Ambiguous reveal without environId or discovererOperativeId must be rejected before consumption
+  const missingCtx = validateGalacticAction(state, {
+    kind: "galactic.revealSecret",
+    planetId: "planet_01",
+  });
+  assert.equal(missingCtx.valid, false);
+  assert.match(missingCtx.reason, /environId or discovererOperativeId/i);
+  assert.equal(state.planetarySecrets["planet_01"]!.consumed, false);
+  assert.equal(state.resources.insurgent, 20);
+
+  // Supplying env_01 succeeds, applies the penalty, and consumes the secret
+  const resolved = applyGalacticAction(state, {
+    kind: "galactic.revealSecret",
+    planetId: "planet_01",
+    environId: "env_01",
+  }).state;
+  assert.equal(resolved.resources.insurgent, 19);
+  assert.equal(resolved.planetarySecrets["planet_01"]!.consumed, true);
+});
+
+test("Phase 2D regression: smoke-tiers preserves hqMode disabled without eligible HQ sites", async () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const disabledHqCampaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({
+        ...s,
+        provinceId: "prov_alpha",
+        hqForbidden: true,
+      })),
+    },
+    units: base.units.map((u) => ({
+      ...u,
+      availableTiers: ["star_system", "province", "galactic"],
+    })),
+    planetarySecrets: [],
+    strategicAssignments: [],
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_disabled_hq",
+        turnLimit: 3,
+        activeProvinceIds: ["prov_alpha"],
+        activeStrategicAssignmentIds: [],
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "disabled" },
+      },
+    ],
+  };
+
+  const init = buildInitialGalacticStateFromCampaign(
+    disabledHqCampaign,
+    disabledHqCampaign.scenarios[0]!,
+    1,
+  );
+  assert.equal(init.hq.mode, "disabled");
+  assert.equal(init.setupStage, "setup_deploy_hegemony");
+
+  const smoke = await runTierSmoke(disabledHqCampaign, "scn_disabled_hq", { seeds: 5 });
+  assert.equal(smoke.faults, 0, smoke.errors.join("\n"));
+  assert.equal(smoke.infiniteLoops, 0);
+  assert.equal(smoke.invariantViolations, 0);
+  assert.equal(smoke.replayParityPercent, 100);
 });
