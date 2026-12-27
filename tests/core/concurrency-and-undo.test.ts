@@ -122,8 +122,8 @@ test("Gate C: simultaneous barrier accepts commitments in either order without p
     });
 
     const firstView = await firstClient.getView();
-    const firstPromptId = order[0] === "insurgent" ? "p_loss_ins" : "p_loss_heg";
-    const secondPromptId = order[1] === "insurgent" ? "p_loss_ins" : "p_loss_heg";
+    const firstPromptId = firstView.observed.visiblePrompts![0]!.promptId;
+    const secondPromptId = secondBefore.observed.visiblePrompts![0]!.promptId;
 
     // Wrong role rejected
     const wrongRole = await firstClient.submit({
@@ -257,12 +257,13 @@ test("Gate C: safe local undo restores gameplay state with monotonic revisions/s
   });
 
   const v0 = await ins.getView();
+  const initialToken = v0.observed.visiblePrompts![0]!.promptId;
   assert.equal((await ins.getUndoStatus()).available, false);
 
   // Submit allowlisted reversible action (`ops.reorganize`)
   const submitRes = await ins.submit({
     expectedView: v0.view,
-    promptId: "p_initial",
+    promptId: initialToken,
     action: { kind: "ops.reorganize", payload: {} },
   });
   assert.equal(submitRes.ok, true);
@@ -283,14 +284,18 @@ test("Gate C: safe local undo restores gameplay state with monotonic revisions/s
   const v2 = await ins.getView();
   assert.equal(v2.view.revision, 2);
 
-  // Fresh promptId reissued (must NOT equal stale "p_initial")
+  // Fresh promptId reissued (must NOT equal stale initial token or raw internal "p_initial")
   const freshPromptId = v2.observed.visiblePrompts?.[0]?.promptId;
-  assert.ok(freshPromptId !== undefined && freshPromptId !== "p_initial");
+  assert.ok(
+    freshPromptId !== undefined &&
+      freshPromptId !== initialToken &&
+      freshPromptId !== "p_initial",
+  );
 
   // Stale pre-undo promptId rejected even with current viewRevision
   const stalePromptAttempt = await ins.submit({
     expectedView: v2.view,
-    promptId: "p_initial",
+    promptId: initialToken,
     action: { kind: "ops.reorganize", payload: {} },
   });
   assert.equal(stalePromptAttempt.ok, false);
@@ -374,9 +379,10 @@ test("Gate C: undo barriers immediately invalidate on RNG draw, card access, irr
 
   const soloHost = new LocalGameHost(initial, { kernel, sessionMode: "solo", humanRole: "insurgent" });
   const ins = soloHost.createSeatClient("insurgent");
+  const rngView = await ins.getView();
   await ins.submit({
-    expectedView: (await ins.getView()).view,
-    promptId: "p_0",
+    expectedView: rngView.view,
+    promptId: rngView.observed.visiblePrompts![0]!.promptId,
     action: { kind: "ops.reorganize", payload: {} },
   });
   const statusAfterRng = await ins.getUndoStatus();

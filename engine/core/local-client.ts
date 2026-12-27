@@ -19,36 +19,40 @@ import type { LocalGameHost } from "./host.js";
  * host saves, authoritative revisions, or raw GameState.
  */
 export class LocalSeatClient<R extends Role> implements SeatClient<R> {
-  readonly role: R;
+  readonly #role: R;
   readonly #host: LocalGameHost;
 
   constructor(host: LocalGameHost, role: R) {
     this.#host = host;
-    this.role = role;
+    this.#role = role;
+  }
+
+  get role(): R {
+    return this.#role;
   }
 
   async getView(): Promise<RoleView<R>> {
-    return this.#host.getRoleView(this.role);
+    return this.#host.getRoleView(this.#role);
   }
 
   async submit(cmd: DecisionSubmission<R>): Promise<SeatResult<R>> {
-    return this.#host.submitDecision(this.role, cmd);
+    return this.#host.submitDecision(this.#role, cmd);
   }
 
   async getEvents(afterSeq: number): Promise<readonly EventLogEntry[]> {
-    return this.#host.getEventsForRole(this.role, afterSeq);
+    return this.#host.getEventsForRole(this.#role, afterSeq);
   }
 
   async getUndoStatus(): Promise<UndoStatus> {
-    return this.#host.getUndoStatusForRole(this.role);
+    return this.#host.getUndoStatusForRole(this.#role);
   }
 
   async undo(expected: ViewVersion<R>): Promise<SeatResult<R>> {
-    return this.#host.undoForRole(this.role, expected);
+    return this.#host.undoForRole(this.#role, expected);
   }
 
   subscribe(listener: (update: ViewUpdate<R>) => void): () => void {
-    return this.#host.subscribeRole(this.role, listener);
+    return this.#host.subscribeRole(this.#role, listener);
   }
 }
 

@@ -82,8 +82,10 @@ function mergePossessionsFiles(
   const possessions: unknown[] = [];
   const transports: unknown[] = [];
   const errors: string[] = [];
+  const allowedPossessionKeys = new Set(["possessions", "transports"]);
 
   for (const file of discovered.files) {
+    const relFile = path.relative(rootDir, file).replaceAll("\\", "/");
     const parsed = readJsonFileSafe(file);
     if (!parsed.ok) {
       errors.push(parsed.error);
@@ -91,10 +93,33 @@ function mergePossessionsFiles(
     }
     const obj = parsed.data;
     if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
-      errors.push(`${path.relative(rootDir, file).replaceAll("\\", "/")}: expected JSON object.`);
+      errors.push(`${relFile}: expected JSON object.`);
       continue;
     }
     const rec = obj as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length === 0) {
+      errors.push(`${relFile}: possessions fragment must define "possessions" and/or "transports".`);
+      continue;
+    }
+    let fragmentValid = true;
+    for (const key of keys) {
+      if (!allowedPossessionKeys.has(key)) {
+        errors.push(`${relFile}: unexpected top-level property "${key}" in possessions fragment.`);
+        fragmentValid = false;
+      }
+    }
+    if (rec["possessions"] !== undefined && !Array.isArray(rec["possessions"])) {
+      errors.push(`${relFile}: property "possessions" must be an array.`);
+      fragmentValid = false;
+    }
+    if (rec["transports"] !== undefined && !Array.isArray(rec["transports"])) {
+      errors.push(`${relFile}: property "transports" must be an array.`);
+      fragmentValid = false;
+    }
+    if (!fragmentValid) {
+      continue;
+    }
     if (Array.isArray(rec["possessions"])) {
       possessions.push(...(rec["possessions"] as unknown[]));
     }
@@ -130,9 +155,12 @@ function loadGalaxyFiles(
   const speciesProfiles: unknown[] = [];
   const creatures: unknown[] = [];
   let sentryFallbacks: unknown = undefined;
+  let sentryFallbacksSource: string | null = null;
   const errors: string[] = [];
+  const allowedGalaxyKeys = new Set(["systems", "speciesProfiles", "creatures", "sentryFallbacks"]);
 
   for (const file of discovered.files) {
+    const relFile = path.relative(rootDir, file).replaceAll("\\", "/");
     const parsed = readJsonFileSafe(file);
     if (!parsed.ok) {
       errors.push(parsed.error);
@@ -140,10 +168,43 @@ function loadGalaxyFiles(
     }
     const obj = parsed.data;
     if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
-      errors.push(`${path.relative(rootDir, file).replaceAll("\\", "/")}: expected JSON object.`);
+      errors.push(`${relFile}: expected JSON object.`);
       continue;
     }
     const rec = obj as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length === 0) {
+      errors.push(`${relFile}: galaxy fragment must define at least one valid galaxy property.`);
+      continue;
+    }
+    let fragmentValid = true;
+    for (const key of keys) {
+      if (!allowedGalaxyKeys.has(key)) {
+        errors.push(`${relFile}: unexpected top-level property "${key}" in galaxy fragment.`);
+        fragmentValid = false;
+      }
+    }
+    for (const arrKey of ["systems", "speciesProfiles", "creatures"] as const) {
+      if (rec[arrKey] !== undefined && !Array.isArray(rec[arrKey])) {
+        errors.push(`${relFile}: property "${arrKey}" must be an array.`);
+        fragmentValid = false;
+      }
+    }
+    if (rec["sentryFallbacks"] !== undefined) {
+      const sf = rec["sentryFallbacks"];
+      if (sf === null || typeof sf !== "object" || Array.isArray(sf)) {
+        errors.push(`${relFile}: property "sentryFallbacks" must be an object.`);
+        fragmentValid = false;
+      } else if (sentryFallbacksSource !== null) {
+        errors.push(
+          `${relFile}: conflicting duplicate singleton "sentryFallbacks" (already defined in "${sentryFallbacksSource}").`,
+        );
+        fragmentValid = false;
+      }
+    }
+    if (!fragmentValid) {
+      continue;
+    }
     if (Array.isArray(rec["systems"])) {
       systems.push(...(rec["systems"] as unknown[]));
     }
@@ -155,6 +216,7 @@ function loadGalaxyFiles(
     }
     if (rec["sentryFallbacks"] !== undefined) {
       sentryFallbacks = rec["sentryFallbacks"];
+      sentryFallbacksSource = relFile;
     }
   }
 

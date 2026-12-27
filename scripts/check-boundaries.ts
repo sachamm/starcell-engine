@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { builtinModules } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
@@ -10,29 +11,16 @@ export interface BoundaryViolation {
   readonly reason: string;
 }
 
-const NODE_BUILTINS = new Set([
-  "assert",
-  "buffer",
-  "child_process",
-  "crypto",
-  "events",
-  "fs",
-  "http",
-  "https",
-  "net",
-  "os",
-  "path",
-  "process",
-  "readline",
-  "stream",
-  "timers",
-  "url",
-  "util",
-  "worker_threads",
-  "zlib",
-]);
+const NODE_BUILTINS = new Set<string>(
+  builtinModules.map((mod) => (mod.startsWith("node:") ? mod.slice(5) : mod)),
+);
 
 const UI_RUNTIME_PACKAGES = new Set(["preact", "@preact/signals", "vite"]);
+
+export interface ExtractedSpecifiers {
+  readonly specifiers: readonly string[];
+  readonly unresolvedDynamicImports: readonly string[];
+}
 
 function normalizeRel(rootDir: string, absPath: string): string {
   return path.relative(rootDir, absPath).replaceAll("\\", "/");
@@ -58,34 +46,116 @@ function collectSourceFiles(dirPath: string): string[] {
   return out;
 }
 
-export function extractModuleSpecifiers(filePath: string, content: string): string[] {
+export function extractModuleSpecifiersDetailed(
+  filePath: string,
+  content: string,
+): ExtractedSpecifiers {
   const kind = filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.ES2023, true, kind);
   const specifiers: string[] = [];
+  const unresolvedDynamicImports: string[] = [];
 
   function visit(node: ts.Node): void {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      specifiers.push(node.moduleSpecifier.text);
-    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-      specifiers.push(node.moduleSpecifier.text);
+    if (ts.isImportDeclaration(node)) {
+      if (ts.isStringLiteral(node.moduleSpecifier) || ts.isNoSubstitutionTemplateLiteral(node.moduleSpecifier)) {
+        specifiers.push(node.moduleSpecifier.text);
+      }
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      if (ts.isStringLiteral(node.moduleSpecifier) || ts.isNoSubstitutionTemplateLiteral(node.moduleSpecifier)) {
+        specifiers.push(node.moduleSpecifier.text);
+      }
     } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
       const arg = node.arguments[0];
-      if (arg && ts.isStringLiteral(arg)) {
+      if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
         specifiers.push(arg.text);
+      } else {
+        unresolvedDynamicImports.push(arg ? arg.getText(sf) : "<empty>");
       }
-    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
-      specifiers.push(node.argument.literal.text);
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+      if (ts.isStringLiteral(node.argument.literal) || ts.isNoSubstitutionTemplateLiteral(node.argument.literal)) {
+        specifiers.push(node.argument.literal.text);
+      }
     }
     ts.forEachChild(node, visit);
   }
 
   visit(sf);
-  return specifiers;
+  return { specifiers, unresolvedDynamicImports };
 }
 
-function resolveLocalImport(rootDir: string, fromFileRel: string, specifier: string): string | null {
-  if (!specifier.startsWith(".")) {
+export function extractModuleSpecifiers(filePath: string, content: string): string[] {
+  return [...extractModuleSpecifiersDetailed(filePath, content).specifiers];
+}
+
+interface PackageSelfExports {
+  readonly packageName: string;
+  readonly subpathToSourceRel: ReadonlyMap<string, string>;
+}
+
+function loadPackageSelfExports(rootDir: string): PackageSelfExports | null {
+  const pkgPath = path.resolve(rootDir, "package.json");
+  if (!existsSync(pkgPath)) {
     return null;
+  }
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+      readonly name?: unknown;
+      readonly exports?: unknown;
+    };
+    if (typeof pkg.name !== "string" || pkg.name.length === 0) {
+      return null;
+    }
+    const subpathToSourceRel = new Map<string, string>();
+    if (pkg.exports !== null && typeof pkg.exports === "object" && !Array.isArray(pkg.exports)) {
+      for (const [subpath, target] of Object.entries(pkg.exports as Record<string, unknown>)) {
+        let importTarget: string | undefined;
+        if (typeof target === "string") {
+          importTarget = target;
+        } else if (target !== null && typeof target === "object" && !Array.isArray(target)) {
+          const rec = target as Record<string, unknown>;
+          if (typeof rec["import"] === "string") {
+            importTarget = rec["import"];
+          } else if (typeof rec["default"] === "string") {
+            importTarget = rec["default"];
+          }
+        }
+        if (importTarget === undefined) {
+          continue;
+        }
+        const normalizedTarget = importTarget
+          .replace(/^\.\//, "")
+          .replace(/^dist\//, "")
+          .replace(/\.(js|mjs|cjs)$/, ".ts");
+        const fullSpec = subpath === "." ? pkg.name : `${pkg.name}/${subpath.replace(/^\.\//, "")}`;
+        subpathToSourceRel.set(fullSpec, normalizedTarget);
+      }
+    }
+    return { packageName: pkg.name, subpathToSourceRel };
+  } catch {
+    return null;
+  }
+}
+
+function resolveImportTarget(
+  rootDir: string,
+  fromFileRel: string,
+  specifier: string,
+  selfExports: PackageSelfExports | null,
+): { readonly resolved: string | null; readonly unresolvedSelfRef?: boolean } {
+  if (selfExports !== null) {
+    if (
+      specifier === selfExports.packageName ||
+      specifier.startsWith(`${selfExports.packageName}/`)
+    ) {
+      const mapped = selfExports.subpathToSourceRel.get(specifier);
+      if (mapped !== undefined) {
+        return { resolved: mapped };
+      }
+      return { resolved: null, unresolvedSelfRef: true };
+    }
+  }
+  if (!specifier.startsWith(".")) {
+    return { resolved: null };
   }
   const fromDir = path.dirname(path.resolve(rootDir, fromFileRel));
   const rawTarget = path.resolve(fromDir, specifier);
@@ -99,14 +169,17 @@ function resolveLocalImport(rootDir: string, fromFileRel: string, specifier: str
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate) && lstatSync(candidate).isFile()) {
-      return normalizeRel(rootDir, candidate);
+      return { resolved: normalizeRel(rootDir, candidate) };
     }
   }
-  return normalizeRel(rootDir, stripped);
+  return { resolved: normalizeRel(rootDir, stripped) };
 }
 
 function isNodeSpecifier(specifier: string): boolean {
   if (specifier.startsWith("node:")) {
+    return true;
+  }
+  if (NODE_BUILTINS.has(specifier)) {
     return true;
   }
   const base = specifier.split("/")[0] ?? specifier;
@@ -192,26 +265,63 @@ function isForbiddenForUi(fromRel: string, targetRel: string): string | null {
 export function checkBoundaries(rootDir: string): BoundaryViolation[] {
   const engineDir = path.resolve(rootDir, "engine");
   const files = collectSourceFiles(engineDir);
-  const directImports = new Map<string, { readonly specifier: string; readonly resolved: string | null }[]>();
+  const selfExports = loadPackageSelfExports(rootDir);
+  const directImports = new Map<
+    string,
+    { readonly specifier: string; readonly resolved: string | null; readonly unresolvedSelfRef?: boolean }[]
+  >();
+  const dynamicImportsByFile = new Map<string, readonly string[]>();
 
   for (const absFile of files) {
     const rel = normalizeRel(rootDir, absFile);
     const content = readFileSync(absFile, "utf8");
-    const specs = extractModuleSpecifiers(absFile, content);
+    const { specifiers, unresolvedDynamicImports } = extractModuleSpecifiersDetailed(absFile, content);
     directImports.set(
       rel,
-      specs.map((specifier) => ({
-        specifier,
-        resolved: resolveLocalImport(rootDir, rel, specifier),
-      })),
+      specifiers.map((specifier) => {
+        const res = resolveImportTarget(rootDir, rel, specifier, selfExports);
+        return {
+          specifier,
+          resolved: res.resolved,
+          ...(res.unresolvedSelfRef === true ? { unresolvedSelfRef: true } : {}),
+        };
+      }),
     );
+    if (unresolvedDynamicImports.length > 0) {
+      dynamicImportsByFile.set(rel, unresolvedDynamicImports);
+    }
   }
 
   const violations: BoundaryViolation[] = [];
 
   for (const [startRel, edges] of directImports.entries()) {
-    // 1. Direct external package checks
+    // 0. Reject unresolved dynamic import(...) in isolated UI and simulation modules
+    const unresolvedDynamics = dynamicImportsByFile.get(startRel);
+    if (
+      unresolvedDynamics !== undefined &&
+      ((startRel.startsWith("engine/ui/") && startRel !== "engine/ui/app/main.tsx") ||
+        isSimIsolatedFile(startRel))
+    ) {
+      for (const expr of unresolvedDynamics) {
+        violations.push({
+          file: startRel,
+          specifier: `import(${expr})`,
+          target: expr,
+          reason: "Isolated UI/simulation modules must not use unresolved dynamic import(...).",
+        });
+      }
+    }
+
+    // 1. Direct external package checks & unresolved self-references
     for (const edge of edges) {
+      if (edge.unresolvedSelfRef === true) {
+        violations.push({
+          file: startRel,
+          specifier: edge.specifier,
+          target: edge.specifier,
+          reason: `Unresolved package self-reference "${edge.specifier}" is not an approved subpath export.`,
+        });
+      }
       if (isSimIsolatedFile(startRel)) {
         if (isNodeSpecifier(edge.specifier)) {
           violations.push({

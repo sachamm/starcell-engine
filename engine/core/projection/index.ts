@@ -1,32 +1,41 @@
 import type { UnitTemplateDef } from "../campaign.js";
 import { canonicalStringify, deepCloneJson } from "../canonical.js";
 import type { RulesetConfig } from "../config.js";
-import type { Role, UnitTemplateId } from "../ids.js";
+import type { PromptId, Role, UnitTemplateId } from "../ids.js";
 import type { GameState } from "../state.js";
 import type { UndoStatus } from "../undo.js";
-import { computeActualController, projectPlanets } from "./board.js";
+import {
+  computeActualController,
+  evaluatePlanetActualController,
+  projectPlanets,
+} from "./board.js";
 import { projectDeckSummary } from "./deck.js";
 import {
   countVisibleEventsForRole,
   materializeBeatsForRole,
   projectEventsForRole,
   recordLastKnownSnapshot,
+  type EventProjectionOptions,
 } from "./events.js";
 import {
+  collectConcealedEnemyUnitIds,
   expireRevealGrants,
   hasActiveRevealGrant,
+  isUnitVisibleToViewer,
   projectEnvironMilitary,
+  type ExpireRevealGrantsOptions,
   type RevealExpiryTrigger,
 } from "./military.js";
 import { projectEnvironMissionGroups } from "./missions.js";
 import { projectEnvironOperatives } from "./operatives.js";
-import { projectPrompts } from "./prompts.js";
-import type { ObservedState } from "./types.js";
+import { projectPromptContext, projectPrompts, type PromptProjectionOptions } from "./prompts.js";
+import type { ObservedState, ObservedTerminalOutcome } from "./types.js";
 
 export interface ProjectionOptions {
   readonly ruleset?: RulesetConfig;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
   readonly barrierCommittedRoles?: ReadonlySet<Role>;
+  readonly seatPromptToken?: PromptId;
   readonly undoStatus?: UndoStatus;
 }
 
@@ -45,11 +54,15 @@ export function projectStateForSide(
   options: ProjectionOptions = {},
 ): ObservedState {
   const canSeeSecretBase = viewerRole === "insurgent" || state.secretBase.revealed;
-  const { pendingDecisions, visiblePrompts } = projectPrompts(
-    state,
-    viewerRole,
-    options.barrierCommittedRoles,
-  );
+  const promptOpts: PromptProjectionOptions = {
+    ...(options.barrierCommittedRoles !== undefined
+      ? { barrierCommittedRoles: options.barrierCommittedRoles }
+      : {}),
+    ...(options.seatPromptToken !== undefined
+      ? { seatPromptToken: options.seatPromptToken }
+      : {}),
+  };
+  const { pendingDecisions, visiblePrompts } = projectPrompts(state, viewerRole, promptOpts);
 
   const isPhase1 =
     state.board !== undefined ||
@@ -82,6 +95,7 @@ export function projectStateForSide(
   const planets =
     state.board !== undefined
       ? projectPlanets(state.board, viewerRole, {
+          ...(options.ruleset !== undefined ? { ruleset: options.ruleset } : {}),
           ...(options.unitTemplatesById !== undefined
             ? { unitTemplatesById: options.unitTemplatesById }
             : {}),
@@ -112,6 +126,18 @@ export function projectStateForSide(
   const deckSummary =
     state.actionDeck !== undefined ? projectDeckSummary(state.actionDeck) : undefined;
 
+  const terminalOutcome: ObservedTerminalOutcome | undefined =
+    state.board?.outcome !== null && state.board?.outcome !== undefined
+      ? {
+          winner: state.board.outcome.winner,
+          reason: state.board.outcome.reason,
+          finalVp: {
+            insurgent: state.board.outcome.insurgentVp,
+            hegemony: -state.board.outcome.insurgentVp,
+          },
+        }
+      : undefined;
+
   return {
     viewerRole,
     campaignId: state.campaignId,
@@ -132,6 +158,7 @@ export function projectStateForSide(
     lastKnown,
     ...(options.undoStatus !== undefined ? { undoStatus: { ...options.undoStatus } } : {}),
     eventCursor,
+    ...(terminalOutcome !== undefined ? { terminalOutcome } : {}),
   };
 }
 
@@ -146,10 +173,13 @@ export function computeCanonicalViewSignature(observed: ObservedState): string {
 }
 
 export {
+  collectConcealedEnemyUnitIds,
   computeActualController,
   countVisibleEventsForRole,
+  evaluatePlanetActualController,
   expireRevealGrants,
   hasActiveRevealGrant,
+  isUnitVisibleToViewer,
   materializeBeatsForRole,
   projectDeckSummary,
   projectEnvironMilitary,
@@ -157,8 +187,12 @@ export {
   projectEnvironOperatives,
   projectEventsForRole,
   projectPlanets,
+  projectPromptContext,
   projectPrompts,
   recordLastKnownSnapshot,
+  type EventProjectionOptions,
+  type ExpireRevealGrantsOptions,
+  type PromptProjectionOptions,
   type RevealExpiryTrigger,
 };
 export * from "./types.js";

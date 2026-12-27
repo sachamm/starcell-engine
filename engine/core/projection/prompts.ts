@@ -1,11 +1,179 @@
 import { deepCloneJson } from "../canonical.js";
-import type { DecisionWindow, PendingDecision, VisiblePrompt } from "../decisions.js";
-import type { Role } from "../ids.js";
+import type { DecisionKind, DecisionWindow, PendingDecision, VisiblePrompt } from "../decisions.js";
+import type { PromptId, Role } from "../ids.js";
 import type { GameState } from "../state.js";
 
 export interface ProjectedPrompts {
   readonly pendingDecisions: PendingDecision[];
   readonly visiblePrompts: VisiblePrompt[];
+}
+
+export interface PromptProjectionOptions {
+  readonly barrierCommittedRoles?: ReadonlySet<Role>;
+  readonly seatPromptToken?: PromptId;
+}
+
+const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string>>> = {
+  "setup.placeForces": new Set(["scenarioId", "planetId", "environId", "remainingUnits", "phase"]),
+  "setup.assignPossessions": new Set(["possessionIds", "operativeIds"]),
+  "turn.heal": new Set(["environId", "eligibleHealerIds", "woundedOperativeIds"]),
+  "ops.begin_movement": new Set([
+    "planetId",
+    "environId",
+    "eligiblePdbPlanetIds",
+    "queuedReinforcementCount",
+    "turn",
+  ]),
+  "ops.prisoners": new Set(["environId", "prisonerIds"]),
+  "ops.move": new Set(["environId", "planetId", "originEnvironId", "destinationEnvironId", "turn", "fromSpace"]),
+  "ops.reorganize": new Set(["environId", "planetId", "step"]),
+  "stack.overflow": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
+  "loss.allocateTransit": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
+  "loss.allocate": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
+  "reaction.move": new Set(["remainingDestinations", "usedMoverIds", "planetId", "environId"]),
+  "base.detect": new Set(["planetId", "environId", "leg", "baseLevel", "transportId", "pilotId"]),
+  "base.fire": new Set(["planetId", "destinationEnvironId", "environId", "cohortCount"]),
+  "combat.order": new Set(["eligibleEnvironIds", "remainingEnvironIds", "planetId"]),
+  "combat.declare": new Set(["environId", "planetId", "isRebellionCombat"]),
+  "combat.nameLeader": new Set(["environId", "planetId", "side"]),
+  "search.declare": new Set(["environId", "planetId", "remainingSearchTypes", "targetGroupId"]),
+  "search.respond": new Set(["environId", "planetId", "searchType", "targetGroupId"]),
+  "opcombat.engage": new Set(["environId", "planetId", "passAllowed", "allowedModes", "source", "round"]),
+  "opcombat.posture": new Set(["environId", "planetId", "breakOffPolicy", "round", "source"]),
+  "opcombat.allocateWounds": new Set(["environId", "planetId", "woundsToAllocate", "eligibleOperativeIds", "round"]),
+  "opcombat.resolveDisabled": new Set(["environId", "planetId", "disabledOperativeIds", "round"]),
+  "item.respond": new Set([
+    "environId",
+    "planetId",
+    "trigger",
+    "possessionId",
+    "modeId",
+    "eligiblePossessionIds",
+    "eventTags",
+    "contextTag",
+  ]),
+  "custody.assignGuard": new Set(["environId", "planetId", "prisonerId", "eligibleGuardIds"]),
+  "custody.reassignTransport": new Set(["environId", "planetId", "transportId", "eligibleOwnerIds"]),
+  "missions.rearrange": new Set(["environId", "planetId"]),
+  "missions.assign": new Set(["environId", "planetId", "eligibleEnvironIds"]),
+  "reward.assign": new Set(["environId", "planetId", "rewardKind", "possessionId", "transportId", "eligibleOperativeIds"]),
+  "camp.sweep": new Set(["environId", "planetId", "threshold"]),
+  "event.chooseForce": new Set(["environId", "planetId", "groupId", "options", "cardId"]),
+  "event.chooseOption": new Set(["environId", "planetId", "groupId", "options", "cardId"]),
+  "missions.chooseEnviron": new Set(["eligibleEnvironIds", "remainingEnvironIds", "planetId"]),
+  "missions.drawOrStop": new Set(["environId", "planetId", "groupId", "canStopEarly", "drawCount", "drawLimit"]),
+  "missions.bankOrContinue": new Set(["environId", "planetId", "groupId", "missionCode", "accumulatedLetters", "maxLetters"]),
+  "missions.bonusOrder": new Set(["environId", "planetId", "groupIds"]),
+  "missions.chooseTarget": new Set(["environId", "planetId", "groupId", "missionCode", "eligibleTargetIds"]),
+  "rebellion.purchase": new Set(["environId", "planetId", "availableFp", "remainingPlacementEnvironIds"]),
+  "rebellion.attack": new Set(["planetId", "eligibleCombatEnvironIds", "environId"]),
+  "turn.replaceTransport": new Set(["eligibleOperativeIds", "planetId", "environId"]),
+};
+
+const ALLOWED_OPTION_ITEM_KEYS = new Set([
+  "id",
+  "label",
+  "enabled",
+  "disabledReason",
+  "description",
+]);
+
+function isForbiddenNestedPromptKey(key: string): boolean {
+  return (
+    key === "frameId" ||
+    key === "barrierId" ||
+    key === "transactionId" ||
+    key === "authoritativeRevision" ||
+    key.startsWith("internal") ||
+    key.startsWith("private") ||
+    key.startsWith("hidden") ||
+    key.startsWith("secret")
+  );
+}
+
+function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unknown {
+  if (depth > 4) {
+    return undefined;
+  }
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (Array.isArray(value)) {
+    if (key === "options") {
+      const out: unknown[] = [];
+      for (const item of value) {
+        if (typeof item === "string") {
+          out.push(item);
+        } else if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+          const cleanOpt: Record<string, unknown> = {};
+          for (const [optKey, optVal] of Object.entries(item as Record<string, unknown>)) {
+            if (!ALLOWED_OPTION_ITEM_KEYS.has(optKey)) {
+              continue;
+            }
+            if (optKey === "enabled" && typeof optVal === "boolean") {
+              cleanOpt[optKey] = optVal;
+            } else if (optKey !== "enabled" && typeof optVal === "string") {
+              cleanOpt[optKey] = optVal;
+            }
+          }
+          if (Object.keys(cleanOpt).length > 0) {
+            out.push(cleanOpt);
+          }
+        }
+      }
+      return out;
+    }
+    const out: unknown[] = [];
+    for (const item of value) {
+      const sanitized = sanitizePromptContextValue(key, item, depth + 1);
+      if (sanitized !== undefined) {
+        out.push(sanitized);
+      }
+    }
+    return out;
+  }
+  if (typeof value === "object") {
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (isForbiddenNestedPromptKey(k) || v === undefined) {
+        continue;
+      }
+      const sanitized = sanitizePromptContextValue(k, v, depth + 1);
+      if (sanitized !== undefined) {
+        clean[k] = sanitized;
+      }
+    }
+    return clean;
+  }
+  return undefined;
+}
+
+/**
+ * Projects prompt context strictly through the explicit per-kind allowlist contract,
+ * stripping internal frame IDs, barrier IDs, and unauthorized top-level or nested fields.
+ */
+export function projectPromptContext(
+  kind: DecisionKind,
+  rawContext: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  const allowedKeys = PROMPT_CONTEXT_ALLOWLIST[kind];
+  const projected: Record<string, unknown> = {};
+  if (allowedKeys === undefined) {
+    return projected;
+  }
+  for (const [key, value] of Object.entries(rawContext)) {
+    if (!allowedKeys.has(key) || value === undefined) {
+      continue;
+    }
+    const sanitized = sanitizePromptContextValue(key, value, 0);
+    if (sanitized !== undefined) {
+      projected[key] = deepCloneJson(sanitized);
+    }
+  }
+  return projected;
 }
 
 /**
@@ -18,31 +186,44 @@ export interface ProjectedPrompts {
  *   opponent has committed yet.
  * - Consequently, a seat committing first NEVER alters the peer seat's `promptId`,
  *   `visiblePrompts`, `pendingDecisions`, or `ObservedState`.
+ * - When `seatPromptToken` is supplied by the host, emits the seat-local opaque token
+ *   rather than global internal `prompt_N` identifiers.
  */
 export function projectPrompts(
   state: GameState,
   viewerRole: Role,
-  barrierCommittedRoles?: ReadonlySet<Role>,
+  barrierCommittedRolesOrOptions?: ReadonlySet<Role> | PromptProjectionOptions,
 ): ProjectedPrompts {
+  const options: PromptProjectionOptions =
+    barrierCommittedRolesOrOptions === undefined
+      ? {}
+      : "has" in barrierCommittedRolesOrOptions
+        ? { barrierCommittedRoles: barrierCommittedRolesOrOptions }
+        : barrierCommittedRolesOrOptions;
+  const barrierCommittedRoles = options.barrierCommittedRoles;
+  const seatPromptToken = options.seatPromptToken;
+
   const window: DecisionWindow | null | undefined = state.activeDecisionWindow;
 
   if (window !== undefined && window !== null) {
     if (window.mode === "single") {
       if (window.prompt.role === viewerRole) {
+        const exposedPromptId = seatPromptToken ?? window.prompt.promptId;
+        const projectedContext = projectPromptContext(window.prompt.kind, window.prompt.context);
         return {
           pendingDecisions: [
             {
               role: window.prompt.role,
               kind: window.prompt.kind,
-              promptId: window.prompt.promptId,
+              promptId: exposedPromptId,
             },
           ],
           visiblePrompts: [
             {
-              promptId: window.prompt.promptId,
+              promptId: exposedPromptId,
               role: window.prompt.role,
               kind: window.prompt.kind,
-              context: deepCloneJson(window.prompt.context),
+              context: projectedContext,
             },
           ],
         };
@@ -69,16 +250,18 @@ export function projectPrompts(
           // Viewer has already committed; do not re-expose own prompt.
           continue;
         }
+        const exposedPromptId = seatPromptToken ?? prompt.promptId;
+        const projectedContext = projectPromptContext(prompt.kind, prompt.context);
         pendingDecisions.push({
           role: prompt.role,
           kind: prompt.kind,
-          promptId: prompt.promptId,
+          promptId: exposedPromptId,
         });
         visiblePrompts.push({
-          promptId: prompt.promptId,
+          promptId: exposedPromptId,
           role: prompt.role,
           kind: prompt.kind,
-          context: deepCloneJson(prompt.context),
+          context: projectedContext,
         });
       } else {
         // Always keep opponent masked while barrier is open so peer commitment timing never leaks.

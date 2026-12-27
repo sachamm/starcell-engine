@@ -120,9 +120,10 @@ test("Gate D: fault injection at every transaction stage rolls back byte-identic
     const snapshotBefore = host.getStateSnapshot();
     const hashBefore = host.getStateHash();
 
+    const insViewBefore = await ins.getView();
     const res = await ins.submit({
-      expectedView: (await ins.getView()).view,
-      promptId: "p_move_1",
+      expectedView: insViewBefore.view,
+      promptId: insViewBefore.observed.visiblePrompts![0]!.promptId,
       action: { kind: "ops.move", payload: {} },
     });
 
@@ -301,9 +302,10 @@ test("Gate E: nested LIFO push -> await -> child_complete -> parent resume -> te
   });
 
   // 1. Insurgent submits move -> pushes detection -> enters detection -> awaits hegemony
+  const insView1 = await ins.getView();
   const res1 = await ins.submit({
-    expectedView: (await ins.getView()).view,
-    promptId: "p_move_1",
+    expectedView: insView1.view,
+    promptId: insView1.observed.visiblePrompts![0]!.promptId,
     action: { kind: "ops.move", payload: {} },
   });
   assert.equal(res1.ok, true);
@@ -312,9 +314,10 @@ test("Gate E: nested LIFO push -> await -> child_complete -> parent resume -> te
 
   // 2. Hegemony responds to detection -> detection completes -> movement resumes with child_complete
   //    -> movement completes -> phaseDriver returns terminal -> stack & prompts cleared!
+  const hegView1 = await heg.getView();
   const res2 = await heg.submit({
-    expectedView: (await heg.getView()).view,
-    promptId: "p_detect_1",
+    expectedView: hegView1.view,
+    promptId: hegView1.observed.visiblePrompts![0]!.promptId,
     action: { kind: "base.detect", payload: {} },
   });
   assert.equal(res2.ok, true);

@@ -476,7 +476,7 @@ test("Gate A: two-scope viewRevisions only increment for roles whose canonical p
 
   const res = await insClient.submit({
     expectedView: insBefore.view,
-    promptId: "p_1",
+    promptId: insBefore.observed.visiblePrompts![0]!.promptId,
     action: { kind: "ops.reorganize", payload: {} },
   });
   assert.equal(res.ok, true);

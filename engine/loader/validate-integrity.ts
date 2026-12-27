@@ -138,17 +138,28 @@ function walkInstantVictoryPredicate(
   predicate: InstantVictoryPredicate,
   path: string,
   planetIds: ReadonlySet<string>,
+  activePlanetIds: ReadonlySet<string>,
   errors: string[],
 ): void {
   if (predicate.kind === "specific_planet_plus_others_controlled") {
     if (!planetIds.has(predicate.planetId)) {
       errors.push(`${path}: references unknown planet "${predicate.planetId}".`);
+    } else if (!activePlanetIds.has(predicate.planetId)) {
+      errors.push(
+        `${path}: references planet "${predicate.planetId}" which is not in the scenario's active systems.`,
+      );
     }
     return;
   }
   if (predicate.kind === "all_of" || predicate.kind === "any_of") {
     for (let i = 0; i < predicate.predicates.length; i += 1) {
-      walkInstantVictoryPredicate(predicate.predicates[i]!, `${path}.predicates[${i}]`, planetIds, errors);
+      walkInstantVictoryPredicate(
+        predicate.predicates[i]!,
+        `${path}.predicates[${i}]`,
+        planetIds,
+        activePlanetIds,
+        errors,
+      );
     }
   }
 }
@@ -229,8 +240,10 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
     characterRoleById.set(c.id, c.role);
   }
   const unitRoleById = new Map<string, Role>();
+  const unitTiersById = new Map<string, readonly RulesTier[]>();
   for (const u of pack.units) {
     unitRoleById.set(u.id, u.role);
+    unitTiersById.set(u.id, u.availableTiers);
   }
   const transportRoleById = new Map<string, Role>();
   for (const t of pack.possessions.transports) {
@@ -427,25 +440,63 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
       set.add(m.code);
     }
 
-    if (m.minLetters > m.maxLetters) {
+    const MAX_MISSION_LETTERS = 20;
+    const minLettersValid =
+      Number.isSafeInteger(m.minLetters) && m.minLetters >= 1 && m.minLetters <= MAX_MISSION_LETTERS;
+    const maxLettersValid =
+      Number.isSafeInteger(m.maxLetters) && m.maxLetters >= 1 && m.maxLetters <= MAX_MISSION_LETTERS;
+    if (!minLettersValid) {
+      errors.push(
+        `${base}: minLetters (${String(m.minLetters)}) must be a safe integer in [1, ${MAX_MISSION_LETTERS}].`,
+      );
+    }
+    if (!maxLettersValid) {
+      errors.push(
+        `${base}: maxLetters (${String(m.maxLetters)}) must be a safe integer in [1, ${MAX_MISSION_LETTERS}].`,
+      );
+    }
+    if (minLettersValid && maxLettersValid && m.minLetters > m.maxLetters) {
       errors.push(`${base}: minLetters (${m.minLetters}) cannot exceed maxLetters (${m.maxLetters}).`);
     }
     if (m.multiLetterBehavior === "immediate_single" && (m.minLetters !== 1 || m.maxLetters !== 1)) {
       errors.push(`${base}: immediate_single mission must have minLetters=1 and maxLetters=1.`);
     }
 
-    for (const [countKey, effs] of Object.entries(m.outcomesByLetterCount)) {
+    const validOutcomeCounts = new Set<number>();
+    const outcomeEntries = Object.entries(m.outcomesByLetterCount);
+    if (outcomeEntries.length > MAX_MISSION_LETTERS) {
+      errors.push(
+        `${base}.outcomesByLetterCount: contains ${outcomeEntries.length} entries (maximum allowed is ${MAX_MISSION_LETTERS}).`,
+      );
+    }
+    for (const [countKey, effs] of outcomeEntries) {
       const countNum = Number(countKey);
-      if (!Number.isInteger(countNum) || countNum < m.minLetters || countNum > m.maxLetters) {
+      const keyValid =
+        /^[1-9][0-9]*$/.test(countKey) &&
+        Number.isSafeInteger(countNum) &&
+        countNum >= 1 &&
+        countNum <= MAX_MISSION_LETTERS;
+      if (
+        !keyValid ||
+        (minLettersValid && countNum < m.minLetters) ||
+        (maxLettersValid && countNum > m.maxLetters)
+      ) {
         errors.push(
-          `${base}.outcomesByLetterCount.${countKey}: letter count must be within [${m.minLetters}, ${m.maxLetters}].`,
+          `${base}.outcomesByLetterCount.${countKey}: letter count must be within [${m.minLetters}, ${m.maxLetters}] and <= ${MAX_MISSION_LETTERS}.`,
         );
+      } else {
+        validOutcomeCounts.add(countNum);
       }
       walkEffects(effs, `${base}.outcomesByLetterCount.${countKey}`, characterIds, allEventTags, errors);
     }
-    for (let count = m.minLetters; count <= m.maxLetters; count += 1) {
-      if (m.outcomesByLetterCount[String(count)] === undefined) {
-        errors.push(`${base}.outcomesByLetterCount: missing outcome entry for letter count "${count}".`);
+    if (minLettersValid && maxLettersValid && m.minLetters <= m.maxLetters) {
+      const expectedCardinality = m.maxLetters - m.minLetters + 1;
+      if (validOutcomeCounts.size !== expectedCardinality) {
+        for (let count = m.minLetters; count <= m.maxLetters; count += 1) {
+          if (!validOutcomeCounts.has(count)) {
+            errors.push(`${base}.outcomesByLetterCount: missing outcome entry for letter count "${count}".`);
+          }
+        }
       }
     }
 
@@ -483,11 +534,17 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
     const scn = pack.scenarios[i]!;
     const base = `scenarios[${i}]`;
     const activeSystems = new Set<string>();
+    const activePlanetIds = new Set<string>();
     for (const sysId of scn.activeSystemIds) {
       if (!systemIds.has(sysId)) {
         errors.push(`${base}.activeSystemIds: unknown system "${sysId}".`);
       }
       activeSystems.add(sysId);
+    }
+    for (const [planetId, sysId] of planetToSystem.entries()) {
+      if (activeSystems.has(sysId)) {
+        activePlanetIds.add(planetId);
+      }
     }
 
     if (scn.planetOverrides !== undefined) {
@@ -505,6 +562,7 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
       }
     }
 
+    const scenarioTier = scn.ruleset.tier;
     const startingOps = new Set<string>();
     for (const role of ["hegemony", "insurgent"] as const) {
       const side = scn.startingForces[role];
@@ -514,6 +572,10 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
           errors.push(`${base}.startingForces.${role}.units[${u}]: unknown unitTemplateId "${unitId}".`);
         } else if (unitRoleById.get(unitId) !== role) {
           errors.push(`${base}.startingForces.${role}.units[${u}]: unit "${unitId}" role mismatch.`);
+        } else if (!unitTiersById.get(unitId)?.includes(scenarioTier)) {
+          errors.push(
+            `${base}.startingForces.${role}.units[${u}]: unit "${unitId}" is not available in scenario tier "${scenarioTier}".`,
+          );
         }
       }
       for (const opId of side.operativeIds) {
@@ -538,6 +600,14 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
         errors.push(`${base}.startingForces.insurgent.possessionIds: unknown possession "${posId}".`);
       }
     }
+    if (
+      scn.startingForces.insurgent.possessionIds.length > 0 &&
+      scn.startingForces.insurgent.operativeIds.length === 0
+    ) {
+      errors.push(
+        `${base}.startingForces.insurgent.possessionIds: starting possessions require at least one eligible starting insurgent operative.`,
+      );
+    }
 
     if (scn.reserveOperativeIds !== undefined) {
       for (const opId of scn.reserveOperativeIds) {
@@ -561,6 +631,10 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
         errors.push(`${rBase}.unitTemplateId: unknown unitTemplateId "${reinf.unitTemplateId}".`);
       } else if (unitRoleById.get(reinf.unitTemplateId) !== reinf.role) {
         errors.push(`${rBase}.unitTemplateId: unit "${reinf.unitTemplateId}" role mismatch.`);
+      } else if (!unitTiersById.get(reinf.unitTemplateId)?.includes(scenarioTier)) {
+        errors.push(
+          `${rBase}.unitTemplateId: unit "${reinf.unitTemplateId}" is not available in scenario tier "${scenarioTier}".`,
+        );
       }
       if (reinf.alternateIfPdbRepairedUnitTemplateId !== undefined) {
         if (!unitIds.has(reinf.alternateIfPdbRepairedUnitTemplateId)) {
@@ -571,6 +645,10 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
           errors.push(
             `${rBase}.alternateIfPdbRepairedUnitTemplateId: unit "${reinf.alternateIfPdbRepairedUnitTemplateId}" role mismatch.`,
           );
+        } else if (!unitTiersById.get(reinf.alternateIfPdbRepairedUnitTemplateId)?.includes(scenarioTier)) {
+          errors.push(
+            `${rBase}.alternateIfPdbRepairedUnitTemplateId: unit "${reinf.alternateIfPdbRepairedUnitTemplateId}" is not available in scenario tier "${scenarioTier}".`,
+          );
         }
       }
     }
@@ -580,6 +658,7 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
         scn.instantVictory.insurgent,
         `${base}.instantVictory.insurgent`,
         planetIds,
+        activePlanetIds,
         errors,
       );
     }
@@ -588,6 +667,7 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
         scn.instantVictory.hegemony,
         `${base}.instantVictory.hegemony`,
         planetIds,
+        activePlanetIds,
         errors,
       );
     }
