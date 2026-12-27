@@ -200,7 +200,10 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
         { toSystemId: "sys_beta", jumpDistance: 2, hazardModifier: 1 }, // weight 3
         { toSystemId: "sys_gamma", jumpDistance: 1, hazardModifier: 0 }, // weight 1
       ],
-      planets: [],
+      planets: [
+        { id: "planet_a", name: "Planet A", earlyStart: 0, lateStart: 0, defaultPdbLevel: 1, environs: [] },
+        { id: "planet_b", name: "Planet B", earlyStart: 0, lateStart: 0, defaultPdbLevel: 0, environs: [] },
+      ],
     },
     {
       id: "sys_gamma",
@@ -214,7 +217,9 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
       id: "sys_beta",
       name: "Beta",
       spaceRoutes: [],
-      planets: [],
+      planets: [
+        { id: "planet_c", name: "Planet C", earlyStart: 0, lateStart: 0, defaultPdbLevel: 1, environs: [] },
+      ],
     },
   ];
 
@@ -235,12 +240,26 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
 
     // Drifting unit cannot execute space.move before compulsory recovery
     const minorUnit = makeSpaceUnit({ driftState: "minor_drift", driftedFromSystemId: "sys_alpha" });
-    assert.equal(applyIntraSystemSpaceMove(minorUnit, "planet_b").ok, false);
+    assert.equal(applyIntraSystemSpaceMove(minorUnit, "planet_b", systems).ok, false);
     assert.deepEqual(getLegalDriftRecoverySystems(systems, "minor_drift", "sys_alpha"), [
       "sys_alpha",
       "sys_beta",
       "sys_gamma",
     ]);
+
+    // Intra-system orbital move rejects planets in another system and allows same-system planets
+    const alphaUnit = makeSpaceUnit({ systemId: "sys_alpha", planetId: "planet_a", driftState: "none" });
+    const crossSysMove = applyIntraSystemSpaceMove(alphaUnit, "planet_c", systems);
+    assert.equal(crossSysMove.ok, false);
+    if (!crossSysMove.ok) {
+      assert.equal(crossSysMove.code, "DESTINATION_NOT_IN_CURRENT_SYSTEM");
+    }
+    const sameSysMove = applyIntraSystemSpaceMove(alphaUnit, "planet_b", systems);
+    assert.equal(sameSysMove.ok, true);
+    if (sameSysMove.ok) {
+      assert.equal(sameSysMove.unit.planetId, "planet_b");
+      assert.equal(sameSysMove.unit.movedThisPhase, true);
+    }
 
     // Deep drift restricts recovery strictly to origin system
     const deepUnit = makeSpaceUnit({ driftState: "deep_drift", driftedFromSystemId: "sys_alpha" });

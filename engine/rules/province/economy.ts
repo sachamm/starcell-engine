@@ -182,6 +182,14 @@ export function deployProvinceReinforcement(
   }
 
   const reinf = state.economy.pendingOffMapReinforcements[idx]!;
+  const poolRemaining = state.economy.poolRemainingByTemplate[reinf.unitTemplateId] ?? 0;
+  if (poolRemaining < reinf.count) {
+    return {
+      ok: false,
+      code: "FORCE_POOL_EXHAUSTED",
+      message: `Force pool for ${reinf.unitTemplateId} has only ${poolRemaining} unit(s) remaining; cannot deploy ${reinf.count}.`,
+    };
+  }
   const remaining = [
     ...state.economy.pendingOffMapReinforcements.slice(0, idx),
     ...state.economy.pendingOffMapReinforcements.slice(idx + 1),
@@ -191,6 +199,10 @@ export function deployProvinceReinforcement(
     ok: true,
     economy: Object.freeze({
       ...state.economy,
+      poolRemainingByTemplate: Object.freeze({
+        ...state.economy.poolRemainingByTemplate,
+        [reinf.unitTemplateId]: poolRemaining - reinf.count,
+      }),
       pendingOffMapReinforcements: Object.freeze(remaining),
     }),
     deployedCount: reinf.count,

@@ -6,6 +6,7 @@ import {
   buildDeterminedAssaultProfile,
   computeHomeworldRoyaltyBonus,
   createInitialProvinceClock,
+  deployProvinceReinforcement,
   evaluateDominoCascade,
   expireUnspentForcePoints,
   getProvincePhaseRailLabels,
@@ -150,17 +151,58 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       clock: createInitialProvinceClock(),
       hqMode: "relocatable_extension",
       allowStationaryOrbitalInterception: false,
-      hq: destroyHqTier2(createInitialHqState({ mode: "relocatable_extension", tier: "province" })),
-      planets: {},
+      hq: destroyHqTier2(
+        createInitialHqState({ mode: "relocatable_extension", tier: "province", startingPrivateBalance: 6 }),
+      ),
+      planets: {
+        p1: {
+          planetId: "p1",
+          systemId: "s1",
+          provinceId: "prov_1",
+          loyalty: 0,
+          controlState: "hegemony_controlled",
+          pdbLevel: 1,
+          pdbStatus: "up",
+          pdbTemporarilySuppressed: false,
+          isProvincialCapital: false,
+          starFaringPopulations: [],
+          orbitalRescueUsedThisPhase: false,
+          sovereignId: null,
+        },
+      },
       spaceUnits: {},
       spaceOperatives: {},
       economy: {
         forcePointsByRole: { insurgent: 10, hegemony: 8 },
         poolRemainingByTemplate: { inf_1: 5 },
-        pendingOffMapReinforcements: [],
+        pendingOffMapReinforcements: [
+          { id: "r_too_many", role: "insurgent", unitTemplateId: "inf_1", count: 6, elite: false, entrySystemId: "s1" },
+          { id: "r_valid", role: "insurgent", unitTemplateId: "inf_1", count: 2, elite: false, entrySystemId: "s1" },
+        ],
       },
       sovereigns: {},
     };
+
+    // Reinforcement deployment enforces remaining force-pool limits and deducts atomically
+    const exhaustedReinf = deployProvinceReinforcement(state, {
+      reinforcementId: "r_too_many",
+      role: "insurgent",
+      targetPlanetId: "p1",
+    });
+    assert.equal(exhaustedReinf.ok, false);
+    if (!exhaustedReinf.ok) {
+      assert.equal(exhaustedReinf.code, "FORCE_POOL_EXHAUSTED");
+    }
+    const validReinf = deployProvinceReinforcement(state, {
+      reinforcementId: "r_valid",
+      role: "insurgent",
+      targetPlanetId: "p1",
+    });
+    assert.equal(validReinf.ok, true);
+    if (validReinf.ok) {
+      assert.equal(validReinf.deployedCount, 2);
+      assert.equal(validReinf.economy.poolRemainingByTemplate["inf_1"], 3);
+    }
 
     // HQ-origin deployment barred after permanent HQ destruction
     assert.equal(
@@ -199,12 +241,18 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     assert.deepEqual(expired.expiredByRole, { insurgent: 10, hegemony: 8 });
     assert.deepEqual(expired.economy.forcePointsByRole, { insurgent: 0, hegemony: 0 });
 
-    // End-of-Hegemony checkpoint expires unspent FP before victory eval
+    // End-of-Hegemony checkpoint expires BOTH public and private Province FP before victory eval & on returned HQ
+    let victoryPrivateBalance = -1;
     const cp = resolveEndOfHegemonyCheckpoint(state, {
       hqCheckpoint: { destinationSite: null, rollArrivalDetected: () => false },
-      evaluateVictory: (s) => s.economy.forcePointsByRole.insurgent,
+      evaluateVictory: (s) => {
+        victoryPrivateBalance = s.hq.insurgentPrivateBalance;
+        return s.economy.forcePointsByRole.insurgent;
+      },
     });
     assert.equal(cp.victoryResult, 0);
+    assert.equal(victoryPrivateBalance, 0);
+    assert.equal(cp.state.hq.insurgentPrivateBalance, 0);
   });
 
   it("evaluates 3-family star-faring domino propagation with homeworld, capital, deduplication & secondary cascade rules", () => {

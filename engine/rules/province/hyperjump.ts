@@ -251,6 +251,7 @@ export function getLegalDriftRecoverySystems(
 export function applyIntraSystemSpaceMove(
   unit: SpaceUnitState,
   targetPlanetId: PlanetId,
+  systems: readonly StarSystemDef[],
 ): { readonly ok: true; readonly unit: SpaceUnitState } | { readonly ok: false; readonly code: string; readonly message: string } {
   if (unit.driftState !== "none") {
     return {
@@ -264,6 +265,17 @@ export function applyIntraSystemSpaceMove(
       ok: false,
       code: "ALREADY_MOVED",
       message: `Unit ${unit.unitId} has already moved this phase.`,
+    };
+  }
+  const currentSystem = systems.find((s) => s.id === unit.systemId);
+  if (
+    currentSystem === undefined ||
+    !currentSystem.planets.some((p) => p.id === targetPlanetId)
+  ) {
+    return {
+      ok: false,
+      code: "DESTINATION_NOT_IN_CURRENT_SYSTEM",
+      message: `Planet ${targetPlanetId} is not in unit ${unit.unitId}'s current system ${unit.systemId}.`,
     };
   }
   return {

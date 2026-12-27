@@ -269,10 +269,14 @@ export function resolveEndOfHegemonyCheckpoint(
     currentTurn: state.clock.gameTurn,
     currentPlayerTurnOrdinal: state.clock.playerTurnOrdinal,
     evaluateVictory: (hqAfterRecheck: HqState) => {
-      // Step 2: Planet control conversions & unspent-FP expiry strictly before victory eval
+      // Step 2: Planet control conversions & unspent-FP expiry (incl. private HQ FP balance) strictly before victory eval
+      const hqAfterExpiry =
+        hqAfterRecheck.tier === "province"
+          ? Object.freeze({ ...hqAfterRecheck, insurgentPrivateBalance: 0 })
+          : hqAfterRecheck;
       let s: ProvinceState = Object.freeze({
         ...state,
-        hq: hqAfterRecheck,
+        hq: hqAfterExpiry,
         economy: Object.freeze({
           ...state.economy,
           forcePointsByRole: Object.freeze({ insurgent: 0, hegemony: 0 }),
@@ -288,7 +292,11 @@ export function resolveEndOfHegemonyCheckpoint(
     },
   });
 
-  // Step 4: Apply post-decrement HQ state and reset per-phase flags
+  // Step 4: Apply post-decrement HQ state (re-enforcing expired private FP on Province tier) and reset per-phase flags
+  const finalHq =
+    hqResult.state.tier === "province"
+      ? Object.freeze({ ...hqResult.state, insurgentPrivateBalance: 0 })
+      : hqResult.state;
   const nextPlanets = Object.fromEntries(
     Object.entries(workingAfterCleanup.planets).map(([pid, planet]) => [
       pid,
@@ -300,7 +308,7 @@ export function resolveEndOfHegemonyCheckpoint(
 
   const finalState: ProvinceState = Object.freeze({
     ...workingAfterCleanup,
-    hq: hqResult.state,
+    hq: finalHq,
     planets: Object.freeze(nextPlanets),
   });
 
