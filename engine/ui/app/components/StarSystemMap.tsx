@@ -245,6 +245,7 @@ export function StarSystemMap({
                 <h2 class="sp-planet-title">{planetName}</h2>
                 <div class="sp-muted">
                   {formatLoyaltyLevel(planet.loyalty)} · PDB L{planet.pdbLevel} {planet.pdbStatus.toUpperCase()}
+                  {planet.coupMarker ? " · Coup Marker" : ""}
                 </div>
               </div>
               <span

@@ -27,6 +27,7 @@ export function ListViewTable({
               <th scope="col">Controlled By</th>
               <th scope="col">Loyalty</th>
               <th scope="col">Defense Base</th>
+              <th scope="col">Coup Marker</th>
               <th scope="col">Popular Surge</th>
             </tr>
           </thead>
@@ -38,6 +39,7 @@ export function ListViewTable({
                 <td>{p.actualControllerLabel}</td>
                 <td>{p.loyaltyLabel}</td>
                 <td>{p.pdbLabel}</td>
+                <td>{p.coupMarker ? "Active" : "None"}</td>
                 <td>{p.popularSurgeLabel}</td>
               </tr>
             ))}
@@ -55,6 +57,9 @@ export function ListViewTable({
               <th scope="col">Reaction</th>
               <th scope="col">Military</th>
               <th scope="col">Operative Lanes</th>
+              <th scope="col">Prisoners</th>
+              <th scope="col">Missions</th>
+              <th scope="col">Insurgent Camp</th>
               <th scope="col">Action</th>
             </tr>
           </thead>
@@ -67,6 +72,9 @@ export function ListViewTable({
                 <td>{e.reactionStatusLabel}</td>
                 <td>{e.militarySummary}</td>
                 <td>{`With Military: ${e.withMilitaryCount} · Mission-Ready: ${e.missionReadyCount}`}</td>
+                <td>{e.prisonerCount}</td>
+                <td>{e.missionSummary}</td>
+                <td>{e.hasInsurgentCamp ? "Present" : "None"}</td>
                 <td>
                   <button
                     type="button"

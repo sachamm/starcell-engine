@@ -3,6 +3,7 @@ import { StarSystemHeuristicAgent } from "../../ai/index.js";
 import type { Role, SeatClient } from "../../core/client.js";
 import { createStarSystemSession } from "../../rules/star-system.js";
 import {
+  createIndependentAgentSeed,
   createSoloAiDriver,
   createSoloSessionStorageWrapper,
   createTrustedLocalPersistence,
@@ -31,6 +32,16 @@ export interface LiveSoloSessionOptions extends SeatClientFactoryOptions {
 }
 
 /**
+ * Generates an independent 128-bit hex agentSeed using browser CSPRNG (`crypto.getRandomValues`),
+ * strictly decoupled from the authoritative `matchSeed` (ADR 0004 D3 / V9).
+ */
+export function generateIndependentAgentSeed(
+  getRandomValues: (array: Uint8Array) => Uint8Array = (arr) => globalThis.crypto.getRandomValues(arr),
+): string {
+  return createIndependentAgentSeed(getRandomValues);
+}
+
+/**
  * Sole UI composition root permitted by `scripts/check-boundaries.ts` to construct
  * `createStarSystemSession` (LocalGameHost) and `StarSystemHeuristicAgent`.
  * Strictly exposes only the human player's bound `SeatClient<R>`, browser-safe
@@ -45,6 +56,7 @@ export function createLiveSoloSeatSession(options: LiveSoloSessionOptions): Seat
   const aiRole: Role = humanRole === "insurgent" ? "hegemony" : "insurgent";
   const effectiveSeed =
     options.seed.trim().length > 0 ? options.seed.trim() : "starcell-solo-seed-1";
+  let activeAgentSeed: string | undefined = generateIndependentAgentSeed();
 
   const live = createStarSystemSession(campaign, validScenarioId, effectiveSeed, {
     sessionMode: "solo",
@@ -61,12 +73,12 @@ export function createLiveSoloSeatSession(options: LiveSoloSessionOptions): Seat
       ? options.aiAgentFactory({
           id: `heuristic_${aiRole}`,
           role: aiRole,
-          seed: `${effectiveSeed}:ai:${aiRole}`,
+          seed: activeAgentSeed,
         })
       : new StarSystemHeuristicAgent({
           id: `heuristic_${aiRole}`,
           role: aiRole,
-          seed: `${effectiveSeed}:ai:${aiRole}`,
+          seed: activeAgentSeed,
         });
 
   const aiDriver = createSoloAiDriver({
@@ -94,16 +106,27 @@ export function createLiveSoloSeatSession(options: LiveSoloSessionOptions): Seat
     },
   };
 
+  const agentSeedBridge = {
+    get: () => activeAgentSeed,
+    set: (nextSeed: string | undefined) => {
+      if (nextSeed !== undefined && nextSeed.length > 0) {
+        activeAgentSeed = nextSeed;
+      }
+    },
+  };
+
   const wrappedStorage = createSoloSessionStorageWrapper(
     live.storageClient,
     aiAgent,
     onAfterImport,
     agentContinuationBridge,
+    agentSeedBridge,
   );
 
   const localPersistence = createTrustedLocalPersistence({
     hostStorage: live.storageClient,
     aiAgent,
+    agentSeed: agentSeedBridge,
     agentContinuationBridge,
     getDefaultStorage: () =>
       typeof window !== "undefined" && window.localStorage !== undefined

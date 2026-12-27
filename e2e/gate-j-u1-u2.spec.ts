@@ -47,12 +47,25 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     await expect(page.getByTestId("active-turn-role")).toContainText("INSURGENT TURN");
     await expect(page.getByTestId("deciding-role")).toContainText("INSURGENT DECIDES");
 
-    // Zero horizontal overflow at 1280x720
-    const overflow = await page.evaluate(() => ({
-      scrollWidth: document.documentElement.scrollWidth,
-      innerWidth: window.innerWidth,
-    }));
-    expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.innerWidth);
+    // U-P2-7 & U-P2-16: Zero horizontal & vertical overflow, compact <=48px header, and footer completely inside 1280x720 fold
+    const layoutMetrics = await page.evaluate(() => {
+      const header = document.querySelector("header.sp-header")!;
+      const footer = document.querySelector("footer.sp-action-bar")!;
+      const hRect = header.getBoundingClientRect();
+      const fRect = footer.getBoundingClientRect();
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        scrollHeight: document.documentElement.scrollHeight,
+        innerHeight: window.innerHeight,
+        headerHeight: hRect.height,
+        footerBottom: fRect.bottom,
+      };
+    });
+    expect(layoutMetrics.scrollWidth).toBeLessThanOrEqual(layoutMetrics.innerWidth);
+    expect(layoutMetrics.scrollHeight).toBeLessThanOrEqual(layoutMetrics.innerHeight);
+    expect(layoutMetrics.headerHeight).toBeLessThanOrEqual(48.5);
+    expect(layoutMetrics.footerBottom).toBeLessThanOrEqual(720);
 
     // Planet 1 uses orbital-ring (3 environs), Planet 2 uses focused-cards (5 environs)
     await expect(page.locator('[data-planet-id="planet_01"]')).toHaveAttribute(
@@ -69,12 +82,12 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     await expect(page.locator('.sp-reaction-badge[data-status="used"]').first()).toContainText("used");
     await expect(page.locator('.sp-reaction-badge[data-status="not_eligible"]').first()).toContainText("not eligible");
 
-    // Grayscale faction distinction: computed filter + distinct shape + label remain distinct
+    // Grayscale faction distinction: computed filter + distinct shape + label remain distinct across phase rail and map
     await page.addStyleTag({ content: "html { filter: grayscale(100%); }" });
     const chipStyles = await page.evaluate(() => {
       const htmlFilter = getComputedStyle(document.documentElement).filter;
-      const ins = document.querySelector(".sp-chip-insurgent");
-      const heg = document.querySelector(".sp-chip-hegemony");
+      const ins = document.querySelector(".sp-map-stage .sp-chip-insurgent") ?? document.querySelector(".sp-chip-insurgent");
+      const heg = document.querySelector(".sp-map-stage .sp-chip-hegemony") ?? document.querySelector(".sp-chip-hegemony");
       if (!ins || !heg) return null;
       const insStyle = getComputedStyle(ins);
       const hegStyle = getComputedStyle(heg);
@@ -95,6 +108,8 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     expect(chipStyles!.hegBoxShadow).not.toBe("none");
     expect(Number.parseFloat(chipStyles!.hegBorderWidth)).toBeGreaterThanOrEqual(2);
     expect(chipStyles!.insText).not.toBe(chipStyles!.hegText);
+    expect(chipStyles!.insText).toMatch(/INS/i);
+    expect(chipStyles!.hegText).toMatch(/HEG/i);
 
     // Real computed focus-ring assertion via keyboard Tab (replacing byte-length screenshot check)
     await page.keyboard.press("Tab");
@@ -133,9 +148,11 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     await page.getByRole("button", { name: "Commit Move Order" }).click();
     await expect(page.getByRole("dialog")).toBeHidden();
 
-    // Save announces "Saved snapshot." with zero checksum; scan immediately after Save
+    // Save announces "Saved snapshot." with zero checksum AND shows visible non-blocking toast even with active prompt (U-P2-5)
     await page.getByRole("button", { name: "Save" }).click();
     await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
+    await expect(page.getByTestId("status-toast")).toBeVisible();
+    await expect(page.getByTestId("status-toast")).toContainText("Saved snapshot.");
     const saveDump = await dumpAllSurfaces(page, consoleLogs);
     for (const canary of SECRET_CANARIES) {
       expect(saveDump).not.toContain(canary);
@@ -145,6 +162,9 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     await expect(undoBtn).toBeEnabled();
     await undoBtn.click();
     await expect(page.getByRole("button", { name: /Open Move Units/i })).toBeVisible();
+    await expect(page.getByTestId("status-toast")).toContainText("Undid last reversible step.");
+    await page.getByRole("button", { name: "Dismiss notification" }).click();
+    await expect(page.getByTestId("status-toast")).toHaveCount(0);
     const undoDump = await dumpAllSurfaces(page, consoleLogs);
     for (const canary of SECRET_CANARIES) {
       expect(undoDump).not.toContain(canary);
