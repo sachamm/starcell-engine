@@ -211,6 +211,23 @@ export function validateRevealSecret(
       }
     }
   }
+  if (action.designatedTargetOperativeId !== undefined) {
+    const targetOp = Object.hasOwn(state.operatives, action.designatedTargetOperativeId)
+      ? state.operatives[action.designatedTargetOperativeId]
+      : undefined;
+    if (
+      targetOp === undefined ||
+      targetOp.lane === "eliminated" ||
+      targetOp.lane === "reserve" ||
+      targetOp.planetId !== action.planetId ||
+      (action.environId !== undefined && targetOp.environId !== action.environId)
+    ) {
+      return {
+        valid: false,
+        reason: `Designated target operative "${action.designatedTargetOperativeId}" must be an active deployed operative on planet "${action.planetId}".`,
+      };
+    }
+  }
   const discoverySource = action.discoverySource ?? "opposing_search";
   const isArchiveTrapDiscovery =
     discoverySource === "archive" && placed.secretType === "trap" && placed.removableByArchive;
@@ -233,6 +250,9 @@ export function validateRevealSecret(
         : {}),
       ...(action.missionGroupOperativeIds !== undefined
         ? { missionGroupOperativeIds: action.missionGroupOperativeIds }
+        : {}),
+      ...(action.designatedTargetOperativeId !== undefined
+        ? { designatedTargetOperativeId: action.designatedTargetOperativeId }
         : {}),
       ...(action.chosenOptionId !== undefined ? { chosenOptionId: action.chosenOptionId } : {}),
       ...(action.chosenOptionIds !== undefined
@@ -296,6 +316,9 @@ export function applyRevealSecret(
         : {}),
       ...(action.missionGroupOperativeIds !== undefined
         ? { missionGroupOperativeIds: action.missionGroupOperativeIds }
+        : {}),
+      ...(action.designatedTargetOperativeId !== undefined
+        ? { designatedTargetOperativeId: action.designatedTargetOperativeId }
         : {}),
       ...(action.chosenOptionId !== undefined ? { chosenOptionId: action.chosenOptionId } : {}),
       ...(action.chosenOptionIds !== undefined

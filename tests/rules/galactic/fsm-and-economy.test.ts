@@ -1494,7 +1494,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(depDetectedRes.state.hq.revealed, true);
     assert.equal(depDetectedRes.state.outcome?.reason, "instant_exposed_hq_zero_planets");
 
-    // Previously unrevealed + arrival detected -> remains unrevealed
+    // Previously unrevealed + arrival detected -> generic planet-level sighting only; remains unrevealed
     const unrevealedArrivalRes = runHegemonyCheckpoint(
       {
         ...inTransitRevealed,
@@ -1504,6 +1504,30 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     );
     assert.equal(unrevealedArrivalRes.state.hq.revealed, false);
     assert.equal(unrevealedArrivalRes.state.outcome, null);
+    const arrivalSighting = unrevealedArrivalRes.beats.find(
+      (b) => b.kind === "detected_transport_arrival",
+    );
+    assert.ok(arrivalSighting !== undefined);
+    assert.equal(arrivalSighting.detail["planetId"], "p_06");
+    assert.equal("environId" in arrivalSighting.detail, false);
+    assert.equal(
+      unrevealedArrivalRes.beats.some((b) => b.kind === "hq.relocation_confirmed"),
+      false,
+    );
+
+    // Previously unrevealed + no arrival detection -> silent
+    const unrevealedSilentRes = runHegemonyCheckpoint(
+      {
+        ...inTransitRevealed,
+        hq: { ...inTransitRevealed.hq, revealed: false },
+      },
+      { relocationArrivalDetected: false },
+    );
+    assert.equal(unrevealedSilentRes.state.hq.revealed, false);
+    assert.equal(
+      unrevealedSilentRes.beats.some((b) => b.kind === "detected_transport_arrival"),
+      false,
+    );
   });
 
   it("resolves Galactic Events with multiple sibling non-random choose_one nodes via chosenOptionIdByEventId array", () => {

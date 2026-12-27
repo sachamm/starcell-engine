@@ -641,6 +641,22 @@ export function runHegemonyCheckpoint(
           revealed: nextRevealed,
         },
       };
+      if (arrivalDetected) {
+        const arrivalBeat = appendPresentationBeat(current, {
+          kind: "detected_transport_arrival",
+          actorRole: "hegemony",
+          procedureRoot: "galactic.checkpoint",
+          summary: `Detected transport arrival at ${destPlanetId}, T${current.turn}`,
+          detail: {
+            planetId: destPlanetId,
+            turn: current.turn,
+            playerTurnOrdinal: current.playerTurnOrdinal,
+          },
+          patches: [makePatch("transport_arrival_detected", [destPlanetId])],
+        });
+        current = arrivalBeat.state;
+        beats.push(arrivalBeat.beat);
+      }
       if (wasRevealed && anyDetection) {
         const confirmBeat = appendPresentationBeat(current, {
           kind: "hq.relocation_confirmed",

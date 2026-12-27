@@ -14,6 +14,7 @@ import {
   executePlanetarySecretEffects,
   finishInsurgentPlayerTurn,
   isHegemonySystemMovementAllowedByAssignment,
+  isOperativeExcludedByQuestioning,
   recomputeGalacticPlanetControl,
   runHegemonyCheckpoint,
   selectFixedBaselineHq,
@@ -3152,5 +3153,186 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
         revealedOnElimination: true,
       },
     ]);
+  });
+
+  it("carries designated targets through revealSecret, binds base ownership across effect lists, and ends questioning when the interrogator is captured", () => {
+    const base = createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" });
+
+    // 1. Planetary Secret with kill_operatives (scope: "designated_target") through galactic.revealSecret
+    const killTargetSecret = {
+      id: "sec_kill_target",
+      name: "Assassination Dossier",
+      secretType: "archive_intel" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "kill_operatives" as const,
+          scope: "designated_target" as const,
+          count: 1,
+          chooser: "phasing" as const,
+        },
+      ],
+    };
+    const killTargetState = {
+      ...base,
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+      planetarySecretCatalog: { ...base.planetarySecretCatalog, sec_kill_target: killTargetSecret },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_kill_target",
+          secretType: "archive_intel" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+      operatives: {
+        ...base.operatives,
+        op_ins_1: { ...base.operatives["op_ins_1"]!, planetId: "p_18", environId: "env_p_18", lane: "mission_stack" as const },
+        op_heg_1: { ...base.operatives["op_heg_1"]!, planetId: "p_18", environId: "env_p_18", lane: "mission_stack" as const },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(killTargetState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        environId: "env_p_18",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(killTargetState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        environId: "env_p_18",
+        designatedTargetOperativeId: "op_ins_prisoner", // on p_01, not p_18
+      }).valid,
+      false,
+    );
+    const viaDesignated = applyGalacticAction(killTargetState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      environId: "env_p_18",
+      designatedTargetOperativeId: "op_heg_1",
+    }).state;
+    assert.equal(viaDesignated.operatives["op_heg_1"]?.lane, "eliminated");
+
+    const viaChosenIds = applyGalacticAction(killTargetState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      environId: "env_p_18",
+      chosenOperativeIds: ["op_heg_1"],
+    }).state;
+    assert.equal(viaChosenIds.operatives["op_heg_1"]?.lane, "eliminated");
+
+    // 2. Atomic base ownership binding across enclosing effect list
+    const baseChainSecret = {
+      ...killTargetSecret,
+      id: "sec_base_chain",
+      effects: [
+        { kind: "set_pdb_status" as const, owner: "opponent" as const, status: "down" as const },
+        { kind: "modify_pdb_level" as const, owner: "opponent" as const, delta: -1 },
+        {
+          kind: "conditional" as const,
+          when: { kind: "base_state" as const, owner: "opponent" as const, status: "down" as const },
+          then: [{ kind: "record_popular_surge" as const }],
+        },
+      ],
+    };
+    const baseChainState = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_01: {
+          ...base.planets["p_01"]!,
+          controlState: "hegemony_controlled" as const,
+          actualController: "hegemony" as const,
+          pdbLevel: 2 as const,
+          pdbStatus: "up" as const,
+          popularSurgeEnvironId: null,
+        },
+      },
+      units: {
+        u_ins_only: {
+          id: "u_ins_only",
+          templateId: "ins_militia",
+          role: "insurgent" as const,
+          provinceId: "prov_1",
+          planetId: "p_01",
+          environId: "env_p_01",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const afterChain = executePlanetarySecretEffects(baseChainState, baseChainSecret, {
+      planetId: "p_01",
+      environId: "env_p_01",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterChain.planets["p_01"]?.pdbStatus, "down");
+    assert.equal(afterChain.planets["p_01"]?.actualController, "neither");
+    assert.equal(afterChain.planets["p_01"]?.pdbLevel, 1);
+    assert.equal(afterChain.planets["p_01"]?.popularSurgeEnvironId, "env_p_01");
+
+    // 3. Capturing an active interrogator ends active questioning, frees guard, and clears pending completion
+    const questioningState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_heg_1: {
+          ...base.operatives["op_heg_1"]!,
+          planetId: "p_01",
+          environId: "env_p_01",
+          lane: "mission_stack" as const,
+          questioningPrisonerId: "op_ins_prisoner",
+        },
+        op_heg_guard: {
+          ...base.operatives["op_heg_1"]!,
+          id: "op_heg_guard",
+          planetId: "p_01",
+          environId: "env_p_01",
+          lane: "mission_stack" as const,
+          questioningPrisonerId: null,
+        },
+        op_ins_prisoner: {
+          ...base.operatives["op_ins_prisoner"]!,
+          planetId: "p_01",
+          environId: "env_p_01",
+          lane: "prisoner" as const,
+          guardedByOperativeId: "op_heg_guard",
+        },
+      },
+      pendingQuestioningResolution: {
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+      },
+    };
+    const captureSecret = {
+      ...killTargetSecret,
+      id: "sec_capture_interrogator",
+      effects: [{ kind: "capture_mission_group" as const, requireEnemyPresenceInEnviron: false }],
+    };
+    const afterCapture = executePlanetarySecretEffects(questioningState, captureSecret, {
+      planetId: "p_01",
+      environId: "env_p_01",
+      actorRole: "hegemony",
+      missionGroupOperativeIds: ["op_heg_1"],
+    }).state;
+    assert.equal(afterCapture.operatives["op_heg_1"]?.lane, "prisoner");
+    assert.equal(afterCapture.operatives["op_heg_1"]?.questioningPrisonerId, null);
+    assert.equal(afterCapture.pendingQuestioningResolution, null);
+    assert.equal(isOperativeExcludedByQuestioning(afterCapture, "op_heg_guard"), false);
+    assert.equal(buildGalacticPrompt(afterCapture, "p-after-capture"), null);
   });
 });

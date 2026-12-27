@@ -509,6 +509,7 @@ export interface RevealSecretAction {
   readonly environId?: EnvironId;
   readonly discovererOperativeId?: OperativeId;
   readonly missionGroupOperativeIds?: readonly OperativeId[];
+  readonly designatedTargetOperativeId?: OperativeId;
   readonly chosenOptionId?: string;
   readonly chosenOptionIds?: readonly string[];
   readonly chosenUnitIds?: readonly UnitId[];
