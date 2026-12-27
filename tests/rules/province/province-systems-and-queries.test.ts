@@ -169,6 +169,20 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
           orbitalRescueUsedThisPhase: false,
           sovereignId: null,
         },
+        p_other_sys: {
+          planetId: "p_other_sys",
+          systemId: "s2",
+          provinceId: "prov_1",
+          loyalty: 0,
+          controlState: "hegemony_controlled",
+          pdbLevel: 1,
+          pdbStatus: "up",
+          pdbTemporarilySuppressed: false,
+          isProvincialCapital: false,
+          starFaringPopulations: [],
+          orbitalRescueUsedThisPhase: false,
+          sovereignId: null,
+        },
       },
       spaceUnits: {},
       spaceOperatives: {},
@@ -183,7 +197,16 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       sovereigns: {},
     };
 
-    // Reinforcement deployment enforces remaining force-pool limits and deducts atomically
+    // Reinforcement deployment enforces configured entrySystemId and remaining force-pool limits atomically
+    const wrongEntrySys = deployProvinceReinforcement(state, {
+      reinforcementId: "r_valid",
+      role: "insurgent",
+      targetPlanetId: "p_other_sys",
+    });
+    assert.equal(wrongEntrySys.ok, false);
+    if (!wrongEntrySys.ok) {
+      assert.equal(wrongEntrySys.code, "ENTRY_SYSTEM_MISMATCH");
+    }
     const exhaustedReinf = deployProvinceReinforcement(state, {
       reinforcementId: "r_too_many",
       role: "insurgent",

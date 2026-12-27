@@ -182,6 +182,13 @@ export function deployProvinceReinforcement(
   }
 
   const reinf = state.economy.pendingOffMapReinforcements[idx]!;
+  if (targetPlanet.systemId !== reinf.entrySystemId) {
+    return {
+      ok: false,
+      code: "ENTRY_SYSTEM_MISMATCH",
+      message: `Reinforcement ${input.reinforcementId} must enter via system ${reinf.entrySystemId}, not ${targetPlanet.systemId}.`,
+    };
+  }
   const poolRemaining = state.economy.poolRemainingByTemplate[reinf.unitTemplateId] ?? 0;
   if (poolRemaining < reinf.count) {
     return {
