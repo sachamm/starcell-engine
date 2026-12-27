@@ -10,6 +10,7 @@ import {
   isPrisonerHealingBlocked,
   resolveGalacticIntelligenceCompletion,
   resolveOrbitalStrikeWithRoll,
+  resolveQuestionPrisonerMissionCompletion,
   resolveResourceTheftMissionCompletion,
   runHegemonyCheckpoint,
   skipUnavailableTaxation,
@@ -131,12 +132,27 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       false,
     );
 
-    // Re-start and resolve questioning -> yields Hegemony automatic 2-planet HQ intel exclusion
+    // Re-start and attempt resolve without a successful Question Prisoner mission completion -> rejected
     state = applyGalacticAction(state, {
       kind: "galactic.questionPrisoner",
       interrogatorId: "op_heg_1",
       prisonerId: "op_ins_prisoner",
       mode: "start",
+    }).state;
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.questionPrisoner",
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+        mode: "resolve",
+      }).valid,
+      false,
+    );
+
+    // Record successful Question Prisoner mission completion, then resolve once -> yields Hegemony HQ intel gain
+    state = resolveQuestionPrisonerMissionCompletion(state, {
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
     }).state;
     state = applyGalacticAction(state, {
       kind: "galactic.questionPrisoner",
@@ -146,6 +162,32 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     }).state;
     assert.equal(state.hq.intelGainCount, 1);
     assert.equal(state.hq.excludedPlanetFacts.length, 2);
+    assert.equal(state.pendingQuestioningResolution, null);
+
+    // Repeating start -> resolve without a fresh mission completion is rejected (no infinite intel loop)
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "start",
+    }).state;
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.questionPrisoner",
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+        mode: "resolve",
+      }).valid,
+      false,
+    );
+    // Clean up questioning relationship before proceeding
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "suspend_and_heal_choice",
+      allowPrisonerHealing: false,
+    }).state;
 
     // 2. Galactic Intelligence role-split: Hegemony gets automatic exclusions (no interactive picker)
     state = resolveGalacticIntelligenceCompletion(state, "hegemony").state;
@@ -383,6 +425,8 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     const immediateWinState = applyGalacticAction(
       {
         ...liveHqExpose,
+        upkeepCompletedThisTurn: true,
+        resourceAdminSubStage: "purchase",
         hq: { ...liveHqExpose.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05", revealed: false },
       },
       {

@@ -11,6 +11,7 @@ import {
   clearDanglingQuestioningReferences,
   clearPhaseDisabledOperatives,
   executePlanetarySecretEffects,
+  syncPendingQuestioningResolution,
 } from "./events.js";
 import { applyTier3HqDestruction } from "./hq-fixed.js";
 import type {
@@ -918,12 +919,14 @@ export function applyDeclareAtrocity(
     }
   }
 
+  const cleanedOperatives = clearDanglingQuestioningReferences(updatedOperatives);
   let nextState: GalacticState = {
     ...state,
     planets: updatedPlanets,
     environs: updatedEnvirons,
     units: updatedUnits,
-    operatives: clearDanglingQuestioningReferences(updatedOperatives),
+    operatives: cleanedOperatives,
+    pendingQuestioningResolution: syncPendingQuestioningResolution(state, cleanedOperatives),
     atrocityOpportunity: {
       ...state.atrocityOpportunity,
       usedThisOpportunity: true,

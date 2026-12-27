@@ -71,6 +71,8 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     });
     pdbState = {
       ...pdbState,
+      upkeepCompletedThisTurn: true,
+      resourceAdminSubStage: "pdb_posture",
       hq: { ...pdbState.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05", revealed: false },
       planets: {
         ...pdbState.planets,
@@ -86,11 +88,14 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(pdbState.hq.revealed, false);
 
     // Upgrading HQ PDB level using resource-track points reveals HQ
-    pdbState = applyGalacticAction(pdbState, {
-      kind: "galactic.adjustPdbPosture",
-      role: "insurgent",
-      adjustments: [{ planetId: "p_05", action: "upgrade_level", resourceCost: 4 }],
-    }).state;
+    pdbState = applyGalacticAction(
+      { ...pdbState, resourceAdminSubStage: "pdb_posture" },
+      {
+        kind: "galactic.adjustPdbPosture",
+        role: "insurgent",
+        adjustments: [{ planetId: "p_05", action: "upgrade_level", resourceCost: 4 }],
+      },
+    ).state;
     assert.equal(pdbState.planets["p_05"]?.pdbLevel, 2);
     assert.equal(pdbState.hq.revealed, true);
 
@@ -102,6 +107,8 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     });
     deployState = {
       ...deployState,
+      upkeepCompletedThisTurn: true,
+      resourceAdminSubStage: "purchase",
       hq: { ...deployState.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05", revealed: false },
     };
     deployState = applyGalacticAction(deployState, {
@@ -444,5 +451,155 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(res.state.planetarySecrets["p_18"]?.revealed, true);
     assert.equal(res.state.planetarySecrets["p_18"]?.consumed, true);
     assert.deepEqual(res.beats[0]?.detail["appliedEffectKinds"], ["shift_loyalty"]);
+  });
+
+  it("evaluates environ_type_in, detected_enemy_operative_present, actor_min_stat, choose_one, and staticMilitiaOnly accurately", () => {
+    const base = createGalacticTestState({ stage: "pt1_insurgent", setupStage: "complete" });
+    const loyalty18 = base.planets["p_18"]!.loyalty; // env_p_18 is wild (even i=18)
+    const loyalty19 = base.planets["p_19"]!.loyalty; // env_p_19 is urban (odd i=19)
+
+    const wildOnlySecret = {
+      id: "sec_wild_only",
+      name: "Wild Canopy Ambush",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: {
+            kind: "all_of" as const,
+            conditions: [
+              { kind: "environ_type_in" as const, types: ["wild" as const] },
+              { kind: "detected_enemy_operative_present" as const, scope: "planet" as const },
+              { kind: "actor_min_stat" as const, stat: "intelligence" as const, min: 3 },
+            ],
+          },
+          then: [
+            {
+              kind: "choose_one" as const,
+              chooser: "phasing" as const,
+              onNoneFeasible: "skip" as const,
+              options: [
+                {
+                  id: "infeasible_opt",
+                  feasibleWhen: { kind: "actor_min_stat" as const, stat: "intelligence" as const, min: 9 },
+                  effects: [{ kind: "set_loyalty" as const, level: 2 as const, allowTriggerRebellion: false as const }],
+                },
+                {
+                  id: "feasible_opt",
+                  feasibleWhen: { kind: "environ_type_in" as const, types: ["wild" as const] },
+                  effects: [
+                    {
+                      kind: "shift_loyalty" as const,
+                      delta: 1,
+                      direction: "toward_insurgent" as const,
+                      allowTriggerRebellion: false,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "eliminate_enemy_units" as const,
+          maxUnits: 1,
+          staticMilitiaOnly: true,
+          targetScope: "planet" as const,
+          chooser: "random" as const,
+        },
+      ],
+    };
+
+    const withContext = {
+      ...base,
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_wild_only: wildOnlySecret,
+      },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_wild_only",
+          secretType: "native_ally" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+        p_19: {
+          planetId: "p_19",
+          secretId: "sec_wild_only",
+          secretType: "native_ally" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+      operatives: {
+        ...base.operatives,
+        op_ins_1: { ...base.operatives["op_ins_1"]!, planetId: "p_18", environId: "env_p_18", intelligence: 3 },
+        op_heg_det: {
+          ...base.operatives["op_heg_1"]!,
+          id: "op_heg_det",
+          planetId: "p_18",
+          environId: "env_p_18",
+          detected: true,
+        },
+      },
+      units: {
+        u_heg_vet: {
+          id: "u_heg_vet",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_heg_mil: {
+          id: "u_heg_mil",
+          templateId: "heg_militia",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_19",
+          environId: "env_p_19",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+
+    // On wild planet p_18 with detected enemy operative & Int 3: conditional runs feasible choose_one option only,
+    // and staticMilitiaOnly spares heg_vet (environCombat 3).
+    const onWild = applyGalacticAction(withContext, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+    }).state;
+    assert.equal(onWild.planets["p_18"]?.loyalty, loyalty18 - 1);
+    assert.equal(onWild.units["u_heg_vet"]?.status, "on_map");
+
+    // On urban planet p_19 (no detected enemy operative either): conditional is false (loyalty unchanged),
+    // and staticMilitiaOnly eliminates static heg_militia.
+    const onUrban = applyGalacticAction(withContext, {
+      kind: "galactic.revealSecret",
+      planetId: "p_19",
+    }).state;
+    assert.equal(onUrban.planets["p_19"]?.loyalty, loyalty19);
+    assert.equal(onUrban.units["u_heg_mil"]?.status, "eliminated");
   });
 });

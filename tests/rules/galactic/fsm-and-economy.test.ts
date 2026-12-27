@@ -644,22 +644,16 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
     assert.equal(state.units["u_heg_hidden"]?.revealed, true);
 
-    // Advance through PT2..PT4 so `ge_turn_reveal` expires at PT4
+    // Advance through PT2..PT4 so `ge_turn_reveal` expires AND turn-duration reveal reverts to false automatically
     state = finishInsurgentPlayerTurn(state).state;
     state = runHegemonyCheckpoint(state).state;
+    assert.equal(state.units["u_heg_hidden"]?.revealed, true);
     state = finishInsurgentPlayerTurn(state).state;
     state = runHegemonyCheckpoint(state).state;
     assert.equal(state.turn, 3);
     assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_turn_reveal"), false);
-
-    // Re-hide unit and verify expired `ge_turn_reveal` no longer fires on Turn 3
-    state = {
-      ...state,
-      units: {
-        ...state.units,
-        u_heg_hidden: { ...state.units["u_heg_hidden"]!, revealed: false },
-      },
-    };
+    assert.equal(state.units["u_heg_hidden"]?.revealed, false);
+    assert.equal(state.units["u_heg_hidden"]?.revealedUntilTurnEnd, false);
 
     // Turn 3 draws `permanent` event targeting `resource_administration` -> fires immediately on entering resource_administration
     const loyaltyBeforeTurn3 = state.planets["p_10"]!.loyalty;
@@ -877,5 +871,133 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(isOperativeExcludedByQuestioning(state, "op_ins_prisoner"), false);
     assert.equal(validateOperativeAvailableForMission(state, "op_heg_1", "hegemony").valid, true);
     assert.equal(validateOperativeAvailableForMission(state, "op_ins_prisoner", "insurgent").valid, true);
+  });
+
+  it("blocks Insurgent purchases and PDB adjustments before compulsory upkeep and uses prototype-safe force-pool counters", () => {
+    // 1. On Turn 1 entering resource_administration (sub-stage = upkeep, upkeepCompletedThisTurn = false),
+    // both Insurgent purchases (even empty) and PDB posture adjustments are rejected without advancing sub-stage.
+    let state = createGalacticTestState({ stage: "galactic_event", setupStage: "complete", turn: 1 });
+    state = resolveGalacticEventStage(state).state;
+    assert.equal(state.resourceAdminSubStage, "upkeep");
+    assert.equal(state.upkeepCompletedThisTurn, false);
+
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.purchaseUnits",
+        role: "insurgent",
+        purchases: [],
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.adjustPdbPosture",
+        role: "insurgent",
+        adjustments: [],
+      }).valid,
+      false,
+    );
+    assert.equal(state.resourceAdminSubStage, "upkeep");
+
+    // Compulsory upkeep still succeeds and allows exiting Resource Administration cleanly
+    state = applyGalacticAction(state, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
+    }).state;
+    assert.equal(state.upkeepCompletedThisTurn, true);
+    assert.equal(state.resourceAdminSubStage, "purchase");
+    state = finishResourceAdministrationStage(state).state;
+    assert.equal(state.stage, "strategic_assignment");
+
+    // 2. Prototype-safe force-pool validation rejects template ID "constructor" with pool 0
+    // in both validatePurchaseUnits and validateSetupDeploy (never decrementing pool to -1).
+    const ctorTemplate = {
+      id: "constructor",
+      role: "hegemony" as const,
+      resourceCost: 1,
+      upkeepCost: 0,
+      unpaidUpkeepBehavior: "remove" as const,
+      recruitmentCategory: "any" as const,
+      recruitmentSources: ["resource_track" as const],
+      atrocityCapabilities: [],
+      environCombat: 1,
+      spaceCombat: 0,
+      mobile: false,
+    };
+    const purchaseCtorState = {
+      ...createGalacticTestState({ stage: "resource_administration", setupStage: "complete", turn: 1 }),
+      upkeepCompletedThisTurn: true,
+      resourceAdminSubStage: "purchase" as const,
+      unitTemplates: {
+        ...createGalacticTestState().unitTemplates,
+        constructor: ctorTemplate,
+      },
+      unitPool: {
+        ...createGalacticTestState().unitPool,
+        constructor: 0,
+      },
+    };
+    assert.equal(
+      validateGalacticAction(purchaseCtorState, {
+        kind: "galactic.purchaseUnits",
+        role: "hegemony",
+        purchases: [{ unitTemplateId: "constructor", planetId: "p_01", environId: "env_p_01" }],
+      }).valid,
+      false,
+    );
+    assert.equal(purchaseCtorState.unitPool["constructor"], 0);
+
+    const setupCtorState = {
+      ...createGalacticTestState({ stage: "setup", setupStage: "setup_deploy_hegemony" }),
+      unitTemplates: {
+        ...createGalacticTestState().unitTemplates,
+        constructor: ctorTemplate,
+      },
+      unitPool: {
+        ...createGalacticTestState().unitPool,
+        constructor: 0,
+      },
+    };
+    assert.equal(
+      validateGalacticAction(setupCtorState, {
+        kind: "galactic.setupDeploy",
+        role: "hegemony",
+        unitPlacements: [{ unitTemplateId: "constructor", planetId: "p_01", environId: "env_p_01" }],
+        operativePlacements: [],
+      }).valid,
+      false,
+    );
+
+    // 3. Independent reveal grants (revealedUntilTurnEnd undefined/false) survive PT4 end-of-turn cleanup
+    const indepRevealState = {
+      ...createGalacticTestState({ stage: "pt4_hegemony", setupStage: "complete", turn: 1 }),
+      units: {
+        u_indep: {
+          id: "u_indep",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_turn: {
+          id: "u_turn",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_06",
+          environId: "env_p_06",
+          status: "on_map" as const,
+          revealed: true,
+          revealedUntilTurnEnd: true,
+        },
+      },
+    };
+    const afterPt4Cleanup = runHegemonyCheckpoint(indepRevealState).state;
+    assert.equal(afterPt4Cleanup.units["u_indep"]?.revealed, true);
+    assert.equal(afterPt4Cleanup.units["u_turn"]?.revealed, false);
   });
 });

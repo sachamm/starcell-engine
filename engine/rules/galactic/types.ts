@@ -144,6 +144,9 @@ export interface GalacticEnvironState {
   readonly devastated: boolean;
   readonly suppressed: boolean;
   readonly suppressedUntilTurn?: number | null;
+  readonly coupRating?: number;
+  readonly hasCoupMarker?: boolean;
+  readonly friendlyCampRoles?: readonly Role[];
 }
 
 export type UnitRecruitmentCategory = "urban" | "wild" | "space" | "any";
@@ -166,6 +169,7 @@ export interface GalacticUnitTemplate {
   readonly atrocityCapabilities: readonly AtrocityKind[];
   readonly environCombat: number;
   readonly spaceCombat: number;
+  readonly mobile?: boolean;
 }
 
 export interface GalacticUnitState {
@@ -177,6 +181,7 @@ export interface GalacticUnitState {
   readonly environId: EnvironId | null;
   readonly status: "on_map" | "eliminated" | "pool";
   readonly revealed: boolean;
+  readonly revealedUntilTurnEnd?: boolean;
 }
 
 export interface GalacticOperativeState {
@@ -190,6 +195,13 @@ export interface GalacticOperativeState {
   readonly intelligence: number;
   readonly navigation: number;
   readonly spaceLeadership: number;
+  readonly combat?: number;
+  readonly diplomacy?: number;
+  readonly hiding?: number;
+  readonly search?: number;
+  readonly evasion?: number;
+  readonly leadership?: number;
+  readonly tags?: readonly string[];
   readonly detected: boolean;
   readonly disabled: boolean;
   readonly disabledUntilPhaseEnd?: boolean;
@@ -306,6 +318,11 @@ export interface PendingResourceTheftState {
   readonly targetPlanetId: PlanetId;
 }
 
+export interface PendingQuestioningResolutionState {
+  readonly interrogatorId: OperativeId;
+  readonly prisonerId: OperativeId;
+}
+
 export interface GalacticVictoryOutcome {
   readonly winner: Role;
   readonly reason: string;
@@ -351,6 +368,7 @@ export interface GalacticState {
   readonly pendingArchiveTrapPlanetId: PlanetId | null;
   readonly pendingIntelRewardRole: Role | null;
   readonly pendingResourceTheft: PendingResourceTheftState | null;
+  readonly pendingQuestioningResolution: PendingQuestioningResolutionState | null;
   readonly victoryConditionAst?: VictoryConditionAstDef;
   readonly populationHomeworldPlanetIds: readonly PlanetId[];
   readonly rng: SeededRngState;

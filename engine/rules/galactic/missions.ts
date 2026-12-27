@@ -109,12 +109,71 @@ export function validateOperativeAvailableForMission(
   return { valid: true };
 }
 
+/**
+ * Marks a successful Question Prisoner mission completion so `mode: "resolve"` can consume it
+ * once to award automatic Hegemony HQ intel.
+ */
+export function resolveQuestionPrisonerMissionCompletion(
+  state: GalacticState,
+  params: { readonly interrogatorId: OperativeId; readonly prisonerId: OperativeId },
+): GalacticStepResult {
+  const interrogator = Object.hasOwn(state.operatives, params.interrogatorId)
+    ? state.operatives[params.interrogatorId]
+    : undefined;
+  const prisoner = Object.hasOwn(state.operatives, params.prisonerId)
+    ? state.operatives[params.prisonerId]
+    : undefined;
+  if (
+    interrogator === undefined ||
+    interrogator.role !== "hegemony" ||
+    interrogator.lane === "eliminated" ||
+    interrogator.lane === "prisoner" ||
+    interrogator.lane === "reserve" ||
+    interrogator.disabled
+  ) {
+    throw new Error(`Interrogator "${params.interrogatorId}" must be an active Hegemony operative.`);
+  }
+  if (prisoner === undefined || prisoner.role !== "insurgent" || prisoner.lane !== "prisoner") {
+    throw new Error(`Target "${params.prisonerId}" must be an Insurgent prisoner.`);
+  }
+  if (interrogator.environId === null || interrogator.environId !== prisoner.environId) {
+    throw new Error("Question Prisoner requires interrogator and prisoner in the same environ.");
+  }
+  if (interrogator.questioningPrisonerId !== prisoner.id) {
+    throw new Error(
+      `No active questioning relationship between "${interrogator.id}" and prisoner "${prisoner.id}".`,
+    );
+  }
+  const nextState: GalacticState = {
+    ...state,
+    pendingQuestioningResolution: Object.freeze({
+      interrogatorId: interrogator.id,
+      prisonerId: prisoner.id,
+    }),
+  };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.question_prisoner_mission_completed",
+    actorRole: "hegemony",
+    procedureRoot: "galactic.missions",
+    summary: `Question Prisoner mission succeeded for "${interrogator.id}" questioning "${prisoner.id}".`,
+    detail: {
+      interrogatorId: interrogator.id,
+      prisonerId: prisoner.id,
+    },
+  });
+  return { state: withBeat, beats: [beat] };
+}
+
 export function validateQuestionPrisoner(
   state: GalacticState,
   action: QuestionPrisonerAction,
 ): GalacticValidationResult {
-  const interrogator = state.operatives[action.interrogatorId];
-  const prisoner = state.operatives[action.prisonerId];
+  const interrogator = Object.hasOwn(state.operatives, action.interrogatorId)
+    ? state.operatives[action.interrogatorId]
+    : undefined;
+  const prisoner = Object.hasOwn(state.operatives, action.prisonerId)
+    ? state.operatives[action.prisonerId]
+    : undefined;
   if (
     interrogator === undefined ||
     interrogator.role !== "hegemony" ||
@@ -164,6 +223,18 @@ export function validateQuestionPrisoner(
       reason: "Suspended questioning requires explicit owner-controlled allowPrisonerHealing decision.",
     };
   }
+  if (
+    action.mode === "resolve" &&
+    (state.pendingQuestioningResolution === null ||
+      state.pendingQuestioningResolution.interrogatorId !== action.interrogatorId ||
+      state.pendingQuestioningResolution.prisonerId !== action.prisonerId)
+  ) {
+    return {
+      valid: false,
+      reason:
+        "Resolving Question Prisoner for HQ intel requires a pending successful Question Prisoner mission completion.",
+    };
+  }
   return { valid: true };
 }
 
@@ -181,8 +252,13 @@ export function applyQuestionPrisoner(
 
   if (action.mode === "start") {
     // Excludes guards/prisoners from other missions and disturbs prisoner (blocking healing).
+    const pendingMatches =
+      state.pendingQuestioningResolution !== null &&
+      state.pendingQuestioningResolution.interrogatorId === interrogator.id &&
+      state.pendingQuestioningResolution.prisonerId === prisoner.id;
     const nextState: GalacticState = {
       ...state,
+      pendingQuestioningResolution: pendingMatches ? null : state.pendingQuestioningResolution,
       operatives: {
         ...state.operatives,
         [interrogator.id]: {
@@ -213,8 +289,13 @@ export function applyQuestionPrisoner(
   if (action.mode === "suspend_and_heal_choice") {
     const allowHeal = Boolean(action.allowPrisonerHealing);
     const healedWounds = allowHeal ? Math.max(0, prisoner.wounds - 1) : prisoner.wounds;
+    const pendingMatches =
+      state.pendingQuestioningResolution !== null &&
+      state.pendingQuestioningResolution.interrogatorId === interrogator.id &&
+      state.pendingQuestioningResolution.prisonerId === prisoner.id;
     const nextState: GalacticState = {
       ...state,
+      pendingQuestioningResolution: pendingMatches ? null : state.pendingQuestioningResolution,
       operatives: {
         ...state.operatives,
         [interrogator.id]: {
@@ -246,9 +327,11 @@ export function applyQuestionPrisoner(
     return { state: withBeat, beats: [beat] };
   }
 
-  // mode === "resolve": completes questioning, keeps prisoner disturbed, yields Hegemony HQ intel gain.
+  // mode === "resolve": completes questioning, consumes pending completion, keeps prisoner disturbed,
+  // and yields Hegemony HQ intel gain.
   let nextState: GalacticState = {
     ...state,
+    pendingQuestioningResolution: null,
     operatives: {
       ...state.operatives,
       [interrogator.id]: {
@@ -470,7 +553,7 @@ export function applyChooseIntelReward(
       unit.environId === action.reward.environId &&
       !unit.revealed
     ) {
-      updatedUnits[unit.id] = { ...unit, revealed: true };
+      updatedUnits[unit.id] = { ...unit, revealed: true, revealedUntilTurnEnd: false };
       revealedIds.push(unit.id);
     }
   }

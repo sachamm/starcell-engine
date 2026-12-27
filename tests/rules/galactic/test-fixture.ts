@@ -147,6 +147,7 @@ export function createGalacticTestState(options?: {
       atrocityCapabilities: ["devastate_environ"],
       environCombat: 4,
       spaceCombat: 2,
+      mobile: true,
     },
     heg_vet: {
       id: "heg_vet",
@@ -159,6 +160,20 @@ export function createGalacticTestState(options?: {
       atrocityCapabilities: [],
       environCombat: 3,
       spaceCombat: 1,
+      mobile: true,
+    },
+    heg_militia: {
+      id: "heg_militia",
+      role: "hegemony",
+      resourceCost: 2,
+      upkeepCost: 0,
+      unpaidUpkeepBehavior: "remove",
+      recruitmentCategory: "any",
+      recruitmentSources: ["resource_track"],
+      atrocityCapabilities: [],
+      environCombat: 1,
+      spaceCombat: 0,
+      mobile: false,
     },
     heg_dreadnought: {
       id: "heg_dreadnought",
@@ -171,6 +186,7 @@ export function createGalacticTestState(options?: {
       atrocityCapabilities: ["devastate_environ", "destroy_planet"],
       environCombat: 0,
       spaceCombat: 6,
+      mobile: true,
     },
     ins_urban_cell: {
       id: "ins_urban_cell",
@@ -183,6 +199,7 @@ export function createGalacticTestState(options?: {
       atrocityCapabilities: [],
       environCombat: 2,
       spaceCombat: 0,
+      mobile: true,
     },
     ins_wild_ranger: {
       id: "ins_wild_ranger",
@@ -195,6 +212,7 @@ export function createGalacticTestState(options?: {
       atrocityCapabilities: [],
       environCombat: 2,
       spaceCombat: 0,
+      mobile: true,
     },
     ins_hq_elite: {
       id: "ins_hq_elite",
@@ -207,6 +225,7 @@ export function createGalacticTestState(options?: {
       atrocityCapabilities: [],
       environCombat: 4,
       spaceCombat: 2,
+      mobile: true,
     },
     ins_militia: {
       id: "ins_militia",
@@ -219,6 +238,7 @@ export function createGalacticTestState(options?: {
       atrocityCapabilities: [],
       environCombat: 1,
       spaceCombat: 0,
+      mobile: false,
     },
   };
 
@@ -400,6 +420,7 @@ export function createGalacticTestState(options?: {
     unitPool: {
       heg_elite: 5,
       heg_vet: 5,
+      heg_militia: 5,
       heg_dreadnought: 2,
       ins_urban_cell: 5,
       ins_wild_ranger: 5,
@@ -472,6 +493,7 @@ export function createGalacticTestState(options?: {
     pendingArchiveTrapPlanetId: null,
     pendingIntelRewardRole: null,
     pendingResourceTheft: null,
+    pendingQuestioningResolution: null,
     populationHomeworldPlanetIds: ["p_04"],
     rng: createRng(options?.seed ?? 42),
     outcome: null,

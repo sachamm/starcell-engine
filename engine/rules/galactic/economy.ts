@@ -107,10 +107,24 @@ export function validateDeclareTaxation(
   state: GalacticState,
   action: DeclareTaxationAction,
 ): GalacticValidationResult {
+  if (state.stage !== "resource_administration") {
+    return {
+      valid: false,
+      reason: `Taxation may only be declared during the resource_administration stage (current stage: "${state.stage}").`,
+    };
+  }
+  if (state.resourceAdminSubStage !== "taxation") {
+    return {
+      valid: false,
+      reason: `Taxation is only valid during the taxation sub-stage (current sub-stage: "${state.resourceAdminSubStage}").`,
+    };
+  }
   if (state.turn <= 1) {
     return { valid: false, reason: "Taxation is excluded on Game Turn 1." };
   }
-  const province = state.provinces[action.provinceId];
+  const province = Object.hasOwn(state.provinces, action.provinceId)
+    ? state.provinces[action.provinceId]
+    : undefined;
   if (province === undefined) {
     return { valid: false, reason: `Unknown province "${action.provinceId}".` };
   }
@@ -332,7 +346,10 @@ export function applyPayUpkeep(
     // Unpaid unit: elites with `replace_or_remove` downgrade to an available veteran
     // from the force pool first, and are permanently removed only when the pool is empty.
     const replacementId = tpl.replacementUnitId;
-    const poolAvailable = replacementId !== undefined ? (updatedPool[replacementId] ?? 0) : 0;
+    const poolAvailable =
+      replacementId !== undefined && Object.hasOwn(updatedPool, replacementId)
+        ? updatedPool[replacementId]!
+        : 0;
 
     if (
       tpl.unpaidUpkeepBehavior === "replace_or_remove" &&
@@ -340,7 +357,8 @@ export function applyPayUpkeep(
       poolAvailable > 0
     ) {
       updatedPool[replacementId] = poolAvailable - 1;
-      updatedPool[unit.templateId] = (updatedPool[unit.templateId] ?? 0) + 1;
+      updatedPool[unit.templateId] =
+        (Object.hasOwn(updatedPool, unit.templateId) ? updatedPool[unit.templateId]! : 0) + 1;
       updatedUnits[unit.id] = {
         ...unit,
         templateId: replacementId,
@@ -415,10 +433,22 @@ export function validatePurchaseUnits(
   state: GalacticState,
   action: PurchaseUnitsAction,
 ): GalacticValidationResult {
-  if (action.role === "hegemony" && !state.upkeepCompletedThisTurn) {
+  if (state.stage !== "resource_administration") {
+    return {
+      valid: false,
+      reason: `Unit purchases may only be made during the resource_administration stage (current stage: "${state.stage}").`,
+    };
+  }
+  if (!state.upkeepCompletedThisTurn) {
     return {
       valid: false,
       reason: "Compulsory upkeep must be completed strictly before discretionary unit purchases.",
+    };
+  }
+  if (state.resourceAdminSubStage !== "purchase") {
+    return {
+      valid: false,
+      reason: `Unit purchases are only valid during the purchase sub-stage (current sub-stage: "${state.resourceAdminSubStage}").`,
     };
   }
 
@@ -435,10 +465,12 @@ export function validatePurchaseUnits(
   }
 
   let totalCost = 0;
-  const poolDelta: Record<UnitTemplateId, number> = {};
+  const poolDelta = new Map<UnitTemplateId, number>();
 
   for (const item of action.purchases) {
-    const tpl = state.unitTemplates[item.unitTemplateId];
+    const tpl = Object.hasOwn(state.unitTemplates, item.unitTemplateId)
+      ? state.unitTemplates[item.unitTemplateId]
+      : undefined;
     if (tpl === undefined) {
       return { valid: false, reason: `Unknown unit template "${item.unitTemplateId}".` };
     }
@@ -459,8 +491,12 @@ export function validatePurchaseUnits(
       };
     }
 
-    const planet = state.planets[item.planetId];
-    const environ = state.environs[item.environId];
+    const planet = Object.hasOwn(state.planets, item.planetId)
+      ? state.planets[item.planetId]
+      : undefined;
+    const environ = Object.hasOwn(state.environs, item.environId)
+      ? state.environs[item.environId]
+      : undefined;
     if (planet === undefined || planet.politicalState === "destroyed") {
       return { valid: false, reason: `Planet "${item.planetId}" is invalid or destroyed.` };
     }
@@ -468,16 +504,18 @@ export function validatePurchaseUnits(
       return { valid: false, reason: `Environ "${item.environId}" is invalid or devastated.` };
     }
 
-    // Force-pool inventory exhaustion check
-    const used = (poolDelta[item.unitTemplateId] ?? 0) + 1;
-    const available = state.unitPool[item.unitTemplateId] ?? 0;
+    // Force-pool inventory exhaustion check (prototype-safe Map accumulator + Object.hasOwn)
+    const used = (poolDelta.get(item.unitTemplateId) ?? 0) + 1;
+    const available = Object.hasOwn(state.unitPool, item.unitTemplateId)
+      ? state.unitPool[item.unitTemplateId]!
+      : 0;
     if (used > available) {
       return {
         valid: false,
         reason: `Force pool exhausted for unit template "${item.unitTemplateId}".`,
       };
     }
-    poolDelta[item.unitTemplateId] = used;
+    poolDelta.set(item.unitTemplateId, used);
 
     // Capital-dependent deployment for Hegemony (unless Turn 1 purchase exception explicitly applies)
     if (action.role === "hegemony") {
@@ -550,7 +588,10 @@ export function applyPurchaseUnits(
     const tpl = state.unitTemplates[item.unitTemplateId]!;
     const planet = state.planets[item.planetId]!;
     totalCost += tpl.resourceCost;
-    updatedPool[item.unitTemplateId] = (updatedPool[item.unitTemplateId] ?? 0) - 1;
+    const currentPool = Object.hasOwn(updatedPool, item.unitTemplateId)
+      ? updatedPool[item.unitTemplateId]!
+      : 0;
+    updatedPool[item.unitTemplateId] = currentPool - 1;
 
     const unitId = `gal-unit-${nextUnitSeq}`;
     nextUnitSeq += 1;
@@ -629,7 +670,9 @@ export function applyLocalUprisingMilitia(
     readonly galacticResourceCredit: number;
   },
 ): GalacticStepResult {
-  const militiaTpl = state.unitTemplates[params.militiaTemplateId];
+  const militiaTpl = Object.hasOwn(state.unitTemplates, params.militiaTemplateId)
+    ? state.unitTemplates[params.militiaTemplateId]
+    : undefined;
   if (
     militiaTpl === undefined ||
     militiaTpl.role !== "insurgent" ||
@@ -639,8 +682,12 @@ export function applyLocalUprisingMilitia(
       `Unit template "${params.militiaTemplateId}" is not an Insurgent uprising militia template.`,
     );
   }
-  const planet = state.planets[params.planetId];
-  const environ = state.environs[params.environId];
+  const planet = Object.hasOwn(state.planets, params.planetId)
+    ? state.planets[params.planetId]
+    : undefined;
+  const environ = Object.hasOwn(state.environs, params.environId)
+    ? state.environs[params.environId]
+    : undefined;
   if (planet === undefined || planet.politicalState === "destroyed") {
     throw new Error(`Cannot spawn uprising militia on invalid/destroyed planet "${params.planetId}".`);
   }
@@ -648,7 +695,9 @@ export function applyLocalUprisingMilitia(
     throw new Error(`Cannot spawn uprising militia in invalid/devastated environ "${params.environId}".`);
   }
 
-  const availablePool = state.unitPool[params.militiaTemplateId] ?? 0;
+  const availablePool = Object.hasOwn(state.unitPool, params.militiaTemplateId)
+    ? state.unitPool[params.militiaTemplateId]!
+    : 0;
   const spawnCount = Math.min(Math.max(0, params.militiaCount), availablePool);
   let nextUnitSeq = state.nextUnitSeq;
   const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
@@ -724,6 +773,25 @@ export function validateAdjustPdbPosture(
   state: GalacticState,
   action: AdjustPdbPostureAction,
 ): GalacticValidationResult {
+  if (state.stage !== "resource_administration") {
+    return {
+      valid: false,
+      reason: `PDB posture adjustments may only be made during the resource_administration stage (current stage: "${state.stage}").`,
+    };
+  }
+  if (!state.upkeepCompletedThisTurn) {
+    return {
+      valid: false,
+      reason: "Compulsory upkeep must be completed strictly before PDB posture adjustments.",
+    };
+  }
+  if (state.resourceAdminSubStage !== "pdb_posture") {
+    return {
+      valid: false,
+      reason: `PDB posture adjustments are only valid during the pdb_posture sub-stage (current sub-stage: "${state.resourceAdminSubStage}").`,
+    };
+  }
+
   let totalCost = 0;
   const seenPlanets = new Set<PlanetId>();
 
@@ -736,7 +804,9 @@ export function validateAdjustPdbPosture(
     }
     seenPlanets.add(adj.planetId);
 
-    const planet = state.planets[adj.planetId];
+    const planet = Object.hasOwn(state.planets, adj.planetId)
+      ? state.planets[adj.planetId]
+      : undefined;
     if (planet === undefined || planet.politicalState === "destroyed") {
       return { valid: false, reason: `Planet "${adj.planetId}" is invalid or destroyed.` };
     }

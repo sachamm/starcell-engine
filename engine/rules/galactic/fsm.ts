@@ -69,7 +69,7 @@ export function validateSetupDeploy(
     };
   }
 
-  const poolCounts: Record<UnitTemplateId, number> = {};
+  const poolCounts = new Map<UnitTemplateId, number>();
   for (const u of action.unitPlacements) {
     if (!Object.hasOwn(state.unitTemplates, u.unitTemplateId)) {
       return { valid: false, reason: `Unknown unit template "${u.unitTemplateId}".` };
@@ -78,30 +78,42 @@ export function validateSetupDeploy(
     if (tpl.role !== action.role) {
       return { valid: false, reason: `Invalid unit template "${u.unitTemplateId}" for ${action.role}.` };
     }
-    const nextUsed = (poolCounts[u.unitTemplateId] ?? 0) + 1;
-    const available = state.unitPool[u.unitTemplateId] ?? 0;
+    const nextUsed = (poolCounts.get(u.unitTemplateId) ?? 0) + 1;
+    const available = Object.hasOwn(state.unitPool, u.unitTemplateId)
+      ? state.unitPool[u.unitTemplateId]!
+      : 0;
     if (nextUsed > available) {
       return {
         valid: false,
         reason: `Setup deployment exceeds available force pool for "${u.unitTemplateId}" (${nextUsed} > ${available}).`,
       };
     }
-    poolCounts[u.unitTemplateId] = nextUsed;
+    poolCounts.set(u.unitTemplateId, nextUsed);
 
-    const planet = state.planets[u.planetId];
-    const env = state.environs[u.environId];
+    const planet = Object.hasOwn(state.planets, u.planetId)
+      ? state.planets[u.planetId]
+      : undefined;
+    const env = Object.hasOwn(state.environs, u.environId)
+      ? state.environs[u.environId]
+      : undefined;
     if (planet === undefined || env === undefined || env.planetId !== planet.id) {
       return { valid: false, reason: `Invalid placement location "${u.planetId}/${u.environId}".` };
     }
   }
 
   for (const opPlacement of action.operativePlacements) {
-    const op = state.operatives[opPlacement.operativeId];
+    const op = Object.hasOwn(state.operatives, opPlacement.operativeId)
+      ? state.operatives[opPlacement.operativeId]
+      : undefined;
     if (op === undefined || op.role !== action.role) {
       return { valid: false, reason: `Invalid operative "${opPlacement.operativeId}" for ${action.role}.` };
     }
-    const planet = state.planets[opPlacement.planetId];
-    const env = state.environs[opPlacement.environId];
+    const planet = Object.hasOwn(state.planets, opPlacement.planetId)
+      ? state.planets[opPlacement.planetId]
+      : undefined;
+    const env = Object.hasOwn(state.environs, opPlacement.environId)
+      ? state.environs[opPlacement.environId]
+      : undefined;
     if (planet === undefined || env === undefined || env.planetId !== planet.id) {
       return { valid: false, reason: `Invalid operative location "${opPlacement.planetId}/${opPlacement.environId}".` };
     }
@@ -138,7 +150,7 @@ export function applySetupDeploy(
       status: "on_map",
       revealed: false,
     };
-    if ((updatedPool[u.unitTemplateId] ?? 0) > 0) {
+    if (Object.hasOwn(updatedPool, u.unitTemplateId) && updatedPool[u.unitTemplateId]! > 0) {
       updatedPool[u.unitTemplateId] = updatedPool[u.unitTemplateId]! - 1;
     }
   }
@@ -379,7 +391,12 @@ function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
         : {}),
     };
   }
-  return { ...state, operatives: updatedOperatives, pendingResourceTheft: null };
+  return {
+    ...state,
+    operatives: updatedOperatives,
+    pendingResourceTheft: null,
+    pendingQuestioningResolution: null,
+  };
 }
 
 /**
@@ -580,10 +597,32 @@ export function runHegemonyCheckpoint(
       : env;
   }
 
+  let updatedUnits = current.units;
+  if (isEndOfTurn) {
+    let unitsChanged = false;
+    const nextUnits: Record<UnitId, GalacticUnitState> = {};
+    for (const [uid, unit] of Object.entries(current.units)) {
+      if (unit.revealedUntilTurnEnd === true) {
+        unitsChanged = true;
+        nextUnits[uid] = {
+          ...unit,
+          revealed: false,
+          revealedUntilTurnEnd: false,
+        };
+      } else {
+        nextUnits[uid] = unit;
+      }
+    }
+    if (unitsChanged) {
+      updatedUnits = nextUnits;
+    }
+  }
+
   current = clearPlayerTurnTransientFlags({
     ...current,
     planets: updatedPlanets,
     environs: updatedEnvirons,
+    units: updatedUnits,
     galacticEvents: nextGalacticEvents,
   });
 

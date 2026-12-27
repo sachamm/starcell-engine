@@ -373,6 +373,20 @@ export function buildGalacticPrompt(
     });
   }
 
+  if (state.pendingQuestioningResolution !== null) {
+    return Object.freeze({
+      promptId,
+      role: "hegemony",
+      kind: "galactic.questionPrisoner",
+      passLabel: "Skip Questioning",
+      context: Object.freeze({
+        interrogatorId: state.pendingQuestioningResolution.interrogatorId,
+        prisonerId: state.pendingQuestioningResolution.prisonerId,
+        mode: "resolve",
+      }),
+    });
+  }
+
   if (state.stage === "setup") {
     if (state.setupStage === "setup_place_secrets") {
       return Object.freeze({
