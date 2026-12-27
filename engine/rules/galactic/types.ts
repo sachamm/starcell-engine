@@ -142,6 +142,7 @@ export interface GalacticEnvironState {
   readonly isHqEligible: boolean;
   readonly devastated: boolean;
   readonly suppressed: boolean;
+  readonly suppressedUntilTurn?: number | null;
 }
 
 export type UnitRecruitmentCategory = "urban" | "wild" | "space" | "any";
@@ -277,6 +278,13 @@ export interface AtrocityHistoryRecord {
   readonly unitId: UnitId;
 }
 
+export interface GalacticQuestDef {
+  readonly id: EntityId;
+  readonly requiredFlags?: readonly string[];
+  readonly setFlags?: readonly string[];
+  readonly rewardResources?: number;
+}
+
 export interface GalacticQuestProgressState {
   readonly completedQuestIds: readonly EntityId[];
   readonly flags: Readonly<Record<string, boolean>>;
@@ -321,6 +329,7 @@ export interface GalacticState {
   readonly hq: GalacticHqState;
   readonly atrocityOpportunity: AtrocityOpportunityState;
   readonly atrocityHistory: readonly AtrocityHistoryRecord[];
+  readonly questCatalog?: Readonly<Record<EntityId, GalacticQuestDef>>;
   readonly questProgress: GalacticQuestProgressState;
   readonly intelMissionVpByRole: Readonly<Record<Role, number>>;
   readonly pendingArchiveTrapPlanetId: PlanetId | null;
@@ -461,15 +470,12 @@ export interface OrbitalStrikeAction {
   readonly targetPlanetId: PlanetId;
   readonly targetEnvironId: EnvironId;
   readonly attributeUsed: "spaceLeadership" | "navigation";
-  readonly difficulty: number;
-  readonly forcedRoll?: number;
 }
 
 export interface ResourceTheftAction {
   readonly kind: "galactic.resourceTheft";
   readonly operativeId: OperativeId;
   readonly targetPlanetId: PlanetId;
-  readonly amountStolen: number;
   readonly deductFromHegemony?: boolean;
 }
 
@@ -478,9 +484,6 @@ export interface SpecialQuestAction {
   readonly questId: EntityId;
   readonly operativeId: OperativeId;
   readonly targetPlanetId: PlanetId;
-  readonly requiredFlags?: readonly string[];
-  readonly setFlags?: readonly string[];
-  readonly rewardResources?: number;
   readonly choiceId?: string;
 }
 

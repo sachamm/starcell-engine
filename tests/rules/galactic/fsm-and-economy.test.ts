@@ -43,6 +43,21 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(state.hq.revealed, false);
     assert.equal(state.setupStage, "setup_deploy_hegemony");
 
+    // Over-allocation during setup deployment is rejected (dreadnought pool is 2)
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.setupDeploy",
+        role: "hegemony",
+        unitPlacements: [
+          { unitTemplateId: "heg_dreadnought", planetId: "p_01", environId: "env_p_01" },
+          { unitTemplateId: "heg_dreadnought", planetId: "p_01", environId: "env_p_01" },
+          { unitTemplateId: "heg_dreadnought", planetId: "p_01", environId: "env_p_01" },
+        ],
+        operativePlacements: [],
+      }).valid,
+      false,
+    );
+
     // Stage 4: Hegemony deployment
     state = applyGalacticAction(state, {
       kind: "galactic.setupDeploy",
@@ -139,6 +154,16 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     // Turn 2 draws `until_game_turn_end` event; Turn 3 draws `permanent` event; verify expiry vs persistence
     state = resolveGalacticEventStage(state).state;
     assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_turn"), true);
+    // Mandatory taxation cannot be bypassed on Turn 2
+    assert.equal(
+      validateGalacticAction(state, { kind: "galactic.payUpkeep", paidUnitIds: [], paidPdbPlanetIds: [] }).valid,
+      false,
+    );
+    state = applyGalacticAction(state, {
+      kind: "galactic.declareTaxation",
+      provinceId: "prov_1",
+      ratesByPlanetId: {},
+    }).state;
     state = applyGalacticAction(state, { kind: "galactic.payUpkeep", paidUnitIds: [], paidPdbPlanetIds: [] }).state;
     state = finishResourceAdministrationStage(state).state;
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
@@ -155,6 +180,11 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     // Turn 3 draws `permanent` event which persists across PT4
     state = resolveGalacticEventStage(state).state;
     assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_perm"), true);
+    state = applyGalacticAction(state, {
+      kind: "galactic.declareTaxation",
+      provinceId: "prov_2",
+      ratesByPlanetId: {},
+    }).state;
     state = applyGalacticAction(state, { kind: "galactic.payUpkeep", paidUnitIds: [], paidPdbPlanetIds: [] }).state;
     state = finishResourceAdministrationStage(state).state;
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
@@ -323,8 +353,9 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       false,
     );
 
-    // Pay 0 upkeep: u_e1 downgrades to heg_vet (pool 1->0), u_e2 removed permanently (pool empty),
+    // Pay 0 upkeep (advance taxation sub-stage first): u_e1 downgrades to heg_vet (pool 1->0), u_e2 removed permanently (pool empty),
     // L2 PDB on p_01 drops to L1, Insurgent unit is exempt from upkeep.
+    state = { ...state, resourceAdminSubStage: "upkeep" };
     state = applyGalacticAction(state, {
       kind: "galactic.payUpkeep",
       paidUnitIds: [],

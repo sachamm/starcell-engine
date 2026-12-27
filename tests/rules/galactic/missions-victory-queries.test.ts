@@ -9,6 +9,8 @@ import {
   isOperativeExcludedByQuestioning,
   isPrisonerHealingBlocked,
   resolveGalacticIntelligenceCompletion,
+  resolveOrbitalStrikeWithRoll,
+  runHegemonyCheckpoint,
   validateGalacticAction,
 } from "../../../engine/rules/galactic/index.js";
 import {
@@ -82,7 +84,31 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(isOperativeExcludedByQuestioning(state, "op_ins_prisoner"), true);
     assert.equal(isPrisonerHealingBlocked(state, "op_ins_prisoner"), true);
 
-    // Suspended questioning allows owner-controlled healing choice
+    // Excluded interrogator & guard cannot execute other missions while questioning is active
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.orbitalStrike",
+        actorRole: "hegemony",
+        operativeId: "op_heg_1",
+        targetPlanetId: "p_06",
+        targetEnvironId: "env_p_06",
+        attributeUsed: "spaceLeadership",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.orbitalStrike",
+        actorRole: "hegemony",
+        operativeId: "op_heg_guard",
+        targetPlanetId: "p_06",
+        targetEnvironId: "env_p_06",
+        attributeUsed: "spaceLeadership",
+      }).valid,
+      false,
+    );
+
+    // Suspended questioning allows owner-controlled healing choice & clears relationship
     state = applyGalacticAction(state, {
       kind: "galactic.questionPrisoner",
       interrogatorId: "op_heg_1",
@@ -92,7 +118,24 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     }).state;
     assert.equal(state.operatives["op_ins_prisoner"]?.wounds, 1);
 
-    // Resolving questioning yields Hegemony automatic 2-planet HQ intel exclusion
+    // Cannot resolve or re-suspend without re-starting questioning
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.questionPrisoner",
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+        mode: "resolve",
+      }).valid,
+      false,
+    );
+
+    // Re-start and resolve questioning -> yields Hegemony automatic 2-planet HQ intel exclusion
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "start",
+    }).state;
     state = applyGalacticAction(state, {
       kind: "galactic.questionPrisoner",
       interrogatorId: "op_heg_1",
@@ -118,53 +161,71 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(state.strategicAssignments.insurgentPeekedCardId, "sa_01");
     assert.equal(state.pendingIntelRewardRole, null);
 
-    // 3. Resource Theft respects 199 cap
+    // Exhausting all 3 intel reward sources resolves cleanly without deadlocking pendingIntelRewardRole
+    const exhaustedIntelState = {
+      ...state,
+      planetarySecrets: {},
+      units: {},
+      strategicAssignments: { ...state.strategicAssignments, nextIndex: 14 },
+    };
+    const noRewardRes = resolveGalacticIntelligenceCompletion(exhaustedIntelState, "insurgent");
+    assert.equal(noRewardRes.state.pendingIntelRewardRole, null);
+    assert.equal(noRewardRes.detail?.["rewardAvailable"], false);
+
+    // 3. Resource Theft derives authoritative yield from planet taxValue and respects 199 cap
     state = applyGalacticAction(state, {
       kind: "galactic.resourceTheft",
       operativeId: "op_ins_1",
-      targetPlanetId: "p_01",
-      amountStolen: 10,
+      targetPlanetId: "p_01", // taxValue 5
       deductFromHegemony: true,
     }).state;
     assert.equal(state.resources.insurgent, 199);
 
-    // 4. Orbital Strike: partial suppression vs zero-success counterfire/exposure
-    const partial = applyGalacticAction(state, {
-      kind: "galactic.orbitalStrike",
-      actorRole: "insurgent",
-      operativeId: "op_ins_1",
-      targetPlanetId: "p_06",
-      targetEnvironId: "env_p_06",
-      attributeUsed: "navigation", // 3
-      difficulty: 8,
-      forcedRoll: 4, // 4 + 3 = 7 (>= 6, < 8 -> partial_suppression)
-    });
+    // 4. Orbital Strike: partial suppression (expires at PT4) vs zero-success counterfire/exposure
+    // p_06 has pdbLevel 1 up -> authoritative difficulty = 7; op_ins_1 navigation = 3
+    const partial = resolveOrbitalStrikeWithRoll(
+      state,
+      {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_06",
+        targetEnvironId: "env_p_06",
+        attributeUsed: "navigation",
+      },
+      3, // 3 + 3 = 6 (>= 5, < 7 -> partial_suppression)
+    );
     assert.equal(partial.detail?.["outcomeBand"], "partial_suppression");
     assert.equal(partial.state.environs["env_p_06"]?.suppressed, true);
     assert.equal(partial.state.operatives["op_ins_1"]?.detected, false);
 
-    const zeroSuccess = applyGalacticAction(state, {
-      kind: "galactic.orbitalStrike",
-      actorRole: "insurgent",
-      operativeId: "op_ins_1",
-      targetPlanetId: "p_06",
-      targetEnvironId: "env_p_06",
-      attributeUsed: "navigation",
-      difficulty: 8,
-      forcedRoll: 1, // 1 + 3 = 4 (< 6 -> zero_success_counterfire)
-    });
+    // Environ suppression expires cleanly at PT4 end-of-turn checkpoint
+    const afterPt4 = runHegemonyCheckpoint({ ...partial.state, stage: "pt4_hegemony" }).state;
+    assert.equal(afterPt4.environs["env_p_06"]?.suppressed, false);
+
+    const zeroSuccess = resolveOrbitalStrikeWithRoll(
+      state,
+      {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_06",
+        targetEnvironId: "env_p_06",
+        attributeUsed: "navigation",
+      },
+      1, // 1 + 3 = 4 (< 5 -> zero_success_counterfire)
+    );
     assert.equal(zeroSuccess.detail?.["outcomeBand"], "zero_success_counterfire");
     assert.equal(zeroSuccess.state.operatives["op_ins_1"]?.detected, true);
     assert.equal(zeroSuccess.state.operatives["op_ins_1"]?.wounds, 1);
 
-    // 5. Special Quest prerequisites, progression flags, and rewards
+    // 5. Special Quest prerequisites, progression flags, and rewards (resolved from authoritative questCatalog)
     assert.equal(
       validateGalacticAction(state, {
         kind: "galactic.specialQuest",
         questId: "quest_2",
         operativeId: "op_ins_1",
         targetPlanetId: "p_05",
-        requiredFlags: ["quest_1_done"],
       }).valid,
       false,
     );
@@ -173,7 +234,6 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       questId: "quest_1",
       operativeId: "op_ins_1",
       targetPlanetId: "p_05",
-      setFlags: ["quest_1_done"],
     }).state;
     assert.equal(state.questProgress.flags["quest_1_done"], true);
     assert.equal(
@@ -182,9 +242,19 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
         questId: "quest_2",
         operativeId: "op_ins_1",
         targetPlanetId: "p_05",
-        requiredFlags: ["quest_1_done"],
       }).valid,
       true,
+    );
+
+    // Terminal-state guard: once game_over, further actions are rejected
+    const endedState = { ...state, stage: "game_over" as const };
+    assert.equal(
+      validateGalacticAction(endedState, {
+        kind: "galactic.resourceTheft",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+      }).valid,
+      false,
     );
   });
 

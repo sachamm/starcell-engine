@@ -72,13 +72,56 @@ export function isPrisonerHealingBlocked(
   return prisoner.disturbedThisTurn;
 }
 
+/**
+ * Shared mission operative eligibility check (rejects eliminated, prisoner, reserve,
+ * disabled, or operatives excluded by active prisoner questioning).
+ */
+export function validateOperativeAvailableForMission(
+  state: GalacticState,
+  operativeId: OperativeId,
+  expectedRole: Role,
+): GalacticValidationResult {
+  const op = state.operatives[operativeId];
+  if (
+    op === undefined ||
+    op.role !== expectedRole ||
+    op.lane === "eliminated" ||
+    op.lane === "prisoner" ||
+    op.lane === "reserve"
+  ) {
+    return {
+      valid: false,
+      reason: `Operative "${operativeId}" must be an active deployed ${expectedRole} operative.`,
+    };
+  }
+  if (op.disabled) {
+    return {
+      valid: false,
+      reason: `Operative "${operativeId}" is disabled and cannot perform missions.`,
+    };
+  }
+  if (isOperativeExcludedByQuestioning(state, operativeId)) {
+    return {
+      valid: false,
+      reason: `Operative "${operativeId}" is excluded from other missions due to active prisoner questioning.`,
+    };
+  }
+  return { valid: true };
+}
+
 export function validateQuestionPrisoner(
   state: GalacticState,
   action: QuestionPrisonerAction,
 ): GalacticValidationResult {
   const interrogator = state.operatives[action.interrogatorId];
   const prisoner = state.operatives[action.prisonerId];
-  if (interrogator === undefined || interrogator.role !== "hegemony" || interrogator.lane === "eliminated") {
+  if (
+    interrogator === undefined ||
+    interrogator.role !== "hegemony" ||
+    interrogator.lane === "eliminated" ||
+    interrogator.lane === "reserve" ||
+    interrogator.disabled
+  ) {
     return { valid: false, reason: `Interrogator "${action.interrogatorId}" must be an active Hegemony operative.` };
   }
   if (prisoner === undefined || prisoner.role !== "insurgent" || prisoner.lane !== "prisoner") {
@@ -89,6 +132,30 @@ export function validateQuestionPrisoner(
       valid: false,
       reason: "Question Prisoner requires interrogator and prisoner in the same environ.",
     };
+  }
+  if (action.mode === "start") {
+    if (interrogator.questioningPrisonerId !== null) {
+      return {
+        valid: false,
+        reason: `Interrogator "${interrogator.id}" is already questioning prisoner "${interrogator.questioningPrisonerId}".`,
+      };
+    }
+    const alreadyQuestionedBy = Object.values(state.operatives).find(
+      (op) => op.questioningPrisonerId === prisoner.id,
+    );
+    if (alreadyQuestionedBy !== undefined) {
+      return {
+        valid: false,
+        reason: `Prisoner "${prisoner.id}" is already being questioned by "${alreadyQuestionedBy.id}".`,
+      };
+    }
+  } else {
+    if (interrogator.questioningPrisonerId !== prisoner.id) {
+      return {
+        valid: false,
+        reason: `No active questioning relationship between "${interrogator.id}" and prisoner "${prisoner.id}".`,
+      };
+    }
   }
   if (action.mode === "suspend_and_heal_choice" && action.allowPrisonerHealing === undefined) {
     return {
@@ -221,9 +288,29 @@ export function applyQuestionPrisoner(
 // ============================================================================
 
 /**
+ * Checks whether at least one of the 3 Insurgent Galactic Intelligence rewards is currently available.
+ */
+export function hasAvailableInsurgentIntelReward(state: GalacticState): boolean {
+  const hasUnrevealedSecret = Object.values(state.planetarySecrets).some(
+    (s) => !s.permanentlyRemoved && !s.revealed,
+  );
+  if (hasUnrevealedSecret) return true;
+
+  const hasNextAssignment =
+    state.strategicAssignments.queueOrder[state.strategicAssignments.nextIndex] !== undefined;
+  if (hasNextAssignment) return true;
+
+  const hasHiddenHegemonyStack = Object.values(state.units).some(
+    (u) => u.role === "hegemony" && u.status === "on_map" && !u.revealed,
+  );
+  return hasHiddenHegemonyStack;
+}
+
+/**
  * Resolves a completed Galactic Intelligence (`I`) mission with strict role-split:
  * - Hegemony: host-automatic 2-planet HQ exclusions (NEVER opens `galactic.chooseIntelReward`).
- * - Insurgent: opens `pendingIntelRewardRole = "insurgent"` for 3-way `galactic.chooseIntelReward`.
+ * - Insurgent: opens `pendingIntelRewardRole = "insurgent"` only when at least one of the 3 rewards
+ *   is legal; otherwise resolves cleanly with a no-reward beat so the FSM never deadlocks.
  */
 export function resolveGalacticIntelligenceCompletion(
   state: GalacticState,
@@ -231,6 +318,18 @@ export function resolveGalacticIntelligenceCompletion(
 ): GalacticStepResult {
   if (completingRole === "hegemony") {
     return applyHegemonyHqIntelGain(state);
+  }
+
+  if (!hasAvailableInsurgentIntelReward(state)) {
+    const { state: withBeat, beat } = appendPresentationBeat(state, {
+      kind: "galactic.intel_no_reward_available",
+      actorRole: "insurgent",
+      procedureRoot: "galactic.missions",
+      summary:
+        "Insurgent completed Galactic Intelligence, but no unrevealed secret, assignment card, or hidden Hegemony stack remains.",
+      detail: { role: "insurgent", rewardAvailable: false },
+    });
+    return { state: withBeat, beats: [beat], detail: { rewardAvailable: false } };
   }
 
   const nextState: GalacticState = {
@@ -242,9 +341,9 @@ export function resolveGalacticIntelligenceCompletion(
     actorRole: "insurgent",
     procedureRoot: "galactic.missions",
     summary: "Insurgent completed Galactic Intelligence and may choose 1 of 3 intelligence rewards.",
-    detail: { role: "insurgent" },
+    detail: { role: "insurgent", rewardAvailable: true },
   });
-  return { state: withBeat, beats: [beat] };
+  return { state: withBeat, beats: [beat], detail: { rewardAvailable: true } };
 }
 
 export function validateChooseIntelReward(
@@ -402,16 +501,13 @@ export function validateResourceTheft(
   state: GalacticState,
   action: ResourceTheftAction,
 ): GalacticValidationResult {
-  const op = state.operatives[action.operativeId];
-  if (op === undefined || op.role !== "insurgent" || op.lane === "eliminated" || op.lane === "prisoner") {
-    return { valid: false, reason: `Operative "${action.operativeId}" must be an active Insurgent operative.` };
+  const opCheck = validateOperativeAvailableForMission(state, action.operativeId, "insurgent");
+  if (!opCheck.valid) {
+    return opCheck;
   }
   const planet = state.planets[action.targetPlanetId];
   if (planet === undefined || planet.politicalState === "destroyed") {
     return { valid: false, reason: `Target planet "${action.targetPlanetId}" is invalid or destroyed.` };
-  }
-  if (!Number.isInteger(action.amountStolen) || action.amountStolen < 0) {
-    return { valid: false, reason: "amountStolen must be a non-negative integer." };
   }
   return { valid: true };
 }
@@ -425,10 +521,13 @@ export function applyResourceTheft(
     throw new Error(validation.reason);
   }
 
+  const planet = state.planets[action.targetPlanetId]!;
+  // Authoritative theft yield derived from target planet's taxValue.
+  const authoritativeYield = Math.max(0, Math.floor(planet.taxValue));
   const deduct = Boolean(action.deductFromHegemony);
   const actualStolen = deduct
-    ? Math.min(action.amountStolen, state.resources.hegemony)
-    : action.amountStolen;
+    ? Math.min(authoritativeYield, state.resources.hegemony)
+    : authoritativeYield;
 
   const nextInsurgent = clampRoleResources(
     state,
@@ -468,13 +567,19 @@ export function applyResourceTheft(
 // 4. Orbital Strike (`galactic.orbitalStrike`)
 // ============================================================================
 
+export function computeOrbitalStrikeDifficulty(state: GalacticState, targetPlanetId: string): number {
+  const planet = state.planets[targetPlanetId];
+  const pdbDefense = planet !== undefined && planet.pdbStatus === "up" ? planet.pdbLevel : 0;
+  return 6 + pdbDefense;
+}
+
 export function validateOrbitalStrike(
   state: GalacticState,
   action: OrbitalStrikeAction,
 ): GalacticValidationResult {
-  const op = state.operatives[action.operativeId];
-  if (op === undefined || op.role !== action.actorRole || op.lane === "eliminated" || op.lane === "prisoner") {
-    return { valid: false, reason: `Operative "${action.operativeId}" must be an active ${action.actorRole} operative.` };
+  const opCheck = validateOperativeAvailableForMission(state, action.operativeId, action.actorRole);
+  if (!opCheck.valid) {
+    return opCheck;
   }
   const planet = state.planets[action.targetPlanetId];
   const environ = state.environs[action.targetEnvironId];
@@ -488,14 +593,13 @@ export function validateOrbitalStrike(
 }
 
 /**
- * Resolves Orbital Strike (`J`, `direct_check`, `spaceLeadership` / `navigation`):
- * - `total >= difficulty` -> full/partial success: damages/suppresses target environ & enemy unit.
- * - `total < difficulty && total >= difficulty - 2` -> partial success: suppression without unit elimination.
- * - `total < difficulty - 2` -> zero-success: counterfire wound + operative exposure (`detected = true`).
+ * Trusted/internal orbital strike resolver allowing deterministic die injection for unit tests,
+ * while computing difficulty authoritatively from planet PDB state.
  */
-export function applyOrbitalStrike(
+export function resolveOrbitalStrikeWithRoll(
   state: GalacticState,
   action: OrbitalStrikeAction,
+  forcedRoll?: number,
 ): GalacticStepResult {
   const validation = validateOrbitalStrike(state, action);
   if (!validation.valid) {
@@ -505,11 +609,12 @@ export function applyOrbitalStrike(
   const op = state.operatives[action.operativeId]!;
   const attrValue =
     action.attributeUsed === "spaceLeadership" ? op.spaceLeadership : op.navigation;
+  const difficulty = computeOrbitalStrikeDifficulty(state, action.targetPlanetId);
 
   let roll: number;
   let nextRng = state.rng;
-  if (action.forcedRoll !== undefined) {
-    roll = action.forcedRoll;
+  if (forcedRoll !== undefined) {
+    roll = forcedRoll;
   } else {
     const drawn = rollDie(state.rng, 6, "dice");
     roll = drawn.value;
@@ -524,9 +629,9 @@ export function applyOrbitalStrike(
   let updatedOp = op;
   let updatedEnviron = targetEnviron;
 
-  if (total >= action.difficulty) {
+  if (total >= difficulty) {
     outcomeBand = "full_success";
-    updatedEnviron = { ...targetEnviron, suppressed: true };
+    updatedEnviron = { ...targetEnviron, suppressed: true, suppressedUntilTurn: state.turn };
     const enemyUnit = Object.values(state.units).find(
       (u) =>
         u.status === "on_map" &&
@@ -543,9 +648,9 @@ export function applyOrbitalStrike(
       };
       eliminatedUnitId = enemyUnit.id;
     }
-  } else if (total >= action.difficulty - 2) {
+  } else if (total >= difficulty - 2) {
     outcomeBand = "partial_suppression";
-    updatedEnviron = { ...targetEnviron, suppressed: true };
+    updatedEnviron = { ...targetEnviron, suppressed: true, suppressedUntilTurn: state.turn };
   } else {
     outcomeBand = "zero_success_counterfire";
     const nextWounds = op.wounds + 1;
@@ -576,20 +681,30 @@ export function applyOrbitalStrike(
     kind: "galactic.orbital_strike_resolved",
     actorRole: action.actorRole,
     procedureRoot: "galactic.missions",
-    summary: `Orbital Strike on "${action.targetEnvironId}" resolved as ${outcomeBand} (roll ${roll} + ${attrValue} = ${total} vs ${action.difficulty}).`,
+    summary: `Orbital Strike on "${action.targetEnvironId}" resolved as ${outcomeBand} (roll ${roll} + ${attrValue} = ${total} vs ${difficulty}).`,
     detail: {
       outcomeBand,
       roll,
       attrValue,
       total,
-      difficulty: action.difficulty,
+      difficulty,
       eliminatedUnitId,
       operativeExposed: updatedOp.detected,
       operativeWounds: updatedOp.wounds,
     },
   });
 
-  return { state: withBeat, beats: [beat], detail: { outcomeBand, total, eliminatedUnitId } };
+  return { state: withBeat, beats: [beat], detail: { outcomeBand, total, difficulty, eliminatedUnitId } };
+}
+
+/**
+ * Public Orbital Strike handler: always uses host RNG and authoritative difficulty.
+ */
+export function applyOrbitalStrike(
+  state: GalacticState,
+  action: OrbitalStrikeAction,
+): GalacticStepResult {
+  return resolveOrbitalStrikeWithRoll(state, action);
 }
 
 // ============================================================================
@@ -600,18 +715,23 @@ export function validateSpecialQuest(
   state: GalacticState,
   action: SpecialQuestAction,
 ): GalacticValidationResult {
-  const op = state.operatives[action.operativeId];
-  if (op === undefined || op.role !== "insurgent" || op.lane === "eliminated" || op.lane === "prisoner") {
-    return { valid: false, reason: `Operative "${action.operativeId}" must be an active Insurgent operative.` };
+  const opCheck = validateOperativeAvailableForMission(state, action.operativeId, "insurgent");
+  if (!opCheck.valid) {
+    return opCheck;
   }
   const planet = state.planets[action.targetPlanetId];
   if (planet === undefined || planet.politicalState === "destroyed") {
     return { valid: false, reason: `Target planet "${action.targetPlanetId}" is invalid or destroyed.` };
   }
+  const catalog = state.questCatalog;
+  if (catalog === undefined || !Object.hasOwn(catalog, action.questId)) {
+    return { valid: false, reason: `Unknown Special Quest "${action.questId}".` };
+  }
   if (state.questProgress.completedQuestIds.includes(action.questId)) {
     return { valid: false, reason: `Special Quest "${action.questId}" has already been completed.` };
   }
-  for (const reqFlag of action.requiredFlags ?? []) {
+  const questDef = catalog[action.questId]!;
+  for (const reqFlag of questDef.requiredFlags ?? []) {
     if (!state.questProgress.flags[reqFlag]) {
       return {
         valid: false,
@@ -631,12 +751,13 @@ export function applySpecialQuest(
     throw new Error(validation.reason);
   }
 
+  const questDef = state.questCatalog![action.questId]!;
   const nextFlags: Record<string, boolean> = { ...state.questProgress.flags };
-  for (const flag of action.setFlags ?? []) {
+  for (const flag of questDef.setFlags ?? []) {
     nextFlags[flag] = true;
   }
 
-  const rewardResources = Math.max(0, action.rewardResources ?? 0);
+  const rewardResources = Math.max(0, questDef.rewardResources ?? 0);
   const nextInsurgentResources = clampRoleResources(
     state,
     "insurgent",
@@ -665,7 +786,7 @@ export function applySpecialQuest(
       operativeId: action.operativeId,
       targetPlanetId: action.targetPlanetId,
       choiceId: action.choiceId ?? null,
-      setFlags: action.setFlags ?? [],
+      setFlags: questDef.setFlags ?? [],
       rewardResources,
       resultingInsurgentResources: nextInsurgentResources,
     },

@@ -185,6 +185,15 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       },
     };
 
+    // Cannot remove an undiscovered trap while no pending archive trap exists
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.archiveRemoveTrap",
+        planetId: "p_18",
+      }).valid,
+      false,
+    );
+
     // Mid-movement reveal (even via orbital intel) is strictly rejected
     assert.equal(
       validateGalacticAction(state, {
@@ -225,9 +234,14 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       setupStage: "complete",
     });
 
-    // HQ disclosed on Turn 3 -> restrictions remain active through Turn 3!
+    // HQ disclosed on Turn 3 (while Insurgent controls p_05 so exposed-HQ+0-planets does not end the match)
+    // -> restrictions remain active through Turn 3!
     state = {
       ...state,
+      planets: {
+        ...state.planets,
+        p_05: { ...state.planets["p_05"]!, actualController: "insurgent", controlState: "insurgent_controlled" },
+      },
       hq: { ...state.hq, revealed: true, disclosedOnTurn: 3 },
     };
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
@@ -259,6 +273,17 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       },
     };
     assert.equal(buildGalacticPrompt(exhaustedState, "p-rec")?.kind, "galactic.reconstructAssignments");
+    // Inherited Object.prototype property names like "constructor" are rejected in assignment reconstruction
+    const protoInjected = [...Object.keys(exhaustedState.strategicAssignments.catalog)];
+    protoInjected[0] = "constructor";
+    assert.equal(
+      validateGalacticAction(exhaustedState, {
+        kind: "galactic.reconstructAssignments",
+        orderedCardIds: protoInjected,
+      }).valid,
+      false,
+    );
+
     exhaustedState = applyGalacticAction(exhaustedState, {
       kind: "galactic.reconstructAssignments",
       orderedCardIds: Object.keys(exhaustedState.strategicAssignments.catalog),

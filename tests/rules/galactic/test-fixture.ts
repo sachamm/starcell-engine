@@ -87,7 +87,8 @@ export function createGalacticTestState(options?: {
     const pid = `p_${String(i).padStart(2, "0")}`;
     const sid = `sys_${String(i).padStart(2, "0")}`;
     const eid = `env_${pid}`;
-    const provinceId = i <= 8 ? "prov_1" : i <= 15 ? "prov_2" : "prov_3";
+    const provinceId =
+      i === 1 ? "prov_1" : i === 2 ? "prov_2" : i === 3 ? "prov_3" : i <= 8 ? "prov_1" : i <= 15 ? "prov_2" : "prov_3";
     const isCentral = i === 1;
     const isFirstCap = i === 1;
     const isProvCap = i === 1 || i === 2 || i === 3;
@@ -447,6 +448,19 @@ export function createGalacticTestState(options?: {
       usedThisOpportunity: false,
     },
     atrocityHistory: [],
+    questCatalog: {
+      quest_1: {
+        id: "quest_1",
+        setFlags: ["quest_1_done"],
+        rewardResources: 5,
+      },
+      quest_2: {
+        id: "quest_2",
+        requiredFlags: ["quest_1_done"],
+        setFlags: ["quest_2_done"],
+        rewardResources: 10,
+      },
+    },
     questProgress: {
       completedQuestIds: [],
       flags: {},

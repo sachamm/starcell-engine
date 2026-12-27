@@ -56,7 +56,7 @@ export function validatePlaceSecrets(
     if (planet === undefined || !planet.secretEligible || planet.politicalState === "destroyed") {
       return { valid: false, reason: `Planet "${placement.planetId}" is not eligible for a Planetary Secret.` };
     }
-    if (state.planetarySecretCatalog[placement.secretId] === undefined) {
+    if (!Object.hasOwn(state.planetarySecretCatalog, placement.secretId)) {
       return { valid: false, reason: `Unknown planetary secret "${placement.secretId}".` };
     }
   }
@@ -130,6 +130,12 @@ export function validateRevealSecret(
         "Planetary Secrets (including orbital-intelligence reveals) resolve strictly at the start of Opposing Search during an Insurgent Player Turn — never mid-movement.",
     };
   }
+  if (state.pendingArchiveTrapPlanetId !== null) {
+    return {
+      valid: false,
+      reason: `Mandatory archive trap removal on "${state.pendingArchiveTrapPlanetId}" must be resolved before revealing another secret.`,
+    };
+  }
 
   const placed = state.planetarySecrets[action.planetId];
   if (placed === undefined || placed.permanentlyRemoved) {
@@ -196,6 +202,18 @@ export function validateArchiveRemoveTrap(
   state: GalacticState,
   action: ArchiveRemoveTrapAction,
 ): GalacticValidationResult {
+  if (state.pendingArchiveTrapPlanetId === null) {
+    return {
+      valid: false,
+      reason: "No archive-discovered trap removal is currently pending.",
+    };
+  }
+  if (state.pendingArchiveTrapPlanetId !== action.planetId) {
+    return {
+      valid: false,
+      reason: `Archive trap removal must target pending planet "${state.pendingArchiveTrapPlanetId}", not "${action.planetId}".`,
+    };
+  }
   const placed = state.planetarySecrets[action.planetId];
   if (placed === undefined) {
     return { valid: false, reason: `No Planetary Secret found on planet "${action.planetId}".` };
@@ -295,7 +313,7 @@ function validateAssignmentDeckPermutation(
     if (seen.has(id)) {
       return { valid: false, reason: `Duplicate Strategic Assignment card "${id}".` };
     }
-    if (state.strategicAssignments.catalog[id] === undefined) {
+    if (!Object.hasOwn(state.strategicAssignments.catalog, id)) {
       return { valid: false, reason: `Unknown Strategic Assignment card "${id}".` };
     }
     seen.add(id);
@@ -693,6 +711,15 @@ export function validateDeclareAtrocity(
   if (action.atrocityKind === "devastate_environ") {
     if (action.environId === null) {
       return { valid: false, reason: "devastate_environ requires a non-null target environId." };
+    }
+    if (
+      state.atrocityOpportunity.environId !== null &&
+      state.atrocityOpportunity.environId !== action.environId
+    ) {
+      return {
+        valid: false,
+        reason: `Atrocity target environ "${action.environId}" does not match opportunity environ "${state.atrocityOpportunity.environId}".`,
+      };
     }
     const env = state.environs[action.environId];
     if (env === undefined || env.planetId !== action.planetId) {

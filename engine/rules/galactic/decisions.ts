@@ -4,6 +4,7 @@
  */
 
 import type { Role } from "../../core/ids.js";
+import { appendPresentationBeat } from "./beats.js";
 import {
   applyAdjustPdbPosture,
   applyDeclareTaxation,
@@ -54,6 +55,7 @@ import type {
   GalacticValidationResult,
 } from "./types.js";
 import { GALACTIC_DECISION_KINDS } from "./types.js";
+import { evaluateGalacticVictory } from "./victory.js";
 
 export interface GalacticDecisionSpec<K extends GalacticDecisionKind = GalacticDecisionKind> {
   readonly kind: K;
@@ -244,6 +246,39 @@ export function validateGalacticAction(
   state: GalacticState,
   action: GalacticAction,
 ): GalacticValidationResult {
+  // Terminal-state guard: reject all actions after game over.
+  if (state.outcome !== null || state.stage === "game_over") {
+    return { valid: false, reason: "Match has already ended; no further actions are permitted." };
+  }
+
+  // Mandatory pending-decision guards.
+  if (state.pendingArchiveTrapPlanetId !== null && action.kind !== "galactic.archiveRemoveTrap") {
+    return {
+      valid: false,
+      reason: `Mandatory archive trap removal on "${state.pendingArchiveTrapPlanetId}" must be resolved first.`,
+    };
+  }
+  if (state.pendingIntelRewardRole !== null && action.kind !== "galactic.chooseIntelReward") {
+    return {
+      valid: false,
+      reason: "Pending Galactic Intelligence reward choice must be resolved first.",
+    };
+  }
+
+  // Resource Administration sub-stage ordering guard.
+  if (state.stage === "resource_administration") {
+    if (
+      state.resourceAdminSubStage === "taxation" &&
+      state.turn > 1 &&
+      action.kind === "galactic.payUpkeep"
+    ) {
+      return {
+        valid: false,
+        reason: "Scheduled taxation must be declared (or skipped when legally unavailable) before upkeep.",
+      };
+    }
+  }
+
   const spec = GALACTIC_DECISION_REGISTRY[action.kind] as GalacticDecisionSpec<typeof action.kind>;
   return spec.validate(state, action as never);
 }
@@ -252,8 +287,43 @@ export function applyGalacticAction(
   state: GalacticState,
   action: GalacticAction,
 ): GalacticStepResult {
+  const preCheck = validateGalacticAction(state, action);
+  if (!preCheck.valid) {
+    throw new Error(preCheck.reason);
+  }
   const spec = GALACTIC_DECISION_REGISTRY[action.kind] as GalacticDecisionSpec<typeof action.kind>;
-  return spec.handle(state, action as never);
+  const result = spec.handle(state, action as never);
+
+  // Evaluate immediate victory predicates right after authoritative state transitions.
+  if (result.state.outcome === null && result.state.stage !== "game_over") {
+    const immediateOutcome = evaluateGalacticVictory(result.state, "immediate");
+    if (immediateOutcome !== null) {
+      const terminalState: GalacticState = {
+        ...result.state,
+        stage: "game_over",
+        outcome: immediateOutcome,
+      };
+      const beatRes = appendPresentationBeat(terminalState, {
+        kind: "galactic.victory_achieved",
+        actorRole: immediateOutcome.winner,
+        procedureRoot: "galactic.victory",
+        summary: `${immediateOutcome.winner} won immediately via "${immediateOutcome.reason}" on Turn ${immediateOutcome.turn}.`,
+        detail: {
+          winner: immediateOutcome.winner,
+          reason: immediateOutcome.reason,
+          insurgentTerritorialVp: immediateOutcome.insurgentTerritorialVp,
+          territorialThreshold: immediateOutcome.territorialThreshold,
+        },
+      });
+      return {
+        state: beatRes.state,
+        beats: [...result.beats, beatRes.beat],
+        ...(result.detail !== undefined ? { detail: result.detail } : {}),
+      };
+    }
+  }
+
+  return result;
 }
 
 /**

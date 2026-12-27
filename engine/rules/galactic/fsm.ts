@@ -13,12 +13,15 @@
  *   (1) `relocation_recheck` -> (2) `control_and_cleanup` -> (3) `victory_evaluation` -> (4) `cooldown_decrement`.
  */
 
-import type { EntityId, PlanetId, UnitId } from "../../core/ids.js";
+import type { EntityId, EnvironId, PlanetId, UnitId, UnitTemplateId } from "../../core/ids.js";
 import type { PresentationBeat } from "../../core/presentation.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
+import { getScheduledTaxSlotForTurn, isProvincialCapitalLost } from "./economy.js";
+import { isPlanetHqEligible } from "./hq-fixed.js";
 import type {
   ActiveGalacticEventRecord,
   GalacticCheckpointSubStep,
+  GalacticEnvironState,
   GalacticOperativeState,
   GalacticPlanetState,
   GalacticState,
@@ -61,11 +64,25 @@ export function validateSetupDeploy(
     };
   }
 
+  const poolCounts: Record<UnitTemplateId, number> = {};
   for (const u of action.unitPlacements) {
-    const tpl = state.unitTemplates[u.unitTemplateId];
-    if (tpl === undefined || tpl.role !== action.role) {
+    if (!Object.hasOwn(state.unitTemplates, u.unitTemplateId)) {
+      return { valid: false, reason: `Unknown unit template "${u.unitTemplateId}".` };
+    }
+    const tpl = state.unitTemplates[u.unitTemplateId]!;
+    if (tpl.role !== action.role) {
       return { valid: false, reason: `Invalid unit template "${u.unitTemplateId}" for ${action.role}.` };
     }
+    const nextUsed = (poolCounts[u.unitTemplateId] ?? 0) + 1;
+    const available = state.unitPool[u.unitTemplateId] ?? 0;
+    if (nextUsed > available) {
+      return {
+        valid: false,
+        reason: `Setup deployment exceeds available force pool for "${u.unitTemplateId}" (${nextUsed} > ${available}).`,
+      };
+    }
+    poolCounts[u.unitTemplateId] = nextUsed;
+
     const planet = state.planets[u.planetId];
     const env = state.environs[u.environId];
     if (planet === undefined || env === undefined || env.planetId !== planet.id) {
@@ -245,6 +262,41 @@ export function resolveGalacticEventStage(state: GalacticState): GalacticStepRes
 }
 
 /**
+ * Explicit transition from `taxation` to `upkeep` ONLY when taxation is legally unavailable
+ * (Turn 1 exclusion or scheduled province's Provincial Capital is lost).
+ */
+export function skipUnavailableTaxation(state: GalacticState): GalacticStepResult {
+  if (state.stage !== "resource_administration" || state.resourceAdminSubStage !== "taxation") {
+    throw new Error("skipUnavailableTaxation is only valid during the taxation sub-stage.");
+  }
+  if (state.turn > 1) {
+    const scheduledSlot = getScheduledTaxSlotForTurn(state);
+    const hasTaxableScheduledProvince = Object.values(state.provinces).some(
+      (p) =>
+        (scheduledSlot === null || p.taxScheduleSlot === scheduledSlot) &&
+        !isProvincialCapitalLost(state, p.id),
+    );
+    if (hasTaxableScheduledProvince) {
+      throw new Error(
+        `Cannot skip taxation on Turn ${state.turn}: a scheduled province is legally taxable.`,
+      );
+    }
+  }
+  const nextState: GalacticState = {
+    ...state,
+    resourceAdminSubStage: "upkeep",
+  };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.taxation_skipped",
+    actorRole: "hegemony",
+    procedureRoot: "galactic.resource_administration",
+    summary: `Turn ${state.turn}: Taxation legally unavailable; advancing to compulsory upkeep.`,
+    detail: { turn: state.turn },
+  });
+  return { state: withBeat, beats: [beat] };
+}
+
+/**
  * Transitions from Resource Administration into Stage 3 (Strategic Assignment Stage).
  */
 export function finishResourceAdministrationStage(state: GalacticState): GalacticStepResult {
@@ -385,15 +437,34 @@ export function runHegemonyCheckpoint(
     current.hq.inTransitDestinationEnvironId !== null &&
     current.hq.inTransitDestinationPlanetId !== null
   ) {
-    // Default hook completion if destination planet is still active
+    // Default hook completion revalidates destination planet, environ membership, devastation, and HQ eligibility
     const destPlanet = current.planets[current.hq.inTransitDestinationPlanetId];
-    if (destPlanet !== undefined && destPlanet.politicalState === "active") {
+    const destEnviron = current.environs[current.hq.inTransitDestinationEnvironId];
+    const destinationValid =
+      destPlanet !== undefined &&
+      destEnviron !== undefined &&
+      destEnviron.planetId === destPlanet.id &&
+      !destEnviron.devastated &&
+      destEnviron.isHqEligible &&
+      isPlanetHqEligible(current, destPlanet.id);
+
+    if (destinationValid) {
       current = {
         ...current,
         hq: {
           ...current.hq,
           locationEnvironId: current.hq.inTransitDestinationEnvironId,
           locationPlanetId: current.hq.inTransitDestinationPlanetId,
+          inTransitDestinationEnvironId: null,
+          inTransitDestinationPlanetId: null,
+        },
+      };
+    } else {
+      // Failed destination recheck retains origin and cancels transit.
+      current = {
+        ...current,
+        hq: {
+          ...current.hq,
           inTransitDestinationEnvironId: null,
           inTransitDestinationPlanetId: null,
         },
@@ -438,9 +509,24 @@ export function runHegemonyCheckpoint(
     };
   }
 
+  const updatedEnvirons: Record<EnvironId, GalacticEnvironState> = {};
+  for (const [eid, env] of Object.entries(current.environs)) {
+    const environSuppressionExpired =
+      isEndOfTurn &&
+      !env.devastated &&
+      env.suppressed &&
+      env.suppressedUntilTurn !== undefined &&
+      env.suppressedUntilTurn !== null &&
+      current.turn >= env.suppressedUntilTurn;
+    updatedEnvirons[eid] = environSuppressionExpired
+      ? { ...env, suppressed: false, suppressedUntilTurn: null }
+      : env;
+  }
+
   current = clearPlayerTurnTransientFlags({
     ...current,
     planets: updatedPlanets,
+    environs: updatedEnvirons,
     galacticEvents: nextGalacticEvents,
   });
 
