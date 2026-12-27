@@ -12,6 +12,7 @@ import {
   TIER2_DECISION_KINDS,
   TIER3_DECISION_KINDS,
 } from "../../engine/core/decisions.js";
+import { projectPromptContext } from "../../engine/core/projection/prompts.js";
 import { createRng } from "../../engine/core/rng.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { validateCampaignPack } from "../../engine/loader/validate.js";
@@ -35,7 +36,11 @@ import {
   type GalacticState,
 } from "../../engine/rules/galactic/index.js";
 import * as rulesQueries from "../../engine/rules/queries/index.js";
-import { runTierSmoke } from "../../scripts/smoke-tiers.js";
+import {
+  buildEventOptionsForState,
+  buildInitialGalacticStateFromCampaign,
+  runTierSmoke,
+} from "../../scripts/smoke-tiers.js";
 import {
   createTestCampaign,
   createTestGameState,
@@ -926,4 +931,396 @@ test("Phase 2D: generic Tier 2 & Tier 3 smoke runner executes synthetic multi-se
   assert.equal(faultReport.faults, 3);
   assert.equal(faultReport.replayParityPercent, 0);
   assert.equal(faultReport.avgTurns, 0);
+});
+
+// ============================================================================
+// 6. Codex PR #8 Review Regressions
+// ============================================================================
+
+test("Phase 2D regression: compileRuleset rejects unwired dice-based mission resolution on star_system", () => {
+  assert.throws(
+    () =>
+      compileRuleset({
+        ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+        tier: "star_system",
+        variantFlags: {
+          ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
+          actionResolutionMode: "dice_table",
+          diceBasedMissionResolution: true,
+        },
+      }),
+    (err: unknown) =>
+      err instanceof RulesCompilationError && err.code === "UNSUPPORTED_ACTION_RESOLUTION_MODE",
+  );
+
+  assert.throws(
+    () =>
+      compileRuleset({
+        ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+        tier: "star_system",
+        variantProfile: "extended_overhaul",
+      }),
+    (err: unknown) =>
+      err instanceof RulesCompilationError && err.code === "UNSUPPORTED_ACTION_RESOLUTION_MODE",
+  );
+
+  // Explicit opt-out keeps star_system extended_overhaul compilable without VAR-EO-04
+  const optedOut = compileRuleset({
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    tier: "star_system",
+    variantProfile: "extended_overhaul",
+    variantFlags: {
+      ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
+      diceBasedMissionResolution: false,
+    },
+  });
+  assert.equal(optedOut.variants.suppressions["suppressStandardBonusDraws"], false);
+});
+
+test("Phase 2D regression: summon_sovereign persists one-time activation in StarSystemBoardState", () => {
+  const ruleContext = createTestRuleContext();
+  const baseState = createTestGameState();
+  const board = baseState.board!;
+  const baseCampaign = ruleContext.campaign;
+  const sovCampaign: CampaignPack = {
+    ...baseCampaign,
+    galaxy: {
+      ...baseCampaign.galaxy,
+      systems: baseCampaign.galaxy.systems.map((s) => ({
+        ...s,
+        planets: s.planets.map((p) =>
+          p.id === "planet_01" ? { ...p, sovereignId: "sov_once" } : p,
+        ),
+      })),
+    },
+    sovereigns: [
+      {
+        id: "sov_once",
+        name: "One-Time Sovereign",
+        provinceId: "prov_alpha",
+        homePlanetId: "planet_01",
+        sovereignConfig: {
+          activationThreshold: 1,
+          alignmentEligibility: ["hegemony"],
+          immobile: true,
+        },
+      },
+    ],
+  };
+  const sovCtx = { ...ruleContext, campaign: sovCampaign };
+  const stateNeutral = {
+    ...baseState,
+    board: {
+      ...board,
+      planets: {
+        ...board.planets,
+        planet_01: { ...board.planets["planet_01"]!, loyalty: 0 as const },
+      },
+    },
+  };
+
+  const first = executeEffects([{ kind: "summon_sovereign" }], stateNeutral, {
+    ruleContext: sovCtx,
+    actorRole: "hegemony",
+    planetId: "planet_01",
+    environId: "env_01",
+  });
+  assert.equal(first.state.board!.planets["planet_01"]!.loyalty, 1);
+  assert.deepEqual(first.state.board!.activatedSovereignIds, ["sov_once"]);
+  assert.equal(first.events.length, 1);
+  assert.equal(
+    first.sideEffects.some((s) => s.kind === "summon_sovereign" && s.activated === true),
+    true,
+  );
+
+  const second = executeEffects([{ kind: "summon_sovereign" }], first.state, {
+    ruleContext: sovCtx,
+    actorRole: "hegemony",
+    planetId: "planet_01",
+    environId: "env_01",
+  });
+  assert.equal(second.state.board!.planets["planet_01"]!.loyalty, 1);
+  assert.deepEqual(second.state.board!.activatedSovereignIds, ["sov_once"]);
+  assert.equal(second.events.length, 0);
+  assert.equal(
+    second.sideEffects.some((s) => s.kind === "summon_sovereign" && s.activated === false),
+    true,
+  );
+});
+
+test("Phase 2D regression: projectPromptContext preserves typed Galactic numeric and boolean fields", () => {
+  assert.deepEqual(
+    projectPromptContext("galactic.payUpkeep", { turn: 2, resources: 50 }),
+    { turn: 2, resources: 50 },
+  );
+  assert.deepEqual(
+    projectPromptContext("galactic.purchaseUnits", { turn: 3, role: "insurgent", resources: 120 }),
+    { turn: 3, role: "insurgent", resources: 120 },
+  );
+  assert.deepEqual(
+    projectPromptContext("galactic.setupArrangeAssignments", {
+      setupStage: "setup_arrange_assignments",
+      cardCount: 14,
+    }),
+    { setupStage: "setup_arrange_assignments", cardCount: 14 },
+  );
+  assert.deepEqual(
+    projectPromptContext("galactic.revealAssignment", {
+      turn: 4,
+      exhausted: false,
+      willLiftRestrictions: true,
+    }),
+    { turn: 4, exhausted: false, willLiftRestrictions: true },
+  );
+  assert.deepEqual(
+    projectPromptContext("galactic.reconstructAssignments", {
+      turn: 5,
+      exhausted: true,
+      willLiftRestrictions: false,
+    }),
+    { turn: 5, exhausted: true, willLiftRestrictions: false },
+  );
+});
+
+test("Phase 2D regression: smoke-tiers excludes random choose_one from player-choice indexes", async () => {
+  const mixedEvent: GalacticEventDef = {
+    id: "gev_syn_mixed_choice",
+    name: "Synthetic Random Then Player Choice",
+    duration: "immediate",
+    visibility: "public",
+    targetPhase: "any",
+    effects: [
+      {
+        kind: "choose_one",
+        chooser: "random",
+        onNoneFeasible: "skip",
+        options: [
+          {
+            id: "random_a",
+            effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 1 }],
+          },
+          {
+            id: "random_b",
+            effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 }],
+          },
+        ],
+      },
+      {
+        kind: "choose_one",
+        chooser: "phasing",
+        onNoneFeasible: "skip",
+        options: [
+          {
+            id: "actor_a",
+            effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 1 }],
+          },
+          {
+            id: "actor_b",
+            effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 2 }],
+          },
+        ],
+      },
+    ],
+  };
+  const galState = createSyntheticGalacticState([mixedEvent]);
+  const opts = buildEventOptionsForState(galState);
+  assert.equal(opts.chosenOptionIdByEventId?.["gev_syn_mixed_choice"], "actor_a");
+
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({
+        ...s,
+        provinceId: "prov_alpha",
+        planets: [
+          ...s.planets.map((p) => ({
+            ...p,
+            taxValue: 2,
+            isProvincialCapital: true,
+            secretEligible: true,
+            environs: p.environs.map((e, idx) => ({ ...e, hidingCapacity: e.size, isHqEligible: idx === 0 })),
+          })),
+          {
+            id: "planet_hq_site",
+            name: "Hidden Outpost World",
+            earlyStart: 0 as const,
+            lateStart: -1 as const,
+            defaultPdbLevel: 0 as const,
+            taxValue: 1,
+            isProvincialCapital: false,
+            secretEligible: false,
+            environs: [
+              {
+                id: "env_hq_site",
+                name: "Deep Caverns",
+                environType: "subterranean" as const,
+                actionSection: "special" as const,
+                size: 2,
+                resourceRating: 1,
+                coupRating: null,
+                speciesTags: [],
+                creatureId: null,
+                hidingCapacity: 3,
+                isHqEligible: true,
+              },
+            ],
+          },
+        ],
+      })),
+    },
+    units: base.units.map((u) => ({
+      ...u,
+      availableTiers: ["star_system", "province", "galactic"],
+    })),
+    galacticEvents: [mixedEvent],
+    strategicAssignments: [{ id: "sa_syn_01", name: "Synthetic Assignment", provinceIds: ["prov_alpha"] }],
+    planetarySecrets: [
+      {
+        id: "sec_syn_01",
+        name: "Synthetic Cache",
+        secretType: "cache",
+        revealTiming: "insurgent_opposing_search_start",
+        privateToDiscoverer: false,
+        removableByArchive: false,
+        oneShot: true,
+        rebellionResourceExempt: false,
+        effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 1 }],
+      },
+    ],
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_syn_mixed_event",
+        turnLimit: 2,
+        activeProvinceIds: ["prov_alpha"],
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "fixed_baseline" },
+      },
+    ],
+  };
+  const smoke = await runTierSmoke(campaign, "scn_syn_mixed_event", { seeds: 5 });
+  assert.equal(smoke.faults, 0, smoke.errors.join("\n"));
+  assert.equal(smoke.replayMismatches, 0);
+});
+
+test("Phase 2D regression: smoke-tiers honors lateStartInsurgentControlled independently of loyalty", () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const makeEnv = (id: string) => ({
+    id,
+    name: `Env ${id}`,
+    environType: "urban" as const,
+    actionSection: "urban" as const,
+    size: 2,
+    resourceRating: 1,
+    coupRating: null,
+    speciesTags: [],
+    creatureId: null,
+    hidingCapacity: 2,
+    isHqEligible: true,
+  });
+  const lateCampaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "p_unrest_heg",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: [
+        {
+          id: "sys_late",
+          name: "Late System",
+          provinceId: "prov_alpha",
+          planets: [
+            {
+              id: "p_unrest_heg",
+              name: "Unrest Hegemony",
+              earlyStart: 0,
+              lateStart: -2,
+              lateStartInsurgentControlled: false,
+              defaultPdbLevel: 1,
+              environs: [makeEnv("env_uh")],
+            },
+            {
+              id: "p_dissent_ins",
+              name: "Dissent Insurgent",
+              earlyStart: 0,
+              lateStart: -1,
+              lateStartInsurgentControlled: true,
+              defaultPdbLevel: 1,
+              environs: [makeEnv("env_di")],
+            },
+            {
+              id: "p_loyalty_override",
+              name: "Loyalty Override Only",
+              earlyStart: 0,
+              lateStart: 0,
+              lateStartInsurgentControlled: false,
+              defaultPdbLevel: 1,
+              environs: [makeEnv("env_lo")],
+            },
+            {
+              id: "p_ctrl_override",
+              name: "Control Override Only",
+              earlyStart: 0,
+              lateStart: 1,
+              lateStartInsurgentControlled: false,
+              defaultPdbLevel: 1,
+              environs: [makeEnv("env_co")],
+            },
+          ],
+        },
+      ],
+    },
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_late_ctrl",
+        setupMode: "late_uprising",
+        activeSystemIds: ["sys_late"],
+        activeProvinceIds: ["prov_alpha"],
+        planetOverrides: {
+          p_loyalty_override: { loyalty: -2 },
+          p_ctrl_override: { controlState: "insurgent_controlled" },
+        },
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "fixed_baseline" },
+      },
+    ],
+  };
+
+  const state = buildInitialGalacticStateFromCampaign(lateCampaign, lateCampaign.scenarios[0]!, 1);
+  assert.equal(state.planets["p_unrest_heg"]!.loyalty, -2);
+  assert.equal(state.planets["p_unrest_heg"]!.controlState, "hegemony_controlled");
+  assert.equal(state.planets["p_unrest_heg"]!.actualController, "hegemony");
+
+  assert.equal(state.planets["p_dissent_ins"]!.loyalty, -1);
+  assert.equal(state.planets["p_dissent_ins"]!.controlState, "insurgent_controlled");
+  assert.equal(state.planets["p_dissent_ins"]!.actualController, "insurgent");
+
+  assert.equal(state.planets["p_loyalty_override"]!.loyalty, -2);
+  assert.equal(state.planets["p_loyalty_override"]!.controlState, "hegemony_controlled");
+  assert.equal(state.planets["p_loyalty_override"]!.actualController, "hegemony");
+
+  assert.equal(state.planets["p_ctrl_override"]!.loyalty, 1);
+  assert.equal(state.planets["p_ctrl_override"]!.controlState, "insurgent_controlled");
+  assert.equal(state.planets["p_ctrl_override"]!.actualController, "insurgent");
 });

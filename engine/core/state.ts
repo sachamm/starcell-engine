@@ -189,6 +189,7 @@ export interface StarSystemBoardState {
   readonly startingOperativeCountByRole: Readonly<Record<Role, number>>;
   readonly resourcesByRole?: Readonly<Record<Role, number>>;
   readonly forcePointsByRole?: Readonly<Record<Role, number>>;
+  readonly activatedSovereignIds?: readonly EntityId[];
   readonly queuedReinforcements: readonly QueuedReinforcement[];
   readonly oncePerGameCreaturesUsed: readonly CreatureId[];
   readonly itemRespondOptOutsByRole: Readonly<Record<Role, readonly string[]>>;

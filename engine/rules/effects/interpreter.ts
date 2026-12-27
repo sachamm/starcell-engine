@@ -1962,6 +1962,23 @@ function executeSingleEffect(
           events: [],
         };
       }
+      const activatedSovereigns = board.activatedSovereignIds ?? [];
+      if (activatedSovereigns.includes(sovereignId)) {
+        return {
+          state,
+          sideEffects: [
+            {
+              kind: "summon_sovereign",
+              planetId,
+              sovereignId,
+              activated: false,
+              triggersRebellion: false,
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
+      }
       if (!sovConfig.alignmentEligibility.includes(ctx.actorRole)) {
         return {
           state,
@@ -2020,20 +2037,26 @@ function executeSingleEffect(
       const afterLoyalty = isLoyaltyLocked(planet.controlState)
         ? beforeLoyalty
         : shiftLoyaltyValue(beforeLoyalty, 1, "toward_actor", ctx.actorRole);
+      const nextActivatedSovereigns = [...activatedSovereigns, sovereignId];
+      nextState = {
+        ...state,
+        board: {
+          ...board,
+          activatedSovereignIds: nextActivatedSovereigns,
+          ...(afterLoyalty !== beforeLoyalty
+            ? {
+                planets: {
+                  ...board.planets,
+                  [planetId]: {
+                    ...planet,
+                    loyalty: afterLoyalty,
+                  },
+                },
+              }
+            : {}),
+        },
+      };
       if (afterLoyalty !== beforeLoyalty) {
-        nextState = {
-          ...state,
-          board: {
-            ...board,
-            planets: {
-              ...board.planets,
-              [planetId]: {
-                ...planet,
-                loyalty: afterLoyalty,
-              },
-            },
-          },
-        };
         nextState = enforceCampRemovalForPlanet(nextState, planetId);
       }
       const ev = appendDomainEvent(nextState, "sovereign.summoned", ctx.actorRole, "public", {

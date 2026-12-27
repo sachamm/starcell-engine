@@ -162,7 +162,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "galactic.purchaseUnits": new Set(["turn", "role", "resources"]),
   "galactic.adjustPdbPosture": new Set(["turn", "role", "eligiblePdbPlanetIds"]),
   "galactic.revealAssignment": new Set(["turn", "exhausted", "willLiftRestrictions"]),
-  "galactic.reconstructAssignments": new Set(["turn", "exhausted"]),
+  "galactic.reconstructAssignments": new Set(["turn", "exhausted", "willLiftRestrictions"]),
   "galactic.emergencyMove": new Set(["turn", "provinceId", "eligibleUnitIds"]),
   "galactic.revealSecret": new Set(["planetId", "environId"]),
   "galactic.archiveRemoveTrap": new Set(["planetId"]),
@@ -201,6 +201,8 @@ const NUMBER_PROMPT_KEYS = new Set([
   "accumulatedLetters",
   "maxLetters",
   "availableFp",
+  "cardCount",
+  "resources",
 ]);
 
 const BOOLEAN_PROMPT_KEYS = new Set([
@@ -208,6 +210,8 @@ const BOOLEAN_PROMPT_KEYS = new Set([
   "isRebellionCombat",
   "passAllowed",
   "canStopEarly",
+  "exhausted",
+  "willLiftRestrictions",
 ]);
 
 const STRING_ARRAY_PROMPT_KEYS = new Set([

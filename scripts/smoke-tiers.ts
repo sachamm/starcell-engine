@@ -583,7 +583,7 @@ function runProvinceSingleSeed(
 // Tier 3 Galactic Smoke Runner
 // ============================================================================
 
-function buildInitialGalacticStateFromCampaign(
+export function buildInitialGalacticStateFromCampaign(
   campaign: CampaignPack,
   scenario: ScenarioDef,
   seed: number,
@@ -655,9 +655,11 @@ function buildInitialGalacticStateFromCampaign(
       allPlanetDefs.push({ def: p, sysId: sys.id, provId });
       const override = scenario.planetOverrides?.[p.id];
       const baseLoyalty = override?.loyalty ?? (isLate ? p.lateStart : p.earlyStart);
-      const controlState =
-        override?.controlState ??
-        (baseLoyalty <= -2 && isLate ? "insurgent_controlled" : "hegemony_controlled");
+      const baseControl =
+        isLate && p.lateStartInsurgentControlled === true
+          ? "insurgent_controlled"
+          : "hegemony_controlled";
+      const controlState = override?.controlState ?? baseControl;
       const actualController: Role | "neither" =
         controlState === "insurgent_controlled"
           ? "insurgent"
@@ -935,6 +937,7 @@ function collectChooseOneOptions(
   state: GalacticState,
   effects: readonly Effect[],
   out: string[],
+  rngBox: { rng: SeededRngState },
 ): void {
   for (const eff of effects) {
     if (eff.kind === "choose_one" && eff.options.length > 0) {
@@ -943,22 +946,39 @@ function collectChooseOneOptions(
           opt.feasibleWhen === undefined ||
           evaluateGalacticCondition(state, opt.feasibleWhen, { actorRole: state.activeRole }),
       );
-      const selected = feasible[0] ?? eff.options[0]!;
-      out.push(selected.id);
-      collectChooseOneOptions(state, selected.effects, out);
+      if (feasible.length === 0) {
+        continue;
+      }
+      if (eff.chooser === "random") {
+        let chosen = feasible[0]!;
+        if (feasible.length > 1) {
+          const draw = nextInt(rngBox.rng, 0, feasible.length - 1, "dice");
+          rngBox.rng = draw.next;
+          chosen = feasible[draw.value]!;
+        }
+        collectChooseOneOptions(state, chosen.effects, out, rngBox);
+        continue;
+      }
+      const selected = feasible[0]!;
+      if (feasible.length >= 2) {
+        out.push(selected.id);
+      }
+      collectChooseOneOptions(state, selected.effects, out, rngBox);
     } else if (eff.kind === "conditional") {
       const condHolds = evaluateGalacticCondition(state, eff.when, { actorRole: state.activeRole });
-      collectChooseOneOptions(state, condHolds ? eff.then : (eff.else ?? []), out);
+      collectChooseOneOptions(state, condHolds ? eff.then : (eff.else ?? []), out, rngBox);
     } else if (eff.kind === "roll_table") {
-      // Collect first row as deterministic fallback if roll_table contains choose_one
-      if (eff.rows.length > 0) {
-        collectChooseOneOptions(state, eff.rows[0]!.effects, out);
+      const drawn = rollDie(rngBox.rng, 6, "dice");
+      rngBox.rng = drawn.next;
+      const row = eff.rows.find((r) => drawn.value >= r.from && drawn.value <= r.to);
+      if (row !== undefined) {
+        collectChooseOneOptions(state, row.effects, out, rngBox);
       }
     }
   }
 }
 
-function buildEventOptionsForState(state: GalacticState): GalacticEventChoiceOptions {
+export function buildEventOptionsForState(state: GalacticState): GalacticEventChoiceOptions {
   const chosenOptionIdByEventId: Record<EntityId, string | readonly string[]> = {};
   const chosenOperativeIdsByEventId: Record<EntityId, readonly EntityId[]> = {};
   const chosenUnitIdsByEventId: Record<EntityId, readonly EntityId[]> = {};
@@ -988,7 +1008,7 @@ function buildEventOptionsForState(state: GalacticState): GalacticEventChoiceOpt
 
   for (const [eid, def] of Object.entries(state.galacticEvents.catalog)) {
     const opts: string[] = [];
-    collectChooseOneOptions(state, def.effects, opts);
+    collectChooseOneOptions(state, def.effects, opts, { rng: state.rng });
     if (opts.length === 1) {
       chosenOptionIdByEventId[eid] = opts[0]!;
     } else if (opts.length > 1) {

@@ -237,13 +237,12 @@ export function compileRuleset(
   }
   if (config.tier === "star_system") {
     if (
-      config.variantFlags.actionResolutionMode === "dice_table" &&
-      config.variantProfile !== "extended_overhaul" &&
-      config.variantFlags.diceBasedMissionResolution !== true
+      config.variantFlags.actionResolutionMode === "dice_table" ||
+      config.variantFlags.diceBasedMissionResolution === true
     ) {
       throw new RulesCompilationError(
         "UNSUPPORTED_ACTION_RESOLUTION_MODE",
-        `Action resolution mode "dice_table" requires variantProfile="extended_overhaul" or diceBasedMissionResolution=true.`,
+        `Dice-based mission resolution is not yet wired in star_system mission handlers.`,
       );
     }
     if (config.visibility.undetectedOperativeVisibility === "hidden_from_opponent") {
@@ -283,6 +282,12 @@ export function compileRuleset(
     throw new RulesCompilationError(
       "INVALID_VARIANT_CONFIGURATION",
       `Invalid variant configuration: ${errMessages}`,
+    );
+  }
+  if (config.tier === "star_system" && resolvedVariants.suppressions.suppressStandardBonusDraws) {
+    throw new RulesCompilationError(
+      "UNSUPPORTED_ACTION_RESOLUTION_MODE",
+      `Dice-based mission resolution (VAR-EO-04) is not yet wired in star_system mission handlers; disable diceBasedMissionResolution explicitly when compiling star_system.`,
     );
   }
 
