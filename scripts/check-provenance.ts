@@ -1,0 +1,244 @@
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+/**
+ * Machine-verified asset provenance CLI (`--target <dir>`, optional `--check-orphans`).
+ * Enforces:
+ * - 1:1 bijection between `assets/` files (excluding `assets/SOURCES.md`, `README.md`, `.gitkeep` —
+ *   explicitly INCLUDING `assets/ui/theme-tokens.json`) and markdown table rows in `assets/SOURCES.md`
+ * - Strict SPDX license allowlist: `Original (MIT)`, `MIT`, `CC0-1.0`, `CC-BY-4.0`
+ * - Optional `--check-orphans`: verifies every asset is referenced somewhere in campaign JSON (`data/` or `campaign.json`)
+ */
+
+export const ALLOWED_PROVENANCE_LICENSES = new Set([
+  "Original (MIT)",
+  "MIT",
+  "CC0-1.0",
+  "CC-BY-4.0",
+]);
+
+export interface ProvenanceRow {
+  readonly filePath: string;
+  readonly author: string;
+  readonly license: string;
+  readonly notes: string;
+}
+
+export interface ProvenanceCheckResult {
+  readonly ok: boolean;
+  readonly assetCount: number;
+  readonly rowCount: number;
+  readonly errors: readonly string[];
+}
+
+export function parseSourcesMarkdown(markdown: string): {
+  readonly rows: readonly ProvenanceRow[];
+  readonly parseErrors: readonly string[];
+} {
+  const rows: ProvenanceRow[] = [];
+  const parseErrors: string[] = [];
+  const lines = markdown.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!.trim();
+    if (!line.startsWith("|")) {
+      continue;
+    }
+    const cells = line
+      .split("|")
+      .slice(1, -1)
+      .map((c) => c.trim());
+    if (cells.length < 4) {
+      continue;
+    }
+    // Skip header and separator rows
+    if (/^file\s+path$/i.test(cells[0]!) || /^-+$/.test(cells[0]!.replaceAll(":", ""))) {
+      continue;
+    }
+
+    const rawPath = cells[0]!.replace(/^`+|`+$/g, "").trim().replaceAll("\\", "/");
+    const author = cells[1]!;
+    const license = cells[2]!;
+    const notes = cells[3]!;
+
+    if (rawPath.length === 0) {
+      parseErrors.push(`assets/SOURCES.md line ${i + 1}: empty File Path column.`);
+      continue;
+    }
+    rows.push({ filePath: rawPath, author, license, notes });
+  }
+
+  return { rows, parseErrors };
+}
+
+function collectAssetFiles(dirPath: string, rootDir: string, out: string[]): void {
+  if (!existsSync(dirPath)) {
+    return;
+  }
+  const stat = lstatSync(dirPath);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return;
+  }
+  for (const entry of readdirSync(dirPath)) {
+    const abs = path.join(dirPath, entry);
+    const childStat = lstatSync(abs);
+    if (childStat.isSymbolicLink()) {
+      continue;
+    }
+    if (childStat.isDirectory()) {
+      collectAssetFiles(abs, rootDir, out);
+    } else if (childStat.isFile()) {
+      const rel = path.relative(rootDir, abs).replaceAll("\\", "/");
+      const base = path.basename(rel);
+      if (rel === "assets/SOURCES.md" || base === "README.md" || base === ".gitkeep") {
+        continue;
+      }
+      out.push(rel);
+    }
+  }
+}
+
+function collectJsonContents(dirPath: string, out: string[]): void {
+  if (!existsSync(dirPath)) {
+    return;
+  }
+  const stat = lstatSync(dirPath);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return;
+  }
+  for (const entry of readdirSync(dirPath)) {
+    const abs = path.join(dirPath, entry);
+    const childStat = lstatSync(abs);
+    if (childStat.isSymbolicLink()) {
+      continue;
+    }
+    if (childStat.isDirectory()) {
+      collectJsonContents(abs, out);
+    } else if (childStat.isFile() && entry.toLowerCase().endsWith(".json")) {
+      out.push(readFileSync(abs, "utf8"));
+    }
+  }
+}
+
+export function runProvenanceCheck(
+  targetDir: string,
+  options: { readonly checkOrphans?: boolean } = {},
+): ProvenanceCheckResult {
+  const absTarget = path.resolve(targetDir);
+  const assetsDir = path.join(absTarget, "assets");
+  const sourcesPath = path.join(assetsDir, "SOURCES.md");
+  const errors: string[] = [];
+
+  if (!existsSync(assetsDir)) {
+    return {
+      ok: false,
+      assetCount: 0,
+      rowCount: 0,
+      errors: [`Missing assets directory: ${assetsDir}`],
+    };
+  }
+  if (!existsSync(sourcesPath)) {
+    return {
+      ok: false,
+      assetCount: 0,
+      rowCount: 0,
+      errors: [`Missing provenance log: ${sourcesPath}`],
+    };
+  }
+
+  const assetFiles: string[] = [];
+  collectAssetFiles(assetsDir, absTarget, assetFiles);
+  assetFiles.sort();
+
+  const sourcesContent = readFileSync(sourcesPath, "utf8");
+  const { rows, parseErrors } = parseSourcesMarkdown(sourcesContent);
+  errors.push(...parseErrors);
+
+  const assetSet = new Set(assetFiles);
+  const seenRowPaths = new Set<string>();
+
+  for (const row of rows) {
+    if (seenRowPaths.has(row.filePath)) {
+      errors.push(`assets/SOURCES.md: duplicate entry "${row.filePath}".`);
+    }
+    seenRowPaths.add(row.filePath);
+
+    if (!assetSet.has(row.filePath)) {
+      errors.push(`assets/SOURCES.md: entry "${row.filePath}" does not exist on disk.`);
+    }
+    if (!ALLOWED_PROVENANCE_LICENSES.has(row.license)) {
+      errors.push(
+        `assets/SOURCES.md: "${row.filePath}" uses disallowed license "${row.license}" (allowed: ${Array.from(ALLOWED_PROVENANCE_LICENSES).join(", ")}).`,
+      );
+    }
+    if (row.author.length === 0) {
+      errors.push(`assets/SOURCES.md: "${row.filePath}" is missing Author / Tool.`);
+    }
+    if (row.notes.length === 0) {
+      errors.push(`assets/SOURCES.md: "${row.filePath}" is missing Provenance / Notes.`);
+    }
+  }
+
+  for (const asset of assetFiles) {
+    if (!seenRowPaths.has(asset)) {
+      errors.push(`Untracked asset missing from assets/SOURCES.md: "${asset}".`);
+    }
+  }
+
+  if (options.checkOrphans === true) {
+    const jsonCorpus: string[] = [];
+    const manifestPath = path.join(absTarget, "campaign.json");
+    if (existsSync(manifestPath)) {
+      jsonCorpus.push(readFileSync(manifestPath, "utf8"));
+    }
+    collectJsonContents(path.join(absTarget, "data"), jsonCorpus);
+    const combined = jsonCorpus.join("\n");
+    for (const asset of assetFiles) {
+      if (!combined.includes(asset)) {
+        errors.push(`Orphan asset not referenced by campaign JSON: "${asset}".`);
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    assetCount: assetFiles.length,
+    rowCount: rows.length,
+    errors,
+  };
+}
+
+function parseCliArgs(argv: readonly string[]): { readonly target: string; readonly checkOrphans: boolean } {
+  let target = process.cwd();
+  let checkOrphans = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--target" && argv[i + 1] !== undefined) {
+      target = path.resolve(argv[i + 1]!);
+      i += 1;
+    } else if (arg === "--check-orphans") {
+      checkOrphans = true;
+    }
+  }
+  return { target, checkOrphans };
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  const { target, checkOrphans } = parseCliArgs(process.argv.slice(2));
+  const result = runProvenanceCheck(target, { checkOrphans });
+  if (!result.ok) {
+    console.error(`Provenance check FAILED (${result.errors.length} errors):`);
+    for (const err of result.errors) {
+      console.error(`  - ${err}`);
+    }
+    process.exit(1);
+  }
+  console.log(
+    `Provenance check OK (1:1 bijection verified for ${result.assetCount} assets against assets/SOURCES.md).`,
+  );
+}

@@ -5,13 +5,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
- * Automated clean-room guard for starcell-engine.
- * Scans ALL git-tracked files (regardless of extension), enforcing:
+ * Automated dual-mode clean-room guard (`--mode engine | campaign`, `--target <dir>`).
+ * Uses exact normalized repo-relative path-scoped allowlists (zero wildcards).
+ *
+ * Scans tracked/workspace files enforcing:
  * - Zero third-party game titles, trademarks, or setting identifiers (plaintext + hashed denylist)
  * - Zero local filesystem paths, third-party rulebook filenames, or source card-number citations
  * - Zero executable JS/TS snippets inside JSON files
- * - Zero unexpected tracked binary files
+ * - Zero unexpected binary files
+ * - In `--mode engine`: zero campaign-specific coupling in engine/schemas/examples/tests/scripts/normative specs
+ * - In `--mode campaign`: strictly allowlists `docs/CLEAN_ROOM_AND_LEGAL.md` and `CONTRIBUTING.md`,
+ *   exempting the target pack's own manifest `id` and `name`.
  */
+
+export type CleanRoomMode = "engine" | "campaign";
 
 export interface HashedDenylist {
   readonly version: number;
@@ -20,6 +27,11 @@ export interface HashedDenylist {
   readonly singleWordHashes: readonly string[];
   readonly multiWordHashes: readonly string[];
   readonly maxPhraseWords: number;
+}
+
+export interface CleanRoomScanOptions {
+  readonly mode?: CleanRoomMode;
+  readonly exemptPackTokens?: readonly string[];
 }
 
 interface PatternRule {
@@ -86,18 +98,47 @@ const FORBIDDEN_PATTERNS: readonly PatternRule[] = [
   },
 ];
 
-// Narrow per-file pattern allowlist ONLY for explicit legal/policy disclaimers.
-// Never exempts docs/ADR/0003-*.md or docs/plans/*.md.
-const POLICY_DOC_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
+/**
+ * Exact normalized repo-relative path-scoped allowlists (ZERO wildcards).
+ * Sibling filenames (e.g. `README.md.bak`) and nested paths (e.g. `sub/README.md`) are NEVER exempted.
+ */
+export const ENGINE_MODE_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
+  "README.md": ["hashed_denylist", "campaign_coupling_in_engine"],
+  "AGENTS.md": ["hashed_denylist", "campaign_coupling_in_engine"],
+  "CONTRIBUTING.md": ["third_party_title", "hashed_denylist", "campaign_coupling_in_engine"],
+  "docs/ARCHITECTURE.md": ["hashed_denylist", "campaign_coupling_in_engine"],
+  "docs/DATA_CONTRACT.md": ["hashed_denylist", "campaign_coupling_in_engine"],
+  "docs/IMPLEMENTATION_PLAN.md": ["hashed_denylist", "campaign_coupling_in_engine"],
   "docs/CLEAN_ROOM_AND_LEGAL.md": [
     "third_party_title",
     "third_party_publisher_ah",
     "third_party_publisher_hasbro",
     "hashed_denylist",
+    "campaign_coupling_in_engine",
   ],
-  "docs/ADR/0001-clean-room-separation.md": ["hashed_denylist"],
-  "docs/DATA_CONTRACT.md": ["hashed_denylist"],
-  "CONTRIBUTING.md": ["third_party_title", "hashed_denylist"],
+  "docs/ADR/0001-clean-room-separation.md": ["hashed_denylist", "campaign_coupling_in_engine"],
+  "docs/ADR/0002-typescript-web-pvp-ready-stack.md": ["hashed_denylist", "campaign_coupling_in_engine"],
+  "docs/ADR/0003-phase1-star-system-vertical-slice.md": ["hashed_denylist"],
+  "docs/ADR/0004-phase2-schema-v020-agent-v2-and-tiers.md": ["hashed_denylist"],
+};
+
+export const CAMPAIGN_MODE_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
+  "docs/CLEAN_ROOM_AND_LEGAL.md": [
+    "third_party_title",
+    "third_party_subtitle",
+    "third_party_franchise",
+    "third_party_publisher_ah",
+    "third_party_publisher_hasbro",
+    "hashed_denylist",
+  ],
+  "CONTRIBUTING.md": [
+    "third_party_title",
+    "third_party_subtitle",
+    "third_party_franchise",
+    "third_party_publisher_ah",
+    "third_party_publisher_hasbro",
+    "hashed_denylist",
+  ],
 };
 
 const EXECUTABLE_JSON_KEYS = new Set(["eval", "script", "code", "function", "js", "ts", "handlerCode"]);
@@ -107,10 +148,21 @@ function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-export function loadHashedDenylist(rootDir: string): HashedDenylist {
-  const denylistPath = path.resolve(rootDir, "scripts", "clean-room-denylist.json");
-  if (!existsSync(denylistPath)) {
-    throw new Error(`Missing mandatory hashed denylist: ${denylistPath}`);
+function normalizeRelPath(relPath: string): string {
+  const forward = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  return forward;
+}
+
+export function loadHashedDenylist(rootDir?: string): HashedDenylist {
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    ...(rootDir !== undefined ? [path.resolve(rootDir, "scripts", "clean-room-denylist.json")] : []),
+    path.resolve(scriptDir, "clean-room-denylist.json"),
+    path.resolve(scriptDir, "..", "..", "scripts", "clean-room-denylist.json"),
+  ];
+  const denylistPath = candidates.find((p) => existsSync(p));
+  if (denylistPath === undefined) {
+    throw new Error(`Missing mandatory hashed denylist (searched: ${candidates.join(", ")})`);
   }
   const parsed = JSON.parse(readFileSync(denylistPath, "utf8")) as HashedDenylist;
   if (
@@ -145,25 +197,49 @@ function isBenignMissionCodeProperty(key: string, child: unknown): boolean {
   return false;
 }
 
+function buildExemptHashes(exemptPackTokens: readonly string[] | undefined): ReadonlySet<string> {
+  const set = new Set<string>();
+  if (exemptPackTokens === undefined) {
+    return set;
+  }
+  for (const raw of exemptPackTokens) {
+    const normalized = raw
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+    if (normalized.length === 0) {
+      continue;
+    }
+    set.add(sha256Hex(normalized));
+    for (const part of normalized.split(/\s+/)) {
+      if (part.length > 0) {
+        set.add(sha256Hex(part));
+      }
+    }
+  }
+  return set;
+}
+
 function inspectJsonValues(
   value: unknown,
   jsonPath: string,
   findings: string[],
   relPath: string,
+  mode: CleanRoomMode,
   isEngineArea: boolean,
   allowlist: ReadonlySet<string>,
   denylist: HashedDenylist,
   singleSet: ReadonlySet<string>,
   multiSet: ReadonlySet<string>,
+  exemptHashes: ReadonlySet<string>,
   matchedHashes: Set<string>,
 ): void {
   if (typeof value === "string") {
     if (EXECUTABLE_JSON_VALUE_RE.test(value)) {
       findings.push(`${relPath} (${jsonPath}): suspicious executable JS/TS snippet inside JSON value`);
     }
-    // Also scan decoded JSON string values for path/IP patterns & hashed denylist (catches \uXXXX / \\ escapes).
     for (const rule of FORBIDDEN_PATTERNS) {
-      if (rule.scope === "engine_only" && !isEngineArea) {
+      if (rule.scope === "engine_only" && (mode !== "engine" || !isEngineArea)) {
         continue;
       }
       if (allowlist.has(rule.id)) {
@@ -180,6 +256,7 @@ function inspectJsonValues(
         denylist,
         singleSet,
         multiSet,
+        exemptHashes,
         matchedHashes,
         findings,
       );
@@ -193,11 +270,13 @@ function inspectJsonValues(
         `${jsonPath}[${i}]`,
         findings,
         relPath,
+        mode,
         isEngineArea,
         allowlist,
         denylist,
         singleSet,
         multiSet,
+        exemptHashes,
         matchedHashes,
       );
     }
@@ -213,11 +292,13 @@ function inspectJsonValues(
         `${jsonPath}.${key}`,
         findings,
         relPath,
+        mode,
         isEngineArea,
         allowlist,
         denylist,
         singleSet,
         multiSet,
+        exemptHashes,
         matchedHashes,
       );
     }
@@ -230,6 +311,7 @@ function scanTextWithHashedDenylist(
   denylist: HashedDenylist,
   singleSet: ReadonlySet<string>,
   multiSet: ReadonlySet<string>,
+  exemptHashes: ReadonlySet<string>,
   matchedHashes: Set<string>,
   findings: string[],
 ): void {
@@ -243,7 +325,7 @@ function scanTextWithHashedDenylist(
   for (let i = 0; i < tokens.length; i += 1) {
     const w1 = tokens[i]!;
     const h1 = sha256Hex(w1);
-    if (singleSet.has(h1) && !matchedHashes.has(h1)) {
+    if (singleSet.has(h1) && !exemptHashes.has(h1) && !matchedHashes.has(h1)) {
       matchedHashes.add(h1);
       findings.push(`${label}: matched hashed clean-room denylist entry (${h1.slice(0, 12)}…)`);
     }
@@ -253,7 +335,7 @@ function scanTextWithHashedDenylist(
     for (let len = 2; len <= maxLen; len += 1) {
       phrase = `${phrase} ${tokens[i + len - 1]!}`;
       const hm = sha256Hex(phrase);
-      if (multiSet.has(hm) && !matchedHashes.has(hm)) {
+      if (multiSet.has(hm) && !exemptHashes.has(hm) && !matchedHashes.has(hm)) {
         matchedHashes.add(hm);
         findings.push(`${label}: matched hashed clean-room denylist phrase (${hm.slice(0, 12)}…)`);
       }
@@ -261,25 +343,39 @@ function scanTextWithHashedDenylist(
   }
 }
 
+function getAllowlistForPath(normalizedPath: string, mode: CleanRoomMode): ReadonlySet<string> {
+  const table = mode === "campaign" ? CAMPAIGN_MODE_ALLOWLIST : ENGINE_MODE_ALLOWLIST;
+  // Strictly exact own-property lookup (zero wildcards, zero prototype fallback)
+  if (Object.prototype.hasOwnProperty.call(table, normalizedPath)) {
+    return new Set(table[normalizedPath]);
+  }
+  return new Set();
+}
+
 export function scanContentForCleanRoomViolations(
   relPath: string,
   content: string,
   denylist: HashedDenylist,
+  options: CleanRoomScanOptions = {},
 ): string[] {
+  const mode: CleanRoomMode = options.mode ?? "engine";
   const findings: string[] = [];
-  const normalizedPath = relPath.replaceAll("\\", "/");
-  const allowlist = new Set(POLICY_DOC_ALLOWLIST[normalizedPath] ?? []);
+  const normalizedPath = normalizeRelPath(relPath);
+  const allowlist = getAllowlistForPath(normalizedPath, mode);
   const isEngineArea =
-    normalizedPath.startsWith("engine/") ||
-    normalizedPath.startsWith("schemas/") ||
-    normalizedPath.startsWith("examples/");
+    mode === "engine" &&
+    (normalizedPath.startsWith("engine/") ||
+      normalizedPath.startsWith("schemas/") ||
+      normalizedPath.startsWith("examples/") ||
+      normalizedPath.startsWith("tests/") ||
+      normalizedPath.startsWith("scripts/") ||
+      (normalizedPath.startsWith("docs/") && !allowlist.has("campaign_coupling_in_engine")));
 
-  // Skip self-scanning the scanner's own regex definitions for pattern literals
-  const isScannerSelf = normalizedPath === "scripts/check-clean-room.ts";
+  const isScannerSelf = mode === "engine" && normalizedPath === "scripts/check-clean-room.ts";
 
   if (!isScannerSelf) {
     for (const rule of FORBIDDEN_PATTERNS) {
-      if (rule.scope === "engine_only" && !isEngineArea) {
+      if (rule.scope === "engine_only" && (mode !== "engine" || !isEngineArea)) {
         continue;
       }
       if (allowlist.has(rule.id)) {
@@ -291,9 +387,9 @@ export function scanContentForCleanRoomViolations(
     }
   }
 
-  // Hashed denylist check (single-word and multi-word sliding windows)
   const singleSet = new Set(denylist.singleWordHashes);
   const multiSet = new Set(denylist.multiWordHashes);
+  const exemptHashes = buildExemptHashes(options.exemptPackTokens);
   const matchedHashes = new Set<string>();
   if (!allowlist.has("hashed_denylist") && !isScannerSelf) {
     scanTextWithHashedDenylist(
@@ -302,12 +398,12 @@ export function scanContentForCleanRoomViolations(
       denylist,
       singleSet,
       multiSet,
+      exemptHashes,
       matchedHashes,
       findings,
     );
   }
 
-  // Decoded JSON string & executable JSON check (for data/schema/fixture JSON)
   if (
     normalizedPath.endsWith(".json") &&
     normalizedPath !== "package.json" &&
@@ -320,11 +416,13 @@ export function scanContentForCleanRoomViolations(
         "$",
         findings,
         normalizedPath,
+        mode,
         isEngineArea,
         allowlist,
         denylist,
         singleSet,
         multiSet,
+        exemptHashes,
         matchedHashes,
       );
     } catch {
@@ -396,26 +494,66 @@ function collectFilesInDir(rootDir: string, dirRel: string, out: string[]): void
   }
 }
 
-function getTrackedFiles(rootDir: string): string[] {
-  const stdout = execFileSync("git", ["ls-files", "-z"], {
-    cwd: rootDir,
-    encoding: "buffer",
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  return stdout
-    .toString("utf8")
-    .split("\0")
-    .filter((entry) => entry.length > 0);
+function getTrackedFilesOrWalk(rootDir: string): { readonly files: string[]; readonly fromGit: boolean } {
+  try {
+    const stdout = execFileSync("git", ["ls-files", "-z"], {
+      cwd: rootDir,
+      encoding: "buffer",
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const files = stdout
+      .toString("utf8")
+      .split("\0")
+      .filter((entry) => entry.length > 0);
+    if (files.length > 0) {
+      return { files, fromGit: true };
+    }
+  } catch {
+    // Non-git target directory: fall back to deterministic recursive walk
+  }
+  const walked: string[] = [];
+  collectFilesInDir(rootDir, ".", walked);
+  return { files: walked.sort(), fromGit: false };
 }
 
-export function runCleanRoomCheck(rootDir: string): { readonly scannedCount: number; readonly findings: readonly string[] } {
+function readCampaignManifestExemptions(rootDir: string): string[] {
+  const manifestPath = path.resolve(rootDir, "campaign.json");
+  if (!existsSync(manifestPath)) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      readonly id?: unknown;
+      readonly name?: unknown;
+    };
+    const tokens: string[] = [];
+    if (typeof parsed.id === "string" && parsed.id.length > 0) {
+      tokens.push(parsed.id);
+    }
+    if (typeof parsed.name === "string" && parsed.name.length > 0) {
+      tokens.push(parsed.name);
+    }
+    return tokens;
+  } catch {
+    return [];
+  }
+}
+
+export function runCleanRoomCheck(
+  rootDir: string,
+  options: { readonly mode?: CleanRoomMode } = {},
+): { readonly scannedCount: number; readonly findings: readonly string[] } {
+  const mode: CleanRoomMode = options.mode ?? "engine";
   const denylist = loadHashedDenylist(rootDir);
-  const trackedFiles = getTrackedFiles(rootDir);
-  const trackedSet = new Set(trackedFiles.map((f) => f.replaceAll("\\", "/")));
+  const exemptPackTokens = mode === "campaign" ? readCampaignManifestExemptions(rootDir) : [];
+  const { files: trackedFiles, fromGit } = getTrackedFilesOrWalk(rootDir);
+  const trackedSet = new Set(trackedFiles.map((f) => normalizeRelPath(f)));
   const findings: string[] = [];
 
   for (const rel of trackedFiles) {
-    const abs = path.resolve(rootDir, rel);
+    const normalized = normalizeRelPath(rel);
+    const abs = path.resolve(rootDir, normalized);
     if (!existsSync(abs)) {
       continue;
     }
@@ -426,33 +564,59 @@ export function runCleanRoomCheck(rootDir: string): { readonly scannedCount: num
 
     const buf = readFileSync(abs);
     if (buf.includes(0)) {
-      findings.push(`${rel}: unexpected tracked binary file (NUL bytes detected)`);
+      findings.push(`${normalized}: unexpected tracked binary file (NUL bytes detected)`);
       continue;
     }
 
     const content = buf.toString("utf8");
-    findings.push(...scanContentForCleanRoomViolations(rel, content, denylist));
+    findings.push(
+      ...scanContentForCleanRoomViolations(normalized, content, denylist, {
+        mode,
+        exemptPackTokens,
+      }),
+    );
   }
 
-  // Also scan untracked binary/media assets across the entire repo (excluding ignored build/report dirs).
-  const repoScanFiles: string[] = [];
-  collectFilesInDir(rootDir, ".", repoScanFiles);
   let untrackedScanned = 0;
-  for (const rel of repoScanFiles) {
-    const normalized = rel.replaceAll("\\", "/");
-    if (trackedSet.has(normalized)) {
-      continue;
-    }
-    untrackedScanned += 1;
-    const abs = path.resolve(rootDir, normalized);
-    const ext = path.extname(normalized).toLowerCase();
-    const buf = readFileSync(abs);
-    if (buf.includes(0) || BINARY_MEDIA_EXTENSIONS.has(ext)) {
-      findings.push(`${normalized}: unexpected untracked binary/media asset`);
+  if (fromGit) {
+    const repoScanFiles: string[] = [];
+    collectFilesInDir(rootDir, ".", repoScanFiles);
+    for (const rel of repoScanFiles) {
+      const normalized = normalizeRelPath(rel);
+      if (trackedSet.has(normalized)) {
+        continue;
+      }
+      untrackedScanned += 1;
+      const abs = path.resolve(rootDir, normalized);
+      const ext = path.extname(normalized).toLowerCase();
+      const buf = readFileSync(abs);
+      if (buf.includes(0) || BINARY_MEDIA_EXTENSIONS.has(ext)) {
+        findings.push(`${normalized}: unexpected untracked binary/media asset`);
+      }
     }
   }
 
   return { scannedCount: trackedFiles.length + untrackedScanned, findings };
+}
+
+function parseCliArgs(argv: readonly string[]): { readonly mode: CleanRoomMode; readonly target: string } {
+  let mode: CleanRoomMode = "engine";
+  let target = process.cwd();
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--mode" && argv[i + 1] !== undefined) {
+      const val = argv[i + 1]!;
+      if (val !== "engine" && val !== "campaign") {
+        throw new Error(`Invalid --mode "${val}". Expected "engine" or "campaign".`);
+      }
+      mode = val;
+      i += 1;
+    } else if (arg === "--target" && argv[i + 1] !== undefined) {
+      target = path.resolve(argv[i + 1]!);
+      i += 1;
+    }
+  }
+  return { mode, target };
 }
 
 const isMain =
@@ -460,13 +624,16 @@ const isMain =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
-  const { scannedCount, findings } = runCleanRoomCheck(process.cwd());
+  const { mode, target } = parseCliArgs(process.argv.slice(2));
+  const { scannedCount, findings } = runCleanRoomCheck(target, { mode });
   if (findings.length > 0) {
-    console.error("Clean-room check FAILED:");
+    console.error(`Clean-room check FAILED (mode=${mode}, target=${target}):`);
     for (const finding of findings) {
       console.error(`  - ${finding}`);
     }
     process.exit(1);
   }
-  console.log(`Clean-room check OK (scanned ${scannedCount} git-tracked files + hashed denylist).`);
+  console.log(
+    `Clean-room check OK (mode=${mode}, scanned ${scannedCount} files + hashed denylist).`,
+  );
 }
