@@ -501,8 +501,10 @@ export function buildGalacticPrompt(
   }
 
   if (state.stage === "strategic_assignment") {
+    const noCards = Object.keys(state.strategicAssignments.catalog).length === 0;
     const shouldLift =
-      state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn;
+      noCards ||
+      (state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn);
     const exhausted =
       !shouldLift &&
       state.strategicAssignments.nextIndex >= state.strategicAssignments.queueOrder.length;

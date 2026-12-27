@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ObservedState, PublicCatalog } from "../../../engine/core/client.js";
-import { ALL_DECISION_KINDS } from "../../../engine/core/decisions.js";
+import { TIER1_DECISION_KINDS, TIER2_DECISION_KINDS, TIER3_DECISION_KINDS } from "../../../engine/core/decisions.js";
 import type { RulesQueryFactory } from "../../../engine/rules/contracts.js";
 import { createIntentKernel } from "../../../engine/rules/legal/index.js";
 import { buildSearchProfile } from "../../../engine/rules/operatives/search.js";
@@ -318,11 +318,11 @@ test("All 18 RulesQuerySet methods return structured previews, exact popular_sur
   assert.equal(vic.value.vpThreshold, 12);
 });
 
-test("createIntentKernel covers all 39 DecisionKinds cleanly with zero hotseat constructs", () => {
+test("createIntentKernel covers all 39 Tier 1 DecisionKinds and rejects unsupported Tier 2/3 skips", () => {
   const intents = createIntentKernel();
   const catalog = createSyntheticPublicCatalog();
 
-  for (const kind of ALL_DECISION_KINDS) {
+  for (const kind of TIER1_DECISION_KINDS) {
     const fixture = DECISION_FIXTURES[kind];
     const legal = intents.legalFor(fixture.observed, fixture.prompt, catalog);
     if (legal.mode === "enumerated") {
@@ -345,5 +345,17 @@ test("createIntentKernel covers all 39 DecisionKinds cleanly with zero hotseat c
       catalog,
     );
     assert.equal(badCheck.valid, false);
+  }
+
+  // Tier 2/3 decisions must NOT be bypassable with `{ pass: true }` in the Star System kernel
+  for (const kind of [...TIER2_DECISION_KINDS, ...TIER3_DECISION_KINDS]) {
+    const fixture = DECISION_FIXTURES[kind];
+    const passCheck = intents.validateIntent(
+      fixture.observed,
+      fixture.prompt,
+      { kind, payload: { pass: true } },
+      catalog,
+    );
+    assert.equal(passCheck.valid, false, `Expected Star System intent kernel to reject bypass for ${kind}`);
   }
 });

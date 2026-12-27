@@ -1518,5 +1518,115 @@ export function createRulesQuerySet(
   };
 }
 
+const DEFAULT_TIER1_QUERIES: RulesQuerySet = createRulesQuerySet();
+
+export const previewDetectionOdds: RulesQuerySet["previewDetectionOdds"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewDetectionOdds(view, catalog, params);
+
+export const previewDefenseFire: RulesQuerySet["previewDefenseFire"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewDefenseFire(view, catalog, params);
+
+export const previewSearchOdds: RulesQuerySet["previewSearchOdds"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewSearchOdds(view, catalog, params);
+
+export const previewExposure: RulesQuerySet["previewExposure"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewExposure(view, catalog, params);
+
+export const previewMilitaryCombat: RulesQuerySet["previewMilitaryCombat"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewMilitaryCombat(view, catalog, params);
+
+export const previewOperativeCombatRound: RulesQuerySet["previewOperativeCombatRound"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewOperativeCombatRound(view, catalog, params);
+
+export const previewBreakOff: RulesQuerySet["previewBreakOff"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewBreakOff(view, catalog, params);
+
+export const previewMissionSummary: RulesQuerySet["previewMissionSummary"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewMissionSummary(view, catalog, params);
+
+export const previewContinueMission: RulesQuerySet["previewContinueMission"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewContinueMission(view, catalog, params);
+
+export const previewLossAllocation: RulesQuerySet["previewLossAllocation"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewLossAllocation(view, catalog, params);
+
+export const explainPlanetControl: RulesQuerySet["explainPlanetControl"] = (
+  view,
+  catalog,
+  planetId,
+) => DEFAULT_TIER1_QUERIES.explainPlanetControl(view, catalog, planetId);
+
+export const previewRebellion: RulesQuerySet["previewRebellion"] = (
+  view,
+  catalog,
+  planetId,
+) => DEFAULT_TIER1_QUERIES.previewRebellion(view, catalog, planetId);
+
+export const previewReorganization: RulesQuerySet["previewReorganization"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewReorganization(view, catalog, params);
+
+export const previewControlChange: RulesQuerySet["previewControlChange"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewControlChange(view, catalog, params);
+
+export const previewItemUse: RulesQuerySet["previewItemUse"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.previewItemUse(view, catalog, params);
+
+export const explainMissionEligibility: RulesQuerySet["explainMissionEligibility"] = (
+  view,
+  catalog,
+  params,
+) => DEFAULT_TIER1_QUERIES.explainMissionEligibility(view, catalog, params);
+
+export const explainHealing: RulesQuerySet["explainHealing"] = (
+  view,
+  catalog,
+  operativeId,
+) => DEFAULT_TIER1_QUERIES.explainHealing(view, catalog, operativeId);
+
+export const explainVictory: RulesQuerySet["explainVictory"] = (view, catalog) =>
+  DEFAULT_TIER1_QUERIES.explainVictory(view, catalog);
+
+export { clampLoyalty } from "./tables.js";
 export * from "./tables.js";
 export * from "./types.js";
+export * from "./province-queries.js";
+export * from "./galactic-queries.js";
