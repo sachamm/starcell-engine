@@ -226,6 +226,7 @@ export interface RulesQuerySet {
       readonly searcherIds: readonly EntityId[];
       readonly leaderId?: OperativeId | null;
       readonly declaredItemIds?: readonly PossessionId[];
+      readonly targetGroupId?: EntityId | null;
     },
   ): Preview<SearchOddsPreview>;
 
@@ -260,6 +261,8 @@ export interface RulesQuerySet {
       readonly objective: CombatObjective;
       readonly activeDefenderIds: readonly OperativeId[];
       readonly declaredItemIds?: readonly PossessionId[];
+      readonly attackerIds?: readonly OperativeId[];
+      readonly source?: "operatives" | "squad" | "creature" | "hostile_residents" | "security_drones";
     },
   ): Preview<OperativeCombatRoundPreview>;
 

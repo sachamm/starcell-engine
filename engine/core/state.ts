@@ -190,6 +190,7 @@ export interface StarSystemBoardState {
   readonly queuedReinforcements: readonly QueuedReinforcement[];
   readonly oncePerGameCreaturesUsed: readonly CreatureId[];
   readonly itemRespondOptOutsByRole: Readonly<Record<Role, readonly string[]>>;
+  readonly attemptedCampSweepEnvironIds?: readonly EnvironId[];
   readonly outcome: GameOutcome | null;
   readonly allocators: SequenceAllocators;
 }

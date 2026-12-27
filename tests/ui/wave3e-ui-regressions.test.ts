@@ -16,7 +16,9 @@ import {
 } from "../../engine/ui/view-model/live-decision.js";
 import {
   createSoloAiDriver,
+  createSoloSessionStorageWrapper,
   createTrustedLocalPersistence,
+  validateAiContinuationCompatibility,
   type SoloAiAgentLike,
 } from "../../engine/ui/view-model/solo-controller.js";
 
@@ -326,4 +328,129 @@ test("RC3-P3-1: Solo AI driver carries consecutive STALE_REVISION count across b
   }
   assert.equal(driver.getStatus().state, "failed");
   assert.ok(statuses.includes("failed"));
+});
+
+test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat preview parity, and strict solo_v1 wrapper validation", async () => {
+  const { kernel, queries, state: base } = makeLiveHarness("fs3-ui-1");
+  const b = base.board!;
+
+  // FS3-P1-1: military_stack operative with ecm_scrambler must NOT be eligible for search.respond in Drawer OR validateIntent
+  const state = {
+    ...base,
+    phase: "search",
+    activeTurnRole: "insurgent" as const,
+    board: {
+      ...b,
+      operatives: {
+        ...b.operatives,
+        op_ins_01: { ...b.operatives["op_ins_01"]!, environId: "env_01", lane: "military_stack" as const },
+        op_ins_02: { ...b.operatives["op_ins_02"]!, environId: "env_01", lane: "mission_stack" as const },
+        op_heg_01: { ...b.operatives["op_heg_01"]!, environId: "env_01", lane: "military_stack" as const },
+      },
+      possessions: {
+        ...b.possessions,
+        ecm_scrambler: {
+          ...b.possessions["ecm_scrambler"]!,
+          zone: "owned" as const,
+          ownerOperativeId: "op_ins_01", // in military_stack (NOT hiding!)
+        },
+        sensor_scanner: {
+          ...b.possessions["sensor_scanner"]!,
+          zone: "owned" as const,
+          ownerOperativeId: "op_heg_01", // searching leader's item!
+        },
+      },
+    },
+  };
+  const host = new LocalGameHost(state, { kernel });
+  const insObs = host.getObservedState("insurgent");
+  const insCatalog = host.getRoleView("insurgent").catalog;
+  const respondPrompt = {
+    promptId: "p_sr",
+    role: "insurgent" as const,
+    kind: "search.respond" as const,
+    context: { environId: "env_01", searchType: "military" },
+  };
+  assert.deepEqual(listEligibleDrawerItemIds(insObs, insCatalog, respondPrompt, {}), []);
+  assert.equal(
+    kernel.intents.validateIntent(
+      insObs,
+      respondPrompt,
+      { kind: "search.respond", payload: { declaredItemIds: ["ecm_scrambler"] } },
+      insCatalog,
+    ).valid,
+    false,
+  );
+
+  // FS3-P2-1: previewSearchOdds does NOT add searching leader's sensor_scanner to hiding side
+  const hegObs = host.getObservedState("hegemony");
+  const hegCatalog = host.getRoleView("hegemony").catalog;
+  const prevWithout = queries.previewSearchOdds(hegObs, hegCatalog, {
+    environId: "env_01",
+    searchType: "military",
+    searcherIds: [],
+    leaderId: "op_heg_01",
+  });
+  const prevWithScanner = queries.previewSearchOdds(hegObs, hegCatalog, {
+    environId: "env_01",
+    searchType: "military",
+    searcherIds: [],
+    leaderId: "op_heg_01",
+    declaredItemIds: ["sensor_scanner"],
+  });
+  assert.equal(prevWithout.kind, "exact");
+  assert.equal(prevWithScanner.kind, "exact");
+  if (prevWithout.kind === "exact" && prevWithScanner.kind === "exact") {
+    assert.equal(prevWithout.value.breakdown.baseLabel, prevWithScanner.value.breakdown.baseLabel);
+  }
+
+  // FS3-P2-2: previewOperativeCombatRound respects source:"squad" and explicit attackerIds
+  const squadPreview = queries.previewOperativeCombatRound(hegObs, hegCatalog, {
+    environId: "env_01",
+    mode: "firefight",
+    objective: "capture",
+    activeDefenderIds: ["op_ins_02"],
+    source: "squad",
+  });
+  assert.equal(squadPreview.kind, "exact");
+
+  // FS3-P2-3: solo_v1: continuation wrapper without `state` is rejected BEFORE importState is called
+  let importStateCalled = false;
+  const fakeAgent: SoloAiAgentLike = {
+    id: "ai_1",
+    role: "hegemony",
+    policyVersion: "1.0",
+    selectDecision: () => ({ kind: "ops.reorganize", payload: {} }),
+    importState: () => {
+      importStateCalled = true;
+    },
+  };
+  assert.notEqual(
+    validateAiContinuationCompatibility(fakeAgent, {
+      format: "exportState",
+      agentId: "ai_1",
+      policyVersion: "1.0",
+    } as never),
+    null,
+  );
+  const soloStorage = createSoloSessionStorageWrapper(
+    {
+      exportSave: async () => ({ formatVersion: 1, encoded: "{}", checksum: "a".repeat(64) }),
+      importSave: async () => {},
+    },
+    fakeAgent,
+  );
+  await assert.rejects(
+    () =>
+      soloStorage.importSave({
+        formatVersion: 1,
+        encoded: `solo_v1:${JSON.stringify({
+          hostBlob: { formatVersion: 1, encoded: "{}", checksum: "a".repeat(64) },
+          aiContinuation: { format: "exportState", agentId: "ai_1", policyVersion: "1.0" },
+        })}`,
+        checksum: "a".repeat(64),
+      }),
+    /malformed aiContinuation/i,
+  );
+  assert.equal(importStateCalled, false);
 });

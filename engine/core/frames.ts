@@ -187,6 +187,7 @@ export interface MissionCardFrame {
   readonly parentSeenEventIds?: readonly EntityId[];
   readonly parentResolvedConflictGroups?: readonly string[];
   readonly frozenMatchingGroupIds?: readonly EntityId[];
+  readonly chosenOptionId?: string | undefined;
 }
 
 export interface MissionGroupResolutionFrame {
@@ -199,6 +200,7 @@ export interface MissionGroupResolutionFrame {
   readonly bankedState: "pending" | "banked" | "deferred";
   readonly aborted: boolean;
   readonly declaredPossessionIds: readonly PossessionId[];
+  readonly chosenOptionId?: string | undefined;
 }
 
 export interface BonusDrawBatchFrame {
@@ -209,6 +211,7 @@ export interface BonusDrawBatchFrame {
   readonly reservedCardIds: readonly CardId[];
   readonly resolvedLetters: number;
   readonly failureEffectStatus: "pending" | "applied" | "not_applicable";
+  readonly chosenOptionId?: string | undefined;
 }
 
 export interface RebellionSpawnFrame {
@@ -237,6 +240,7 @@ export interface MissionCleanupFrame {
   readonly outstandingFailureRollGroupIds: readonly EntityId[];
   readonly cardsRestored: boolean;
   readonly finalReshuffleDone: boolean;
+  readonly chosenOptionId?: string | undefined;
 }
 
 export interface StabilizationFrame {

@@ -184,6 +184,8 @@ function listEligibleViewerItems(
     readonly eventTags?: readonly string[];
     readonly missionCode?: string | null;
     readonly currentPhase?: "movement" | "search" | "mission";
+    readonly allowedLanes?: readonly ("mission_stack" | "military_stack")[];
+    readonly ownerOperativeIds?: ReadonlySet<string>;
   },
 ): readonly {
   readonly possessionId: string;
@@ -206,6 +208,7 @@ function listEligibleViewerItems(
       : view.phase === "search"
         ? "search"
         : "movement");
+  const allowedLanes = scope.allowedLanes ?? ["mission_stack", "military_stack"];
 
   for (const p of view.planets ?? []) {
     if (scope.planetId !== undefined && scope.planetId !== null && p.id !== scope.planetId) {
@@ -226,9 +229,12 @@ function listEligibleViewerItems(
         if (
           op.role !== role ||
           op.disabledThisPhase ||
-          (op.lane !== "mission_stack" && op.lane !== "military_stack") ||
+          !allowedLanes.includes(op.lane as "mission_stack" | "military_stack") ||
           op.ownedPossessionIds === null
         ) {
+          continue;
+        }
+        if (scope.ownerOperativeIds !== undefined && !scope.ownerOperativeIds.has(op.id)) {
           continue;
         }
         for (const posId of op.ownedPossessionIds) {
@@ -1515,15 +1521,28 @@ export function createIntentKernel(): IntentKernel {
           });
         }
 
-        // R3-P1-1 & RC2-P2-6: search.respond exposes eligible declaredItemIds & rejects duplicates
+        // R3-P1-1, RC2-P2-6 & FS3-P1-1: search.respond exposes ONLY hiding (mission_stack) operatives' eligible items & rejects duplicates
         case "search.respond": {
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+          const targetGroupId = typeof ctx["targetGroupId"] === "string" ? ctx["targetGroupId"] : null;
+          let ownerOperativeIds: ReadonlySet<string> | undefined;
+          if (targetGroupId !== null && envId !== null) {
+            const envLoc = findObservedEnviron(view, envId);
+            const grp = envLoc?.environ.missionGroups.find((g) => g.id === targetGroupId);
+            if (grp !== undefined && grp.memberIds !== null) {
+              ownerOperativeIds = new Set(grp.memberIds);
+            }
+          }
           const eligibleItems = listEligibleViewerItems(
             view,
             catalog,
             prompt.role,
             ["on_search_attempt", "passive"],
-            { environId: envId },
+            {
+              environId: envId,
+              allowedLanes: ["mission_stack"],
+              ...(ownerOperativeIds !== undefined ? { ownerOperativeIds } : {}),
+            },
           );
           const uniqueItemIds = [...new Set(eligibleItems.map((i) => i.possessionId))];
           const uniqueSet = new Set(uniqueItemIds);
@@ -2050,7 +2069,7 @@ export function createIntentKernel(): IntentKernel {
             if (draft["pass"] === true) return null;
             if (Object.keys(draft).length === 0) return null;
             const eid = draft["environId"];
-            if (typeof eid !== "string" || (eligibleEnvs.length > 0 && !eligibleEnvs.includes(eid))) {
+            if (typeof eid !== "string" || !eligibleEnvs.includes(eid)) {
               return "Select a valid environ with an insurgent camp or pass.";
             }
             return null;

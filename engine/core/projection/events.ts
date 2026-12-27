@@ -157,7 +157,7 @@ function redactStringSecrets(
 
 function collectSummaryConcealedTemplates(
   text: string,
-  event: DomainEvent,
+  _event: DomainEvent,
   viewerRole: Role,
   concealedUnitIds: ReadonlySet<EntityId>,
   concealedTemplateIds: ReadonlySet<string>,
@@ -167,21 +167,29 @@ function collectSummaryConcealedTemplates(
   if (concealedUnitIds.size === 0 && concealedTemplateIds.size === 0) {
     return out;
   }
-  const sensitiveEnemyEvent = isConcealedSensitiveEnemyEvent(event, viewerRole);
-  const isUnrevealedEnemyEvent =
-    event.actorRole !== null &&
-    event.actorRole !== viewerRole &&
-    event.payload["revealed"] !== true;
-  if (sensitiveEnemyEvent || isUnrevealedEnemyEvent || containsAnyToken(text, concealedUnitIds)) {
-    for (const tplId of concealedTemplateIds) {
+  // Collect templates explicitly anchored by a visible unit ID mentioned in the text.
+  const visibleAnchoredTemplates = new Set<string>();
+  if (board !== undefined) {
+    for (const unit of Object.values(board.units)) {
+      if (
+        !concealedUnitIds.has(unit.id) &&
+        unit.id.length > 0 &&
+        text.includes(unit.id) &&
+        (unit.role === viewerRole || unit.revealed)
+      ) {
+        visibleAnchoredTemplates.add(unit.templateId);
+      }
+    }
+  }
+  for (const tplId of concealedTemplateIds) {
+    if (!visibleAnchoredTemplates.has(tplId)) {
       out.add(tplId);
     }
   }
   if (board !== undefined) {
     for (const unitId of concealedUnitIds) {
       const unit = board.units[unitId];
-      if (unit === undefined) continue;
-      if (sensitiveEnemyEvent || isUnrevealedEnemyEvent || text.includes(unitId)) {
+      if (unit !== undefined && !visibleAnchoredTemplates.has(unit.templateId)) {
         out.add(unit.templateId);
       }
     }
@@ -250,12 +258,23 @@ function sanitizeValueRecursive(
     let hadConcealedUnitRef = stripEnemyUnitFields;
 
     // First pass: check if THIS object specifically references a concealed enemy unit
+    // or is explicitly anchored to a visible (non-concealed) unitId.
+    let hasVisibleUnitAnchor = false;
     for (const [k, v] of Object.entries(rec)) {
       if (concealedUnitIds.has(k) || containsAnyToken(k, concealedUnitIds)) {
         hadConcealedUnitRef = true;
       }
       if (typeof v === "string" && (concealedUnitIds.has(v) || containsAnyToken(v, concealedUnitIds))) {
         hadConcealedUnitRef = true;
+      }
+      if (
+        SINGLE_UNIT_ID_KEYS.has(k) &&
+        typeof v === "string" &&
+        v.length > 0 &&
+        !concealedUnitIds.has(v) &&
+        !containsAnyToken(v, concealedUnitIds)
+      ) {
+        hasVisibleUnitAnchor = true;
       }
       if (
         Array.isArray(v) &&
@@ -269,7 +288,12 @@ function sanitizeValueRecursive(
       }
     }
 
-    const childRedactTemplates = redactTemplates || hadConcealedUnitRef;
+    // Unless this specific object is anchored to a visible unit (and not concealed/enemy-sensitive),
+    // redact template-only concealed references across keys, template fields, and nested labels.
+    const childRedactTemplates =
+      hasVisibleUnitAnchor && !hadConcealedUnitRef && !stripEnemyUnitFields
+        ? false
+        : redactTemplates || hadConcealedUnitRef || concealedTemplateIds.size > 0;
 
     for (const [key, child] of Object.entries(rec)) {
       if (
@@ -291,7 +315,13 @@ function sanitizeValueRecursive(
         }
       }
       if (UNIT_TEMPLATE_KEYS.has(key)) {
-        if (hadConcealedUnitRef || stripEnemyUnitFields) {
+        if (
+          hadConcealedUnitRef ||
+          stripEnemyUnitFields ||
+          (childRedactTemplates &&
+            typeof child === "string" &&
+            (concealedTemplateIds.has(child) || containsAnyToken(child, concealedTemplateIds)))
+        ) {
           continue;
         }
       }
@@ -455,11 +485,7 @@ function extractPatches(
     return [];
   }
   const stripEnemyUnitFields = isConcealedSensitiveEnemyEvent(event, viewerRole);
-  const redactTemplates =
-    stripEnemyUnitFields ||
-    (event.actorRole !== null &&
-      event.actorRole !== viewerRole &&
-      event.payload["revealed"] !== true);
+  const redactTemplates = stripEnemyUnitFields || concealedTemplateIds.size > 0;
   const out: BoardPatch[] = [];
   for (const item of raw) {
     if (item !== null && typeof item === "object") {
@@ -476,7 +502,11 @@ function extractPatches(
         !Array.isArray(detail)
       ) {
         const filteredEntityIds = (entityIds as EntityId[]).filter(
-          (id) => !concealedUnitIds.has(id) && !containsAnyToken(id, concealedUnitIds),
+          (id) =>
+            !concealedUnitIds.has(id) &&
+            !containsAnyToken(id, concealedUnitIds) &&
+            !concealedTemplateIds.has(id) &&
+            !containsAnyToken(id, concealedTemplateIds),
         );
         const sanitizedDetail = sanitizeValueRecursive(
           detail,

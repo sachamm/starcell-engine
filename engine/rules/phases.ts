@@ -1399,11 +1399,13 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
         if (board.activeTurnPhase === "mission") {
           const finishMissionPhase = (curState: GameState): GameState => {
             const clearedSurge = resetPopularSurgeOnAllPlanets(curState);
+            const clearedBoard = requireBoard(clearedSurge);
+            const { attemptedCampSweepEnvironIds: _clearedSweeps, ...restBoard } = clearedBoard;
             return resetPhaseScopedState(
               {
                 ...clearedSurge,
                 phase: "turn_end_heal",
-                board: { ...requireBoard(clearedSurge), activeTurnPhase: "turn_end_heal" },
+                board: { ...restBoard, activeTurnPhase: "turn_end_heal" },
               },
               services.context,
               activeRole,
@@ -1457,9 +1459,11 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
 
             // 2. camp.sweep (strictly AFTER missions.rearrange and BEFORE missions.assign on Insurgent turn)
             if (!afterCampSweep && activeRole === "insurgent") {
+              const attemptedSet = new Set(curBoard.attemptedCampSweepEnvironIds ?? []);
               const sweepableCampEnvIds = Object.keys(curBoard.environs)
                 .sort(compareOrdinal)
                 .filter((eid) => {
+                  if (attemptedSet.has(eid)) return false;
                   const env = curBoard.environs[eid]!;
                   return env.hasInsurgentCamp && getOnMapUnitsInEnviron(curBoard, eid, "hegemony").length > 0;
                 });
@@ -1609,22 +1613,31 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           if (input?.kind === "action" && input.action.kind === "camp.sweep") {
             let nextState = state;
             const payload = input.action.payload;
-            let campRemoved = false;
             if (payload["pass"] !== true) {
               const sweepEnvId = payload["environId"] as EnvironId | undefined;
               const revealedUnitIds = (payload["revealedUnitIds"] as readonly UnitId[] | undefined) ?? [];
               if (sweepEnvId !== undefined && revealedUnitIds.length > 0) {
-                const hadCampBefore = requireBoard(nextState).environs[sweepEnvId]?.hasInsurgentCamp === true;
                 nextState = resolveCampSweep(nextState, sweepEnvId, revealedUnitIds, services.context).state;
-                const hasCampAfter = requireBoard(nextState).environs[sweepEnvId]?.hasInsurgentCamp === true;
-                campRemoved = hadCampBefore && !hasCampAfter;
+              }
+              if (sweepEnvId !== undefined) {
+                const b2 = requireBoard(nextState);
+                const prevAttempted = b2.attemptedCampSweepEnvironIds ?? [];
+                if (!prevAttempted.includes(sweepEnvId)) {
+                  nextState = {
+                    ...nextState,
+                    board: {
+                      ...b2,
+                      attemptedCampSweepEnvironIds: [...prevAttempted, sweepEnvId],
+                    },
+                  };
+                }
               }
             }
-            // RC2-P3: Allow sweeping additional camps across multiple Environs until Hegemony passes or no camps remain
+            // FS2-P2-B: Allow sweeping additional camps across remaining unattempted Environs until Hegemony passes or none remain
             const nextPrompt = promptCampSweepOrAssignOrFinish(
               nextState,
               true,
-              payload["pass"] === true || !campRemoved,
+              payload["pass"] === true,
             );
             if (nextPrompt !== null) return nextPrompt;
             state = finishMissionPhase(nextState);

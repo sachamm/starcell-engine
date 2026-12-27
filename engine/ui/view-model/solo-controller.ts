@@ -155,11 +155,16 @@ export function validateAiContinuationCompatibility(
   if (
     envelope === null ||
     typeof envelope !== "object" ||
+    Array.isArray(envelope) ||
     (envelope.format !== "exportState" && envelope.format !== "snapshotMemory") ||
     typeof envelope.agentId !== "string" ||
     envelope.agentId.length === 0 ||
     typeof envelope.policyVersion !== "string" ||
-    envelope.policyVersion.length === 0
+    envelope.policyVersion.length === 0 ||
+    !("state" in envelope) ||
+    envelope.state === undefined ||
+    envelope.state === null ||
+    typeof envelope.state !== "object"
   ) {
     return "Invalid AI continuation envelope.";
   }
@@ -365,15 +370,41 @@ export function createSoloSessionStorageWrapper(
     },
     importSave: async (blob: OpaqueSaveBlob): Promise<void> => {
       if (blob.encoded.startsWith(SOLO_BLOB_PREFIX)) {
-        const parsed = JSON.parse(blob.encoded.slice(SOLO_BLOB_PREFIX.length)) as {
-          readonly hostBlob: OpaqueSaveBlob;
-          readonly aiContinuation?: AiContinuationEnvelope;
-        };
+        const rawParsed: unknown = JSON.parse(blob.encoded.slice(SOLO_BLOB_PREFIX.length));
+        if (rawParsed === null || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+          throw new Error("Invalid solo continuation save payload.");
+        }
+        const wrapper = rawParsed as Record<string, unknown>;
+        const rawHostBlob = wrapper["hostBlob"];
+        if (
+          rawHostBlob === null ||
+          typeof rawHostBlob !== "object" ||
+          Array.isArray(rawHostBlob) ||
+          typeof (rawHostBlob as Record<string, unknown>)["formatVersion"] !== "number" ||
+          typeof (rawHostBlob as Record<string, unknown>)["encoded"] !== "string" ||
+          typeof (rawHostBlob as Record<string, unknown>)["checksum"] !== "string"
+        ) {
+          throw new Error("Invalid solo continuation save: missing or malformed hostBlob.");
+        }
+        const rawAiCont = wrapper["aiContinuation"];
+        if (rawAiCont !== undefined) {
+          if (
+            rawAiCont === null ||
+            typeof rawAiCont !== "object" ||
+            Array.isArray(rawAiCont) ||
+            !("state" in rawAiCont) ||
+            (rawAiCont as Record<string, unknown>)["state"] === undefined ||
+            (rawAiCont as Record<string, unknown>)["state"] === null ||
+            typeof (rawAiCont as Record<string, unknown>)["state"] !== "object"
+          ) {
+            throw new Error("Invalid solo continuation save: malformed aiContinuation.");
+          }
+        }
         await transactionalRestoreHostAndAi(
           hostStorage,
-          parsed.hostBlob,
+          rawHostBlob as OpaqueSaveBlob,
           aiAgent,
-          parsed.aiContinuation,
+          rawAiCont as AiContinuationEnvelope | undefined,
           agentContinuationBridge,
         );
       } else {
@@ -652,7 +683,6 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
         if (res.code === "STALE_REVISION") {
           consecutiveStaleRevisions += 1;
           if (consecutiveStaleRevisions >= maxStaleRevisionsPerBurst) {
-            consecutiveStaleRevisions = 0;
             consecutiveFailures += 1;
             lastErrorReason = "Opponent AI encountered repeated revision conflicts.";
             shouldReschedule = consecutiveFailures < maxConsecutiveFailures;

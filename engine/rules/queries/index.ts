@@ -39,6 +39,7 @@ import {
   lookupDetectionOutcome,
   lookupOperativeCrt,
   lookupSearchTable,
+  lookupSquadProfile,
   MILITARY_COLUMN_LABELS,
   MILITARY_CRT,
   militaryOddsBaseColumn,
@@ -467,9 +468,25 @@ export function createRulesQuerySet(
         }
       }
 
-      const hidingOps = environ.operatives.filter(
+      const allHidingOps = environ.operatives.filter(
         (o) => o.role === hidingRole && o.lane === "mission_stack",
       );
+      const targetGroup =
+        params.targetGroupId !== undefined && params.targetGroupId !== null
+          ? environ.missionGroups.find((g) => g.id === params.targetGroupId)
+          : undefined;
+      const hidingOps =
+        targetGroup !== undefined && targetGroup.memberIds !== null
+          ? allHidingOps.filter((o) => targetGroup.memberIds!.includes(o.id))
+          : allHidingOps;
+      const hidingItemIds = new Set<string>();
+      for (const op of hidingOps) {
+        if (op.ownedPossessionIds !== null) {
+          for (const pid of op.ownedPossessionIds) {
+            hidingItemIds.add(pid);
+          }
+        }
+      }
       let maxInt = 0;
       for (const op of hidingOps) {
         const c = findChar(catalog, op.id);
@@ -478,6 +495,13 @@ export function createRulesQuerySet(
 
       let hidingBonus = 0;
       for (const itemId of params.declaredItemIds ?? []) {
+        // FS3-P2-1: Only apply hiding bonuses for items owned by hiding operatives (never searching-side items!)
+        if (view.viewerRole !== hidingRole && !hidingItemIds.has(itemId)) {
+          continue;
+        }
+        if (hidingItemIds.size > 0 && !hidingItemIds.has(itemId)) {
+          continue;
+        }
         const def = findPossession(catalog, itemId);
         if (def === undefined) continue;
         const isPersonal = isViewerPersonalItem(view, itemId);
@@ -767,10 +791,41 @@ export function createRulesQuerySet(
           : view.viewerRole;
       const attackerRole = oppositeRole(defenderRole);
       let attackerCombat = 0;
-      for (const op of loc.environ.operatives) {
-        if (op.role === attackerRole && (op.lane === "mission_stack" || op.lane === "military_stack")) {
+      if (params.source === "squad") {
+        let milStr = 0;
+        for (const m of loc.environ.military) {
+          if (m.role !== attackerRole) continue;
+          if (m.kind === "concealed_stack") {
+            return { kind: "unknown", reason: "concealed_enemy_units" };
+          }
+          const tmpl = findUnitTemplate(catalog, m.templateId);
+          milStr += tmpl?.environCombat ?? 0;
+        }
+        const hasLeader = loc.environ.operatives.some((op) => {
+          if (op.role !== attackerRole || op.lane !== "military_stack" || op.disabledThisPhase) {
+            return false;
+          }
+          const c = findChar(catalog, op.id);
+          return c !== undefined && c.leadership >= 1;
+        });
+        attackerCombat = lookupSquadProfile(milStr, hasLeader).combat;
+      } else if (params.attackerIds !== undefined && params.attackerIds.length > 0) {
+        const attackerIdSet = new Set(params.attackerIds);
+        for (const op of loc.environ.operatives) {
+          if (!attackerIdSet.has(op.id) || op.disabledThisPhase) continue;
           const c = findChar(catalog, op.id);
           if (c !== undefined) attackerCombat += Math.max(0, c.combat - op.wounds);
+        }
+      } else {
+        for (const op of loc.environ.operatives) {
+          if (
+            op.role === attackerRole &&
+            !op.disabledThisPhase &&
+            (op.lane === "mission_stack" || op.lane === "military_stack")
+          ) {
+            const c = findChar(catalog, op.id);
+            if (c !== undefined) attackerCombat += Math.max(0, c.combat - op.wounds);
+          }
         }
       }
 
@@ -1160,7 +1215,7 @@ export function createRulesQuerySet(
     },
 
     // 14. previewControlChange
-    previewControlChange(view, _catalog, params): Preview<ControlChangePreview> {
+    previewControlChange(view, catalog, params): Preview<ControlChangePreview> {
       const planet = findPlanet(view, params.planetId);
       if (planet === undefined) {
         return { kind: "unknown", reason: "not_applicable" };
@@ -1187,6 +1242,7 @@ export function createRulesQuerySet(
         nextPdbStatus,
         Math.max(0, nextHeg),
         Math.max(0, nextIns),
+        catalog.ruleset,
       );
       const notes: string[] = [];
       if (beforeController !== afterController) {

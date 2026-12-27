@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 import type {
+  BonusDrawBatchFrame,
   MissionCardFrame,
+  MissionCleanupFrame,
+  MissionGroupResolutionFrame,
   MovementFrame,
   OperativeCombatFrame,
   SearchFrame,
@@ -10,7 +13,12 @@ import type {
 import { LocalGameHost } from "../../engine/core/host.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { expireModifiersForPhase } from "../../engine/rules/effects/interpreter.js";
-import { handleMissionCardFrame } from "../../engine/rules/missions/handlers.js";
+import {
+  handleBonusDrawBatchFrame,
+  handleMissionCardFrame,
+  handleMissionCleanupFrame,
+  handleMissionGroupResolutionFrame,
+} from "../../engine/rules/missions/handlers.js";
 import { movementFrameHandler } from "../../engine/rules/movement/movement.js";
 import {
   buildOperativeCombatProfile,
@@ -120,7 +128,46 @@ test("RC2-P1-1: 2-letter Sabotage (S) with 2 feasible options prompts event.choo
         action: { kind: "event.chooseOption", payload: { optionId: opts[0]! } },
       },
     );
-    assert.equal(step2.step.kind, "continue");
+    // If the chosen sabotage option requires target selection, provide it and verify actual effect execution (no loop!)
+    if (step2.step.kind === "await" && step2.step.decision.mode === "single") {
+      assert.equal(step2.step.decision.prompt.kind, "missions.chooseTarget");
+      const targets = step2.step.decision.prompt.context["eligibleTargetIds"] as readonly string[];
+      assert.ok(targets.length > 0);
+      const step3 = handleMissionCardFrame(
+        step2.state,
+        step2.step.frame as MissionCardFrame,
+        services,
+        {
+          kind: "action",
+          role: "insurgent",
+          action: { kind: "missions.chooseTarget", payload: { targetId: targets[0]! } },
+        },
+      );
+      assert.equal(step3.step.kind, "continue");
+      assert.equal(step3.state.board!.units[targets[0]!]?.status, "eliminated");
+    } else {
+      assert.equal(step2.step.kind, "continue");
+      assert.equal(
+        step2.state.board!.units[hegUnit.id]?.status,
+        "eliminated",
+        "Chosen unit sabotage option must actually eliminate the Hegemony unit",
+      );
+    }
+
+    // Also verify choosing the PDB sabotage option (opts[1]) actually damages the PDB
+    const step2Pdb = handleMissionCardFrame(
+      step1.state,
+      step1.step.frame as MissionCardFrame,
+      services,
+      {
+        kind: "action",
+        role: "insurgent",
+        action: { kind: "event.chooseOption", payload: { optionId: opts[1]! } },
+      },
+    );
+    assert.equal(step2Pdb.step.kind, "continue");
+    assert.equal(step2Pdb.state.board!.planets["planet_01"]!.pdbStatus, "down");
+    assert.equal(step2Pdb.state.board!.planets["planet_01"]!.pdbLevel, 1);
   }
 });
 
@@ -292,6 +339,22 @@ test("RC2-P1-3 & RC2-P2-5: military_escort rejects prisoners, enemy transports, 
     },
   };
   assert.equal(kernel.intents.validateIntent(obs, movePrompt, overCapAction, catalog).valid, false);
+  // Handler ALSO rejects transport capacity overflow
+  const overCapFrame: MovementFrame = {
+    kind: "movement",
+    frameId: "mv_overcap",
+    role: "hegemony",
+    originEnvironId: "env_01",
+    destinationEnvironId: "env_04",
+    cohortIds: [],
+    passengerIds: ["op_heg_02", "op_heg_03", "op_heg_04", "op_heg_05", "op_heg_01"],
+    escortUnitIds: [],
+    transportId: "tr_heg_standard",
+    mode: "transport",
+    stage: "in_transit",
+    consumedMovementEntityIds: [],
+  };
+  assert.equal(movementFrameHandler(state, overCapFrame, services, { kind: "enter" }).step.kind, "fault");
 });
 
 test("RC2-P2-1 & RC2-P2-2: personal_shield restores wound_reduction 1; bodyguard_bot does not auto-sacrifice in round 1", () => {
@@ -564,4 +627,338 @@ test("RC2-P2-3, RC2-P2-4, RC2-P2-6, RC2-P2-7 & RC2-P3s: reaction.move structural
     kernel.intents.validateIntent(obs, detPrompt, { kind: "base.detect", payload: { attempt: true } }, catalog).valid,
     true,
   );
+});
+
+test("FS2-Tests: Sabotage option-then-target across bank/bonus/cleanup, Hegemony I window, ERR-17 disabled attacker, and multi-Environ camp.sweep", () => {
+  const { ruleContext, kernel, makeState } = loadSandbox();
+  const services = { context: ruleContext, profiles: kernel.profiles, modifiers: kernel.modifiers };
+
+  // Helper to build a Sabotage (S) 2-letter state with 2 feasible options (PDB + Hegemony unit target)
+  const makeSabotageState = (seed: string) => {
+    const base = makeState(seed);
+    const b = base.board!;
+    const hegUnit = Object.values(b.units).find((u) => u.role === "hegemony")!;
+    const group = {
+      id: "grp_sab_opt",
+      role: "insurgent" as const,
+      environId: "env_01",
+      missionCode: "S" as const,
+      memberIds: ["op_ins_01"],
+      targetOperativeId: null,
+      isCamp: false,
+      declaredPossessionIds: [],
+      accumulatedLetters: 2,
+      banked: false,
+      aborted: false,
+      completed: false,
+      searchedThisPhase: false,
+    };
+    return {
+      hegUnitId: hegUnit.id,
+      group,
+      state: {
+        ...base,
+        activeTurnRole: "insurgent" as const,
+        phase: "mission",
+        board: {
+          ...b,
+          planets: {
+            ...b.planets,
+            planet_01: {
+              ...b.planets["planet_01"]!,
+              controlState: "hegemony_controlled" as const,
+              pdbStatus: "up" as const,
+              pdbLevel: 2 as const,
+            },
+          },
+          units: {
+            ...b.units,
+            [hegUnit.id]: { ...hegUnit, status: "on_map" as const, environId: "env_01" },
+          },
+          missionGroups: { [group.id]: group },
+        },
+      },
+    };
+  };
+
+  // 1. Bank path: option -> target -> executes chosen unit elimination without looping
+  {
+    const { state, group, hegUnitId } = makeSabotageState("fs2-bank");
+    const bankFrame: MissionGroupResolutionFrame = {
+      kind: "mission_group_resolution",
+      frameId: "mgr_sab",
+      groupId: group.id,
+      missionCode: "S",
+      memberIds: ["op_ins_01"],
+      accumulatedLetters: 2,
+      bankedState: "pending",
+      aborted: false,
+      declaredPossessionIds: [],
+    };
+    const s1 = handleMissionGroupResolutionFrame(state, bankFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "missions.bankOrContinue", payload: { choice: "bank" } },
+    });
+    assert.equal(s1.step.kind, "await");
+    if (s1.step.kind === "await" && s1.step.decision.mode === "single") {
+      assert.equal(s1.step.decision.prompt.kind, "event.chooseOption");
+      const opts = s1.step.decision.prompt.context["options"] as readonly string[];
+      const unitOpt = opts.find((o) => o.includes("unit") || o.includes("elim")) ?? opts[opts.length - 1]!;
+      const s2 = handleMissionGroupResolutionFrame(
+        s1.state,
+        s1.step.frame as MissionGroupResolutionFrame,
+        services,
+        { kind: "action", role: "insurgent", action: { kind: "event.chooseOption", payload: { optionId: unitOpt } } },
+      );
+      if (s2.step.kind === "await" && s2.step.decision.mode === "single") {
+        assert.equal(s2.step.decision.prompt.kind, "missions.chooseTarget");
+        const s3 = handleMissionGroupResolutionFrame(
+          s2.state,
+          s2.step.frame as MissionGroupResolutionFrame,
+          services,
+          { kind: "action", role: "insurgent", action: { kind: "missions.chooseTarget", payload: { targetId: hegUnitId } } },
+        );
+        assert.equal(s3.step.kind, "complete");
+        assert.equal(s3.state.board!.units[hegUnitId]!.status, "eliminated");
+      } else {
+        assert.equal(s2.step.kind, "complete");
+      }
+    }
+  }
+
+  // 2. Bonus path: option -> target -> executes without looping
+  {
+    const { state, group, hegUnitId } = makeSabotageState("fs2-bonus");
+    const bonusFrame: BonusDrawBatchFrame = {
+      kind: "bonus_draw_batch",
+      frameId: "bdb_sab",
+      environId: "env_01",
+      groupId: group.id,
+      reservedCardIds: [],
+      resolvedLetters: 2,
+      failureEffectStatus: "pending",
+    };
+    const s1 = handleBonusDrawBatchFrame(state, bonusFrame, services, { kind: "enter" });
+    assert.equal(s1.step.kind, "await");
+    if (s1.step.kind === "await" && s1.step.decision.mode === "single") {
+      assert.equal(s1.step.decision.prompt.kind, "event.chooseOption");
+      const opts = s1.step.decision.prompt.context["options"] as readonly string[];
+      const unitOpt = opts.find((o) => o.includes("unit") || o.includes("elim")) ?? opts[opts.length - 1]!;
+      const s2 = handleBonusDrawBatchFrame(
+        s1.state,
+        s1.step.frame as BonusDrawBatchFrame,
+        services,
+        { kind: "action", role: "insurgent", action: { kind: "event.chooseOption", payload: { optionId: unitOpt } } },
+      );
+      if (s2.step.kind === "await" && s2.step.decision.mode === "single") {
+        assert.equal(s2.step.decision.prompt.kind, "missions.chooseTarget");
+        const s3 = handleBonusDrawBatchFrame(
+          s2.state,
+          s2.step.frame as BonusDrawBatchFrame,
+          services,
+          { kind: "action", role: "insurgent", action: { kind: "missions.chooseTarget", payload: { targetId: hegUnitId } } },
+        );
+        assert.equal(s3.step.kind, "complete");
+        assert.equal(s3.state.board!.units[hegUnitId]!.status, "eliminated");
+      } else {
+        assert.equal(s2.step.kind, "complete");
+      }
+    }
+  }
+
+  // 3. Cleanup path: deferPlayerChoices -> option -> target -> executes without looping
+  {
+    const { state, group, hegUnitId } = makeSabotageState("fs2-cleanup");
+    const cleanupFrame: MissionCleanupFrame = {
+      kind: "mission_cleanup",
+      frameId: "mc_clean_sab",
+      environId: "env_01",
+      deferredCompletionGroupIds: [group.id],
+      outstandingFailureRollGroupIds: [],
+      cardsRestored: false,
+      finalReshuffleDone: false,
+    };
+    const s1 = handleMissionCleanupFrame(state, cleanupFrame, services, { kind: "enter" });
+    assert.equal(s1.step.kind, "await");
+    if (s1.step.kind === "await" && s1.step.decision.mode === "single") {
+      assert.equal(s1.step.decision.prompt.kind, "event.chooseOption");
+      const opts = s1.step.decision.prompt.context["options"] as readonly string[];
+      const unitOpt = opts.find((o) => o.includes("unit") || o.includes("elim")) ?? opts[opts.length - 1]!;
+      const s2 = handleMissionCleanupFrame(
+        s1.state,
+        s1.step.frame as MissionCleanupFrame,
+        services,
+        { kind: "action", role: "insurgent", action: { kind: "event.chooseOption", payload: { optionId: unitOpt } } },
+      );
+      if (s2.step.kind === "await" && s2.step.decision.mode === "single") {
+        assert.equal(s2.step.decision.prompt.kind, "missions.chooseTarget");
+        const s3 = handleMissionCleanupFrame(
+          s2.state,
+          s2.step.frame as MissionCleanupFrame,
+          services,
+          { kind: "action", role: "insurgent", action: { kind: "missions.chooseTarget", payload: { targetId: hegUnitId } } },
+        );
+        assert.equal(s3.step.kind, "continue");
+        assert.equal(s3.state.board!.units[hegUnitId]!.status, "eliminated");
+      } else {
+        assert.equal(s2.step.kind, "continue");
+      }
+    }
+  }
+
+  // 4. Hegemony `I` completion window offers item.respond to Insurgent with ecm_scrambler
+  {
+    const base = makeState("fs2-heg-i");
+    const b = base.board!;
+    const hegGroup = {
+      id: "grp_heg_i",
+      role: "hegemony" as const,
+      environId: "env_01",
+      missionCode: "I" as const,
+      memberIds: ["op_heg_01"],
+      targetOperativeId: null,
+      isCamp: false,
+      declaredPossessionIds: [],
+      accumulatedLetters: 1,
+      banked: false,
+      aborted: false,
+      completed: false,
+      searchedThisPhase: false,
+    };
+    const stHegI = {
+      ...base,
+      activeTurnRole: "hegemony" as const,
+      phase: "mission",
+      board: {
+        ...b,
+        operatives: {
+          ...b.operatives,
+          op_ins_01: { ...b.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" as const },
+        },
+        possessions: {
+          ...b.possessions,
+          ecm_scrambler: {
+            ...b.possessions["ecm_scrambler"]!,
+            zone: "owned" as const,
+            ownerOperativeId: "op_ins_01",
+          },
+        },
+        missionGroups: { [hegGroup.id]: hegGroup },
+      },
+    };
+    const cleanFrame: MissionCleanupFrame = {
+      kind: "mission_cleanup",
+      frameId: "mc_clean_hegi",
+      environId: "env_01",
+      deferredCompletionGroupIds: [hegGroup.id],
+      outstandingFailureRollGroupIds: [],
+      cardsRestored: false,
+      finalReshuffleDone: false,
+    };
+    const s1 = handleMissionCleanupFrame(stHegI, cleanFrame, services, { kind: "enter" });
+    assert.equal(s1.step.kind, "await");
+    if (s1.step.kind === "await" && s1.step.decision.mode === "single") {
+      assert.equal(s1.step.decision.prompt.kind, "item.respond");
+      assert.equal(s1.step.decision.prompt.role, "insurgent");
+      assert.equal(s1.step.decision.prompt.context["missionCode"], "I");
+    }
+  }
+
+  // 5. ERR-17: Disabled attacker operative contributes 0 combat rating
+  {
+    const base = makeState("fs2-err17");
+    const b = base.board!;
+    const disabledState = {
+      ...base,
+      board: {
+        ...b,
+        operatives: {
+          ...b.operatives,
+          op_heg_01: { ...b.operatives["op_heg_01"]!, environId: "env_01", disabledThisPhase: true },
+          op_ins_01: { ...b.operatives["op_ins_01"]!, environId: "env_01", disabledThisPhase: false },
+        },
+      },
+    };
+    const prof = buildOperativeCombatProfile(
+      disabledState,
+      {
+        source: "operatives",
+        environId: "env_01",
+        attackerRole: "hegemony",
+        attackerIds: ["op_heg_01"],
+        activeDefenderIds: ["op_ins_01"],
+        mode: "firefight",
+        objective: "kill",
+        round: 1,
+        failedActiveBreakOff: false,
+        attackerDeclaredItemIds: [],
+        defenderDeclaredItemIds: [],
+      },
+      ruleContext,
+    );
+    assert.equal(prof.attackerCombat, 0);
+  }
+
+  // 6. Multi-Environ camp.sweep: failed sweep 1 removes only Environ 1 and still offers Environ 2; validator rejects ineligible environId
+  {
+    const base = makeState("fs2-campsweep");
+    const b = base.board!;
+    const hegUnits = Object.values(b.units).filter((u) => u.role === "hegemony");
+    const u1 = hegUnits[0]!;
+    const u2 = hegUnits[1]!;
+    const campState = {
+      ...base,
+      activeTurnRole: "insurgent" as const,
+      phase: "mission",
+      board: {
+        ...b,
+        activeTurnPhase: "mission" as const,
+        environs: {
+          ...b.environs,
+          env_01: { ...b.environs["env_01"]!, hasInsurgentCamp: true, campUsableTurn: 1 },
+          env_02: { ...b.environs["env_02"]!, hasInsurgentCamp: true, campUsableTurn: 1 },
+        },
+        units: {
+          ...b.units,
+          [u1.id]: { ...u1, status: "on_map" as const, environId: "env_01", revealed: true },
+          [u2.id]: { ...u2, status: "on_map" as const, environId: "env_02", revealed: true },
+        },
+        operatives: {},
+      },
+    };
+    const step1 = kernel.phaseDriver.advance(campState, services, undefined);
+    assert.equal(step1.step.kind, "await");
+    if (step1.step.kind === "await" && step1.step.decision.mode === "single") {
+      assert.equal(step1.step.decision.prompt.kind, "camp.sweep");
+      const elig1 = step1.step.decision.prompt.context["eligibleEnvironIds"] as readonly string[];
+      assert.deepEqual(elig1, ["env_01", "env_02"]);
+
+      // Validator rejects invalid environId against eligibleEnvironIds
+      const host = new LocalGameHost(step1.state, { kernel });
+      const obs = host.getObservedState("hegemony");
+      const catalog = host.getRoleView("hegemony").catalog;
+      assert.equal(
+        kernel.intents.validateIntent(
+          obs,
+          step1.step.decision.prompt,
+          { kind: "camp.sweep", payload: { environId: "env_99", revealedUnitIds: [u1.id] } },
+          catalog,
+        ).valid,
+        false,
+      );
+
+      // Sweep env_01 with 1 unit (weak / likely fails or succeeds) -> env_02 MUST still be offered!
+      const step2 = kernel.phaseDriver.advance(step1.state, services, {
+        kind: "action",
+        role: "hegemony",
+        action: { kind: "camp.sweep", payload: { environId: "env_01", revealedUnitIds: [u1.id] } },
+      });
+      assert.equal(step2.step.kind, "await");
+      if (step2.step.kind === "await" && step2.step.decision.mode === "single") {
+        assert.equal(step2.step.decision.prompt.kind, "camp.sweep");
+        assert.deepEqual(step2.step.decision.prompt.context["eligibleEnvironIds"], ["env_02"]);
+      }
+    }
+  }
 });

@@ -114,7 +114,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "missions.rearrange": new Set(["environId", "planetId"]),
   "missions.assign": new Set(["environId", "planetId", "eligibleEnvironIds"]),
   "reward.assign": new Set(["environId", "planetId", "rewardKind", "possessionId", "transportId", "eligibleOperativeIds"]),
-  "camp.sweep": new Set(["environId", "planetId", "threshold"]),
+  "camp.sweep": new Set(["environId", "planetId", "threshold", "eligibleEnvironIds"]),
   "event.chooseForce": new Set(["environId", "planetId", "groupId", "options", "cardId"]),
   "event.chooseOption": new Set(["environId", "planetId", "groupId", "options", "cardId"]),
   "missions.chooseEnviron": new Set(["eligibleEnvironIds", "remainingEnvironIds", "planetId"]),
@@ -135,58 +135,121 @@ const ALLOWED_OPTION_ITEM_KEYS = new Set([
   "description",
 ]);
 
-function isForbiddenNestedPromptKey(key: string): boolean {
-  return (
-    key === "frameId" ||
-    key === "barrierId" ||
-    key === "transactionId" ||
-    key === "authoritativeRevision" ||
-    key.startsWith("internal") ||
-    key.startsWith("private") ||
-    key.startsWith("hidden") ||
-    key.startsWith("secret")
-  );
-}
+const BOUNDED_WOUND_NUMBER_KEYS = new Set(["requiredWounds", "woundsToAllocate"]);
+
+const NUMBER_PROMPT_KEYS = new Set([
+  "requiredWounds",
+  "woundsToAllocate",
+  "remainingUnits",
+  "queuedReinforcementCount",
+  "turn",
+  "lossCeiling",
+  "maxFeasibleRemoval",
+  "baseLevel",
+  "cohortCount",
+  "round",
+  "threshold",
+  "drawCount",
+  "drawLimit",
+  "accumulatedLetters",
+  "maxLetters",
+  "availableFp",
+]);
+
+const BOOLEAN_PROMPT_KEYS = new Set([
+  "fromSpace",
+  "isRebellionCombat",
+  "passAllowed",
+  "canStopEarly",
+]);
+
+const STRING_ARRAY_PROMPT_KEYS = new Set([
+  "possessionIds",
+  "operativeIds",
+  "eligibleHealerIds",
+  "woundedOperativeIds",
+  "eligiblePdbPlanetIds",
+  "prisonerIds",
+  "movedEntityIds",
+  "eligibleUnitIds",
+  "remainingDestinations",
+  "eligibleDestinationIds",
+  "usedMoverIds",
+  "eligibleEnvironIds",
+  "remainingEnvironIds",
+  "remainingSearchTypes",
+  "consumedSearcherIds",
+  "searcherIds",
+  "allowedModes",
+  "defenderIds",
+  "attackerIds",
+  "eligibleOperativeIds",
+  "targetOperativeIds",
+  "disabledOperativeIds",
+  "eligiblePossessionIds",
+  "eventTags",
+  "eligibleGuardIds",
+  "eligibleOwnerIds",
+  "groupIds",
+  "eligibleTargetIds",
+  "remainingPlacementEnvironIds",
+  "eligibleCombatEnvironIds",
+]);
+
+const OPTIONS_ARRAY_PROMPT_KEYS = new Set(["options"]);
 
 function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unknown {
   if (depth > 4) {
     return undefined;
   }
-  if (value === null || typeof value === "string" || typeof value === "boolean") {
-    return value;
-  }
-  if (typeof value === "number") {
-    if (key === "requiredWounds" || key === "woundsToAllocate") {
+
+  // Enforce strict expected runtime type per prompt key BEFORE any recursive processing.
+  if (NUMBER_PROMPT_KEYS.has(key)) {
+    if (typeof value !== "number") {
+      return undefined;
+    }
+    if (BOUNDED_WOUND_NUMBER_KEYS.has(key)) {
       return Number.isSafeInteger(value) && value >= 0 && value <= 100 ? value : undefined;
     }
     return Number.isFinite(value) ? value : undefined;
   }
-  if (Array.isArray(value)) {
-    if (key === "options") {
-      const out: unknown[] = [];
-      for (const item of value) {
-        if (typeof item === "string") {
-          out.push(item);
-        } else if (item !== null && typeof item === "object" && !Array.isArray(item)) {
-          const cleanOpt: Record<string, unknown> = {};
-          for (const [optKey, optVal] of Object.entries(item as Record<string, unknown>)) {
-            if (!ALLOWED_OPTION_ITEM_KEYS.has(optKey)) {
-              continue;
-            }
-            if (optKey === "enabled" && typeof optVal === "boolean") {
-              cleanOpt[optKey] = optVal;
-            } else if (optKey !== "enabled" && typeof optVal === "string") {
-              cleanOpt[optKey] = optVal;
-            }
+
+  if (BOOLEAN_PROMPT_KEYS.has(key)) {
+    return typeof value === "boolean" ? value : undefined;
+  }
+
+  if (OPTIONS_ARRAY_PROMPT_KEYS.has(key)) {
+    if (!Array.isArray(value)) {
+      return undefined;
+    }
+    const out: unknown[] = [];
+    for (const item of value) {
+      if (typeof item === "string") {
+        out.push(item);
+      } else if (item !== null && typeof item === "object" && !Array.isArray(item)) {
+        const cleanOpt: Record<string, unknown> = {};
+        for (const [optKey, optVal] of Object.entries(item as Record<string, unknown>)) {
+          if (!ALLOWED_OPTION_ITEM_KEYS.has(optKey)) {
+            continue;
           }
-          if (Object.keys(cleanOpt).length > 0) {
-            out.push(cleanOpt);
+          if (optKey === "enabled" && typeof optVal === "boolean") {
+            cleanOpt[optKey] = optVal;
+          } else if (optKey !== "enabled" && typeof optVal === "string") {
+            cleanOpt[optKey] = optVal;
           }
         }
+        if (Object.keys(cleanOpt).length > 0) {
+          out.push(cleanOpt);
+        }
       }
-      return out;
     }
-    // All non-options allowlisted arrays are strict primitive string arrays (IDs, modes, tags, types).
+    return out;
+  }
+
+  if (STRING_ARRAY_PROMPT_KEYS.has(key)) {
+    if (!Array.isArray(value)) {
+      return undefined;
+    }
     const out: string[] = [];
     for (const item of value) {
       if (typeof item === "string" && item.length > 0) {
@@ -195,18 +258,10 @@ function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unk
     }
     return out;
   }
-  if (typeof value === "object") {
-    const clean: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (isForbiddenNestedPromptKey(k) || v === undefined) {
-        continue;
-      }
-      const sanitized = sanitizePromptContextValue(k, v, depth + 1);
-      if (sanitized !== undefined) {
-        clean[k] = sanitized;
-      }
-    }
-    return clean;
+
+  // All remaining allowlisted prompt keys are scalar strings (or null for optional IDs).
+  if (value === null || typeof value === "string") {
+    return value;
   }
   return undefined;
 }

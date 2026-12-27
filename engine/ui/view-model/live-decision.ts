@@ -484,6 +484,17 @@ export function listEligibleDrawerItemIds(
       const lid = typeof draft["leaderId"] === "string" ? draft["leaderId"] : null;
       participantIds = lid !== null ? new Set([lid]) : new Set();
     }
+  } else if (prompt.kind === "search.respond") {
+    const targetGroupId = typeof ctx["targetGroupId"] === "string" ? ctx["targetGroupId"] : null;
+    if (targetGroupId !== null && scopedEnvId !== null) {
+      for (const planet of observed.planets ?? []) {
+        const env = planet.environs.find((e) => e.id === scopedEnvId);
+        const grp = env?.missionGroups.find((g) => g.id === targetGroupId);
+        if (grp !== undefined && grp.memberIds !== null) {
+          participantIds = new Set(grp.memberIds);
+        }
+      }
+    }
   } else if (prompt.kind === "opcombat.engage" && Array.isArray(ctx["attackerIds"])) {
     participantIds = new Set(
       (ctx["attackerIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
@@ -498,6 +509,16 @@ export function listEligibleDrawerItemIds(
     );
   }
 
+  const allowedLanes: readonly string[] =
+    prompt.kind === "search.respond" ? ["mission_stack"] : ["mission_stack", "military_stack"];
+  const activeTurnRole = observed.turnContext?.activeTurnRole ?? observed.viewerRole;
+  const resolvedPhase: "movement" | "search" | "mission" =
+    observed.phase === "mission"
+      ? "mission"
+      : observed.phase === "search"
+        ? "search"
+        : "movement";
+
   const eligible = new Set<string>();
   for (const planet of observed.planets ?? []) {
     for (const env of planet.environs) {
@@ -508,7 +529,7 @@ export function listEligibleDrawerItemIds(
         if (
           op.role !== observed.viewerRole ||
           op.disabledThisPhase ||
-          (op.lane !== "mission_stack" && op.lane !== "military_stack") ||
+          !allowedLanes.includes(op.lane) ||
           op.ownedPossessionIds === null
         ) {
           continue;
@@ -519,7 +540,18 @@ export function listEligibleDrawerItemIds(
         for (const posId of op.ownedPossessionIds) {
           const def = catalog.possessions.find((p) => p.id === posId);
           if (def === undefined) continue;
-          if (def.modes.some((m) => allowedTriggers.includes(m.trigger))) {
+          const modeEligible = def.modes.some((m) => {
+            if (!allowedTriggers.includes(m.trigger)) return false;
+            if (m.activationWindows === undefined || m.activationWindows.length === 0) return true;
+            return m.activationWindows.some((w) => {
+              const turnMatch =
+                w.turn === "any" ||
+                (w.turn === "actor" && observed.viewerRole === activeTurnRole) ||
+                (w.turn === "opponent" && observed.viewerRole !== activeTurnRole);
+              return turnMatch && w.phase === resolvedPhase;
+            });
+          });
+          if (modeEligible) {
             eligible.add(posId);
           }
         }
@@ -999,12 +1031,16 @@ export function buildLiveOddsCard(
         disabledReason,
       );
     }
+    const targetGroupId = asNonEmptyString(
+      draft["targetGroupId"] ?? payload?.["targetGroupId"] ?? ctx["targetGroupId"],
+    );
     const preview = queries.previewSearchOdds(observed, catalog, {
       environId: draftEnvId,
       searchType: rawSearchType,
       searcherIds,
       ...(leaderId !== null ? { leaderId } : {}),
       ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
+      ...(targetGroupId !== null ? { targetGroupId } : {}),
     });
     return buildOddsCardFromSearch(preview, commitLabel, enabled, disabledReason);
   }
@@ -1036,12 +1072,26 @@ export function buildLiveOddsCard(
         disabledReason,
       );
     }
+    const attackerIds = asStringArray(
+      draft["attackerIds"] ?? payload?.["attackerIds"] ?? ctx["attackerIds"],
+    );
+    const rawSource = asNonEmptyString(draft["source"] ?? payload?.["source"] ?? ctx["source"]);
+    const source =
+      rawSource === "operatives" ||
+      rawSource === "squad" ||
+      rawSource === "creature" ||
+      rawSource === "hostile_residents" ||
+      rawSource === "security_drones"
+        ? rawSource
+        : undefined;
     const preview = queries.previewOperativeCombatRound(observed, catalog, {
       environId: draftEnvId,
       mode: rawMode as CombatMode,
       objective: rawObjective as CombatObjective,
       activeDefenderIds,
       ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
+      ...(attackerIds.length > 0 ? { attackerIds } : {}),
+      ...(source !== undefined ? { source } : {}),
     });
     return buildOddsCardFromOperativeCombat(preview, commitLabel, enabled, disabledReason);
   }

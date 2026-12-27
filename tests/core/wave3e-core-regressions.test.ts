@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -635,15 +636,145 @@ test("RC1-P3-8 & RC1-P3-9: clean-room scans untracked binaries repo-wide; shared
   );
   assert.equal(queryActualController("rebellion", "up", 0, 1, overrideCfg), "insurgent");
 
-  // RC1-P3-8: untracked binary asset outside assets/ and examples/ is flagged by runCleanRoomCheck
+  // RC1-P3-8 / FS1-Test: untracked binary asset INSIDE a scanned temp repo is flagged by runCleanRoomCheck
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "starcell-cr-"));
   try {
+    execFileSync("git", ["init", "-q"], { cwd: tmpDir });
+    mkdirSync(path.join(tmpDir, "scripts"), { recursive: true });
+    copyFileSync(
+      path.join(process.cwd(), "scripts", "clean-room-denylist.json"),
+      path.join(tmpDir, "scripts", "clean-room-denylist.json"),
+    );
     writeFileSync(path.join(tmpDir, "rogue.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]));
-    // runCleanRoomCheck requires git ls-files, so test against a temp file inside a clean tmp or verify on repo
-    // (we avoid writing inside the repo; verify runCleanRoomCheck on current repo is clean)
+    const tmpRes = runCleanRoomCheck(tmpDir);
+    assert.equal(
+      tmpRes.findings.some((f) => f.includes("rogue.png")),
+      true,
+      "runCleanRoomCheck must flag untracked media file inside scanned repo",
+    );
     const repoRes = runCleanRoomCheck(process.cwd());
     assert.equal(repoRes.findings.length, 0);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only redaction, prompt types, stateHashVersion, replay header binding, invariants", () => {
+  const templates = makeTemplates();
+  const board = makeBoard();
+
+  // FS1-P1-2: template-only concealed references (without matching unitId) sanitized across actorSummary, nested labels, composite keys, patches
+  const tplOnlyEvents: DomainEvent[] = [
+    {
+      id: "e_tpl_1",
+      seq: 1,
+      turn: 1,
+      phase: "movement",
+      kind: "movement.probe",
+      actorRole: "insurgent",
+      visibility: "public",
+      payload: {
+        actorSummary: "Sensor ping detected heg_patrol signature",
+        nested: {
+          label: "Unknown heg_patrol spotted",
+          compositeMap: { "env_01:heg_patrol": 3, safeKey: 1 },
+        },
+        patches: [
+          {
+            kind: "sensor_ping",
+            entityIds: ["env_01", "heg_patrol"],
+            detail: { label: "heg_patrol detected", "slot:heg_patrol": true, ok: 1 },
+          },
+        ],
+      },
+    },
+  ];
+  const tplEntries = projectEventsForRole(tplOnlyEvents, "insurgent", 0, {
+    board,
+    unitTemplatesById: templates,
+  });
+  const tplBeats = materializeBeatsForRole(tplOnlyEvents, "insurgent", 0, {
+    board,
+    unitTemplatesById: templates,
+  });
+  assert.equal(JSON.stringify(tplEntries).includes("heg_patrol"), false);
+  assert.equal(JSON.stringify(tplBeats).includes("heg_patrol"), false);
+  assert.deepEqual((tplEntries[0]?.data["nested"] as Record<string, unknown>)["compositeMap"], {
+    safeKey: 1,
+  });
+
+  // FS1-P2-1: null/non-object pendingDecisions and empty pendingDecisions with active window return violations (never throw)
+  const nullPdState = makeState({
+    pendingDecisions: [null as unknown as GameState["pendingDecisions"][number]],
+  });
+  const nullPdRes = checkStateInvariants(nullPdState);
+  assert.equal(nullPdRes.ok, false);
+  if (!nullPdRes.ok) {
+    assert.equal(
+      nullPdRes.violations.some((v) => v.code === "DECISION_WINDOW_PENDING_MISMATCH"),
+      true,
+    );
+  }
+  const emptyPdState = makeState({ pendingDecisions: [] });
+  const emptyPdRes = checkStateInvariants(emptyPdState);
+  assert.equal(emptyPdRes.ok, false);
+  if (!emptyPdRes.ok) {
+    assert.equal(
+      emptyPdRes.violations.some((v) => v.code === "DECISION_WINDOW_PENDING_MISMATCH"),
+      true,
+    );
+  }
+
+  // FS1-P2-2: prompt field runtime type validation before recursive processing
+  const woundCtx = projectPromptContext("opcombat.allocateWounds", {
+    requiredWounds: "1000",
+    woundsToAllocate: "5",
+    defenderIds: { label: "op_secret" },
+    eligibleOperativeIds: ["op_ins_1", { bad: true }],
+  });
+  assert.equal(woundCtx["requiredWounds"], undefined);
+  assert.equal(woundCtx["woundsToAllocate"], undefined);
+  assert.equal(woundCtx["defenderIds"], undefined);
+  assert.deepEqual(woundCtx["eligibleOperativeIds"], ["op_ins_1"]);
+
+  // FS1-P1-1 & FS1-P2-4: v2 save requires valid 1:1 projectedHistory and rejects unsupported stateHashVersion
+  const host = new LocalGameHost(makeState());
+  const rawBlob = host.exportSave();
+  const parsedSnap = JSON.parse(rawBlob.encoded) as Record<string, unknown>;
+
+  // Unsupported stateHashVersion (99) rejected
+  const badVerSnap = { ...parsedSnap, stateHashVersion: 99 };
+  assert.throws(
+    () => host.importSave(serializeSaveBlob(badVerSnap as unknown as AuthoritativeSaveSnapshot)),
+    (err: unknown) =>
+      err instanceof ReplayValidationError && err.code === "UNSUPPORTED_STATE_HASH_VERSION",
+  );
+
+  // Missing projectedHistory on v2 save rejected
+  const { projectedHistory: _omitPh, ...noPhSnap } = parsedSnap;
+  assert.throws(
+    () => host.importSave(serializeSaveBlob(noPhSnap as unknown as AuthoritativeSaveSnapshot)),
+    (err: unknown) => err instanceof ReplayValidationError && err.code === "INVALID_CONTINUATION",
+  );
+
+  // FS1-P2-3: replay driver omitting getReplayHeader() still rejects tampered rulesVersion or setup
+  const replay = host.getReplayRecord();
+  const driverNoHeader = {
+    getStateSnapshot: () => host.getStateSnapshot(),
+    getViewRevision: (r: "insurgent" | "hegemony") => host.getViewRevision(r),
+    replayRecordedAction: (rec: (typeof replay.actions)[number]) => host.replayRecordedAction(rec),
+  };
+  const badRulesVer = verifyReplay(
+    { ...replay, header: { ...replay.header, rulesVersion: "9.9.9" } },
+    driverNoHeader,
+  );
+  assert.equal(badRulesVer.ok, false);
+  if (!badRulesVer.ok) assert.equal(badRulesVer.code, "REPLAY_HEADER_DRIVER_MISMATCH");
+
+  const badSetup = verifyReplay(
+    { ...replay, header: { ...replay.header, setup: { tampered: true } } },
+    driverNoHeader,
+  );
+  assert.equal(badSetup.ok, false);
+  if (!badSetup.ok) assert.equal(badSetup.code, "REPLAY_HEADER_DRIVER_MISMATCH");
 });

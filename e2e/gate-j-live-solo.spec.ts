@@ -1,4 +1,63 @@
 import { expect, test, type Page } from "@playwright/test";
+import { decodeTrustedSoloSaveEnvelope } from "../engine/ui/view-model/live-decision.js";
+
+async function readDecodedLiveSaveState(
+  page: Page,
+  expectedScenarioId?: string,
+): Promise<{
+  readonly scenarioId?: string;
+  readonly actionLog?: ReadonlyArray<{
+    readonly action?: { readonly type?: string; readonly data?: Readonly<Record<string, unknown>> };
+    readonly gameAction?: { readonly kind?: string; readonly payload?: Readonly<Record<string, unknown>> };
+  }>;
+  readonly events?: ReadonlyArray<{
+    readonly kind?: string;
+    readonly payload?: Readonly<Record<string, unknown>>;
+  }>;
+  readonly actionDeck?: { readonly drawPile?: readonly string[] };
+} | null> {
+  const rawValues = await page.evaluate(() => Object.values(window.localStorage));
+  for (const raw of rawValues) {
+    const env = decodeTrustedSoloSaveEnvelope(raw);
+    if (env === null) continue;
+    let hostEncoded = env.hostBlob.encoded;
+    if (hostEncoded.startsWith("solo_v1:")) {
+      const inner = JSON.parse(hostEncoded.slice("solo_v1:".length)) as {
+        readonly hostBlob?: { readonly encoded?: string };
+      };
+      if (typeof inner.hostBlob?.encoded === "string") {
+        hostEncoded = inner.hostBlob.encoded;
+      }
+    }
+    const snap = JSON.parse(hostEncoded) as {
+      readonly state?: {
+        readonly scenarioId?: string;
+        readonly actionLog?: ReadonlyArray<{
+          readonly action?: {
+            readonly type?: string;
+            readonly data?: Readonly<Record<string, unknown>>;
+          };
+          readonly gameAction?: {
+            readonly kind?: string;
+            readonly payload?: Readonly<Record<string, unknown>>;
+          };
+        }>;
+        readonly events?: ReadonlyArray<{
+          readonly kind?: string;
+          readonly payload?: Readonly<Record<string, unknown>>;
+        }>;
+        readonly actionDeck?: { readonly drawPile?: readonly string[] };
+      };
+    };
+    if (
+      snap.state !== undefined &&
+      (expectedScenarioId === undefined || snap.state.scenarioId === expectedScenarioId)
+    ) {
+      return snap.state;
+    }
+  }
+  return null;
+}
 
 /**
  * Collects every client-visible surface for Gate B opponent-secret canary scanning:
@@ -679,6 +738,22 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
         );
         const liveText = await page.getByTestId("aria-live-region").innerText();
         expect(liveText).not.toMatch(/Submission rejected/i);
+
+        // FS3-P2-4: Verify accepted action in persisted live save actually contains declaredItemIds
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
+        const savedState = await readDecodedLiveSaveState(page);
+        const savedActionLog = savedState?.actionLog ?? [];
+        const hasDeclaredItems = savedActionLog.some((rec) => {
+          const items =
+            rec.gameAction?.payload?.["declaredItemIds"] ?? rec.action?.data?.["declaredItemIds"];
+          return Array.isArray(items) && items.length > 0;
+        });
+        expect(
+          hasDeclaredItems,
+          "Expected accepted live actionLog entry to include non-empty declaredItemIds",
+        ).toBe(true);
+
         submittedWithItem = true;
         break;
       }
@@ -701,6 +776,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     );
 
     // 2. Live search preview-vs-resolution parity (Hegemony military search on scn_flashpoint)
+    await page.evaluate(() => window.localStorage.clear());
     await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony&seed=e2e-search-both-1");
     await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
     await page.getByLabel("Playback Speed").selectOption("Skip");
@@ -721,9 +797,53 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
           }
           const oddsText = await dialog.locator(".sp-odds-card").innerText();
           // Verify Military Search preview displays real computed Search vs Hiding numbers (including leader)
-          expect(oddsText).toMatch(/Search \d+ vs Hiding -?\d+/);
+          const previewMatch = oddsText.match(/Search (\d+) vs Hiding (-?\d+)/);
+          expect(previewMatch).not.toBeNull();
+          const previewSearchVal = Number(previewMatch![1]);
+          const previewHidingVal = Number(previewMatch![2]);
+
+          const prevSeq = Number(
+            (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
+          );
           await dialog.locator(".sp-odds-card button.sp-btn-primary").click();
           await expect(dialog).toBeHidden();
+          await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
+            "data-submit-seq",
+            String(prevSeq + 1),
+            { timeout: 5000 },
+          );
+          // Wait for opponent AI to resolve search.respond and emit search.resolved
+          await expect
+            .poll(
+              async () => {
+                await page.getByRole("button", { name: "Save", exact: true }).click();
+                const s = await readDecodedLiveSaveState(page, "scn_flashpoint");
+                return (s?.events ?? []).some((e) => e.kind === "search.resolved");
+              },
+              { timeout: 8000, intervals: [50, 100, 200] },
+            )
+            .toBe(true);
+
+          // FS3-P2-4: Compare actual resolved search.resolved event values against displayed preview
+          const savedSearchState = await readDecodedLiveSaveState(page, "scn_flashpoint");
+          const ev = [...(savedSearchState?.events ?? [])]
+            .reverse()
+            .find((e) => e.kind === "search.resolved");
+          const respondAct = [...(savedSearchState?.actionLog ?? [])]
+            .reverse()
+            .find((a) => a.gameAction?.kind === "search.respond" || a.action?.type === "search.respond");
+          expect(ev).toBeDefined();
+          expect(ev!.payload?.["searchValue"]).toBe(previewSearchVal);
+          const aiDeclaredItems =
+            respondAct?.gameAction?.payload?.["declaredItemIds"] ??
+            respondAct?.action?.data?.["declaredItemIds"];
+          const aiUsedItems = Array.isArray(aiDeclaredItems) && aiDeclaredItems.length > 0;
+          if (!aiUsedItems) {
+            expect(ev!.payload?.["hidingValue"]).toBe(previewHidingVal);
+          } else {
+            expect(Number(ev!.payload?.["hidingValue"])).toBeGreaterThanOrEqual(previewHidingVal);
+          }
+
           verifiedSearchParity = true;
           break;
         }
@@ -791,6 +911,22 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       const uiA = await snapshotUi(pageA);
       const uiB = await snapshotUi(pageB);
       expect(uiA).toEqual(uiB);
+
+      // FS3-P2-4: Prove paired seeds actually have differing hidden decks while producing identical initial observations
+      await Promise.all([
+        pageA.getByRole("button", { name: "Save", exact: true }).click(),
+        pageB.getByRole("button", { name: "Save", exact: true }).click(),
+      ]);
+      await Promise.all([
+        expect(pageA.getByTestId("aria-live-region")).toHaveText("Saved snapshot."),
+        expect(pageB.getByTestId("aria-live-region")).toHaveText("Saved snapshot."),
+      ]);
+      const stateA = await readDecodedLiveSaveState(pageA);
+      const stateB = await readDecodedLiveSaveState(pageB);
+      const deckA = stateA?.actionDeck?.drawPile ?? [];
+      const deckB = stateB?.actionDeck?.drawPile ?? [];
+      expect(deckA.length).toBeGreaterThan(0);
+      expect(deckA).not.toEqual(deckB);
     } finally {
       await ctxA.close();
       await ctxB.close();

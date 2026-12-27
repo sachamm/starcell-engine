@@ -44,6 +44,7 @@ import {
   computeCanonicalHash,
   computeStateHash,
   deserializeSaveBlob,
+  ReplayValidationError,
   serializeSaveBlob,
   type AuthoritativeSaveSnapshot,
   type ProjectedRoleHistorySnapshot,
@@ -451,6 +452,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
           }
         }
       }
+      return;
     }
     this.#materializeNewEvents(state);
   }
@@ -1218,6 +1220,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     };
 
     const snapshot = deserializeSaveBlob(blob, expectations);
+    if (
+      snapshot.projectedHistory === undefined &&
+      (snapshot.state.events?.length ?? 0) > 0
+    ) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "Save snapshot with historical events must include persisted projectedHistory.",
+      );
+    }
     const candidateState = snapshot.state;
     const candidateBarrier = snapshot.barrierCommitments;
     const candidateUndo = snapshot.undoState ?? createInitialUndoState(this.#sessionMode);
@@ -1277,7 +1288,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     }
 
     const matchingRoleDecisions = this.#state.pendingDecisions.filter(
-      (d) => d.role === envelope.role,
+      (d) => d !== null && typeof d === "object" && d.role === envelope.role,
     );
     if (matchingRoleDecisions.length === 0) {
       return makeLegacyError("UNEXPECTED_ROLE");

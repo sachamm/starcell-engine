@@ -620,8 +620,14 @@ export function deserializeSaveBlob(
   }
   const actualHash = computeStateHash(state, { barrierCommitments });
   const hashVersion = snap["stateHashVersion"];
+  if (hashVersion !== undefined && hashVersion !== 1 && hashVersion !== 2) {
+    throw new ReplayValidationError(
+      "UNSUPPORTED_STATE_HASH_VERSION",
+      `Unsupported save snapshot stateHashVersion: ${String(hashVersion)}.`,
+    );
+  }
   let legacyHashMatches = false;
-  if (hashVersion === undefined && actualHash !== declaredHash) {
+  if ((hashVersion === undefined || hashVersion === 1) && actualHash !== declaredHash) {
     if (barrierCommitments !== null && computeStateHash(state) === declaredHash) {
       legacyHashMatches = true;
     } else if (agentContinuation !== undefined) {
@@ -912,8 +918,17 @@ export function deserializeSaveBlob(
     promptTokenState = deepCloneJson(rawPts as unknown as SeatPromptTokenSnapshot);
   }
 
-  // Validate optional persisted projectedHistory (immutable per-role events & beats materialized at occurrence).
+  // Validate persisted projectedHistory (immutable per-role events & beats materialized at occurrence).
+  // Current-version (v2) saves MUST provide valid projectedHistory matching authoritative events 1:1
+  // so historical events are never reconstructed against later-revealed visibility.
   let projectedHistory: ProjectedRoleHistorySnapshot | undefined;
+  const authoritativeEvents = state.events ?? [];
+  if (isCurrentVersionSave && snap["projectedHistory"] === undefined) {
+    throw new ReplayValidationError(
+      "INVALID_CONTINUATION",
+      "Current-version save snapshot is missing required projectedHistory.",
+    );
+  }
   if (snap["projectedHistory"] !== undefined) {
     const rawPh = snap["projectedHistory"];
     if (
@@ -926,15 +941,98 @@ export function deserializeSaveBlob(
       !Array.isArray(rawPh["beatsByRole"]["hegemony"]) ||
       typeof rawPh["projectedEventCount"] !== "number" ||
       !Number.isSafeInteger(rawPh["projectedEventCount"]) ||
-      rawPh["projectedEventCount"] < 0 ||
-      rawPh["projectedEventCount"] > (state.events?.length ?? 0)
+      rawPh["projectedEventCount"] !== authoritativeEvents.length
     ) {
       throw new ReplayValidationError(
         "INVALID_CONTINUATION",
         "Malformed projectedHistory in save snapshot.",
       );
     }
+
+    for (const r of ["insurgent", "hegemony"] as const) {
+      const expectedVisible = authoritativeEvents.filter(
+        (evt) => evt.visibility === "public" || evt.visibility === r,
+      );
+      const persistedEvents = rawPh["eventsByRole"][r] as unknown[];
+      const persistedBeats = rawPh["beatsByRole"][r] as unknown[];
+      if (
+        persistedEvents.length !== expectedVisible.length ||
+        persistedBeats.length !== expectedVisible.length
+      ) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          `projectedHistory for role "${r}" length does not match authoritative visible events.`,
+        );
+      }
+      const globalToLocal = new Map<number, number>();
+      for (let i = 0; i < expectedVisible.length; i += 1) {
+        const authEvt = expectedVisible[i]!;
+        const localSeq = i + 1;
+        globalToLocal.set(authEvt.seq, localSeq);
+        const rawParentGlobal = authEvt.payload["causalParentGlobalSeq"];
+        const expectedCausalParent =
+          typeof rawParentGlobal === "number" ? (globalToLocal.get(rawParentGlobal) ?? null) : null;
+
+        const entry = persistedEvents[i];
+        if (
+          !isPlainRecord(entry) ||
+          entry["seq"] !== localSeq ||
+          entry["kind"] !== authEvt.kind ||
+          entry["turn"] !== authEvt.turn ||
+          entry["phase"] !== authEvt.phase ||
+          entry["actorRole"] !== authEvt.actorRole ||
+          typeof entry["summary"] !== "string" ||
+          !isPlainRecord(entry["data"]) ||
+          entry["causalParentSeq"] !== expectedCausalParent
+        ) {
+          throw new ReplayValidationError(
+            "INVALID_CONTINUATION",
+            `projectedHistory.eventsByRole.${r}[${i}] does not match authoritative event.`,
+          );
+        }
+
+        const beat = persistedBeats[i];
+        if (
+          !isPlainRecord(beat) ||
+          typeof beat["beatId"] !== "string" ||
+          beat["seq"] !== localSeq ||
+          beat["kind"] !== authEvt.kind ||
+          beat["actorRole"] !== authEvt.actorRole ||
+          typeof beat["summary"] !== "string" ||
+          (beat["procedureRoot"] !== null && typeof beat["procedureRoot"] !== "string") ||
+          beat["causalParentSeq"] !== expectedCausalParent ||
+          !isPlainRecord(beat["detail"]) ||
+          !Array.isArray(beat["patches"])
+        ) {
+          throw new ReplayValidationError(
+            "INVALID_CONTINUATION",
+            `projectedHistory.beatsByRole.${r}[${i}] does not match authoritative event.`,
+          );
+        }
+        for (const patch of beat["patches"] as unknown[]) {
+          if (
+            !isPlainRecord(patch) ||
+            typeof patch["kind"] !== "string" ||
+            !Array.isArray(patch["entityIds"]) ||
+            !(patch["entityIds"] as unknown[]).every((id) => typeof id === "string") ||
+            !isPlainRecord(patch["detail"])
+          ) {
+            throw new ReplayValidationError(
+              "INVALID_CONTINUATION",
+              `projectedHistory.beatsByRole.${r}[${i}] contains malformed patch.`,
+            );
+          }
+        }
+      }
+    }
     projectedHistory = deepCloneJson(rawPh as unknown as ProjectedRoleHistorySnapshot);
+  } else if (authoritativeEvents.length === 0) {
+    // Legacy save with zero events migrates cleanly to v2 with an explicit empty projectedHistory.
+    projectedHistory = {
+      eventsByRole: { insurgent: [], hegemony: [] },
+      beatsByRole: { insurgent: [], hegemony: [] },
+      projectedEventCount: 0,
+    };
   }
 
   return {
@@ -1102,6 +1200,26 @@ export function verifyReplay(
         ok: false,
         code: "REPLAY_HEADER_DRIVER_MISMATCH",
         message: "Replay header metadata/config does not match the target replay driver.",
+        failedAtRevision: initialState.revision,
+      };
+    }
+  } else {
+    // Even when a driver omits getReplayHeader(), enforce strict binding for rulesVersion and setup.
+    const setupKeys = Object.keys(replay.header.setup);
+    if (expected?.rulesVersion === undefined && replay.header.rulesVersion !== "0.1.0") {
+      return {
+        ok: false,
+        code: "REPLAY_HEADER_DRIVER_MISMATCH",
+        message: `Replay header rulesVersion "${replay.header.rulesVersion}" cannot be verified without driver getReplayHeader() or explicit expectations.`,
+        failedAtRevision: initialState.revision,
+      };
+    }
+    if (setupKeys.length > 0) {
+      return {
+        ok: false,
+        code: "REPLAY_HEADER_DRIVER_MISMATCH",
+        message:
+          "Replay header contains non-empty setup configuration that cannot be verified without driver getReplayHeader().",
         failedAtRevision: initialState.revision,
       };
     }

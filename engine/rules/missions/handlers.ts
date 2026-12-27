@@ -736,6 +736,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
                   pendingTargetStage: "letter",
                   pendingTargetGroupId: group.id,
                   pendingTargetLetters: letters,
+                  ...(chosenOptionId !== undefined ? { chosenOptionId } : {}),
                 },
                 decision: { mode: "single", prompt },
               },
@@ -825,6 +826,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       (input.action.payload["operativeIds"] as readonly OperativeId[] | undefined) ??
       (targetId !== undefined ? [targetId as OperativeId] : undefined);
     const choices = {
+      ...(extFrame.chosenOptionId !== undefined ? { chosenOptionId: extFrame.chosenOptionId } : {}),
       ...(unitIds !== undefined ? { chosenUnitIds: unitIds } : {}),
       ...(operativeIds !== undefined ? { chosenOperativeIds: operativeIds } : {}),
     };
@@ -845,7 +847,10 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       });
       return {
         state: res.state,
-        step: { kind: "continue", frame: { ...extFrame, eventCursor: 1, eventFired: true } },
+        step: {
+          kind: "continue",
+          frame: { ...extFrame, chosenOptionId: undefined, eventCursor: 1, eventFired: true },
+        },
       };
     }
 
@@ -874,7 +879,10 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
     }
     return {
       state: nextState,
-      step: { kind: "continue", frame: { ...extFrame, letterCursor: frame.letterCursor + 1 } },
+      step: {
+        kind: "continue",
+        frame: { ...extFrame, chosenOptionId: undefined, letterCursor: frame.letterCursor + 1 },
+      },
     };
   }
 
@@ -1767,7 +1775,14 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
           state: promptAlloc.state,
           step: {
             kind: "await",
-            frame: { ...extFrame, bankedState: "banked", pendingChoiceKind: "target" } as ExtendedMissionGroupResolutionFrame,
+            frame: {
+              ...extFrame,
+              bankedState: "banked",
+              pendingChoiceKind: "target",
+              ...((choices?.chosenOptionId ?? extFrame.chosenOptionId) !== undefined
+                ? { chosenOptionId: choices?.chosenOptionId ?? extFrame.chosenOptionId }
+                : {}),
+            } as ExtendedMissionGroupResolutionFrame,
             decision: { mode: "single", prompt },
           },
         };
@@ -1854,6 +1869,7 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
       (input.action.payload["operativeIds"] as readonly OperativeId[] | undefined) ??
       (targetId !== undefined ? [targetId as OperativeId] : undefined);
     return completeBankWithEffects(state, {
+      ...(extFrame.chosenOptionId !== undefined ? { chosenOptionId: extFrame.chosenOptionId } : {}),
       ...(unitIds !== undefined ? { chosenUnitIds: unitIds } : {}),
       ...(operativeIds !== undefined ? { chosenOperativeIds: operativeIds } : {}),
     });
@@ -2111,7 +2127,15 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
           state: promptAlloc.state,
           step: {
             kind: "await",
-            frame: { ...extFrame, resolvedLetters: totalLetters, pendingLetters: totalLetters, pendingChoiceKind: "target" } as ExtendedBonusDrawBatchFrame,
+            frame: {
+              ...extFrame,
+              resolvedLetters: totalLetters,
+              pendingLetters: totalLetters,
+              pendingChoiceKind: "target",
+              ...((choices?.chosenOptionId ?? extFrame.chosenOptionId) !== undefined
+                ? { chosenOptionId: choices?.chosenOptionId ?? extFrame.chosenOptionId }
+                : {}),
+            } as ExtendedBonusDrawBatchFrame,
             decision: { mode: "single", prompt },
           },
         };
@@ -2205,6 +2229,7 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
       (input.action.payload["operativeIds"] as readonly OperativeId[] | undefined) ??
       (targetId !== undefined ? [targetId as OperativeId] : undefined);
     return applyBonusOutcome(state, extFrame.pendingLetters ?? frame.resolvedLetters, {
+      ...(extFrame.chosenOptionId !== undefined ? { chosenOptionId: extFrame.chosenOptionId } : {}),
       ...(unitIds !== undefined ? { chosenUnitIds: unitIds } : {}),
       ...(operativeIds !== undefined ? { chosenOperativeIds: operativeIds } : {}),
     });
@@ -2490,14 +2515,70 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         groupId: group.id,
         missionCode: group.missionCode,
         ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+        deferPlayerChoices: true,
         ...(chosenOptionId !== undefined ? { choices: { chosenOptionId } } : {}),
       });
+      const targetPrompt = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
+      if (targetPrompt !== undefined && targetPrompt.kind === "choose_target_prompt") {
+        const promptAlloc = allocateId(exec.state, "prompt", "prm_clean_target");
+        const prompt: DecisionPrompt = {
+          promptId: promptAlloc.id,
+          role: targetPrompt.chooserRole,
+          kind: "missions.chooseTarget",
+          context: {
+            frameId: frame.frameId,
+            environId: frame.environId,
+            planetId: env.planetId,
+            groupId: group.id,
+            missionCode: group.missionCode,
+            targetKind: targetPrompt.targetKind,
+            eligibleTargetIds: targetPrompt.eligibleTargetIds,
+          },
+        };
+        return {
+          state: promptAlloc.state,
+          step: {
+            kind: "await",
+            frame: {
+              ...extFrame,
+              processedCleanupGroupIds: [...processed],
+              pendingCleanupGroupId: group.id,
+              pendingCleanupLetters: letters,
+              pendingChoiceKind: "target",
+              ...(chosenOptionId !== undefined ? { chosenOptionId } : {}),
+            },
+            decision: { mode: "single", prompt },
+          },
+        };
+      }
+      const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
+      if (spawnFrame !== undefined) {
+        processed.add(group.id);
+        return {
+          state: exec.state,
+          step: {
+            kind: "push",
+            parent: {
+              ...extFrame,
+              processedCleanupGroupIds: [...processed],
+              pendingCleanupGroupId: undefined,
+              chosenOptionId: undefined,
+            },
+            child: spawnFrame,
+          },
+        };
+      }
       processed.add(group.id);
       return {
         state: exec.state,
         step: {
           kind: "continue",
-          frame: { ...extFrame, processedCleanupGroupIds: [...processed], pendingCleanupGroupId: undefined },
+          frame: {
+            ...extFrame,
+            processedCleanupGroupIds: [...processed],
+            pendingCleanupGroupId: undefined,
+            chosenOptionId: undefined,
+          },
         },
       };
     }
@@ -2521,6 +2602,7 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         missionCode: group.missionCode,
         ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
         choices: {
+          ...(extFrame.chosenOptionId !== undefined ? { chosenOptionId: extFrame.chosenOptionId } : {}),
           ...(unitIds !== undefined ? { chosenUnitIds: unitIds } : {}),
           ...(operativeIds !== undefined ? { chosenOperativeIds: operativeIds } : {}),
         },
@@ -2530,7 +2612,12 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         state: exec.state,
         step: {
           kind: "continue",
-          frame: { ...extFrame, processedCleanupGroupIds: [...processed], pendingCleanupGroupId: undefined },
+          frame: {
+            ...extFrame,
+            processedCleanupGroupIds: [...processed],
+            pendingCleanupGroupId: undefined,
+            chosenOptionId: undefined,
+          },
         },
       };
     }

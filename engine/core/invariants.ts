@@ -503,7 +503,7 @@ export function checkStateInvariants(
     }
   } else if (state.activeDecisionWindow !== undefined && state.activeDecisionWindow !== null) {
     checkDecisionWindow(state.activeDecisionWindow, frameStack, violations);
-    if (state.pendingDecisions.length > 0) {
+    if (Array.isArray(state.pendingDecisions)) {
       const windowPrompts =
         state.activeDecisionWindow.mode === "single"
           ? isPlainRecord(state.activeDecisionWindow.prompt)
@@ -512,30 +512,48 @@ export function checkStateInvariants(
           : Array.isArray(state.activeDecisionWindow.prompts)
             ? state.activeDecisionWindow.prompts
             : [];
-      if (state.pendingDecisions.length !== windowPrompts.length) {
+      if (state.pendingDecisions.length === 0) {
+        violations.push({
+          code: "DECISION_WINDOW_PENDING_MISMATCH",
+          message: "Active decision window requires non-empty pendingDecisions.",
+        });
+      } else if (state.pendingDecisions.length !== windowPrompts.length) {
         violations.push({
           code: "DECISION_WINDOW_PENDING_MISMATCH",
           message: "pendingDecisions count does not match activeDecisionWindow prompts.",
         });
       } else {
-        for (const pd of state.pendingDecisions) {
+        for (let i = 0; i < state.pendingDecisions.length; i += 1) {
+          const pd: unknown = state.pendingDecisions[i];
+          if (
+            !isPlainRecord(pd) ||
+            typeof pd["role"] !== "string" ||
+            typeof pd["kind"] !== "string" ||
+            typeof pd["promptId"] !== "string"
+          ) {
+            violations.push({
+              code: "DECISION_WINDOW_PENDING_MISMATCH",
+              message: `pendingDecisions[${i}] must be a valid decision object.`,
+            });
+            continue;
+          }
           const matched = windowPrompts.some(
             (p) =>
               isPlainRecord(p) &&
-              p["role"] === pd.role &&
-              p["kind"] === pd.kind &&
-              p["promptId"] === pd.promptId,
+              p["role"] === pd["role"] &&
+              p["kind"] === pd["kind"] &&
+              p["promptId"] === pd["promptId"],
           );
           if (!matched) {
             violations.push({
               code: "DECISION_WINDOW_PENDING_MISMATCH",
-              message: `pendingDecision (${pd.role}:${pd.kind}:${pd.promptId}) does not match activeDecisionWindow.`,
+              message: `pendingDecision (${String(pd["role"])}:${String(pd["kind"])}:${String(pd["promptId"])}) does not match activeDecisionWindow.`,
             });
           }
         }
       }
     }
-  } else if (state.board !== undefined && state.pendingDecisions.length > 0) {
+  } else if (state.board !== undefined && Array.isArray(state.pendingDecisions) && state.pendingDecisions.length > 0) {
     violations.push({
       code: "PHASE1_MISSING_DECISION_WINDOW",
       message: "Phase 1 state has pendingDecisions without an activeDecisionWindow.",

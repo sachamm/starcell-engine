@@ -442,6 +442,28 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
       ) {
         return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
       }
+      const ownerOp = board.operatives[pos.ownerOperativeId];
+      if (ownerOp === undefined || ownerOp.disabledThisPhase || ownerOp.lane !== "mission_stack") {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+      const posDef = services.context.campaign.possessions.possessions.find((p) => p.id === pid);
+      const activeTurnRole = state.activeTurnRole ?? hidingRole;
+      const modeEligible =
+        posDef !== undefined &&
+        posDef.modes.some((m) => {
+          if (m.trigger !== "on_search_attempt" && m.trigger !== "passive") return false;
+          if (m.activationWindows === undefined || m.activationWindows.length === 0) return true;
+          return m.activationWindows.some((w) => {
+            const turnMatch =
+              w.turn === "any" ||
+              (w.turn === "actor" && hidingRole === activeTurnRole) ||
+              (w.turn === "opponent" && hidingRole !== activeTurnRole);
+            return turnMatch && w.phase === state.phase;
+          });
+        });
+      if (!modeEligible) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
       declaredItemIds.push(pid);
     }
     // R2-P2-3: Read searchers & leader from SearchFrame (stored during search.declare), never from hider's search.respond!
