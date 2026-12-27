@@ -930,6 +930,32 @@ function resetOperativesActedThisTurn(
   return nextEnvirons ?? environs;
 }
 
+/**
+ * Clears temporary `disabledThisPhase = false` across all operatives when advancing phases (5068903253).
+ */
+function clearOperativesDisabledThisPhase(
+  environs: RulesState["environs"],
+): RulesState["environs"] {
+  let nextEnvirons: Record<EnvironId, RulesEnvironState> | null = null;
+  for (const [eid, env] of Object.entries(environs)) {
+    let envChanged = false;
+    const nextOps = env.operatives.map((op) => {
+      if (op.disabledThisPhase) {
+        envChanged = true;
+        return { ...op, disabledThisPhase: false };
+      }
+      return op;
+    });
+    if (envChanged) {
+      if (nextEnvirons === null) {
+        nextEnvirons = { ...environs };
+      }
+      nextEnvirons[eid] = { ...env, operatives: nextOps };
+    }
+  }
+  return nextEnvirons ?? environs;
+}
+
 function clearDecisionMetadata(state: RulesState): Partial<RulesState> {
   if (state.activeDecisionOwnerRole === undefined) {
     return { hasActiveDecision: false };
@@ -958,6 +984,11 @@ function advancePhaseStep<S extends RulesState>(
   // 0. Natural healing before advancing past `turn_end_heal` (T1) or `active_healing` (T2/T3)
   if (state.phase === "turn_end_heal" || state.phase === "active_healing") {
     nextEnvirons = applyForwardModelNaturalHealing(nextEnvirons, state.activeTurnRole);
+  }
+
+  // 0b. Clear temporary `disabledThisPhase` across all operatives at phase boundaries (5068903253)
+  if (next.phase !== state.phase) {
+    nextEnvirons = clearOperativesDisabledThisPhase(nextEnvirons);
   }
 
   // 1. Relocation destination recheck & completion strictly BEFORE victory evaluation
@@ -1290,7 +1321,9 @@ export function step<S extends RulesState>(
 
         let detectedOnArrival = false;
         let eliminatedInTransit = false;
-        if (opSrcEnv.planetId !== dstEnv.planetId) {
+        // Resolve transport detection for BOTH interplanetary AND same-planet transport movement
+        // against an opposing planet with an `up` PDB (5068903242); `mode: "foot"` skips detection.
+        if (mode === "transport") {
           const dstPlanet = state.planets[dstEnv.planetId];
           if (
             dstPlanet !== undefined &&
@@ -1298,8 +1331,9 @@ export function step<S extends RulesState>(
             dstPlanet.actualController !== "neither" &&
             dstPlanet.pdbStatus === "up"
           ) {
+            const leg = opSrcEnv.planetId === dstEnv.planetId ? "intra_planet" : "arrival";
             const evasion = typeof data["evasion"] === "number" ? data["evasion"] : 3;
-            const detDie = chance.resolve(makeDieRollNode(`detect_${dstEnv.planetId}`, 6));
+            const detDie = chance.resolve(makeDieRollNode(`detect_${leg}_${dstEnv.planetId}`, 6));
             const detCell = lookupDetectionCell(
               evasionToColumnIndex(evasion),
               detDie,
@@ -1308,6 +1342,7 @@ export function step<S extends RulesState>(
             events.push({
               kind: "detection.resolved",
               data: {
+                leg,
                 planetId: dstEnv.planetId,
                 die: detDie,
                 outcome: detCell.outcome,
@@ -1494,10 +1529,20 @@ export function step<S extends RulesState>(
 
       let nextSrcOps = srcEnv.operatives;
       let nextDstOps = dstEnv.operatives;
-      if (movingOpIdSet.size > 0 && survivingUnits.length > 0) {
+      if (movingOpIdSet.size > 0) {
+        const escortDestroyed = survivingUnits.length === 0;
         const movedOps = srcEnv.operatives
           .filter((o) => movingOpIdSet.has(o.id))
-          .map((o) => ({ ...o, environId: toEnvironId, actedThisTurn: true }));
+          .map((o) => ({
+            ...o,
+            environId: toEnvironId,
+            actedThisTurn: true,
+            // When escort is completely destroyed by PDB defense fire, accompanying operatives
+            // still land at dstEnv in mission_stack with detected: true (5068903246).
+            ...(escortDestroyed
+              ? { lane: "mission_stack" as const, detected: true }
+              : {}),
+          }));
         nextSrcOps = srcEnv.operatives.filter((o) => !movingOpIdSet.has(o.id));
         nextDstOps = [...dstEnv.operatives, ...movedOps];
       }
@@ -2074,7 +2119,9 @@ export function step<S extends RulesState>(
         return advancePhaseStep(state, chance, events);
       }
       const dstEnvId = data["destinationEnvironId"] as EnvironId | undefined;
-      const dstPlanetId = data["destinationPlanetId"] as PlanetId | undefined;
+      const dstPlanetId =
+        (data["destinationPlanetId"] as PlanetId | undefined) ??
+        (dstEnvId !== undefined ? state.environs[dstEnvId]?.planetId : undefined);
       if (
         dstEnvId === undefined ||
         dstPlanetId === undefined ||

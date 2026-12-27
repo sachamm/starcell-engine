@@ -3511,4 +3511,283 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.notEqual(hegMil[0]!.handle, "c_initial_1", "Reconcealed stack handle must rotate");
     }
   });
+
+  it("5068903242: resolves intra-planet detection for same-planet transport movement on enemy planet with up PDB", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 2,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_pilot",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: "tr_1",
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+            {
+              id: "env_1_b",
+              planetId: "planet_1",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("intra-transport-det-seed", 1, 1));
+    let chanceCalls = 0;
+    const detectHitChance = {
+      resolve<T>(node: import("../../engine/rules/forward-model/types.js").ChanceNode<T>): T {
+        chanceCalls += 1;
+        // Evasion 3, die 4 (index 3) => "D*" (detected!)
+        return node.outcomes[3]!.value;
+      },
+    };
+
+    const res = step(
+      sim,
+      {
+        type: "ops.move",
+        data: {
+          mode: "transport",
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_1_b",
+          pilotId: "op_pilot",
+          passengerIds: ["op_pilot"],
+          transportId: "tr_1",
+        },
+      },
+      detectHitChance,
+    );
+    assert.equal(chanceCalls, 1, "Same-planet transport on enemy up PDB must consult ChanceSource");
+    assert.equal(res.events.some((e) => e.kind === "detection.resolved" && e.data["leg"] === "intra_planet"), true);
+    const landed = res.state.environs["env_1_b"]!.operatives.find((o) => o.id === "op_pilot");
+    assert.ok(landed !== undefined);
+    assert.equal(landed.detected, true, "Detection hit must mark operative detected on landing");
+  });
+
+  it("5068903246: lands accompanying operatives in mission_stack with detected=true when escort is destroyed by PDB defense fire", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 2),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "insurgent_controlled",
+          actualController: "insurgent",
+          loyalty: -2,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_esc_1",
+                  templateId: "tpl_ins_militia",
+                  role: "insurgent",
+                  environCombat: 1,
+                  mobile: true,
+                },
+              ],
+              operatives: [
+                {
+                  id: "op_escorted",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "military_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+        {
+          id: "planet_2",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 2,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_2_a",
+              planetId: "planet_2",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("escort-destroyed-seed", 1, 1));
+    // Arrival PDB Level 1 (1-1), die 2 (index 1) => 1 movingUnitLoss destroys u_esc_1
+    const res = step(
+      sim,
+      {
+        type: "ops.move",
+        data: {
+          mode: "military_escort",
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_2_a",
+          escortUnitIds: ["u_esc_1"],
+          cohortIds: ["u_esc_1", "op_escorted"],
+        },
+      },
+      EnumeratingChanceSource.withFixedChoices([1]),
+    );
+
+    assert.equal(res.state.units["u_esc_1"], undefined, "Strength-1 escort must be eliminated by arrival defense fire");
+    assert.equal(res.state.environs["env_1_a"]!.operatives.length, 0);
+    const landedOp = res.state.environs["env_2_a"]!.operatives.find((o) => o.id === "op_escorted");
+    assert.ok(landedOp !== undefined, "Accompanying operative must still land at dstEnv");
+    assert.equal(landedOp.lane, "mission_stack");
+    assert.equal(landedOp.detected, true);
+    assert.equal(landedOp.actedThisTurn, true);
+  });
+
+  it("5068903249: derives destinationPlanetId from destinationEnvironId on hq.initiateRelocation", () => {
+    const rules = makeRules("province", "relocatable_extension");
+    const baseObs = makeObservedFixture("province", "relocatable_extension", "insurgent", 2);
+    const envOrigin = baseObs.planets[0]!.environs[0]!;
+    const envDest = baseObs.planets[1]!.environs[0]!;
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "hq_transit_init",
+      activeTurnRole: "insurgent",
+      hq: {
+        mode: "relocatable_extension",
+        role: "insurgent",
+        destroyed: false,
+        locationEnvironId: envOrigin.id,
+        locationPlanetId: envOrigin.planetId,
+        hqRevealed: false,
+        inTransitDestinationPlanetId: null,
+        cooldownRemainingPlayerTurns: 0,
+        privateBalance: 6,
+      },
+    };
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("hq-derive-planet-seed", 1, 1));
+    const res = step(
+      sim,
+      {
+        type: "hq.initiateRelocation",
+        data: {
+          destinationEnvironId: envDest.id,
+          transportId: "tr_1",
+          pilotId: "op_1",
+        },
+      },
+      EnumeratingChanceSource.withFixedChoices([1]),
+    );
+    assert.equal(res.state.hq.inTransitDestinationEnvironId, envDest.id);
+    assert.equal(res.state.hq.inTransitDestinationPlanetId, envDest.planetId);
+    assert.equal(res.events.some((e) => e.kind === "hq.relocation_initiated"), true);
+  });
+
+  it("5068903253: clears disabledThisPhase on all operatives when advancing to a new phase", () => {
+    const rules = makeRules("star_system", "disabled");
+    const baseObs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const envId = baseObs.planets[0]!.environs[0]!.id;
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "military_combat",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          ...baseObs.planets[0]!,
+          environs: [
+            {
+              ...baseObs.planets[0]!.environs[0]!,
+              operatives: [
+                {
+                  id: "op_disabled",
+                  role: "insurgent",
+                  environId: envId,
+                  lane: "mission_stack",
+                  wounds: 1,
+                  detected: true,
+                  actedThisTurn: true,
+                  disabledThisPhase: true,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("clear-disabled-seed", 1, 1));
+    assert.equal(sim.environs[envId]!.operatives[0]!.disabledThisPhase, true);
+
+    const res = step(
+      sim,
+      { type: "advance_phase" },
+      new RngChanceSource(deriveDecisionRng("clear-disabled-seed", 2, 1)),
+    );
+    assert.equal(res.state.phase, "search");
+    assert.equal(
+      res.state.environs[envId]!.operatives[0]!.disabledThisPhase,
+      false,
+      "Advancing from military_combat to search must clear disabledThisPhase",
+    );
+  });
 });
