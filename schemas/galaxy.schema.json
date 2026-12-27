@@ -28,9 +28,98 @@
         "one": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "two": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
       }
+    },
+    "provinces": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Province" }
+    },
+    "provincePolygons": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 3,
+        "items": { "$ref": "#/$defs/Point2D" }
+      }
+    },
+    "populationHomeworlds": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId"
+      },
+      "additionalProperties": {
+        "type": "array",
+        "minItems": 1,
+        "uniqueItems": true,
+        "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+      }
+    },
+    "strategicAssignments": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/StrategicAssignmentRef" }
     }
   },
   "$defs": {
+    "Point2D": {
+      "type": "object",
+      "required": ["x", "y"],
+      "additionalProperties": false,
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" }
+      }
+    },
+    "Province": {
+      "type": "object",
+      "required": ["id", "name", "capitalPlanetId", "taxScheduleSlot", "adjacentProvinceIds"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "capitalPlanetId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "taxScheduleSlot": { "type": "integer", "minimum": 1 },
+        "adjacentProvinceIds": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "assetRefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provinceMap": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
+        }
+      }
+    },
+    "StrategicAssignmentRef": {
+      "type": "object",
+      "required": ["id", "provinceIds"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "provinceIds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "specialRule": { "type": "string", "minLength": 1 }
+      }
+    },
+    "SpaceRoute": {
+      "type": "object",
+      "required": ["toSystemId", "jumpDistance"],
+      "additionalProperties": false,
+      "properties": {
+        "toSystemId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "jumpDistance": { "type": "integer", "minimum": 1 },
+        "hazardModifier": { "type": "integer", "minimum": 0 }
+      }
+    },
     "StarSystem": {
       "type": "object",
       "required": ["id", "name", "planets"],
@@ -38,6 +127,20 @@
       "properties": {
         "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "name": { "type": "string", "minLength": 1 },
+        "provinceId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "coordinates": { "$ref": "#/$defs/Point2D" },
+        "spaceRoutes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SpaceRoute" }
+        },
+        "hqForbidden": { "type": "boolean" },
+        "assetRefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "systemMap": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
+        },
         "planets": {
           "type": "array",
           "minItems": 1,
@@ -56,6 +159,26 @@
         "lateStart": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" },
         "lateStartInsurgentControlled": { "type": "boolean" },
         "defaultPdbLevel": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PdbLevel" },
+        "orbitBoxId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "isProvincialCapital": { "type": "boolean" },
+        "isCentralGovernmentSeat": { "type": "boolean" },
+        "taxValue": { "type": "integer", "minimum": 0 },
+        "forcePointValue": { "type": "integer", "minimum": 0 },
+        "starFaringPopulations": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "sovereignId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "secretEligible": { "type": "boolean" },
+        "assetRefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mapIcon": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
+            "backdrop": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
+        },
         "environs": {
           "type": "array",
           "minItems": 1,
@@ -100,7 +223,13 @@
             { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
             { "type": "null" }
           ]
-        }
+        },
+        "hidingCapacity": { "type": "integer", "minimum": 0 },
+        "searchModifier": { "type": "integer" },
+        "combatModifier": { "type": "integer" },
+        "advancedRecruitmentEligible": { "type": "boolean" },
+        "isHqEligible": { "type": "boolean" },
+        "localPopulaceProfileId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
       }
     },
     "SpeciesProfile": {

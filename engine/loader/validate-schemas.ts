@@ -9,10 +9,11 @@ import galaxySchema from "../../schemas/galaxy.schema.json" with { type: "json" 
 import missionsSchema from "../../schemas/missions.schema.json" with { type: "json" };
 import possessionsSchema from "../../schemas/possessions.schema.json" with { type: "json" };
 import scenariosSchema from "../../schemas/scenarios.schema.json" with { type: "json" };
+import themeTokensSchema from "../../schemas/theme-tokens.schema.json" with { type: "json" };
 import unitsSchema from "../../schemas/units.schema.json" with { type: "json" };
 
 /**
- * Browser-safe Ajv 2020-12 schema registry for all 11 Starcell Engine JSON schemas.
+ * Browser-safe Ajv 2020-12 schema registry for all 12 Starcell Engine JSON schemas.
  * Zero `node:*` imports (verified by tsconfig.sim.json and check:boundaries).
  */
 
@@ -28,6 +29,7 @@ export const SCHEMA_IDS = {
   events: "https://github.com/sachamm/starcell-engine/schemas/events.schema.json",
   possessions: "https://github.com/sachamm/starcell-engine/schemas/possessions.schema.json",
   scenarios: "https://github.com/sachamm/starcell-engine/schemas/scenarios.schema.json",
+  themeTokens: "https://github.com/sachamm/starcell-engine/schemas/theme-tokens.schema.json",
 } as const;
 
 export type CampaignSchemaKey = Exclude<keyof typeof SCHEMA_IDS, "common" | "effects">;
@@ -56,6 +58,7 @@ function getRegistry(): CompiledSchemaRegistry {
   ajv.addSchema(eventsSchema);
   ajv.addSchema(possessionsSchema);
   ajv.addSchema(scenariosSchema);
+  ajv.addSchema(themeTokensSchema);
 
   const compileById = (id: string): ValidateFunction => {
     const fn = ajv.getSchema(id);
@@ -77,6 +80,7 @@ function getRegistry(): CompiledSchemaRegistry {
       events: compileById(SCHEMA_IDS.events),
       possessions: compileById(SCHEMA_IDS.possessions),
       scenarios: compileById(SCHEMA_IDS.scenarios),
+      themeTokens: compileById(SCHEMA_IDS.themeTokens),
     },
   };
 

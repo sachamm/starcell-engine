@@ -4,6 +4,10 @@
 
 export type RulesTier = "star_system" | "province" | "galactic";
 
+export type VariantProfile = "standard" | "optional_balance" | "extended_overhaul";
+
+export type HqMode = "disabled" | "fixed_baseline" | "relocatable_extension";
+
 export interface RulesCapabilities {
   readonly spaceMovement: boolean;
   readonly spaceCombat: boolean;
@@ -42,8 +46,34 @@ export interface RulesetConfig {
     readonly keepMobileRevealed: boolean;
     readonly rebellionControlIgnoresPdb: boolean;
     readonly actionResolutionMode: "card_deck" | "dice_table";
+    readonly persistInspectedMobileVisibility?: boolean;
+    readonly alternateControlConversion?: boolean;
+    readonly rebellionPropagationEligibility?: boolean;
+    readonly restrictEmergencyCrossProvinceMove?: boolean;
+    readonly disableExposedHqInstantDefeat?: boolean;
+    readonly permanentOperativeEliminationWithCappedSubs?: boolean;
+    readonly largeBattleCasualtyScaling?: boolean;
+    readonly unitDependentSquadGeneration?: boolean;
+    readonly diceBasedMissionResolution?: boolean;
+    readonly expandedMissionEventsAndAbortShield?: boolean;
+    readonly alternateLandingBlockadeEligibility?: boolean;
+    readonly shipOffenseInDefensiveEncounters?: boolean;
+    readonly unifiedOrbitalBattlesAndPdbParticipation?: boolean;
+    readonly alternateHomeworldPropagation?: boolean;
+    readonly expandedSovereignActivationAndPolitics?: boolean;
+    readonly revisedSecretsAndEvents?: boolean;
+    readonly distributedMilitiaRecruitment?: boolean;
+    readonly revisedAtrocityTargetingAndDestruction?: boolean;
+    readonly graduatedEndgameWithoutInstantVictory?: boolean;
   };
   readonly capabilities?: Partial<RulesCapabilities>;
+  readonly variantProfile?: VariantProfile;
+  readonly hqMode?: HqMode;
+  readonly hqConcealmentModifier?: number;
+  readonly hqRelocationCooldownPlayerTurns?: number;
+  readonly hqRelocationInterruptionCooldownPlayerTurns?: number;
+  readonly allowStationaryOrbitalInterception?: boolean;
+  readonly purchaseDeploymentMode?: "tier_source_specific" | "surface_only";
   readonly tableOverrides?: Partial<RuleTableMap>;
 }
 

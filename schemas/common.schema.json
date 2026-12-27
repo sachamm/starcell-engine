@@ -57,6 +57,23 @@
     "MissionCode": {
       "type": "string",
       "enum": ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "P", "Q", "R", "S", "T"]
+    },
+    "HqMode": {
+      "type": "string",
+      "enum": ["disabled", "fixed_baseline", "relocatable_extension"]
+    },
+    "VariantProfile": {
+      "type": "string",
+      "enum": ["standard", "optional_balance", "extended_overhaul"]
+    },
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$"
+    },
+    "RelativeAssetPath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^assets/(?!\\.\\.(?:/|$))(?!.*/\\.\\.(?:/|$))[A-Za-z0-9._/-]+$"
     }
   }
 }

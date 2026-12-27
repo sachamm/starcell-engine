@@ -11,6 +11,18 @@
       "type": "array",
       "minItems": 1,
       "items": { "$ref": "#/$defs/ActionCard" }
+    },
+    "galacticEvents": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/GalacticEvent" }
+    },
+    "planetarySecrets": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/PlanetarySecret" }
+    },
+    "strategicAssignments": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/StrategicAssignment" }
     }
   },
   "$defs": {
@@ -76,6 +88,80 @@
         "urban": { "$ref": "#/$defs/ActionCardSection" },
         "special": { "$ref": "#/$defs/ActionCardSection" },
         "wild": { "$ref": "#/$defs/ActionCardSection" }
+      }
+    },
+    "GalacticEvent": {
+      "type": "object",
+      "required": ["id", "name", "targetPhase", "visibility", "duration", "effects"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "targetPhase": { "type": "string", "minLength": 1 },
+        "visibility": { "const": "public" },
+        "duration": { "type": "string", "enum": ["immediate", "until_game_turn_end", "permanent"] },
+        "effects": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+        }
+      }
+    },
+    "PlanetarySecret": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "secretType",
+        "revealTiming",
+        "privateToDiscoverer",
+        "removableByArchive",
+        "oneShot",
+        "rebellionResourceExempt",
+        "effects"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "secretType": {
+          "type": "string",
+          "enum": ["trap", "cache", "native_ally", "archive_intel", "hazard", "special_site"]
+        },
+        "revealTiming": {
+          "type": "string",
+          "enum": ["insurgent_opposing_search_start", "deliberate", "intel_reveal", "global"]
+        },
+        "privateToDiscoverer": { "type": "boolean" },
+        "removableByArchive": { "type": "boolean" },
+        "oneShot": { "type": "boolean" },
+        "rebellionResourceExempt": { "type": "boolean" },
+        "effects": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+        },
+        "assetRefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "icon": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
+        }
+      }
+    },
+    "StrategicAssignment": {
+      "type": "object",
+      "required": ["id", "name", "provinceIds"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "provinceIds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "specialRule": { "type": "string", "minLength": 1 }
       }
     }
   }

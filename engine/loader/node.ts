@@ -134,6 +134,109 @@ function mergePossessionsFiles(
   return { ok: true, data: { possessions, transports } };
 }
 
+function loadMultiArrayDomainFiles(
+  rootDir: string,
+  relPath: string,
+  domainLabel: string,
+  requiredArrayKey: string,
+  optionalArrayKeys: readonly string[],
+): { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly errors: readonly string[] } {
+  const discovered = discoverJsonFilesDeterministic(rootDir, relPath);
+  if (!discovered.ok) {
+    return { ok: false, errors: [`${relPath}: ${discovered.error}`] };
+  }
+
+  if (discovered.files.length === 1) {
+    const parsed = readJsonFileSafe(discovered.files[0]!);
+    if (!parsed.ok) {
+      return { ok: false, errors: [parsed.error] };
+    }
+    return { ok: true, data: parsed.data };
+  }
+
+  const allowedKeys = new Set([requiredArrayKey, ...optionalArrayKeys]);
+  const buckets = new Map<string, unknown[]>();
+  buckets.set(requiredArrayKey, []);
+  const presentOptional = new Set<string>();
+  const errors: string[] = [];
+
+  for (const file of discovered.files) {
+    const relFile = path.relative(rootDir, file).replaceAll("\\", "/");
+    const parsed = readJsonFileSafe(file);
+    if (!parsed.ok) {
+      errors.push(parsed.error);
+      continue;
+    }
+    const obj = parsed.data;
+    if (obj === null || typeof obj !== "object" || Array.isArray(obj)) {
+      errors.push(`${relFile}: expected JSON object.`);
+      continue;
+    }
+    const rec = obj as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length === 0) {
+      errors.push(`${relFile}: ${domainLabel} fragment must define at least one valid property.`);
+      continue;
+    }
+    let fragmentValid = true;
+    for (const key of keys) {
+      if (!allowedKeys.has(key)) {
+        errors.push(`${relFile}: unexpected top-level property "${key}" in ${domainLabel} fragment.`);
+        fragmentValid = false;
+      } else if (!Array.isArray(rec[key])) {
+        errors.push(`${relFile}: property "${key}" must be an array.`);
+        fragmentValid = false;
+      }
+    }
+    if (!fragmentValid) {
+      continue;
+    }
+    for (const key of keys) {
+      if (key !== requiredArrayKey) {
+        presentOptional.add(key);
+      }
+      let bucket = buckets.get(key);
+      if (bucket === undefined) {
+        bucket = [];
+        buckets.set(key, bucket);
+      }
+      bucket.push(...(rec[key] as unknown[]));
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const out: Record<string, unknown> = {
+    [requiredArrayKey]: buckets.get(requiredArrayKey) ?? [],
+  };
+  for (const optKey of optionalArrayKeys) {
+    if (presentOptional.has(optKey)) {
+      out[optKey] = buckets.get(optKey) ?? [];
+    }
+  }
+  return { ok: true, data: out };
+}
+
+function loadCharactersFiles(
+  rootDir: string,
+  relPath: string,
+): { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly errors: readonly string[] } {
+  return loadMultiArrayDomainFiles(rootDir, relPath, "characters", "characters", ["sovereigns"]);
+}
+
+function loadEventsFiles(
+  rootDir: string,
+  relPath: string,
+): { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly errors: readonly string[] } {
+  return loadMultiArrayDomainFiles(rootDir, relPath, "events", "actionCards", [
+    "galacticEvents",
+    "planetarySecrets",
+    "strategicAssignments",
+  ]);
+}
+
 function loadGalaxyFiles(
   rootDir: string,
   relPath: string,
@@ -156,8 +259,29 @@ function loadGalaxyFiles(
   const creatures: unknown[] = [];
   let sentryFallbacks: unknown = undefined;
   let sentryFallbacksSource: string | null = null;
+
+  let hasProvinces = false;
+  const provinces: unknown[] = [];
+  let hasProvincePolygons = false;
+  const provincePolygons = Object.create(null) as Record<string, unknown>;
+  const provincePolygonSources = new Map<string, string>();
+  let hasPopulationHomeworlds = false;
+  const populationHomeworlds = Object.create(null) as Record<string, unknown>;
+  const populationHomeworldSources = new Map<string, string>();
+  let hasStrategicAssignments = false;
+  const strategicAssignments: unknown[] = [];
+
   const errors: string[] = [];
-  const allowedGalaxyKeys = new Set(["systems", "speciesProfiles", "creatures", "sentryFallbacks"]);
+  const allowedGalaxyKeys = new Set([
+    "systems",
+    "speciesProfiles",
+    "creatures",
+    "sentryFallbacks",
+    "provinces",
+    "provincePolygons",
+    "populationHomeworlds",
+    "strategicAssignments",
+  ]);
 
   for (const file of discovered.files) {
     const relFile = path.relative(rootDir, file).replaceAll("\\", "/");
@@ -184,7 +308,7 @@ function loadGalaxyFiles(
         fragmentValid = false;
       }
     }
-    for (const arrKey of ["systems", "speciesProfiles", "creatures"] as const) {
+    for (const arrKey of ["systems", "speciesProfiles", "creatures", "provinces", "strategicAssignments"] as const) {
       if (rec[arrKey] !== undefined && !Array.isArray(rec[arrKey])) {
         errors.push(`${relFile}: property "${arrKey}" must be an array.`);
         fragmentValid = false;
@@ -200,6 +324,15 @@ function loadGalaxyFiles(
           `${relFile}: conflicting duplicate singleton "sentryFallbacks" (already defined in "${sentryFallbacksSource}").`,
         );
         fragmentValid = false;
+      }
+    }
+    for (const mapKey of ["provincePolygons", "populationHomeworlds"] as const) {
+      if (rec[mapKey] !== undefined) {
+        const val = rec[mapKey];
+        if (val === null || typeof val !== "object" || Array.isArray(val)) {
+          errors.push(`${relFile}: property "${mapKey}" must be an object.`);
+          fragmentValid = false;
+        }
       }
     }
     if (!fragmentValid) {
@@ -218,15 +351,64 @@ function loadGalaxyFiles(
       sentryFallbacks = rec["sentryFallbacks"];
       sentryFallbacksSource = relFile;
     }
+    if (Array.isArray(rec["provinces"])) {
+      hasProvinces = true;
+      provinces.push(...(rec["provinces"] as unknown[]));
+    }
+    if (Array.isArray(rec["strategicAssignments"])) {
+      hasStrategicAssignments = true;
+      strategicAssignments.push(...(rec["strategicAssignments"] as unknown[]));
+    }
+    if (rec["provincePolygons"] !== undefined) {
+      hasProvincePolygons = true;
+      const mapObj = rec["provincePolygons"] as Record<string, unknown>;
+      for (const [k, v] of Object.entries(mapObj)) {
+        const prev = provincePolygonSources.get(k);
+        if (prev !== undefined) {
+          errors.push(
+            `${relFile}: duplicate provincePolygons key "${k}" (already defined in "${prev}").`,
+          );
+        } else {
+          provincePolygonSources.set(k, relFile);
+          provincePolygons[k] = v;
+        }
+      }
+    }
+    if (rec["populationHomeworlds"] !== undefined) {
+      hasPopulationHomeworlds = true;
+      const mapObj = rec["populationHomeworlds"] as Record<string, unknown>;
+      for (const [k, v] of Object.entries(mapObj)) {
+        const prev = populationHomeworldSources.get(k);
+        if (prev !== undefined) {
+          errors.push(
+            `${relFile}: duplicate populationHomeworlds key "${k}" (already defined in "${prev}").`,
+          );
+        } else {
+          populationHomeworldSources.set(k, relFile);
+          populationHomeworlds[k] = v;
+        }
+      }
+    }
   }
 
   if (errors.length > 0) {
     return { ok: false, errors };
   }
-  return {
-    ok: true,
-    data: { systems, speciesProfiles, creatures, sentryFallbacks },
-  };
+
+  const out: Record<string, unknown> = { systems, speciesProfiles, creatures, sentryFallbacks };
+  if (hasProvinces) {
+    out["provinces"] = provinces;
+  }
+  if (hasProvincePolygons) {
+    out["provincePolygons"] = provincePolygons;
+  }
+  if (hasPopulationHomeworlds) {
+    out["populationHomeworlds"] = populationHomeworlds;
+  }
+  if (hasStrategicAssignments) {
+    out["strategicAssignments"] = strategicAssignments;
+  }
+  return { ok: true, data: out };
 }
 
 export function loadManifestFromDirNode(campaignDir: string): ValidationResult<CampaignManifest> {
@@ -258,7 +440,7 @@ export function loadCampaignPackFromDir(campaignDir: string): ValidationResult<C
   const factionsRes = mergeArrayDomainFiles(resolvedRoot, manifest.paths.factions, "factions");
   if (!factionsRes.ok) loadErrors.push(...factionsRes.errors);
 
-  const charactersRes = mergeArrayDomainFiles(resolvedRoot, manifest.paths.characters, "characters");
+  const charactersRes = loadCharactersFiles(resolvedRoot, manifest.paths.characters);
   if (!charactersRes.ok) loadErrors.push(...charactersRes.errors);
 
   const unitsRes = mergeArrayDomainFiles(resolvedRoot, manifest.paths.units, "units");
@@ -267,7 +449,7 @@ export function loadCampaignPackFromDir(campaignDir: string): ValidationResult<C
   const missionsRes = mergeArrayDomainFiles(resolvedRoot, manifest.paths.missions, "missions");
   if (!missionsRes.ok) loadErrors.push(...missionsRes.errors);
 
-  const eventsRes = mergeArrayDomainFiles(resolvedRoot, manifest.paths.events, "actionCards");
+  const eventsRes = loadEventsFiles(resolvedRoot, manifest.paths.events);
   if (!eventsRes.ok) loadErrors.push(...eventsRes.errors);
 
   const scenariosRes = mergeArrayDomainFiles(resolvedRoot, manifest.paths.scenarios, "scenarios");
@@ -281,6 +463,20 @@ export function loadCampaignPackFromDir(campaignDir: string): ValidationResult<C
     } else {
       possessionsData = posRes.data;
     }
+  }
+
+  let themeTokensData: unknown = undefined;
+  const themeTokensRel = `${(manifest.paths.assets ?? "assets").replace(/\/+$/, "")}/ui/theme-tokens.json`;
+  const themeRes = resolveContainedNoSymlinks(resolvedRoot, themeTokensRel);
+  if (themeRes.ok) {
+    const parsedTheme = readJsonFileSafe(themeRes.absPath);
+    if (!parsedTheme.ok) {
+      loadErrors.push(parsedTheme.error);
+    } else {
+      themeTokensData = parsedTheme.data;
+    }
+  } else if (!themeRes.error.startsWith("Path does not exist:")) {
+    loadErrors.push(themeRes.error);
   }
 
   if (loadErrors.length > 0) {
@@ -297,5 +493,6 @@ export function loadCampaignPackFromDir(campaignDir: string): ValidationResult<C
     events: eventsRes.ok ? eventsRes.data : undefined,
     possessions: possessionsData,
     scenarios: scenariosRes.ok ? scenariosRes.data : undefined,
+    ...(themeTokensData !== undefined ? { themeTokens: themeTokensData } : {}),
   });
 }

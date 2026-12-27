@@ -4,11 +4,15 @@ import type {
   CampaignPack,
   CharacterDef,
   FactionsDef,
+  GalacticEventDef,
   GalaxyDef,
   MissionDef,
+  PlanetarySecretDef,
   PossessionsCatalogDef,
   RollTableRow,
   ScenarioDef,
+  SovereignDef,
+  StrategicAssignmentDef,
   UnitTemplateDef,
 } from "../core/campaign.js";
 import {
@@ -28,6 +32,22 @@ import { SCHEMA_IDS, validateAgainstSchema } from "./validate-schemas.js";
  */
 
 export { filterActionCardLettersForTier, SCHEMA_IDS, validateAgainstSchema };
+
+export const SUPPORTED_SCHEMA_VERSIONS = ["0.1.0", "0.2.0"] as const;
+export type SupportedSchemaVersion = (typeof SUPPORTED_SCHEMA_VERSIONS)[number];
+
+/**
+ * Browser-safe validation for `assets/ui/theme-tokens.json` against `schemas/theme-tokens.schema.json`.
+ */
+export function validateThemeTokens(
+  data: unknown,
+): ValidationResult<Readonly<Record<string, string>>> {
+  const errors = validateAgainstSchema("themeTokens", data, "themeTokens");
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return { ok: true, value: data as Readonly<Record<string, string>> };
+}
 
 export interface ValidationSuccess<T> {
   readonly ok: true;
@@ -51,6 +71,7 @@ export interface RawCampaignPackInput {
   readonly events: unknown;
   readonly possessions?: unknown;
   readonly scenarios: unknown;
+  readonly themeTokens?: unknown;
 }
 
 /**
@@ -88,6 +109,10 @@ export function validateCampaignManifestShape(data: unknown): ValidationResult<C
     semanticErrors.push(
       `/defaultPlayerRole: "${manifest.defaultPlayerRole}" must be listed in playableRoles.`,
     );
+  }
+
+  if (manifest.schemaVersion === "0.2.0" && manifest.paths.possessions === undefined) {
+    semanticErrors.push('/paths/possessions: required when schemaVersion is "0.2.0".');
   }
 
   for (const [key, value] of Object.entries(manifest.paths)) {
@@ -128,19 +153,42 @@ export function validateCampaignPack(input: RawCampaignPackInput): ValidationRes
   errors.push(...validateAgainstSchema("events", input.events, "events"));
   errors.push(...validateAgainstSchema("possessions", possessionsInput, "possessions"));
   errors.push(...validateAgainstSchema("scenarios", input.scenarios, "scenarios"));
+  if (input.themeTokens !== undefined) {
+    const themeRes = validateThemeTokens(input.themeTokens);
+    if (!themeRes.ok) {
+      errors.push(...themeRes.errors);
+    }
+  }
 
   if (errors.length > 0 || !manifestRes.ok) {
     return { ok: false, errors: errors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) };
   }
 
+  const charactersCatalog = input.characters as {
+    readonly characters: readonly CharacterDef[];
+    readonly sovereigns?: readonly SovereignDef[];
+  };
+  const eventsCatalog = input.events as {
+    readonly actionCards: readonly ActionCardDef[];
+    readonly galacticEvents?: readonly GalacticEventDef[];
+    readonly planetarySecrets?: readonly PlanetarySecretDef[];
+    readonly strategicAssignments?: readonly StrategicAssignmentDef[];
+  };
+
   const pack: CampaignPack = {
     manifest: manifestRes.value,
     galaxy: input.galaxy as GalaxyDef,
     factions: input.factions as FactionsDef,
-    characters: (input.characters as { readonly characters: readonly CharacterDef[] }).characters,
+    characters: charactersCatalog.characters,
+    ...(charactersCatalog.sovereigns !== undefined ? { sovereigns: charactersCatalog.sovereigns } : {}),
     units: (input.units as { readonly units: readonly UnitTemplateDef[] }).units,
     missions: (input.missions as { readonly missions: readonly MissionDef[] }).missions,
-    events: (input.events as { readonly actionCards: readonly ActionCardDef[] }).actionCards,
+    events: eventsCatalog.actionCards,
+    ...(eventsCatalog.galacticEvents !== undefined ? { galacticEvents: eventsCatalog.galacticEvents } : {}),
+    ...(eventsCatalog.planetarySecrets !== undefined ? { planetarySecrets: eventsCatalog.planetarySecrets } : {}),
+    ...(eventsCatalog.strategicAssignments !== undefined
+      ? { strategicAssignments: eventsCatalog.strategicAssignments }
+      : {}),
     possessions: possessionsInput as PossessionsCatalogDef,
     scenarios: (input.scenarios as { readonly scenarios: readonly ScenarioDef[] }).scenarios,
   };

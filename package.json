@@ -44,13 +44,17 @@
     "validate:campaign": "npm run build && node dist/scripts/validate-campaign.js",
     "check:boundaries": "npm run build && node dist/scripts/check-boundaries.js",
     "check:clean-room": "npm run build && node dist/scripts/check-clean-room.js",
+    "check:inventory": "npm run build && node dist/scripts/check-inventory.js",
     "check:ledger": "npm run build && node dist/scripts/check-compliance-ledger.js --strict-engine",
     "check:licenses": "npm run build && node dist/scripts/check-licenses.js",
+    "sanitize:svg": "npm run build && node dist/scripts/sanitize-svg.js",
+    "check:provenance": "npm run build && node dist/scripts/check-provenance.js",
+    "check:deck-balance": "npm run build && node dist/scripts/check-deck-balance.js",
     "soak:smoke": "npm run build && node dist/scripts/soak-star-system.js --live-mode --games 100 --seed 1",
     "benchmark:ai": "npm run build && node dist/scripts/benchmark-ai.js",
     "dev:ui": "vite",
     "test:e2e": "playwright test",
-    "check": "npm run typecheck && npm run typecheck:sim && npm run typecheck:ui && npm run build && node --test \"dist/tests/**/*.test.js\" && node dist/scripts/validate-campaign.js && node dist/scripts/check-boundaries.js && node dist/scripts/check-clean-room.js && node dist/scripts/check-compliance-ledger.js --strict-engine && node dist/scripts/check-licenses.js"
+    "check": "npm run typecheck && npm run typecheck:sim && npm run typecheck:ui && npm run build && node --test \"dist/tests/**/*.test.js\" && node dist/scripts/validate-campaign.js && node dist/scripts/check-boundaries.js && node dist/scripts/check-clean-room.js && node dist/scripts/check-compliance-ledger.js --strict-engine && node dist/scripts/check-licenses.js && node dist/scripts/check-inventory.js"
   },
   "dependencies": {
     "@preact/signals": "^2.12.0",

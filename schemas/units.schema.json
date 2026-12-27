@@ -35,7 +35,11 @@
         "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
         "category": {
           "type": "string",
-          "enum": ["militia", "patrol", "line", "insurgent_garrison", "insurgent_mobile"]
+          "enum": ["militia", "patrol", "line", "insurgent_garrison", "insurgent_mobile", "space", "elite"]
+        },
+        "unitClass": {
+          "type": "string",
+          "enum": ["space", "ground", "garrison", "detachment", "elite", "specialist_ambush"]
         },
         "environCombat": { "type": "integer", "minimum": 0 },
         "spaceCombat": { "type": "integer", "minimum": 0 },
@@ -48,6 +52,50 @@
           "minItems": 1,
           "uniqueItems": true,
           "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RulesetTier" }
+        },
+        "recruitmentCategory": {
+          "type": "string",
+          "enum": ["urban", "wild", "space", "any"]
+        },
+        "navigationRating": { "type": "integer", "minimum": 0 },
+        "exceptionalNavigationModifier": { "type": "integer" },
+        "searchRating": { "type": "integer", "minimum": 0 },
+        "evasionRating": { "type": "integer", "minimum": 0 },
+        "detectionRating": { "type": "integer", "minimum": 0 },
+        "resourceCost": { "type": "integer", "minimum": 0 },
+        "upkeepCost": { "type": "integer", "minimum": 0 },
+        "unpaidUpkeepBehavior": {
+          "type": "string",
+          "enum": ["replace_or_remove", "remove"]
+        },
+        "replacementUnitId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "transportCapacity": { "type": "integer", "minimum": 0 },
+        "canInterceptInOrbit": { "type": "boolean" },
+        "canRakeFire": { "type": "boolean" },
+        "canOrbitalAssault": { "type": "boolean" },
+        "ambushOnCharacterSearch": { "type": "boolean" },
+        "atrocityCapabilities": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["devastate_environ", "destroy_planet"]
+          }
+        },
+        "recruitmentSources": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["hq_only", "resource_track", "force_points", "uprising", "off_map_reinforcement"]
+          }
+        },
+        "assetRefs": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "counterIcon": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
         }
       }
     }
