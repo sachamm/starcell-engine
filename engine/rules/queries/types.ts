@@ -38,25 +38,56 @@ export interface CheckBreakdown {
   readonly notes: readonly string[];
 }
 
-export type PreviewKind =
-  | "previewDetectionOdds"
-  | "previewDefenseFire"
-  | "previewSearchOdds"
-  | "previewExposure"
-  | "previewMilitaryCombat"
-  | "previewOperativeCombatRound"
-  | "previewBreakOff"
-  | "previewMissionSummary"
-  | "previewContinueMission"
-  | "previewLossAllocation"
-  | "explainPlanetControl"
-  | "previewRebellion"
-  | "previewReorganization"
-  | "previewControlChange"
-  | "previewItemUse"
-  | "explainMissionEligibility"
-  | "explainHealing"
-  | "explainVictory";
+export const TIER1_QUERY_NAMES = Object.freeze([
+  "previewDetectionOdds",
+  "previewDefenseFire",
+  "previewSearchOdds",
+  "previewExposure",
+  "previewMilitaryCombat",
+  "previewOperativeCombatRound",
+  "previewBreakOff",
+  "previewMissionSummary",
+  "previewContinueMission",
+  "previewLossAllocation",
+  "explainPlanetControl",
+  "previewRebellion",
+  "previewReorganization",
+  "previewControlChange",
+  "previewItemUse",
+  "explainMissionEligibility",
+  "explainHealing",
+  "explainVictory",
+] as const);
+
+export const TIER2_QUERY_NAMES_LIST = Object.freeze([
+  "previewHyperjump",
+  "previewOrbitalInterception",
+  "previewSpaceCombat",
+  "previewRakingFire",
+  "previewOrbitalLanding",
+  "previewDeterminedAssault",
+  "previewDominoCascade",
+  "previewRepairCheck",
+  "previewHqRelocation",
+  "previewHqDisclosure",
+  "previewHqSweep",
+] as const);
+
+export const TIER3_QUERY_NAMES_LIST = Object.freeze([
+  "previewTaxation",
+  "explainUpkeepObligations",
+  "explainStrategicAssignment",
+  "previewAtrocityBacklash",
+  "explainGalacticVictory",
+] as const);
+
+export const ALL_QUERY_NAMES = Object.freeze([
+  ...TIER1_QUERY_NAMES,
+  ...TIER2_QUERY_NAMES_LIST,
+  ...TIER3_QUERY_NAMES_LIST,
+] as const);
+
+export type PreviewKind = (typeof ALL_QUERY_NAMES)[number];
 
 export interface DetectionOddsPreview {
   readonly breakdown: CheckBreakdown;

@@ -3418,6 +3418,22 @@ export function createIntentKernel(): IntentKernel {
             return null;
           });
         }
+        default: {
+          return makeSimpleBuilder(
+            prompt.kind,
+            "unsupported_tier_decision",
+            [
+              {
+                id: "unsupported",
+                label: `Unsupported in Star System intent kernel: ${prompt.kind}`,
+                enabled: false,
+                disabledReason: `Decision "${prompt.kind}" must be resolved by its Tier 2/3 rules handler.`,
+                data: {},
+              },
+            ],
+            () => `Decision "${prompt.kind}" is not supported by the Star System intent kernel.`,
+          );
+        }
       }
     },
 

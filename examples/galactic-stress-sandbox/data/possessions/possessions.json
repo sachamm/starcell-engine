@@ -1,0 +1,711 @@
+{
+  "possessions": [
+    {
+      "id": "pos_precision_rifle",
+      "name": "Long-Range Precision Rifle",
+      "lifecycleMode": "reusable",
+      "classificationByProfile": {
+        "faq": {
+          "kind": "weapon",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        },
+        "as_printed": {
+          "kind": "weapon",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_rifle_combat",
+          "label": "Marksman Fire (+1 Combat)",
+          "trigger": "on_character_combat",
+          "durability": {
+            "kind": "permanent"
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "combat",
+              "delta": 1,
+              "appliesTo": "owner",
+              "duration": "combat"
+            }
+          ]
+        },
+        {
+          "id": "mode_rifle_assassination",
+          "label": "Overwatch (+1 Assassination Draw)",
+          "trigger": "on_declare_mission",
+          "when": {
+            "kind": "mission_code_in",
+            "codes": [
+              "A"
+            ]
+          },
+          "durability": {
+            "kind": "permanent"
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "mission_bonus_draws",
+              "delta": 1,
+              "missionCodeFilter": [
+                "A"
+              ],
+              "appliesTo": "owner",
+              "duration": "phase"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_stealth_blade",
+      "name": "Mono-Edge Stealth Blade",
+      "lifecycleMode": "expended_to_pool",
+      "classificationByProfile": {
+        "faq": {
+          "kind": "weapon",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        },
+        "as_printed": {
+          "kind": "weapon",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_blade_assassination",
+          "label": "Silent Strike (+3 Assassination Draws)",
+          "trigger": "on_declare_mission",
+          "when": {
+            "kind": "mission_code_in",
+            "codes": [
+              "A"
+            ]
+          },
+          "durability": {
+            "kind": "single_use",
+            "returnToDeck": true
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "mission_bonus_draws",
+              "delta": 3,
+              "missionCodeFilter": [
+                "A"
+              ],
+              "appliesTo": "owner",
+              "duration": "phase"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_stim_injector",
+      "name": "Bio-Stimulant Injector",
+      "lifecycleMode": "expended_to_pool",
+      "classificationByProfile": {
+        "faq": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        },
+        "as_printed": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_stim_boost",
+          "label": "Boost Rating (+2 Until Next Same Segment)",
+          "trigger": "on_activated_use",
+          "activationWindows": [
+            {
+              "turn": "any",
+              "phase": "movement"
+            },
+            {
+              "turn": "any",
+              "phase": "search"
+            },
+            {
+              "turn": "any",
+              "phase": "mission"
+            }
+          ],
+          "durability": {
+            "kind": "single_use",
+            "returnToDeck": true
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "owner_choice",
+              "delta": 2,
+              "includeBoostableTraits": true,
+              "requireBasePositive": true,
+              "appliesTo": "owner",
+              "duration": "until_next_same_segment"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_orbital_scanner",
+      "name": "Orbital Sensor Scanner",
+      "lifecycleMode": "repairable",
+      "canBeDamaged": true,
+      "repairCost": 2,
+      "orbitalSecretDetection": true,
+      "classificationByProfile": {
+        "faq": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        },
+        "as_printed": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_scanner_detection",
+          "label": "Mask Transit (-1 Effective Base Level)",
+          "trigger": "on_detection_check",
+          "durability": {
+            "kind": "permanent"
+          },
+          "effects": [
+            {
+              "kind": "modify_pdb_level",
+              "owner": "opponent",
+              "delta": -1,
+              "effectiveOnly": true
+            }
+          ]
+        },
+        {
+          "id": "mode_scanner_search",
+          "label": "Early Warning (+2 Hiding vs Military)",
+          "trigger": "on_search_attempt",
+          "durability": {
+            "kind": "permanent"
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "hiding",
+              "delta": 2,
+              "searcherKinds": [
+                "military"
+              ],
+              "appliesTo": "owner",
+              "duration": "phase"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_ecm_scrambler",
+      "name": "ECM Signal Scrambler",
+      "lifecycleMode": "repairable",
+      "canBeDamaged": true,
+      "repairCost": 2,
+      "classificationByProfile": {
+        "faq": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        },
+        "as_printed": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_scrambler_hiding",
+          "label": "Sensor Jamming (+4 Hiding)",
+          "trigger": "on_search_attempt",
+          "durability": {
+            "kind": "breakdown",
+            "failOn": [
+              3,
+              4,
+              5,
+              6
+            ],
+            "rollCadence": "per_use",
+            "effectStillApplies": true,
+            "returnToDeck": true
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "hiding",
+              "delta": 4,
+              "appliesAgainstMultipleSearchers": true,
+              "appliesTo": "owner",
+              "duration": "phase"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_field_medikit",
+      "name": "Field Medikit",
+      "lifecycleMode": "repairable",
+      "canBeDamaged": true,
+      "repairCost": 1,
+      "classificationByProfile": {
+        "faq": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        },
+        "as_printed": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_medikit_heal",
+          "label": "Emergency Trauma Kit",
+          "trigger": "turn_start",
+          "durability": {
+            "kind": "breakdown",
+            "failOn": [
+              6
+            ],
+            "rollCadence": "per_use",
+            "effectStillApplies": true,
+            "returnToDeck": true
+          },
+          "effects": [
+            {
+              "kind": "heal_operatives",
+              "scope": "same_stack",
+              "amount": "all"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_kinetic_shield",
+      "name": "Personal Kinetic Shield",
+      "lifecycleMode": "reusable",
+      "classificationByProfile": {
+        "faq": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        },
+        "as_printed": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_shield_reduce",
+          "label": "Deflect Fire (-1 Wound)",
+          "trigger": "on_character_combat",
+          "durability": {
+            "kind": "permanent"
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "wound_reduction",
+              "delta": 1,
+              "combatSide": "any",
+              "appliesTo": "owner_force",
+              "stage": "before_firefight_multiplier",
+              "duration": "combat"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_valuables_cache",
+      "name": "Smuggler Valuables Cache",
+      "lifecycleMode": "expended_to_pool",
+      "classificationByProfile": {
+        "faq": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        },
+        "as_printed": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_cache_fund",
+          "label": "Fund Operations (+2 Mission Bonus Draws)",
+          "trigger": "on_declare_mission",
+          "when": {
+            "kind": "mission_code_in",
+            "codes": [
+              "A",
+              "C",
+              "D",
+              "E",
+              "S",
+              "F",
+              "I",
+              "H"
+            ]
+          },
+          "durability": {
+            "kind": "single_use",
+            "returnToDeck": true
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "mission_bonus_draws",
+              "delta": 2,
+              "missionCodeFilter": [
+                "A",
+                "C",
+                "D",
+                "E",
+                "S",
+                "F",
+                "I",
+                "H"
+              ],
+              "appliesTo": "owner",
+              "duration": "phase"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_neural_bot",
+      "name": "Neural Disruptor Automaton",
+      "lifecycleMode": "repairable",
+      "canBeDamaged": true,
+      "repairCost": 2,
+      "classificationByProfile": {
+        "faq": {
+          "kind": "companion",
+          "countsAsPassenger": true,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": 1
+        },
+        "as_printed": {
+          "kind": "companion",
+          "countsAsPassenger": true,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": 1
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_neural_intel",
+          "label": "Cognitive Link (+1 Intelligence)",
+          "trigger": "passive",
+          "durability": {
+            "kind": "permanent"
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "intelligence",
+              "delta": 1,
+              "appliesTo": "owner",
+              "duration": "passive"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_bodyguard_bot",
+      "name": "Aegis Bodyguard Automaton",
+      "lifecycleMode": "repairable",
+      "canBeDamaged": true,
+      "repairCost": 3,
+      "classificationByProfile": {
+        "faq": {
+          "kind": "companion",
+          "countsAsPassenger": true,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": 1
+        },
+        "as_printed": {
+          "kind": "companion",
+          "countsAsPassenger": true,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": 1
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_bodyguard_creature",
+          "label": "Intercept Creature",
+          "trigger": "on_action_card_drawn",
+          "durability": {
+            "kind": "breakdown",
+            "failOn": [
+              6
+            ],
+            "rollCadence": "per_use",
+            "effectStillApplies": true,
+            "returnToDeck": true
+          },
+          "effects": [
+            {
+              "kind": "ignore_event",
+              "eventTags": [
+                "creature"
+              ],
+              "uses": "first"
+            }
+          ]
+        },
+        {
+          "id": "mode_bodyguard_absorb",
+          "label": "Absorb Wound",
+          "trigger": "on_character_combat",
+          "durability": {
+            "kind": "single_use",
+            "returnToDeck": true
+          },
+          "effects": [
+            {
+              "kind": "absorb_wounds",
+              "count": 1,
+              "thenDiscardSource": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_empathic_symbiont",
+      "name": "Empathic Symbiont",
+      "lifecycleMode": "permanently_destroyed",
+      "nonRepairable": true,
+      "classificationByProfile": {
+        "faq": {
+          "kind": "companion",
+          "countsAsPassenger": true,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": 1
+        },
+        "as_printed": {
+          "kind": "companion",
+          "countsAsPassenger": true,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": 1
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_symbiont_passive",
+          "label": "Empathic Aura (+1 Diplomacy)",
+          "trigger": "passive",
+          "durability": {
+            "kind": "permanent"
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "diplomacy",
+              "delta": 1,
+              "appliesTo": "owner",
+              "duration": "passive"
+            },
+            {
+              "kind": "override_rule_flag",
+              "flag": "negate_creature_surprise"
+            },
+            {
+              "kind": "override_rule_flag",
+              "flag": "immune_to_mental_creatures"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "pos_protocol_unit",
+      "name": "Protocol Translation Unit",
+      "lifecycleMode": "repairable",
+      "canBeDamaged": true,
+      "repairCost": 1,
+      "classificationByProfile": {
+        "faq": {
+          "kind": "object",
+          "countsAsPassenger": false,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": null
+        },
+        "as_printed": {
+          "kind": "companion",
+          "countsAsPassenger": true,
+          "countsForHidingPenalty": false,
+          "maxPerOperative": 1
+        }
+      },
+      "modes": [
+        {
+          "id": "mode_protocol_passive",
+          "label": "Diplomatic Matrix (+1 Diplomacy, +1 Intelligence)",
+          "trigger": "passive",
+          "durability": {
+            "kind": "permanent"
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "diplomacy",
+              "delta": 1,
+              "appliesTo": "owner",
+              "duration": "passive"
+            },
+            {
+              "kind": "modify_stat",
+              "stat": "intelligence",
+              "delta": 1,
+              "appliesTo": "owner",
+              "duration": "passive"
+            }
+          ]
+        },
+        {
+          "id": "mode_protocol_abort",
+          "label": "Mediate Crisis",
+          "trigger": "on_action_card_drawn",
+          "durability": {
+            "kind": "permanent"
+          },
+          "effects": [
+            {
+              "kind": "ignore_event",
+              "eventTags": [
+                "abort_diplomacy"
+              ],
+              "uses": "first"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "transports": [
+    {
+      "id": "tr_ins_01",
+      "name": "Insurgent Long-Range Courier",
+      "role": "insurgent",
+      "maneuver": 4,
+      "passengers": 8,
+      "shields": 2,
+      "offense": 1,
+      "ownerOperativeId": "chr_ins_01",
+      "factionRestricted": true
+    },
+    {
+      "id": "tr_ins_02",
+      "name": "Insurgent Stealth Cutter",
+      "role": "insurgent",
+      "maneuver": 5,
+      "passengers": 6,
+      "shields": 1,
+      "offense": 1,
+      "ownerOperativeId": "chr_ins_04",
+      "factionRestricted": true
+    },
+    {
+      "id": "tr_ins_03",
+      "name": "Experimental Uncapped Interceptor",
+      "role": "insurgent",
+      "maneuver": 6,
+      "passengers": 5,
+      "shields": 2,
+      "offense": 2,
+      "ignorePilotNavCap": true,
+      "nonRepairable": true,
+      "tags": [
+        "prototype"
+      ]
+    },
+    {
+      "id": "tr_heg_01",
+      "name": "Hegemony Command Flagship",
+      "role": "hegemony",
+      "maneuver": 4,
+      "passengers": 6,
+      "shields": 3,
+      "offense": 2,
+      "exclusivePilotId": "chr_heg_01",
+      "factionRestricted": true
+    },
+    {
+      "id": "tr_heg_02",
+      "name": "Hegemony Fleet Yacht",
+      "role": "hegemony",
+      "maneuver": 4,
+      "passengers": 5,
+      "shields": 2,
+      "offense": 1,
+      "ownerOperativeId": "chr_heg_05",
+      "factionRestricted": true
+    },
+    {
+      "id": "tr_heg_03",
+      "name": "Hegemony Standard Shuttle",
+      "role": "hegemony",
+      "maneuver": 2,
+      "passengers": 4,
+      "shields": 1,
+      "offense": 0,
+      "reusableReplacementPool": true,
+      "genericHegemonyPool": true
+    }
+  ]
+}

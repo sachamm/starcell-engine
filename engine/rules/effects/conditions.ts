@@ -157,6 +157,17 @@ export function evaluateCondition(
       );
     }
 
+    case "enemy_prisoner_present": {
+      if (condition.scope === "environ") {
+        if (ctx.environId === undefined) return false;
+        return getOperativesInEnviron(board, ctx.environId, enemyRole, "prisoner").length > 0;
+      }
+      if (planet === undefined) return false;
+      return planet.environIds.some(
+        (envId) => getOperativesInEnviron(board, envId, enemyRole, "prisoner").length > 0,
+      );
+    }
+
     case "pool_nonempty": {
       const targetRole = condition.role === "actor" ? ctx.actorRole : condition.role;
       return Object.values(board.operatives).some(

@@ -1,0 +1,510 @@
+{
+  "units": [
+    {
+      "id": "unit_heg_militia",
+      "name": "Hegemony Garrison Militia",
+      "role": "hegemony",
+      "category": "militia",
+      "unitClass": "garrison",
+      "environCombat": 1,
+      "spaceCombat": 0,
+      "mobile": false,
+      "hiddenStrength": false,
+      "forcePointCost": 1,
+      "resourceCost": 1,
+      "upkeepCost": 0,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "urban",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points",
+        "uprising"
+      ],
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_heg_patrol",
+      "name": "Hegemony Patrol Detachment",
+      "role": "hegemony",
+      "category": "patrol",
+      "unitClass": "detachment",
+      "environCombat": 1,
+      "spaceCombat": 2,
+      "mobile": true,
+      "hiddenStrength": true,
+      "forcePointCost": 2,
+      "resourceCost": 2,
+      "upkeepCost": 1,
+      "unpaidUpkeepBehavior": "replace_or_remove",
+      "replacementUnitId": "unit_heg_militia",
+      "recruitmentCategory": "wild",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points"
+      ],
+      "navigationRating": 2,
+      "searchRating": 2,
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_heg_line",
+      "name": "Hegemony Line Division",
+      "role": "hegemony",
+      "category": "line",
+      "unitClass": "ground",
+      "environCombat": 3,
+      "spaceCombat": 2,
+      "mobile": true,
+      "hiddenStrength": true,
+      "forcePointCost": 3,
+      "resourceCost": 3,
+      "upkeepCost": 1,
+      "unpaidUpkeepBehavior": "replace_or_remove",
+      "replacementUnitId": "unit_heg_militia",
+      "recruitmentCategory": "urban",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points"
+      ],
+      "navigationRating": 2,
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_heg_elite",
+      "name": "Hegemony Shock Guard",
+      "role": "hegemony",
+      "category": "elite",
+      "unitClass": "elite",
+      "environCombat": 5,
+      "spaceCombat": 1,
+      "mobile": true,
+      "hiddenStrength": false,
+      "forcePointCost": 4,
+      "resourceCost": 5,
+      "upkeepCost": 2,
+      "unpaidUpkeepBehavior": "replace_or_remove",
+      "replacementUnitId": "unit_heg_line",
+      "recruitmentCategory": "urban",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points"
+      ],
+      "navigationRating": 2,
+      "availableTiers": [
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_heg_ambush",
+      "name": "Hegemony Counter-Cell Squad",
+      "role": "hegemony",
+      "category": "patrol",
+      "unitClass": "specialist_ambush",
+      "environCombat": 2,
+      "spaceCombat": 0,
+      "mobile": true,
+      "hiddenStrength": true,
+      "forcePointCost": 2,
+      "resourceCost": 3,
+      "upkeepCost": 1,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "wild",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points"
+      ],
+      "searchRating": 3,
+      "ambushOnCharacterSearch": true,
+      "availableTiers": [
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_heg_corvette",
+      "name": "Hegemony Patrol Corvette",
+      "role": "hegemony",
+      "category": "space",
+      "unitClass": "space",
+      "environCombat": 0,
+      "spaceCombat": 3,
+      "mobile": true,
+      "hiddenStrength": false,
+      "forcePointCost": 2,
+      "resourceCost": 3,
+      "upkeepCost": 1,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "space",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points"
+      ],
+      "navigationRating": 3,
+      "transportCapacity": 2,
+      "canInterceptInOrbit": true,
+      "availableTiers": [
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_heg_cruiser",
+      "name": "Hegemony Strike Cruiser",
+      "role": "hegemony",
+      "category": "space",
+      "unitClass": "space",
+      "environCombat": 0,
+      "spaceCombat": 5,
+      "mobile": true,
+      "hiddenStrength": false,
+      "forcePointCost": 4,
+      "resourceCost": 5,
+      "upkeepCost": 2,
+      "unpaidUpkeepBehavior": "replace_or_remove",
+      "replacementUnitId": "unit_heg_corvette",
+      "recruitmentCategory": "space",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points"
+      ],
+      "navigationRating": 2,
+      "transportCapacity": 4,
+      "canInterceptInOrbit": true,
+      "canRakeFire": true,
+      "canOrbitalAssault": true,
+      "atrocityCapabilities": [
+        "devastate_environ"
+      ],
+      "availableTiers": [
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_heg_dreadnought",
+      "name": "Hegemony Siege Dreadnought",
+      "role": "hegemony",
+      "category": "space",
+      "unitClass": "space",
+      "environCombat": 0,
+      "spaceCombat": 8,
+      "mobile": true,
+      "hiddenStrength": false,
+      "forcePointCost": 6,
+      "resourceCost": 8,
+      "upkeepCost": 3,
+      "unpaidUpkeepBehavior": "replace_or_remove",
+      "replacementUnitId": "unit_heg_cruiser",
+      "recruitmentCategory": "space",
+      "recruitmentSources": [
+        "resource_track",
+        "off_map_reinforcement"
+      ],
+      "navigationRating": 1,
+      "transportCapacity": 6,
+      "canInterceptInOrbit": true,
+      "canRakeFire": true,
+      "canOrbitalAssault": true,
+      "atrocityCapabilities": [
+        "devastate_environ",
+        "destroy_planet"
+      ],
+      "availableTiers": [
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_garrison_urban",
+      "name": "Urban Insurgent Militia",
+      "role": "insurgent",
+      "category": "insurgent_garrison",
+      "unitClass": "garrison",
+      "environCombat": 1,
+      "spaceCombat": 0,
+      "mobile": false,
+      "hiddenStrength": false,
+      "environAffinity": "urban",
+      "forcePointCost": 1,
+      "resourceCost": 1,
+      "upkeepCost": 0,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "urban",
+      "recruitmentSources": [
+        "uprising",
+        "resource_track",
+        "force_points",
+        "hq_only"
+      ],
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_garrison_wild",
+      "name": "Wilderness Insurgent Militia",
+      "role": "insurgent",
+      "category": "insurgent_garrison",
+      "unitClass": "garrison",
+      "environCombat": 1,
+      "spaceCombat": 0,
+      "mobile": false,
+      "hiddenStrength": false,
+      "environAffinity": "wild",
+      "forcePointCost": 1,
+      "resourceCost": 1,
+      "upkeepCost": 0,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "wild",
+      "recruitmentSources": [
+        "uprising",
+        "resource_track",
+        "force_points",
+        "hq_only"
+      ],
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_garrison_liquid",
+      "name": "Pelagic Insurgent Militia",
+      "role": "insurgent",
+      "category": "insurgent_garrison",
+      "unitClass": "garrison",
+      "environCombat": 1,
+      "spaceCombat": 0,
+      "mobile": false,
+      "hiddenStrength": false,
+      "environAffinity": "liquid",
+      "forcePointCost": 1,
+      "resourceCost": 1,
+      "upkeepCost": 0,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "wild",
+      "recruitmentSources": [
+        "uprising",
+        "resource_track",
+        "force_points",
+        "hq_only"
+      ],
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_garrison_subterranean",
+      "name": "Subterranean Insurgent Militia",
+      "role": "insurgent",
+      "category": "insurgent_garrison",
+      "unitClass": "garrison",
+      "environCombat": 1,
+      "spaceCombat": 0,
+      "mobile": false,
+      "hiddenStrength": false,
+      "environAffinity": "subterranean",
+      "forcePointCost": 1,
+      "resourceCost": 1,
+      "upkeepCost": 0,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "wild",
+      "recruitmentSources": [
+        "uprising",
+        "resource_track",
+        "force_points",
+        "hq_only"
+      ],
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_garrison_fire",
+      "name": "Thermal Insurgent Militia",
+      "role": "insurgent",
+      "category": "insurgent_garrison",
+      "unitClass": "garrison",
+      "environCombat": 1,
+      "spaceCombat": 0,
+      "mobile": false,
+      "hiddenStrength": false,
+      "environAffinity": "fire",
+      "forcePointCost": 1,
+      "resourceCost": 1,
+      "upkeepCost": 0,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "wild",
+      "recruitmentSources": [
+        "uprising",
+        "resource_track",
+        "force_points",
+        "hq_only"
+      ],
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_garrison_air",
+      "name": "Atmospheric Insurgent Militia",
+      "role": "insurgent",
+      "category": "insurgent_garrison",
+      "unitClass": "garrison",
+      "environCombat": 1,
+      "spaceCombat": 0,
+      "mobile": false,
+      "hiddenStrength": false,
+      "environAffinity": "air",
+      "forcePointCost": 1,
+      "resourceCost": 1,
+      "upkeepCost": 0,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "wild",
+      "recruitmentSources": [
+        "uprising",
+        "resource_track",
+        "force_points",
+        "hq_only"
+      ],
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_mobile_urban",
+      "name": "Urban Strike Column",
+      "role": "insurgent",
+      "category": "insurgent_mobile",
+      "unitClass": "ground",
+      "environCombat": 2,
+      "spaceCombat": 1,
+      "mobile": true,
+      "hiddenStrength": false,
+      "environAffinity": "urban",
+      "forcePointCost": 2,
+      "resourceCost": 2,
+      "upkeepCost": 1,
+      "unpaidUpkeepBehavior": "replace_or_remove",
+      "replacementUnitId": "unit_ins_garrison_urban",
+      "recruitmentCategory": "urban",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points",
+        "hq_only"
+      ],
+      "navigationRating": 2,
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_mobile_wild",
+      "name": "Wilderness Strike Column",
+      "role": "insurgent",
+      "category": "insurgent_mobile",
+      "unitClass": "ground",
+      "environCombat": 2,
+      "spaceCombat": 1,
+      "mobile": true,
+      "hiddenStrength": false,
+      "environAffinity": "wild",
+      "forcePointCost": 2,
+      "resourceCost": 2,
+      "upkeepCost": 1,
+      "unpaidUpkeepBehavior": "replace_or_remove",
+      "replacementUnitId": "unit_ins_garrison_wild",
+      "recruitmentCategory": "wild",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points",
+        "hq_only"
+      ],
+      "navigationRating": 2,
+      "availableTiers": [
+        "star_system",
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_raider",
+      "name": "Insurgent Fast Raider",
+      "role": "insurgent",
+      "category": "space",
+      "unitClass": "space",
+      "environCombat": 0,
+      "spaceCombat": 3,
+      "mobile": true,
+      "hiddenStrength": false,
+      "forcePointCost": 3,
+      "resourceCost": 3,
+      "upkeepCost": 1,
+      "unpaidUpkeepBehavior": "remove",
+      "recruitmentCategory": "space",
+      "recruitmentSources": [
+        "resource_track",
+        "force_points",
+        "hq_only"
+      ],
+      "navigationRating": 3,
+      "transportCapacity": 2,
+      "canInterceptInOrbit": true,
+      "availableTiers": [
+        "province",
+        "galactic"
+      ]
+    },
+    {
+      "id": "unit_ins_vanguard",
+      "name": "Insurgent Elite Vanguard",
+      "role": "insurgent",
+      "category": "elite",
+      "unitClass": "elite",
+      "environCombat": 4,
+      "spaceCombat": 1,
+      "mobile": true,
+      "hiddenStrength": false,
+      "forcePointCost": 3,
+      "resourceCost": 4,
+      "upkeepCost": 1,
+      "unpaidUpkeepBehavior": "replace_or_remove",
+      "replacementUnitId": "unit_ins_mobile_wild",
+      "recruitmentCategory": "any",
+      "recruitmentSources": [
+        "hq_only",
+        "resource_track"
+      ],
+      "navigationRating": 2,
+      "availableTiers": [
+        "province",
+        "galactic"
+      ]
+    }
+  ]
+}

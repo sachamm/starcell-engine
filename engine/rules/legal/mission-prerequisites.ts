@@ -190,6 +190,13 @@ function evaluateObservedCondition(
       );
     }
 
+    case "enemy_prisoner_present": {
+      const envsToCheck = cond.scope === "environ" ? [environ] : planet.environs;
+      return envsToCheck.some((e) =>
+        e.operatives.some((o) => o.role === enemyRole && o.lane === "prisoner"),
+      );
+    }
+
     case "pool_nonempty": {
       const targetRole: Role = cond.role === "actor" ? candidate.role : cond.role;
       if (targetRole === candidate.role && candidate.reservePoolNonEmpty !== undefined) {
@@ -316,6 +323,8 @@ function describeConditionFailure(cond: Condition): string {
       return `Requires ${cond.owner} defense base to be ${cond.status}.`;
     case "friendly_prisoner_present":
       return `Requires a friendly prisoner in this ${cond.scope}.`;
+    case "enemy_prisoner_present":
+      return `Requires an enemy prisoner in this ${cond.scope}.`;
     case "group_any_min_stat":
       return `Requires a group member with ${cond.stat} >= ${cond.min}.`;
     case "pool_nonempty":

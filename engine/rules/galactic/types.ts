@@ -35,35 +35,11 @@ import type { PresentationBeat } from "../../core/presentation.js";
 import type { SeededRngState } from "../../core/rng.js";
 import type { AtrocityKind, TaxRateChoice } from "../queries/galactic-queries.js";
 
-/**
- * Exhaustive list of all 18 Tier 3 Galactic DecisionKinds (`docs/RULES_SPEC_T3.md` §6.2).
- *
- * Non-decision flows explicitly excluded:
- * - Galactic Event Disclosure (non-blocking `PresentationBeat`)
- * - Hegemony Galactic Intelligence HQ candidate exclusions (host `automatic`)
- */
-export const GALACTIC_DECISION_KINDS = [
-  "galactic.setupPlaceSecrets",
-  "galactic.setupArrangeAssignments",
-  "galactic.setupDeploy",
-  "galactic.declareTaxation",
-  "galactic.payUpkeep",
-  "galactic.purchaseUnits",
-  "galactic.adjustPdbPosture",
-  "galactic.revealAssignment",
-  "galactic.reconstructAssignments",
-  "galactic.emergencyMove",
-  "galactic.revealSecret",
-  "galactic.archiveRemoveTrap",
-  "galactic.declareAtrocity",
-  "galactic.questionPrisoner",
-  "galactic.chooseIntelReward",
-  "galactic.orbitalStrike",
-  "galactic.resourceTheft",
-  "galactic.specialQuest",
-] as const;
-
-export type GalacticDecisionKind = (typeof GALACTIC_DECISION_KINDS)[number];
+import {
+  TIER3_DECISION_KINDS as GALACTIC_DECISION_KINDS,
+  type Tier3DecisionKind as GalacticDecisionKind,
+} from "../../core/decisions.js";
+export { GALACTIC_DECISION_KINDS, type GalacticDecisionKind };
 
 export type GalacticTurnSlot = 1 | 2 | 3 | 4;
 
@@ -140,6 +116,12 @@ export interface GalacticPlanetState {
   readonly suppressedUntilTurn: number | null;
   readonly popularSurgeEnvironId?: EnvironId | null;
   readonly environIds: readonly EnvironId[];
+  readonly sovereign?: {
+    readonly id: EntityId;
+    readonly activationThreshold: number;
+    readonly alignmentEligibility: readonly Role[];
+    readonly activated?: boolean;
+  };
 }
 
 export interface GalacticMissionPhaseFlags {

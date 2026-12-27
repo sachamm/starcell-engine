@@ -77,10 +77,29 @@ export interface RulesetConfig {
   readonly tableOverrides?: Partial<RuleTableMap>;
 }
 
+export interface ResolvedVariantsSummary {
+  readonly profile: VariantProfile;
+  readonly tier: RulesTier;
+  readonly hqMode: HqMode;
+  readonly activeIds: readonly string[];
+  readonly supersededIds: readonly string[];
+  readonly inapplicableIds: readonly string[];
+  readonly flags: Readonly<Record<string, boolean>>;
+  readonly suppressions: Readonly<Record<string, boolean>>;
+  readonly valid: boolean;
+}
+
 export interface ResolvedRuleset {
   readonly config: RulesetConfig;
   readonly capabilities: RulesCapabilities;
+  readonly hqMode?: HqMode;
+  readonly variants?: ResolvedVariantsSummary;
   readonly fingerprint: string;
+}
+
+export interface CompiledRuleset extends ResolvedRuleset {
+  readonly hqMode: HqMode;
+  readonly variants: ResolvedVariantsSummary;
 }
 
 export const DEFAULT_STAR_SYSTEM_RULESET_CONFIG: RulesetConfig = {

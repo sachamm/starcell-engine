@@ -28,7 +28,11 @@ import type {
   TransportState,
   UnitState,
 } from "../core/state.js";
-import { compileRuleset, computeCanonicalFingerprint } from "./compile.js";
+import {
+  compileRuleset,
+  computeCanonicalFingerprint,
+  RulesCompilationError,
+} from "./compile.js";
 import {
   findCharacterDef,
   findScenarioDef,
@@ -56,7 +60,14 @@ export function createStarSystemGameState(
 ): GameState {
   const { campaign, scenarioId, seed } = params;
   const scenario = findScenarioDef(campaign, scenarioId);
-  const resolvedRuleset = compileRuleset(params.rulesetConfig ?? scenario.ruleset);
+  const effectiveConfig = params.rulesetConfig ?? scenario.ruleset;
+  if (effectiveConfig.tier !== "star_system") {
+    throw new RulesCompilationError(
+      "UNSUPPORTED_TIER",
+      `createStarSystemGameState only supports tier "star_system" (received "${effectiveConfig.tier}").`,
+    );
+  }
+  const resolvedRuleset = compileRuleset(effectiveConfig);
   const campaignFingerprint = computeCanonicalFingerprint(campaign);
 
   let rng = createRng(seed);

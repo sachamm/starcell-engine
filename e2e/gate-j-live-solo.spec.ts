@@ -744,7 +744,10 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       String(prevSeq1 + 1),
       { timeout: 5000 },
     );
-    await expect(page.getByTestId("aria-live-region")).toContainText(/Submitted search\.declare/i);
+    await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
+      "data-last-submitted-kind",
+      "search.declare",
+    );
     await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
 
     // 2. Load pre-search save and initiate Operative Search
@@ -769,7 +772,10 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       String(prevSeq2 + 1),
       { timeout: 5000 },
     );
-    await expect(page.getByTestId("aria-live-region")).toContainText(/Submitted search\.declare/i);
+    await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
+      "data-last-submitted-kind",
+      "search.declare",
+    );
     await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
 
     expect(pageErrors).toEqual([]);

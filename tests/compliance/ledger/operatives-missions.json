@@ -108,7 +108,7 @@
       ],
       "testRefs": [
         "All 18 RulesQuerySet methods return structured previews, exact popular_surge yield, shield math, and 'Only you can see this'",
-        "createIntentKernel covers all 39 DecisionKinds cleanly with zero hotseat constructs"
+        "createIntentKernel covers all 39 Tier 1 DecisionKinds and rejects unsupported Tier 2/3 skips"
       ],
       "approvedBy": null,
       "approvalRef": null

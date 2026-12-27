@@ -26,6 +26,7 @@ import {
   executeGalacticEventEffects,
   expireGalacticOperativeStatModifiers,
   type GalacticEventSelectionMaps,
+  normalizeGalacticTargetPhase,
   placeGalacticWithheldUnits,
   recomputeGalacticPlanetsControl,
 } from "./events.js";
@@ -50,7 +51,44 @@ export interface RelocationRecheckHook {
   (state: GalacticState): GalacticStepResult;
 }
 
-export type GalacticEventChoiceOptions = GalacticEventSelectionMaps;
+export interface GalacticEventChoiceOptions extends GalacticEventSelectionMaps {
+  readonly byStage?: Readonly<Partial<Record<GalacticStage, GalacticEventSelectionMaps>>>;
+}
+
+function resolveStageEventOptions(
+  stage: GalacticStage,
+  options?: GalacticEventChoiceOptions,
+): GalacticEventSelectionMaps | undefined {
+  if (options === undefined) {
+    return undefined;
+  }
+  const stageOverride = options.byStage?.[stage];
+  if (stageOverride === undefined) {
+    return options;
+  }
+  return {
+    chosenOptionIdByEventId: {
+      ...(options.chosenOptionIdByEventId ?? {}),
+      ...(stageOverride.chosenOptionIdByEventId ?? {}),
+    },
+    chosenUnitIdsByEventId: {
+      ...(options.chosenUnitIdsByEventId ?? {}),
+      ...(stageOverride.chosenUnitIdsByEventId ?? {}),
+    },
+    chosenOperativeIdsByEventId: {
+      ...(options.chosenOperativeIdsByEventId ?? {}),
+      ...(stageOverride.chosenOperativeIdsByEventId ?? {}),
+    },
+    chosenPossessionIdsByEventId: {
+      ...(options.chosenPossessionIdsByEventId ?? {}),
+      ...(stageOverride.chosenPossessionIdsByEventId ?? {}),
+    },
+    chosenStatByEventId: {
+      ...(options.chosenStatByEventId ?? {}),
+      ...(stageOverride.chosenStatByEventId ?? {}),
+    },
+  };
+}
 
 function finalizeImmediateVictoryIfTriggered(
   state: GalacticState,
@@ -326,7 +364,10 @@ export function resolveGalacticEventStage(
       let eliminatedUnits: readonly unknown[] = [];
       if (def.duration === "immediate") {
         // Execute immediate declarative effects BEFORE marking the event resolved.
-        const scope = buildEventChoiceScope(def.id, options);
+        const scope = buildEventChoiceScope(
+          def.id,
+          resolveStageEventOptions("galactic_event", options),
+        );
         const exec = executeGalacticEventEffects(nextState, def, scope);
         nextState = exec.state;
         appliedEffectKinds = exec.appliedEffectKinds;
@@ -396,7 +437,7 @@ export function resolveGalacticEventStage(
   const galacticEventRes = applyActiveGalacticEventsForPhase(
     immediateWinCheck.state,
     "galactic_event",
-    options,
+    resolveStageEventOptions("galactic_event", options),
   );
   const postGalacticEventCheck = finalizeImmediateVictoryIfTriggered(galacticEventRes.state, [
     ...immediateWinCheck.beats,
@@ -427,7 +468,7 @@ export function resolveGalacticEventStage(
   const adminEventRes = applyActiveGalacticEventsForPhase(
     adminState,
     "resource_administration",
-    options,
+    resolveStageEventOptions("resource_administration", options),
   );
   return finalizeImmediateVictoryIfTriggered(adminEventRes.state, [
     ...postGalacticEventCheck.beats,
@@ -659,14 +700,9 @@ export function finishInsurgentPlayerTurn(
  */
 export function runHegemonyCheckpoint(
   state: GalacticState,
-  options?: {
+  options?: GalacticEventChoiceOptions & {
     readonly relocationRecheckHook?: RelocationRecheckHook;
     readonly relocationArrivalDetected?: boolean;
-    readonly chosenOptionIdByEventId?: GalacticEventSelectionMaps["chosenOptionIdByEventId"];
-    readonly chosenUnitIdsByEventId?: GalacticEventSelectionMaps["chosenUnitIdsByEventId"];
-    readonly chosenOperativeIdsByEventId?: GalacticEventSelectionMaps["chosenOperativeIdsByEventId"];
-    readonly chosenPossessionIdsByEventId?: GalacticEventSelectionMaps["chosenPossessionIdsByEventId"];
-    readonly chosenStatByEventId?: GalacticEventSelectionMaps["chosenStatByEventId"];
   },
 ): GalacticStepResult {
   const isMidTurn = state.stage === "pt2_hegemony" || state.stage === "mid_turn_checkpoint";
@@ -812,12 +848,16 @@ export function runHegemonyCheckpoint(
   // Sub-step 2: `control_and_cleanup`
   executedSubSteps.push("control_and_cleanup");
   current = clearPhaseDisabledOperatives(current);
+  const checkpointStage: GalacticStage = isMidTurn
+    ? "mid_turn_checkpoint"
+    : "end_of_turn_checkpoint";
   const eventChoiceOptions: GalacticEventChoiceOptions | undefined =
     options?.chosenOptionIdByEventId !== undefined ||
     options?.chosenUnitIdsByEventId !== undefined ||
     options?.chosenOperativeIdsByEventId !== undefined ||
     options?.chosenPossessionIdsByEventId !== undefined ||
-    options?.chosenStatByEventId !== undefined
+    options?.chosenStatByEventId !== undefined ||
+    options?.byStage !== undefined
       ? {
           ...(options.chosenOptionIdByEventId !== undefined
             ? { chosenOptionIdByEventId: options.chosenOptionIdByEventId }
@@ -834,12 +874,13 @@ export function runHegemonyCheckpoint(
           ...(options.chosenStatByEventId !== undefined
             ? { chosenStatByEventId: options.chosenStatByEventId }
             : {}),
+          ...(options.byStage !== undefined ? { byStage: options.byStage } : {}),
         }
       : undefined;
   const checkpointEventRes = applyActiveGalacticEventsForPhase(
     current,
-    [isMidTurn ? "mid_turn_checkpoint" : "end_of_turn_checkpoint", "checkpoint"],
-    eventChoiceOptions,
+    [checkpointStage, "checkpoint"],
+    resolveStageEventOptions(checkpointStage, eventChoiceOptions),
   );
   current = checkpointEventRes.state;
   beats.push(...checkpointEventRes.beats);
@@ -1049,7 +1090,7 @@ export function runHegemonyCheckpoint(
     const pt3Events = applyActiveGalacticEventsForPhase(
       placedWithheld.state,
       ["pt3_insurgent", "player_turn", "movement"],
-      eventChoiceOptions,
+      resolveStageEventOptions("pt3_insurgent", eventChoiceOptions),
     );
     return finalizeImmediateVictoryIfTriggered(pt3Events.state, [
       ...beats,
@@ -1100,9 +1141,10 @@ export function advanceGalacticSubPhase(
   nextSubPhase: string,
   options?: GalacticEventChoiceOptions,
 ): GalacticStepResult {
+  const canonicalNextSubPhase = normalizeGalacticTargetPhase(nextSubPhase);
   const phaseChanged = nextSubPhase !== state.subPhase;
   const leavingMissionWindow =
-    phaseChanged && nextSubPhase !== "missions" && nextSubPhase !== "mission";
+    phaseChanged && canonicalNextSubPhase !== "missions";
   const transitioned: GalacticState = {
     ...state,
     subPhase: nextSubPhase,
@@ -1136,6 +1178,7 @@ export function advanceGalacticSubPhase(
       stage: state.stage,
       from: state.subPhase,
       to: nextSubPhase,
+      canonicalTo: canonicalNextSubPhase,
     },
   });
   nextState = beatRes.state;
@@ -1144,18 +1187,18 @@ export function advanceGalacticSubPhase(
     nextState.stage === "pt2_hegemony" ||
     nextState.stage === "pt3_insurgent" ||
     nextState.stage === "pt4_hegemony";
-  const isMovementSubPhase =
-    nextSubPhase === "movement" ||
-    nextSubPhase === "movement_start" ||
-    nextSubPhase === "interplanetary_move" ||
-    nextSubPhase === "military_movement";
+  const isMovementSubPhase = canonicalNextSubPhase === "movement";
   const placedWithheld =
     isPlayerTurnStage && isMovementSubPhase
       ? placeGalacticWithheldUnits(nextState, nextState.activeRole)
       : { state: nextState, beats: [] };
   const phaseEvents =
     nextSubPhase.length > 0
-      ? applyActiveGalacticEventsForPhase(placedWithheld.state, nextSubPhase, options)
+      ? applyActiveGalacticEventsForPhase(
+          placedWithheld.state,
+          [nextSubPhase, canonicalNextSubPhase],
+          options,
+        )
       : { state: placedWithheld.state, beats: [] };
   return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [
     beatRes.beat,

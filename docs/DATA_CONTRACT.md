@@ -70,6 +70,15 @@ Campaign repositories invoke pinned `starcell-engine` CLIs directly in CI:
 - `scripts/sanitize-svg.ts --target <dir>` — Structural XML/CSS SVG sanitizer (`url(#id)` allowed; scripts, handlers, external URLs, `<foreignObject>`, `data:`, `<image>`, `<font>`, `<animate>`, `<!DOCTYPE>` rejected).
 - `scripts/check-provenance.ts --target <dir> [--check-orphans]` — 1:1 bijection between `assets/**` (excluding `SOURCES.md`, `README.md`, `.gitkeep`, explicitly including `assets/ui/theme-tokens.json`) and `assets/SOURCES.md` + SPDX allowlist (`Original (MIT)`, `MIT`, `CC0-1.0`, `CC-BY-4.0`).
 - `scripts/check-deck-balance.ts --target <dir>` — Action Deck and Galactic Event Deck integrity, letter distribution, and duplicate ID verification.
+- `scripts/smoke-tiers.ts --campaign <dir> --scenario <id> --seeds <N>` — Generic deterministic Tier 1/2/3 campaign smoke runner verifying zero faults, loops, or invariant violations and 100% replay parity.
+
+## Declarative Condition & Effect DSL Extensions (Schema 0.2.0)
+
+In addition to the baseline condition and effect primitives in `schemas/effects.schema.json`, Schema `0.2.0` adds the following declarative mission/event primitives:
+
+- **Condition `enemy_prisoner_present`:** `{ kind: "enemy_prisoner_present", scope: "environ" | "planet" }` — Evaluates to `true` when at least one enemy-role operative with `lane: "prisoner"` occupies the resolved `environId` (`scope: "environ"`) or `planetId` (`scope: "planet"`). Returns `false` if the required scope ID is unresolved.
+- **Effect `summon_sovereign`:** `{ kind: "summon_sovereign" }` (no additional properties) — Resolves the target planet's `sovereignId`, requires the sovereign to be unactivated, alignment-eligible for the acting role, and the regional controlled/rebellious planet count to meet `activationThreshold`. Shifts planet loyalty 1 space toward the acting role without triggering rebellion, and persists one-time activation state (`activatedSovereignIds` / `sovereign.activated`).
+- **Effect `adjust_resource`:** `{ kind: "adjust_resource", target: "actor" | "opponent" | "insurgent" | "hegemony", currency: "force_points" | "resources", delta: integer }` — Adjusts the target role's balance clamped to `[0, resourceCap]` (defaults: Hegemony `99`, Insurgent `199`). Insurgent adjustments emit role-private visibility (`"insurgent"`) under `hqMode: "relocatable_extension"`. **Tier currency contract:** The shared/Province effect interpreter tracks `force_points` and `resources` independently; Tier 3 Galactic execution supports `currency: "resources"` only and rejects `currency: "force_points"` on the Galactic treasury.
 
 ## Versioning
 

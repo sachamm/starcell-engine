@@ -9,7 +9,7 @@ import type { Role, ScenarioId } from "../core/ids.js";
 import type { ReplayHeader } from "../core/replay-types.js";
 import { RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "../core/rng.js";
 import type { GameState } from "../core/state.js";
-import { compileRuleset, sha256HexPure } from "./compile.js";
+import { compileRuleset, RulesCompilationError, sha256HexPure } from "./compile.js";
 import { composeRulesKernel, RulesCompositionError } from "./compose.js";
 import type { ProfileProviders, RulesKernel } from "./contracts.js";
 import { createIntentKernel } from "./legal/index.js";
@@ -41,7 +41,14 @@ export function createStarSystemKernel(
   campaign: CampaignPack,
   rulesetConfig?: RulesetConfig,
 ): RulesKernel {
-  const ruleset = compileRuleset(rulesetConfig ?? DEFAULT_STAR_SYSTEM_RULESET_CONFIG);
+  const effectiveConfig = rulesetConfig ?? DEFAULT_STAR_SYSTEM_RULESET_CONFIG;
+  if (effectiveConfig.tier !== "star_system") {
+    throw new RulesCompilationError(
+      "UNSUPPORTED_TIER",
+      `createStarSystemKernel only supports tier "star_system" (received "${effectiveConfig.tier}").`,
+    );
+  }
+  const ruleset = compileRuleset(effectiveConfig);
   const kernel = composeRulesKernel(
     [ws3aDomainModule, ws3bDomainModule],
     { ruleset, campaign },
@@ -143,6 +150,12 @@ export function createStarSystemSession(
 ): StarSystemSession {
   const scenario = findScenarioDef(campaign, scenarioId);
   const effectiveRuleset = options.rulesetConfig ?? scenario.ruleset;
+  if (effectiveRuleset.tier !== "star_system") {
+    throw new RulesCompilationError(
+      "UNSUPPORTED_TIER",
+      `createStarSystemSession only supports tier "star_system" (received "${effectiveRuleset.tier}").`,
+    );
+  }
   const kernel = createStarSystemKernel(campaign, effectiveRuleset);
   const catalog = buildPublicCatalog(campaign, scenarioId, kernel.context.ruleset.config);
   const normalizedSeed = normalizeSessionSeed(seed);

@@ -34,6 +34,14 @@ const HEGEMONY_DEFAULT_KINDS = new Set<DecisionKind>([
   "camp.sweep",
   "turn.replaceTransport",
   "event.chooseForce",
+  "hq.sweep",
+  "galactic.setupArrangeAssignments",
+  "galactic.declareTaxation",
+  "galactic.payUpkeep",
+  "galactic.revealAssignment",
+  "galactic.reconstructAssignments",
+  "galactic.emergencyMove",
+  "galactic.questionPrisoner",
 ]);
 
 export function createSyntheticPublicCatalog(): PublicCatalog {

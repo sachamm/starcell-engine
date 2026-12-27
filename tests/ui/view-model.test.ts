@@ -52,10 +52,11 @@ import {
 } from "../../engine/ui/view-model/index.js";
 import { createSyntheticPublicCatalog, DECISION_FIXTURES } from "../fixtures/observed/index.js";
 
-test("DECISION_PRESENTATION exhaustively covers all 39 DecisionKinds without hotseat fields", () => {
-  assert.equal(ALL_DECISION_KINDS.length, 39);
+test("DECISION_PRESENTATION exhaustively covers all 84 DecisionKinds without hotseat fields", () => {
+  assert.equal(ALL_DECISION_KINDS.length, 84);
   const keys = Object.keys(DECISION_PRESENTATION);
-  assert.equal(keys.length, 39);
+  assert.equal(keys.length, 84);
+  assert.equal(Object.keys(DECISION_COPY).length, 84);
 
   for (const kind of ALL_DECISION_KINDS) {
     const pres = DECISION_PRESENTATION[kind];

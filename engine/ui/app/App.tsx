@@ -162,6 +162,7 @@ export function App({ clientFactory }: AppProps) {
   const [initError, setInitError] = useState<string | null>(null);
   const [initAttempt, setInitAttempt] = useState<number>(0);
   const [submitSeq, setSubmitSeq] = useState<number>(0);
+  const [lastSubmittedKind, setLastSubmittedKind] = useState<string>("");
 
   const [viewMode, setViewMode] = useState<"map" | "list">("map");
   const [rightTab, setRightTab] = useState<RightPanelTab>("inspect");
@@ -725,6 +726,7 @@ export function App({ clientFactory }: AppProps) {
         aria-atomic="true"
         data-testid="aria-live-region"
         data-submit-seq={String(submitSeq)}
+        data-last-submitted-kind={lastSubmittedKind}
       >
         {statusMessage}
       </div>

@@ -1,0 +1,81 @@
+{
+  "factions": [
+    {
+      "role": "insurgent",
+      "name": "Synthetic Insurgent Front",
+      "pdbRepairParity": "odd",
+      "resourceCap": 199,
+      "unitPoolLimits": {
+        "unit_ins_garrison_urban": 12,
+        "unit_ins_garrison_wild": 12,
+        "unit_ins_garrison_liquid": 8,
+        "unit_ins_garrison_subterranean": 8,
+        "unit_ins_garrison_fire": 8,
+        "unit_ins_garrison_air": 8,
+        "unit_ins_mobile_urban": 8,
+        "unit_ins_mobile_wild": 8,
+        "unit_ins_raider": 6,
+        "unit_ins_vanguard": 4
+      },
+      "loyaltyLabels": {
+        "0": "Neutral",
+        "1": "Loyal",
+        "2": "Patriotic",
+        "-2": "Unrest",
+        "-1": "Dissent"
+      },
+      "rebellionSpawnCostTables": {
+        "standard": {
+          "hegemony_controlled": 1,
+          "rebellion_stopped": 0
+        },
+        "popular_surge": {
+          "hegemony_controlled_surged_environ": 2,
+          "hegemony_controlled_other_environ": 1,
+          "rebellion_stopped": 1
+        }
+      },
+      "theme": {
+        "primaryHex": "#F0A43A",
+        "accentHex": "#FFD08A"
+      },
+      "aiPersonalityPresets": [
+        "shadow_cell",
+        "mass_uprising",
+        "strike_vanguard"
+      ]
+    },
+    {
+      "role": "hegemony",
+      "name": "Synthetic Hegemony Directorate",
+      "pdbRepairParity": "even",
+      "resourceCap": 99,
+      "unitPoolLimits": {
+        "unit_heg_militia": 28,
+        "unit_heg_patrol": 16,
+        "unit_heg_line": 14,
+        "unit_heg_elite": 6,
+        "unit_heg_ambush": 6,
+        "unit_heg_corvette": 10,
+        "unit_heg_cruiser": 6,
+        "unit_heg_dreadnought": 2
+      },
+      "loyaltyLabels": {
+        "0": "Neutral",
+        "1": "Loyal",
+        "2": "Patriotic",
+        "-2": "Unrest",
+        "-1": "Dissent"
+      },
+      "theme": {
+        "primaryHex": "#74B4FF",
+        "accentHex": "#B8DAFF"
+      },
+      "aiPersonalityPresets": [
+        "iron_garrison",
+        "hunter_killer",
+        "political_technocrat"
+      ]
+    }
+  ]
+}

@@ -17,40 +17,8 @@ import type {
 } from "../../core/ids.js";
 import type { HqState } from "../hq/types.js";
 
-/**
- * Exact 27 Tier 2 / Milestone 2A DecisionKinds (RULES_SPEC_T2 §5.2 & REQUIREMENTS_INVENTORY.json).
- */
-export const TIER2_DECISION_KINDS = Object.freeze([
-  "province.purchaseUnits",
-  "province.upgradePdb",
-  "province.deployReinforcements",
-  "space.move",
-  "space.hyperjump",
-  "space.recoverDrift",
-  "space.interceptEntryExit",
-  "space.interceptStationary",
-  "space.declareBattle",
-  "space.nameLeader",
-  "space.combatPosture",
-  "space.allocateLosses",
-  "space.fleetDetachAttack",
-  "space.rakeFire",
-  "space.reorganizeOrbit",
-  "space.loadTransport",
-  "space.unloadTransport",
-  "space.transferCharacters",
-  "landing.surfaceMove",
-  "landing.blockadeSelect",
-  "landing.determinedAssault",
-  "province.repairPossession",
-  "province.summonSovereign",
-  "province.orbitalRescue",
-  "hq.setupSelect",
-  "hq.initiateRelocation",
-  "hq.sweep",
-] as const);
-
-export type Tier2DecisionKind = (typeof TIER2_DECISION_KINDS)[number];
+import { TIER2_DECISION_KINDS, type Tier2DecisionKind } from "../../core/decisions.js";
+export { TIER2_DECISION_KINDS, type Tier2DecisionKind };
 
 export type ProvinceTurnSlot = 1 | 2;
 

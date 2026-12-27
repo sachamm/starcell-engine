@@ -1,0 +1,537 @@
+{
+  "characters": [
+    {
+      "id": "chr_ins_01",
+      "name": "Insurgent Operative 01",
+      "role": "insurgent",
+      "characterClass": "commander",
+      "combat": 5,
+      "endurance": 4,
+      "intelligence": 3,
+      "leadership": 4,
+      "groundLeadership": 3,
+      "spaceLeadership": 3,
+      "diplomacy": 2,
+      "navigation": 3,
+      "evasion": 2,
+      "signatureTransportId": "tr_ins_01",
+      "homePlanetIds": [
+        "pln_02"
+      ],
+      "royalAffiliationIds": [
+        "sov_01"
+      ],
+      "tags": [
+        "commander"
+      ]
+    },
+    {
+      "id": "chr_ins_02",
+      "name": "Insurgent Operative 02",
+      "role": "insurgent",
+      "characterClass": "operative",
+      "combat": 2,
+      "endurance": 3,
+      "intelligence": 4,
+      "leadership": 1,
+      "diplomacy": 4,
+      "navigation": 1,
+      "evasion": 2,
+      "homePlanetIds": [
+        "pln_04"
+      ],
+      "royalAffiliationIds": [
+        "sov_01"
+      ],
+      "tags": [
+        "diplomat"
+      ]
+    },
+    {
+      "id": "chr_ins_03",
+      "name": "Insurgent Operative 03",
+      "role": "insurgent",
+      "characterClass": "operative",
+      "combat": 3,
+      "endurance": 4,
+      "intelligence": 4,
+      "leadership": 1,
+      "diplomacy": 2,
+      "navigation": 2,
+      "evasion": 2,
+      "homePlanetIds": [
+        "pln_13"
+      ],
+      "tags": [
+        "medic"
+      ],
+      "traits": [
+        {
+          "id": "trait_field_care",
+          "label": "Field Trauma Care",
+          "boostable": false,
+          "trigger": "turn_start",
+          "effects": [
+            {
+              "kind": "heal_operatives",
+              "scope": "same_stack",
+              "amount": "all"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "chr_ins_04",
+      "name": "Insurgent Operative 04",
+      "role": "insurgent",
+      "characterClass": "operative",
+      "combat": 4,
+      "endurance": 3,
+      "intelligence": 4,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 3,
+      "evasion": 3,
+      "signatureTransportId": "tr_ins_02",
+      "homePlanetIds": [
+        "pln_15"
+      ],
+      "royalAffiliationIds": [
+        "sov_02"
+      ],
+      "tags": [
+        "scout"
+      ],
+      "traits": [
+        {
+          "id": "trait_evasive_cover",
+          "label": "Evasive Cover",
+          "boostable": true,
+          "trigger": "on_search_attempt",
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "hiding",
+              "delta": 1,
+              "appliesTo": "owner",
+              "duration": "phase"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "chr_ins_05",
+      "name": "Insurgent Operative 05",
+      "role": "insurgent",
+      "characterClass": "commander",
+      "combat": 6,
+      "endurance": 5,
+      "intelligence": 2,
+      "leadership": 3,
+      "groundLeadership": 3,
+      "spaceLeadership": 1,
+      "diplomacy": 0,
+      "navigation": 2,
+      "evasion": 1,
+      "homePlanetIds": [
+        "pln_24"
+      ],
+      "royalAffiliationIds": [
+        "sov_03"
+      ],
+      "tags": [
+        "vanguard"
+      ],
+      "traits": [
+        {
+          "id": "trait_tactical_link",
+          "label": "Tactical Link",
+          "boostable": false,
+          "trigger": "on_character_combat",
+          "when": {
+            "kind": "co_located_with",
+            "operativeId": "chr_ins_01"
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "combat",
+              "delta": 1,
+              "appliesTo": "owner",
+              "duration": "combat"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "chr_ins_06",
+      "name": "Insurgent Operative 06",
+      "role": "insurgent",
+      "characterClass": "operative",
+      "combat": 3,
+      "endurance": 3,
+      "intelligence": 3,
+      "leadership": 2,
+      "diplomacy": 3,
+      "navigation": 2,
+      "evasion": 2,
+      "homePlanetIds": [
+        "pln_26"
+      ],
+      "tags": [
+        "agitator"
+      ]
+    },
+    {
+      "id": "chr_ins_07",
+      "name": "Insurgent Operative 07",
+      "role": "insurgent",
+      "characterClass": "operative",
+      "combat": 4,
+      "endurance": 4,
+      "intelligence": 3,
+      "leadership": 2,
+      "diplomacy": 2,
+      "navigation": 3,
+      "evasion": 2,
+      "homePlanetIds": [
+        "pln_35"
+      ],
+      "royalAffiliationIds": [
+        "sov_04"
+      ],
+      "tags": [
+        "saboteur"
+      ]
+    },
+    {
+      "id": "chr_ins_08",
+      "name": "Insurgent Reserve 08",
+      "role": "insurgent",
+      "characterClass": "operative",
+      "combat": 3,
+      "endurance": 4,
+      "intelligence": 3,
+      "leadership": 2,
+      "diplomacy": 3,
+      "navigation": 2,
+      "evasion": 2,
+      "startsInReserve": true,
+      "homePlanetIds": [
+        "pln_37"
+      ],
+      "tags": [
+        "reserve",
+        "diplomat"
+      ]
+    },
+    {
+      "id": "chr_ins_09",
+      "name": "Insurgent Reserve 09",
+      "role": "insurgent",
+      "characterClass": "commander",
+      "combat": 5,
+      "endurance": 4,
+      "intelligence": 2,
+      "leadership": 3,
+      "groundLeadership": 2,
+      "spaceLeadership": 2,
+      "diplomacy": 1,
+      "navigation": 3,
+      "evasion": 1,
+      "startsInReserve": true,
+      "homePlanetIds": [
+        "pln_05"
+      ],
+      "tags": [
+        "reserve",
+        "commander"
+      ]
+    },
+    {
+      "id": "chr_heg_01",
+      "name": "Hegemony Marshal 01",
+      "role": "hegemony",
+      "characterClass": "commander",
+      "combat": 5,
+      "endurance": 5,
+      "intelligence": 3,
+      "leadership": 4,
+      "groundLeadership": 3,
+      "spaceLeadership": 3,
+      "diplomacy": 2,
+      "navigation": 3,
+      "evasion": 1,
+      "eliteOfficer": true,
+      "signatureTransportId": "tr_heg_01",
+      "homePlanetIds": [
+        "pln_01"
+      ],
+      "royalAffiliationIds": [
+        "sov_01"
+      ],
+      "tags": [
+        "officer"
+      ]
+    },
+    {
+      "id": "chr_heg_02",
+      "name": "Hegemony Prefect 02",
+      "role": "hegemony",
+      "characterClass": "commander",
+      "combat": 4,
+      "endurance": 4,
+      "intelligence": 4,
+      "leadership": 3,
+      "groundLeadership": 2,
+      "spaceLeadership": 2,
+      "diplomacy": 3,
+      "navigation": 2,
+      "evasion": 1,
+      "eliteOfficer": true,
+      "homePlanetIds": [
+        "pln_12"
+      ],
+      "royalAffiliationIds": [
+        "sov_02"
+      ],
+      "tags": [
+        "officer"
+      ]
+    },
+    {
+      "id": "chr_heg_03",
+      "name": "Hegemony Inquisitor 03",
+      "role": "hegemony",
+      "characterClass": "operative",
+      "combat": 5,
+      "endurance": 4,
+      "intelligence": 4,
+      "leadership": 2,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 2,
+      "homePlanetIds": [
+        "pln_01"
+      ],
+      "tags": [
+        "agent"
+      ]
+    },
+    {
+      "id": "chr_heg_04",
+      "name": "Hegemony Warden 04",
+      "role": "hegemony",
+      "characterClass": "operative",
+      "combat": 4,
+      "endurance": 4,
+      "intelligence": 3,
+      "leadership": 2,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 1,
+      "homePlanetIds": [
+        "pln_23"
+      ],
+      "royalAffiliationIds": [
+        "sov_03"
+      ],
+      "tags": [
+        "warden"
+      ]
+    },
+    {
+      "id": "chr_heg_05",
+      "name": "Hegemony Admiral 05",
+      "role": "hegemony",
+      "characterClass": "commander",
+      "combat": 4,
+      "endurance": 4,
+      "intelligence": 3,
+      "leadership": 4,
+      "groundLeadership": 1,
+      "spaceLeadership": 4,
+      "diplomacy": 2,
+      "navigation": 3,
+      "evasion": 1,
+      "eliteOfficer": true,
+      "signatureTransportId": "tr_heg_02",
+      "homePlanetIds": [
+        "pln_34"
+      ],
+      "royalAffiliationIds": [
+        "sov_04"
+      ],
+      "tags": [
+        "officer"
+      ]
+    },
+    {
+      "id": "chr_heg_06",
+      "name": "Hegemony Envoy 06",
+      "role": "hegemony",
+      "characterClass": "operative",
+      "combat": 2,
+      "endurance": 3,
+      "intelligence": 3,
+      "leadership": 1,
+      "diplomacy": 4,
+      "navigation": 2,
+      "evasion": 1,
+      "homePlanetIds": [
+        "pln_03"
+      ],
+      "tags": [
+        "diplomat"
+      ]
+    },
+    {
+      "id": "chr_heg_07",
+      "name": "Hegemony Tracker 07",
+      "role": "hegemony",
+      "characterClass": "operative",
+      "combat": 4,
+      "endurance": 3,
+      "intelligence": 4,
+      "leadership": 2,
+      "diplomacy": 1,
+      "navigation": 3,
+      "evasion": 2,
+      "homePlanetIds": [
+        "pln_14"
+      ],
+      "tags": [
+        "agent"
+      ]
+    },
+    {
+      "id": "chr_heg_08",
+      "name": "Hegemony Reserve 08",
+      "role": "hegemony",
+      "characterClass": "operative",
+      "combat": 4,
+      "endurance": 4,
+      "intelligence": 3,
+      "leadership": 2,
+      "diplomacy": 2,
+      "navigation": 2,
+      "evasion": 1,
+      "startsInReserve": true,
+      "homePlanetIds": [
+        "pln_25"
+      ],
+      "tags": [
+        "reserve",
+        "warden"
+      ]
+    },
+    {
+      "id": "chr_heg_09",
+      "name": "Hegemony Reserve 09",
+      "role": "hegemony",
+      "characterClass": "commander",
+      "combat": 5,
+      "endurance": 4,
+      "intelligence": 3,
+      "leadership": 3,
+      "groundLeadership": 3,
+      "spaceLeadership": 2,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 1,
+      "startsInReserve": true,
+      "homePlanetIds": [
+        "pln_36"
+      ],
+      "tags": [
+        "reserve",
+        "officer"
+      ]
+    }
+  ],
+  "sovereigns": [
+    {
+      "id": "sov_01",
+      "name": "Provincial Sovereign 01",
+      "provinceId": "prov_north",
+      "homePlanetId": "pln_01",
+      "combat": 2,
+      "endurance": 3,
+      "diplomacy": 3,
+      "sovereignConfig": {
+        "activationThreshold": 2,
+        "alignmentEligibility": [
+          "insurgent",
+          "hegemony"
+        ],
+        "localRecruitmentBonus": 1,
+        "immobile": true,
+        "provinceId": "prov_north",
+        "homePlanetId": "pln_01"
+      }
+    },
+    {
+      "id": "sov_02",
+      "name": "Provincial Sovereign 02",
+      "provinceId": "prov_east",
+      "homePlanetId": "pln_12",
+      "combat": 2,
+      "endurance": 3,
+      "diplomacy": 3,
+      "sovereignConfig": {
+        "activationThreshold": 2,
+        "alignmentEligibility": [
+          "insurgent",
+          "hegemony"
+        ],
+        "localRecruitmentBonus": 1,
+        "immobile": true,
+        "provinceId": "prov_east",
+        "homePlanetId": "pln_12"
+      }
+    },
+    {
+      "id": "sov_03",
+      "name": "Provincial Sovereign 03",
+      "provinceId": "prov_south",
+      "homePlanetId": "pln_23",
+      "combat": 2,
+      "endurance": 3,
+      "diplomacy": 3,
+      "sovereignConfig": {
+        "activationThreshold": 2,
+        "alignmentEligibility": [
+          "insurgent",
+          "hegemony"
+        ],
+        "localRecruitmentBonus": 1,
+        "immobile": true,
+        "provinceId": "prov_south",
+        "homePlanetId": "pln_23"
+      }
+    },
+    {
+      "id": "sov_04",
+      "name": "Provincial Sovereign 04",
+      "provinceId": "prov_west",
+      "homePlanetId": "pln_34",
+      "combat": 2,
+      "endurance": 3,
+      "diplomacy": 3,
+      "sovereignConfig": {
+        "activationThreshold": 2,
+        "alignmentEligibility": [
+          "insurgent",
+          "hegemony"
+        ],
+        "localRecruitmentBonus": 1,
+        "immobile": true,
+        "provinceId": "prov_west",
+        "homePlanetId": "pln_34"
+      }
+    }
+  ]
+}

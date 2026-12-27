@@ -140,6 +140,53 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "rebellion.purchase": new Set(["environId", "planetId", "availableFp", "remainingPlacementEnvironIds"]),
   "rebellion.attack": new Set(["planetId", "eligibleCombatEnvironIds", "environId"]),
   "turn.replaceTransport": new Set(["eligibleOperativeIds", "planetId", "environId"]),
+  // Tier 2 Province & Relocatable Hidden HQ
+  "province.purchaseUnits": new Set(["role", "availableFp", "turn"]),
+  "province.upgradePdb": new Set(["role", "planetId", "eligiblePdbPlanetIds", "availableFp"]),
+  "province.deployReinforcements": new Set(["role", "planetId", "environId", "queuedReinforcementCount"]),
+  "space.move": new Set(["planetId", "systemId", "eligibleUnitIds"]),
+  "space.hyperjump": new Set(["systemId", "planetId", "eligibleUnitIds"]),
+  "space.recoverDrift": new Set(["systemId", "planetId", "eligibleUnitIds"]),
+  "space.interceptEntryExit": new Set(["planetId", "eligibleUnitIds"]),
+  "space.interceptStationary": new Set(["planetId", "eligibleUnitIds"]),
+  "space.declareBattle": new Set(["planetId", "eligibleUnitIds"]),
+  "space.nameLeader": new Set(["planetId", "battleId", "eligibleOperativeIds"]),
+  "space.combatPosture": new Set(["planetId", "battleId", "round"]),
+  "space.allocateLosses": new Set(["planetId", "battleId", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
+  "space.fleetDetachAttack": new Set(["planetId", "transportId", "eligibleUnitIds"]),
+  "space.rakeFire": new Set(["planetId", "eligibleUnitIds"]),
+  "space.reorganizeOrbit": new Set(["planetId", "systemId"]),
+  "space.loadTransport": new Set(["planetId", "eligibleUnitIds"]),
+  "space.unloadTransport": new Set(["planetId", "eligibleUnitIds"]),
+  "space.transferCharacters": new Set(["planetId", "eligibleOperativeIds", "eligibleUnitIds"]),
+  "landing.surfaceMove": new Set(["planetId", "environId", "eligibleUnitIds"]),
+  "landing.blockadeSelect": new Set(["planetId", "environId", "eligibleUnitIds"]),
+  "landing.determinedAssault": new Set(["planetId", "environId", "eligibleUnitIds"]),
+  "province.repairPossession": new Set(["environId", "planetId", "eligibleOperativeIds", "possessionIds"]),
+  "province.summonSovereign": new Set(["planetId", "environId", "eligibleOperativeIds"]),
+  "province.orbitalRescue": new Set(["planetId", "transportId", "pilotId", "eligibleOperativeIds"]),
+  "hq.setupSelect": new Set(["eligibleEnvironIds"]),
+  "hq.initiateRelocation": new Set(["eligibleEnvironIds", "turn"]),
+  "hq.sweep": new Set(["environId", "planetId", "eligibleEnvironIds", "searcherIds"]),
+  // Tier 3 Galactic
+  "galactic.setupPlaceSecrets": new Set(["setupStage"]),
+  "galactic.setupArrangeAssignments": new Set(["setupStage", "cardCount"]),
+  "galactic.setupDeploy": new Set(["setupStage", "role"]),
+  "galactic.declareTaxation": new Set(["turn", "provinceId"]),
+  "galactic.payUpkeep": new Set(["turn", "resources"]),
+  "galactic.purchaseUnits": new Set(["turn", "role", "resources"]),
+  "galactic.adjustPdbPosture": new Set(["turn", "role", "eligiblePdbPlanetIds"]),
+  "galactic.revealAssignment": new Set(["turn", "exhausted", "willLiftRestrictions"]),
+  "galactic.reconstructAssignments": new Set(["turn", "exhausted", "willLiftRestrictions"]),
+  "galactic.emergencyMove": new Set(["turn", "provinceId", "eligibleUnitIds"]),
+  "galactic.revealSecret": new Set(["planetId", "environId"]),
+  "galactic.archiveRemoveTrap": new Set(["planetId"]),
+  "galactic.declareAtrocity": new Set(["planetId", "environId", "turn"]),
+  "galactic.questionPrisoner": new Set(["interrogatorId", "prisonerId", "mode"]),
+  "galactic.chooseIntelReward": new Set(["role"]),
+  "galactic.orbitalStrike": new Set(["operativeId", "targetPlanetId", "targetEnvironId"]),
+  "galactic.resourceTheft": new Set(["operativeId", "targetPlanetId"]),
+  "galactic.specialQuest": new Set(["questId", "operativeId", "targetPlanetId"]),
 };
 
 const ALLOWED_OPTION_ITEM_KEYS = new Set([
@@ -169,6 +216,8 @@ const NUMBER_PROMPT_KEYS = new Set([
   "accumulatedLetters",
   "maxLetters",
   "availableFp",
+  "cardCount",
+  "resources",
 ]);
 
 const BOOLEAN_PROMPT_KEYS = new Set([
@@ -180,6 +229,8 @@ const BOOLEAN_PROMPT_KEYS = new Set([
   "reservePoolNonEmpty",
   "possessionDeckNonEmpty",
   "activeOperativesLteStartingCount",
+  "exhausted",
+  "willLiftRestrictions",
 ]);
 
 const STRING_ARRAY_PROMPT_KEYS = new Set([

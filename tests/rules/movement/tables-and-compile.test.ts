@@ -30,9 +30,23 @@ test("compileRuleset produces deterministic fingerprint and rejects unsupported 
   assert.equal(r1.fingerprint.length, 64);
   assert.equal(r1.capabilities.spaceMovement, false);
 
+  const provinceCompiled = compileRuleset({
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    tier: "province",
+    hqMode: "relocatable_extension",
+  });
+  assert.equal(provinceCompiled.capabilities.spaceMovement, true);
+  assert.equal(provinceCompiled.capabilities.secretBaseRelocation, true);
+  assert.equal(provinceCompiled.hqMode, "relocatable_extension");
+
+  const galacticCompiled = compileRuleset({
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    tier: "galactic",
+  });
+  assert.equal(galacticCompiled.capabilities.galacticAtrocity, true);
+  assert.equal(galacticCompiled.hqMode, "fixed_baseline");
+
   const unsupportedCases: { readonly name: string; readonly cfg: RulesetConfig }[] = [
-    { name: "province", cfg: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "province" } },
-    { name: "galactic", cfg: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic" } },
     {
       name: "dice_table",
       cfg: {

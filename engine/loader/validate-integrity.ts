@@ -132,6 +132,14 @@ function walkEffects(
         }
         break;
       }
+      case "adjust_resource": {
+        if (!Number.isInteger(effect.delta)) {
+          errors.push(`${effPath}: adjust_resource delta must be an integer.`);
+        }
+        break;
+      }
+      case "summon_sovereign":
+        break;
       default:
         break;
     }

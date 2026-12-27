@@ -15,7 +15,7 @@ import {
 } from "../engine/ai/index.js";
 import type { CampaignPack } from "../engine/core/campaign.js";
 import type { SeatClient } from "../engine/core/client.js";
-import { ALL_DECISION_KINDS, type DecisionKind } from "../engine/core/decisions.js";
+import { TIER1_DECISION_KINDS, type DecisionKind } from "../engine/core/decisions.js";
 import type {
   LossAllocationFrame,
   MilitaryCombatFrame,
@@ -111,7 +111,7 @@ export interface SoakCoverageReport {
 }
 
 export const MAX_SOAK_SHARDS = 1024;
-const VALID_DECISION_KINDS = new Set<string>(ALL_DECISION_KINDS);
+const VALID_DECISION_KINDS = new Set<string>(TIER1_DECISION_KINDS);
 
 function parseStrictInt(raw: string, flagName: string, min: number, max?: number): number {
   if (!/^(?:0|[1-9][0-9]*)$/.test(raw)) {
@@ -280,7 +280,7 @@ export function runFixtureSoak(options: SoakCliOptions): SoakCoverageReport {
           ? new StarSystemHeuristicAgent({ role: "hegemony", seed: `${gameSeed}:heg` })
           : new RandomLegalAgent({ role: "hegemony", policy: "uniform", seed: `${gameSeed}:heg` });
 
-      const kind = ALL_DECISION_KINDS[(options.shard * options.games + g) % ALL_DECISION_KINDS.length]!;
+      const kind = TIER1_DECISION_KINDS[(options.shard * options.games + g) % TIER1_DECISION_KINDS.length]!;
       const fixture = DECISION_FIXTURES[kind];
       const agent = fixture.role === "insurgent" ? insAgent : hegAgent;
       const legal: LegalActionSet = {
@@ -317,7 +317,7 @@ export function runFixtureSoak(options: SoakCliOptions): SoakCoverageReport {
     matchupCounts: {},
     seedPrefix: options.seed,
     decisionKindsCovered: seenDecisionKinds.size,
-    decisionKindsTotal: ALL_DECISION_KINDS.length,
+    decisionKindsTotal: TIER1_DECISION_KINDS.length,
     fullGameDecisionKinds: [],
     syntheticDecisionKinds: [...seenDecisionKinds].sort(),
     eventsCovered: [],
@@ -1555,7 +1555,7 @@ export async function runLiveSoak(
     matchupCounts,
     seedPrefix: options.seed,
     decisionKindsCovered: seenDecisionKinds.size,
-    decisionKindsTotal: ALL_DECISION_KINDS.length,
+    decisionKindsTotal: TIER1_DECISION_KINDS.length,
     fullGameDecisionKinds: [...seenDecisionKinds].sort(),
     eventsCovered: [...eventsCovered].sort(),
     abortProfilesCovered: [...abortProfilesCovered].sort(),
@@ -1694,10 +1694,10 @@ export function validateSoakShardReport(
   }
   if (
     r["decisionKindsTotal"] !== undefined &&
-    r["decisionKindsTotal"] !== ALL_DECISION_KINDS.length
+    r["decisionKindsTotal"] !== TIER1_DECISION_KINDS.length
   ) {
     errors.push(
-      `${sourceLabel}: decisionKindsTotal (${String(r["decisionKindsTotal"])}) must equal ${ALL_DECISION_KINDS.length}.`,
+      `${sourceLabel}: decisionKindsTotal (${String(r["decisionKindsTotal"])}) must equal ${TIER1_DECISION_KINDS.length}.`,
     );
   }
   if (r["withheldUnitsExercised"] !== null && typeof r["withheldUnitsExercised"] !== "boolean") {
@@ -1939,7 +1939,7 @@ export function aggregateSoakShardReports(
     scenarioCounts,
     matchupCounts,
     decisionKindsCovered: fullGameDecisionKinds.size,
-    decisionKindsTotal: ALL_DECISION_KINDS.length,
+    decisionKindsTotal: TIER1_DECISION_KINDS.length,
     fullGameDecisionKinds: [...fullGameDecisionKinds].sort(),
     eventsCovered: [...eventsCovered].sort(),
     abortProfilesCovered: [...abortProfilesCovered].sort(),
