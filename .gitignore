@@ -1,0 +1,25 @@
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Build & dist artifacts
+dist/
+build/
+out/
+coverage/
+
+# Dependencies (language-agnostic defaults until ADR 0002 picks stack)
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+target/
+
+# Local logs, saves, and scratch simulation outputs
+*.log
+.env
+.env.local
+tmp/

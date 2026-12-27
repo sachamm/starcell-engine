@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "0.1.0",
+  "id": "minimal-sandbox",
+  "name": "Minimal Sandbox Fixture",
+  "subtitle": "Lore-free 2-system test fixture for Starcell Engine verification",
+  "version": "0.1.0",
+  "engineVersion": "^0.1.0",
+  "license": "MIT",
+  "description": "Synthetic, generic test campaign used for engine determinism, schema validation, and headless AI smoke tests.",
+  "defaultPlayerRole": "insurgent",
+  "playableRoles": ["insurgent", "hegemony"],
+  "paths": {
+    "galaxy": "data/galaxy",
+    "factions": "data/factions",
+    "characters": "data/characters",
+    "missions": "data/missions",
+    "events": "data/events",
+    "units": "data/units",
+    "scenarios": "data/scenarios"
+  }
+}

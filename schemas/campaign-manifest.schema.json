@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/campaign-manifest.schema.json",
+  "title": "Starcell Campaign Manifest",
+  "description": "Root manifest describing a campaign pack loaded by Starcell Engine.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "id",
+    "name",
+    "version",
+    "engineVersion",
+    "license",
+    "defaultPlayerRole",
+    "playableRoles",
+    "paths"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "SemVer version of the Starcell campaign data contract."
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$",
+      "description": "Unique lowercase slug identifying this campaign pack."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "subtitle": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?$"
+    },
+    "engineVersion": {
+      "type": "string",
+      "description": "Compatible Starcell Engine SemVer range."
+    },
+    "license": {
+      "type": "string",
+      "description": "SPDX license identifier for this campaign pack (e.g., MIT)."
+    },
+    "description": {
+      "type": "string"
+    },
+    "defaultPlayerRole": {
+      "type": "string",
+      "enum": ["insurgent", "hegemony"]
+    },
+    "playableRoles": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": ["insurgent", "hegemony"]
+      }
+    },
+    "paths": {
+      "type": "object",
+      "required": [
+        "galaxy",
+        "factions",
+        "characters",
+        "missions",
+        "events",
+        "units",
+        "scenarios"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "galaxy": { "type": "string" },
+        "factions": { "type": "string" },
+        "characters": { "type": "string" },
+        "missions": { "type": "string" },
+        "events": { "type": "string" },
+        "units": { "type": "string" },
+        "scenarios": { "type": "string" },
+        "assets": { "type": "string" }
+      }
+    }
+  }
+}
