@@ -90,7 +90,13 @@ export function runScheduler(
 
     let stepOut: { readonly state: GameState; readonly step: StepResult };
 
-    if (stack.length === 0) {
+    if (
+      stack.length === 0 ||
+      (stack.length === 1 && stack[0]!.frameId.startsWith("phase_prompt_"))
+    ) {
+      if (stack.length === 1) {
+        currentState = { ...currentState, frameStack: [] };
+      }
       stepOut = kernel.phaseDriver.advance(currentState, services, pendingInput);
       pendingInput = undefined;
     } else {

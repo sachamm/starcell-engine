@@ -157,6 +157,7 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
         attackerLeaderId: null,
         defenderLeaderId: null,
         revealGrantIds: [],
+        frozenInputs: isRebellionCombat ? { isRebellionCombat: true } : null,
         rolledLosses: null,
       };
       return { state, step: { kind: "continue", frame: nextFrame } };
@@ -173,6 +174,7 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
         attackerLeaderId: null,
         defenderLeaderId: null,
         revealGrantIds: [],
+        frozenInputs: isRebellionCombat ? { isRebellionCombat: true } : null,
         rolledLosses: null,
       };
       return { state, step: { kind: "continue", frame: nextFrame } };

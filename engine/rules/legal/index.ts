@@ -67,6 +67,56 @@ function listAllEnvironOptions(view: ObservedState): DecisionOptionEntry[] {
   return entries;
 }
 
+function findUnitLossWeight(
+  view: ObservedState,
+  catalog: PublicCatalog,
+  unitId: string,
+  contextKind: string,
+): number {
+  if (contextKind === "stack_overflow") return 1;
+  for (const p of view.planets ?? []) {
+    for (const e of p.environs) {
+      for (const m of e.military) {
+        if (m.kind === "revealed_unit" && m.unitId === unitId) {
+          if (typeof m.environCombat === "number") return m.environCombat;
+          const tpl = catalog.units.find((t) => t.id === m.templateId);
+          if (tpl !== undefined) return tpl.environCombat;
+        }
+      }
+    }
+  }
+  return 1;
+}
+
+function enumerateLossSubsets(
+  eligibleUnitIds: readonly string[],
+  weights: ReadonlyMap<string, number>,
+  targetSum: number,
+  maxSubsets = 16,
+): readonly (readonly string[])[] {
+  if (targetSum <= 0) return [[]];
+  const results: (readonly string[])[] = [];
+  const chosen: string[] = [];
+
+  function dfs(index: number, currentSum: number): void {
+    if (results.length >= maxSubsets) return;
+    if (currentSum === targetSum) {
+      results.push([...chosen]);
+      return;
+    }
+    if (currentSum > targetSum || index >= eligibleUnitIds.length) return;
+    const id = eligibleUnitIds[index]!;
+    const w = weights.get(id) ?? 1;
+    chosen.push(id);
+    dfs(index + 1, currentSum + w);
+    chosen.pop();
+    dfs(index + 1, currentSum);
+  }
+
+  dfs(0, 0);
+  return results;
+}
+
 /**
  * Unified IntentKernel covering all 39 Star System DecisionKinds (v5 §5.3).
  * Zero hotseat constructs (`PublicState`, `PublicClient`, privacy curtains).
@@ -110,9 +160,11 @@ export function createIntentKernel(): IntentKernel {
           };
 
         case "combat.order": {
-          const envIds = Array.isArray(ctx["remainingEnvironIds"])
-            ? (ctx["remainingEnvironIds"] as readonly string[])
-            : listAllEnvironOptions(view).map((o) => o.id);
+          const envIds = Array.isArray(ctx["eligibleEnvironIds"])
+            ? (ctx["eligibleEnvironIds"] as readonly string[])
+            : Array.isArray(ctx["remainingEnvironIds"])
+              ? (ctx["remainingEnvironIds"] as readonly string[])
+              : listAllEnvironOptions(view).map((o) => o.id);
           return {
             mode: "enumerated",
             actions: envIds.map((environId) => ({
@@ -263,8 +315,11 @@ export function createIntentKernel(): IntentKernel {
 
         case "ops.move":
           return makeSimpleBuilder("ops.move", "select_move", [
-            { id: "end_movement", label: "End Movement", enabled: true },
-            ...listAllEnvironOptions(view),
+            { id: "end_movement", label: "End Movement", enabled: true, data: { done: true } },
+            ...listAllEnvironOptions(view).map((opt) => ({
+              ...opt,
+              data: { ...(opt.data ?? {}), destinationEnvironId: opt.id },
+            })),
           ]);
 
         case "ops.reorganize":
@@ -274,6 +329,37 @@ export function createIntentKernel(): IntentKernel {
         case "loss.allocateTransit":
         case "loss.allocate": {
           const ceiling = typeof ctx["lossCeiling"] === "number" ? ctx["lossCeiling"] : 0;
+          const maxFeasible =
+            typeof ctx["maxFeasibleRemoval"] === "number" ? ctx["maxFeasibleRemoval"] : 0;
+          const eligibleUnitIds = Array.isArray(ctx["eligibleUnitIds"])
+            ? (ctx["eligibleUnitIds"] as readonly string[])
+            : [];
+          const contextKind =
+            typeof ctx["context"] === "string"
+              ? ctx["context"]
+              : prompt.kind === "stack.overflow"
+                ? "stack_overflow"
+                : prompt.kind === "loss.allocateTransit"
+                  ? "defense_fire"
+                  : "military_combat";
+
+          if (eligibleUnitIds.length > 0 && maxFeasible > 0) {
+            const weights = new Map<string, number>();
+            for (const uid of eligibleUnitIds) {
+              weights.set(uid, findUnitLossWeight(view, catalog, uid, contextKind));
+            }
+            const subsets = enumerateLossSubsets(eligibleUnitIds, weights, maxFeasible);
+            if (subsets.length > 0) {
+              return {
+                mode: "enumerated",
+                actions: subsets.map((unitIds) => ({
+                  kind: prompt.kind,
+                  payload: { unitIds },
+                })),
+              };
+            }
+          }
+
           return makeSimpleBuilder(
             prompt.kind,
             "allocate_unit_losses",
@@ -289,22 +375,90 @@ export function createIntentKernel(): IntentKernel {
           );
         }
 
-        case "reaction.move":
-          return makeSimpleBuilder("reaction.move", "select_reaction", [
-            { id: "pass", label: "Pass Reaction", enabled: true },
-            ...listAllEnvironOptions(view),
-          ]);
+        case "reaction.move": {
+          const remainingDestinations = Array.isArray(ctx["remainingDestinations"])
+            ? (ctx["remainingDestinations"] as readonly string[])
+            : [];
+          const usedMoverIds = new Set<string>(
+            Array.isArray(ctx["usedMoverIds"]) ? (ctx["usedMoverIds"] as readonly string[]) : [],
+          );
+          const actions: GameAction[] = [{ kind: "reaction.move", payload: { pass: true } }];
+
+          for (const destId of remainingDestinations) {
+            let destPlanetId: string | null = null;
+            let destUnitCount = 0;
+            let destSize = 1;
+            for (const p of view.planets ?? []) {
+              const env = p.environs.find((e) => e.id === destId);
+              if (env !== undefined) {
+                destPlanetId = p.id;
+                destUnitCount = env.military.reduce(
+                  (sum, m) =>
+                    m.role === prompt.role
+                      ? sum + (m.kind === "revealed_unit" ? 1 : m.count)
+                      : sum,
+                  0,
+                );
+                for (const sys of catalog.systems) {
+                  const pDef = sys.planets.find((pd) => pd.id === p.id);
+                  const eDef = pDef?.environs.find((ed) => ed.id === destId);
+                  if (eDef !== undefined) destSize = eDef.size;
+                }
+                break;
+              }
+            }
+            if (destPlanetId === null) continue;
+            const planet = (view.planets ?? []).find((p) => p.id === destPlanetId);
+            if (planet === undefined) continue;
+
+            for (const env of planet.environs) {
+              if (env.id === destId) continue;
+              if (destUnitCount < destSize) {
+                for (const m of env.military) {
+                  if (m.kind === "revealed_unit" && m.role === prompt.role && !usedMoverIds.has(m.unitId)) {
+                    actions.push({
+                      kind: "reaction.move",
+                      payload: { destinationEnvironId: destId, unitId: m.unitId },
+                    });
+                    if (actions.length >= 24) break;
+                  }
+                }
+              }
+              if (actions.length >= 24) break;
+            }
+            if (actions.length >= 24) break;
+          }
+          return { mode: "enumerated", actions };
+        }
 
         case "search.declare": {
           const remaining = Array.isArray(ctx["remainingSearchTypes"])
             ? (ctx["remainingSearchTypes"] as readonly string[])
             : ["military", "operative"];
+          const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+          const searcherOpIds: string[] = [];
+          if (envId !== null) {
+            for (const p of view.planets ?? []) {
+              const e = p.environs.find((x) => x.id === envId);
+              if (e === undefined) continue;
+              for (const op of e.operatives) {
+                if (
+                  op.role === prompt.role &&
+                  (op.lane === "mission_stack" || op.lane === "military_stack") &&
+                  !op.disabledThisPhase
+                ) {
+                  searcherOpIds.push(op.id);
+                }
+              }
+            }
+          }
           const options: DecisionOptionEntry[] = [
-            { id: "pass", label: "Pass Search", enabled: true },
+            { id: "pass", label: "Pass Search", enabled: true, data: { pass: true } },
             {
               id: "military",
               label: "Military Search (commits all units)",
               enabled: remaining.includes("military"),
+              data: { searchType: "military" },
               ...(!remaining.includes("military")
                 ? { disabledReason: "Military search already conducted in this Environ." }
                 : {}),
@@ -313,6 +467,7 @@ export function createIntentKernel(): IntentKernel {
               id: "operative",
               label: "Operative Search",
               enabled: remaining.includes("operative"),
+              data: { searchType: "operative", searcherIds: searcherOpIds },
               ...(!remaining.includes("operative")
                 ? { disabledReason: "Operative search already conducted in this Environ." }
                 : {}),
@@ -330,7 +485,7 @@ export function createIntentKernel(): IntentKernel {
 
         case "search.respond":
           return makeSimpleBuilder("search.respond", "declare_hiding_items", [
-            { id: "none", label: "Declare No Items", enabled: true },
+            { id: "none", label: "Declare No Items", enabled: true, data: { declaredItemIds: [] } },
           ]);
 
         case "opcombat.posture": {
@@ -339,17 +494,19 @@ export function createIntentKernel(): IntentKernel {
           const breakAllowed =
             breakPolicy === "never" ? false : breakPolicy === "not_first_round" ? round > 1 : true;
           const options: DecisionOptionEntry[] = [
-            { id: "none", label: "Stand & Fight", enabled: true },
+            { id: "none", label: "Stand & Fight", enabled: true, data: { breakOff: "none" } },
             {
               id: "inactive_only",
               label: "Break Off Inactive Only",
               enabled: breakAllowed,
+              data: { breakOff: "inactive_only" },
               ...(!breakAllowed ? { disabledReason: "Break-off is prohibited this round." } : {}),
             },
             {
               id: "all",
               label: "Break Off All (Active + Inactive)",
               enabled: breakAllowed,
+              data: { breakOff: "all" },
               ...(!breakAllowed ? { disabledReason: "Break-off is prohibited this round." } : {}),
             },
           ];
@@ -367,15 +524,51 @@ export function createIntentKernel(): IntentKernel {
 
         case "item.respond":
           return makeSimpleBuilder("item.respond", "respond_with_item", [
-            { id: "pass", label: "Pass", enabled: true },
-            { id: "pass_opt_out", label: "Pass & Don't Ask Again This Turn", enabled: true },
+            { id: "pass", label: "Pass", enabled: true, data: { pass: true } },
+            {
+              id: "pass_opt_out",
+              label: "Pass & Don't Ask Again This Turn",
+              enabled: true,
+              data: { pass: true, optOut: true },
+            },
           ]);
 
-        case "custody.assignGuard":
+        case "custody.assignGuard": {
+          const prisonerId = typeof ctx["prisonerId"] === "string" ? ctx["prisonerId"] : undefined;
+          const eligibleGuardIds = Array.isArray(ctx["eligibleGuardIds"])
+            ? (ctx["eligibleGuardIds"] as readonly string[])
+            : [];
+          if (prisonerId !== undefined && eligibleGuardIds.length > 0) {
+            return {
+              mode: "enumerated",
+              actions: eligibleGuardIds.map((guardId) => ({
+                kind: "custody.assignGuard",
+                payload: { prisonerId, guardId },
+              })),
+            };
+          }
           return makeSimpleBuilder("custody.assignGuard", "assign_prisoner_guard", []);
+        }
 
-        case "custody.reassignTransport":
+        case "custody.reassignTransport": {
+          const transportId = typeof ctx["transportId"] === "string" ? ctx["transportId"] : undefined;
+          const eligibleOwnerIds = Array.isArray(ctx["eligibleOwnerIds"])
+            ? (ctx["eligibleOwnerIds"] as readonly string[])
+            : [];
+          if (transportId !== undefined) {
+            return {
+              mode: "enumerated",
+              actions: [
+                { kind: "custody.reassignTransport", payload: { transportId, ownerOperativeId: null } },
+                ...eligibleOwnerIds.map((ownerOperativeId) => ({
+                  kind: "custody.reassignTransport" as const,
+                  payload: { transportId, ownerOperativeId },
+                })),
+              ],
+            };
+          }
           return makeSimpleBuilder("custody.reassignTransport", "reassign_transport", []);
+        }
 
         case "missions.rearrange":
           return makeSimpleBuilder("missions.rearrange", "rearrange_equipment", [
@@ -383,7 +576,10 @@ export function createIntentKernel(): IntentKernel {
           ]);
 
         case "missions.assign":
-          return makeSimpleBuilder("missions.assign", "assign_missions", listAllEnvironOptions(view));
+          return makeSimpleBuilder("missions.assign", "assign_missions", [
+            { id: "skip", label: "Skip Missions", enabled: true, data: { assignments: [] } },
+            ...listAllEnvironOptions(view),
+          ]);
 
         case "reward.assign":
           return makeSimpleBuilder("reward.assign", "assign_reward", []);

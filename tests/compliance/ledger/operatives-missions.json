@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "ledger": "operatives-missions",
   "area": "operatives-missions",
   "entries": [
     {
@@ -7,63 +8,84 @@
       "title": "Declarative Appendix A Condition & Effect Interpreter (atomic base-owner binding, loyalty locks, zero entity-ID branching)",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/effects/effects.test.ts"
-      ]
+      ],
+      "approvedBy": null,
+      "approvalRef": null
     },
     {
       "id": "SS-POS-01",
       "title": "Possession & Transport 5 Disposal Paths, FAQ vs As-Printed Classification, ModeDurability & Modifier Hooks",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/possessions/possessions.test.ts"
-      ]
+      ],
+      "approvedBy": null,
+      "approvalRef": null
     },
     {
       "id": "SS-SRC-01",
       "title": "Sequential 2-Search Environ Flow, Search Table, All-Military Commit, Hiding Value & 0-RNG Impossible Checks",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/operatives/operatives.test.ts"
-      ]
+      ],
+      "approvedBy": null,
+      "approvalRef": null
     },
     {
       "id": "SS-OPC-01",
       "title": "Operative/Squad/Creature/Residents Combat, Shield-Before-Firefight, 3-Way Break-Off & Same-Combat Capture Negation",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/operatives/operatives.test.ts"
-      ]
+      ],
+      "approvedBy": null,
+      "approvalRef": null
     },
     {
       "id": "SS-HEAL-01",
       "title": "End-of-Turn Natural Healing (incl. Wounded Prisoners) & Start-of-Turn Active Healing",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/operatives/operatives.test.ts"
-      ]
+      ],
+      "approvedBy": null,
+      "approvalRef": null
     },
     {
       "id": "SS-MIS-01",
       "title": "All 12 Star System Missions, 30-Card Event Interrupts, Camp Sweep, C2/C3 Rebellion Spawn & Cleanup Reshuffle",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/missions/missions.test.ts"
-      ]
+      ],
+      "approvedBy": null,
+      "approvalRef": null
     },
     {
       "id": "SS-QRY-01",
       "title": "Unified IntentKernel (39 DecisionKinds) & All 18 Browser-Safe Shared-Formula Preview Queries",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/queries/queries-and-legal.test.ts"
-      ]
+      ],
+      "approvedBy": null,
+      "approvalRef": null
     }
   ]
 }

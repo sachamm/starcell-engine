@@ -323,7 +323,11 @@ export function checkStateInvariants(
       }
     }
 
-    const allowInTransit = frameStack.some((f) => IN_TRANSIT_ALLOWED_FRAMES.has(f.kind));
+    const allowInTransit =
+      frameStack.some((f) => IN_TRANSIT_ALLOWED_FRAMES.has(f.kind)) ||
+      board.activeTurnPhase === "setup" ||
+      (state.turn === 1 &&
+        (board.activeTurnPhase === "turn_start_heal" || board.activeTurnPhase === "movement"));
 
     // Units placement checks
     for (const [unitKey, unit] of Object.entries(board.units)) {

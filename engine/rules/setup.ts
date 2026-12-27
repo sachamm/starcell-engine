@@ -182,10 +182,28 @@ export function createStarSystemGameState(
     },
   };
 
-  const hegemonyHasPlanet =
-    getControlledPlanetIds(tempBoardForControl, "hegemony", resolvedRuleset.config).length > 0;
-  const insurgentHasPlanet =
-    getControlledPlanetIds(tempBoardForControl, "insurgent", resolvedRuleset.config).length > 0;
+  const hegemonyControlledPlanets = getControlledPlanetIds(
+    tempBoardForControl,
+    "hegemony",
+    resolvedRuleset.config,
+  );
+  const insurgentControlledPlanets = getControlledPlanetIds(
+    tempBoardForControl,
+    "insurgent",
+    resolvedRuleset.config,
+  );
+  const hegemonyHasPlanet = hegemonyControlledPlanets.length > 0;
+  const insurgentHasPlanet = insurgentControlledPlanets.length > 0;
+  const defaultEnvironByRole: Record<Role, EnvironId | null> = {
+    hegemony:
+      hegemonyControlledPlanets[0] !== undefined
+        ? (planets[hegemonyControlledPlanets[0]]?.environIds[0] ?? null)
+        : null,
+    insurgent:
+      insurgentControlledPlanets[0] !== undefined
+        ? (planets[insurgentControlledPlanets[0]]?.environIds[0] ?? null)
+        : null,
+  };
 
   // 4. Initialize operatives (active + reserve)
   const operatives: Record<OperativeId, OperativeState> = {};
@@ -209,7 +227,7 @@ export function createStarSystemGameState(
     operatives[opId] = {
       id: opId,
       role: def.role,
-      environId: null,
+      environId: lane === "mission_stack" ? defaultEnvironByRole[def.role] : null,
       lane,
       wounds: 0,
       detected: false,
@@ -259,7 +277,7 @@ export function createStarSystemGameState(
       id: tDef.id,
       role: tDef.role,
       zone,
-      environId: null,
+      environId: zone === "on_map" ? defaultEnvironByRole[tDef.role] : null,
       ownerOperativeId: ownerOpId,
       damaged: false,
       movedThisSegment: false,
@@ -283,11 +301,20 @@ export function createStarSystemGameState(
   const shuffledPossessionDeck = shuffle(rng, deckPossessionIds, "deck");
   rng = shuffledPossessionDeck.next;
 
+  const startingInsurgentOps = [...scenario.startingForces.insurgent.operativeIds].sort(
+    compareOrdinal,
+  );
+  let startingPosIdx = 0;
   for (const posId of allPossessionIds) {
+    const isStartingOwned = startingPossessionSet.has(posId);
+    const ownerOperativeId =
+      isStartingOwned && startingInsurgentOps.length > 0
+        ? startingInsurgentOps[startingPosIdx++ % startingInsurgentOps.length]!
+        : null;
     possessions[posId] = {
       id: posId,
-      zone: startingPossessionSet.has(posId) ? "owned" : "deck",
-      ownerOperativeId: null,
+      zone: isStartingOwned ? "owned" : "deck",
+      ownerOperativeId,
       confiscatedByRole: null,
       usedThisPhaseCount: {},
       declaredInContext: null,
