@@ -6,28 +6,57 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.12.0"
   },
   "exports": {
     ".": {
       "types": "./dist/engine/index.d.ts",
       "import": "./dist/engine/index.js"
+    },
+    "./core/client": {
+      "types": "./dist/engine/core/client.d.ts",
+      "import": "./dist/engine/core/client.js"
+    },
+    "./rules/legal": {
+      "types": "./dist/engine/rules/legal/types.d.ts",
+      "import": "./dist/engine/rules/legal/types.js"
+    },
+    "./rules/queries": {
+      "types": "./dist/engine/rules/queries/types.d.ts",
+      "import": "./dist/engine/rules/queries/types.js"
+    },
+    "./ai": {
+      "types": "./dist/engine/ai/index.d.ts",
+      "import": "./dist/engine/ai/index.js"
+    },
+    "./loader/validate": {
+      "types": "./dist/engine/loader/validate.d.ts",
+      "import": "./dist/engine/loader/validate.js"
     }
   },
   "scripts": {
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:sim": "tsc -p tsconfig.sim.json --noEmit",
+    "typecheck:ui": "tsc -p engine/ui/tsconfig.json --noEmit",
     "build": "npm run clean && tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/tests/*.test.js",
+    "test": "npm run build && node --test \"dist/tests/**/*.test.js\"",
     "validate:campaign": "npm run build && node dist/scripts/validate-campaign.js",
+    "check:boundaries": "npm run build && node dist/scripts/check-boundaries.js",
     "check:clean-room": "npm run build && node dist/scripts/check-clean-room.js",
-    "check": "npm run typecheck && npm run build && node --test dist/tests/*.test.js && node dist/scripts/validate-campaign.js && node dist/scripts/check-clean-room.js"
+    "dev:ui": "vite",
+    "test:e2e": "playwright test",
+    "check": "npm run typecheck && npm run typecheck:sim && npm run typecheck:ui && npm run build && node --test \"dist/tests/**/*.test.js\" && node dist/scripts/validate-campaign.js && node dist/scripts/check-boundaries.js && node dist/scripts/check-clean-room.js"
   },
   "dependencies": {
-    "ajv": "^8.17.1"
+    "@preact/signals": "^2.12.0",
+    "ajv": "^8.17.1",
+    "preact": "^11.3.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^22.15.3",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
   }
 }

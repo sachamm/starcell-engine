@@ -1,0 +1,39 @@
+import type { RecordedAction } from "./actions.js";
+import type { OpaqueSaveBlob } from "./client.js";
+import type { Role, ScenarioId, SemVer } from "./ids.js";
+import type { RNG_ALGORITHM, RNG_INITIALIZATION_VERSION, SeededRngState } from "./rng.js";
+
+export type { OpaqueSaveBlob };
+
+export interface ReplayRngHeader {
+  readonly algorithm: typeof RNG_ALGORITHM;
+  readonly initializationVersion: typeof RNG_INITIALIZATION_VERSION;
+  readonly seed: string;
+}
+
+export interface ReplayHeader {
+  readonly formatVersion: 1;
+  readonly stateSchemaVersion: number;
+  readonly commandSchemaVersion: number;
+  readonly rulesVersion: SemVer;
+  readonly rulesFingerprint: string;
+  readonly campaignId: string;
+  readonly campaignVersion: SemVer;
+  readonly campaignFingerprint: string;
+  readonly scenarioId: ScenarioId;
+  readonly setup: Readonly<Record<string, unknown>>;
+  readonly rng: ReplayRngHeader;
+}
+
+export interface ReplayRecord {
+  readonly header: ReplayHeader;
+  readonly actions: readonly RecordedAction[];
+  readonly stateHashesByRevision?: Readonly<Record<number, string>>;
+}
+
+export interface AgentContinuationState {
+  readonly role: Role;
+  readonly policyVersion: string;
+  readonly memory: Readonly<Record<string, unknown>>;
+  readonly agentRng: SeededRngState;
+}

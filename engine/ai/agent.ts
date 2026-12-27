@@ -1,4 +1,5 @@
-import type { ActionPayload, ObservedState, Role } from "../core/types.js";
+import type { ActionPayload } from "../core/actions.js";
+import type { ObservedState, Role } from "../core/client.js";
 
 /**
  * Dual-side AI contract.

@@ -1,0 +1,131 @@
+import type { PendingDecision, VisiblePrompt } from "../decisions.js";
+import type { LastKnownSnapshot } from "../events.js";
+import type {
+  ActualController,
+  EntityId,
+  EnvironId,
+  LoyaltyLevel,
+  MissionCode,
+  OperativeId,
+  PdbLevel,
+  PdbStatus,
+  PlanetControlState,
+  PlanetId,
+  PossessionId,
+  Role,
+  StackLane,
+  TransportId,
+  UnitId,
+  UnitTemplateId,
+} from "../ids.js";
+import type { UndoStatus } from "../undo.js";
+
+export interface ObservedRevealedUnit {
+  readonly kind: "revealed_unit";
+  readonly unitId: UnitId;
+  readonly templateId: UnitTemplateId;
+  readonly role: Role;
+  readonly environCombat: number;
+  readonly mobile: boolean;
+}
+
+export interface ObservedConcealedStack {
+  readonly kind: "concealed_stack";
+  readonly environId: EnvironId;
+  readonly role: Role;
+  readonly count: number;
+}
+
+export type ObservedMilitaryEntry = ObservedRevealedUnit | ObservedConcealedStack;
+
+export interface ObservedOperative {
+  readonly id: OperativeId;
+  readonly role: Role;
+  readonly environId: EnvironId | null;
+  readonly lane: StackLane | "prisoner" | "in_transit" | "eliminated" | "reserve";
+  readonly wounds: number;
+  readonly detected: boolean;
+  readonly actedThisTurn: boolean;
+  readonly disabledThisPhase: boolean;
+  readonly ownedPossessionIds: readonly PossessionId[] | null;
+  readonly possessionCount: number | null;
+  readonly transportId: TransportId | null;
+  readonly guardedById: EntityId | null;
+}
+
+export interface ObservedMissionGroup {
+  readonly id: EntityId;
+  readonly role: Role;
+  readonly environId: EnvironId;
+  readonly missionCode: MissionCode;
+  readonly memberIds: readonly OperativeId[];
+  readonly isCamp: boolean;
+  readonly accumulatedLetters: number;
+  readonly aborted: boolean;
+}
+
+export interface ObservedEnviron {
+  readonly id: EnvironId;
+  readonly planetId: PlanetId;
+  readonly military: readonly ObservedMilitaryEntry[];
+  readonly operatives: readonly ObservedOperative[];
+  readonly missionGroups: readonly ObservedMissionGroup[];
+  readonly hasInsurgentCamp: boolean;
+  readonly reactionStatus: "available" | "used" | "not_eligible";
+}
+
+export interface ObservedPlanet {
+  readonly id: PlanetId;
+  readonly controlState: PlanetControlState;
+  readonly actualController: ActualController;
+  readonly loyalty: LoyaltyLevel | null;
+  readonly coupMarker: boolean;
+  readonly pdbLevel: PdbLevel;
+  readonly pdbStatus: PdbStatus;
+  readonly popularSurgeEnvironId: EnvironId | null;
+  readonly environs: readonly ObservedEnviron[];
+}
+
+export interface ObservedDeckSummary {
+  readonly drawPileCount: number;
+  readonly discardPileCount: number;
+  readonly resolvingCount: number;
+  readonly reservedBonusCount: number;
+}
+
+export interface ObservedTurnContext {
+  readonly turn: number;
+  readonly turnLimit: number;
+  readonly activeTurnRole: Role;
+  readonly phase: string;
+  readonly intelObjective: Readonly<Record<Role, boolean>>;
+}
+
+/**
+ * Role-filtered projection safe to send to a human UI or AI PlayerAgent.
+ * Never includes host RNG internals, authoritative revision, or unrevealed opponent secrets.
+ */
+export interface ObservedState {
+  readonly viewerRole: Role;
+  readonly campaignId: string;
+  readonly scenarioId: string;
+  /**
+   * Role-scoped view revision (or baseline revision during WS-0/Phase 0 transition).
+   * WS-2 populates `viewRevision` strictly per role and retires `actionCount`.
+   */
+  readonly revision: number;
+  readonly viewRevision?: number;
+  readonly turn: number;
+  readonly phase: string;
+  readonly pendingDecisions: readonly PendingDecision[];
+  readonly visiblePrompts?: readonly VisiblePrompt[];
+  readonly knownSecretBaseLocationId: string | null;
+  readonly secretBaseRevealed: boolean;
+  readonly actionCount: number;
+  readonly turnContext?: ObservedTurnContext;
+  readonly planets?: readonly ObservedPlanet[];
+  readonly deckSummary?: ObservedDeckSummary;
+  readonly lastKnown?: readonly LastKnownSnapshot[];
+  readonly undoStatus?: UndoStatus;
+  readonly eventCursor?: number;
+}

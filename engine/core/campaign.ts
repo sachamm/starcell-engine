@@ -1,0 +1,561 @@
+import type { RulesetConfig, RulesTier } from "./config.js";
+import type {
+  ActionDeckSection,
+  CombatMode,
+  CreatureId,
+  EntityId,
+  EnvironId,
+  EnvironType,
+  LoyaltyLevel,
+  MissionCode,
+  OperativeId,
+  PdbLevel,
+  PdbStatus,
+  PlanetControlState,
+  PlanetId,
+  PossessionId,
+  Role,
+  ScenarioId,
+  SemVer,
+  SpeciesId,
+  SystemId,
+  TransportId,
+  UnitTemplateId,
+} from "./ids.js";
+
+export interface CampaignManifestPaths {
+  readonly galaxy: string;
+  readonly factions: string;
+  readonly characters: string;
+  readonly missions: string;
+  readonly events: string;
+  readonly units: string;
+  readonly scenarios: string;
+  readonly possessions?: string;
+  readonly assets?: string;
+}
+
+export interface CampaignManifest {
+  readonly schemaVersion: SemVer;
+  readonly id: string;
+  readonly name: string;
+  readonly subtitle?: string;
+  readonly version: SemVer;
+  readonly engineVersion: string;
+  readonly license: string;
+  readonly description?: string;
+  readonly defaultPlayerRole: Role;
+  readonly playableRoles: readonly Role[];
+  readonly paths: CampaignManifestPaths;
+}
+
+// --- Normative Appendix A: Declarative Condition, Effect & Formula DSL ---
+
+export type TriggerTiming =
+  | "passive"
+  | "turn_start"
+  | "on_declare_mission"
+  | "on_mission_success"
+  | "on_mission_abort"
+  | "on_opponent_mission_success"
+  | "on_action_card_drawn"
+  | "on_detection_check"
+  | "on_search_attempt"
+  | "on_character_combat"
+  | "on_military_combat"
+  | "on_activated_use";
+
+export interface ActivationWindow {
+  readonly turn: "actor" | "opponent" | "any";
+  readonly phase: "movement" | "search" | "mission";
+}
+
+export type ModeDurability =
+  | { readonly kind: "permanent"; readonly usesPerPhase?: number }
+  | { readonly kind: "single_use"; readonly returnToDeck: boolean; readonly usesPerPhase?: number }
+  | {
+      readonly kind: "breakdown";
+      readonly failOn: readonly number[];
+      readonly rollCadence: "per_use" | "per_combat";
+      readonly effectStillApplies: true;
+      readonly returnToDeck: boolean;
+      readonly usesPerPhase?: number;
+    };
+
+export type Chooser = "phasing" | "non_phasing" | "owner" | "random";
+
+export type StatKey =
+  | "combat"
+  | "endurance"
+  | "intelligence"
+  | "leadership"
+  | "diplomacy"
+  | "navigation"
+  | "hiding"
+  | "search"
+  | "evasion"
+  | "mission_bonus_draws"
+  | "military_combat_shift"
+  | "character_combat_shift"
+  | "wound_reduction";
+
+export type BonusTerm =
+  | { readonly kind: "constant"; readonly value: number }
+  | { readonly kind: "max_group_stat"; readonly stat: StatKey; readonly coefficient: number }
+  | { readonly kind: "extra_operatives"; readonly coefficient: number }
+  | { readonly kind: "actor_relative_loyalty"; readonly coefficient: number }
+  | { readonly kind: "environ_coup_rating"; readonly coefficient: 1 | -1 };
+
+export interface BonusDrawFormula {
+  readonly terms: readonly BonusTerm[];
+}
+
+export type Condition =
+  | { readonly kind: "actor_role"; readonly role: Role }
+  | { readonly kind: "actor_kind"; readonly is: "operative_group" | "camp" }
+  | { readonly kind: "planet_control_state"; readonly states: readonly PlanetControlState[] }
+  | { readonly kind: "planet_controlled_by"; readonly controller: "actor" | "opponent" | "none" | Role }
+  | { readonly kind: "planet_loyalty_in"; readonly levels: readonly LoyaltyLevel[] }
+  | { readonly kind: "loyalty_favors"; readonly side: "phasing" | "non_phasing" | Role }
+  | { readonly kind: "environ_type_in"; readonly types: readonly EnvironType[] }
+  | { readonly kind: "has_coup_rating"; readonly expected: boolean }
+  | { readonly kind: "has_coup_marker"; readonly expected: boolean }
+  | { readonly kind: "friendly_camp_in_environ"; readonly expected: boolean }
+  | { readonly kind: "enemy_present_in_environ"; readonly unitKind: "any" | "military" | "operative" }
+  | { readonly kind: "detected_enemy_operative_present"; readonly scope: "environ" | "planet" }
+  | { readonly kind: "enemy_leader_with_military"; readonly scope: "environ" }
+  | { readonly kind: "base_state"; readonly owner: "actor" | "opponent"; readonly status: PdbStatus; readonly minLevel?: PdbLevel }
+  | { readonly kind: "friendly_prisoner_present"; readonly scope: "environ" | "planet" }
+  | { readonly kind: "pool_nonempty"; readonly role: "actor" | Role }
+  | { readonly kind: "active_operatives_lte_starting_count" }
+  | { readonly kind: "possession_deck_nonempty" }
+  | { readonly kind: "co_assigned_mission_can_reach_loyalty"; readonly codes: readonly MissionCode[]; readonly level: LoyaltyLevel }
+  | { readonly kind: "actor_min_stat"; readonly stat: StatKey; readonly min: number }
+  | { readonly kind: "group_any_min_stat"; readonly stat: StatKey; readonly min: number; readonly useEffective: boolean }
+  | { readonly kind: "actor_has_tag"; readonly tag: string }
+  | { readonly kind: "co_located_with"; readonly operativeId: EntityId }
+  | { readonly kind: "mission_code_in"; readonly codes: readonly MissionCode[] }
+  | { readonly kind: "all_of"; readonly conditions: readonly Condition[] }
+  | { readonly kind: "any_of"; readonly conditions: readonly Condition[] }
+  | { readonly kind: "not"; readonly condition: Condition };
+
+export interface RollTableRow {
+  readonly from: number;
+  readonly to: number;
+  readonly effects: readonly Effect[];
+}
+
+export interface ChooseOneOption {
+  readonly id: string;
+  readonly feasibleWhen?: Condition;
+  readonly effects: readonly Effect[];
+}
+
+export type Effect =
+  | { readonly kind: "conditional"; readonly when: Condition; readonly then: readonly Effect[]; readonly else?: readonly Effect[] }
+  | { readonly kind: "choose_one"; readonly chooser: Chooser; readonly onNoneFeasible: "skip"; readonly options: readonly ChooseOneOption[] }
+  | { readonly kind: "roll_table"; readonly die: "d6"; readonly rows: readonly RollTableRow[] }
+  | {
+      readonly kind: "shift_loyalty";
+      readonly delta: number;
+      readonly direction: "toward_actor" | "toward_opponent" | "toward_insurgent" | "toward_hegemony";
+      readonly allowTriggerRebellion: boolean;
+      readonly placeCoupMarker?: boolean;
+    }
+  | { readonly kind: "set_loyalty"; readonly level: LoyaltyLevel; readonly allowTriggerRebellion: false }
+  | { readonly kind: "start_rebellion" }
+  | { readonly kind: "stop_rebellion" }
+  | { readonly kind: "set_pdb_status"; readonly owner: "actor" | "opponent"; readonly status: PdbStatus }
+  | { readonly kind: "modify_pdb_level"; readonly owner: "actor" | "opponent"; readonly delta: number; readonly effectiveOnly?: boolean }
+  | { readonly kind: "establish_camp" }
+  | {
+      readonly kind: "eliminate_enemy_units";
+      readonly maxUnits: number;
+      readonly staticMilitiaOnly?: boolean;
+      readonly targetScope: "environ" | "planet";
+      readonly chooser: Chooser;
+    }
+  | {
+      readonly kind: "subvert_enemy_units";
+      readonly chooser: "non_phasing";
+      readonly removeOptions: readonly { readonly unitCategory: "militia" | "patrol" | "line"; readonly count: number }[];
+      readonly spawnUnitCategory: "insurgent_garrison" | "insurgent_mobile";
+      readonly matchEnvironType: true;
+      readonly onOverStack: "withhold";
+    }
+  | { readonly kind: "reveal_enemy_military"; readonly scope: "environ" | "planet"; readonly duration: "turn" }
+  | { readonly kind: "record_popular_surge" }
+  | {
+      readonly kind: "set_mission_phase_flag";
+      readonly scope: "environ";
+      readonly flag: "block_enemy_search" | "block_creatures" | "block_bonus_draws" | "grant_extra_bonus_draw";
+      readonly value: boolean | number;
+    }
+  | { readonly kind: "modify_bonus_draws"; readonly delta: number; readonly target: "mission_group" }
+  | { readonly kind: "set_intel_objective" }
+  | { readonly kind: "recruit_operative"; readonly count: number }
+  | { readonly kind: "acquire_possession"; readonly count: number }
+  | {
+      readonly kind: "lose_possession";
+      readonly target: "mission_group";
+      readonly count: number;
+      readonly chooser: Chooser;
+      readonly disposal: "return_to_deck" | "destroy";
+    }
+  | { readonly kind: "claim_transport"; readonly excludeTags: readonly string[] }
+  | { readonly kind: "damage_transport"; readonly target: "mission_group_transport"; readonly severity: "damaged" | "destroyed" }
+  | { readonly kind: "free_prisoners"; readonly maxCount: number; readonly scope: "environ" }
+  | { readonly kind: "kill_operatives"; readonly scope: "designated_target" | "mission_group"; readonly count: number | "all"; readonly chooser: Chooser }
+  | { readonly kind: "heal_operatives"; readonly scope: "same_stack"; readonly amount: "all" | number }
+  | {
+      readonly kind: "wound_operative";
+      readonly target: "any_mission_operative_in_environ" | "mission_group" | "active_actor";
+      readonly wounds: number;
+      readonly chooser: Chooser;
+    }
+  | { readonly kind: "absorb_wounds"; readonly count: number; readonly thenDiscardSource: boolean }
+  | { readonly kind: "capture_mission_group"; readonly requireEnemyPresenceInEnviron: boolean }
+  | {
+      readonly kind: "disable_enemy_operative";
+      readonly targetFilter: { readonly detected: boolean; readonly samePlanet: boolean };
+      readonly duration: "phase";
+      readonly soleCombatantRule: "victor_choice_capture_or_kill";
+    }
+  | { readonly kind: "detect_operatives"; readonly scope: "mission_group" | "phasing_in_environ" | "enemy_in_environ" | "enemy_on_planet" }
+  | { readonly kind: "trigger_search"; readonly onlyUnsearchedGroup: boolean; readonly allowTwoSearches: boolean }
+  | { readonly kind: "found_attack"; readonly attackers: "squad" | "operatives" | "non_phasing_choice" }
+  | { readonly kind: "trigger_creature_encounter"; readonly fallbackDroneCount: 0 | 1 | 2; readonly fallbackRequiresOpponentControl: boolean }
+  | { readonly kind: "trigger_residents_encounter"; readonly ignoreIfInsurgentOnRebelliousPlanet: boolean }
+  | { readonly kind: "abort_mission"; readonly targetMissionCodes: readonly MissionCode[] | "all_in_group" }
+  | { readonly kind: "negate_mission"; readonly codes: readonly MissionCode[]; readonly scope: "same_environ" }
+  | { readonly kind: "ignore_event"; readonly eventTags: readonly string[]; readonly uses: "first" | "all" }
+  | {
+      readonly kind: "modify_stat";
+      readonly stat: StatKey | "owner_choice";
+      readonly delta: number;
+      readonly includeBoostableTraits?: boolean;
+      readonly requireBasePositive?: boolean;
+      readonly combatSide?: "attacker" | "defender" | "any";
+      readonly combatModeFilter?: CombatMode | "any";
+      readonly searcherKinds?: readonly ("military" | "operative")[];
+      readonly missionCodeFilter?: readonly MissionCode[];
+      readonly appliesAgainstMultipleSearchers?: boolean;
+      readonly appliesTo: "owner" | "owner_force";
+      readonly stage?: "before_firefight_multiplier";
+      readonly duration: "passive" | "combat_round" | "combat" | "phase" | "until_next_same_segment";
+    }
+  | {
+      readonly kind: "scale_stat";
+      readonly target: "hostile_residents_combat";
+      readonly numerator: number;
+      readonly denominator: number;
+      readonly rounding: "down" | "up";
+    }
+  | {
+      readonly kind: "override_rule_flag";
+      readonly flag: "ignore_pilot_nav_maneuver_cap" | "immune_to_mental_creatures" | "negate_creature_surprise";
+    };
+
+export interface PossessionMode {
+  readonly id: string;
+  readonly label: string;
+  readonly trigger: TriggerTiming;
+  readonly activationWindows?: readonly ActivationWindow[];
+  readonly when?: Condition;
+  readonly durability: ModeDurability;
+  readonly effects: readonly Effect[];
+}
+
+// --- Campaign Data Definition Contracts (*Def) ---
+
+export interface CreatureGrowthDef {
+  readonly fromRound: number;
+  readonly everyRounds: number;
+  readonly strength: number;
+  readonly endurance: number;
+}
+
+export interface CreatureDef {
+  readonly id: CreatureId;
+  readonly name: string;
+  readonly attackStat: "combat" | "intelligence";
+  readonly combat: number;
+  readonly endurance: number;
+  readonly combatMode: CombatMode | "non_combat";
+  readonly attackWhen?: Condition;
+  readonly attackDicePerRound?: 1 | 2;
+  readonly surpriseShift?: number;
+  readonly breakOff: "normal" | "not_first_round" | "never";
+  readonly breakOffModifier?: number;
+  readonly maxRounds?: number;
+  readonly fixedColumn?: number;
+  readonly defendersCanFightBack?: boolean;
+  readonly autoWoundsPerRound?: number;
+  readonly woundsReduceStrength?: boolean;
+  readonly strengthDeltaPerWound?: number;
+  readonly woundsIgnoredForStrength?: number;
+  readonly strengthReducedByGroupStat?: StatKey;
+  readonly selfWoundColumn?: number;
+  readonly growth?: CreatureGrowthDef;
+  readonly target?: "operatives" | "transport" | "seize_random_one";
+  readonly onEncounter?: readonly Effect[];
+  readonly onDefeated?: readonly Effect[];
+  readonly onSurvivesRound?: readonly { readonly round: number; readonly effects: readonly Effect[] }[];
+  readonly oncePerGame?: boolean;
+}
+
+export interface SpeciesProfileDef {
+  readonly id: SpeciesId;
+  readonly name: string;
+  readonly combat: number;
+  readonly endurance: number;
+  readonly combatMode: CombatMode;
+  readonly environTypes?: readonly EnvironType[];
+}
+
+export interface EnvironDef {
+  readonly id: EnvironId;
+  readonly name: string;
+  readonly environType: EnvironType;
+  readonly actionSection: ActionDeckSection;
+  readonly size: number;
+  readonly resourceRating: number;
+  readonly coupRating: number | null;
+  readonly speciesTags: readonly SpeciesId[];
+  readonly creatureId: CreatureId | null;
+}
+
+export interface PlanetDef {
+  readonly id: PlanetId;
+  readonly name: string;
+  readonly earlyStart: LoyaltyLevel;
+  readonly lateStart: LoyaltyLevel;
+  readonly lateStartInsurgentControlled?: boolean;
+  readonly defaultPdbLevel: PdbLevel;
+  readonly environs: readonly EnvironDef[];
+}
+
+export interface StarSystemDef {
+  readonly id: SystemId;
+  readonly name: string;
+  readonly planets: readonly PlanetDef[];
+}
+
+export interface GalaxyDef {
+  readonly systems: readonly StarSystemDef[];
+  readonly speciesProfiles: readonly SpeciesProfileDef[];
+  readonly creatures: readonly CreatureDef[];
+  readonly sentryFallbacks: {
+    readonly one: CreatureId;
+    readonly two: CreatureId;
+  };
+}
+
+export interface FactionDef {
+  readonly role: Role;
+  readonly name: string;
+  readonly pdbRepairParity: "odd" | "even";
+  readonly unitPoolLimits: Readonly<Record<UnitTemplateId, number>>;
+  readonly theme: {
+    readonly primaryHex: string;
+    readonly accentHex: string;
+  };
+}
+
+export interface FactionsDef {
+  readonly factions: readonly FactionDef[];
+}
+
+export interface OperativeTraitDef {
+  readonly id: string;
+  readonly label: string;
+  readonly boostable: boolean;
+  readonly trigger: TriggerTiming;
+  readonly when?: Condition;
+  readonly effects: readonly Effect[];
+}
+
+export interface CharacterDef {
+  readonly id: OperativeId;
+  readonly name: string;
+  readonly role: Role;
+  readonly combat: number;
+  readonly endurance: number;
+  readonly intelligence: number;
+  readonly leadership: number;
+  readonly diplomacy: number;
+  readonly navigation: number;
+  readonly eliteOfficer?: boolean;
+  readonly signatureTransportId?: TransportId;
+  readonly tags?: readonly string[];
+  readonly traits?: readonly OperativeTraitDef[];
+}
+
+export interface UnitTemplateDef {
+  readonly id: UnitTemplateId;
+  readonly name: string;
+  readonly role: Role;
+  readonly category: "militia" | "patrol" | "line" | "insurgent_garrison" | "insurgent_mobile";
+  readonly environCombat: number;
+  readonly spaceCombat: number;
+  readonly mobile: boolean;
+  readonly hiddenStrength: boolean;
+  readonly environAffinity?: EnvironType;
+  readonly forcePointCost: number;
+  readonly availableTiers: readonly RulesTier[];
+}
+
+export interface MissionDef {
+  readonly id: EntityId;
+  readonly code: MissionCode;
+  readonly role: Role;
+  readonly name: string;
+  readonly allowedForCamp: boolean;
+  readonly minLetters: number;
+  readonly maxLetters: number;
+  readonly multiLetterBehavior: "immediate_single" | "bank_or_continue";
+  readonly assignPrerequisites: readonly Condition[];
+  readonly completionPrerequisites?: readonly Condition[];
+  readonly bonusDrawFormula: BonusDrawFormula;
+  readonly outcomesByLetterCount: Readonly<Record<string, readonly Effect[]>>;
+  readonly onFailureEffects?: readonly Effect[];
+  readonly onAbortEffects?: readonly Effect[];
+  readonly availableTiers: readonly RulesTier[];
+}
+
+export interface ActionEventDef {
+  readonly id: EntityId;
+  readonly tags: readonly string[];
+  readonly fallbackTags?: readonly string[];
+  readonly when?: Condition;
+  readonly conflictGroup?: string;
+  readonly repeatableForDistinctGroups?: boolean;
+  readonly onlyIfMissionCodesActive?: readonly MissionCode[];
+  readonly targetScope: "environ" | "planet" | "random_mission_group" | "matching_mission_groups";
+  readonly effects: readonly Effect[];
+  readonly availableTiers?: readonly RulesTier[];
+}
+
+export interface ActionCardSectionDef {
+  readonly letters: readonly MissionCode[];
+  readonly event: ActionEventDef;
+}
+
+export interface ActionCardDef {
+  readonly id: EntityId;
+  readonly urban: ActionCardSectionDef;
+  readonly special: ActionCardSectionDef;
+  readonly wild: ActionCardSectionDef;
+}
+
+export interface PossessionClassification {
+  readonly kind: "weapon" | "object" | "companion";
+  readonly countsAsPassenger: boolean;
+  readonly countsForHidingPenalty: boolean;
+  readonly maxPerOperative: number | null;
+}
+
+export interface PossessionDef {
+  readonly id: PossessionId;
+  readonly name: string;
+  readonly classificationByProfile: Readonly<Record<"faq" | "as_printed", PossessionClassification>>;
+  readonly modes: readonly PossessionMode[];
+}
+
+export interface TransportDef {
+  readonly id: TransportId;
+  readonly name: string;
+  readonly role: Role;
+  readonly maneuver: number;
+  readonly passengers: number;
+  readonly ignorePilotNavCap?: boolean;
+  readonly tags?: readonly string[];
+  readonly ownerOperativeId?: OperativeId;
+  readonly exclusivePilotId?: OperativeId;
+  readonly reusableReplacementPool?: boolean;
+}
+
+export interface PossessionsCatalogDef {
+  readonly possessions: readonly PossessionDef[];
+  readonly transports: readonly TransportDef[];
+}
+
+export type ReinforcementTrigger =
+  | { readonly kind: "on_turns"; readonly turns: readonly number[] }
+  | { readonly kind: "on_planet_enters_rebellion"; readonly countPerOccurrence: number };
+
+export interface ReinforcementDef {
+  readonly id: EntityId;
+  readonly role: Role;
+  readonly trigger: ReinforcementTrigger;
+  readonly unitTemplateId: UnitTemplateId;
+  readonly count: number;
+  readonly alternateIfPdbRepairedUnitTemplateId?: UnitTemplateId;
+}
+
+export type InstantVictoryPredicate =
+  | { readonly kind: "all_of"; readonly predicates: readonly InstantVictoryPredicate[] }
+  | { readonly kind: "any_of"; readonly predicates: readonly InstantVictoryPredicate[] }
+  | { readonly kind: "any_planet_controlled"; readonly role: Role }
+  | {
+      readonly kind: "specific_planet_plus_others_controlled";
+      readonly role: Role;
+      readonly planetId: PlanetId;
+      readonly otherCount: number;
+    }
+  | { readonly kind: "all_planets_controlled"; readonly role: Role }
+  | { readonly kind: "min_operatives_neutralized"; readonly targetRole: Role; readonly count: number | "all" };
+
+export interface VictoryScheduleDef {
+  readonly vpThreshold: number;
+  readonly insurgentControlledPlanet: number;
+  readonly rebellionPlanet: number;
+  readonly unrestNonRebellionPlanet: number;
+  readonly patrioticPlanet: number;
+  readonly killedEnemyOperative: number;
+  readonly killedFriendlyOperative: number;
+  readonly capturedEnemyOperative: number;
+  readonly capturedFriendlyOperative: number;
+  readonly insurgentIntelObjective: number;
+  readonly hegemonyIntelObjective: number;
+}
+
+export interface ScenarioDef {
+  readonly id: ScenarioId;
+  readonly name: string;
+  readonly setupMode: "early_uprising" | "late_uprising";
+  readonly ruleset: RulesetConfig;
+  readonly turnLimit: number;
+  readonly activeSystemIds: readonly SystemId[];
+  readonly startingForces: {
+    readonly hegemony: {
+      readonly units: readonly { readonly unitTemplateId: UnitTemplateId; readonly count: number }[];
+      readonly operativeIds: readonly OperativeId[];
+      readonly transportIds: readonly TransportId[];
+    };
+    readonly insurgent: {
+      readonly units: readonly { readonly unitTemplateId: UnitTemplateId; readonly count: number }[];
+      readonly operativeIds: readonly OperativeId[];
+      readonly transportIds: readonly TransportId[];
+      readonly possessionIds: readonly PossessionId[];
+    };
+  };
+  readonly reinforcements: readonly ReinforcementDef[];
+  readonly victorySchedule: VictoryScheduleDef;
+  readonly instantVictory: {
+    readonly insurgent?: InstantVictoryPredicate;
+    readonly hegemony?: InstantVictoryPredicate;
+  };
+}
+
+export interface CampaignPack {
+  readonly manifest: CampaignManifest;
+  readonly galaxy: GalaxyDef;
+  readonly factions: FactionsDef;
+  readonly characters: readonly CharacterDef[];
+  readonly units: readonly UnitTemplateDef[];
+  readonly missions: readonly MissionDef[];
+  readonly events: readonly ActionCardDef[];
+  readonly possessions: PossessionsCatalogDef;
+  readonly scenarios: readonly ScenarioDef[];
+}

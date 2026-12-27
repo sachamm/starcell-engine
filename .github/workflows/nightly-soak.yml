@@ -1,0 +1,49 @@
+name: Nightly Soak
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      games_per_shard:
+        description: "Number of headless games to run per shard"
+        required: false
+        default: "1000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-soak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  soak:
+    name: Sharded 10k Soak (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Run soak shard
+        env:
+          GAMES_PER_SHARD: ${{ inputs.games_per_shard || '1000' }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: "10"
+        run: |
+          if [ -f "dist/scripts/soak-star-system.js" ]; then
+            node dist/scripts/soak-star-system.js --shard "$SHARD_INDEX" --shards "$SHARD_TOTAL" --games "$GAMES_PER_SHARD"
+          else
+            echo "Soak runner dist/scripts/soak-star-system.js not yet implemented (scheduled for WS-4)."
+          fi

@@ -1,7 +1,9 @@
+import { deepCloneJson } from "./canonical.js";
 import { projectStateForSide } from "./projection.js";
 import { createRng } from "./rng.js";
 import type {
   ActionEnvelope,
+  ActionErrorCode,
   GameHost,
   GameState,
   ObservedState,
@@ -13,13 +15,39 @@ import type {
 
 export type StateReducer = (state: GameState, envelope: ActionEnvelope) => GameState;
 
+export type ActionLegalityValidator = (
+  observed: ObservedState,
+  envelope: ActionEnvelope,
+) => { readonly valid: true } | { readonly valid: false };
+
 export interface CreateInitialStateOptions {
   readonly campaignId: string;
   readonly scenarioId: string;
-  readonly seed: number;
+  readonly seed: string | number;
   readonly initialPhase?: string;
   readonly initialPendingDecisions?: readonly PendingDecision[];
   readonly secretBaseLocationId?: string | null;
+}
+
+export interface LocalGameHostOptions {
+  readonly reducer?: StateReducer;
+  readonly validateAction?: ActionLegalityValidator;
+}
+
+const STATIC_ERROR_MESSAGES: Record<ActionErrorCode, string> = {
+  STALE_REVISION: "State revision does not match expected revision.",
+  UNEXPECTED_ROLE: "No pending decision for role.",
+  UNEXPECTED_PROMPT: "Prompt is not active for role.",
+  INVALID_ACTION: "Action is not valid for the current prompt.",
+  ENGINE_FAULT: "Action processing failed.",
+};
+
+function makeError(code: ActionErrorCode): SubmitActionResult {
+  return {
+    ok: false,
+    code,
+    message: STATIC_ERROR_MESSAGES[code],
+  };
 }
 
 export function createInitialGameState(options: CreateInitialStateOptions): GameState {
@@ -42,9 +70,7 @@ export function createInitialGameState(options: CreateInitialStateOptions): Game
 }
 
 function defaultReducer(state: GameState, envelope: ActionEnvelope): GameState {
-  const targetPromptId =
-    envelope.action.promptId ??
-    state.pendingDecisions.find((d) => d.role === envelope.role)?.promptId;
+  const targetPromptId = envelope.action.promptId;
 
   let removed = false;
   const remaining = state.pendingDecisions.filter((d) => {
@@ -60,7 +86,7 @@ function defaultReducer(state: GameState, envelope: ActionEnvelope): GameState {
     turn: state.turn,
     phase: state.phase,
     role: envelope.role,
-    action: structuredClone(envelope.action),
+    action: deepCloneJson(envelope.action),
   };
 
   return {
@@ -72,16 +98,24 @@ function defaultReducer(state: GameState, envelope: ActionEnvelope): GameState {
 }
 
 /**
- * Authoritative in-memory GameHost for solo play, local hotseat, and headless AI self-play.
- * Enforces revision concurrency, pendingDecisions ownership, and strict ObservedState projection.
+ * Authoritative in-memory GameHost for solo play (human vs. AI) and headless self-play.
+ * Enforces atomic isolated working-state transactions, strict +1 revision increments,
+ * required promptId matching, non-leaking static error payloads, and strict ObservedState projection.
  */
 export class LocalGameHost implements GameHost {
   #state: GameState;
   readonly #reducer: StateReducer;
+  readonly #validateAction: ActionLegalityValidator | undefined;
 
-  constructor(initialState: GameState, reducer: StateReducer = defaultReducer) {
-    this.#state = structuredClone(initialState);
-    this.#reducer = reducer;
+  constructor(initialState: GameState, reducerOrOptions: StateReducer | LocalGameHostOptions = defaultReducer) {
+    this.#state = deepCloneJson(initialState);
+    if (typeof reducerOrOptions === "function") {
+      this.#reducer = reducerOrOptions;
+      this.#validateAction = undefined;
+    } else {
+      this.#reducer = reducerOrOptions.reducer ?? defaultReducer;
+      this.#validateAction = reducerOrOptions.validateAction;
+    }
   }
 
   getObservedState(role: Role): ObservedState {
@@ -90,54 +124,56 @@ export class LocalGameHost implements GameHost {
 
   submitAction(envelope: ActionEnvelope): SubmitActionResult {
     if (envelope.expectedRevision !== this.#state.revision) {
-      return {
-        ok: false,
-        code: "STALE_REVISION",
-        message: `Expected revision ${this.#state.revision}, received ${envelope.expectedRevision}.`,
-      };
+      return makeError("STALE_REVISION");
     }
 
     const matchingRoleDecisions = this.#state.pendingDecisions.filter((d) => d.role === envelope.role);
     if (matchingRoleDecisions.length === 0) {
-      return {
-        ok: false,
-        code: "UNEXPECTED_ROLE",
-        message: `Role "${envelope.role}" has no pending decision in phase "${this.#state.phase}".`,
-      };
+      return makeError("UNEXPECTED_ROLE");
     }
 
-    if (envelope.action.promptId === undefined && matchingRoleDecisions.length > 1) {
-      return {
-        ok: false,
-        code: "UNEXPECTED_PROMPT",
-        message: `Role "${envelope.role}" has ${matchingRoleDecisions.length} pending decisions; promptId is required.`,
-      };
+    if (typeof envelope.action.promptId !== "string" || envelope.action.promptId.length === 0) {
+      return makeError("UNEXPECTED_PROMPT");
     }
 
-    if (
-      envelope.action.promptId !== undefined &&
-      !matchingRoleDecisions.some((d) => d.promptId === envelope.action.promptId)
-    ) {
-      return {
-        ok: false,
-        code: "UNEXPECTED_PROMPT",
-        message: `Prompt "${envelope.action.promptId}" is not pending for role "${envelope.role}".`,
-      };
+    if (!matchingRoleDecisions.some((d) => d.promptId === envelope.action.promptId)) {
+      return makeError("UNEXPECTED_PROMPT");
     }
 
-    const clonedEnvelope: ActionEnvelope = {
-      expectedRevision: envelope.expectedRevision,
-      role: envelope.role,
-      action: structuredClone(envelope.action),
-    };
-
-    const nextState = this.#reducer(this.#state, clonedEnvelope);
-    if (nextState.revision <= this.#state.revision) {
-      return {
-        ok: false,
-        code: "INVALID_ACTION",
-        message: "Reducer did not advance state revision.",
+    let clonedEnvelope: ActionEnvelope;
+    try {
+      clonedEnvelope = {
+        expectedRevision: envelope.expectedRevision,
+        role: envelope.role,
+        action: deepCloneJson(envelope.action),
       };
+    } catch {
+      return makeError("INVALID_ACTION");
+    }
+
+    if (this.#validateAction !== undefined) {
+      try {
+        const observed = this.getObservedState(envelope.role);
+        const validation = this.#validateAction(observed, clonedEnvelope);
+        if (!validation.valid) {
+          return makeError("INVALID_ACTION");
+        }
+      } catch {
+        return makeError("ENGINE_FAULT");
+      }
+    }
+
+    // Isolated working-state transaction: any throw or invalid revision rolls back completely.
+    let nextState: GameState;
+    try {
+      const workingState = deepCloneJson(this.#state);
+      const candidate = this.#reducer(workingState, clonedEnvelope);
+      if (candidate.revision !== this.#state.revision + 1) {
+        return makeError("INVALID_ACTION");
+      }
+      nextState = deepCloneJson(candidate);
+    } catch {
+      return makeError("ENGINE_FAULT");
     }
 
     this.#state = nextState;
@@ -149,10 +185,10 @@ export class LocalGameHost implements GameHost {
   }
 
   /**
-   * Host-only replay log accessor (intended for save files and server/host diagnostics,
+   * Host-only replay log accessor (intended for save files and host diagnostics,
    * never exposed directly to opponent clients during an active hidden-info match).
    */
   getActionLog(): readonly RecordedAction[] {
-    return structuredClone(this.#state.actionLog);
+    return deepCloneJson(this.#state.actionLog);
   }
 }
