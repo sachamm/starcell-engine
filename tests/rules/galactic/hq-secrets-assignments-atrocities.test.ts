@@ -1931,4 +1931,206 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(afterCheckpoint.hq.locationPlanetId, "p_05");
     assert.equal(afterCheckpoint.hq.cooldownRemainingPlayerTurns, 3);
   });
+
+  it("resolves multi-node choose_one independently, triggers uprising recruitment on rebellion start, and rejects constructor secret targets", () => {
+    const base = {
+      ...createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" }),
+      subPhase: "opposing_search_start",
+    };
+
+    // 1. Two sibling non-random choose_one nodes with disjoint option IDs (plus nested choice)
+    const multiChoiceSecret = {
+      id: "sec_multi_choice",
+      name: "Dual Mandate",
+      secretType: "cache" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [
+            { id: "a_first", effects: [{ kind: "set_loyalty" as const, level: 2 as const, allowTriggerRebellion: false as const }] },
+            {
+              id: "a_second",
+              effects: [
+                {
+                  kind: "choose_one" as const,
+                  chooser: "phasing" as const,
+                  onNoneFeasible: "skip" as const,
+                  options: [
+                    { id: "nested_first", effects: [{ kind: "set_loyalty" as const, level: 1 as const, allowTriggerRebellion: false as const }] },
+                    { id: "nested_second", effects: [{ kind: "set_loyalty" as const, level: -1 as const, allowTriggerRebellion: false as const }] },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [
+            { id: "b_first", effects: [] },
+            { id: "b_second", effects: [{ kind: "record_popular_surge" as const }] },
+          ],
+        },
+      ],
+    };
+    const multiState = {
+      ...base,
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_multi_choice: multiChoiceSecret,
+      },
+      planetarySecrets: {
+        p_05: {
+          planetId: "p_05",
+          secretId: "sec_multi_choice",
+          secretType: "cache" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    // Single selection cannot satisfy multiple nodes
+    assert.equal(
+      validateGalacticAction(multiState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_05",
+        chosenOptionId: "a_second",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(multiState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_05",
+        chosenOptionIds: ["a_second", "nested_second"],
+      }).valid,
+      false,
+    );
+    const multiApplied = applyGalacticAction(multiState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_05",
+      chosenOptionIds: ["a_second", "nested_second", "b_second"],
+    }).state;
+    assert.equal(multiApplied.planets["p_05"]?.loyalty, -1);
+    assert.equal(multiApplied.planets["p_05"]?.popularSurgeEnvironId, "env_p_05");
+
+    // 2. start_rebellion & shift_loyalty(allowTriggerRebellion: true) spawn uprising militia and grant resources
+    const rebBase = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+      insurgentResources: 10,
+    });
+    const rebSecret = {
+      id: "sec_uprising",
+      name: "Popular Uprising",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "start_rebellion" as const }],
+    };
+    const afterStartReb = executePlanetarySecretEffects(rebBase, rebSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterStartReb.planets["p_18"]?.controlState, "rebellion");
+    assert.equal(afterStartReb.unitPool["ins_militia"], rebBase.unitPool["ins_militia"]! - 1);
+    assert.equal(afterStartReb.resources.insurgent, 10 + rebBase.planets["p_18"]!.taxValue);
+    assert.ok(
+      Object.values(afterStartReb.units).some(
+        (u) => u.templateId === "ins_militia" && u.planetId === "p_18" && u.status === "on_map",
+      ),
+    );
+
+    // Exempt secret grants militia without Galactic resource credit
+    const exemptRebState = {
+      ...rebBase,
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_uprising",
+          secretType: "native_ally" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: true,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    const afterExemptReb = executePlanetarySecretEffects(exemptRebState, rebSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterExemptReb.unitPool["ins_militia"], rebBase.unitPool["ins_militia"]! - 1);
+    assert.equal(afterExemptReb.resources.insurgent, 10);
+
+    // shift_loyalty at -2 with allowTriggerRebellion: true also triggers uprising recruitment
+    const shiftRebBase = {
+      ...rebBase,
+      planets: {
+        ...rebBase.planets,
+        p_18: { ...rebBase.planets["p_18"]!, loyalty: -2 as const },
+      },
+    };
+    const afterShiftReb = executePlanetarySecretEffects(
+      shiftRebBase,
+      {
+        ...rebSecret,
+        id: "sec_shift_reb",
+        effects: [
+          {
+            kind: "shift_loyalty" as const,
+            delta: 1,
+            direction: "toward_insurgent" as const,
+            allowTriggerRebellion: true,
+          },
+        ],
+      },
+      { planetId: "p_18", environId: "env_p_18", actorRole: "insurgent" },
+    ).state;
+    assert.equal(afterShiftReb.planets["p_18"]?.controlState, "rebellion");
+    assert.equal(afterShiftReb.unitPool["ins_militia"], rebBase.unitPool["ins_militia"]! - 1);
+    assert.equal(afterShiftReb.resources.insurgent, 10 + rebBase.planets["p_18"]!.taxValue);
+
+    // 3. Prototype-safe secret target validation rejects "constructor" without crashing
+    assert.equal(
+      validateGalacticAction(base, {
+        kind: "galactic.revealSecret",
+        planetId: "constructor",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(
+        { ...base, pendingIntelRewardRole: "insurgent" as const },
+        {
+          kind: "galactic.chooseIntelReward",
+          reward: { kind: "inspect_secret", planetId: "constructor" },
+        },
+      ).valid,
+      false,
+    );
+  });
 });

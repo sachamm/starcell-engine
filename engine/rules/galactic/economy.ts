@@ -89,14 +89,18 @@ export function isCentralGovernmentSeatLost(state: GalacticState): boolean {
 }
 
 export function isProvincialCapitalLost(state: GalacticState, provinceId: EntityId): boolean {
-  const province = state.provinces[provinceId];
+  const province = Object.hasOwn(state.provinces, provinceId)
+    ? state.provinces[provinceId]
+    : undefined;
   if (province === undefined) {
     return true;
   }
   if (province.capitalLost) {
     return true;
   }
-  const capital = state.planets[province.capitalPlanetId];
+  const capital = Object.hasOwn(state.planets, province.capitalPlanetId)
+    ? state.planets[province.capitalPlanetId]
+    : undefined;
   if (capital === undefined) {
     return true;
   }
@@ -281,11 +285,13 @@ export function validatePayUpkeep(
       return { valid: false, reason: `Duplicate unitId "${unitId}" in paidUnitIds.` };
     }
     seenUnits.add(unitId);
-    const unit = state.units[unitId];
+    const unit = Object.hasOwn(state.units, unitId) ? state.units[unitId] : undefined;
     if (unit === undefined || unit.role !== "hegemony" || unit.status !== "on_map") {
       return { valid: false, reason: `Unit "${unitId}" is not an active Hegemony unit on map.` };
     }
-    const tpl = state.unitTemplates[unit.templateId];
+    const tpl = Object.hasOwn(state.unitTemplates, unit.templateId)
+      ? state.unitTemplates[unit.templateId]
+      : undefined;
     if (tpl !== undefined) {
       totalCost += tpl.upkeepCost;
     }
@@ -297,7 +303,9 @@ export function validatePayUpkeep(
       return { valid: false, reason: `Duplicate planetId "${planetId}" in paidPdbPlanetIds.` };
     }
     seenPdbs.add(planetId);
-    const planet = state.planets[planetId];
+    const planet = Object.hasOwn(state.planets, planetId)
+      ? state.planets[planetId]
+      : undefined;
     if (planet === undefined || !isPlanetEligibleForHegemonyPdbUpkeep(planet)) {
       return {
         valid: false,
@@ -775,7 +783,9 @@ export function applyLocalUprisingMilitia(
     spawnedIds.push(unitId);
   }
 
-  const secret = state.planetarySecrets[planet.id];
+  const secret = Object.hasOwn(state.planetarySecrets, planet.id)
+    ? state.planetarySecrets[planet.id]
+    : undefined;
   const secretExemptsCredit =
     secret !== undefined && !secret.permanentlyRemoved && secret.rebellionResourceExempt;
   const appliedCredit = secretExemptsCredit ? 0 : Math.max(0, params.galacticResourceCredit);

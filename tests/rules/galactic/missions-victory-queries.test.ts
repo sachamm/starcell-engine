@@ -1370,4 +1370,72 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(afterPt4.units["u_concealed"]?.revealed, true);
     assert.equal(afterPt4.units["u_temp_revealed"]?.revealed, true);
   });
+
+  it("supports explicit cancellation of optional pending mission prompts (abort / skip / defer)", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+      insurgentResources: 12,
+    });
+    const state = {
+      ...base,
+      questCatalog: {
+        q_opt: { id: "q_opt", setFlags: ["flag_opt"], rewardResources: 5 },
+      },
+      pendingOrbitalStrike: {
+        actorRole: "insurgent" as const,
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+        targetEnvironId: "env_p_01",
+      },
+      pendingResourceTheft: {
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+      },
+      pendingSpecialQuest: {
+        questId: "q_opt",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+      },
+    };
+
+    const aborted = applyGalacticAction(state, {
+      kind: "galactic.orbitalStrike",
+      actorRole: "insurgent",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_01",
+      targetEnvironId: "env_p_01",
+      attributeUsed: "spaceLeadership",
+      abort: true,
+    });
+    assert.equal(aborted.state.pendingOrbitalStrike, null);
+    assert.equal(aborted.state.environs["env_p_01"]?.suppressed, false);
+    assert.equal(aborted.state.operatives["op_ins_1"]?.wounds, 0);
+    assert.deepEqual(aborted.state.rng, state.rng);
+    assert.equal(aborted.beats[0]?.kind, "galactic.orbital_strike_aborted");
+
+    const skipped = applyGalacticAction(aborted.state, {
+      kind: "galactic.resourceTheft",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_01",
+      skip: true,
+    });
+    assert.equal(skipped.state.pendingResourceTheft, null);
+    assert.equal(skipped.state.resources.insurgent, 12);
+    assert.equal(skipped.beats[0]?.kind, "galactic.resource_theft_skipped");
+
+    const deferred = applyGalacticAction(skipped.state, {
+      kind: "galactic.specialQuest",
+      questId: "q_opt",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_01",
+      defer: true,
+    });
+    assert.equal(deferred.state.pendingSpecialQuest, null);
+    assert.equal(deferred.state.resources.insurgent, 12);
+    assert.equal(deferred.state.questProgress.completedQuestIds.length, 0);
+    assert.equal(deferred.state.questProgress.flags["flag_opt"], undefined);
+    assert.equal(deferred.beats[0]?.kind, "galactic.special_quest_deferred");
+  });
 });

@@ -40,7 +40,9 @@ export function isOperativeExcludedByQuestioning(
   state: GalacticState,
   operativeId: OperativeId,
 ): boolean {
-  const op = state.operatives[operativeId];
+  const op = Object.hasOwn(state.operatives, operativeId)
+    ? state.operatives[operativeId]
+    : undefined;
   if (op === undefined) {
     return false;
   }
@@ -54,6 +56,7 @@ export function isOperativeExcludedByQuestioning(
     }
     if (
       other.questioningPrisonerId !== null &&
+      Object.hasOwn(state.operatives, other.questioningPrisonerId) &&
       state.operatives[other.questioningPrisonerId]?.guardedByOperativeId === operativeId
     ) {
       return true;
@@ -69,7 +72,9 @@ export function isPrisonerHealingBlocked(
   state: GalacticState,
   prisonerId: OperativeId,
 ): boolean {
-  const prisoner = state.operatives[prisonerId];
+  const prisoner = Object.hasOwn(state.operatives, prisonerId)
+    ? state.operatives[prisonerId]
+    : undefined;
   if (prisoner === undefined) {
     return false;
   }
@@ -85,7 +90,9 @@ export function validateOperativeAvailableForMission(
   operativeId: OperativeId,
   expectedRole: Role,
 ): GalacticValidationResult {
-  const op = state.operatives[operativeId];
+  const op = Object.hasOwn(state.operatives, operativeId)
+    ? state.operatives[operativeId]
+    : undefined;
   if (
     op === undefined ||
     op.role !== expectedRole ||
@@ -455,7 +462,9 @@ export function validateChooseIntelReward(
   }
 
   if (action.reward.kind === "inspect_secret") {
-    const secret = state.planetarySecrets[action.reward.planetId];
+    const secret = Object.hasOwn(state.planetarySecrets, action.reward.planetId)
+      ? state.planetarySecrets[action.reward.planetId]
+      : undefined;
     if (secret === undefined || secret.permanentlyRemoved || secret.revealed) {
       return {
         valid: false,
@@ -650,6 +659,9 @@ export function validateResourceTheft(
       reason: `Resource Theft action must match pending resolution (${state.pendingResourceTheft.operativeId} on "${state.pendingResourceTheft.targetPlanetId}").`,
     };
   }
+  if (action.skip === true) {
+    return { valid: true };
+  }
   const opCheck = validateOperativeAvailableForMission(state, action.operativeId, "insurgent");
   if (!opCheck.valid) {
     return opCheck;
@@ -670,6 +682,25 @@ export function applyResourceTheft(
   const validation = validateResourceTheft(state, action);
   if (!validation.valid) {
     throw new Error(validation.reason);
+  }
+
+  if (action.skip === true) {
+    const nextState: GalacticState = {
+      ...state,
+      pendingResourceTheft: null,
+    };
+    const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+      kind: "galactic.resource_theft_skipped",
+      actorRole: "insurgent",
+      procedureRoot: "galactic.missions",
+      summary: `Insurgent skipped Resource Theft on "${action.targetPlanetId}".`,
+      detail: {
+        operativeId: action.operativeId,
+        targetPlanetId: action.targetPlanetId,
+        skipped: true,
+      },
+    });
+    return { state: withBeat, beats: [beat] };
   }
 
   const planet = state.planets[action.targetPlanetId]!;
@@ -720,7 +751,9 @@ export function applyResourceTheft(
 // ============================================================================
 
 export function computeOrbitalStrikeDifficulty(state: GalacticState, targetPlanetId: string): number {
-  const planet = state.planets[targetPlanetId];
+  const planet = Object.hasOwn(state.planets, targetPlanetId)
+    ? state.planets[targetPlanetId]
+    : undefined;
   const pdbDefense =
     planet !== undefined && planet.pdbStatus === "up"
       ? Math.max(0, Math.min(2, planet.pdbLevel + (planet.effectivePdbLevelDelta ?? 0)))
@@ -788,6 +821,9 @@ export function validateOrbitalStrike(
       reason: "galactic.orbitalStrike requires an authorized Orbital Strike mission attempt.",
     };
   }
+  if (action.abort === true) {
+    return { valid: true };
+  }
   const opCheck = validateOperativeAvailableForMission(state, action.operativeId, action.actorRole);
   if (!opCheck.valid) {
     return opCheck;
@@ -819,6 +855,27 @@ export function resolveOrbitalStrikeWithRoll(
   const validation = validateOrbitalStrike(state, action);
   if (!validation.valid) {
     throw new Error(validation.reason);
+  }
+
+  if (action.abort === true) {
+    const nextState: GalacticState = {
+      ...state,
+      pendingOrbitalStrike: null,
+    };
+    const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+      kind: "galactic.orbital_strike_aborted",
+      actorRole: action.actorRole,
+      procedureRoot: "galactic.missions",
+      summary: `${action.actorRole} aborted Orbital Strike on "${action.targetEnvironId}".`,
+      detail: {
+        actorRole: action.actorRole,
+        operativeId: action.operativeId,
+        targetPlanetId: action.targetPlanetId,
+        targetEnvironId: action.targetEnvironId,
+        aborted: true,
+      },
+    });
+    return { state: withBeat, beats: [beat], detail: { aborted: true } };
   }
 
   const op = state.operatives[action.operativeId]!;
@@ -1006,6 +1063,9 @@ export function validateSpecialQuest(
       reason: "galactic.specialQuest requires a pending successful Special Quest mission completion.",
     };
   }
+  if (action.defer === true) {
+    return { valid: true };
+  }
   const opCheck = validateOperativeAvailableForMission(state, action.operativeId, "insurgent");
   if (!opCheck.valid) {
     return opCheck;
@@ -1042,6 +1102,26 @@ export function applySpecialQuest(
   const validation = validateSpecialQuest(state, action);
   if (!validation.valid) {
     throw new Error(validation.reason);
+  }
+
+  if (action.defer === true) {
+    const nextState: GalacticState = {
+      ...state,
+      pendingSpecialQuest: null,
+    };
+    const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+      kind: "galactic.special_quest_deferred",
+      actorRole: "insurgent",
+      procedureRoot: "galactic.missions",
+      summary: `Insurgent deferred Special Quest "${action.questId}" on "${action.targetPlanetId}".`,
+      detail: {
+        questId: action.questId,
+        operativeId: action.operativeId,
+        targetPlanetId: action.targetPlanetId,
+        deferred: true,
+      },
+    });
+    return { state: withBeat, beats: [beat] };
   }
 
   const questDef = state.questCatalog![action.questId]!;

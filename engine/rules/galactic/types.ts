@@ -478,7 +478,7 @@ export interface AdjustPdbPostureAction {
 
 export interface RevealAssignmentAction {
   readonly kind: "galactic.revealAssignment";
-  readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string>>;
+  readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string | readonly string[]>>;
 }
 
 export interface ReconstructAssignmentsAction {
@@ -502,6 +502,7 @@ export interface RevealSecretAction {
   readonly discovererOperativeId?: OperativeId;
   readonly missionGroupOperativeIds?: readonly OperativeId[];
   readonly chosenOptionId?: string;
+  readonly chosenOptionIds?: readonly string[];
   readonly viaOrbitalIntel?: boolean;
   readonly discoverySource?: "opposing_search" | "archive";
 }
@@ -543,6 +544,7 @@ export interface OrbitalStrikeAction {
   readonly targetPlanetId: PlanetId;
   readonly targetEnvironId: EnvironId;
   readonly attributeUsed: "spaceLeadership" | "navigation";
+  readonly abort?: boolean;
 }
 
 export interface ResourceTheftAction {
@@ -550,6 +552,7 @@ export interface ResourceTheftAction {
   readonly operativeId: OperativeId;
   readonly targetPlanetId: PlanetId;
   readonly deductFromHegemony?: boolean;
+  readonly skip?: boolean;
 }
 
 export interface SpecialQuestAction {
@@ -558,6 +561,7 @@ export interface SpecialQuestAction {
   readonly operativeId: OperativeId;
   readonly targetPlanetId: PlanetId;
   readonly choiceId?: string;
+  readonly defer?: boolean;
 }
 
 export type GalacticAction =

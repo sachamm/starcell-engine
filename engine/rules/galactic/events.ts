@@ -42,6 +42,7 @@ export interface EffectExecutionScope {
   readonly missionGroupOperativeIds?: readonly OperativeId[];
   readonly designatedTargetOperativeId?: OperativeId;
   readonly chosenOptionId?: string;
+  readonly chosenOptionIds?: readonly string[];
   readonly actorKind?: "operative_group" | "camp";
   readonly missionCode?: MissionCode;
   readonly possessionDeckNonempty?: boolean;
@@ -613,13 +614,108 @@ function appendEventModifier(
   };
 }
 
+function resolveChoiceSelections(scope?: EffectExecutionScope): readonly string[] {
+  if (scope?.chosenOptionIds !== undefined) {
+    return scope.chosenOptionIds;
+  }
+  return scope?.chosenOptionId !== undefined ? [scope.chosenOptionId] : [];
+}
+
+function applyRebellionUprisingRecruitment(
+  state: GalacticState,
+  planetId: PlanetId,
+  preferredEnvironId?: EnvironId,
+): GalacticState {
+  const planet = Object.hasOwn(state.planets, planetId) ? state.planets[planetId] : undefined;
+  if (planet === undefined || planet.politicalState !== "active") {
+    return state;
+  }
+
+  const militiaTplId = Object.keys(state.unitTemplates)
+    .sort(compareOrdinal)
+    .find((tplId) => {
+      const tpl = state.unitTemplates[tplId]!;
+      const available = Object.hasOwn(state.unitPool, tplId) ? state.unitPool[tplId]! : 0;
+      return (
+        tpl.role === "insurgent" &&
+        tpl.recruitmentSources.includes("uprising") &&
+        available > 0
+      );
+    });
+
+  const preferredEnv =
+    preferredEnvironId !== undefined && Object.hasOwn(state.environs, preferredEnvironId)
+      ? state.environs[preferredEnvironId]
+      : undefined;
+  const targetEnvironId =
+    preferredEnv !== undefined && preferredEnv.planetId === planetId && !preferredEnv.devastated
+      ? preferredEnv.id
+      : ([...planet.environIds]
+          .sort(compareOrdinal)
+          .find((eid) => Object.hasOwn(state.environs, eid) && !state.environs[eid]!.devastated) ??
+        null);
+
+  let updatedUnits = state.units;
+  let updatedPool = state.unitPool;
+  let nextUnitSeq = state.nextUnitSeq;
+  if (militiaTplId !== undefined && targetEnvironId !== null) {
+    const unitId = `gal-unit-${nextUnitSeq}`;
+    nextUnitSeq += 1;
+    updatedUnits = {
+      ...state.units,
+      [unitId]: {
+        id: unitId,
+        templateId: militiaTplId,
+        role: "insurgent",
+        provinceId: planet.provinceId,
+        planetId: planet.id,
+        environId: targetEnvironId,
+        status: "on_map",
+        revealed: true,
+      },
+    };
+    updatedPool = {
+      ...state.unitPool,
+      [militiaTplId]: state.unitPool[militiaTplId]! - 1,
+    };
+  }
+
+  const secret = Object.hasOwn(state.planetarySecrets, planetId)
+    ? state.planetarySecrets[planetId]
+    : undefined;
+  const secretExemptsCredit =
+    secret !== undefined && !secret.permanentlyRemoved && secret.rebellionResourceExempt;
+  const credit = secretExemptsCredit ? 0 : Math.max(0, Math.floor(planet.taxValue));
+  const nextInsurgentResources = Math.min(
+    Math.max(0, state.resourceCaps.insurgent),
+    Math.max(0, state.resources.insurgent + credit),
+  );
+  const nextPlanets =
+    updatedUnits !== state.units
+      ? recomputeGalacticPlanetsControl(state.planets, updatedUnits, state.ruleset, [planetId])
+      : state.planets;
+
+  return {
+    ...state,
+    planets: nextPlanets,
+    units: updatedUnits,
+    unitPool: updatedPool,
+    nextUnitSeq,
+    resources: {
+      ...state.resources,
+      insurgent: nextInsurgentResources,
+    },
+  };
+}
+
 function applySingleGalacticEffect(
   state: GalacticState,
   effect: Effect,
   eventId: EntityId,
   targetPhase: string,
   appliedKinds: Effect["kind"][],
-  scope?: EffectExecutionScope,
+  scope: EffectExecutionScope | undefined,
+  choiceCursor: { index: number },
 ): GalacticState {
   appliedKinds.push(effect.kind);
   const actorRole = scope?.actorRole ?? state.activeRole;
@@ -630,7 +726,15 @@ function applySingleGalacticEffect(
       const branch = evaluateGalacticCondition(state, effect.when, scope)
         ? effect.then
         : (effect.else ?? []);
-      return applyGalacticEffectList(state, branch, eventId, targetPhase, appliedKinds, scope);
+      return applyGalacticEffectList(
+        state,
+        branch,
+        eventId,
+        targetPhase,
+        appliedKinds,
+        scope,
+        choiceCursor,
+      );
     }
 
     case "choose_one": {
@@ -656,10 +760,22 @@ function applySingleGalacticEffect(
           targetPhase,
           appliedKinds,
           scope,
+          choiceCursor,
         );
       }
+      const selections = resolveChoiceSelections(scope);
       if (feasible.length === 1) {
-        if (scope?.chosenOptionId !== undefined && feasible[0]!.id !== scope.chosenOptionId) {
+        if (
+          choiceCursor.index < selections.length &&
+          selections[choiceCursor.index] === feasible[0]!.id
+        ) {
+          choiceCursor.index += 1;
+        } else if (
+          scope?.chosenOptionIds === undefined &&
+          scope?.chosenOptionId !== undefined &&
+          choiceCursor.index === 0 &&
+          feasible[0]!.id !== scope.chosenOptionId
+        ) {
           throw new Error(
             `Invalid choose_one option "${scope.chosenOptionId}" for event "${eventId}" (feasible: ${feasible[0]!.id}).`,
           );
@@ -671,15 +787,18 @@ function applySingleGalacticEffect(
           targetPhase,
           appliedKinds,
           scope,
+          choiceCursor,
         );
       }
+      const selectedId = selections[choiceCursor.index];
+      choiceCursor.index += 1;
       const chosen =
-        scope?.chosenOptionId !== undefined
-          ? feasible.find((opt) => opt.id === scope.chosenOptionId)
+        selectedId !== undefined
+          ? feasible.find((opt) => opt.id === selectedId)
           : undefined;
       if (chosen === undefined) {
         throw new Error(
-          `choose_one (${effect.chooser}) for event "${eventId}" requires an explicit chosenOptionId among: ${feasible.map((o) => o.id).join(", ")}.`,
+          `choose_one (${effect.chooser}) #${choiceCursor.index - 1} for event "${eventId}" requires an explicit chosenOptionId among: ${feasible.map((o) => o.id).join(", ")}.`,
         );
       }
       return applyGalacticEffectList(
@@ -689,6 +808,7 @@ function applySingleGalacticEffect(
         targetPhase,
         appliedKinds,
         scope,
+        choiceCursor,
       );
     }
 
@@ -706,6 +826,7 @@ function applySingleGalacticEffect(
         targetPhase,
         appliedKinds,
         scope,
+        choiceCursor,
       );
     }
 
@@ -725,6 +846,7 @@ function applySingleGalacticEffect(
 
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
       const shiftedPlanetIds: PlanetId[] = [];
+      const newlyRebelledPlanetIds: PlanetId[] = [];
       for (const pid of Object.keys(state.planets).sort(compareOrdinal)) {
         if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
@@ -759,6 +881,7 @@ function applySingleGalacticEffect(
             controlState: "rebellion",
             actualController: cell.actualController,
           };
+          newlyRebelledPlanetIds.push(pid);
         } else {
           updatedPlanets[pid] = {
             ...planet,
@@ -766,6 +889,7 @@ function applySingleGalacticEffect(
           };
         }
       }
+      let nextState: GalacticState = { ...state, planets: updatedPlanets };
       if (effect.placeCoupMarker === true && shiftedPlanetIds.length > 0) {
         const updatedEnvirons: Record<EnvironId, GalacticEnvironState> = { ...state.environs };
         let environsChanged = false;
@@ -796,15 +920,14 @@ function applySingleGalacticEffect(
             }
           }
         }
-        const nextState = environsChanged
-          ? { ...state, planets: updatedPlanets, environs: updatedEnvirons }
-          : { ...state, planets: updatedPlanets };
-        return enforceGalacticCampRemovalForPlanets(nextState, shiftedPlanetIds);
+        if (environsChanged) {
+          nextState = { ...nextState, environs: updatedEnvirons };
+        }
       }
-      return enforceGalacticCampRemovalForPlanets(
-        { ...state, planets: updatedPlanets },
-        shiftedPlanetIds,
-      );
+      for (const pid of newlyRebelledPlanetIds) {
+        nextState = applyRebellionUprisingRecruitment(nextState, pid, scope?.environId);
+      }
+      return enforceGalacticCampRemovalForPlanets(nextState, shiftedPlanetIds);
     }
 
     case "set_loyalty": {
@@ -858,10 +981,11 @@ function applySingleGalacticEffect(
         };
         rebelledPlanetIds.push(pid);
       }
-      return enforceGalacticCampRemovalForPlanets(
-        { ...state, planets: updatedPlanets },
-        rebelledPlanetIds,
-      );
+      let nextState: GalacticState = { ...state, planets: updatedPlanets };
+      for (const pid of rebelledPlanetIds) {
+        nextState = applyRebellionUprisingRecruitment(nextState, pid, scope?.environId);
+      }
+      return enforceGalacticCampRemovalForPlanets(nextState, rebelledPlanetIds);
     }
 
     case "stop_rebellion": {
@@ -1700,11 +1824,20 @@ function applyGalacticEffectList(
   eventId: EntityId,
   targetPhase: string,
   appliedKinds: Effect["kind"][],
-  scope?: EffectExecutionScope,
+  scope: EffectExecutionScope | undefined,
+  choiceCursor: { index: number },
 ): GalacticState {
   let current = state;
   for (const effect of effects) {
-    current = applySingleGalacticEffect(current, effect, eventId, targetPhase, appliedKinds, scope);
+    current = applySingleGalacticEffect(
+      current,
+      effect,
+      eventId,
+      targetPhase,
+      appliedKinds,
+      scope,
+      choiceCursor,
+    );
   }
   return current;
 }
@@ -1728,25 +1861,33 @@ export function executeGalacticEventEffects(
     def.targetPhase,
     appliedKinds,
     scope,
+    { index: 0 },
   );
   return { state: nextState, appliedEffectKinds: appliedKinds };
 }
 
 /**
- * Checks whether an effect list requires an explicit player `chosenOptionId`
- * for any reachable non-random `choose_one` node under the supplied discovery context.
+ * Checks whether an effect list requires explicit player option IDs for any reachable
+ * non-random `choose_one` nodes under the supplied discovery context (resolving sibling
+ * and nested choice nodes independently via cursor position).
  */
 export function findRequiredPlayerChoiceOptions(
   state: GalacticState,
   effects: readonly Effect[],
   scope?: EffectExecutionScope,
-): { readonly chooser: "phasing" | "non_phasing" | "owner"; readonly feasibleOptionIds: readonly string[] } | null {
+  choiceCursor: { index: number } = { index: 0 },
+): {
+  readonly chooser: "phasing" | "non_phasing" | "owner";
+  readonly choiceIndex: number;
+  readonly feasibleOptionIds: readonly string[];
+} | null {
+  const selections = resolveChoiceSelections(scope);
   for (const effect of effects) {
     if (effect.kind === "conditional") {
       const branch = evaluateGalacticCondition(state, effect.when, scope)
         ? effect.then
         : (effect.else ?? []);
-      const nested = findRequiredPlayerChoiceOptions(state, branch, scope);
+      const nested = findRequiredPlayerChoiceOptions(state, branch, scope, choiceCursor);
       if (nested !== null) {
         return nested;
       }
@@ -1761,23 +1902,49 @@ export function findRequiredPlayerChoiceOptions(
         continue;
       }
       if (feasible.length === 1) {
-        if (scope?.chosenOptionId !== undefined && feasible[0]!.id !== scope.chosenOptionId) {
-          return { chooser: effect.chooser, feasibleOptionIds: [feasible[0]!.id] };
+        if (
+          choiceCursor.index < selections.length &&
+          selections[choiceCursor.index] === feasible[0]!.id
+        ) {
+          choiceCursor.index += 1;
+        } else if (
+          scope?.chosenOptionIds === undefined &&
+          scope?.chosenOptionId !== undefined &&
+          choiceCursor.index === 0 &&
+          feasible[0]!.id !== scope.chosenOptionId
+        ) {
+          return {
+            chooser: effect.chooser,
+            choiceIndex: choiceCursor.index,
+            feasibleOptionIds: [feasible[0]!.id],
+          };
         }
-        const nested = findRequiredPlayerChoiceOptions(state, feasible[0]!.effects, scope);
+        const nested = findRequiredPlayerChoiceOptions(
+          state,
+          feasible[0]!.effects,
+          scope,
+          choiceCursor,
+        );
         if (nested !== null) {
           return nested;
         }
         continue;
       }
+      const selectedId = selections[choiceCursor.index];
+      const currentIdx = choiceCursor.index;
+      choiceCursor.index += 1;
       const chosen =
-        scope?.chosenOptionId !== undefined
-          ? feasible.find((opt) => opt.id === scope.chosenOptionId)
+        selectedId !== undefined
+          ? feasible.find((opt) => opt.id === selectedId)
           : undefined;
       if (chosen === undefined) {
-        return { chooser: effect.chooser, feasibleOptionIds: feasible.map((opt) => opt.id) };
+        return {
+          chooser: effect.chooser,
+          choiceIndex: currentIdx,
+          feasibleOptionIds: feasible.map((opt) => opt.id),
+        };
       }
-      const nested = findRequiredPlayerChoiceOptions(state, chosen.effects, scope);
+      const nested = findRequiredPlayerChoiceOptions(state, chosen.effects, scope, choiceCursor);
       if (nested !== null) {
         return nested;
       }
@@ -1800,6 +1967,7 @@ export function executePlanetarySecretEffects(
     readonly missionGroupOperativeIds?: readonly OperativeId[];
     readonly designatedTargetOperativeId?: OperativeId;
     readonly chosenOptionId?: string;
+    readonly chosenOptionIds?: readonly string[];
   },
 ): { readonly state: GalacticState; readonly appliedEffectKinds: readonly Effect["kind"][] } {
   if (def.effects.length === 0) {
@@ -1826,7 +1994,11 @@ export function executePlanetarySecretEffects(
         ? { designatedTargetOperativeId: context.designatedTargetOperativeId }
         : {}),
       ...(context.chosenOptionId !== undefined ? { chosenOptionId: context.chosenOptionId } : {}),
+      ...(context.chosenOptionIds !== undefined
+        ? { chosenOptionIds: context.chosenOptionIds }
+        : {}),
     },
+    { index: 0 },
   );
   return { state: nextState, appliedEffectKinds: appliedKinds };
 }
@@ -1847,7 +2019,7 @@ function doesEventTargetPhaseMatch(targetPhase: string, phases: readonly string[
 export function applyActiveGalacticEventsForPhase(
   state: GalacticState,
   phases: string | readonly string[],
-  options?: { readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string>> },
+  options?: { readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string | readonly string[]>> },
 ): GalacticStepResult {
   const phaseList = typeof phases === "string" ? [phases] : phases;
   let current = state;
@@ -1862,16 +2034,18 @@ export function applyActiveGalacticEventsForPhase(
       continue;
     }
 
-    const chosenOptionId =
+    const choice =
       options?.chosenOptionIdByEventId !== undefined &&
       Object.hasOwn(options.chosenOptionIdByEventId, def.id)
         ? options.chosenOptionIdByEventId[def.id]
         : undefined;
-    const exec = executeGalacticEventEffects(
-      current,
-      def,
-      chosenOptionId !== undefined ? { chosenOptionId } : undefined,
-    );
+    const scope =
+      choice === undefined
+        ? undefined
+        : typeof choice === "string"
+          ? { chosenOptionId: choice }
+          : { chosenOptionIds: choice };
+    const exec = executeGalacticEventEffects(current, def, scope);
     current = exec.state;
 
     const beatRes = appendPresentationBeat(current, {

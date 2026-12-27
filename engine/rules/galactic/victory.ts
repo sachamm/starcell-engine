@@ -144,7 +144,7 @@ function selectPlanetsForSubject(
 ): readonly GalacticPlanetState[] {
   if (subject.kind === "named_planet_ids") {
     return subject.planetIds
-      .map((pid) => state.planets[pid])
+      .map((pid) => (Object.hasOwn(state.planets, pid) ? state.planets[pid] : undefined))
       .filter((p): p is GalacticPlanetState => p !== undefined);
   }
   return Object.values(state.planets);

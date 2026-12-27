@@ -63,7 +63,9 @@ export function validatePlaceSecrets(
     seenPlanets.add(placement.planetId);
     seenSecrets.add(placement.secretId);
 
-    const planet = state.planets[placement.planetId];
+    const planet = Object.hasOwn(state.planets, placement.planetId)
+      ? state.planets[placement.planetId]
+      : undefined;
     if (planet === undefined || !planet.secretEligible || planet.politicalState === "destroyed") {
       return { valid: false, reason: `Planet "${placement.planetId}" is not eligible for a Planetary Secret.` };
     }
@@ -148,7 +150,9 @@ export function validateRevealSecret(
     };
   }
 
-  const placed = state.planetarySecrets[action.planetId];
+  const placed = Object.hasOwn(state.planetarySecrets, action.planetId)
+    ? state.planetarySecrets[action.planetId]
+    : undefined;
   if (placed === undefined || placed.permanentlyRemoved) {
     return { valid: false, reason: `No active Planetary Secret exists on planet "${action.planetId}".` };
   }
@@ -205,7 +209,9 @@ export function validateRevealSecret(
   const discoverySource = action.discoverySource ?? "opposing_search";
   const isArchiveTrapDiscovery =
     discoverySource === "archive" && placed.secretType === "trap" && placed.removableByArchive;
-  const secretDef = state.planetarySecretCatalog[placed.secretId];
+  const secretDef = Object.hasOwn(state.planetarySecretCatalog, placed.secretId)
+    ? state.planetarySecretCatalog[placed.secretId]
+    : undefined;
   if (secretDef !== undefined && secretDef.effects.length > 0 && !isArchiveTrapDiscovery) {
     const discoverer =
       action.discovererOperativeId !== undefined &&
@@ -224,11 +230,14 @@ export function validateRevealSecret(
         ? { missionGroupOperativeIds: action.missionGroupOperativeIds }
         : {}),
       ...(action.chosenOptionId !== undefined ? { chosenOptionId: action.chosenOptionId } : {}),
+      ...(action.chosenOptionIds !== undefined
+        ? { chosenOptionIds: action.chosenOptionIds }
+        : {}),
     });
     if (missingChoice !== null) {
       return {
         valid: false,
-        reason: `Planetary Secret "${placed.secretId}" requires an explicit chosenOptionId (${missingChoice.chooser}) among: ${missingChoice.feasibleOptionIds.join(", ")}.`,
+        reason: `Planetary Secret "${placed.secretId}" requires an explicit chosenOptionId (${missingChoice.chooser}, node #${missingChoice.choiceIndex}) among: ${missingChoice.feasibleOptionIds.join(", ")}.`,
       };
     }
   }
@@ -273,6 +282,9 @@ export function applyRevealSecret(
         ? { missionGroupOperativeIds: action.missionGroupOperativeIds }
         : {}),
       ...(action.chosenOptionId !== undefined ? { chosenOptionId: action.chosenOptionId } : {}),
+      ...(action.chosenOptionIds !== undefined
+        ? { chosenOptionIds: action.chosenOptionIds }
+        : {}),
     });
     workingState = exec.state;
     appliedEffectKinds = exec.appliedEffectKinds;
@@ -336,7 +348,9 @@ export function validateArchiveRemoveTrap(
       reason: `Archive trap removal must target pending planet "${state.pendingArchiveTrapPlanetId}", not "${action.planetId}".`,
     };
   }
-  const placed = state.planetarySecrets[action.planetId];
+  const placed = Object.hasOwn(state.planetarySecrets, action.planetId)
+    ? state.planetarySecrets[action.planetId]
+    : undefined;
   if (placed === undefined) {
     return { valid: false, reason: `No Planetary Secret found on planet "${action.planetId}".` };
   }
@@ -520,20 +534,22 @@ export function validateRevealAssignment(
     ) {
       continue;
     }
-    const chosenOptionId =
+    const choice =
       action.chosenOptionIdByEventId !== undefined &&
       Object.hasOwn(action.chosenOptionIdByEventId, def.id)
         ? action.chosenOptionIdByEventId[def.id]
         : undefined;
-    const missingChoice = findRequiredPlayerChoiceOptions(
-      state,
-      def.effects,
-      chosenOptionId !== undefined ? { chosenOptionId } : undefined,
-    );
+    const scope =
+      choice === undefined
+        ? undefined
+        : typeof choice === "string"
+          ? { chosenOptionId: choice }
+          : { chosenOptionIds: choice };
+    const missingChoice = findRequiredPlayerChoiceOptions(state, def.effects, scope);
     if (missingChoice !== null) {
       return {
         valid: false,
-        reason: `Active Galactic Event "${def.id}" requires an explicit chosenOptionIdByEventId["${def.id}"] (${missingChoice.chooser}) among: ${missingChoice.feasibleOptionIds.join(", ")}.`,
+        reason: `Active Galactic Event "${def.id}" requires an explicit chosenOptionIdByEventId["${def.id}"] (${missingChoice.chooser}, node #${missingChoice.choiceIndex}) among: ${missingChoice.feasibleOptionIds.join(", ")}.`,
       };
     }
   }
@@ -698,12 +714,15 @@ export function isHegemonySystemMovementAllowedByAssignment(
   if (!areStrategicAssignmentRestrictionsActive(state)) {
     return true;
   }
-  const planet = state.planets[destinationPlanetId];
+  const planet = Object.hasOwn(state.planets, destinationPlanetId)
+    ? state.planets[destinationPlanetId]
+    : undefined;
   if (planet === undefined) {
     return false;
   }
   const activeCard =
-    state.strategicAssignments.activeCardId !== null
+    state.strategicAssignments.activeCardId !== null &&
+    Object.hasOwn(state.strategicAssignments.catalog, state.strategicAssignments.activeCardId)
       ? state.strategicAssignments.catalog[state.strategicAssignments.activeCardId]
       : undefined;
   if (activeCard !== undefined && activeCard.provinceIds.includes(planet.provinceId)) {
@@ -712,7 +731,9 @@ export function isHegemonySystemMovementAllowedByAssignment(
 
   // Outside named provinces: restricted to systems containing a provincial capital,
   // star-faring homeworld, or Central Government Seat.
-  const system = state.systems[planet.systemId];
+  const system = Object.hasOwn(state.systems, planet.systemId)
+    ? state.systems[planet.systemId]
+    : undefined;
   if (system === undefined) {
     return false;
   }
@@ -864,7 +885,9 @@ export function validateDeclareAtrocity(
     };
   }
 
-  const planet = state.planets[action.planetId];
+  const planet = Object.hasOwn(state.planets, action.planetId)
+    ? state.planets[action.planetId]
+    : undefined;
   if (planet === undefined || planet.politicalState === "destroyed") {
     return { valid: false, reason: `Planet "${action.planetId}" is invalid or already destroyed.` };
   }
@@ -879,7 +902,9 @@ export function validateDeclareAtrocity(
     };
   }
 
-  const unit = state.units[action.unitId];
+  const unit = Object.hasOwn(state.units, action.unitId)
+    ? state.units[action.unitId]
+    : undefined;
   if (unit === undefined || unit.status !== "on_map" || unit.role !== action.actorRole) {
     return { valid: false, reason: `Acting unit "${action.unitId}" is not an active ${action.actorRole} unit.` };
   }
@@ -887,7 +912,9 @@ export function validateDeclareAtrocity(
     return { valid: false, reason: `Acting unit "${action.unitId}" must be located at target planet "${action.planetId}".` };
   }
 
-  const tpl = state.unitTemplates[unit.templateId];
+  const tpl = Object.hasOwn(state.unitTemplates, unit.templateId)
+    ? state.unitTemplates[unit.templateId]
+    : undefined;
   if (tpl === undefined || !tpl.atrocityCapabilities.includes(action.atrocityKind)) {
     return {
       valid: false,
@@ -908,7 +935,9 @@ export function validateDeclareAtrocity(
         reason: `Atrocity target environ "${action.environId}" does not match opportunity environ "${state.atrocityOpportunity.environId}".`,
       };
     }
-    const env = state.environs[action.environId];
+    const env = Object.hasOwn(state.environs, action.environId)
+      ? state.environs[action.environId]
+      : undefined;
     if (env === undefined || env.planetId !== action.planetId) {
       return { valid: false, reason: `Invalid target environ "${action.environId}" for planet "${action.planetId}".` };
     }

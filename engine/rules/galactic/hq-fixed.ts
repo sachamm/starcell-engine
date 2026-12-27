@@ -42,23 +42,29 @@ export type HqSelfDisclosureTrigger =
  * Excludes: forbidden systems, population homeworlds, secret-bearing planets, destroyed planets.
  */
 export function isPlanetHqEligible(state: GalacticState, planetId: PlanetId): boolean {
-  const planet = state.planets[planetId];
+  const planet = Object.hasOwn(state.planets, planetId)
+    ? state.planets[planetId]
+    : undefined;
   if (planet === undefined || planet.politicalState === "destroyed") {
     return false;
   }
-  const system = state.systems[planet.systemId];
+  const system = Object.hasOwn(state.systems, planet.systemId)
+    ? state.systems[planet.systemId]
+    : undefined;
   if (system === undefined || system.hqForbidden) {
     return false;
   }
   if (state.populationHomeworldPlanetIds.includes(planetId)) {
     return false;
   }
-  const placedSecret = state.planetarySecrets[planetId];
+  const placedSecret = Object.hasOwn(state.planetarySecrets, planetId)
+    ? state.planetarySecrets[planetId]
+    : undefined;
   if (placedSecret !== undefined && !placedSecret.permanentlyRemoved) {
     return false;
   }
   return planet.environIds.some((eid) => {
-    const env = state.environs[eid];
+    const env = Object.hasOwn(state.environs, eid) ? state.environs[eid] : undefined;
     return env !== undefined && env.isHqEligible && !env.devastated;
   });
 }
@@ -76,7 +82,9 @@ export function validateFixedBaselineHqSelection(
       reason: "HQ selection must occur during setup strictly before opposing deployment.",
     };
   }
-  const environ = state.environs[environId];
+  const environ = Object.hasOwn(state.environs, environId)
+    ? state.environs[environId]
+    : undefined;
   if (environ === undefined) {
     return { valid: false, reason: `Unknown environ "${environId}".` };
   }

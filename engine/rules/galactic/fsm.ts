@@ -46,7 +46,7 @@ export interface RelocationRecheckHook {
 }
 
 export interface GalacticEventChoiceOptions {
-  readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string>>;
+  readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string | readonly string[]>>;
 }
 
 function finalizeImmediateVictoryIfTriggered(
@@ -275,16 +275,18 @@ export function resolveGalacticEventStage(
       let appliedEffectKinds: readonly string[] = [];
       if (def.duration === "immediate") {
         // Execute immediate declarative effects BEFORE marking the event resolved.
-        const chosenOptionId =
+        const choice =
           options?.chosenOptionIdByEventId !== undefined &&
           Object.hasOwn(options.chosenOptionIdByEventId, def.id)
             ? options.chosenOptionIdByEventId[def.id]
             : undefined;
-        const exec = executeGalacticEventEffects(
-          nextState,
-          def,
-          chosenOptionId !== undefined ? { chosenOptionId } : undefined,
-        );
+        const scope =
+          choice === undefined
+            ? undefined
+            : typeof choice === "string"
+              ? { chosenOptionId: choice }
+              : { chosenOptionIds: choice };
+        const exec = executeGalacticEventEffects(nextState, def, scope);
         nextState = exec.state;
         appliedEffectKinds = exec.appliedEffectKinds;
         resolvedEventIds = [...nextState.galacticEvents.resolvedEventIds, def.id];
@@ -553,7 +555,7 @@ export function runHegemonyCheckpoint(
   options?: {
     readonly relocationRecheckHook?: RelocationRecheckHook;
     readonly relocationArrivalDetected?: boolean;
-    readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string>>;
+    readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string | readonly string[]>>;
   },
 ): GalacticStepResult {
   const isMidTurn = state.stage === "pt2_hegemony" || state.stage === "mid_turn_checkpoint";

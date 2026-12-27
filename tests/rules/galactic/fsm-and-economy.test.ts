@@ -1505,4 +1505,55 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(unrevealedArrivalRes.state.hq.revealed, false);
     assert.equal(unrevealedArrivalRes.state.outcome, null);
   });
+
+  it("resolves Galactic Events with multiple sibling non-random choose_one nodes via chosenOptionIdByEventId array", () => {
+    const multiEvent = {
+      id: "ge_multi_choice",
+      name: "Twin Directives",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [
+            { id: "a1", effects: [{ kind: "set_loyalty" as const, level: 2 as const, allowTriggerRebellion: false as const }] },
+            { id: "a2", effects: [{ kind: "set_loyalty" as const, level: -1 as const, allowTriggerRebellion: false as const }] },
+          ],
+        },
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [
+            { id: "b1", effects: [] },
+            { id: "b2", effects: [{ kind: "record_popular_surge" as const }] },
+          ],
+        },
+      ],
+    };
+    const base = createGalacticTestState({
+      turn: 2,
+      stage: "galactic_event",
+      setupStage: "complete",
+    });
+    const state = {
+      ...base,
+      galacticEvents: {
+        ...base.galacticEvents,
+        catalog: { ...base.galacticEvents.catalog, ge_multi_choice: multiEvent },
+        drawPile: ["ge_multi_choice"],
+      },
+    };
+    assert.throws(() =>
+      resolveGalacticEventStage(state, { chosenOptionIdByEventId: { ge_multi_choice: "a2" } }),
+    );
+    const resolved = resolveGalacticEventStage(state, {
+      chosenOptionIdByEventId: { ge_multi_choice: ["a2", "b2"] },
+    }).state;
+    assert.equal(resolved.planets["p_05"]?.loyalty, -1);
+    assert.equal(resolved.planets["p_05"]?.popularSurgeEnvironId, "env_p_05");
+  });
 });
