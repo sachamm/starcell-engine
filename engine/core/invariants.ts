@@ -323,8 +323,9 @@ export function checkStateInvariants(
       }
     }
 
-    const allowInTransit =
-      frameStack.some((f) => IN_TRANSIT_ALLOWED_FRAMES.has(f.kind)) ||
+    const allowInTransitForUnits = frameStack.some((f) => IN_TRANSIT_ALLOWED_FRAMES.has(f.kind));
+    const allowInTransitForOperativesAndTransports =
+      allowInTransitForUnits ||
       board.activeTurnPhase === "setup" ||
       (state.turn === 1 &&
         (board.activeTurnPhase === "turn_start_heal" || board.activeTurnPhase === "movement"));
@@ -362,7 +363,7 @@ export function checkStateInvariants(
             entityIds: [unit.id],
           });
         }
-      } else if (unit.status === "in_transit" && !allowInTransit) {
+      } else if (unit.status === "in_transit" && !allowInTransitForUnits) {
         violations.push({
           code: "STRANDED_IN_TRANSIT",
           message: `Unit "${unit.id}" is in_transit without an active transit/stabilization frame.`,
@@ -404,7 +405,7 @@ export function checkStateInvariants(
             entityIds: [op.id],
           });
         }
-      } else if (op.lane === "in_transit" && !allowInTransit) {
+      } else if (op.lane === "in_transit" && !allowInTransitForOperativesAndTransports) {
         violations.push({
           code: "STRANDED_IN_TRANSIT",
           message: `Operative "${op.id}" is in_transit without an active transit/stabilization frame.`,
@@ -464,7 +465,7 @@ export function checkStateInvariants(
             entityIds: [tr.id],
           });
         }
-      } else if (tr.zone === "in_transit" && !allowInTransit) {
+      } else if (tr.zone === "in_transit" && !allowInTransitForOperativesAndTransports) {
         violations.push({
           code: "STRANDED_IN_TRANSIT",
           message: `Transport "${tr.id}" is in_transit without an active transit/stabilization frame.`,

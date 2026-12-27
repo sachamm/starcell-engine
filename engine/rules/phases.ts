@@ -393,28 +393,32 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               (payload["environId"] as EnvironId | null | undefined) ??
               null;
 
+            const controlledPlanets = new Set(
+              getControlledPlanetIds(board, activeRole, services.context.ruleset.config),
+            );
+            const isAllowedSetupEnv = (eid: EnvironId): boolean => {
+              const env = board.environs[eid];
+              if (env === undefined) return false;
+              return controlledPlanets.size > 0 && controlledPlanets.has(env.planetId);
+            };
+
             const nextUnits: Record<UnitId, UnitState> = { ...board.units };
             for (const p of placements) {
               const u = nextUnits[p.unitId];
-              if (u !== undefined && u.role === activeRole && u.status === "pool") {
+              if (u !== undefined && u.role === activeRole && u.status === "pool" && isAllowedSetupEnv(p.environId)) {
                 nextUnits[p.unitId] = { ...u, status: "on_map", environId: p.environId };
               }
             }
 
-            // Auto-place any remaining pool units for activeRole respecting stacking limits
-            const controlledPlanets = new Set(
-              getControlledPlanetIds(board, activeRole, services.context.ruleset.config),
-            );
-            const allEnvIds = Object.keys(board.environs).sort(compareOrdinal);
+            // Auto-place remaining pool units strictly within controlled territory respecting stacking limits
+            const controlledEnvIds = Object.keys(board.environs)
+              .sort(compareOrdinal)
+              .filter((eid) => isAllowedSetupEnv(eid));
+            const validPreferredEnvId =
+              preferredEnvId !== null && isAllowedSetupEnv(preferredEnvId) ? preferredEnvId : null;
             const candidateEnvIds = [
-              ...(preferredEnvId !== null && board.environs[preferredEnvId] !== undefined
-                ? [preferredEnvId]
-                : []),
-              ...allEnvIds.filter((eid) => {
-                const env = board.environs[eid]!;
-                return controlledPlanets.has(env.planetId);
-              }),
-              ...allEnvIds,
+              ...(validPreferredEnvId !== null ? [validPreferredEnvId] : []),
+              ...controlledEnvIds,
             ].filter((eid, idx, arr) => arr.indexOf(eid) === idx);
 
             for (const unit of Object.values(nextUnits).sort((a, b) => compareOrdinal(a.id, b.id))) {
@@ -434,7 +438,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
 
             const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
             const nextTransports: Record<TransportId, TransportState> = { ...board.transports };
-            const resolvedOpEnv = preferredEnvId ?? candidateEnvIds[0] ?? null;
+            const resolvedOpEnv = validPreferredEnvId ?? controlledEnvIds[0] ?? null;
             if (resolvedOpEnv !== null) {
               for (const op of Object.values(nextOps)) {
                 if (op.role === activeRole && op.lane === "mission_stack") {
@@ -462,11 +466,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const prompted = makePrompt(nextState, "insurgent", "setup.placeForces", {
                 role: "insurgent",
               });
+              const allocated = makePhasePromptFrame(prompted.state);
               return {
-                state: prompted.state,
+                state: allocated.state,
                 step: {
                   kind: "await",
-                  frame: makePhasePromptFrame(prompted.state),
+                  frame: allocated.frame,
                   decision: { mode: "single", prompt: prompted.prompt },
                 },
               };
@@ -492,11 +497,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           const prompted = makePrompt(state, activeRole, "setup.placeForces", {
             role: activeRole,
           });
+          const allocated = makePhasePromptFrame(prompted.state);
           return {
-            state: prompted.state,
+            state: allocated.state,
             step: {
               kind: "await",
-              frame: makePhasePromptFrame(prompted.state),
+              frame: allocated.frame,
               decision: { mode: "single", prompt: prompted.prompt },
             },
           };
@@ -515,11 +521,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             role: activeRole,
             turn: nextState.turn,
           });
+          const allocated = makePhasePromptFrame(prompted.state);
           return {
-            state: prompted.state,
+            state: allocated.state,
             step: {
               kind: "await",
-              frame: makePhasePromptFrame(prompted.state),
+              frame: allocated.frame,
               decision: { mode: "single", prompt: prompted.prompt },
             },
           };
@@ -531,11 +538,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             const prompted = makePrompt(state, activeRole, "ops.move", {
               role: activeRole,
             });
+            const allocated = makePhasePromptFrame(prompted.state);
             return {
-              state: prompted.state,
+              state: allocated.state,
               step: {
                 kind: "await",
-                frame: makePhasePromptFrame(prompted.state),
+                frame: allocated.frame,
                 decision: { mode: "single", prompt: prompted.prompt },
               },
             };
@@ -552,11 +560,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const prompted = makePrompt(nextState, activeRole, "ops.move", {
                 role: activeRole,
               });
+              const allocated = makePhasePromptFrame(prompted.state);
               return {
-                state: prompted.state,
+                state: allocated.state,
                 step: {
                   kind: "await",
-                  frame: makePhasePromptFrame(prompted.state),
+                  frame: allocated.frame,
                   decision: { mode: "single", prompt: prompted.prompt },
                 },
               };
@@ -571,11 +580,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const prompted = makePrompt(nextState, activeRole, "ops.move", {
                 role: activeRole,
               });
+              const allocated = makePhasePromptFrame(prompted.state);
               return {
-                state: prompted.state,
+                state: allocated.state,
                 step: {
                   kind: "await",
-                  frame: makePhasePromptFrame(prompted.state),
+                  frame: allocated.frame,
                   decision: { mode: "single", prompt: prompted.prompt },
                 },
               };
@@ -589,11 +599,75 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const explicitDone =
                 payload["done"] === true ||
                 payload["pass"] === true ||
-                payload["select_move"] === "end_movement" ||
-                destEnvId === undefined ||
-                board.environs[destEnvId] === undefined;
+                payload["select_move"] === "end_movement";
 
-              if (!explicitDone && destEnvId !== undefined) {
+              const buildInTransitFrame = (
+                targetEnvId: EnvironId,
+              ): { readonly state: GameState; readonly frame: MovementFrame } | null => {
+                const inTransitOps = Object.values(board.operatives)
+                  .filter((o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment)
+                  .sort((a, b) => compareOrdinal(a.id, b.id));
+                if (inTransitOps.length === 0) return null;
+
+                let trId: TransportId | null = null;
+                let paxIds: OperativeId[] = [];
+                let mvMode: "foot" | "transport" = "foot";
+
+                const pilot = inTransitOps.find((o) => {
+                  const c = findCharacterDef(services.context.campaign, o.id);
+                  return o.transportId !== null && c !== undefined && c.navigation >= 1;
+                });
+                if (pilot !== undefined && pilot.transportId !== null) {
+                  trId = pilot.transportId;
+                  const tDef = findTransportDef(services.context.campaign, trId);
+                  const maxSeats = 1 + (tDef?.passengers ?? 2);
+                  const others = inTransitOps.filter(
+                    (o) =>
+                      o.id !== pilot.id &&
+                      (o.transportId === null || o.transportId === trId),
+                  );
+                  paxIds = [pilot.id, ...others.slice(0, Math.max(0, maxSeats - 1)).map((o) => o.id)];
+                  mvMode = "transport";
+                } else {
+                  paxIds = [inTransitOps[0]!.id];
+                  mvMode = "foot";
+                }
+
+                const b2 = requireBoard(state);
+                const { frameId, allocators } = allocateFrameId(b2, "move");
+                return {
+                  state: { ...state, board: { ...b2, allocators } },
+                  frame: {
+                    kind: "movement",
+                    frameId,
+                    role: activeRole,
+                    originEnvironId: null,
+                    destinationEnvironId: targetEnvId,
+                    cohortIds: [],
+                    passengerIds: paxIds,
+                    escortUnitIds: [],
+                    transportId: trId,
+                    mode: mvMode,
+                    stage: "in_transit",
+                    consumedMovementEntityIds: [],
+                  },
+                };
+              };
+
+              if (!explicitDone) {
+                if (destEnvId === undefined || board.environs[destEnvId] === undefined) {
+                  const prompted = makePrompt(state, activeRole, "ops.move", { role: activeRole });
+                  const allocated = makePhasePromptFrame(prompted.state);
+                  return {
+                    state: allocated.state,
+                    step: {
+                      kind: "await",
+                      frame: allocated.frame,
+                      decision: { mode: "single", prompt: prompted.prompt },
+                    },
+                  };
+                }
+
                 let originEnvironId =
                   (payload["originEnvironId"] as EnvironId | null | undefined) ?? null;
                 let cohortIds = (payload["cohortIds"] as readonly string[] | undefined) ?? [];
@@ -613,67 +687,55 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   passengerIds.length === 0 &&
                   escortUnitIds.length === 0
                 ) {
+                  if (state.turn === 1) {
+                    const inTransitBuilt = buildInTransitFrame(destEnvId);
+                    if (inTransitBuilt !== null) {
+                      return {
+                        state: inTransitBuilt.state,
+                        step: { kind: "continue", frame: inTransitBuilt.frame },
+                      };
+                    }
+                  }
+
                   const destPlanetId = board.environs[destEnvId]!.planetId;
                   const destDef = findEnvironDef(services.context.campaign, destEnvId);
                   const destUnitCount = getOnMapUnitsInEnviron(board, destEnvId, activeRole).length;
 
-                  // Prefer landing in_transit operatives/transports first (from-space Turn 1 entry)
-                  const inTransitOps = Object.values(board.operatives)
-                    .filter((o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment)
-                    .sort((a, b) => compareOrdinal(a.id, b.id));
-                  if (inTransitOps.length > 0) {
-                    const pilot = inTransitOps.find((o) => {
-                      const c = findCharacterDef(services.context.campaign, o.id);
-                      return o.transportId !== null && c !== undefined && c.navigation >= 1;
-                    });
-                    if (pilot !== undefined && pilot.transportId !== null) {
-                      transportId = pilot.transportId;
-                      passengerIds = inTransitOps.slice(0, 3).map((o) => o.id);
-                      mode = "transport";
-                      originEnvironId = null;
-                    } else {
-                      passengerIds = [inTransitOps[0]!.id];
-                      mode = "foot";
-                      originEnvironId = null;
-                    }
+                  const movableUnit =
+                    destDef !== undefined && destUnitCount < destDef.size
+                      ? Object.values(board.units)
+                          .filter(
+                            (u) =>
+                              u.role === activeRole &&
+                              u.status === "on_map" &&
+                              !u.movedThisSegment &&
+                              u.environId !== null &&
+                              u.environId !== destEnvId &&
+                              board.environs[u.environId]?.planetId === destPlanetId,
+                          )
+                          .sort((a, b) => compareOrdinal(a.id, b.id))[0]
+                      : undefined;
+                  if (movableUnit !== undefined) {
+                    originEnvironId = movableUnit.environId;
+                    escortUnitIds = [movableUnit.id];
+                    cohortIds = [movableUnit.id];
+                    mode = "military_escort";
                   } else {
-                    // Otherwise try moving an unmoved same-planet military unit or foot operative
-                    const movableUnit =
-                      destDef !== undefined && destUnitCount < destDef.size
-                        ? Object.values(board.units)
-                            .filter(
-                              (u) =>
-                                u.role === activeRole &&
-                                u.status === "on_map" &&
-                                !u.movedThisSegment &&
-                                u.environId !== null &&
-                                u.environId !== destEnvId &&
-                                board.environs[u.environId]?.planetId === destPlanetId,
-                            )
-                            .sort((a, b) => compareOrdinal(a.id, b.id))[0]
-                        : undefined;
-                    if (movableUnit !== undefined) {
-                      originEnvironId = movableUnit.environId;
-                      escortUnitIds = [movableUnit.id];
-                      cohortIds = [movableUnit.id];
-                      mode = "military_escort";
-                    } else {
-                      const movableOp = Object.values(board.operatives)
-                        .filter(
-                          (o) =>
-                            o.role === activeRole &&
-                            o.lane === "mission_stack" &&
-                            !o.movedThisSegment &&
-                            o.environId !== null &&
-                            o.environId !== destEnvId &&
-                            board.environs[o.environId]?.planetId === destPlanetId,
-                        )
-                        .sort((a, b) => compareOrdinal(a.id, b.id))[0];
-                      if (movableOp !== undefined) {
-                        originEnvironId = movableOp.environId;
-                        passengerIds = [movableOp.id];
-                        mode = "foot";
-                      }
+                    const movableOp = Object.values(board.operatives)
+                      .filter(
+                        (o) =>
+                          o.role === activeRole &&
+                          o.lane === "mission_stack" &&
+                          !o.movedThisSegment &&
+                          o.environId !== null &&
+                          o.environId !== destEnvId &&
+                          board.environs[o.environId]?.planetId === destPlanetId,
+                      )
+                      .sort((a, b) => compareOrdinal(a.id, b.id))[0];
+                    if (movableOp !== undefined) {
+                      originEnvironId = movableOp.environId;
+                      passengerIds = [movableOp.id];
+                      mode = "foot";
                     }
                   }
                 }
@@ -704,33 +766,65 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                     step: { kind: "continue", frame: moveFrame },
                   };
                 }
+
+                // No feasible mover for the chosen destination: re-prompt ops.move instead of ending movement
+                const prompted = makePrompt(state, activeRole, "ops.move", { role: activeRole });
+                const allocated = makePhasePromptFrame(prompted.state);
+                return {
+                  state: allocated.state,
+                  step: {
+                    kind: "await",
+                    frame: allocated.frame,
+                    decision: { mode: "single", prompt: prompted.prompt },
+                  },
+                };
               }
 
-              // Land any remaining from-space in_transit operatives/transports before leaving movement
-              const landEnvId = Object.keys(board.environs).sort(compareOrdinal)[0] ?? null;
-              let endMoveBoard = board;
-              if (landEnvId !== null) {
-                let landedAny = false;
-                const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
-                const nextTransports: Record<TransportId, TransportState> = { ...board.transports };
-                for (const op of Object.values(nextOps)) {
-                  if (op.role === activeRole && op.lane === "in_transit") {
-                    nextOps[op.id] = { ...op, lane: "mission_stack", environId: landEnvId };
-                    landedAny = true;
+              // On Turn 1 only, route any remaining from-space in_transit operatives through MovementFrame
+              if (state.turn === 1) {
+                const controlledPlanets = new Set(
+                  getControlledPlanetIds(board, activeRole, services.context.ruleset.config),
+                );
+                const enemyRole = opponentOf(activeRole);
+                const sortedEnvs = Object.keys(board.environs).sort(compareOrdinal);
+                const landingEnvId =
+                  sortedEnvs.find((eid) => controlledPlanets.has(board.environs[eid]!.planetId)) ??
+                  sortedEnvs.find((eid) => getOnMapUnitsInEnviron(board, eid, enemyRole).length === 0) ??
+                  sortedEnvs[0];
+                if (landingEnvId !== undefined) {
+                  const inTransitBuilt = buildInTransitFrame(landingEnvId);
+                  if (inTransitBuilt !== null) {
+                    return {
+                      state: inTransitBuilt.state,
+                      step: { kind: "continue", frame: inTransitBuilt.frame },
+                    };
                   }
                 }
+              }
+
+              // Reconcile any remaining unowned Turn-1 in_transit transports to owner's environ or deck
+              let endMoveBoard = board;
+              if (state.turn === 1) {
+                let reconciled = false;
+                const nextTransports: Record<TransportId, TransportState> = { ...board.transports };
                 for (const tr of Object.values(nextTransports)) {
                   if (tr.role === activeRole && tr.zone === "in_transit") {
-                    nextTransports[tr.id] = { ...tr, zone: "on_map", environId: landEnvId };
-                    landedAny = true;
+                    const owner = tr.ownerOperativeId !== null ? board.operatives[tr.ownerOperativeId] : undefined;
+                    if (owner !== undefined && owner.environId !== null) {
+                      nextTransports[tr.id] = { ...tr, zone: "on_map", environId: owner.environId };
+                    } else {
+                      nextTransports[tr.id] = {
+                        ...tr,
+                        zone: "deck",
+                        environId: null,
+                        ownerOperativeId: null,
+                      };
+                    }
+                    reconciled = true;
                   }
                 }
-                if (landedAny) {
-                  endMoveBoard = {
-                    ...board,
-                    operatives: nextOps,
-                    transports: nextTransports,
-                  };
+                if (reconciled) {
+                  endMoveBoard = { ...board, transports: nextTransports };
                 }
               }
 
@@ -799,11 +893,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
 
           // Default: prompt ops.move if entered without action
           const prompted = makePrompt(state, activeRole, "ops.move", { role: activeRole });
+          const allocated = makePhasePromptFrame(prompted.state);
           return {
-            state: prompted.state,
+            state: allocated.state,
             step: {
               kind: "await",
-              frame: makePhasePromptFrame(prompted.state),
+              frame: allocated.frame,
               decision: { mode: "single", prompt: prompted.prompt },
             },
           };
@@ -877,20 +972,36 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           continue;
         }
 
-        // --- SEARCH PHASE (delegates to WS-3B SearchFrame when eligible) ---
+        // --- SEARCH PHASE (delegates to WS-3B SearchFrame across all searchable environs) ---
         if (board.activeTurnPhase === "search") {
-          const justFinishedSearch =
-            input?.kind === "child_complete" && input.result.kind === "search";
-          const searchable = justFinishedSearch
-            ? null
-            : findNextSearchableEnviron(state, activeRole);
-          const nextState: GameState = {
-            ...state,
-            phase: "mission",
-            board: { ...board, activeTurnPhase: "mission" },
-          };
+          let searchState = state;
+          if (input?.kind === "child_complete" && input.result.kind === "search") {
+            const doneEnvId = input.result.payload["environId"] as EnvironId | undefined;
+            if (doneEnvId !== undefined && board.environs[doneEnvId] !== undefined) {
+              const doneEnv = board.environs[doneEnvId]!;
+              searchState = {
+                ...state,
+                board: {
+                  ...board,
+                  environs: {
+                    ...board.environs,
+                    [doneEnvId]: {
+                      ...doneEnv,
+                      missionPhaseFlags: {
+                        ...doneEnv.missionPhaseFlags,
+                        blockEnemySearch: true,
+                      },
+                    },
+                  },
+                },
+              };
+            }
+          }
+
+          const searchable = findNextSearchableEnviron(searchState, activeRole);
           if (searchable !== null) {
-            const { frameId, allocators } = allocateFrameId(requireBoard(nextState), "search");
+            const b2 = requireBoard(searchState);
+            const { frameId, allocators } = allocateFrameId(b2, "search");
             const searchFrame: SearchFrame = {
               kind: "search",
               frameId,
@@ -905,11 +1016,17 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               returnStage: "choose_order",
             };
             return {
-              state: { ...nextState, board: { ...requireBoard(nextState), allocators } },
+              state: { ...searchState, board: { ...b2, allocators } },
               step: { kind: "continue", frame: searchFrame },
             };
           }
-          state = nextState;
+
+          const b2 = requireBoard(searchState);
+          state = {
+            ...searchState,
+            phase: "mission",
+            board: { ...b2, activeTurnPhase: "mission" },
+          };
           input = undefined;
           continue;
         }
@@ -961,9 +1078,18 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             const nextGroups: Record<EntityId, MissionGroupState> = { ...board.missionGroups };
             let nextEntitySeq = board.allocators.nextEntitySeq;
 
+            const validMissionCodes = new Set(
+              services.context.campaign.missions
+                .filter((m) => m.role === activeRole)
+                .map((m) => m.code),
+            );
+            const assignedOpIds = new Set<OperativeId>();
+
             if (Array.isArray(rawAssignments)) {
               for (const asgn of rawAssignments) {
+                if (!validMissionCodes.has(asgn.missionCode)) continue;
                 const validMembers = (asgn.memberIds as readonly OperativeId[]).filter((id: OperativeId) => {
+                  if (assignedOpIds.has(id)) return false;
                   const op = board.operatives[id];
                   return (
                     op !== undefined &&
@@ -974,6 +1100,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   );
                 });
                 if (validMembers.length === 0) continue;
+                for (const id of validMembers) assignedOpIds.add(id);
                 const gid = `grp_${activeRole}_${nextEntitySeq}`;
                 nextEntitySeq += 1;
                 nextGroups[gid] = {
@@ -1001,9 +1128,11 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 if (envOps.length > 0) {
                   const gid = `grp_${activeRole}_${nextEntitySeq}`;
                   nextEntitySeq += 1;
+                  const requestedCode = payload["missionCode"] as MissionCode | undefined;
                   const code =
-                    (payload["missionCode"] as MissionCode | undefined) ??
-                    selectDefaultMissionCode(state, services.context, targetEnvId, activeRole);
+                    requestedCode !== undefined && validMissionCodes.has(requestedCode)
+                      ? requestedCode
+                      : selectDefaultMissionCode(state, services.context, targetEnvId, activeRole);
                   nextGroups[gid] = {
                     id: gid,
                     role: activeRole,
@@ -1077,11 +1206,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               role: activeRole,
               eligibleOperativeIds: eligibleMissionOps.map((o) => o.id).sort(compareOrdinal),
             });
+            const allocated = makePhasePromptFrame(prompted.state);
             return {
-              state: prompted.state,
+              state: allocated.state,
               step: {
                 kind: "await",
-                frame: makePhasePromptFrame(prompted.state),
+                frame: allocated.frame,
                 decision: { mode: "single", prompt: prompted.prompt },
               },
             };
@@ -1158,16 +1288,23 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
   };
 }
 
-function makePhasePromptFrame(state: GameState): StabilizationFrame {
+function makePhasePromptFrame(state: GameState): {
+  readonly state: GameState;
+  readonly frame: StabilizationFrame;
+} {
   const board = requireBoard(state);
+  const { frameId, allocators } = allocateFrameId(board, "phase_prompt");
   return {
-    kind: "stabilization",
-    frameId: `phase_prompt_${board.allocators.nextFrameSeq}`,
-    pendingCustodyIds: [],
-    pendingTransportReassignments: [],
-    pendingStackOverflowEnvironIds: [],
-    controlFixpointPending: false,
-    instantVictoryCheckPending: false,
+    state: { ...state, board: { ...board, allocators } },
+    frame: {
+      kind: "stabilization",
+      frameId,
+      pendingCustodyIds: [],
+      pendingTransportReassignments: [],
+      pendingStackOverflowEnvironIds: [],
+      controlFixpointPending: false,
+      instantVictoryCheckPending: false,
+    },
   };
 }
 

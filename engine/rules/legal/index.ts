@@ -313,14 +313,53 @@ export function createIntentKernel(): IntentKernel {
             { id: "done", label: "Confirm Prisoner Guards", enabled: true },
           ]);
 
-        case "ops.move":
+        case "ops.move": {
+          const allEnvOpts = listAllEnvironOptions(view);
+          const hasInTransit = (view.planets ?? []).length > 0 && view.turn === 1;
+          const feasibleDestIds = new Set<string>();
+
+          // Determine destinations that actually have a feasible unmoved same-planet mover
+          for (const p of view.planets ?? []) {
+            for (const dest of p.environs) {
+              let destSize = 1;
+              for (const sys of catalog.systems) {
+                const pDef = sys.planets.find((pd) => pd.id === p.id);
+                const eDef = pDef?.environs.find((ed) => ed.id === dest.id);
+                if (eDef !== undefined) destSize = eDef.size;
+              }
+              const destUnitCount = dest.military.reduce(
+                (sum, m) =>
+                  m.role === prompt.role
+                    ? sum + (m.kind === "revealed_unit" ? 1 : m.count)
+                    : sum,
+                0,
+              );
+              const hasSamePlanetMover = p.environs.some((orig) => {
+                if (orig.id === dest.id) return false;
+                const hasUnit =
+                  destUnitCount < destSize &&
+                  orig.military.some((m) => m.kind === "revealed_unit" && m.role === prompt.role);
+                const hasOp = orig.operatives.some(
+                  (o) => o.role === prompt.role && o.lane === "mission_stack",
+                );
+                return hasUnit || hasOp;
+              });
+              if (hasSamePlanetMover || hasInTransit) {
+                feasibleDestIds.add(dest.id);
+              }
+            }
+          }
+
           return makeSimpleBuilder("ops.move", "select_move", [
             { id: "end_movement", label: "End Movement", enabled: true, data: { done: true } },
-            ...listAllEnvironOptions(view).map((opt) => ({
-              ...opt,
-              data: { ...(opt.data ?? {}), destinationEnvironId: opt.id },
-            })),
+            ...allEnvOpts
+              .filter((opt) => feasibleDestIds.has(opt.id))
+              .map((opt) => ({
+                ...opt,
+                data: { ...(opt.data ?? {}), destinationEnvironId: opt.id },
+              })),
           ]);
+        }
 
         case "ops.reorganize":
           return makeSimpleBuilder("ops.reorganize", "reorganize_stacks", listAllEnvironOptions(view));
