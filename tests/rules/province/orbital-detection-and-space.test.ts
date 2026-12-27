@@ -275,6 +275,11 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
     if (!samePhaseDrift.ok) {
       assert.equal(samePhaseDrift.code, "DRIFT_RECOVERY_NEXT_TURN_ONLY");
     }
+    const badPlanetDrift = applyDriftRecovery(deepUnit, "sys_alpha", "planet_c", systems);
+    assert.equal(badPlanetDrift.ok, false);
+    if (!badPlanetDrift.ok) {
+      assert.equal(badPlanetDrift.code, "ILLEGAL_DRIFT_RECOVERY_PLANET");
+    }
     const recovered = applyDriftRecovery(deepUnit, "sys_alpha", "planet_a", systems);
     assert.equal(recovered.ok, true);
     if (recovered.ok) {

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildLegalHqRelocations,
   buildLegalHqSweeps,
   computeHqEffectiveHiding,
   createInitialHqState,
   decrementHqCooldown,
   destroyHqTier2,
+  handleHqInitiateRelocation,
   HQ_DECISION_KINDS,
   initiateHqRelocation,
   interruptHqRelocation,
@@ -14,6 +16,7 @@ import {
   resolveHqSweep,
   sampleAutomaticHostExclusions,
   selectSetupHq,
+  validateHqRelocationInit,
   type HqSiteCandidate,
 } from "../../../engine/rules/hq/index.js";
 
@@ -494,5 +497,63 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
     assert.equal(destroyed.inTransit, null);
     assert.equal(destroyed.hqOriginDeploymentsProhibited, true);
     assert.deepEqual(HQ_DECISION_KINDS, ["hq.setupSelect", "hq.initiateRelocation", "hq.sweep"]);
+  });
+
+  it("enforces per-transport destination reachability in enumeration and validation", () => {
+    const origin = makeSite({ environId: "env_orig", planetId: "planet_a", systemId: "sys_alpha" });
+    const reachableDest = makeSite({ environId: "env_near", planetId: "planet_b", systemId: "sys_beta" });
+    const unreachableDest = makeSite({ environId: "env_far", planetId: "planet_c", systemId: "sys_isolated" });
+    const placed = selectSetupHq(
+      createInitialHqState({ mode: "relocatable_extension", tier: "province", startingPrivateBalance: 4 }),
+      origin,
+    );
+    assert.equal(placed.ok, true);
+    if (!placed.ok) return;
+
+    const ctx = {
+      sites: [origin, reachableDest, unreachableDest],
+      transports: [
+        {
+          transportId: "tr_01",
+          pilotId: "op_01",
+          pilotNavigation: 2,
+          pilotOwnsTransport: true,
+          transportDamaged: false,
+          reachableSystemIds: ["sys_alpha", "sys_beta"],
+        },
+      ],
+      currentTurn: 1,
+      currentPlayerTurnOrdinal: 1,
+      isStartOfInsurgentCharacterMovement: true,
+    };
+
+    const legal = buildLegalHqRelocations(placed.state, ctx);
+    assert.equal(legal.length, 1);
+    assert.equal(legal[0]?.destinationEnvironId, "env_near");
+
+    const rejectedHandler = handleHqInitiateRelocation(
+      placed.state,
+      { destinationEnvironId: "env_far", transportId: "tr_01", pilotId: "op_01" },
+      ctx,
+      false,
+    );
+    assert.equal(rejectedHandler.ok, false);
+    assert.equal(rejectedHandler.code, "DESTINATION_UNREACHABLE");
+
+    const directErr = validateHqRelocationInit(placed.state, {
+      destination: unreachableDest,
+      transportId: "tr_01",
+      pilotId: "op_01",
+      pilotNavigation: 2,
+      pilotOwnsTransport: true,
+      transportDamaged: false,
+      currentTurn: 1,
+      currentPlayerTurnOrdinal: 1,
+      isStartOfInsurgentCharacterMovement: true,
+      departureDetected: false,
+      destinationReachableByTransport: false,
+    });
+    assert.notEqual(directErr, null);
+    assert.equal(directErr?.code, "DESTINATION_UNREACHABLE");
   });
 });

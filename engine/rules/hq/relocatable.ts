@@ -216,6 +216,13 @@ export function validateHqRelocationInit(
       message: "HQ relocation requires an undamaged friendly personal transport piloted by its owner with navigation >= 1.",
     };
   }
+  if (input.destinationReachableByTransport === false) {
+    return {
+      ok: false,
+      code: "DESTINATION_UNREACHABLE",
+      message: `Destination environ ${input.destination.environId} is unreachable by transport ${input.transportId}.`,
+    };
+  }
   const cost = getHqRelocationCost(state.tier);
   if (state.insurgentPrivateBalance < cost) {
     return {

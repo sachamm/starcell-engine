@@ -1,4 +1,4 @@
-import type { EntityId, EnvironId, OperativeId, TransportId } from "../../core/ids.js";
+import type { EntityId, EnvironId, OperativeId, SystemId, TransportId } from "../../core/ids.js";
 import {
   canPilotRelocateHq,
   getHqRelocationCost,
@@ -41,10 +41,31 @@ export interface HqRelocationLegalContext {
     readonly pilotNavigation: number;
     readonly pilotOwnsTransport: boolean;
     readonly transportDamaged: boolean;
+    readonly reachableEnvironIds?: readonly EnvironId[];
+    readonly reachableSystemIds?: readonly SystemId[];
   }[];
   readonly currentTurn: number;
   readonly currentPlayerTurnOrdinal: number;
   readonly isStartOfInsurgentCharacterMovement: boolean;
+}
+
+function isDestinationReachableByTransport(
+  transport: HqRelocationLegalContext["transports"][number],
+  site: HqSiteCandidate,
+): boolean {
+  if (
+    transport.reachableEnvironIds !== undefined &&
+    !transport.reachableEnvironIds.includes(site.environId)
+  ) {
+    return false;
+  }
+  if (
+    transport.reachableSystemIds !== undefined &&
+    !transport.reachableSystemIds.includes(site.systemId)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export interface HqSweepLegalContext {
@@ -116,6 +137,7 @@ export function buildLegalHqRelocations(
     if (site.environId === state.locationEnvironId) continue;
     if (!isEnvironHqEligibleForRelocation(site)) continue;
     for (const transport of eligibleTransports) {
+      if (!isDestinationReachableByTransport(transport, site)) continue;
       actions.push(
         Object.freeze({
           destinationEnvironId: site.environId,
@@ -202,6 +224,7 @@ export function handleHqInitiateRelocation(
     currentPlayerTurnOrdinal: ctx.currentPlayerTurnOrdinal,
     isStartOfInsurgentCharacterMovement: ctx.isStartOfInsurgentCharacterMovement,
     departureDetected,
+    destinationReachableByTransport: isDestinationReachableByTransport(transport, site),
   };
   const err = validateHqRelocationInit(state, initInput);
   if (err !== null) return err;

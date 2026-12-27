@@ -129,6 +129,7 @@ export interface HqRelocationInitInput {
   readonly currentPlayerTurnOrdinal: number;
   readonly isStartOfInsurgentCharacterMovement: boolean;
   readonly departureDetected: boolean;
+  readonly destinationReachableByTransport?: boolean;
 }
 
 export interface HqRelocationInitResult {

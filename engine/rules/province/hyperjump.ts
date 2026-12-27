@@ -320,6 +320,19 @@ export function applyDriftRecovery(
       message: `System ${targetSystemId} is not a legal recovery destination for ${unit.driftState} from ${originSystemId}.`,
     };
   }
+  if (targetPlanetId !== null) {
+    const targetSystem = systems.find((s) => s.id === targetSystemId);
+    if (
+      targetSystem === undefined ||
+      !targetSystem.planets.some((p) => p.id === targetPlanetId)
+    ) {
+      return {
+        ok: false,
+        code: "ILLEGAL_DRIFT_RECOVERY_PLANET",
+        message: `Planet ${targetPlanetId} does not belong to drift recovery system ${targetSystemId}.`,
+      };
+    }
+  }
   return {
     ok: true,
     unit: Object.freeze({
