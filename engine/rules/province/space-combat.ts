@@ -253,6 +253,49 @@ export function validateDeclareSpaceBattle(params: {
 }
 
 /**
+ * Computes the maximum total whole-unit `spaceCombat` achievable without exceeding `lossBudget`
+ * using 0-1 knapsack dynamic programming.
+ */
+function computeMaxFeasibleSpaceLoss(
+  availableUnits: readonly SpaceUnitState[],
+  lossBudget: number,
+): number {
+  const budget = Math.floor(lossBudget);
+  if (budget <= 0) {
+    return 0;
+  }
+  const weights: number[] = [];
+  let totalStrength = 0;
+  for (const unit of availableUnits) {
+    const w = Math.floor(unit.spaceCombat);
+    if (w > 0 && w <= budget) {
+      weights.push(w);
+      totalStrength += w;
+    }
+  }
+  if (totalStrength <= budget) {
+    return totalStrength;
+  }
+  const achievable = new Uint8Array(budget + 1);
+  achievable[0] = 1;
+  let maxAchievable = 0;
+  for (const w of weights) {
+    for (let s = budget; s >= w; s -= 1) {
+      if (achievable[s - w] === 1 && achievable[s] === 0) {
+        achievable[s] = 1;
+        if (s > maxAchievable) {
+          maxAchievable = s;
+          if (maxAchievable === budget) {
+            return budget;
+          }
+        }
+      }
+    }
+  }
+  return maxAchievable;
+}
+
+/**
  * Allocates whole-unit space losses without exceeding the loss budget, and collects any
  * loaded ground units destroyed when their carrier is eliminated.
  */
@@ -295,16 +338,13 @@ export function allocateSpaceLosses(params: {
     };
   }
 
-  // Whole-unit fulfillment check: cannot leave an unselected unit that still fits within remaining budget
-  const remainingBudget = params.lossBudget - spentStrength;
-  const canStillFit = params.availableUnits.some(
-    (u) => !selectedSet.has(u.unitId) && u.spaceCombat > 0 && u.spaceCombat <= remainingBudget,
-  );
-  if (canStillFit) {
+  // Global optimal whole-unit fulfillment check: must equal maximum feasible removal across all available units
+  const maxFeasible = computeMaxFeasibleSpaceLoss([...byId.values()], params.lossBudget);
+  if (spentStrength !== maxFeasible) {
     return {
       ok: false,
       code: "INCOMPLETE_LOSS_ALLOCATION",
-      message: "Loss allocation must fulfill as much of the loss budget as possible with whole units.",
+      message: `Selected space losses (${spentStrength}) must equal maximum feasible whole-unit removal (${maxFeasible}) for budget ${params.lossBudget}.`,
     };
   }
 

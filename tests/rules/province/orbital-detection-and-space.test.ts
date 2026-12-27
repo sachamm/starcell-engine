@@ -382,6 +382,29 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
       assert.deepEqual(alloc.destroyedCargoUnitIds, ["g1", "g2"]);
     }
 
+    // Global optimal whole-unit loss allocation: strengths [4, 3, 3] with budget 6 requires [3, 3] (=6), rejecting [4] (=4)
+    const s4 = makeSpaceUnit({ unitId: "s4", spaceCombat: 4 });
+    const s3a = makeSpaceUnit({ unitId: "s3a", spaceCombat: 3 });
+    const s3b = makeSpaceUnit({ unitId: "s3b", spaceCombat: 3 });
+    const suboptimalAlloc = allocateSpaceLosses({
+      availableUnits: [s4, s3a, s3b],
+      selectedUnitIds: ["s4"],
+      lossBudget: 6,
+    });
+    assert.equal(suboptimalAlloc.ok, false);
+    if (!suboptimalAlloc.ok) {
+      assert.equal(suboptimalAlloc.code, "INCOMPLETE_LOSS_ALLOCATION");
+    }
+    const optimalAlloc = allocateSpaceLosses({
+      availableUnits: [s4, s3a, s3b],
+      selectedUnitIds: ["s3a", "s3b"],
+      lossBudget: 6,
+    });
+    assert.equal(optimalAlloc.ok, true);
+    if (optimalAlloc.ok) {
+      assert.equal(optimalAlloc.spentStrength, 6);
+    }
+
     // One-sided raking fire & fleet detachment attack
     const rake = resolveRakingFireRoll(buildRakingFireProfile(6, 3), 5);
     assert.equal(rake.firerLossBudget, 0);
