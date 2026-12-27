@@ -495,7 +495,7 @@ test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat pr
   });
   assert.deepEqual(emptyAttackersPreview, { kind: "unknown", reason: "incomplete_draft" });
 
-  // Pre-review P2: targeted search with unavailable targetGroupId returns unrevealed_target_state (never falls back to all hiding ops)
+  // Pre-review P2: targeted search with unavailable targetGroupId returns unrevealed_target_state AND offers zero items in drawer/validator
   const unknownTargetSearch = queries.previewSearchOdds(hegObs, hegCatalog, {
     environId: "env_01",
     searchType: "military",
@@ -504,6 +504,25 @@ test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat pr
     targetGroupId: "grp_missing_or_hidden",
   });
   assert.deepEqual(unknownTargetSearch, { kind: "unknown", reason: "unrevealed_target_state" });
+  const missingTargetRespondPrompt = {
+    promptId: "p_sr_missing",
+    role: "insurgent" as const,
+    kind: "search.respond" as const,
+    context: { environId: "env_01", searchType: "military", targetGroupId: "grp_missing_or_hidden" },
+  };
+  assert.deepEqual(
+    listEligibleDrawerItemIds(insObs, insCatalog, missingTargetRespondPrompt, {}),
+    [],
+  );
+  assert.equal(
+    kernel.intents.validateIntent(
+      insObs,
+      missingTargetRespondPrompt,
+      { kind: "search.respond", payload: { declaredItemIds: ["ecm_scrambler"] } },
+      insCatalog,
+    ).valid,
+    false,
+  );
 
   // FS3-P2-3: solo_v1: continuation wrapper without `state` is rejected BEFORE importState is called
   let importStateCalled = false;

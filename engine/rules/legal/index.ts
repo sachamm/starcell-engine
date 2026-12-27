@@ -1526,12 +1526,18 @@ export function createIntentKernel(): IntentKernel {
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
           const targetGroupId = typeof ctx["targetGroupId"] === "string" ? ctx["targetGroupId"] : null;
           let ownerOperativeIds: ReadonlySet<string> | undefined;
-          if (targetGroupId !== null && envId !== null) {
-            const envLoc = findObservedEnviron(view, envId);
-            const grp = envLoc?.environ.missionGroups.find((g) => g.id === targetGroupId);
-            if (grp !== undefined && grp.memberIds !== null) {
-              ownerOperativeIds = new Set(grp.memberIds);
+          if (targetGroupId !== null) {
+            const members = new Set<string>();
+            if (envId !== null) {
+              const envLoc = findObservedEnviron(view, envId);
+              const grp = envLoc?.environ.missionGroups.find((g) => g.id === targetGroupId);
+              if (grp !== undefined && grp.memberIds !== null) {
+                for (const mid of grp.memberIds) {
+                  members.add(mid);
+                }
+              }
             }
+            ownerOperativeIds = members;
           }
           const eligibleItems = listEligibleViewerItems(
             view,

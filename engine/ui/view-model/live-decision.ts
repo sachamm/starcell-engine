@@ -486,14 +486,20 @@ export function listEligibleDrawerItemIds(
     }
   } else if (prompt.kind === "search.respond") {
     const targetGroupId = typeof ctx["targetGroupId"] === "string" ? ctx["targetGroupId"] : null;
-    if (targetGroupId !== null && scopedEnvId !== null) {
-      for (const planet of observed.planets ?? []) {
-        const env = planet.environs.find((e) => e.id === scopedEnvId);
-        const grp = env?.missionGroups.find((g) => g.id === targetGroupId);
-        if (grp !== undefined && grp.memberIds !== null) {
-          participantIds = new Set(grp.memberIds);
+    if (targetGroupId !== null) {
+      const members = new Set<string>();
+      if (scopedEnvId !== null) {
+        for (const planet of observed.planets ?? []) {
+          const env = planet.environs.find((e) => e.id === scopedEnvId);
+          const grp = env?.missionGroups.find((g) => g.id === targetGroupId);
+          if (grp !== undefined && grp.memberIds !== null) {
+            for (const mid of grp.memberIds) {
+              members.add(mid);
+            }
+          }
         }
       }
+      participantIds = members;
     }
   } else if (prompt.kind === "opcombat.engage" && Array.isArray(ctx["attackerIds"])) {
     participantIds = new Set(
