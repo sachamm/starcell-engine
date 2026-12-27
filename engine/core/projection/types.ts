@@ -101,6 +101,12 @@ export interface ObservedTurnContext {
   readonly intelObjective: Readonly<Record<Role, boolean>>;
 }
 
+export interface ObservedTerminalOutcome {
+  readonly winner: Role | null;
+  readonly reason: string;
+  readonly finalVp: Readonly<Record<Role, number>>;
+}
+
 /**
  * Role-filtered projection safe to send to a human UI or AI PlayerAgent.
  * Never includes host RNG internals, authoritative revision, or unrevealed opponent secrets.
@@ -128,4 +134,5 @@ export interface ObservedState {
   readonly lastKnown?: readonly LastKnownSnapshot[];
   readonly undoStatus?: UndoStatus;
   readonly eventCursor?: number;
+  readonly terminalOutcome?: ObservedTerminalOutcome;
 }

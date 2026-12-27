@@ -186,9 +186,10 @@ test("Gate G: mid-interrupt save/load (including mid-simultaneous-barrier), fing
   const storage = host.createSessionStorageClient();
 
   // Commit insurgent side of simultaneous barrier, then save mid-barrier!
+  const insView = await ins.getView();
   const res1 = await ins.submit({
-    expectedView: (await ins.getView()).view,
-    promptId: "p_ins",
+    expectedView: insView.view,
+    promptId: insView.observed.visiblePrompts![0]!.promptId,
     action: { kind: "loss.allocate", payload: { remove: ["u1"] } },
   });
   assert.equal(res1.ok, true);
@@ -217,17 +218,19 @@ test("Gate G: mid-interrupt save/load (including mid-simultaneous-barrier), fing
   assert.equal(restoredHost.getStateHash(), host.getStateHash());
 
   const hegRestored = restoredHost.createSeatClient("hegemony");
+  const hegRestoredView = await hegRestored.getView();
   const res2Restored = await hegRestored.submit({
-    expectedView: (await hegRestored.getView()).view,
-    promptId: "p_heg",
+    expectedView: hegRestoredView.view,
+    promptId: hegRestoredView.observed.visiblePrompts![0]!.promptId,
     action: { kind: "loss.allocate", payload: { remove: ["u2"] } },
   });
   assert.equal(res2Restored.ok, true);
 
   // Also finish on original host and compare final hashes
+  const hegOrigView = await heg.getView();
   const res2Original = await heg.submit({
-    expectedView: (await heg.getView()).view,
-    promptId: "p_heg",
+    expectedView: hegOrigView.view,
+    promptId: hegOrigView.observed.visiblePrompts![0]!.promptId,
     action: { kind: "loss.allocate", payload: { remove: ["u2"] } },
   });
   assert.equal(res2Original.ok, true);

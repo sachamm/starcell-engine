@@ -4,10 +4,99 @@ import type {
   HandlerServices,
   RulesKernel,
 } from "../../rules/contracts.js";
+import { canonicalStringify } from "../canonical.js";
 import type { DecisionWindow, PendingDecision } from "../decisions.js";
-import type { GameOutcome, ResolutionFrame, StepResult } from "../frames.js";
+import type { GameOutcome, ResolutionFrame, ResolutionFrameKind, StepResult } from "../frames.js";
+import { getTotalDraws } from "../rng.js";
 import type { GameState } from "../state.js";
-import type { SchedulerRunResult } from "./types.js";
+import type { SchedulerRunResult, TransactionUndoFlags } from "./types.js";
+
+const CARD_ACCESS_FRAME_KINDS: ReadonlySet<ResolutionFrameKind> = new Set([
+  "mission_card",
+  "bonus_draw_batch",
+  "mission_cleanup",
+]);
+
+const HIDDEN_INSPECTION_FRAME_KINDS: ReadonlySet<ResolutionFrameKind> = new Set([
+  "search",
+  "detection",
+]);
+
+const IRREVERSIBLE_FRAME_KINDS: ReadonlySet<ResolutionFrameKind> = new Set([
+  "detection",
+  "defense_fire",
+  "military_combat",
+  "loss_allocation",
+  "search",
+  "operative_combat",
+  "mission_card",
+  "bonus_draw_batch",
+  "rebellion_spawn",
+  "rebellion_combat_sequence",
+]);
+
+function detectStepUndoFlags(
+  prevState: GameState,
+  nextState: GameState,
+  step: StepResult,
+  activeFrameKind?: ResolutionFrameKind,
+): TransactionUndoFlags {
+  const pushedOrContinuedKind: ResolutionFrameKind | undefined =
+    step.kind === "continue" || step.kind === "await"
+      ? step.frame.kind
+      : step.kind === "push"
+        ? step.child.kind
+        : undefined;
+
+  const deckChanged =
+    canonicalStringify(prevState.actionDeck ?? null) !==
+    canonicalStringify(nextState.actionDeck ?? null);
+  const newEvents = (nextState.events ?? []).slice(prevState.events?.length ?? 0);
+  const cardEvent = newEvents.some(
+    (e) =>
+      e.kind.startsWith("deck.") ||
+      e.kind.startsWith("card.") ||
+      e.kind.startsWith("mission.card"),
+  );
+  const cardAccessed =
+    deckChanged ||
+    cardEvent ||
+    (activeFrameKind !== undefined && CARD_ACCESS_FRAME_KINDS.has(activeFrameKind)) ||
+    (pushedOrContinuedKind !== undefined && CARD_ACCESS_FRAME_KINDS.has(pushedOrContinuedKind));
+
+  const grantsChanged =
+    canonicalStringify(prevState.revealGrants ?? []) !==
+    canonicalStringify(nextState.revealGrants ?? []);
+  const lastKnownChanged =
+    canonicalStringify(prevState.lastKnownByRole ?? null) !==
+    canonicalStringify(nextState.lastKnownByRole ?? null);
+  const secretBaseNewlyRevealed = !prevState.secretBase.revealed && nextState.secretBase.revealed;
+  let unitNewlyRevealed = false;
+  if (prevState.board !== undefined && nextState.board !== undefined) {
+    for (const [uid, nextUnit] of Object.entries(nextState.board.units)) {
+      if (nextUnit.revealed && prevState.board.units[uid]?.revealed === false) {
+        unitNewlyRevealed = true;
+        break;
+      }
+    }
+  }
+  const hiddenInspected =
+    grantsChanged ||
+    lastKnownChanged ||
+    secretBaseNewlyRevealed ||
+    unitNewlyRevealed ||
+    (activeFrameKind !== undefined && HIDDEN_INSPECTION_FRAME_KINDS.has(activeFrameKind)) ||
+    (pushedOrContinuedKind !== undefined && HIDDEN_INSPECTION_FRAME_KINDS.has(pushedOrContinuedKind));
+
+  const rngConsumed = getTotalDraws(nextState.rng) > getTotalDraws(prevState.rng);
+  const irreversibleEffect =
+    rngConsumed ||
+    step.kind === "terminal" ||
+    (activeFrameKind !== undefined && IRREVERSIBLE_FRAME_KINDS.has(activeFrameKind)) ||
+    (pushedOrContinuedKind !== undefined && IRREVERSIBLE_FRAME_KINDS.has(pushedOrContinuedKind));
+
+  return { cardAccessed, hiddenInspected, irreversibleEffect };
+}
 
 export const DEFAULT_MAX_SCHEDULER_STEPS = 2048;
 
@@ -83,12 +172,17 @@ export function runScheduler(
   let currentState: GameState = initialState;
   let pendingInput: FrameStepInput | undefined = initialInput;
   let stepsExecuted = 0;
+  let cardAccessed = false;
+  let hiddenInspected = false;
+  let irreversibleEffect = false;
 
   while (stepsExecuted < maxSteps) {
     stepsExecuted += 1;
+    const prevStepState = currentState;
     const stack: readonly ResolutionFrame[] = currentState.frameStack ?? [];
 
     let stepOut: { readonly state: GameState; readonly step: StepResult };
+    let activeFrameKind: ResolutionFrameKind | undefined;
 
     if (
       stack.length === 0 ||
@@ -101,6 +195,7 @@ export function runScheduler(
       pendingInput = undefined;
     } else {
       const topFrame = stack[stack.length - 1]!;
+      activeFrameKind = topFrame.kind;
       const handler = kernel.handlers[topFrame.kind] as FrameHandler | undefined;
       if (handler === undefined) {
         return {
@@ -116,6 +211,10 @@ export function runScheduler(
 
     currentState = stepOut.state;
     const step = stepOut.step;
+    const stepFlags = detectStepUndoFlags(prevStepState, currentState, step, activeFrameKind);
+    if (stepFlags.cardAccessed) cardAccessed = true;
+    if (stepFlags.hiddenInspected) hiddenInspected = true;
+    if (stepFlags.irreversibleEffect) irreversibleEffect = true;
     const currentStack: readonly ResolutionFrame[] = currentState.frameStack ?? [];
 
     switch (step.kind) {
@@ -165,6 +264,7 @@ export function runScheduler(
           state: currentState,
           outcome: null,
           stepsExecuted,
+          undoFlags: { cardAccessed, hiddenInspected, irreversibleEffect },
         };
       }
 
@@ -181,6 +281,7 @@ export function runScheduler(
             state: currentState,
             outcome: null,
             stepsExecuted,
+            undoFlags: { cardAccessed, hiddenInspected, irreversibleEffect },
           };
         }
         const poppedStack = currentStack.slice(0, currentStack.length - 1);
@@ -201,6 +302,7 @@ export function runScheduler(
           state: terminalState,
           outcome: step.outcome,
           stepsExecuted,
+          undoFlags: { cardAccessed, hiddenInspected, irreversibleEffect: true },
         };
       }
 

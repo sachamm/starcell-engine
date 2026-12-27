@@ -34,15 +34,39 @@ export function hasActiveRevealGrant(
   return grants.some((g) => g.targetEntityId === entityId && g.viewerRole === viewerRole);
 }
 
+export interface ExpireRevealGrantsOptions {
+  readonly keepMobileRevealed?: boolean;
+  readonly units?: Readonly<Record<UnitId, UnitState>>;
+  readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
+}
+
 /**
  * Expires only the grants matching `trigger`. Overlapping grants (e.g., combat + end_of_turn)
  * remain active independently so reconcealment occurs only after the final applicable grant expires.
+ *
+ * When `options.keepMobileRevealed` is true, existing grants for previously revealed mobile units
+ * persist across expiry triggers (never exposing unrevealed units or non-mobile units).
  */
 export function expireRevealGrants(
   grants: readonly RevealGrant[],
   trigger: RevealExpiryTrigger,
+  options?: ExpireRevealGrantsOptions,
 ): RevealGrant[] {
-  return grants.filter((grant) => !doesExpiryMatch(grant.expiry, trigger));
+  return grants.filter((grant) => {
+    if (!doesExpiryMatch(grant.expiry, trigger)) {
+      return true;
+    }
+    if (options?.keepMobileRevealed === true && options.units !== undefined) {
+      const unit = options.units[grant.targetEntityId];
+      if (unit !== undefined) {
+        const template = options.unitTemplatesById?.get(unit.templateId);
+        if (template?.mobile === true) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
 }
 
 function doesExpiryMatch(expiry: RevealGrantExpiry, trigger: RevealExpiryTrigger): boolean {
@@ -61,7 +85,7 @@ function doesExpiryMatch(expiry: RevealGrantExpiry, trigger: RevealExpiryTrigger
   return false;
 }
 
-function isUnitVisibleToViewer(
+export function isUnitVisibleToViewer(
   unit: UnitState,
   viewerRole: Role,
   template: UnitTemplateDef | undefined,
@@ -73,9 +97,6 @@ function isUnitVisibleToViewer(
   if (unit.revealed) {
     return true;
   }
-  if (options.keepMobileRevealed === true) {
-    return true;
-  }
   if (hasActiveRevealGrant(options.revealGrants, unit.id, viewerRole)) {
     return true;
   }
@@ -85,6 +106,30 @@ function isUnitVisibleToViewer(
     return true;
   }
   return false;
+}
+
+/**
+ * Collects the set of enemy unit IDs that are currently concealed from `viewerRole`.
+ */
+export function collectConcealedEnemyUnitIds(
+  board: StarSystemBoardState | undefined,
+  viewerRole: Role,
+  options: MilitaryProjectionOptions = {},
+): ReadonlySet<EntityId> {
+  const concealed = new Set<EntityId>();
+  if (board === undefined) {
+    return concealed;
+  }
+  for (const unit of Object.values(board.units)) {
+    if (unit.role === viewerRole) {
+      continue;
+    }
+    const template = options.unitTemplatesById?.get(unit.templateId);
+    if (!isUnitVisibleToViewer(unit, viewerRole, template, options)) {
+      concealed.add(unit.id);
+    }
+  }
+  return concealed;
 }
 
 /**

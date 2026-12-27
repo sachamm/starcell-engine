@@ -1,8 +1,15 @@
 import { compareOrdinal } from "./canonical.js";
-import type { DecisionWindow } from "./decisions.js";
+import { ALL_DECISION_KINDS, type DecisionWindow } from "./decisions.js";
 import type { ResolutionFrame, ResolutionFrameKind } from "./frames.js";
 import type { CardId, EntityId, Role } from "./ids.js";
 import type { DeckZonesState, GameState } from "./state.js";
+
+const VALID_DECISION_KINDS: ReadonlySet<string> = new Set(ALL_DECISION_KINDS);
+const VALID_ROLES: ReadonlySet<string> = new Set(["insurgent", "hegemony"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
 export interface InvariantViolation {
   readonly code: string;
@@ -114,11 +121,44 @@ function checkDecisionWindow(
   frameStack: readonly ResolutionFrame[],
   violations: InvariantViolation[],
 ): void {
+  if (!isPlainRecord(window) || (window.mode !== "single" && window.mode !== "simultaneous")) {
+    violations.push({
+      code: "DECISION_WINDOW_INVALID_MODE",
+      message: "Active decision window must have mode 'single' or 'simultaneous'.",
+    });
+    return;
+  }
+
   if (window.mode === "single") {
+    if (!isPlainRecord(window.prompt)) {
+      violations.push({
+        code: "PROMPT_INVALID_SHAPE",
+        message: "Active single decision window is missing a valid prompt object.",
+      });
+      return;
+    }
     if (typeof window.prompt.promptId !== "string" || window.prompt.promptId.length === 0) {
       violations.push({
         code: "PROMPT_INVALID_ID",
         message: "Active single decision prompt has an empty promptId.",
+      });
+    }
+    if (!VALID_ROLES.has(window.prompt.role)) {
+      violations.push({
+        code: "PROMPT_INVALID_ROLE",
+        message: `Active single decision prompt has invalid role "${String(window.prompt.role)}".`,
+      });
+    }
+    if (!VALID_DECISION_KINDS.has(window.prompt.kind)) {
+      violations.push({
+        code: "PROMPT_INVALID_KIND",
+        message: `Active single decision prompt has unknown DecisionKind "${String(window.prompt.kind)}".`,
+      });
+    }
+    if (!isPlainRecord(window.prompt.context)) {
+      violations.push({
+        code: "PROMPT_INVALID_CONTEXT",
+        message: "Active single decision prompt context must be a plain object.",
       });
     }
     return;
@@ -130,35 +170,69 @@ function checkDecisionWindow(
       message: "Active simultaneous decision window has an empty barrierId.",
     });
   }
-  if (window.prompts.length === 0 || window.prompts.length > 2) {
+  if (!Array.isArray(window.prompts) || window.prompts.length === 0 || window.prompts.length > 2) {
     violations.push({
       code: "BARRIER_INVALID_PROMPT_COUNT",
-      message: `Simultaneous decision window must have 1 or 2 prompts (found ${window.prompts.length}).`,
+      message: `Simultaneous decision window must have 1 or 2 prompts (found ${Array.isArray(window.prompts) ? window.prompts.length : "non-array"}).`,
     });
+    return;
   }
   const seenRoles = new Set<Role>();
   const seenPromptIds = new Set<string>();
-  for (const prompt of window.prompts) {
-    if (typeof prompt.promptId !== "string" || prompt.promptId.length === 0) {
+  for (const rawPrompt of window.prompts) {
+    if (!isPlainRecord(rawPrompt)) {
+      violations.push({
+        code: "PROMPT_INVALID_SHAPE",
+        message: "Simultaneous decision window contains a malformed prompt entry.",
+      });
+      continue;
+    }
+    const promptId = rawPrompt["promptId"];
+    const role = rawPrompt["role"];
+    const kind = rawPrompt["kind"];
+    const context = rawPrompt["context"];
+    if (typeof promptId !== "string" || promptId.length === 0) {
       violations.push({
         code: "PROMPT_INVALID_ID",
         message: "Simultaneous decision window contains a prompt with an empty promptId.",
       });
     }
-    if (seenRoles.has(prompt.role)) {
+    if (typeof role !== "string" || !VALID_ROLES.has(role)) {
       violations.push({
-        code: "BARRIER_DUPLICATE_ROLE",
-        message: `Simultaneous decision window contains duplicate prompts for role "${prompt.role}".`,
+        code: "PROMPT_INVALID_ROLE",
+        message: `Simultaneous decision window contains prompt with invalid role "${String(role)}".`,
       });
     }
-    seenRoles.add(prompt.role);
-    if (seenPromptIds.has(prompt.promptId)) {
+    if (typeof kind !== "string" || !VALID_DECISION_KINDS.has(kind)) {
       violations.push({
-        code: "BARRIER_DUPLICATE_PROMPT_ID",
-        message: `Simultaneous decision window contains duplicate promptId "${prompt.promptId}".`,
+        code: "PROMPT_INVALID_KIND",
+        message: `Simultaneous decision window contains prompt with unknown DecisionKind "${String(kind)}".`,
       });
     }
-    seenPromptIds.add(prompt.promptId);
+    if (!isPlainRecord(context)) {
+      violations.push({
+        code: "PROMPT_INVALID_CONTEXT",
+        message: "Simultaneous decision window prompt context must be a plain object.",
+      });
+    }
+    if (typeof role === "string" && VALID_ROLES.has(role)) {
+      if (seenRoles.has(role as Role)) {
+        violations.push({
+          code: "BARRIER_DUPLICATE_ROLE",
+          message: `Simultaneous decision window contains duplicate prompts for role "${role}".`,
+        });
+      }
+      seenRoles.add(role as Role);
+    }
+    if (typeof promptId === "string" && promptId.length > 0) {
+      if (seenPromptIds.has(promptId)) {
+        violations.push({
+          code: "BARRIER_DUPLICATE_PROMPT_ID",
+          message: `Simultaneous decision window contains duplicate promptId "${promptId}".`,
+        });
+      }
+      seenPromptIds.add(promptId);
+    }
   }
 
   const topFrame = frameStack.length > 0 ? frameStack[frameStack.length - 1] : undefined;
@@ -186,6 +260,42 @@ export function checkStateInvariants(
 ): InvariantCheckResult {
   const violations: InvariantViolation[] = [];
 
+  if (typeof state.campaignId !== "string" || state.campaignId.length === 0) {
+    violations.push({
+      code: "INVALID_CAMPAIGN_ID",
+      message: "GameState.campaignId must be a non-empty string.",
+    });
+  }
+  if (typeof state.scenarioId !== "string" || state.scenarioId.length === 0) {
+    violations.push({
+      code: "INVALID_SCENARIO_ID",
+      message: "GameState.scenarioId must be a non-empty string.",
+    });
+  }
+  if (typeof state.phase !== "string" || state.phase.length === 0) {
+    violations.push({
+      code: "INVALID_PHASE",
+      message: "GameState.phase must be a non-empty string.",
+    });
+  }
+  if (!Array.isArray(state.actionLog)) {
+    violations.push({
+      code: "INVALID_ACTION_LOG",
+      message: "GameState.actionLog must be an array.",
+    });
+  }
+  if (!Array.isArray(state.pendingDecisions)) {
+    violations.push({
+      code: "INVALID_PENDING_DECISIONS",
+      message: "GameState.pendingDecisions must be an array.",
+    });
+  }
+  if (!isPlainRecord(state.secretBase) || typeof state.secretBase.revealed !== "boolean") {
+    violations.push({
+      code: "INVALID_SECRET_BASE",
+      message: "GameState.secretBase must be an object with boolean revealed.",
+    });
+  }
   if (!Number.isInteger(state.revision) || state.revision < 0) {
     violations.push({
       code: "INVALID_REVISION",
@@ -199,14 +309,43 @@ export function checkStateInvariants(
     });
   }
 
+  if (state.events !== undefined) {
+    if (!Array.isArray(state.events)) {
+      violations.push({
+        code: "INVALID_EVENTS",
+        message: "GameState.events must be an array when present.",
+      });
+    } else {
+      let prevSeq = 0;
+      for (const rawEvt of state.events) {
+        const seq = isPlainRecord(rawEvt) ? rawEvt["seq"] : undefined;
+        if (typeof seq !== "number" || !Number.isInteger(seq) || seq <= prevSeq) {
+          violations.push({
+            code: "EVENT_SEQ_NOT_MONOTONIC",
+            message: `Event sequence numbers must be strictly monotonically increasing positive integers (got ${String(seq)} after ${prevSeq}).`,
+          });
+          break;
+        }
+        prevSeq = seq;
+      }
+    }
+  }
+
   if (state.viewRevisions !== undefined) {
-    for (const role of ["insurgent", "hegemony"] as const) {
-      const rev = state.viewRevisions[role];
-      if (!Number.isInteger(rev) || rev < 0) {
-        violations.push({
-          code: "INVALID_VIEW_REVISION",
-          message: `viewRevisions.${role} must be a non-negative integer.`,
-        });
+    if (!isPlainRecord(state.viewRevisions)) {
+      violations.push({
+        code: "INVALID_VIEW_REVISION",
+        message: "viewRevisions must be an object.",
+      });
+    } else {
+      for (const role of ["insurgent", "hegemony"] as const) {
+        const rev = state.viewRevisions[role];
+        if (!Number.isInteger(rev) || rev < 0) {
+          violations.push({
+            code: "INVALID_VIEW_REVISION",
+            message: `viewRevisions.${role} must be a non-negative integer.`,
+          });
+        }
       }
     }
   }
@@ -272,6 +411,27 @@ export function checkStateInvariants(
 
   if (state.board !== undefined) {
     const board = state.board;
+
+    if (
+      !isPlainRecord(board) ||
+      !isPlainRecord(board.allocators) ||
+      !isPlainRecord(board.planets) ||
+      !isPlainRecord(board.environs) ||
+      !isPlainRecord(board.units) ||
+      !isPlainRecord(board.operatives) ||
+      !isPlainRecord(board.possessions) ||
+      !isPlainRecord(board.transports) ||
+      !isPlainRecord(board.missionGroups) ||
+      !isPlainRecord(board.intelObjective) ||
+      !Number.isInteger(board.turnLimit) ||
+      board.turnLimit < 1
+    ) {
+      violations.push({
+        code: "BOARD_MALFORMED",
+        message: "GameState.board is missing required Phase 1 structures.",
+      });
+      return { ok: false, violations };
+    }
 
     // Allocators check
     for (const [key, val] of Object.entries(board.allocators)) {

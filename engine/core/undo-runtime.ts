@@ -5,6 +5,7 @@ import type { DomainEvent } from "./events.js";
 import type { Role } from "./ids.js";
 import { getTotalDraws } from "./rng.js";
 import { syncPendingDecisions } from "./scheduler/runner.js";
+import type { TransactionUndoFlags } from "./scheduler/types.js";
 import type { GameState, SequenceAllocators } from "./state.js";
 import type { UndoBarrierReason, UndoStatus } from "./undo.js";
 
@@ -37,6 +38,7 @@ export interface UndoCheckpoint {
 export interface SerializedUndoState {
   readonly checkpoint: UndoCheckpoint | null;
   readonly blockedReason: UndoBarrierReason | null;
+  readonly diagnosticReason?: UndoBarrierReason | null;
 }
 
 export interface UndoEvaluationContext {
@@ -51,12 +53,17 @@ export interface UndoEvaluationContext {
   readonly opponentViewChanged: boolean;
   readonly opponentEventsIncreased: boolean;
   readonly hadSimultaneousWindow: boolean;
+  readonly previousUndoState?: SerializedUndoState;
+  readonly transactionFlags?: TransactionUndoFlags;
 }
 
 export function createInitialUndoState(sessionMode: "solo" | "pvp"): SerializedUndoState {
+  const reason: UndoBarrierReason =
+    sessionMode === "pvp" ? "remote_session" : "no_reversible_checkpoint";
   return {
     checkpoint: null,
-    blockedReason: sessionMode === "pvp" ? "remote_session" : "no_reversible_checkpoint",
+    blockedReason: reason,
+    diagnosticReason: reason,
   };
 }
 
@@ -118,7 +125,7 @@ function didRevealGrantsChangeForOpponent(
  */
 export function evaluateUndoAfterCommand(ctx: UndoEvaluationContext): SerializedUndoState {
   if (ctx.sessionMode !== "solo") {
-    return { checkpoint: null, blockedReason: "remote_session" };
+    return { checkpoint: null, blockedReason: "remote_session", diagnosticReason: "remote_session" };
   }
 
   // 1. Terminal outcome always invalidates undo.
@@ -126,12 +133,30 @@ export function evaluateUndoAfterCommand(ctx: UndoEvaluationContext): Serialized
     ctx.afterState.phase === "game_over" ||
     (ctx.afterState.board !== undefined && ctx.afterState.board.outcome !== null)
   ) {
-    return { checkpoint: null, blockedReason: "terminal_outcome" };
+    return {
+      checkpoint: null,
+      blockedReason: "terminal_outcome",
+      diagnosticReason: "terminal_outcome",
+    };
   }
 
   // 2. Opponent or AI acted.
+  //    Non-interference guarantee (R1-P2-8): if the human had NO active checkpoint before this
+  //    AI command, preserve the human's public `blockedReason` unchanged so private AI commands
+  //    NEVER leak via `undoStatus.blockedReason` or bump human `viewRevision`/notifications.
   if (ctx.actingRole !== ctx.humanRole) {
-    return { checkpoint: null, blockedReason: "opponent_or_ai_acted" };
+    const hadVisibleCheckpoint =
+      ctx.previousUndoState?.checkpoint !== null &&
+      ctx.previousUndoState?.checkpoint !== undefined &&
+      ctx.previousUndoState.checkpoint.role === ctx.humanRole;
+    const publicReason: UndoBarrierReason = hadVisibleCheckpoint
+      ? "opponent_or_ai_acted"
+      : (ctx.previousUndoState?.blockedReason ?? "no_reversible_checkpoint");
+    return {
+      checkpoint: null,
+      blockedReason: publicReason,
+      diagnosticReason: "opponent_or_ai_acted",
+    };
   }
 
   // 3. Simultaneous commitment (submission or resolution).
@@ -139,32 +164,52 @@ export function evaluateUndoAfterCommand(ctx: UndoEvaluationContext): Serialized
     ctx.hadSimultaneousWindow ||
     ctx.afterState.activeDecisionWindow?.mode === "simultaneous"
   ) {
-    return { checkpoint: null, blockedReason: "simultaneous_commitment" };
+    return {
+      checkpoint: null,
+      blockedReason: "simultaneous_commitment",
+      diagnosticReason: "simultaneous_commitment",
+    };
   }
 
   // 4. Any RNG draw consumed.
   if (getTotalDraws(ctx.afterState.rng) > getTotalDraws(ctx.beforeState.rng)) {
-    return { checkpoint: null, blockedReason: "rng_consumed" };
+    return { checkpoint: null, blockedReason: "rng_consumed", diagnosticReason: "rng_consumed" };
   }
 
-  // 5. Any Action Deck card accessed, drawn, reserved, or shuffled.
-  if (didActionDeckChange(ctx.beforeState, ctx.afterState)) {
-    return { checkpoint: null, blockedReason: "card_accessed" };
+  // 5. Any Action Deck card accessed, drawn, reserved, or shuffled (final delta OR step-level flag).
+  if (ctx.transactionFlags?.cardAccessed === true || didActionDeckChange(ctx.beforeState, ctx.afterState)) {
+    return { checkpoint: null, blockedReason: "card_accessed", diagnosticReason: "card_accessed" };
   }
 
-  // 6. Any disclosure to the opponent (opponent view changed, opponent events added, or opponent reveal grant changed).
+  // 6. Any disclosure to the opponent or hidden information inspected during the transaction.
   const opponentRole: Role = ctx.humanRole === "insurgent" ? "hegemony" : "insurgent";
   if (
     ctx.opponentViewChanged ||
     ctx.opponentEventsIncreased ||
     didRevealGrantsChangeForOpponent(ctx.beforeState, ctx.afterState, opponentRole)
   ) {
-    return { checkpoint: null, blockedReason: "opponent_disclosure" };
+    return {
+      checkpoint: null,
+      blockedReason: "opponent_disclosure",
+      diagnosticReason: "opponent_disclosure",
+    };
+  }
+
+  if (ctx.transactionFlags?.hiddenInspected === true || ctx.transactionFlags?.irreversibleEffect === true) {
+    return {
+      checkpoint: null,
+      blockedReason: "irreversible_effect",
+      diagnosticReason: "irreversible_effect",
+    };
   }
 
   // 7. Action must be in the explicit reversible allowlist.
   if (!ctx.allowlist.has(ctx.actionKind)) {
-    return { checkpoint: null, blockedReason: "irreversible_effect" };
+    return {
+      checkpoint: null,
+      blockedReason: "irreversible_effect",
+      diagnosticReason: "irreversible_effect",
+    };
   }
 
   // Checkpoint is valid! Store a deep clone of the pre-command state.
@@ -176,6 +221,7 @@ export function evaluateUndoAfterCommand(ctx: UndoEvaluationContext): Serialized
       state: deepCloneJson(ctx.beforeState),
     },
     blockedReason: null,
+    diagnosticReason: null,
   };
 }
 
@@ -275,27 +321,30 @@ export function applyUndoCheckpoint(
     restored.activeDecisionWindow,
     mergedAllocators.nextPromptSeq,
   );
-  const nextEventSeq = Math.max(
-    mergedAllocators.nextEventSeq + 1,
-    (currentState.events?.reduce((max, e) => Math.max(max, e.seq), 0) ?? 0) + 1,
-  );
+  // Allocate undo event sequence monotonically once (`nextEventSeq = undoSeq + 1`),
+  // preventing duplicate event sequence numbers on subsequent events (R1-P2-7).
+  const maxExistingEventSeq =
+    currentState.events?.reduce((max, e) => Math.max(max, e.seq), 0) ?? 0;
+  const undoSeq = Math.max(mergedAllocators.nextEventSeq, maxExistingEventSeq + 1);
 
   const finalAllocators: SequenceAllocators = {
     ...mergedAllocators,
     nextPromptSeq: reissued.nextPromptSeq,
-    nextEventSeq,
+    nextEventSeq: undoSeq + 1,
   };
 
+  // Expose ONLY viewer-local checkpoint view revision in the projected event payload (R1-P2-6).
+  // Keep authoritative checkpoint revision strictly in host-private RecordedAction.
   const undoEvent: DomainEvent = {
-    id: `evt_undo_${nextEventSeq}`,
-    seq: nextEventSeq,
+    id: `evt_undo_${undoSeq}`,
+    seq: undoSeq,
     turn: restored.turn,
     phase: restored.phase,
     kind: "system.undo",
     actorRole: role,
     visibility: role,
     payload: {
-      restoredCheckpointRevision: checkpoint.checkpointAuthoritativeRevision,
+      restoredCheckpointViewRevision: checkpoint.checkpointViewRevision,
       summary: "Undid previous action",
       procedureRoot: "system.undo",
     },
@@ -344,6 +393,7 @@ export function applyUndoCheckpoint(
     nextUndoState: {
       checkpoint: null,
       blockedReason: "no_reversible_checkpoint",
+      diagnosticReason: "no_reversible_checkpoint",
     },
   };
 }
