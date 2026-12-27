@@ -1379,4 +1379,155 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(roundTrippedAtrocity.units["m_unit"]?.status, "eliminated");
     assert.equal(roundTrippedAtrocity.units["z_unit"]?.status, "on_map");
   });
+
+  it("preserves unit class for subversion reinforcements and honors targetFilter.samePlanet when disabling operatives", () => {
+    const base = createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" });
+
+    // 1. subvert_enemy_units with omitted category never spawns HQ-only elite (ins_hq_elite)
+    const subvertSecret = {
+      id: "sec_subvert_mobile",
+      name: "Defection Broadcast",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "subvert_enemy_units" as const,
+          chooser: "non_phasing" as const,
+          removeOptions: [{ unitCategory: "militia" as const, count: 1 }],
+          spawnUnitCategory: "insurgent_mobile" as const,
+          matchEnvironType: true as const,
+          onOverStack: "withhold" as const,
+        },
+      ],
+    };
+    // On wild env_p_18, spawns ins_wild_ranger (never ins_hq_elite)
+    const subvertWild = executePlanetarySecretEffects(
+      {
+        ...base,
+        units: {
+          u_heg_militia_18: {
+            id: "u_heg_militia_18",
+            templateId: "heg_militia",
+            role: "hegemony" as const,
+            provinceId: "prov_3",
+            planetId: "p_18",
+            environId: "env_p_18",
+            status: "on_map" as const,
+            revealed: true,
+          },
+        },
+      },
+      subvertSecret,
+      { planetId: "p_18", environId: "env_p_18", actorRole: "insurgent" },
+    ).state;
+    const wildSpawn = Object.values(subvertWild.units).find(
+      (u) => u.role === "insurgent" && u.status === "on_map" && u.environId === "env_p_18",
+    );
+    assert.ok(wildSpawn !== undefined);
+    assert.equal(wildSpawn.templateId, "ins_wild_ranger");
+    assert.notEqual(wildSpawn.templateId, "ins_hq_elite");
+
+    // On urban env_p_19, spawns ins_urban_cell (never ins_hq_elite)
+    const subvertUrban = executePlanetarySecretEffects(
+      {
+        ...base,
+        units: {
+          u_heg_militia_19: {
+            id: "u_heg_militia_19",
+            templateId: "heg_militia",
+            role: "hegemony" as const,
+            provinceId: "prov_3",
+            planetId: "p_19",
+            environId: "env_p_19",
+            status: "on_map" as const,
+            revealed: true,
+          },
+        },
+      },
+      subvertSecret,
+      { planetId: "p_19", environId: "env_p_19", actorRole: "insurgent" },
+    ).state;
+    const urbanSpawn = Object.values(subvertUrban.units).find(
+      (u) => u.role === "insurgent" && u.status === "on_map" && u.environId === "env_p_19",
+    );
+    assert.ok(urbanSpawn !== undefined);
+    assert.equal(urbanSpawn.templateId, "ins_urban_cell");
+    assert.notEqual(urbanSpawn.templateId, "ins_hq_elite");
+
+    // 2. disable_enemy_operative honors targetFilter.samePlanet === false (environ-local only)
+    const disableState = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_18: {
+          ...base.planets["p_18"]!,
+          environIds: ["env_p_18", "env_p_18_other"],
+        },
+      },
+      environs: {
+        ...base.environs,
+        env_p_18_other: {
+          id: "env_p_18_other",
+          planetId: "p_18",
+          environType: "urban" as const,
+          isHqEligible: false,
+          devastated: false,
+          suppressed: false,
+        },
+      },
+      operatives: {
+        ...base.operatives,
+        op_heg_remote: {
+          ...base.operatives["op_heg_1"]!,
+          id: "op_heg_remote",
+          planetId: "p_18",
+          environId: "env_p_18_other",
+          detected: true,
+          disabled: false,
+        },
+      },
+    };
+    const disableLocalSecret = {
+      ...subvertSecret,
+      id: "sec_disable_local",
+      effects: [
+        {
+          kind: "disable_enemy_operative" as const,
+          targetFilter: { detected: true, samePlanet: false },
+          duration: "phase" as const,
+          soleCombatantRule: "victor_choice_capture_or_kill" as const,
+        },
+      ],
+    };
+    const disablePlanetSecret = {
+      ...disableLocalSecret,
+      id: "sec_disable_planet",
+      effects: [
+        {
+          kind: "disable_enemy_operative" as const,
+          targetFilter: { detected: true, samePlanet: true },
+          duration: "phase" as const,
+          soleCombatantRule: "victor_choice_capture_or_kill" as const,
+        },
+      ],
+    };
+
+    const afterLocalDisable = executePlanetarySecretEffects(disableState, disableLocalSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterLocalDisable.operatives["op_heg_remote"]?.disabled, false);
+
+    const afterPlanetDisable = executePlanetarySecretEffects(disableState, disablePlanetSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterPlanetDisable.operatives["op_heg_remote"]?.disabled, true);
+  });
 });

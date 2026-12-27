@@ -263,21 +263,6 @@ function isWindowMatching(
   return currentWindow === "end_of_game_turn";
 }
 
-function isExposedHqPredicateDisabled(state: GalacticState): boolean {
-  return (
-    Boolean(state.ruleset.variantFlags.disableExposedHqInstantDefeat) ||
-    Boolean(state.ruleset.variantFlags.graduatedEndgameWithoutInstantVictory)
-  );
-}
-
-function predicateUsesHqRevealed(pred: InstantVictoryPredicate): boolean {
-  if (pred.kind === "hq_revealed") return true;
-  if (pred.kind === "all_of" || pred.kind === "any_of") {
-    return pred.predicates.some(predicateUsesHqRevealed);
-  }
-  return false;
-}
-
 /**
  * Default canonical Tier 3 Galactic `VictoryConditionAstDef` (`docs/RULES_SPEC_T3.md` §5).
  */
@@ -362,10 +347,10 @@ export function evaluateGalacticVictory(
   );
 
   const instantById = new Map(ast.instantPredicates.map((p) => [p.id, p]));
-  const exposedHqDisabled = isExposedHqPredicateDisabled(state);
   const allInstantDisabled = Boolean(
     state.ruleset.variantFlags.graduatedEndgameWithoutInstantVictory,
   );
+  const exposedHqDisabled = Boolean(state.ruleset.variantFlags.disableExposedHqInstantDefeat);
 
   for (const ruleId of ast.terminalPrecedence) {
     // 1. Instant predicates
@@ -374,7 +359,7 @@ export function evaluateGalacticVictory(
       if (allInstantDisabled) {
         continue;
       }
-      if (exposedHqDisabled && predicateUsesHqRevealed(instant.condition)) {
+      if (exposedHqDisabled && instant.id === "instant_exposed_hq_zero_planets") {
         continue;
       }
       if (

@@ -523,8 +523,18 @@ function inferUnitCategory(tpl: GalacticUnitTemplate): GalacticUnitTemplate["cat
   if (tpl.category !== undefined) {
     return tpl.category;
   }
+  if (
+    tpl.recruitmentSources.includes("hq_only") ||
+    tpl.unpaidUpkeepBehavior === "replace_or_remove" ||
+    tpl.atrocityCapabilities.length > 0
+  ) {
+    return "elite";
+  }
   if (tpl.spaceCombat > 0) {
     return "space";
+  }
+  if (tpl.role === "insurgent") {
+    return tpl.mobile ? "insurgent_mobile" : "insurgent_garrison";
   }
   if (tpl.environCombat >= 2) {
     return "line";
@@ -1167,12 +1177,21 @@ function applySingleGalacticEffect(
           if (tpl.role !== actorRole || available <= 0) {
             return false;
           }
-          if (tpl.category !== undefined) {
-            return tpl.category === effect.spawnUnitCategory;
+          if (inferUnitCategory(tpl) !== effect.spawnUnitCategory) {
+            return false;
           }
-          return effect.spawnUnitCategory === "insurgent_mobile"
-            ? Boolean(tpl.mobile)
-            : !tpl.mobile;
+          if (effect.matchEnvironType && tpl.recruitmentCategory !== "any") {
+            if (tpl.recruitmentCategory === "urban" && env.environType !== "urban") {
+              return false;
+            }
+            if (tpl.recruitmentCategory === "space") {
+              return false;
+            }
+            if (tpl.recruitmentCategory === "wild" && env.environType === "urban") {
+              return false;
+            }
+          }
+          return true;
         });
       if (spawnTplId !== undefined) {
         updatedPool[spawnTplId] = updatedPool[spawnTplId]! - 1;
@@ -1532,13 +1551,18 @@ function applySingleGalacticEffect(
         .sort(compareOrdinal)
         .find((oid) => {
           const op = state.operatives[oid]!;
+          const inLocation = effect.targetFilter.samePlanet
+            ? scopedPlanetId === undefined || op.planetId === scopedPlanetId
+            : scope?.environId !== undefined
+              ? op.environId === scope.environId
+              : scopedPlanetId === undefined;
           return (
             op.role === enemyRole &&
             op.lane !== "eliminated" &&
             op.lane !== "prisoner" &&
             op.lane !== "reserve" &&
             !op.disabled &&
-            (scopedPlanetId === undefined || op.planetId === scopedPlanetId) &&
+            inLocation &&
             (!effect.targetFilter.detected || op.detected)
           );
         });

@@ -1111,4 +1111,112 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(rtRes.state.units["a_enemy"]?.status, "eliminated");
     assert.equal(rtRes.state.units["z_enemy"]?.status, "on_map");
   });
+
+  it("allocates upkeep preview replacements in canonical unit order and limits disableExposedHqInstantDefeat to instant_exposed_hq_zero_planets", () => {
+    // 1. explainUpkeepObligations allocates limited veteran replacement pool in sorted unitId order (matching applyPayUpkeep)
+    const preview = explainUpkeepObligations({
+      role: "hegemony",
+      availableResources: 0,
+      units: [
+        {
+          unitId: "z_elite",
+          templateId: "heg_elite",
+          role: "hegemony",
+          upkeepCost: 3,
+          unpaidUpkeepBehavior: "replace_or_remove",
+          replacementUnitId: "heg_vet",
+        },
+        {
+          unitId: "a_elite",
+          templateId: "heg_elite",
+          role: "hegemony",
+          upkeepCost: 3,
+          unpaidUpkeepBehavior: "replace_or_remove",
+          replacementUnitId: "heg_vet",
+        },
+      ],
+      pdbs: [],
+      forcePoolCounts: { heg_vet: 1 },
+    });
+    assert.equal(preview.kind, "exact");
+    const byId = new Map(preview.value.unpaidUnits.map((u) => [u.unitId, u.outcome]));
+    assert.equal(byId.get("a_elite"), "downgrade_to_veteran");
+    assert.equal(byId.get("z_elite"), "remove_permanently");
+
+    // 2. disableExposedHqInstantDefeat suppresses instant_exposed_hq_zero_planets only, not custom any_of rules mentioning hq_revealed
+    const customAst = {
+      instantPredicates: [
+        {
+          id: "instant_exposed_hq_zero_planets",
+          winner: "hegemony" as const,
+          evaluationWindow: "immediate" as const,
+          condition: {
+            kind: "all_of" as const,
+            predicates: [
+              { kind: "hq_revealed" as const },
+              { kind: "controlled_planet_count" as const, role: "insurgent" as const, op: "eq" as const, count: 0 },
+            ],
+          },
+        },
+        {
+          id: "custom_hegemony_domination_or_hq",
+          winner: "hegemony" as const,
+          evaluationWindow: "immediate" as const,
+          condition: {
+            kind: "any_of" as const,
+            predicates: [
+              { kind: "all_planets_controlled" as const, role: "hegemony" as const },
+              { kind: "hq_revealed" as const },
+            ],
+          },
+        },
+      ],
+      terminalPrecedence: ["instant_exposed_hq_zero_planets", "custom_hegemony_domination_or_hq"],
+    };
+
+    const hegControlsAll = createGalacticTestState({
+      turn: 5,
+      turnLimit: 20,
+      variantFlags: { disableExposedHqInstantDefeat: true },
+    });
+    const winState = {
+      ...hegControlsAll,
+      hq: { ...hegControlsAll.hq, revealed: true },
+      victoryConditionAst: customAst,
+    };
+    const authOutcome = evaluateGalacticVictory(winState, "immediate");
+    assert.equal(authOutcome?.winner, "hegemony");
+    assert.equal(authOutcome?.reason, "custom_hegemony_domination_or_hq");
+
+    const queryOutcome = explainGalacticVictory({
+      viewerRole: "insurgent",
+      turn: 5,
+      turnLimit: 20,
+      turnSlot: 1,
+      evaluationWindow: "immediate",
+      hqMode: "fixed_baseline",
+      knownHqRevealed: true,
+      planets: Object.values(winState.planets).map((p) => ({
+        planetId: p.id,
+        isDestroyed: p.politicalState === "destroyed",
+        controlState: p.controlState,
+        actualController: p.actualController,
+        loyalty: p.loyalty,
+        isCentralGovernmentSeat: p.isCentralGovernmentSeat,
+        isFirstProvinceCapital: p.isFirstProvinceCapital,
+        isProvincialCapital: p.isProvincialCapital,
+        isStarFaringHomeworld: p.isStarFaringHomeworld,
+      })),
+      operatives: Object.values(winState.operatives).map((op) => ({
+        id: op.id,
+        role: op.role,
+        lane: op.lane,
+      })),
+      victoryConditionAst: customAst,
+      ruleset: winState.ruleset,
+    });
+    assert.equal(queryOutcome.kind, "exact");
+    assert.equal(queryOutcome.value.projectedWinnerNow, "hegemony");
+    assert.equal(queryOutcome.value.projectedReasonNow, "custom_hegemony_domination_or_hq");
+  });
 });

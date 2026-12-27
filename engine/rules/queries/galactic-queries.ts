@@ -13,6 +13,7 @@ import type {
   SubjectSelector,
   VictoryConditionAstDef,
 } from "../../core/campaign.js";
+import { compareOrdinal } from "../../core/canonical.js";
 import type { RulesetConfig } from "../../core/config.js";
 import type {
   EntityId,
@@ -498,8 +499,12 @@ export function explainUpkeepObligations(
     };
   }
 
-  const roleUnits = input.units.filter((u) => u.role === input.role && u.upkeepCost > 0);
-  const activePdbs = input.pdbs.filter((p) => p.pdbLevel === 2 && p.upkeepCost > 0);
+  const roleUnits = input.units
+    .filter((u) => u.role === input.role && u.upkeepCost > 0)
+    .sort((a, b) => compareOrdinal(a.unitId, b.unitId));
+  const activePdbs = input.pdbs
+    .filter((p) => p.pdbLevel === 2 && p.upkeepCost > 0)
+    .sort((a, b) => compareOrdinal(a.planetId, b.planetId));
 
   const totalUnitUpkeep = roleUnits.reduce((sum, u) => sum + u.upkeepCost, 0);
   const totalPdbUpkeep = activePdbs.reduce((sum, p) => sum + p.upkeepCost, 0);
@@ -532,7 +537,7 @@ export function explainUpkeepObligations(
     ? null
     : `Selected upkeep cost (${aggregateSelectedCost}) exceeds available resources (${available}).`;
 
-  const poolMutable: Record<string, number> = { ...input.forcePoolCounts };
+  const poolMutable = new Map<UnitTemplateId, number>(Object.entries(input.forcePoolCounts));
   const unpaidUnits: UnpaidUnitConsequence[] = [];
 
   for (const unit of roleUnits) {
@@ -542,10 +547,10 @@ export function explainUpkeepObligations(
 
     const behavior = unit.unpaidUpkeepBehavior ?? "remove";
     const replacementId = unit.replacementUnitId;
-    const poolCount = replacementId !== undefined ? (poolMutable[replacementId] ?? 0) : 0;
+    const poolCount = replacementId !== undefined ? (poolMutable.get(replacementId) ?? 0) : 0;
 
     if (behavior === "replace_or_remove" && replacementId !== undefined && poolCount > 0) {
-      poolMutable[replacementId] = poolCount - 1;
+      poolMutable.set(replacementId, poolCount - 1);
       unpaidUnits.push(
         Object.freeze({
           unitId: unit.unitId,
@@ -812,14 +817,6 @@ function isQueryEvaluationWindowMatching(
     );
   }
   return currentWindow === "end_of_game_turn";
-}
-
-function queryPredicateUsesHqRevealed(pred: InstantVictoryPredicate): boolean {
-  if (pred.kind === "hq_revealed") return true;
-  if (pred.kind === "all_of" || pred.kind === "any_of") {
-    return pred.predicates.some(queryPredicateUsesHqRevealed);
-  }
-  return false;
 }
 
 function evaluateQueryInstantPredicate(
@@ -1130,7 +1127,7 @@ export function explainGalacticVictory(
       if (allInstantDisabled) {
         continue;
       }
-      if (exposedHqDisabledByVariant && queryPredicateUsesHqRevealed(instant.condition)) {
+      if (exposedHqDisabledByVariant && instant.id === "instant_exposed_hq_zero_planets") {
         continue;
       }
       if (isQueryEvaluationWindowMatching(instant.evaluationWindow, input.evaluationWindow)) {
