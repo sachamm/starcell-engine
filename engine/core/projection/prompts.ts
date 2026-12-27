@@ -110,11 +110,13 @@ function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unk
         } else if (item !== null && typeof item === "object" && !Array.isArray(item)) {
           const cleanOpt: Record<string, unknown> = {};
           for (const [optKey, optVal] of Object.entries(item as Record<string, unknown>)) {
-            if (ALLOWED_OPTION_ITEM_KEYS.has(optKey) && optVal !== undefined) {
-              const sanitized = sanitizePromptContextValue(optKey, optVal, depth + 1);
-              if (sanitized !== undefined) {
-                cleanOpt[optKey] = sanitized;
-              }
+            if (!ALLOWED_OPTION_ITEM_KEYS.has(optKey)) {
+              continue;
+            }
+            if (optKey === "enabled" && typeof optVal === "boolean") {
+              cleanOpt[optKey] = optVal;
+            } else if (optKey !== "enabled" && typeof optVal === "string") {
+              cleanOpt[optKey] = optVal;
             }
           }
           if (Object.keys(cleanOpt).length > 0) {

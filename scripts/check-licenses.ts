@@ -75,14 +75,30 @@ export function isLicenseExpressionAllowed(expression: string): boolean {
     return parts;
   };
 
+  // First verify balanced parentheses across the entire expression before evaluating branches.
+  let parenDepth = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed[i] === "(") parenDepth += 1;
+    else if (trimmed[i] === ")") {
+      parenDepth -= 1;
+      if (parenDepth < 0) return false;
+    }
+  }
+  if (parenDepth !== 0) {
+    return false;
+  }
+
   const evalExpr = (raw: string): boolean => {
     const s = stripParens(raw);
+    if (s.length === 0) return false;
     const orParts = splitTopLevel(s, "OR");
     if (orParts.length > 1) {
+      if (orParts.some((p) => p.trim().length === 0)) return false;
       return orParts.some((part) => evalExpr(part));
     }
     const andParts = splitTopLevel(s, "AND");
     if (andParts.length > 1) {
+      if (andParts.some((p) => p.trim().length === 0)) return false;
       return andParts.every((part) => evalExpr(part));
     }
     return ALLOWED_LICENSES.has(s);
@@ -137,11 +153,16 @@ export function checkLockfileLicenses(lockfileData: unknown): {
   let checkedCount = 0;
 
   for (const [pkgPath, rawEntry] of Object.entries(packages as Record<string, unknown>)) {
+    checkedCount += 1;
     if (rawEntry === null || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      violations.push({
+        packagePath: pkgPath || "<root>",
+        license: "<invalid>",
+        reason: "Malformed non-object package entry in package-lock.json.",
+      });
       continue;
     }
     const entry = rawEntry as Record<string, unknown>;
-    checkedCount += 1;
 
     const pkgName = extractPackageName(pkgPath, entry);
     if (BANNED_PACKAGE_NAMES.has(pkgName)) {

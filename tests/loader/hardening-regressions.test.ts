@@ -289,6 +289,7 @@ test("Item 20: check-licenses verifies repository package-lock.json and rejects 
   assert.equal(isLicenseExpressionAllowed("MPL-2.0"), false);
   assert.equal(isLicenseExpressionAllowed("GPL-3.0-only"), false);
   assert.equal(isLicenseExpressionAllowed("MIT AND LGPL-2.1"), false);
+  assert.equal(isLicenseExpressionAllowed("MIT OR (GPL-3.0-only"), false);
 
   const repoRes = runLicenseCheck(process.cwd());
   assert.equal(repoRes.violations.length, 0);

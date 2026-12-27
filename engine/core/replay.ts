@@ -608,10 +608,22 @@ export function deserializeSaveBlob(
   }
   const actualHash = computeStateHash(state, { barrierCommitments });
   const hashVersion = snap["stateHashVersion"];
-  const legacyHashMatches =
-    hashVersion === undefined &&
-    barrierCommitments !== null &&
-    computeStateHash(state) === declaredHash;
+  let legacyHashMatches = false;
+  if (hashVersion === undefined && actualHash !== declaredHash) {
+    if (barrierCommitments !== null && computeStateHash(state) === declaredHash) {
+      legacyHashMatches = true;
+    } else if (agentContinuation !== undefined) {
+      const { actionLog: _a, ...withoutLog } = state;
+      const legacyContHash = computeCanonicalHash({
+        state: withoutLog,
+        ...(barrierCommitments !== null ? { barrierCommitments } : {}),
+        agentContinuation,
+      });
+      if (legacyContHash === declaredHash) {
+        legacyHashMatches = true;
+      }
+    }
+  }
   if (actualHash !== declaredHash && !legacyHashMatches) {
     throw new ReplayValidationError(
       "STATE_HASH_MISMATCH",
@@ -664,15 +676,18 @@ export function deserializeSaveBlob(
       }
       validatedHistory[revNum] = hashVal;
     }
-    if (
-      validatedHistory[state.revision] !== undefined &&
-      validatedHistory[state.revision] !== actualHash &&
-      !(legacyHashMatches && validatedHistory[state.revision] === declaredHash)
-    ) {
-      throw new ReplayValidationError(
-        "STATE_HASH_MISMATCH",
-        "stateHashesByRevision entry for current revision does not match stateHash.",
-      );
+    if (validatedHistory[state.revision] !== undefined) {
+      if (validatedHistory[state.revision] === actualHash) {
+        // Already current v2 hash
+      } else if (legacyHashMatches && validatedHistory[state.revision] === declaredHash) {
+        // Normalize migrated legacy current-revision hash so re-serialization stays consistent.
+        validatedHistory[state.revision] = actualHash;
+      } else {
+        throw new ReplayValidationError(
+          "STATE_HASH_MISMATCH",
+          "stateHashesByRevision entry for current revision does not match stateHash.",
+        );
+      }
     }
     stateHashesByRevision = validatedHistory;
   }
@@ -1018,9 +1033,19 @@ export function verifyReplay(
 
   // Require contiguous revision coverage through the expected terminal revision when hashes are provided (R1-P2-10, P2-8).
   if (replay.stateHashesByRevision !== undefined) {
-    const declaredRevs = Object.keys(replay.stateHashesByRevision)
-      .map((k) => Number(k))
-      .filter((n) => Number.isSafeInteger(n) && n >= 0);
+    const declaredRevs: number[] = [];
+    for (const revKey of Object.keys(replay.stateHashesByRevision)) {
+      const revNum = Number(revKey);
+      if (!/^(?:0|[1-9][0-9]*)$/.test(revKey) || !Number.isSafeInteger(revNum)) {
+        return {
+          ok: false,
+          code: "INVALID_STATE_HASH_HISTORY",
+          message: `stateHashesByRevision contains invalid or unsafe revision key "${revKey}".`,
+          failedAtRevision: expectedRevision,
+        };
+      }
+      declaredRevs.push(revNum);
+    }
     const maxDeclaredRev = declaredRevs.reduce((max, n) => Math.max(max, n), initialState.revision);
     if (maxDeclaredRev > expectedRevision) {
       return {

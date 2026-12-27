@@ -1140,6 +1140,90 @@ test("Pre-review regressions: keyed maps, shared-template twin-world, nested pro
   const parsedLegacy = deserializeSaveBlob(serializeSaveBlob(legacySnap));
   assert.equal(parsedLegacy.barrierCommitments?.barrierId, "bar_legacy");
 
+  // 5b. Legacy mid-barrier save WITH persisted history migrates history hash so a 2nd round-trip succeeds
+  const legacyWithHist: AuthoritativeSaveSnapshot = {
+    ...legacySnap,
+    stateHashesByRevision: { 0: computeStateHash(simState) },
+  };
+  const migratedOnce = deserializeSaveBlob(serializeSaveBlob(legacyWithHist));
+  const migratedTwice = deserializeSaveBlob(serializeSaveBlob(migratedOnce));
+  assert.equal(migratedTwice.stateHashesByRevision?.[0], migratedTwice.stateHash);
+
+  // 5c. Mixed visible + concealed references in same event do not leak concealed template via visible unit's templateId
+  const mixedEvent: DomainEvent[] = [
+    {
+      id: "e_mixed",
+      seq: 1,
+      turn: 1,
+      phase: "military_combat",
+      kind: "combat.summary",
+      actorRole: "hegemony",
+      visibility: "public",
+      payload: {
+        visibleRecord: { unitId: "u_heg_vis", templateId: "heg_patrol" },
+        lossesByUnit: { u_heg_hidden_patrol: 1 },
+      },
+    },
+  ];
+  const projMixedA = projectEventsForRole(mixedEvent, "insurgent", 0, {
+    board: boardNoConcealedPatrol,
+    unitTemplatesById: templates,
+  });
+  const projMixedB = projectEventsForRole(mixedEvent, "insurgent", 0, {
+    board: boardWithConcealedPatrol,
+    unitTemplatesById: templates,
+  });
+  assert.equal(
+    (projMixedA[0]?.data["visibleRecord"] as Record<string, unknown>)["templateId"],
+    "heg_patrol",
+  );
+  assert.equal(
+    (projMixedB[0]?.data["visibleRecord"] as Record<string, unknown>)["templateId"],
+    "heg_patrol",
+  );
+
+  // 5d. Concealed template embedded in free-text summary of enemy sensitive event is redacted
+  const summaryOnlyEvent: DomainEvent[] = [
+    {
+      id: "e_sum_only",
+      seq: 1,
+      turn: 1,
+      phase: "movement",
+      kind: "reinforcement.placed",
+      actorRole: "hegemony",
+      visibility: "public",
+      payload: {
+        summary: "u_heg_alpha deployed heg_patrol",
+      },
+    },
+  ];
+  const projSumOnly = projectEventsForRole(summaryOnlyEvent, "insurgent", 0, {
+    board: boardKeyed,
+    unitTemplatesById: templates,
+  });
+  assert.equal(projSumOnly[0]?.summary.includes("u_heg_alpha"), false);
+  assert.equal(projSumOnly[0]?.summary.includes("heg_patrol"), false);
+
+  // 5e. verifyReplay rejects unsafe revision keys in stateHashesByRevision
+  const validReplayRec = host.getReplayRecord();
+  const unsafeKeyReplay = verifyReplay(
+    {
+      ...validReplayRec,
+      stateHashesByRevision: {
+        ...validReplayRec.stateHashesByRevision,
+        ["9007199254740992" as unknown as number]: "0".repeat(64),
+      },
+    },
+    new LocalGameHost(startState, {
+      kernel,
+      replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+    }),
+  );
+  assert.equal(unsafeKeyReplay.ok, false);
+  if (!unsafeKeyReplay.ok) {
+    assert.equal(unsafeKeyReplay.code, "INVALID_STATE_HASH_HISTORY");
+  }
+
   // 6. Divergent-branch same-seed undo checkpoint rejected
   const savedAfterMove = host.exportSave();
   const snapAfterMove = JSON.parse(savedAfterMove.encoded) as Record<string, unknown>;
