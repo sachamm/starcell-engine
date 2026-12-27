@@ -681,4 +681,37 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.equal(insSessionBatches.length, 1, "Insurgent PlayerSession must be notified on concede");
     assert.equal(hegSessionBatches.length, 1, "Hegemony PlayerSession must be notified on concede");
   });
+
+  it("5068566668: notifies existing PlayerSession.subscribe() listeners immediately when importSave() restores a conceded donor save", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+
+    // Donor host concedes -> terminal game_over save
+    const donor = createStarSystemSession(campaign, scenarioId, "import-notify-v2-seed");
+    await donor.host.createPlayerSession("insurgent").concede();
+    const concededBlob = donor.host.exportSave();
+
+    // Active host with registered V2 subscribers on BOTH seats
+    const active = createStarSystemSession(campaign, scenarioId, "import-notify-v2-seed");
+    const insBatches: import("../../engine/core/observation.js").ObservationBatch[] = [];
+    const hegBatches: import("../../engine/core/observation.js").ObservationBatch[] = [];
+    const unsubIns = active.host.createPlayerSession("insurgent").subscribe((b) => insBatches.push(b));
+    const unsubHeg = active.host.createPlayerSession("hegemony").subscribe((b) => hegBatches.push(b));
+
+    active.host.importSave(concededBlob);
+
+    unsubIns();
+    unsubHeg();
+
+    assert.equal(insBatches.length, 1, "Insurgent V2 subscriber must be notified on importSave");
+    assert.equal(hegBatches.length, 1, "Hegemony V2 subscriber must be notified on importSave");
+    assert.equal(insBatches[0]!.snapshot.phase, "game_over");
+    assert.equal(insBatches[0]!.snapshot.terminalOutcome?.reason, "concession");
+    assert.equal(hegBatches[0]!.snapshot.phase, "game_over");
+    assert.equal(hegBatches[0]!.snapshot.terminalOutcome?.reason, "concession");
+  });
 });

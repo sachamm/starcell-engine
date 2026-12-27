@@ -235,9 +235,10 @@ function isForbiddenForAi(targetRel: string): string | null {
     !targetRel.startsWith("engine/rules/queries/") &&
     !targetRel.startsWith("engine/rules/forward-model/") &&
     targetRel !== "engine/rules/tables/military-crt.ts" &&
+    targetRel !== "engine/rules/tables/search.ts" &&
     targetRel !== "engine/rules/legal/types.ts"
   ) {
-    return `AI may only import pure queries, forward-model, military-crt, and legal/types from engine/rules (found "${targetRel}").`;
+    return `AI may only import pure queries, forward-model, military-crt, search table, and legal/types from engine/rules (found "${targetRel}").`;
   }
   return null;
 }

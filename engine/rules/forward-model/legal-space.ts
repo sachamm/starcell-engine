@@ -328,9 +328,11 @@ export function buildLegalActionSpace(
     }
   }
 
-  // 2. Military combat declarations where both sides have presence in an environ
+  // 2. Military combat declarations where both sides have presence in an unresolved environ
   if (obs.phase === "military_combat" || obs.phase === "environ_military_combat") {
+    const resolvedCombats = new Set<string>(obs.resolvedCombatEnvironIds ?? []);
     for (const env of allEnvirons) {
+      if (resolvedCombats.has(env.id)) continue;
       const hasOwn = env.military.some((m) => m.role === role);
       const hasEnemy = env.military.some((m) => m.role !== role);
       if (hasOwn && hasEnemy) {
@@ -344,6 +346,7 @@ export function buildLegalActionSpace(
 
   // 3. Search & Public-Legality HQ Sweep (strictly public eligibility — V4 noninterference)
   if (obs.phase === "search" || obs.phase === "opposing_search") {
+    const resolvedSearches = new Set<string>(obs.resolvedSearchKeys ?? []);
     for (const env of allEnvirons) {
       const hasOwnMilitary = env.military.some((m) => m.role === role);
       const hasOwnOperative = env.operatives.some((o) => o.role === role && o.lane !== "eliminated");
@@ -352,10 +355,13 @@ export function buildLegalActionSpace(
       );
 
       if ((hasOwnMilitary || hasOwnOperative) && hasDetectedEnemyOp) {
-        actions.push({
-          type: "search.declare",
-          data: { environId: env.id, searchType: hasOwnOperative ? "operative" : "military" },
-        });
+        const searchType = hasOwnOperative ? "operative" : "military";
+        if (!resolvedSearches.has(`${env.id}::${searchType}`)) {
+          actions.push({
+            type: "search.declare",
+            data: { environId: env.id, searchType },
+          });
+        }
       }
 
       // Public-legality HQ Sweep: legal in EVERY publicly HQ-eligible environ where Hegemony
@@ -365,10 +371,13 @@ export function buildLegalActionSpace(
         hqMode === "relocatable_extension" &&
         (hasOwnMilitary || hasOwnOperative)
       ) {
-        actions.push({
-          type: "hq.sweep",
-          data: { environId: env.id, mode: hasOwnOperative ? "character" : "military" },
-        });
+        const mode = hasOwnOperative ? "character" : "military";
+        if (!resolvedSearches.has(`${env.id}::hq_sweep::${mode}`)) {
+          actions.push({
+            type: "hq.sweep",
+            data: { environId: env.id, mode },
+          });
+        }
       }
     }
   }
@@ -399,8 +408,14 @@ export function buildLegalActionSpace(
     }
   }
 
-  // 5. Tier 3 Taxation (Hegemony only during resource_administration)
-  if (role === "hegemony" && obs.tier === "galactic" && obs.phase === "resource_administration") {
+  // 5. Tier 3 Taxation (Hegemony only during resource_administration, Turn >= 2, once per turn)
+  if (
+    role === "hegemony" &&
+    obs.tier === "galactic" &&
+    obs.phase === "resource_administration" &&
+    obs.turn >= 2 &&
+    obs.taxationResolvedThisTurn !== true
+  ) {
     for (const rate of ["full", "reduced", "waived"] as const) {
       actions.push({
         type: "galactic.declareTaxation",

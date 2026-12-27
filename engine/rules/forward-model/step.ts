@@ -15,10 +15,16 @@
 
 import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
-import type { EnvironId, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
+import type { EnvironId, LoyaltyLevel, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../../core/planet-control.js";
+import {
+  computePlanetTaxation,
+  HEGEMONY_DEFAULT_RESOURCE_CAP,
+  type TaxRateChoice,
+} from "../queries/galactic-queries.js";
 import { buildMilitaryCombatProfile, lookupMilitaryCrtCell } from "../tables/military-crt.js";
+import { lookupSearchCell, resolveSearchCheck } from "../tables/search.js";
 import { makeBernoulliNode, makeDieRollNode } from "./chance.js";
 import type {
   ChanceSource,
@@ -984,6 +990,9 @@ export function step<S extends RulesState>(
       if (environId === undefined) {
         return { state, events, terminal: false, outcome: null };
       }
+      if (state.resolvedCombatEnvironIds?.includes(environId)) {
+        return { state, events, terminal: false, outcome: null };
+      }
       const env = state.environs[environId];
       if (env === undefined) {
         return { state, events, terminal: false, outcome: null };
@@ -1075,6 +1084,7 @@ export function step<S extends RulesState>(
         planets: nextPlanets,
         units: nextUnits,
         environs: nextEnvirons,
+        resolvedCombatEnvironIds: [...(state.resolvedCombatEnvironIds ?? []), environId],
       } as S;
 
       events.push({
@@ -1100,8 +1110,82 @@ export function step<S extends RulesState>(
       if (environId === undefined) {
         return { state, events, terminal: false, outcome: null };
       }
-      const roll = chance.resolve(makeDieRollNode(`search_${environId}`, 6));
-      const found = roll >= 5;
+      const searchType =
+        action.type === "hq.sweep"
+          ? ((data["mode"] as string | undefined) ?? "military")
+          : ((data["searchType"] as string | undefined) ?? "operative");
+      const searchKey =
+        action.type === "hq.sweep"
+          ? `${environId}::hq_sweep::${searchType}`
+          : `${environId}::${searchType}`;
+      if (state.resolvedSearchKeys?.includes(searchKey)) {
+        return { state, events, terminal: false, outcome: null };
+      }
+
+      const env = state.environs[environId];
+      const opposingRole: Role = state.activeTurnRole === "insurgent" ? "hegemony" : "insurgent";
+      const explicitSearcherRole = data["searchingRole"] as Role | undefined;
+      const hasDetectedOfActive =
+        env !== undefined &&
+        env.operatives.some(
+          (o) => o.role === state.activeTurnRole && o.detected && o.lane === "mission_stack",
+        );
+      const searchingRole: Role =
+        action.type === "hq.sweep"
+          ? "hegemony"
+          : (explicitSearcherRole ?? (hasDetectedOfActive ? opposingRole : state.activeTurnRole));
+
+      // Compute searchValue & hidingValue via shared Search Table (5068566663)
+      const isMilitarySearch = searchType === "military";
+      let computedSearchValue: number;
+      if (typeof data["searchValue"] === "number") {
+        computedSearchValue = data["searchValue"];
+      } else if (env === undefined) {
+        computedSearchValue = 1;
+      } else if (isMilitarySearch) {
+        let milSum = 0;
+        for (const uid of env.unitIds) {
+          const u = state.units[uid];
+          if (u !== undefined && u.role === searchingRole) {
+            milSum += Math.max(0, u.environCombat);
+          }
+        }
+        computedSearchValue = milSum + (env.searchModifier ?? 0);
+      } else {
+        let opSum = 0;
+        for (const op of env.operatives) {
+          if (
+            op.role === searchingRole &&
+            (op.lane === "mission_stack" || op.lane === "military_stack") &&
+            !op.disabledThisPhase
+          ) {
+            opSum += state.operativeIntelligenceById?.[op.id] ?? 1;
+          }
+        }
+        computedSearchValue = opSum + (env.searchModifier ?? 0);
+      }
+
+      let computedHidingValue: number;
+      if (typeof data["hidingValue"] === "number") {
+        computedHidingValue = data["hidingValue"];
+      } else if (action.type === "hq.sweep") {
+        computedHidingValue = (env?.hidingCapacity ?? 2) + 2;
+      } else {
+        const targetCount =
+          env !== undefined
+            ? env.operatives.filter(
+                (op) => op.role !== searchingRole && op.detected && op.lane === "mission_stack",
+              ).length
+            : 0;
+        computedHidingValue = (env?.hidingCapacity ?? 1) + Math.max(0, targetCount - 1);
+      }
+
+      const searchCell = lookupSearchCell(computedSearchValue, computedHidingValue);
+      const die = searchCell.consumesRng
+        ? chance.resolve(makeDieRollNode(`search_${environId}`, 6))
+        : undefined;
+      const { found } = resolveSearchCheck(searchCell, die);
+      const nextResolvedSearchKeys = [...(state.resolvedSearchKeys ?? []), searchKey];
 
       if (action.type === "hq.sweep") {
         if (
@@ -1119,40 +1203,42 @@ export function step<S extends RulesState>(
               hqRevealed: true,
               immutableFacts: nextFacts,
             },
+            resolvedSearchKeys: nextResolvedSearchKeys,
           } as S;
-          events.push({ kind: "hq.swept", data: { environId, roll, found: true } });
+          events.push({
+            kind: "hq.swept",
+            data: { environId, searchValue: computedSearchValue, hidingValue: computedHidingValue, ...(die !== undefined ? { die } : {}), found: true },
+          });
           return { state: nextState, events, terminal: false, outcome: null };
         }
         const nextState = {
           ...state,
           ...clearDecisionMetadata(state),
           obsSeq: state.obsSeq + 1,
+          resolvedSearchKeys: nextResolvedSearchKeys,
         } as S;
-        events.push({ kind: "search.resolved", data: { environId, roll, found } });
+        events.push({
+          kind: "search.resolved",
+          data: { environId, searchValue: computedSearchValue, hidingValue: computedHidingValue, ...(die !== undefined ? { die } : {}), found },
+        });
         return { state: nextState, events, terminal: false, outcome: null };
       }
 
       // Ordinary search (`search.declare`): apply searcher visibility costs and resolve
       // operative-combat consequences on success (wound / capture / elimination).
-      const env = state.environs[environId];
       if (env === undefined) {
         const nextState = {
           ...state,
           ...clearDecisionMetadata(state),
           obsSeq: state.obsSeq + 1,
+          resolvedSearchKeys: nextResolvedSearchKeys,
         } as S;
-        events.push({ kind: "search.resolved", data: { environId, roll, found } });
+        events.push({
+          kind: "search.resolved",
+          data: { environId, searchValue: computedSearchValue, hidingValue: computedHidingValue, ...(die !== undefined ? { die } : {}), found },
+        });
         return { state: nextState, events, terminal: false, outcome: null };
       }
-
-      const opposingRole: Role = state.activeTurnRole === "insurgent" ? "hegemony" : "insurgent";
-      const explicitSearcherRole = data["searchingRole"] as Role | undefined;
-      const hasDetectedOfActive = env.operatives.some(
-        (o) => o.role === state.activeTurnRole && o.detected && o.lane === "mission_stack",
-      );
-      const searchingRole: Role =
-        explicitSearcherRole ?? (hasDetectedOfActive ? opposingRole : state.activeTurnRole);
-      const searchType = (data["searchType"] as string | undefined) ?? "operative";
 
       let nextUnits = state.units;
       let nextOps = env.operatives;
@@ -1160,7 +1246,7 @@ export function step<S extends RulesState>(
       let combatOutcome: string | null = null;
 
       // Apply searcher visibility costs
-      if (searchType === "military") {
+      if (isMilitarySearch) {
         let unitsChanged = false;
         const unitCopy: Record<UnitId, RulesUnitState> = { ...state.units };
         for (const uid of env.unitIds) {
@@ -1196,7 +1282,6 @@ export function step<S extends RulesState>(
           const target = nextOps[targetIdx]!;
           const combatRoll = chance.resolve(makeDieRollNode(`opcombat_${environId}`, 6));
           if (combatRoll === 6) {
-            // Eliminated
             nextOps = nextOps.filter((_, i) => i !== targetIdx);
             const curElim = nextEliminated ?? { insurgent: 0, hegemony: 0 };
             nextEliminated = {
@@ -1205,13 +1290,11 @@ export function step<S extends RulesState>(
             };
             combatOutcome = "eliminated";
           } else if (combatRoll === 5) {
-            // Captured
             nextOps = nextOps.map((op, i) =>
               i === targetIdx ? { ...op, lane: "prisoner" as const } : op,
             );
             combatOutcome = "captured";
           } else {
-            // Wounded (1 wound on 1-2, 2 wounds on 3-4; >= 3 total wounds eliminates)
             const addedWounds = combatRoll <= 2 ? 1 : 2;
             const totalWounds = target.wounds + addedWounds;
             if (totalWounds >= 3) {
@@ -1243,11 +1326,19 @@ export function step<S extends RulesState>(
         obsSeq: state.obsSeq + 1,
         units: nextUnits,
         environs: nextEnvirons,
+        resolvedSearchKeys: nextResolvedSearchKeys,
         ...(nextEliminated !== undefined ? { eliminatedOperativesByRole: nextEliminated } : {}),
       } as S;
       events.push({
         kind: "search.resolved",
-        data: { environId, roll, found, ...(combatOutcome !== null ? { combatOutcome } : {}) },
+        data: {
+          environId,
+          searchValue: computedSearchValue,
+          hidingValue: computedHidingValue,
+          ...(die !== undefined ? { die } : {}),
+          found,
+          ...(combatOutcome !== null ? { combatOutcome } : {}),
+        },
       });
       return { state: nextState, events, terminal: false, outcome: null };
     }
@@ -1292,20 +1383,95 @@ export function step<S extends RulesState>(
     }
 
     case "galactic.declareTaxation": {
-      const taxRate = (data["taxRate"] as "full" | "reduced" | "waived" | undefined) ?? "reduced";
-      const gain = taxRate === "full" ? 6 : taxRate === "reduced" ? 3 : 0;
+      if (state.turn <= 1 || state.taxationResolvedThisTurn === true) {
+        return { state, events, terminal: false, outcome: null };
+      }
+
+      const defaultRate = (data["taxRate"] as TaxRateChoice | undefined) ?? "reduced";
+      const ratesByPlanetId =
+        data["ratesByPlanetId"] !== null && typeof data["ratesByPlanetId"] === "object"
+          ? (data["ratesByPlanetId"] as Readonly<Record<string, TaxRateChoice>>)
+          : undefined;
+      const requestedProvinceId =
+        typeof data["provinceId"] === "string" ? data["provinceId"] : undefined;
+
+      // Check Central Government Seat loss across all planets
+      const allPlanets = state.planetOrder
+        .map((pid) => state.planets[pid])
+        .filter((p): p is NonNullable<typeof p> => p !== undefined);
+      const centralSeats = allPlanets.filter((p) => p.isCentralGovernmentSeat === true);
+      const centralSeatLost =
+        centralSeats.length > 0 &&
+        centralSeats.some(
+          (p) => p.controlState === "destroyed" || p.actualController !== "hegemony",
+        );
+
+      // Select target planets (matching requested province, or all active planets if ungrouped)
+      const targetPlanets =
+        requestedProvinceId !== undefined
+          ? allPlanets.filter((p) => p.provinceId === requestedProvinceId)
+          : allPlanets;
+
+      // Check Provincial Capital loss in target province
+      const provCapitals = targetPlanets.filter((p) => p.isProvincialCapital === true);
+      const provincialCapitalLost =
+        provCapitals.length > 0 &&
+        provCapitals.some(
+          (p) => p.controlState === "destroyed" || p.actualController !== "hegemony",
+        );
+
+      let totalCollected = 0;
+      let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
+
+      if (!provincialCapitalLost) {
+        for (const planet of targetPlanets) {
+          const rate = ratesByPlanetId?.[planet.id] ?? defaultRate;
+          const breakdown = computePlanetTaxation(
+            {
+              planetId: planet.id,
+              taxValue: planet.taxValue ?? 2,
+              loyalty: (planet.loyalty ?? 0) as LoyaltyLevel,
+              controlState: normalizePlanetControlState(planet.controlState),
+              isDestroyed: planet.controlState === "destroyed",
+            },
+            rate,
+            centralSeatLost,
+          );
+          totalCollected += breakdown.collectedTax;
+          if (planet.loyalty !== null && breakdown.loyaltyAfter !== planet.loyalty) {
+            if (nextPlanets === null) {
+              nextPlanets = { ...state.planets };
+            }
+            nextPlanets[planet.id] = {
+              ...planet,
+              loyalty: breakdown.loyaltyAfter,
+            };
+          }
+        }
+      }
+
+      const nextHegResources = Math.min(
+        HEGEMONY_DEFAULT_RESOURCE_CAP,
+        state.economy.resourcesByRole.hegemony + totalCollected,
+      );
       const nextState = {
         ...state,
+        ...clearDecisionMetadata(state),
         obsSeq: state.obsSeq + 1,
+        planets: nextPlanets ?? state.planets,
         economy: {
           ...state.economy,
           resourcesByRole: {
             ...state.economy.resourcesByRole,
-            hegemony: Math.min(99, state.economy.resourcesByRole.hegemony + gain),
+            hegemony: nextHegResources,
           },
         },
+        taxationResolvedThisTurn: true,
       } as S;
-      events.push({ kind: "galactic.taxation", data: { taxRate, gain } });
+      events.push({
+        kind: "galactic.taxation",
+        data: { taxRate: defaultRate, gain: totalCollected, provincialCapitalLost, centralSeatLost },
+      });
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
@@ -1499,6 +1665,15 @@ export function step<S extends RulesState>(
         hq: nextHq,
         ...(state.movedUnitIds !== undefined && next.phase !== state.phase
           ? { movedUnitIds: [] }
+          : {}),
+        ...(state.resolvedCombatEnvironIds !== undefined && next.phase !== state.phase
+          ? { resolvedCombatEnvironIds: [] }
+          : {}),
+        ...(state.resolvedSearchKeys !== undefined && next.phase !== state.phase
+          ? { resolvedSearchKeys: [] }
+          : {}),
+        ...(state.taxationResolvedThisTurn !== undefined && next.turn > state.turn
+          ? { taxationResolvedThisTurn: false }
           : {}),
       } as S;
       events.push({ kind: "phase.advanced", data: { turn: next.turn, phase: next.phase } });

@@ -9,6 +9,8 @@ import { computeActualController } from "../../engine/core/projection/board.js";
 import type { GameState } from "../../engine/core/state.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
+import { computePlanetTaxation } from "../../engine/rules/queries/galactic-queries.js";
+import { lookupSearchCell } from "../../engine/rules/tables/search.js";
 import { computeInsurgentVp, evaluateInstantVictory, evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
 import { compileRuleset } from "../../engine/rules/compile.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
@@ -928,9 +930,9 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       deriveDecisionRng("hq-sweep-fact-seed", 1, 1),
     );
 
-    // Force die roll = 6 (index 5) so HQ sweep succeeds deterministically
-    const forcedSuccessChance = EnumeratingChanceSource.withFixedChoices([5]);
-    const res = step(sim, { type: "hq.sweep", data: { environId: "env_2_a", mode: "military" } }, forcedSuccessChance);
+    // Force die roll = 1 (index 0) so HQ sweep succeeds deterministically on the Search Table (die <= threshold)
+    const forcedSuccessChance = EnumeratingChanceSource.withFixedChoices([0]);
+    const res = step(sim, { type: "hq.sweep", data: { environId: "env_2_a", mode: "military", searchValue: 4, hidingValue: 2 } }, forcedSuccessChance);
     assert.equal(res.events[0]!.kind, "hq.swept");
 
     const projectedHeg = projectSimStateForSide(res.state, "hegemony", rules);
@@ -1231,8 +1233,8 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     };
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("search-conseq-seed", 1, 1));
-    // Force search die = 6 (index 5 => found) and operative combat die = 5 (index 4 => captured)
-    const forcedChance = EnumeratingChanceSource.withFixedChoices([5, 4]);
+    // Force search die = 1 (index 0 => found on Search Table) and operative combat die = 5 (index 4 => captured)
+    const forcedChance = EnumeratingChanceSource.withFixedChoices([0, 4]);
     const res = step(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "operative" } },
@@ -1604,5 +1606,208 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       .enumerate()
       .filter((a) => a.type === "ops.move" && a.data?.["unitId"] === "u_insurgent_1");
     assert.ok(nextMoves.length > 0, "Unit must be eligible to move again on Turn 2 movement");
+  });
+
+  it("5068566655: consumes combat, search, and taxation opportunities per phase/turn so none can repeat infinitely", () => {
+    const rules = makeRules("star_system", "disabled");
+    const rng = deriveDecisionRng("consume-guard-seed", 1, 1);
+
+    // 1. Combat consumption: surviving units cannot be re-attacked in the same combat phase
+    const combatObs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "military_combat",
+      activeTurnRole: "insurgent",
+      resolvedCombatEnvironIds: [],
+    };
+    const simC = determinize(combatObs, rules, {}, rng);
+    const afterC1 = step(
+      simC,
+      { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
+      EnumeratingChanceSource.withFixedChoices([0]),
+    );
+    assert.equal(afterC1.events.length, 1);
+    assert.deepEqual(afterC1.state.resolvedCombatEnvironIds, ["env_1_a"]);
+    // Excluded from LegalActionSpace
+    const remainingCombats = buildLegalActionSpace(
+      projectSimStateForSide(afterC1.state, "insurgent", rules),
+      rules,
+    )
+      .enumerate()
+      .filter((a) => a.type === "combat.declare");
+    assert.equal(remainingCombats.length, 0);
+    // Repeated combat.declare in step() is a no-op
+    const afterC2 = step(
+      afterC1.state,
+      { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
+      EnumeratingChanceSource.withFixedChoices([0]),
+    );
+    assert.equal(afterC2.events.length, 0);
+
+    // 2. Search consumption: repeated search.declare in the same phase is a no-op
+    const searchObs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
+      phase: "search",
+      resolvedSearchKeys: [],
+    };
+    const simS = determinize(searchObs, rules, {}, rng);
+    const afterS1 = step(
+      simS,
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "military", searchValue: 4, hidingValue: 2 } },
+      EnumeratingChanceSource.withFixedChoices([5]),
+    );
+    assert.equal(afterS1.events.length, 1);
+    const afterS2 = step(
+      afterS1.state,
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "military", searchValue: 4, hidingValue: 2 } },
+      EnumeratingChanceSource.withFixedChoices([0]),
+    );
+    assert.equal(afterS2.events.length, 0);
+
+    // 3. Taxation consumption: rejected on Turn 1 and cannot repeat on Turn 2
+    const galRules = makeRules("galactic", "relocatable_extension");
+    const t1Tax = determinize(
+      { ...makeObservedFixture("galactic", "relocatable_extension", "hegemony", 1), turn: 1, phase: "resource_administration" },
+      galRules,
+      {},
+      rng,
+    );
+    assert.equal(
+      step(t1Tax, { type: "galactic.declareTaxation", data: { taxRate: "full" } }, new RngChanceSource(rng)).events.length,
+      0,
+      "Turn 1 taxation must be rejected",
+    );
+    const t2Tax = determinize(
+      { ...makeObservedFixture("galactic", "relocatable_extension", "hegemony", 1), turn: 2, phase: "resource_administration" },
+      galRules,
+      {},
+      rng,
+    );
+    const afterTax1 = step(t2Tax, { type: "galactic.declareTaxation", data: { taxRate: "full" } }, new RngChanceSource(rng));
+    assert.equal(afterTax1.events.length, 1);
+    const afterTax2 = step(afterTax1.state, { type: "galactic.declareTaxation", data: { taxRate: "full" } }, new RngChanceSource(rng));
+    assert.equal(afterTax2.events.length, 0, "Repeated taxation in the same turn must be rejected");
+  });
+
+  it("5068566663: resolves ordinary searches via shared lookupSearchCell() (1/6 at 1 vs 1; 0 draws on auto_found & impossible)", () => {
+    const rules = makeRules("star_system", "disabled");
+    const enumerator = new EnumeratingChanceSource();
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
+      phase: "search",
+    };
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("search-tbl-seed", 1, 1));
+
+    // Verify searchValue=1 vs hidingValue=1 matches lookupSearchCell(1, 1) -> 1/6 probability
+    const cell11 = lookupSearchCell(1, 1);
+    assert.equal(cell11.kind, "roll");
+    assert.equal(cell11.threshold, 1);
+    const branches = enumerator.enumerateBranches((ch) =>
+      step(
+        sim,
+        { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 1, hidingValue: 1 } },
+        ch,
+      ),
+    );
+    assert.equal(branches.length, 6);
+    const successProb = branches.reduce(
+      (acc, b) => acc + (b.result.events[0]?.data?.["found"] === true ? b.probability : 0),
+      0,
+    );
+    assert.ok(Math.abs(successProb - 1 / 6) < 1e-12, `Expected 1/6 success probability, got ${successProb}`);
+
+    // Verify auto_found (23 vs 1) and impossible (1 vs 5) consume ZERO chance draws
+    let calls = 0;
+    const spyChance = {
+      resolve<T>(node: import("../../engine/rules/forward-model/types.js").ChanceNode<T>): T {
+        calls += 1;
+        return node.outcomes[0]!.value;
+      },
+    };
+    const autoRes = step(
+      sim,
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 23, hidingValue: 1 } },
+      spyChance,
+    );
+    assert.equal(calls, 0, "auto_found must consume 0 chance draws");
+    assert.equal(autoRes.events[0]!.data["found"], true);
+
+    const impRes = step(
+      sim,
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 1, hidingValue: 5 } },
+      spyChance,
+    );
+    assert.equal(calls, 0, "impossible search must consume 0 chance draws");
+    assert.equal(impRes.events[0]!.data["found"], false);
+  });
+
+  it("5068566674: computes per-planet galactic taxation yield and loyalty shifts matching authoritative computePlanetTaxation()", () => {
+    const baseRules = makeRules("galactic", "relocatable_extension");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        systems: [
+          {
+            id: "sys_1",
+            name: "Sys 1",
+            provinceId: "prov_1",
+            planets: [
+              {
+                id: "planet_1",
+                name: "P1",
+                provinceId: "prov_1",
+                taxValue: 5,
+                isProvincialCapital: true,
+                isCentralGovernmentSeat: true,
+                initialLoyalty: 1,
+                initialPdbLevel: 1,
+                environs: [{ id: "env_1_a", name: "E1", type: "urban", size: 2, hidingCapacity: 2, searchModifier: 0 }],
+              },
+            ],
+          },
+        ] as never,
+      },
+    };
+
+    const makeTaxSim = () =>
+      determinize(
+        {
+          ...makeObservedFixture("galactic", "relocatable_extension", "hegemony", 1),
+          turn: 2,
+          phase: "resource_administration",
+        },
+        rules,
+        {},
+        deriveDecisionRng("tax-parity-seed", 1, 1),
+      );
+    const chance = new RngChanceSource(deriveDecisionRng("tax-parity-seed", 2, 1));
+
+    for (const rate of ["full", "reduced", "waived"] as const) {
+      const expected = computePlanetTaxation(
+        {
+          planetId: "planet_1",
+          taxValue: 5,
+          loyalty: 1,
+          controlState: "hegemony_controlled",
+        },
+        rate,
+        false,
+      );
+      const res = step(
+        makeTaxSim(),
+        { type: "galactic.declareTaxation", data: { provinceId: "prov_1", taxRate: rate } },
+        chance,
+      );
+      assert.equal(
+        res.state.economy.resourcesByRole.hegemony,
+        expected.collectedTax,
+        `Tax yield mismatch for rate=${rate}`,
+      );
+      assert.equal(
+        res.state.planets["planet_1"]!.loyalty,
+        expected.loyaltyAfter,
+        `Loyalty shift mismatch for rate=${rate}`,
+      );
+    }
   });
 });

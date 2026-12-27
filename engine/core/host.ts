@@ -1426,6 +1426,19 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#v2DomainSeqToV2SeqByRole = { insurgent: new Map(), hegemony: new Map() };
       this.#concessionOutcome = stagedV2.concessionOutcome;
       this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
+      // Notify V2 session subscribers for BOTH roles with the restored batch (5068566668).
+      for (const role of CANONICAL_ROLE_ORDER) {
+        const listeners = this.#v2SessionListenersByRole[role];
+        if (listeners.size === 0) continue;
+        const restoredBatch = this.getObservationBatch(role, 0);
+        for (const listener of [...listeners]) {
+          try {
+            listener(deepCloneJson(restoredBatch));
+          } catch {
+            // Post-commit listener errors never roll back authoritative state.
+          }
+        }
+      }
     } else {
       this.#concessionOutcome = null;
       this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);

@@ -66,6 +66,10 @@ export interface RulesEnvironState {
   readonly missionGroups: readonly ObservedMissionGroup[];
   readonly hasInsurgentCamp: boolean;
   readonly reactionStatus: "available" | "used" | "not_eligible";
+  readonly size?: number;
+  readonly hidingCapacity?: number;
+  readonly searchModifier?: number;
+  readonly isHqEligible?: boolean;
 }
 
 export interface RulesPlanetState {
@@ -78,6 +82,11 @@ export interface RulesPlanetState {
   readonly pdbStatus: string;
   readonly popularSurgeEnvironId: EnvironId | null;
   readonly environIds: readonly EnvironId[];
+  readonly provinceId?: string;
+  readonly taxValue?: number;
+  readonly isProvincialCapital?: boolean;
+  readonly isCentralGovernmentSeat?: boolean;
+  readonly taxScheduleSlot?: number;
 }
 
 export interface RulesHqState {
@@ -136,6 +145,10 @@ export interface RulesState {
   readonly intelObjective: Readonly<Record<Role, boolean>>;
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly movedUnitIds?: readonly UnitId[];
+  readonly resolvedCombatEnvironIds?: readonly EnvironId[];
+  readonly resolvedSearchKeys?: readonly string[];
+  readonly taxationResolvedThisTurn?: boolean;
+  readonly operativeIntelligenceById?: Readonly<Record<string, number>>;
   readonly planetOrder: readonly PlanetId[];
   readonly planets: Readonly<Record<PlanetId, RulesPlanetState>>;
   readonly environs: Readonly<Record<EnvironId, RulesEnvironState>>;

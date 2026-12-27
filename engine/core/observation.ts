@@ -152,6 +152,12 @@ export interface ObservedStateV2 {
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   /** Viewer's own unit IDs that have already moved in the current movement segment. */
   readonly movedUnitIds?: readonly string[];
+  /** Environs whose military combat has already been resolved in the current combat phase. */
+  readonly resolvedCombatEnvironIds?: readonly string[];
+  /** Search keys (`${environId}::${searchType}` / `${environId}::hq_sweep::${mode}`) already resolved this phase. */
+  readonly resolvedSearchKeys?: readonly string[];
+  /** Whether Tier 3 taxation has already been resolved during the current Game Turn. */
+  readonly taxationResolvedThisTurn?: boolean;
   readonly planets: readonly ObservedPlanetV2[];
   readonly deckSummary: ObservedDeckSummary | null;
   readonly waitingOn: readonly ObservedPendingOpponentV2[];
@@ -386,6 +392,9 @@ export interface ToObservedStateV2Options {
   readonly playerTurnOrdinal?: number;
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly movedUnitIds?: readonly string[];
+  readonly resolvedCombatEnvironIds?: readonly string[];
+  readonly resolvedSearchKeys?: readonly string[];
+  readonly taxationResolvedThisTurn?: boolean;
 }
 
 /**
@@ -538,6 +547,15 @@ export function toObservedStateV2(
         }
       : {}),
     ...(options.movedUnitIds !== undefined ? { movedUnitIds: [...options.movedUnitIds] } : {}),
+    ...(options.resolvedCombatEnvironIds !== undefined
+      ? { resolvedCombatEnvironIds: [...options.resolvedCombatEnvironIds] }
+      : {}),
+    ...(options.resolvedSearchKeys !== undefined
+      ? { resolvedSearchKeys: [...options.resolvedSearchKeys] }
+      : {}),
+    ...(options.taxationResolvedThisTurn !== undefined
+      ? { taxationResolvedThisTurn: options.taxationResolvedThisTurn }
+      : {}),
     planets: orderedPlanets,
     deckSummary: legacy.deckSummary ? { ...legacy.deckSummary } : null,
     waitingOn,
@@ -716,6 +734,15 @@ export function foldObservations(
           ...(patch.movedUnitIds !== undefined
             ? { movedUnitIds: [...patch.movedUnitIds] }
             : {}),
+          ...(patch.resolvedCombatEnvironIds !== undefined
+            ? { resolvedCombatEnvironIds: [...patch.resolvedCombatEnvironIds] }
+            : {}),
+          ...(patch.resolvedSearchKeys !== undefined
+            ? { resolvedSearchKeys: [...patch.resolvedSearchKeys] }
+            : {}),
+          ...(patch.taxationResolvedThisTurn !== undefined
+            ? { taxationResolvedThisTurn: patch.taxationResolvedThisTurn }
+            : {}),
           ...(patch.planets !== undefined ? { planets: deepCloneJson(patch.planets) } : {}),
           ...(patch.deckSummary !== undefined
             ? { deckSummary: patch.deckSummary === null ? null : deepCloneJson(patch.deckSummary) }
@@ -786,6 +813,24 @@ export function createObservationDeltaEvent(
     next.movedUnitIds !== undefined
   ) {
     patch["movedUnitIds"] = [...next.movedUnitIds];
+  }
+  if (
+    JSON.stringify(prev.resolvedCombatEnvironIds) !== JSON.stringify(next.resolvedCombatEnvironIds) &&
+    next.resolvedCombatEnvironIds !== undefined
+  ) {
+    patch["resolvedCombatEnvironIds"] = [...next.resolvedCombatEnvironIds];
+  }
+  if (
+    JSON.stringify(prev.resolvedSearchKeys) !== JSON.stringify(next.resolvedSearchKeys) &&
+    next.resolvedSearchKeys !== undefined
+  ) {
+    patch["resolvedSearchKeys"] = [...next.resolvedSearchKeys];
+  }
+  if (
+    prev.taxationResolvedThisTurn !== next.taxationResolvedThisTurn &&
+    next.taxationResolvedThisTurn !== undefined
+  ) {
+    patch["taxationResolvedThisTurn"] = next.taxationResolvedThisTurn;
   }
   if (JSON.stringify(prev.planets) !== JSON.stringify(next.planets)) {
     patch["planets"] = deepCloneJson(next.planets);

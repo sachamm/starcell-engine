@@ -125,6 +125,70 @@ export function determinize(
     templatesByRole[tpl.role].push(tpl);
   }
 
+  // Public environ, planet taxation, and operative intelligence metadata from PublicCatalog
+  const environMetaById = new Map<
+    string,
+    {
+      readonly size?: number;
+      readonly hidingCapacity?: number;
+      readonly searchModifier?: number;
+      readonly isHqEligible?: boolean;
+    }
+  >();
+  const planetMetaById = new Map<
+    string,
+    {
+      readonly provinceId?: string;
+      readonly taxValue?: number;
+      readonly isProvincialCapital?: boolean;
+      readonly isCentralGovernmentSeat?: boolean;
+      readonly taxScheduleSlot?: number;
+    }
+  >();
+  for (const sys of rules.catalog.systems) {
+    const sysRec = sys as unknown as Record<string, unknown>;
+    const sysProvinceId = typeof sysRec["provinceId"] === "string" ? sysRec["provinceId"] : undefined;
+    for (const pDef of sys.planets) {
+      const pRec = pDef as unknown as Record<string, unknown>;
+      const provinceId =
+        typeof pRec["provinceId"] === "string" ? pRec["provinceId"] : sysProvinceId;
+      planetMetaById.set(pDef.id, {
+        ...(provinceId !== undefined ? { provinceId } : {}),
+        ...(typeof pRec["taxValue"] === "number" ? { taxValue: pRec["taxValue"] } : {}),
+        ...(typeof pRec["isProvincialCapital"] === "boolean"
+          ? { isProvincialCapital: pRec["isProvincialCapital"] }
+          : {}),
+        ...(typeof pRec["isCentralGovernmentSeat"] === "boolean"
+          ? { isCentralGovernmentSeat: pRec["isCentralGovernmentSeat"] }
+          : {}),
+        ...(typeof pRec["taxScheduleSlot"] === "number"
+          ? { taxScheduleSlot: pRec["taxScheduleSlot"] }
+          : {}),
+      });
+      for (const eDef of pDef.environs) {
+        const eRec = eDef as unknown as Record<string, unknown>;
+        environMetaById.set(eDef.id, {
+          ...(typeof eDef.size === "number" ? { size: eDef.size } : {}),
+          ...(typeof eDef.hidingCapacity === "number"
+            ? { hidingCapacity: eDef.hidingCapacity }
+            : {}),
+          ...(typeof eDef.searchModifier === "number"
+            ? { searchModifier: eDef.searchModifier }
+            : {}),
+          ...(typeof eRec["isHqEligible"] === "boolean"
+            ? { isHqEligible: eRec["isHqEligible"] }
+            : {}),
+        });
+      }
+    }
+  }
+  const operativeIntelligenceById: Record<string, number> = {};
+  for (const ch of rules.catalog.characters) {
+    if (typeof ch.intelligence === "number") {
+      operativeIntelligenceById[ch.id] = ch.intelligence;
+    }
+  }
+
   const planetOrder: PlanetId[] = [];
   const planets: Record<PlanetId, RulesPlanetState> = {};
   const environs: Record<EnvironId, RulesEnvironState> = {};
@@ -190,6 +254,7 @@ export function determinize(
         }
       }
 
+      const envMeta = environMetaById.get(env.id);
       environs[env.id] = {
         id: env.id,
         planetId: planet.id,
@@ -198,9 +263,18 @@ export function determinize(
         missionGroups: deepCloneJson(env.missionGroups),
         hasInsurgentCamp: env.hasInsurgentCamp,
         reactionStatus: env.reactionStatus,
+        ...(envMeta?.size !== undefined ? { size: envMeta.size } : {}),
+        ...(envMeta?.hidingCapacity !== undefined
+          ? { hidingCapacity: envMeta.hidingCapacity }
+          : {}),
+        ...(envMeta?.searchModifier !== undefined
+          ? { searchModifier: envMeta.searchModifier }
+          : {}),
+        ...(envMeta?.isHqEligible !== undefined ? { isHqEligible: envMeta.isHqEligible } : {}),
       };
     }
 
+    const pMeta = planetMetaById.get(planet.id);
     planets[planet.id] = {
       id: planet.id,
       controlState: planet.controlState,
@@ -211,6 +285,15 @@ export function determinize(
       pdbStatus: planet.pdbStatus,
       popularSurgeEnvironId: planet.popularSurgeEnvironId,
       environIds,
+      ...(pMeta?.provinceId !== undefined ? { provinceId: pMeta.provinceId } : {}),
+      ...(pMeta?.taxValue !== undefined ? { taxValue: pMeta.taxValue } : {}),
+      ...(pMeta?.isProvincialCapital !== undefined
+        ? { isProvincialCapital: pMeta.isProvincialCapital }
+        : {}),
+      ...(pMeta?.isCentralGovernmentSeat !== undefined
+        ? { isCentralGovernmentSeat: pMeta.isCentralGovernmentSeat }
+        : {}),
+      ...(pMeta?.taxScheduleSlot !== undefined ? { taxScheduleSlot: pMeta.taxScheduleSlot } : {}),
     };
   }
 
@@ -272,6 +355,18 @@ export function determinize(
         }
       : {}),
     ...(obs.movedUnitIds !== undefined ? { movedUnitIds: [...obs.movedUnitIds] } : {}),
+    ...(obs.resolvedCombatEnvironIds !== undefined
+      ? { resolvedCombatEnvironIds: [...obs.resolvedCombatEnvironIds] }
+      : {}),
+    ...(obs.resolvedSearchKeys !== undefined
+      ? { resolvedSearchKeys: [...obs.resolvedSearchKeys] }
+      : {}),
+    ...(obs.taxationResolvedThisTurn !== undefined
+      ? { taxationResolvedThisTurn: obs.taxationResolvedThisTurn }
+      : {}),
+    ...(Object.keys(operativeIntelligenceById).length > 0
+      ? { operativeIntelligenceById }
+      : {}),
     planetOrder,
     planets,
     environs,
@@ -587,6 +682,15 @@ export function projectSimStateForSide(
       ? {
           movedUnitIds: state.movedUnitIds.filter((uid) => state.units[uid]?.role === viewerRole),
         }
+      : {}),
+    ...(state.resolvedCombatEnvironIds !== undefined
+      ? { resolvedCombatEnvironIds: [...state.resolvedCombatEnvironIds] }
+      : {}),
+    ...(state.resolvedSearchKeys !== undefined
+      ? { resolvedSearchKeys: [...state.resolvedSearchKeys] }
+      : {}),
+    ...(state.taxationResolvedThisTurn !== undefined
+      ? { taxationResolvedThisTurn: state.taxationResolvedThisTurn }
       : {}),
     planets,
     deckSummary:
