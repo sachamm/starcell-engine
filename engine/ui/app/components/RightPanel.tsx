@@ -1,5 +1,5 @@
 import type { EventLogEntry, ObservedState, PublicCatalog } from "../../../core/client.js";
-import type { PlanetControlExplanation } from "../../../rules/queries/types.js";
+import type { PlanetControlExplanation, RulesQuerySet } from "../../../rules/queries/types.js";
 import {
   formatExposureWarnings,
   formatHealingReadinessBadge,
@@ -16,6 +16,7 @@ export interface RightPanelProps {
   readonly onSelectTab: (tab: RightPanelTab) => void;
   readonly observed: ObservedState;
   readonly catalog: PublicCatalog;
+  readonly queries?: RulesQuerySet | null;
   readonly selectedPlanetId: string;
   readonly selectedEnvironId: string;
   readonly playbackLog: readonly PlaybackLogEntry[];
@@ -84,6 +85,7 @@ export function RightPanel({
   onSelectTab,
   observed,
   catalog,
+  queries = null,
   selectedPlanetId,
   selectedEnvironId,
   playbackLog,
@@ -99,8 +101,19 @@ export function RightPanel({
   const sysPlanet = catalog.systems[0]?.planets.find((p) => p.id === planet?.id);
   const sysEnv = sysPlanet?.environs.find((e) => e.id === environ?.id);
 
+  const liveControlPreview =
+    planet !== undefined && queries !== null
+      ? queries.explainPlanetControl(observed, catalog, planet.id)
+      : null;
   const controlInfo =
-    planet !== undefined ? buildPlanetControlExplanation(observed, catalog, planet.id) : null;
+    planet !== undefined
+      ? liveControlPreview !== null && liveControlPreview.kind === "exact"
+        ? {
+            explanation: liveControlPreview.value,
+            popularSurgeActive: planet.popularSurgeEnvironId !== null,
+          }
+        : buildPlanetControlExplanation(observed, catalog, planet.id)
+      : null;
   const lifecycle =
     controlInfo !== null
       ? formatPlanetControlLifecycle(controlInfo.explanation, controlInfo.popularSurgeActive)

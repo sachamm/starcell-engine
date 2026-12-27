@@ -4,7 +4,7 @@ test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bo
   test("U3: inline item declaration, explicit item.respond toggle, focus trap/return, disabled mode reason, ordered shield math", async ({
     page,
   }) => {
-    await page.goto("/?preset=u3_search_combat_items");
+    await page.goto("/?mode=fixtures&preset=u3_search_combat_items");
 
     const openBtn = page.getByRole("button", { name: /Open Item Response Window/i });
     await openBtn.focus();
@@ -54,7 +54,7 @@ test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bo
   test("U4: Start Rebellion conditional copy branches, popular_surge yield, RUL-13 log, and bonus reorder warning", async ({
     page,
   }) => {
-    await page.goto("/?preset=u4_rebellion_missions");
+    await page.goto("/?mode=fixtures&preset=u4_rebellion_missions");
 
     // Verify popular_surge 1x yield readout in Planet Inspect (never hardcoded 0 FP)
     await expect(page.getByTestId("rebellion-yield-readout")).toContainText("1× Popular Surge active");

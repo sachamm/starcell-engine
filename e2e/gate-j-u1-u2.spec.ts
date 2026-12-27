@@ -12,7 +12,7 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/?preset=u1_orbital");
+    await page.goto("/?mode=fixtures&preset=u1_orbital");
 
     await expect(page.getByText("Starcell Survey")).toBeVisible();
     await expect(page.getByTestId("active-turn-role")).toContainText("INSURGENT TURN");
@@ -72,7 +72,7 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     const consoleLogs: string[] = [];
     page.on("console", (msg) => consoleLogs.push(msg.text()));
 
-    await page.goto("/?preset=u2_movement_privacy&role=insurgent");
+    await page.goto("/?mode=fixtures&preset=u2_movement_privacy&role=insurgent");
     await expect(page.getByText("Move Units & Operatives", { exact: true })).toBeVisible();
 
     // Open decision drawer, commit move, save, undo, reload

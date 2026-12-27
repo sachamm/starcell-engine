@@ -1,14 +1,20 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type {
   GameAction,
   ObservedState,
   PublicCatalog,
   VisiblePrompt,
 } from "../../../core/client.js";
+import type { LegalActionSet } from "../../../rules/legal/types.js";
+import type { RulesQuerySet } from "../../../rules/queries/types.js";
 import {
   getDecisionCopy,
   getDecisionPresentation,
 } from "../../view-model/decision-presentation.js";
+import {
+  buildLiveOddsCard,
+  formatLegalActionLabel,
+} from "../../view-model/live-decision.js";
 import {
   buildOddsCardFromContinueMission,
   buildOddsCardFromDetection,
@@ -25,6 +31,8 @@ export interface DecisionDrawerProps {
   readonly prompt: VisiblePrompt | null;
   readonly observed: ObservedState;
   readonly catalog: PublicCatalog;
+  readonly legal?: LegalActionSet | null;
+  readonly queries?: RulesQuerySet | null;
   readonly inputUnlocked: boolean;
   readonly suppressedItemTriggers: ReadonlySet<string>;
   readonly onToggleSuppressItemTrigger: (triggerId: string, suppressed: boolean) => void;
@@ -33,7 +41,7 @@ export interface DecisionDrawerProps {
   readonly returnFocusEl: HTMLElement | null;
 }
 
-function buildPreviewModelForPrompt(
+function buildFixturePreviewModelForPrompt(
   prompt: VisiblePrompt,
   selectedItems: readonly string[],
   commitLabel: string,
@@ -147,6 +155,8 @@ export function DecisionDrawer({
   prompt,
   observed,
   catalog,
+  legal = null,
+  queries = null,
   inputUnlocked,
   suppressedItemTriggers,
   onToggleSuppressItemTrigger,
@@ -161,6 +171,17 @@ export function DecisionDrawer({
   const [continueVariant, setContinueVariant] = useState<
     "unlock_draws" | "unlock_no_draws" | "short_no_unlocker" | "short_with_unlocker"
   >("unlock_draws");
+
+  // Live legal action selection state (reset whenever promptId changes)
+  const [selectedEnumeratedIdx, setSelectedEnumeratedIdx] = useState<number>(0);
+  const [composedDraft, setComposedDraft] = useState<Record<string, unknown>>({});
+  const [selectedComposedOptionId, setSelectedComposedOptionId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedEnumeratedIdx(0);
+    setComposedDraft({});
+    setSelectedComposedOptionId(null);
+  }, [prompt?.promptId]);
 
   // Focus trap & return on close (Gate J accessibility)
   useEffect(() => {
@@ -214,12 +235,61 @@ export function DecisionDrawer({
     };
   }, [open, onClose, returnFocusEl]);
 
+  const liveResolution = useMemo(() => {
+    if (legal === null || prompt === null) {
+      return null;
+    }
+    if (legal.mode === "enumerated") {
+      const safeIdx =
+        selectedEnumeratedIdx >= 0 && selectedEnumeratedIdx < legal.actions.length
+          ? selectedEnumeratedIdx
+          : 0;
+      const action = legal.actions[safeIdx] ?? null;
+      return {
+        mode: "enumerated" as const,
+        actions: legal.actions,
+        selectedIdx: safeIdx,
+        action,
+        canCommit: action !== null,
+        commitDisabledReason: action === null ? "No legal action available." : null,
+        draft: action?.payload ?? {},
+      };
+    }
+
+    const baseDesc = legal.builder.describe(composedDraft);
+    let effectiveDraft: Record<string, unknown> = composedDraft;
+    let activeOptionId = selectedComposedOptionId;
+    if (activeOptionId === null && !baseDesc.canCommit) {
+      const firstEnabled = baseDesc.options.find((o) => o.enabled);
+      if (firstEnabled !== undefined) {
+        activeOptionId = firstEnabled.id;
+        effectiveDraft = {
+          ...composedDraft,
+          [baseDesc.step]: firstEnabled.id,
+          ...(firstEnabled.data ?? {}),
+        };
+      }
+    }
+    const desc = legal.builder.describe(effectiveDraft);
+    const builtAction = desc.canCommit ? legal.builder.build(effectiveDraft) : null;
+    return {
+      mode: "composed" as const,
+      desc,
+      activeOptionId,
+      action: builtAction,
+      canCommit: desc.canCommit && builtAction !== null,
+      commitDisabledReason: desc.commitDisabledReason ?? null,
+      draft: effectiveDraft,
+    };
+  }, [legal, prompt, selectedEnumeratedIdx, composedDraft, selectedComposedOptionId]);
+
   if (!open || prompt === null) {
     return null;
   }
 
   const presentation = getDecisionPresentation(prompt.kind);
   const copy = getDecisionCopy(prompt.kind);
+  const isLiveMode = legal !== null;
   const triggerId =
     typeof prompt.context["triggerId"] === "string"
       ? prompt.context["triggerId"]
@@ -241,21 +311,65 @@ export function DecisionDrawer({
   };
 
   const bonusOrderReorderedWarning =
-    prompt.kind === "missions.bonusOrder" && bonusOrder.indexOf("R") < bonusOrder.indexOf("D");
+    !isLiveMode &&
+    prompt.kind === "missions.bonusOrder" &&
+    bonusOrder.indexOf("R") < bonusOrder.indexOf("D");
 
-  const previewModel = buildPreviewModelForPrompt(
-    prompt,
-    selectedItems,
-    copy.commitLabel,
-    continueVariant,
-  );
+  const previewModel =
+    isLiveMode && queries !== null
+      ? buildLiveOddsCard(
+          prompt,
+          observed,
+          catalog,
+          queries,
+          liveResolution?.draft ?? {},
+          liveResolution?.action ?? null,
+          copy.commitLabel,
+          Boolean(liveResolution?.canCommit && inputUnlocked),
+          liveResolution?.commitDisabledReason ?? null,
+        )
+      : buildFixturePreviewModelForPrompt(
+          prompt,
+          selectedItems,
+          copy.commitLabel,
+          continueVariant,
+        );
+
+  const handleCommit = () => {
+    if (!inputUnlocked) {
+      return;
+    }
+    if (isLiveMode) {
+      const action = liveResolution?.action;
+      if (action === null || action === undefined) {
+        return;
+      }
+      onSubmitAction(action);
+      onClose();
+      return;
+    }
+    onSubmitAction({
+      kind: prompt.kind,
+      payload: {
+        declaredItems: selectedItems,
+        mode: selectedMode,
+        bonusOrder,
+        summary: `${copy.commitLabel} (${prompt.kind})`,
+      },
+    });
+    onClose();
+  };
 
   return (
-    <div class="sp-backdrop" role="presentation" onClick={(e) => {
-      if (e.target === e.currentTarget) {
-        onClose();
-      }
-    }}>
+    <div
+      class="sp-backdrop"
+      role="presentation"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
       <div
         ref={drawerRef}
         class="sp-drawer"
@@ -277,8 +391,61 @@ export function DecisionDrawer({
 
         <p style="margin:0;">{copy.description}</p>
 
-        {/* Disabled mode clarity for opcombat.engage */}
-        {prompt.kind === "opcombat.engage" && (
+        {/* Live LegalActionSet Controls (Enumerated or Composed ActionBuilder) */}
+        {liveResolution !== null && liveResolution.mode === "enumerated" && (
+          <fieldset class="sp-section" aria-label="Legal Actions">
+            <legend style="font-weight:700;">Choose Legal Action</legend>
+            <div style="display:flex;flex-direction:column;gap:6px;" data-testid="live-legal-options">
+              {liveResolution.actions.map((action, idx) => (
+                <button
+                  key={`${action.kind}_${idx}`}
+                  type="button"
+                  class={liveResolution.selectedIdx === idx ? "sp-btn-active" : ""}
+                  aria-pressed={liveResolution.selectedIdx === idx}
+                  onClick={() => setSelectedEnumeratedIdx(idx)}
+                >
+                  {formatLegalActionLabel(action, catalog)}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+        )}
+
+        {liveResolution !== null && liveResolution.mode === "composed" && liveResolution.desc.options.length > 0 && (
+          <fieldset class="sp-section" aria-label="Legal Options">
+            <legend style="font-weight:700;">{`Options (${liveResolution.desc.step})`}</legend>
+            <div style="display:flex;flex-direction:column;gap:6px;" data-testid="live-legal-options">
+              {liveResolution.desc.options.map((opt) => {
+                const isSelected = liveResolution.activeOptionId === opt.id;
+                return (
+                  <div key={opt.id} style="display:flex;flex-direction:column;gap:2px;">
+                    <button
+                      type="button"
+                      class={isSelected ? "sp-btn-active" : ""}
+                      aria-pressed={isSelected}
+                      disabled={!opt.enabled}
+                      onClick={() => {
+                        setSelectedComposedOptionId(opt.id);
+                        setComposedDraft({
+                          [liveResolution.desc.step]: opt.id,
+                          ...(opt.data ?? {}),
+                        });
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                    {!opt.enabled && opt.disabledReason !== undefined && (
+                      <span class="sp-muted">{opt.disabledReason}</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </fieldset>
+        )}
+
+        {/* Disabled mode clarity for opcombat.engage (fixture mode) */}
+        {!isLiveMode && prompt.kind === "opcombat.engage" && (
           <fieldset class="sp-section">
             <legend style="font-weight:700;">Combat Weapon Mode (Locked for Combat)</legend>
             <div style="display:flex;flex-direction:column;gap:6px;">
@@ -303,8 +470,8 @@ export function DecisionDrawer({
           </fieldset>
         )}
 
-        {/* Start Rebellion conditional copy simulator for U4 verification */}
-        {prompt.kind === "missions.bankOrContinue" && (
+        {/* Start Rebellion conditional copy simulator for U4 fixture verification */}
+        {!isLiveMode && prompt.kind === "missions.bankOrContinue" && (
           <section class="sp-section" aria-label="Start Rebellion dependency branch">
             <h4>Diplomacy / Start Rebellion Unlock Status</h4>
             <label style="display:flex;flex-direction:column;gap:4px;">
@@ -326,8 +493,8 @@ export function DecisionDrawer({
           </section>
         )}
 
-        {/* Bonus Order reorder with explicit warning */}
-        {prompt.kind === "missions.bonusOrder" && (
+        {/* Bonus Order reorder with explicit warning (fixture mode) */}
+        {!isLiveMode && prompt.kind === "missions.bonusOrder" && (
           <section class="sp-section" aria-label="Bonus Draw Order">
             <h4>C3 Bonus Draw Sequence</h4>
             <div class="sp-chip-row">
@@ -408,22 +575,10 @@ export function DecisionDrawer({
         <OddsCard
           model={previewModel}
           viewerRole={observed.viewerRole}
-          onCommit={() => {
-            if (!inputUnlocked) return;
-            onSubmitAction({
-              kind: prompt.kind,
-              payload: {
-                declaredItems: selectedItems,
-                mode: selectedMode,
-                bonusOrder,
-                summary: `${copy.commitLabel} (${prompt.kind})`,
-              },
-            });
-            onClose();
-          }}
+          onCommit={handleCommit}
         />
 
-        {presentation.passLabel !== null && (
+        {!isLiveMode && presentation.passLabel !== null && (
           <button
             type="button"
             disabled={!inputUnlocked}
