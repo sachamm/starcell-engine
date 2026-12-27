@@ -213,6 +213,8 @@ function sanitizeValueRecursive(
   stripEnemyUnitFields: boolean,
   redactTemplates: boolean,
   depth: number,
+  viewerRole?: Role,
+  board?: StarSystemBoardState,
 ): unknown {
   if (depth > 8) {
     return undefined;
@@ -245,6 +247,8 @@ function sanitizeValueRecursive(
         stripEnemyUnitFields,
         redactTemplates,
         depth + 1,
+        viewerRole,
+        board,
       );
       if (sanitized !== undefined) {
         out.push(sanitized);
@@ -258,8 +262,8 @@ function sanitizeValueRecursive(
     let hadConcealedUnitRef = stripEnemyUnitFields;
 
     // First pass: check if THIS object specifically references a concealed enemy unit
-    // or is explicitly anchored to a visible (non-concealed) unitId.
-    let hasVisibleUnitAnchor = false;
+    // and resolve any verified visible unit anchors against the board (exempting ONLY their own templateId).
+    const anchoredVisibleTemplates = new Set<string>();
     for (const [k, v] of Object.entries(rec)) {
       if (concealedUnitIds.has(k) || containsAnyToken(k, concealedUnitIds)) {
         hadConcealedUnitRef = true;
@@ -272,9 +276,13 @@ function sanitizeValueRecursive(
         typeof v === "string" &&
         v.length > 0 &&
         !concealedUnitIds.has(v) &&
-        !containsAnyToken(v, concealedUnitIds)
+        !containsAnyToken(v, concealedUnitIds) &&
+        board !== undefined
       ) {
-        hasVisibleUnitAnchor = true;
+        const unit = board.units[v];
+        if (unit !== undefined && (viewerRole === undefined || unit.role === viewerRole || unit.revealed)) {
+          anchoredVisibleTemplates.add(unit.templateId);
+        }
       }
       if (
         Array.isArray(v) &&
@@ -288,19 +296,27 @@ function sanitizeValueRecursive(
       }
     }
 
-    // Unless this specific object is anchored to a visible unit (and not concealed/enemy-sensitive),
-    // redact template-only concealed references across keys, template fields, and nested labels.
+    // Only exempt templates explicitly anchored by a verified visible unit on the board (and never on enemy-sensitive/concealed objects).
+    let effectiveConcealedTemplates = concealedTemplateIds;
+    if (!stripEnemyUnitFields && !hadConcealedUnitRef && anchoredVisibleTemplates.size > 0) {
+      const filtered = new Set<string>();
+      for (const tpl of concealedTemplateIds) {
+        if (!anchoredVisibleTemplates.has(tpl)) {
+          filtered.add(tpl);
+        }
+      }
+      effectiveConcealedTemplates = filtered;
+    }
+
     const childRedactTemplates =
-      hasVisibleUnitAnchor && !hadConcealedUnitRef && !stripEnemyUnitFields
-        ? false
-        : redactTemplates || hadConcealedUnitRef || concealedTemplateIds.size > 0;
+      redactTemplates || hadConcealedUnitRef || effectiveConcealedTemplates.size > 0;
 
     for (const [key, child] of Object.entries(rec)) {
       if (
         isInternalKey(key) ||
         concealedUnitIds.has(key) ||
         containsAnyToken(key, concealedUnitIds) ||
-        (childRedactTemplates && containsAnyToken(key, concealedTemplateIds)) ||
+        (childRedactTemplates && containsAnyToken(key, effectiveConcealedTemplates)) ||
         child === undefined
       ) {
         continue;
@@ -320,7 +336,8 @@ function sanitizeValueRecursive(
           stripEnemyUnitFields ||
           (childRedactTemplates &&
             typeof child === "string" &&
-            (concealedTemplateIds.has(child) || containsAnyToken(child, concealedTemplateIds)))
+            (effectiveConcealedTemplates.has(child) ||
+              containsAnyToken(child, effectiveConcealedTemplates)))
         ) {
           continue;
         }
@@ -346,10 +363,12 @@ function sanitizeValueRecursive(
       const sanitized = sanitizeValueRecursive(
         child,
         concealedUnitIds,
-        concealedTemplateIds,
+        effectiveConcealedTemplates,
         stripEnemyUnitFields,
         childRedactTemplates,
         depth + 1,
+        viewerRole,
+        board,
       );
       if (sanitized !== undefined) {
         clean[key] = sanitized;
@@ -379,6 +398,7 @@ function sanitizeEventData(
   viewerRole: Role,
   concealedUnitIds: ReadonlySet<EntityId>,
   concealedTemplateIds: ReadonlySet<string>,
+  board?: StarSystemBoardState,
 ): Readonly<Record<string, unknown>> {
   const source = selectRolePayloadSource(event, viewerRole);
   const stripEnemyUnitFields = isConcealedSensitiveEnemyEvent(event, viewerRole);
@@ -389,6 +409,8 @@ function sanitizeEventData(
     stripEnemyUnitFields,
     stripEnemyUnitFields,
     0,
+    viewerRole,
+    board,
   );
   if (sanitized !== null && typeof sanitized === "object" && !Array.isArray(sanitized)) {
     return sanitized as Readonly<Record<string, unknown>>;
@@ -472,6 +494,7 @@ function extractPatches(
   viewerRole: Role,
   concealedUnitIds: ReadonlySet<EntityId>,
   concealedTemplateIds: ReadonlySet<string>,
+  board?: StarSystemBoardState,
 ): readonly BoardPatch[] {
   let raw: unknown = event.payload["patches"];
   const rolePatches = event.payload["rolePatches"];
@@ -515,6 +538,8 @@ function extractPatches(
           stripEnemyUnitFields,
           redactTemplates,
           0,
+          viewerRole,
+          board,
         );
         out.push({
           kind,
@@ -553,8 +578,8 @@ export function materializeSingleEventForRole(
     concealedTemplateIds,
     options?.board,
   );
-  const data = sanitizeEventData(event, viewerRole, concealedUnitIds, concealedTemplateIds);
-  const patches = extractPatches(event, viewerRole, concealedUnitIds, concealedTemplateIds);
+  const data = sanitizeEventData(event, viewerRole, concealedUnitIds, concealedTemplateIds, options?.board);
+  const patches = extractPatches(event, viewerRole, concealedUnitIds, concealedTemplateIds, options?.board);
 
   return {
     entry: {
@@ -625,7 +650,13 @@ export function projectEventsForRole(
           concealedTemplateIds,
           options?.board,
         ),
-        data: sanitizeEventData(event, viewerRole, concealedUnitIds, concealedTemplateIds),
+        data: sanitizeEventData(
+          event,
+          viewerRole,
+          concealedUnitIds,
+          concealedTemplateIds,
+          options?.board,
+        ),
       });
     }
   }
@@ -699,8 +730,20 @@ export function materializeBeatsForRole(
         concealedTemplateIds,
         options?.board,
       ),
-      detail: sanitizeEventData(event, viewerRole, concealedUnitIds, concealedTemplateIds),
-      patches: extractPatches(event, viewerRole, concealedUnitIds, concealedTemplateIds),
+      detail: sanitizeEventData(
+        event,
+        viewerRole,
+        concealedUnitIds,
+        concealedTemplateIds,
+        options?.board,
+      ),
+      patches: extractPatches(
+        event,
+        viewerRole,
+        concealedUnitIds,
+        concealedTemplateIds,
+        options?.board,
+      ),
     });
   }
 

@@ -923,9 +923,12 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       ]);
       const stateA = await readDecodedLiveSaveState(pageA);
       const stateB = await readDecodedLiveSaveState(pageB);
-      const deckA = stateA?.actionDeck?.drawPile ?? [];
-      const deckB = stateB?.actionDeck?.drawPile ?? [];
+      expect(stateA).not.toBeNull();
+      expect(stateB).not.toBeNull();
+      const deckA = stateA!.actionDeck?.drawPile ?? [];
+      const deckB = stateB!.actionDeck?.drawPile ?? [];
       expect(deckA.length).toBeGreaterThan(0);
+      expect(deckB.length).toBeGreaterThan(0);
       expect(deckA).not.toEqual(deckB);
     } finally {
       await ctxA.close();

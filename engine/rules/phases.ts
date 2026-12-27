@@ -1613,31 +1613,30 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           if (input?.kind === "action" && input.action.kind === "camp.sweep") {
             let nextState = state;
             const payload = input.action.payload;
-            if (payload["pass"] !== true) {
-              const sweepEnvId = payload["environId"] as EnvironId | undefined;
+            const sweepEnvId = payload["environId"] as EnvironId | undefined;
+            const isExplicitOrEmptyPass = payload["pass"] === true || sweepEnvId === undefined;
+            if (!isExplicitOrEmptyPass) {
               const revealedUnitIds = (payload["revealedUnitIds"] as readonly UnitId[] | undefined) ?? [];
-              if (sweepEnvId !== undefined && revealedUnitIds.length > 0) {
+              if (revealedUnitIds.length > 0) {
                 nextState = resolveCampSweep(nextState, sweepEnvId, revealedUnitIds, services.context).state;
               }
-              if (sweepEnvId !== undefined) {
-                const b2 = requireBoard(nextState);
-                const prevAttempted = b2.attemptedCampSweepEnvironIds ?? [];
-                if (!prevAttempted.includes(sweepEnvId)) {
-                  nextState = {
-                    ...nextState,
-                    board: {
-                      ...b2,
-                      attemptedCampSweepEnvironIds: [...prevAttempted, sweepEnvId],
-                    },
-                  };
-                }
+              const b2 = requireBoard(nextState);
+              const prevAttempted = b2.attemptedCampSweepEnvironIds ?? [];
+              if (!prevAttempted.includes(sweepEnvId)) {
+                nextState = {
+                  ...nextState,
+                  board: {
+                    ...b2,
+                    attemptedCampSweepEnvironIds: [...prevAttempted, sweepEnvId],
+                  },
+                };
               }
             }
             // FS2-P2-B: Allow sweeping additional camps across remaining unattempted Environs until Hegemony passes or none remain
             const nextPrompt = promptCampSweepOrAssignOrFinish(
               nextState,
               true,
-              payload["pass"] === true,
+              isExplicitOrEmptyPass,
             );
             if (nextPrompt !== null) return nextPrompt;
             state = finishMissionPhase(nextState);

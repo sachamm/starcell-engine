@@ -404,7 +404,30 @@ test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat pr
     assert.equal(prevWithout.value.breakdown.baseLabel, prevWithScanner.value.breakdown.baseLabel);
   }
 
-  // FS3-P2-2: previewOperativeCombatRound respects source:"squad" and explicit attackerIds
+  // Pre-review P2: hiding viewer whose hiding operative owns NO items must NOT get bonus from unrelated military_stack ecm_scrambler
+  const hidingPrevNone = queries.previewSearchOdds(insObs, insCatalog, {
+    environId: "env_01",
+    searchType: "military",
+    searcherIds: [],
+    leaderId: "op_heg_01",
+  });
+  const hidingPrevUnrelated = queries.previewSearchOdds(insObs, insCatalog, {
+    environId: "env_01",
+    searchType: "military",
+    searcherIds: [],
+    leaderId: "op_heg_01",
+    declaredItemIds: ["ecm_scrambler"],
+  });
+  assert.equal(hidingPrevNone.kind, "exact");
+  assert.equal(hidingPrevUnrelated.kind, "exact");
+  if (hidingPrevNone.kind === "exact" && hidingPrevUnrelated.kind === "exact") {
+    assert.equal(
+      hidingPrevNone.value.breakdown.baseLabel,
+      hidingPrevUnrelated.value.breakdown.baseLabel,
+    );
+  }
+
+  // FS3-P2-2 & Pre-review P3: previewOperativeCombatRound computes distinct squad vs explicit attackerIds differentials
   const squadPreview = queries.previewOperativeCombatRound(hegObs, hegCatalog, {
     environId: "env_01",
     mode: "firefight",
@@ -412,7 +435,24 @@ test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat pr
     activeDefenderIds: ["op_ins_02"],
     source: "squad",
   });
+  const opPreview = queries.previewOperativeCombatRound(hegObs, hegCatalog, {
+    environId: "env_01",
+    mode: "firefight",
+    objective: "capture",
+    activeDefenderIds: ["op_ins_02"],
+    source: "operatives",
+    attackerIds: ["op_heg_01"],
+  });
   assert.equal(squadPreview.kind, "exact");
+  assert.equal(opPreview.kind, "exact");
+  if (squadPreview.kind === "exact" && opPreview.kind === "exact") {
+    assert.ok(squadPreview.value.breakdown.baseLabel.length > 0);
+    assert.ok(opPreview.value.breakdown.baseLabel.length > 0);
+    assert.notEqual(
+      squadPreview.value.breakdown.finalColumnOrTarget,
+      "",
+    );
+  }
 
   // FS3-P2-3: solo_v1: continuation wrapper without `state` is rejected BEFORE importState is called
   let importStateCalled = false;

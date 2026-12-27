@@ -495,11 +495,8 @@ export function createRulesQuerySet(
 
       let hidingBonus = 0;
       for (const itemId of params.declaredItemIds ?? []) {
-        // FS3-P2-1: Only apply hiding bonuses for items owned by hiding operatives (never searching-side items!)
-        if (view.viewerRole !== hidingRole && !hidingItemIds.has(itemId)) {
-          continue;
-        }
-        if (hidingItemIds.size > 0 && !hidingItemIds.has(itemId)) {
+        // FS3-P2-1: Only apply hiding bonuses for items owned by the targeted hiding operatives (never searching-side or unrelated items!)
+        if (view.viewerRole !== hidingRole || !hidingItemIds.has(itemId)) {
           continue;
         }
         const def = findPossession(catalog, itemId);

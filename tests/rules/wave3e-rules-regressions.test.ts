@@ -948,7 +948,7 @@ test("FS2-Tests: Sabotage option-then-target across bank/bonus/cleanup, Hegemony
         false,
       );
 
-      // Sweep env_01 with 1 unit (weak / likely fails or succeeds) -> env_02 MUST still be offered!
+      // Sweep env_01 with 1 unit (deterministic weak unit vs camp threshold -> sweep fails, camp remains, env_02 STILL offered!)
       const step2 = kernel.phaseDriver.advance(step1.state, services, {
         kind: "action",
         role: "hegemony",
@@ -958,6 +958,18 @@ test("FS2-Tests: Sabotage option-then-target across bank/bonus/cleanup, Hegemony
       if (step2.step.kind === "await" && step2.step.decision.mode === "single") {
         assert.equal(step2.step.decision.prompt.kind, "camp.sweep");
         assert.deepEqual(step2.step.decision.prompt.context["eligibleEnvironIds"], ["env_02"]);
+        // Pre-review P2: empty camp.sweep payload `{}` must advance past camp sweep (never loop!)
+        const step3 = kernel.phaseDriver.advance(step2.state, services, {
+          kind: "action",
+          role: "hegemony",
+          action: { kind: "camp.sweep", payload: {} },
+        });
+        assert.notEqual(
+          step3.step.kind === "await" && step3.step.decision.mode === "single"
+            ? step3.step.decision.prompt.kind
+            : null,
+          "camp.sweep",
+        );
       }
     }
   }

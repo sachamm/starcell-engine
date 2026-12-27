@@ -703,6 +703,45 @@ test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only r
     safeKey: 1,
   });
 
+  // Pre-review P1: unrelated visible unit anchor or nonexistent unitId MUST NOT bypass concealed-template redaction
+  const boardWithUnrelatedVis = {
+    ...board,
+    units: {
+      ...board.units,
+      u_ins_vis: {
+        id: "u_ins_vis",
+        templateId: "ins_garrison",
+        role: "insurgent" as const,
+        environId: "env_01",
+        status: "on_map" as const,
+        originEnvironId: null,
+        movedThisSegment: false,
+        reactedThisSegment: false,
+        revealed: true,
+      },
+    },
+  };
+  const anchorBypassEvents: DomainEvent[] = [
+    {
+      id: "e_anchor_bypass",
+      seq: 2,
+      turn: 1,
+      phase: "movement",
+      kind: "movement.probe",
+      actorRole: "insurgent",
+      visibility: "public",
+      payload: {
+        unrelatedAnchor: { unitId: "u_ins_vis", label: "Detected heg_patrol" },
+        nonexistentAnchor: { unitId: "u_does_not_exist", label: "Detected heg_patrol" },
+      },
+    },
+  ];
+  const anchorProj = projectEventsForRole(anchorBypassEvents, "insurgent", 0, {
+    board: boardWithUnrelatedVis,
+    unitTemplatesById: templates,
+  });
+  assert.equal(JSON.stringify(anchorProj).includes("heg_patrol"), false);
+
   // FS1-P2-1: null/non-object pendingDecisions and empty pendingDecisions with active window return violations (never throw)
   const nullPdState = makeState({
     pendingDecisions: [null as unknown as GameState["pendingDecisions"][number]],
