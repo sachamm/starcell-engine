@@ -50,6 +50,7 @@ export interface MovementFrame {
   readonly mode: "foot" | "transport" | "military_escort";
   readonly stage: "in_transit" | "departure_check" | "arrival_check" | "landing";
   readonly consumedMovementEntityIds: readonly EntityId[];
+  readonly declaredItemIds?: readonly PossessionId[];
 }
 
 export interface DetectionFrame {
@@ -133,6 +134,8 @@ export interface SearchFrame {
   readonly detachedOperativeIds: readonly OperativeId[];
   readonly revealedMilitaryGrantIds: readonly GrantId[];
   readonly consumedSearcherIds: readonly EntityId[];
+  readonly activeSearcherIds?: readonly EntityId[];
+  readonly activeLeaderId?: OperativeId | null;
   readonly returnStage: "choose_order" | "run_search" | "post_combat" | "complete";
 }
 
@@ -181,6 +184,9 @@ export interface MissionCardFrame {
   readonly letterCursor: number;
   readonly processedTargetIds: readonly EntityId[];
   readonly pendingMultiGroupCompletionIds: readonly EntityId[];
+  readonly parentSeenEventIds?: readonly EntityId[];
+  readonly parentResolvedConflictGroups?: readonly string[];
+  readonly frozenMatchingGroupIds?: readonly EntityId[];
 }
 
 export interface MissionGroupResolutionFrame {
@@ -212,6 +218,7 @@ export interface RebellionSpawnFrame {
   readonly remainingPlacementEnvironIds: readonly EnvironId[];
   readonly withheldUnitIds: readonly UnitId[];
   readonly placedCombatEnvironIds: readonly EnvironId[];
+  readonly fpByEnviron?: Readonly<Record<EnvironId, number>>;
 }
 
 export interface RebellionCombatSequenceFrame {

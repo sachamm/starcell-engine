@@ -76,6 +76,11 @@ export interface SoloAiAgentLike {
   restoreMemory?(snapshot: unknown): void;
 }
 
+export interface SoloAgentContinuationBridge {
+  get(): Readonly<Record<string, unknown>> | undefined;
+  set(continuation: Readonly<Record<string, unknown>> | undefined): void;
+}
+
 export interface SoloTimerScheduler {
   schedule(callback: () => void, delayMs: number): unknown;
   cancel(handle: unknown): void;
@@ -200,11 +205,48 @@ export function restoreAiContinuationEnvelope(
   }
 }
 
+function parseEmbeddedAgentContinuation(
+  raw: Readonly<Record<string, unknown>> | undefined,
+):
+  | { readonly kind: "absent" }
+  | { readonly kind: "valid"; readonly envelope: AiContinuationEnvelope }
+  | { readonly kind: "invalid" } {
+  if (raw === undefined) {
+    return { kind: "absent" };
+  }
+  if (raw === null || typeof raw !== "object") {
+    return { kind: "invalid" };
+  }
+  const format = raw["format"];
+  const agentId = raw["agentId"];
+  const policyVersion = raw["policyVersion"];
+  if (
+    (format !== "exportState" && format !== "snapshotMemory") ||
+    typeof agentId !== "string" ||
+    agentId.length === 0 ||
+    typeof policyVersion !== "string" ||
+    policyVersion.length === 0 ||
+    !("state" in raw)
+  ) {
+    return { kind: "invalid" };
+  }
+  return {
+    kind: "valid",
+    envelope: {
+      format,
+      agentId,
+      policyVersion,
+      state: raw["state"],
+    },
+  };
+}
+
 async function transactionalRestoreHostAndAi(
   hostStorage: SessionStorageClient,
   hostBlob: OpaqueSaveBlob,
   aiAgent: SoloAiAgentLike | undefined,
   aiContinuation: AiContinuationEnvelope | undefined,
+  agentContinuationBridge?: SoloAgentContinuationBridge,
 ): Promise<void> {
   if (aiAgent !== undefined && aiContinuation !== undefined) {
     const compatErr = validateAiContinuationCompatibility(aiAgent, aiContinuation);
@@ -213,28 +255,52 @@ async function transactionalRestoreHostAndAi(
     }
   }
 
-  // Snapshot prior state before mutating either component when AI restoration is also required;
+  // Snapshot prior state before mutating either component when post-import validation or AI restoration may occur;
   // abort immediately if backup capture fails so we never leave the match partially restored.
   let prevHostBlob: OpaqueSaveBlob | null = null;
   let prevAiEnvelope: AiContinuationEnvelope | undefined;
-  if (aiAgent !== undefined && aiContinuation !== undefined) {
+  const prevBridgeContinuation = agentContinuationBridge?.get();
+  if (agentContinuationBridge !== undefined || (aiAgent !== undefined && aiContinuation !== undefined)) {
     prevHostBlob = await hostStorage.exportSave();
-    prevAiEnvelope = exportAiContinuationEnvelope(aiAgent);
-    if (prevAiEnvelope === undefined) {
-      throw new Error("Unable to capture AI rollback state before import.");
+    if (aiAgent !== undefined) {
+      prevAiEnvelope = exportAiContinuationEnvelope(aiAgent);
+      if (aiContinuation !== undefined && prevAiEnvelope === undefined) {
+        throw new Error("Unable to capture AI rollback state before import.");
+      }
     }
   }
 
   try {
     await hostStorage.importSave(hostBlob);
-    if (aiAgent !== undefined && aiContinuation !== undefined) {
-      restoreAiContinuationEnvelope(aiAgent, aiContinuation);
+    let effectiveContinuation = aiContinuation;
+    if (effectiveContinuation === undefined && agentContinuationBridge !== undefined) {
+      const parsedEmbedded = parseEmbeddedAgentContinuation(agentContinuationBridge.get());
+      if (parsedEmbedded.kind === "invalid") {
+        throw new Error("Invalid embedded AI continuation envelope.");
+      }
+      if (parsedEmbedded.kind === "valid") {
+        effectiveContinuation = parsedEmbedded.envelope;
+      }
+    }
+    if (aiAgent !== undefined && effectiveContinuation !== undefined) {
+      if (prevAiEnvelope === undefined) {
+        throw new Error("Unable to capture AI rollback state before import.");
+      }
+      restoreAiContinuationEnvelope(aiAgent, effectiveContinuation);
+      agentContinuationBridge?.set(effectiveContinuation as unknown as Readonly<Record<string, unknown>>);
     }
   } catch (err) {
     // Roll back both host and AI to pre-import snapshot on any failure
     if (prevHostBlob !== null) {
       try {
         await hostStorage.importSave(prevHostBlob);
+      } catch {
+        // Best-effort rollback
+      }
+    }
+    if (agentContinuationBridge !== undefined) {
+      try {
+        agentContinuationBridge.set(prevBridgeContinuation);
       } catch {
         // Best-effort rollback
       }
@@ -265,11 +331,19 @@ export function createSoloSessionStorageWrapper(
   hostStorage: SessionStorageClient,
   aiAgent: SoloAiAgentLike,
   onAfterImport?: () => void,
+  agentContinuationBridge?: SoloAgentContinuationBridge,
 ): SessionStorageClient {
   return {
     exportSave: async (): Promise<OpaqueSaveBlob> => {
-      const hostBlob = await hostStorage.exportSave();
       const aiContinuation = exportAiContinuationEnvelope(aiAgent);
+      if (agentContinuationBridge !== undefined) {
+        agentContinuationBridge.set(
+          aiContinuation !== undefined
+            ? (aiContinuation as unknown as Readonly<Record<string, unknown>>)
+            : undefined,
+        );
+      }
+      const hostBlob = await hostStorage.exportSave();
       return {
         formatVersion: 1,
         encoded: `${SOLO_BLOB_PREFIX}${JSON.stringify({ hostBlob, aiContinuation })}`,
@@ -287,9 +361,16 @@ export function createSoloSessionStorageWrapper(
           parsed.hostBlob,
           aiAgent,
           parsed.aiContinuation,
+          agentContinuationBridge,
         );
       } else {
-        await hostStorage.importSave(blob);
+        await transactionalRestoreHostAndAi(
+          hostStorage,
+          blob,
+          aiAgent,
+          undefined,
+          agentContinuationBridge,
+        );
       }
       onAfterImport?.();
     },
@@ -299,10 +380,11 @@ export function createSoloSessionStorageWrapper(
 export function createTrustedLocalPersistence(options: {
   readonly hostStorage: SessionStorageClient;
   readonly aiAgent?: SoloAiAgentLike;
+  readonly agentContinuationBridge?: SoloAgentContinuationBridge;
   readonly getDefaultStorage: () => SoloStorageLike | null;
   readonly onAfterImport?: () => void;
 }): SoloLocalPersistenceClient {
-  const { hostStorage, aiAgent, getDefaultStorage, onAfterImport } = options;
+  const { hostStorage, aiAgent, agentContinuationBridge, getDefaultStorage, onAfterImport } = options;
 
   const resolveStorage = (override?: SoloStorageLike): SoloStorageLike | null => {
     if (override !== undefined) {
@@ -330,9 +412,16 @@ export function createTrustedLocalPersistence(options: {
         };
       }
       try {
-        const hostBlob = await hostStorage.exportSave();
         const aiContinuation =
           aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent) : undefined;
+        if (agentContinuationBridge !== undefined) {
+          agentContinuationBridge.set(
+            aiContinuation !== undefined
+              ? (aiContinuation as unknown as Readonly<Record<string, unknown>>)
+              : undefined,
+          );
+        }
+        const hostBlob = await hostStorage.exportSave();
         const envelope = encodeTrustedSoloSaveEnvelope(hostBlob, aiContinuation);
         target.setItem(slotKey, envelope);
         return { ok: true };
@@ -403,6 +492,7 @@ export function createTrustedLocalPersistence(options: {
           decoded.hostBlob,
           aiAgent,
           decoded.aiContinuation,
+          agentContinuationBridge,
         );
         onAfterImport?.();
         return { ok: true };
@@ -418,9 +508,16 @@ export function createTrustedLocalPersistence(options: {
 
     async exportOpaqueDownloadPayload() {
       try {
-        const hostBlob = await hostStorage.exportSave();
         const aiContinuation =
           aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent) : undefined;
+        if (agentContinuationBridge !== undefined) {
+          agentContinuationBridge.set(
+            aiContinuation !== undefined
+              ? (aiContinuation as unknown as Readonly<Record<string, unknown>>)
+              : undefined,
+          );
+        }
+        const hostBlob = await hostStorage.exportSave();
         return {
           ok: true as const,
           payload: encodeTrustedSoloSaveEnvelope(hostBlob, aiContinuation),
@@ -446,6 +543,7 @@ export function createTrustedLocalPersistence(options: {
           decoded.hostBlob,
           aiAgent,
           decoded.aiContinuation,
+          agentContinuationBridge,
         );
         onAfterImport?.();
         return { ok: true };

@@ -8,6 +8,7 @@ import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
 import {
   createSoloAiDriver,
+  createSoloSessionStorageWrapper,
   createTrustedLocalPersistence,
   exportAiContinuationEnvelope,
   restoreAiContinuationEnvelope,
@@ -509,5 +510,167 @@ test("Pre-review P2-1 & P3-4: failed import rolls back host & AI state cleanly a
     const aborted = await abortingPersist.importOpaqueDownloadPayload(exportedOther.payload);
     assert.equal(aborted.ok, false);
     assert.equal(importSaveCalled, false);
+  }
+});
+
+test("Wave 3D Glue: LocalGameHost.getAgentContinuation/setAgentContinuation pairs with StarSystemHeuristicAgent.exportState/importState for deterministic continuation", async () => {
+  const loaded = loadCampaignPackFromDir(SANDBOX_DIR);
+  assert.equal(loaded.ok, true);
+  if (!loaded.ok) return;
+  const campaign = loaded.value;
+  const seed = "wave3d-host-agent-cont";
+  const liveA = createStarSystemSession(campaign, "scn_spark", seed, {
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  const aiA = new StarSystemHeuristicAgent({
+    id: "heuristic_hegemony",
+    role: "hegemony",
+    seed: `${seed}:ai:hegemony`,
+  });
+
+  // Step Hegemony AI once so its RNG & belief tracker advance
+  const hegView = await liveA.hegemonyClient.getView();
+  const hegPrompt = hegView.observed.visiblePrompts?.[0];
+  assert.ok(hegPrompt !== undefined);
+  const hegLegal = liveA.kernel.intents.legalFor(hegView.observed, hegPrompt, hegView.catalog);
+  const hegAction = aiA.selectDecision({
+    observed: hegView.observed,
+    prompt: hegPrompt,
+    legal: hegLegal,
+    catalog: hegView.catalog,
+    queries: liveA.queries,
+  });
+  const r1 = await liveA.hegemonyClient.submit({
+    expectedView: hegView.view,
+    promptId: hegPrompt.promptId,
+    action: hegAction,
+  });
+  assert.equal(r1.ok, true);
+
+  const bridgeA = {
+    get: () => liveA.host.getAgentContinuation(),
+    set: (c: Readonly<Record<string, unknown>> | undefined) => liveA.host.setAgentContinuation(c),
+  };
+  const storageA = createSoloSessionStorageWrapper(liveA.storageClient, aiA, undefined, bridgeA);
+  await storageA.exportSave();
+
+  // Host itself now stores the exported StarSystemHeuristicAgent continuation inside its OpaqueSaveBlob
+  const hostCont = liveA.host.getAgentContinuation();
+  assert.ok(hostCont !== undefined);
+  assert.equal(hostCont["format"], "exportState");
+  assert.equal(hostCont["agentId"], "heuristic_hegemony");
+
+  // Export raw host OpaqueSaveBlob and restore into a brand-new session via solo wrapper + bridge
+  const rawHostBlob = await liveA.storageClient.exportSave();
+  const liveB = createStarSystemSession(campaign, "scn_spark", seed, {
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  const aiB = new StarSystemHeuristicAgent({
+    id: "heuristic_hegemony",
+    role: "hegemony",
+    seed: "different-initial-seed-must-be-overwritten",
+  });
+  const bridgeB = {
+    get: () => liveB.host.getAgentContinuation(),
+    set: (c: Readonly<Record<string, unknown>> | undefined) => liveB.host.setAgentContinuation(c),
+  };
+  const storageB = createSoloSessionStorageWrapper(liveB.storageClient, aiB, undefined, bridgeB);
+  await storageB.importSave(rawHostBlob);
+
+  // Verify bit-identical host state hash AND AI exported continuation state!
+  assert.equal(liveB.host.getStateHash(), liveA.host.getStateHash());
+  assert.deepEqual(aiB.exportState(), aiA.exportState());
+  assert.deepEqual(liveB.host.getAgentContinuation(), liveA.host.getAgentContinuation());
+
+  // 1. Incompatible embedded continuation in raw host save must reject and preserve prior host, bridge, and AI state
+  const liveIncompatible = createStarSystemSession(campaign, "scn_spark", "incompatible-cont-seed", {
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  liveIncompatible.host.setAgentContinuation({
+    format: "exportState",
+    agentId: "wrong_agent_id",
+    policyVersion: "v1",
+    state: { broken: true },
+  });
+  const incompatibleBlob = await liveIncompatible.storageClient.exportSave();
+  const hashBeforeReject = liveB.host.getStateHash();
+  const aiStateBeforeReject = aiB.exportState();
+  const bridgeBeforeReject = liveB.host.getAgentContinuation();
+  await assert.rejects(() => storageB.importSave(incompatibleBlob));
+  assert.equal(liveB.host.getStateHash(), hashBeforeReject);
+  assert.deepEqual(aiB.exportState(), aiStateBeforeReject);
+  assert.deepEqual(liveB.host.getAgentContinuation(), bridgeBeforeReject);
+
+  // 2. Malformed embedded continuation in raw host save must reject transactionally (never silently ignored)
+  const liveMalformed = createStarSystemSession(campaign, "scn_spark", "malformed-cont-seed", {
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  liveMalformed.host.setAgentContinuation({ corrupted: 123 });
+  const malformedBlob = await liveMalformed.storageClient.exportSave();
+  await assert.rejects(() => storageB.importSave(malformedBlob));
+  assert.equal(liveB.host.getStateHash(), hashBeforeReject);
+  assert.deepEqual(aiB.exportState(), aiStateBeforeReject);
+  assert.deepEqual(liveB.host.getAgentContinuation(), bridgeBeforeReject);
+
+  // 3. Raw host import with embedded continuation must reject and roll back host if AI cannot export rollback backup
+  const liveNoBackup = createStarSystemSession(campaign, "scn_spark", "no-backup-seed", {
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  const initialNoBackupHash = liveNoBackup.host.getStateHash();
+  let mutatedBeforeThrow = false;
+  const nonExportableAgent: SoloAiAgentLike = {
+    id: "heuristic_hegemony",
+    role: "hegemony",
+    selectDecision: (i) => aiA.selectDecision(i),
+    importState: () => {
+      mutatedBeforeThrow = true;
+      throw new Error("should not be reached without backup");
+    },
+  };
+  const storageNoBackup = createSoloSessionStorageWrapper(
+    liveNoBackup.storageClient,
+    nonExportableAgent,
+    undefined,
+    {
+      get: () => liveNoBackup.host.getAgentContinuation(),
+      set: (c) => liveNoBackup.host.setAgentContinuation(c),
+    },
+  );
+  await assert.rejects(() => storageNoBackup.importSave(rawHostBlob));
+  assert.equal(mutatedBeforeThrow, false);
+  assert.equal(liveNoBackup.host.getStateHash(), initialNoBackupHash);
+  assert.equal(liveNoBackup.host.getAgentContinuation(), undefined);
+
+  // 4. Host-only persistence with agentContinuationBridge (and no aiAgent) rolls back host & bridge on malformed embedded continuation
+  const liveHostOnly = createStarSystemSession(campaign, "scn_spark", "host-only-bridge-seed", {
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  const initialHostOnlyHash = liveHostOnly.host.getStateHash();
+  const initialHostOnlyCont = { format: "exportState", agentId: "heuristic_hegemony", policyVersion: "v1", state: { ok: 1 } };
+  liveHostOnly.host.setAgentContinuation(initialHostOnlyCont);
+  const hostOnlyPersist = createTrustedLocalPersistence({
+    hostStorage: liveHostOnly.storageClient,
+    agentContinuationBridge: {
+      get: () => liveHostOnly.host.getAgentContinuation(),
+      set: (c) => liveHostOnly.host.setAgentContinuation(c),
+    },
+    getDefaultStorage: () => null,
+  });
+  const malformedPayload = await createTrustedLocalPersistence({
+    hostStorage: liveMalformed.storageClient,
+    getDefaultStorage: () => null,
+  }).exportOpaqueDownloadPayload();
+  assert.equal(malformedPayload.ok, true);
+  if (malformedPayload.ok) {
+    const hostOnlyRes = await hostOnlyPersist.importOpaqueDownloadPayload(malformedPayload.payload);
+    assert.equal(hostOnlyRes.ok, false);
+    assert.equal(liveHostOnly.host.getStateHash(), initialHostOnlyHash);
+    assert.deepEqual(liveHostOnly.host.getAgentContinuation(), initialHostOnlyCont);
   }
 });

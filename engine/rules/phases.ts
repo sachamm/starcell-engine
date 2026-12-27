@@ -2,6 +2,7 @@ import { compareOrdinal } from "../core/canonical.js";
 import type {
   MilitaryCombatFrame,
   MissionEnvironFrame,
+  MovementFrame,
   ReactionFrame,
   SearchFrame,
   StabilizationFrame,
@@ -37,7 +38,6 @@ import {
   type BeginMovementPayload,
   placeWithheldRebellionUnits,
 } from "./movement/begin-movement.js";
-import type { ExtendedMovementFrame } from "./movement/movement.js";
 import { computeEligibleReactionDestinations } from "./movement/reaction.js";
 import {
   applyStartOfTurnActiveHealing,
@@ -67,10 +67,6 @@ import {
   rearrangePossessionsAndTransports,
 } from "./possessions/disposal.js";
 import { evaluateInstantVictory } from "./victory.js";
-
-type ExtendedEnvironState = EnvironState & {
-  readonly searchedThisTurn?: boolean;
-};
 
 function findContestedMilitaryEnvirons(state: GameState): readonly EnvironId[] {
   const board = requireBoard(state);
@@ -313,7 +309,7 @@ function resetRoleEndOfTurnFlags(state: GameState, role: Role): GameState {
       nextTransports[id] = { ...tr, movedThisSegment: false };
     }
   }
-  const nextEnvirons: Record<EnvironId, ExtendedEnvironState> = {};
+  const nextEnvirons: Record<EnvironId, EnvironState> = {};
   for (const [id, env] of Object.entries(board.environs)) {
     nextEnvirons[id] = {
       ...env,
@@ -354,7 +350,7 @@ function findNextSearchableEnviron(
   const board = requireBoard(state);
   const hidingRole = opponentOf(searchingRole);
   for (const envId of Object.keys(board.environs).sort(compareOrdinal)) {
-    const env = board.environs[envId]! as ExtendedEnvironState;
+    const env = board.environs[envId]!;
     // R2-P2-6: Check dedicated searchedThisTurn flag instead of missionPhaseFlags.blockEnemySearch!
     if (env.searchedThisTurn === true) continue;
     const detectedEnemies = getOperativesInEnviron(board, envId, hidingRole, "mission_stack").filter(
@@ -874,7 +870,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const buildInTransitFrame = (
                 targetEnvId: EnvironId,
                 declaredItemIds: readonly PossessionId[] = [],
-              ): { readonly state: GameState; readonly frame: ExtendedMovementFrame } | null => {
+              ): { readonly state: GameState; readonly frame: MovementFrame } | null => {
                 const inTransitOps = Object.values(board.operatives)
                   .filter((o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment)
                   .sort((a, b) => compareOrdinal(a.id, b.id));
@@ -928,7 +924,10 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
 
               if (!explicitDone) {
                 if (destEnvId === undefined || board.environs[destEnvId] === undefined) {
-                  const prompted = makePrompt(state, activeRole, "ops.move", { role: activeRole });
+                  const prompted = makePrompt(state, activeRole, "ops.move", {
+                    role: activeRole,
+                    movedEntityIds: listMovedIds(state),
+                  });
                   const allocated = makePhasePromptFrame(prompted.state);
                   return {
                     state: allocated.state,
@@ -1028,7 +1027,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 ) {
                   const b2 = requireBoard(state);
                   const { frameId, allocators } = allocateFrameId(b2, "move");
-                  const moveFrame: ExtendedMovementFrame = {
+                  const moveFrame: MovementFrame = {
                     kind: "movement",
                     frameId,
                     role: activeRole,
@@ -1050,7 +1049,10 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 }
 
                 // No feasible mover for the chosen destination: re-prompt ops.move instead of ending movement
-                const prompted = makePrompt(state, activeRole, "ops.move", { role: activeRole });
+                const prompted = makePrompt(state, activeRole, "ops.move", {
+                  role: activeRole,
+                  movedEntityIds: listMovedIds(state),
+                });
                 const allocated = makePhasePromptFrame(prompted.state);
                 return {
                   state: allocated.state,
@@ -1325,8 +1327,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             let searchState = state;
             const doneEnvId = input.result.payload["environId"] as EnvironId | undefined;
             if (doneEnvId !== undefined && board.environs[doneEnvId] !== undefined) {
-              const doneEnv = board.environs[doneEnvId]! as ExtendedEnvironState;
-              const updatedDoneEnv: ExtendedEnvironState = {
+              const doneEnv = board.environs[doneEnvId]!;
+              const updatedDoneEnv: EnvironState = {
                 ...doneEnv,
                 searchedThisTurn: true,
               };

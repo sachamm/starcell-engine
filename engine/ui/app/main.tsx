@@ -87,15 +87,24 @@ export function createLiveSoloSeatSession(options: LiveSoloSessionOptions): Seat
     aiDriver.scheduleAiStep();
   };
 
+  const agentContinuationBridge = {
+    get: () => live.host.getAgentContinuation(),
+    set: (continuation: Readonly<Record<string, unknown>> | undefined) => {
+      live.host.setAgentContinuation(continuation);
+    },
+  };
+
   const wrappedStorage = createSoloSessionStorageWrapper(
     live.storageClient,
     aiAgent,
     onAfterImport,
+    agentContinuationBridge,
   );
 
   const localPersistence = createTrustedLocalPersistence({
     hostStorage: live.storageClient,
     aiAgent,
+    agentContinuationBridge,
     getDefaultStorage: () =>
       typeof window !== "undefined" && window.localStorage !== undefined
         ? window.localStorage

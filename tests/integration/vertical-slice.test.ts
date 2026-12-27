@@ -182,10 +182,19 @@ test("Gate I.1: Movement -> Reaction -> Military Combat -> Simultaneous loss.all
     const hegOccupiedEnv = Object.values(snapBeforeMove.board!.units).find(
       (u) => u.role === "hegemony" && u.status === "on_map" && u.environId !== null,
     )?.environId;
+    const mobileTemplateIds = new Set(
+      campaign.units.filter((t) => t.mobile).map((t) => t.id),
+    );
     const insUnits = Object.values(snapBeforeMove.board!.units)
-      .filter((u) => u.role === "insurgent" && u.status === "on_map" && u.environId !== null)
+      .filter(
+        (u) =>
+          u.role === "insurgent" &&
+          u.status === "on_map" &&
+          u.environId !== null &&
+          mobileTemplateIds.has(u.templateId),
+      )
       .slice(0, 2);
-    assert.ok(hegOccupiedEnv !== undefined && insUnits.length >= 2);
+    assert.ok(hegOccupiedEnv !== undefined && insUnits.length >= 1);
 
     const insMoveView = await ins.getView();
     assert.equal(insMoveView.observed.visiblePrompts?.[0]?.kind, "ops.move");

@@ -672,12 +672,10 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
     }
 
     // Returning from LossAllocationFrame -> expire end_of_combat reveal grants
-    nextState = expireRevealGrants(
-      nextState,
-      campaign,
-      config,
-      (g) => g.expiry.kind === "end_of_combat" && g.expiry.combatId === frame.frameId,
-    );
+    nextState = expireRevealGrants(nextState, campaign, config, {
+      kind: "end_of_combat",
+      combatId: frame.frameId,
+    });
 
     const b2 = requireBoard(nextState);
     const insUnits = getOnMapUnitsInEnviron(b2, environId, "insurgent");

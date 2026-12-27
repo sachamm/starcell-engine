@@ -3,7 +3,7 @@ import type {
   DetectionFrame,
   MovementFrame,
 } from "../../core/frames.js";
-import type { OperativeId, PossessionId, UnitId } from "../../core/ids.js";
+import type { OperativeId, UnitId } from "../../core/ids.js";
 import type { GameState, OperativeState, TransportState, UnitState } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
 import {
@@ -18,10 +18,6 @@ import {
   requireBoard,
 } from "../politics/state-helpers.js";
 import { getDefenseFireColumnIndex } from "../tables/military-crt.js";
-
-export type ExtendedMovementFrame = MovementFrame & {
-  readonly declaredItemIds?: readonly PossessionId[];
-};
 
 /**
  * Handles `MovementFrame` across all 3 movement modes:
@@ -182,7 +178,7 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
         }
       }
-      const declaredItemIds = (frame as ExtendedMovementFrame).declaredItemIds ?? [];
+      const declaredItemIds = frame.declaredItemIds ?? [];
       const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
       for (const opId of aboardIds) {
         const op = nextOps[opId];
@@ -232,7 +228,7 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
             accumulatedDamage: transport.damaged ? 1 : 0,
             survivorIds: aboardIds,
           };
-          const parentFrame: ExtendedMovementFrame = { ...frame, stage: "landing" };
+          const parentFrame: MovementFrame = { ...frame, stage: "landing" };
           return {
             state: { ...nextState, board: { ...b2, allocators } },
             step: { kind: "push", parent: parentFrame, child: detectFrame },
@@ -264,7 +260,7 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
             accumulatedDamage: transport.damaged ? 1 : 0,
             survivorIds: aboardIds,
           };
-          const parentFrame: ExtendedMovementFrame = { ...frame, stage: "arrival_check" };
+          const parentFrame: MovementFrame = { ...frame, stage: "arrival_check" };
           return {
             state: { ...nextState, board: { ...b2, allocators } },
             step: { kind: "push", parent: parentFrame, child: detectFrame },
@@ -496,7 +492,7 @@ function runTransportArrivalCheck(
 
   if (enemyControlsDestUpBase) {
     const { frameId: childId, allocators } = allocateFrameId(board, "detect_arr");
-    const declaredItemIds = (frame as ExtendedMovementFrame).declaredItemIds ?? [];
+    const declaredItemIds = frame.declaredItemIds ?? [];
     const detectFrame: DetectionFrame = {
       kind: "detection",
       frameId: childId,
@@ -511,7 +507,7 @@ function runTransportArrivalCheck(
       accumulatedDamage,
       survivorIds,
     };
-    const parentFrame: ExtendedMovementFrame = { ...frame, stage: "landing" };
+    const parentFrame: MovementFrame = { ...frame, stage: "landing" };
     return {
       state: { ...state, board: { ...board, allocators } },
       step: { kind: "push", parent: parentFrame, child: detectFrame },

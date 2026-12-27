@@ -24,6 +24,10 @@ import type {
   UnitId,
   UnitTemplateId,
 } from "../../core/ids.js";
+import {
+  expireRevealGrants as expireCoreRevealGrants,
+  type RevealExpiryTrigger,
+} from "../../core/projection/military.js";
 import type {
   GameState,
   OperativeState,
@@ -394,27 +398,35 @@ export function expireRevealGrants(
   state: GameState,
   campaign: CampaignPack,
   config: RulesetConfig,
-  predicate: (grant: RevealGrant) => boolean,
+  trigger: RevealExpiryTrigger,
 ): GameState {
   const board = requireBoard(state);
   const existing = state.revealGrants ?? [];
-  const remaining = existing.filter((g) => !predicate(g));
-  const keepRevealed = shouldKeepMobileRevealed(config);
+  const keepMobileRevealed = shouldKeepMobileRevealed(config);
+  const unitTemplatesById = new Map<UnitTemplateId, UnitTemplateDef>(
+    campaign.units.map((u) => [u.id, u]),
+  );
+  const remaining = expireCoreRevealGrants(existing, trigger, {
+    keepMobileRevealed,
+    units: board.units,
+    unitTemplatesById,
+  });
 
   const coveredTargets = new Set<EntityId>(remaining.map((g) => g.targetEntityId));
   const nextUnits: Record<UnitId, UnitState> = { ...board.units };
   let unitsChanged = false;
 
-  if (!keepRevealed) {
-    for (const unit of Object.values(board.units)) {
-      if (unit.status !== "on_map" || !unit.revealed) {
+  for (const unit of Object.values(board.units)) {
+    if (unit.status !== "on_map" || !unit.revealed) {
+      continue;
+    }
+    const tpl = unitTemplatesById.get(unit.templateId);
+    if (tpl?.hiddenStrength === true && !coveredTargets.has(unit.id)) {
+      if (keepMobileRevealed && tpl.mobile === true) {
         continue;
       }
-      const tpl = findUnitTemplate(campaign, unit.templateId);
-      if (tpl?.hiddenStrength === true && !coveredTargets.has(unit.id)) {
-        nextUnits[unit.id] = { ...unit, revealed: false };
-        unitsChanged = true;
-      }
+      nextUnits[unit.id] = { ...unit, revealed: false };
+      unitsChanged = true;
     }
   }
 

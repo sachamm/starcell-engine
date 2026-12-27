@@ -41,10 +41,7 @@ import {
 import { buildMissionProfile } from "./profiles.js";
 
 type ExtendedMissionCardFrame = MissionCardFrame & {
-  readonly parentSeenEventIds?: readonly EntityId[];
-  readonly parentResolvedConflictGroups?: readonly string[];
   readonly eventFired?: boolean;
-  readonly frozenMatchingGroupIds?: readonly EntityId[];
   readonly pendingEventTargetGroupId?: EntityId | null;
   readonly pendingRewardPossessionId?: PossessionId;
   readonly pendingRewardGroupId?: EntityId;

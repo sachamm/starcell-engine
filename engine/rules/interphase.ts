@@ -128,12 +128,10 @@ export function runInterphase(
 
   // 4. Advance Turn & expire turn-scoped reveal grants
   const completedTurn = nextState.turn;
-  nextState = expireRevealGrants(
-    nextState,
-    context.campaign,
-    context.ruleset.config,
-    (g) => g.expiry.kind === "end_of_turn" && g.expiry.turn <= completedTurn,
-  );
+  nextState = expireRevealGrants(nextState, context.campaign, context.ruleset.config, {
+    kind: "end_of_turn",
+    turn: completedTurn,
+  });
 
   const b2 = requireBoard(nextState);
   const resetOps: Record<OperativeId, OperativeState> = {};

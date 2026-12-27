@@ -495,17 +495,6 @@ export function pruneSuppressedTriggersForTurn(
   return next;
 }
 
-export interface ProjectedTerminalOutcome {
-  readonly winner?: Role | "draw" | null;
-  readonly reason?: string;
-  readonly victoryReason?: string;
-  readonly summary?: string;
-  readonly insurgentVp?: number;
-  readonly finalVp?: number;
-  readonly vpThreshold?: number;
-  readonly tieBreak?: string;
-}
-
 export interface TerminalOutcomeViewModel {
   readonly winner: Role | "draw";
   readonly headline: string;
@@ -533,8 +522,8 @@ function hasTriggeredInstantVictory(statuses: readonly string[]): string | null 
 }
 
 /**
- * Resolves terminal match outcome strictly from projected authoritative `terminalOutcome`
- * when present on `ObservedState`, falling back cleanly to `explainVictory` on `01a4736`.
+ * Resolves terminal match outcome directly from projected authoritative `ObservedState.terminalOutcome`
+ * when present, falling back cleanly to `explainVictory` or local VP summary.
  */
 export function resolveTerminalOutcome(
   observed: ObservedState,
@@ -542,36 +531,28 @@ export function resolveTerminalOutcome(
   victoryPreview: Preview<VictoryExplanation> | null,
   fallbackVp: { readonly vp: number; readonly threshold: number },
 ): TerminalOutcomeViewModel {
-  const projected = (
-    observed as ObservedState & { readonly terminalOutcome?: ProjectedTerminalOutcome | null }
-  ).terminalOutcome;
+  const projected = observed.terminalOutcome;
 
   const explained =
     victoryPreview !== null && victoryPreview.kind === "exact" ? victoryPreview.value : null;
 
-  if (projected !== undefined && projected !== null && projected.winner !== undefined) {
+  if (projected !== undefined) {
     const winner: Role | "draw" =
       projected.winner === "insurgent" || projected.winner === "hegemony"
         ? projected.winner
         : "draw";
-    const baseReason =
-      projected.reason ??
-      projected.victoryReason ??
-      projected.summary ??
-      (winner === "draw" ? "Simultaneous tie-break" : "Authoritative terminal outcome");
     const reason =
-      projected.tieBreak !== undefined &&
-      projected.tieBreak.length > 0 &&
-      !baseReason.includes(projected.tieBreak)
-        ? `${baseReason} (${projected.tieBreak})`
-        : baseReason;
+      projected.reason.length > 0
+        ? projected.reason
+        : winner === "draw"
+          ? "Simultaneous tie-break"
+          : "Authoritative terminal outcome";
     return {
       winner,
       headline: formatWinnerHeadline(winner),
       reason,
-      finalVp: projected.insurgentVp ?? projected.finalVp ?? explained?.insurgentVp ?? fallbackVp.vp,
-      vpThreshold:
-        projected.vpThreshold ?? explained?.vpThreshold ?? catalog.victorySchedule.vpThreshold,
+      finalVp: projected.finalVp.insurgent,
+      vpThreshold: explained?.vpThreshold ?? catalog.victorySchedule.vpThreshold,
       source: "projected",
     };
   }

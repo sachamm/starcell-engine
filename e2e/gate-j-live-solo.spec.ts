@@ -388,11 +388,8 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     page,
   }) => {
     /**
-     * Wave 3D-Merge verification note:
-     * On base `01a4736`, Search Phase active-role inversion (fixed in Thread 1) can affect
-     * which side initiates Search on Turn 1; this full setup-to-victory live test verifies
-     * that the UI progresses cleanly through every turn to `game_over` and renders the
-     * terminal outcome banner with winner, victory reason, and final VP.
+     * Drives a full live setup-to-victory match on `scn_spark` through `game_over`
+     * and verifies the projected terminal outcome banner (winner, victory reason, and final VP).
      */
     test.setTimeout(90000);
     const consoleErrors: string[] = [];
@@ -486,16 +483,25 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     page.on("pageerror", (err) => pageErrors.push(String(err)));
 
     await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=e2e-search-both-1");
+    await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony&seed=e2e-search-both-1");
     await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
     await page.getByLabel("Playback Speed").selectOption("Skip");
 
     let reachedSearch = false;
-    for (let i = 0; i < 40; i += 1) {
+    for (let i = 0; i < 60; i += 1) {
       const summary = await page.getByTestId("action-bar-summary").innerText();
       if (summary.includes("search.declare")) {
-        reachedSearch = true;
-        break;
+        await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
+        const checkDlg = page.getByRole("dialog");
+        await expect(checkDlg).toBeVisible();
+        const milEnabled = await checkDlg.getByRole("button", { name: /Military Search/i }).isEnabled();
+        const opEnabled = await checkDlg.getByRole("button", { name: /Operative Search/i }).isEnabled();
+        await page.keyboard.press("Escape");
+        await expect(checkDlg).toBeHidden();
+        if (milEnabled && opEnabled) {
+          reachedSearch = true;
+          break;
+        }
       }
       const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
       await expect(openBtn).toBeEnabled({ timeout: 8000 });

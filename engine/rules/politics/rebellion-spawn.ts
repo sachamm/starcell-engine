@@ -53,10 +53,6 @@ export function computeRebellionEnvironFp(
   return Object.freeze(result);
 }
 
-export type ExtendedRebellionSpawnFrame = RebellionSpawnFrame & {
-  readonly fpByEnviron?: Readonly<Record<EnvironId, number>>;
-};
-
 /**
  * Handles `RebellionSpawnFrame` (SS-POL-06..07):
  * - Transitions planet to `rebellion` and removes any `insurgent_camp` on that planet.
@@ -79,7 +75,7 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
   }
 
   let nextState = state;
-  let currentFrame: ExtendedRebellionSpawnFrame = frame as ExtendedRebellionSpawnFrame;
+  let currentFrame: RebellionSpawnFrame = frame;
 
   // On initial entry: compute FP before flipping controlState, flip to rebellion, remove camps, queue reinforcements
   if (input.kind === "enter") {
@@ -165,7 +161,7 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
     );
 
     if (nonZeroEnvirons.length === 0) {
-      const doneFrame: ExtendedRebellionSpawnFrame = {
+      const doneFrame: RebellionSpawnFrame = {
         ...currentFrame,
         fpByEnviron,
         remainingPlacementEnvironIds: [],
@@ -180,7 +176,7 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
       availableFp: fpByEnviron[firstEnvId] ?? 0,
       fpByEnviron,
     });
-    const nextAwaitFrame: ExtendedRebellionSpawnFrame = {
+    const nextAwaitFrame: RebellionSpawnFrame = {
       ...currentFrame,
       fpByEnviron,
       remainingPlacementEnvironIds: nonZeroEnvirons,

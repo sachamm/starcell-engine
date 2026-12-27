@@ -632,8 +632,7 @@ test("R3-P2-7: resolveTerminalOutcome renders projected instant victory, simulta
     terminalOutcome: {
       winner: "insurgent" as const,
       reason: "Instant victory: all planets in rebellion",
-      insurgentVp: 6,
-      vpThreshold: 12,
+      finalVp: { insurgent: 6, hegemony: -6 },
     },
   };
   const instantRes = resolveTerminalOutcome(instantObserved, catalog, null, { vp: 6, threshold: 12 });
@@ -648,10 +647,8 @@ test("R3-P2-7: resolveTerminalOutcome renders projected instant victory, simulta
     ...baseObserved,
     terminalOutcome: {
       winner: "hegemony" as const,
-      reason: "Simultaneous instant victory",
-      tieBreak: "Hegemony wins tie-break on VP",
-      insurgentVp: 11,
-      vpThreshold: 12,
+      reason: "Simultaneous instant victory (Hegemony wins tie-break on VP)",
+      finalVp: { insurgent: 11, hegemony: -11 },
     },
   };
   const tieRes = resolveTerminalOutcome(tieObserved, catalog, null, { vp: 11, threshold: 12 });

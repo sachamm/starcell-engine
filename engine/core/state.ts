@@ -75,6 +75,7 @@ export interface EnvironState {
   readonly campUsableTurn: number | null;
   readonly reactionEligible: boolean;
   readonly reactionUsed: boolean;
+  readonly searchedThisTurn?: boolean;
   readonly missionPhaseFlags: EnvironMissionFlags;
 }
 

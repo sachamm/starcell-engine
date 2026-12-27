@@ -13,6 +13,8 @@ import { handleMissionCardFrame, handleMissionEnvironFrame } from "../../engine/
 import { executeEffects } from "../../engine/rules/effects/interpreter.js";
 import { buildMissionProfile } from "../../engine/rules/missions/profiles.js";
 import type { MissionCardFrame, MissionEnvironFrame, OperativeCombatFrame, SearchFrame } from "../../engine/core/frames.js";
+import { projectStateForSide } from "../../engine/core/projection/index.js";
+import { expireRevealGrants } from "../../engine/rules/politics/state-helpers.js";
 
 function loadSandbox() {
   const loaded = loadCampaignPackFromDir(path.resolve(process.cwd(), "examples/minimal-sandbox"));
@@ -837,5 +839,222 @@ test("R2-P1-8 & R2-P2-4: Live stabilization derives pendingCustodyIds, auto-free
     result: { frameId: afterMission.step.frame.frameId, kind: "stabilization", status: "completed", payload: {} },
   });
   assert.equal(afterStab.state.board!.planets["planet_01"]!.popularSurgeEnvironId, null);
+});
+
+test("Wave 3D Glue: expireRevealGrants honors keepMobileRevealed end-to-end across combat, search, and turn expiry without exposing unrevealed units", () => {
+  const baseCampaign = loadSandbox();
+  const campaign = {
+    ...baseCampaign,
+    units: [
+      ...baseCampaign.units,
+      {
+        id: "unit_heg_hidden_static_test",
+        name: "Hidden Static Bunker",
+        role: "hegemony" as const,
+        category: "militia" as const,
+        environCombat: 2,
+        spaceCombat: 0,
+        mobile: false,
+        hiddenStrength: true,
+        forcePointCost: 2,
+        availableTiers: ["star_system" as const],
+      },
+    ],
+  };
+  const session = createStarSystemSession(campaign, "scn_flashpoint", "keep-mobile-e2e");
+  const snap = session.host.getStateSnapshot();
+  const baseConfig = campaign.scenarios.find((s) => s.id === "scn_flashpoint")!.ruleset;
+  const keepConfig = {
+    ...baseConfig,
+    variantFlags: {
+      ...baseConfig.variantFlags,
+      keepMobileRevealed: true,
+    },
+  };
+  const unitTemplatesById = new Map(campaign.units.map((u) => [u.id, u]));
+
+  const stateWithUnits: GameState = {
+    ...snap,
+    board: {
+      ...snap.board!,
+      units: {
+        u_mob_revealed_combat: {
+          id: "u_mob_revealed_combat",
+          templateId: "unit_heg_line",
+          role: "hegemony",
+          environId: "env_01",
+          status: "on_map",
+          originEnvironId: null,
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: true,
+        },
+        u_mob_revealed_search: {
+          id: "u_mob_revealed_search",
+          templateId: "unit_heg_patrol",
+          role: "hegemony",
+          environId: "env_01",
+          status: "on_map",
+          originEnvironId: null,
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: true,
+        },
+        u_mob_revealed_turn_overdue: {
+          id: "u_mob_revealed_turn_overdue",
+          templateId: "unit_heg_patrol",
+          role: "hegemony",
+          environId: "env_01",
+          status: "on_map",
+          originEnvironId: null,
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: true,
+        },
+        u_mob_revealed_turn_current: {
+          id: "u_mob_revealed_turn_current",
+          templateId: "unit_heg_line",
+          role: "hegemony",
+          environId: "env_01",
+          status: "on_map",
+          originEnvironId: null,
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: true,
+        },
+        u_mob_revealed_turn_future: {
+          id: "u_mob_revealed_turn_future",
+          templateId: "unit_heg_patrol",
+          role: "hegemony",
+          environId: "env_01",
+          status: "on_map",
+          originEnvironId: null,
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: true,
+        },
+        u_static_revealed_combat: {
+          id: "u_static_revealed_combat",
+          templateId: "unit_heg_hidden_static_test",
+          role: "hegemony",
+          environId: "env_01",
+          status: "on_map",
+          originEnvironId: null,
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: true,
+        },
+        u_mob_unrevealed: {
+          id: "u_mob_unrevealed",
+          templateId: "unit_heg_line",
+          role: "hegemony",
+          environId: "env_02",
+          status: "on_map",
+          originEnvironId: null,
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: false,
+        },
+      },
+    },
+    revealGrants: [
+      {
+        id: "g_combat",
+        targetEntityId: "u_mob_revealed_combat",
+        viewerRole: "insurgent",
+        expiry: { kind: "end_of_combat", combatId: "cmb_1" },
+      },
+      {
+        id: "g_static_combat",
+        targetEntityId: "u_static_revealed_combat",
+        viewerRole: "insurgent",
+        expiry: { kind: "end_of_combat", combatId: "cmb_1" },
+      },
+      {
+        id: "g_search",
+        targetEntityId: "u_mob_revealed_search",
+        viewerRole: "insurgent",
+        expiry: { kind: "end_of_search", searchId: "src_1" },
+      },
+      {
+        id: "g_turn_overdue",
+        targetEntityId: "u_mob_revealed_turn_overdue",
+        viewerRole: "insurgent",
+        expiry: { kind: "end_of_turn", turn: snap.turn - 1 },
+      },
+      {
+        id: "g_turn_current",
+        targetEntityId: "u_mob_revealed_turn_current",
+        viewerRole: "insurgent",
+        expiry: { kind: "end_of_turn", turn: snap.turn },
+      },
+      {
+        id: "g_turn_future",
+        targetEntityId: "u_mob_revealed_turn_future",
+        viewerRole: "insurgent",
+        expiry: { kind: "end_of_turn", turn: snap.turn + 1 },
+      },
+    ],
+  };
+
+  // Expire combat, search, and turn grants with keepMobileRevealed=true
+  let next = expireRevealGrants(stateWithUnits, campaign, keepConfig, {
+    kind: "end_of_combat",
+    combatId: "cmb_1",
+  });
+  next = expireRevealGrants(next, campaign, keepConfig, {
+    kind: "end_of_search",
+    searchId: "src_1",
+  });
+  next = expireRevealGrants(next, campaign, keepConfig, {
+    kind: "end_of_turn",
+    turn: next.turn,
+  });
+
+  // Previously revealed mobile units persist both grant and revealed=true; non-mobile hidden-strength unit reconceals!
+  assert.equal(next.revealGrants?.length, 5);
+  assert.equal(next.board!.units["u_mob_revealed_combat"]!.revealed, true);
+  assert.equal(next.board!.units["u_mob_revealed_search"]!.revealed, true);
+  assert.equal(next.board!.units["u_mob_revealed_turn_overdue"]!.revealed, true);
+  assert.equal(next.board!.units["u_mob_revealed_turn_current"]!.revealed, true);
+  assert.equal(next.board!.units["u_mob_revealed_turn_future"]!.revealed, true);
+  assert.equal(next.board!.units["u_static_revealed_combat"]!.revealed, false);
+  // Unrevealed mobile unit stays concealed!
+  assert.equal(next.board!.units["u_mob_unrevealed"]!.revealed, false);
+
+  const projected = projectStateForSide(next, "insurgent", {
+    ruleset: keepConfig,
+    unitTemplatesById,
+  });
+  const env01 = projected.planets?.flatMap((p) => p.environs).find((e) => e.id === "env_01");
+  const env02 = projected.planets?.flatMap((p) => p.environs).find((e) => e.id === "env_02");
+  assert.ok(env01?.military.some((m) => m.kind === "revealed_unit" && m.unitId === "u_mob_revealed_combat"));
+  assert.ok(env01?.military.some((m) => m.kind === "revealed_unit" && m.unitId === "u_mob_revealed_search"));
+  assert.ok(env01?.military.some((m) => m.kind === "revealed_unit" && m.unitId === "u_mob_revealed_turn_current"));
+  assert.equal(env02?.military.length, 1);
+  assert.equal(env02?.military[0]?.kind, "concealed_stack");
+
+  // With keepMobileRevealed=false, combat, search, overdue-turn, and current-turn grants expire; ONLY future-turn grant survives!
+  let expiredDefault = expireRevealGrants(stateWithUnits, campaign, baseConfig, {
+    kind: "end_of_combat",
+    combatId: "cmb_1",
+  });
+  expiredDefault = expireRevealGrants(expiredDefault, campaign, baseConfig, {
+    kind: "end_of_search",
+    searchId: "src_1",
+  });
+  expiredDefault = expireRevealGrants(expiredDefault, campaign, baseConfig, {
+    kind: "end_of_turn",
+    turn: expiredDefault.turn,
+  });
+  assert.deepEqual(
+    expiredDefault.revealGrants?.map((g) => g.id),
+    ["g_turn_future"],
+  );
+  assert.equal(expiredDefault.board!.units["u_mob_revealed_combat"]!.revealed, false);
+  assert.equal(expiredDefault.board!.units["u_mob_revealed_search"]!.revealed, false);
+  assert.equal(expiredDefault.board!.units["u_mob_revealed_turn_overdue"]!.revealed, false);
+  assert.equal(expiredDefault.board!.units["u_mob_revealed_turn_current"]!.revealed, false);
+  assert.equal(expiredDefault.board!.units["u_mob_revealed_turn_future"]!.revealed, true);
 });
 

@@ -18,6 +18,7 @@ import {
   getUnitsInEnviron,
   requireBoard,
 } from "../effects/helpers.js";
+import { expireRevealGrants } from "../politics/state-helpers.js";
 import { activatePossessionMode } from "../possessions/activation.js";
 import { searchPossessionModifier } from "../possessions/modifiers.js";
 import { lookupSearchTable, oppositeRole } from "../queries/tables.js";
@@ -135,19 +136,16 @@ export const searchProfileProvider: ProfileProviderFn = (state, params, context)
   return buildSearchProfile(state, params, context) as unknown as Readonly<Record<string, unknown>>;
 };
 
-function clearSearchRevealGrants(state: GameState, searchFrameId: string): GameState {
-  const grants = state.revealGrants ?? [];
-  const filtered = grants.filter(
-    (g) => !(g.expiry.kind === "end_of_search" && g.expiry.searchId === searchFrameId),
-  );
-  if (filtered.length === grants.length) return state;
-  return { ...state, revealGrants: filtered };
+function clearSearchRevealGrants(
+  state: GameState,
+  context: RuleContext,
+  searchFrameId: string,
+): GameState {
+  return expireRevealGrants(state, context.campaign, context.ruleset.config, {
+    kind: "end_of_search",
+    searchId: searchFrameId,
+  });
 }
-
-export type ExtendedSearchFrame = SearchFrame & {
-  readonly activeSearcherIds?: readonly EntityId[];
-  readonly activeLeaderId?: OperativeId | null;
-};
 
 /**
  * Resumable `SearchFrame` handler (SS-SRC-01..08, ERR-09, ERR-12, ERR-15, RUL-04, RUL-14).
@@ -155,7 +153,6 @@ export type ExtendedSearchFrame = SearchFrame & {
  * after Search #1 before Search #2.
  */
 export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services, input) => {
-  const extFrame = frame as ExtendedSearchFrame;
   const board = requireBoard(state);
   const hidingRole = oppositeRole(frame.searchingRole);
 
@@ -164,7 +161,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
     (o) => frame.targetGroupId !== null || o.detected,
   );
   if (hidingOps.length === 0 || frame.returnStage === "complete") {
-    const cleaned = clearSearchRevealGrants(state, frame.frameId);
+    const cleaned = clearSearchRevealGrants(state, services.context, frame.frameId);
     return {
       state: cleaned,
       step: {
@@ -183,7 +180,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
   if (input.kind === "child_complete") {
     const nextRemaining = frame.remainingSearchTypes.slice(1);
     if (nextRemaining.length === 0) {
-      const cleaned = clearSearchRevealGrants(state, frame.frameId);
+      const cleaned = clearSearchRevealGrants(state, services.context, frame.frameId);
       return {
         state: cleaned,
         step: {
@@ -212,7 +209,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
   if (frame.returnStage === "choose_order") {
     if (input.kind === "enter") {
       if (frame.remainingSearchTypes.length === 0) {
-        const cleaned = clearSearchRevealGrants(state, frame.frameId);
+        const cleaned = clearSearchRevealGrants(state, services.context, frame.frameId);
         return {
           state: cleaned,
           step: {
@@ -252,7 +249,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
     if (input.kind === "action" && input.action.kind === "search.declare") {
       const payload = input.action.payload;
       if (payload["pass"] === true) {
-        const cleaned = clearSearchRevealGrants(state, frame.frameId);
+        const cleaned = clearSearchRevealGrants(state, services.context, frame.frameId);
         return {
           state: cleaned,
           step: {
@@ -330,7 +327,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
         ...frame.remainingSearchTypes.filter((t) => t !== searchType),
       ];
       // R2-P2-3: Store activeSearcherIds & activeLeaderId in frame so search.respond cannot overwrite them
-      const updatedFrame: ExtendedSearchFrame = {
+      const updatedFrame: SearchFrame = {
         ...frame,
         remainingSearchTypes: ordered,
         chosenOrder: [...frame.chosenOrder, searchType],
@@ -372,8 +369,8 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
     const searchType = frame.remainingSearchTypes[0] ?? "military";
     const declaredItemIds = (input.action.payload["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
     // R2-P2-3: Read searchers & leader from SearchFrame (stored during search.declare), never from hider's search.respond!
-    const searcherIds = extFrame.activeSearcherIds ?? frame.consumedSearcherIds;
-    const leaderId = extFrame.activeLeaderId ?? null;
+    const searcherIds = frame.activeSearcherIds ?? frame.consumedSearcherIds;
+    const leaderId = frame.activeLeaderId ?? null;
 
     // R2-P2-2: Compute search profile (including declared item modifiers) BEFORE breakdown disposal (effectStillApplies: true)!
     const profile = buildSearchProfile(
@@ -474,7 +471,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
     // Not found -> move to next remaining search type
     const nextRemaining = frame.remainingSearchTypes.slice(1);
     if (nextRemaining.length === 0) {
-      const cleaned = clearSearchRevealGrants(nextState, frame.frameId);
+      const cleaned = clearSearchRevealGrants(nextState, services.context, frame.frameId);
       return {
         state: cleaned,
         step: {
@@ -502,7 +499,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
   }
 
   // Fallback completion
-  const cleaned = clearSearchRevealGrants(state, frame.frameId);
+  const cleaned = clearSearchRevealGrants(state, services.context, frame.frameId);
   return {
     state: cleaned,
     step: {
