@@ -1,0 +1,510 @@
+import type { RuleTableMap } from "../../core/config.js";
+import type { EntityId, OperativeId, PlanetId, UnitId } from "../../core/ids.js";
+import {
+  computeUnshiftedMilitaryColumnIndex,
+  lookupMilitaryCrtCell,
+  MILITARY_CRT_COLUMNS,
+  type MilitaryCrtColumnKey,
+} from "../tables/military-crt.js";
+import type { SpaceOperativeLink, SpaceUnitState } from "./types.js";
+
+export interface InterceptionCommitmentResult {
+  readonly ok: true;
+  readonly updatedUnits: readonly SpaceUnitState[];
+  readonly interceptionGroupId: EntityId;
+  readonly committedUnitIds: readonly UnitId[];
+}
+
+export interface SpaceActionError {
+  readonly ok: false;
+  readonly code: string;
+  readonly message: string;
+}
+
+/**
+ * Orbital entry/exit interception (`space.interceptEntryExit`) or stationary orbital
+ * interception (`space.interceptStationary` when `allowStationaryOrbitalInterception === true`):
+ * - Whole-stack commitment (all eligible interceptors in the committing stack commit together).
+ * - Consumes interceptor for the turn (`interceptionConsumedThisTurn = true`).
+ * - Separate interceptions aggregate under distinct interception groups.
+ * - NO voluntary reinforcement of an already-active interception stack.
+ */
+export function commitOrbitalInterception(params: {
+  readonly kind: "entry_exit" | "stationary";
+  readonly allowStationaryOrbitalInterception: boolean;
+  readonly planetId: PlanetId;
+  readonly stackUnitIds: readonly UnitId[];
+  readonly allUnits: Readonly<Record<UnitId, SpaceUnitState>>;
+  readonly existingActiveInterceptionGroupId?: EntityId | null;
+  readonly newInterceptionGroupId: EntityId;
+}): InterceptionCommitmentResult | SpaceActionError {
+  if (params.kind === "stationary" && !params.allowStationaryOrbitalInterception) {
+    return {
+      ok: false,
+      code: "STATIONARY_INTERCEPTION_DISABLED",
+      message: "Stationary orbital interception is disabled in this ruleset.",
+    };
+  }
+  if (
+    params.existingActiveInterceptionGroupId !== undefined &&
+    params.existingActiveInterceptionGroupId !== null
+  ) {
+    return {
+      ok: false,
+      code: "NO_VOLUNTARY_REINFORCEMENT",
+      message: "Voluntary reinforcement of an active interception stack is prohibited.",
+    };
+  }
+  if (params.stackUnitIds.length === 0) {
+    return {
+      ok: false,
+      code: "EMPTY_INTERCEPTION_STACK",
+      message: "Interception requires at least one eligible orbital unit.",
+    };
+  }
+
+  const committed: SpaceUnitState[] = [];
+  for (const uid of params.stackUnitIds) {
+    const unit = params.allUnits[uid];
+    if (unit === undefined) {
+      return { ok: false, code: "UNKNOWN_UNIT", message: `Unknown unit ${uid}.` };
+    }
+    if (unit.planetId !== params.planetId) {
+      return {
+        ok: false,
+        code: "UNIT_NOT_IN_ORBIT",
+        message: `Unit ${uid} is not in orbit of ${params.planetId}.`,
+      };
+    }
+    if (!unit.canInterceptInOrbit) {
+      return {
+        ok: false,
+        code: "UNIT_CANNOT_INTERCEPT",
+        message: `Unit ${uid} is not capable of orbital interception.`,
+      };
+    }
+    if (unit.interceptionConsumedThisTurn || unit.isIntercepting) {
+      return {
+        ok: false,
+        code: "INTERCEPTOR_ALREADY_CONSUMED",
+        message: `Unit ${uid} has already committed to interception this turn.`,
+      };
+    }
+    committed.push(
+      Object.freeze({
+        ...unit,
+        isIntercepting: true,
+        interceptionConsumedThisTurn: true,
+        interceptionGroupId: params.newInterceptionGroupId,
+      }),
+    );
+  }
+
+  return Object.freeze({
+    ok: true,
+    updatedUnits: Object.freeze(committed),
+    interceptionGroupId: params.newInterceptionGroupId,
+    committedUnitIds: Object.freeze([...params.stackUnitIds]),
+  });
+}
+
+export type SpaceCombatPosture = "standard" | "press" | "evasive" | "withdraw";
+
+export interface SpaceCombatInput {
+  readonly attackerUnits: readonly SpaceUnitState[];
+  readonly defenderUnits: readonly SpaceUnitState[];
+  readonly attackerSpaceLeadership: number;
+  readonly defenderSpaceLeadership: number;
+  readonly attackerPosture?: SpaceCombatPosture;
+  readonly defenderPosture?: SpaceCombatPosture;
+  readonly extraColumnShift?: number;
+}
+
+export interface SpaceCombatProfile {
+  readonly attackerStrength: number;
+  readonly defenderStrength: number;
+  readonly baseColumnIndex: number;
+  readonly baseColumnKey: MilitaryCrtColumnKey;
+  readonly finalColumnIndex: number;
+  readonly finalColumnKey: MilitaryCrtColumnKey;
+  readonly totalShift: number;
+  readonly shifts: readonly { readonly label: string; readonly delta: number }[];
+}
+
+export function buildSpaceCombatProfile(input: SpaceCombatInput): SpaceCombatProfile {
+  // Loaded ground units are strictly excluded from space combat; only spaceCombat of ship units counts
+  const attackerStrength = input.attackerUnits.reduce((sum, u) => sum + Math.max(0, u.spaceCombat), 0);
+  const defenderStrength = input.defenderUnits.reduce((sum, u) => sum + Math.max(0, u.spaceCombat), 0);
+  if (attackerStrength <= 0 || defenderStrength <= 0) {
+    throw new RangeError("Space combat requires positive spaceCombat strength on both sides.");
+  }
+
+  const baseColumnIndex = computeUnshiftedMilitaryColumnIndex(attackerStrength, defenderStrength);
+  const shifts: { readonly label: string; readonly delta: number }[] = [];
+  let totalShift = 0;
+
+  const leaderShift = input.attackerSpaceLeadership - input.defenderSpaceLeadership;
+  if (leaderShift !== 0) {
+    totalShift += leaderShift;
+    shifts.push({ label: "Space leadership differential", delta: leaderShift });
+  }
+
+  if (input.attackerPosture === "press") {
+    totalShift += 1;
+    shifts.push({ label: "Attacker press posture", delta: 1 });
+  } else if (input.attackerPosture === "evasive") {
+    totalShift -= 1;
+    shifts.push({ label: "Attacker evasive posture", delta: -1 });
+  }
+
+  if (input.defenderPosture === "evasive") {
+    totalShift -= 1;
+    shifts.push({ label: "Defender evasive posture", delta: -1 });
+  }
+
+  if (input.extraColumnShift !== undefined && input.extraColumnShift !== 0) {
+    totalShift += input.extraColumnShift;
+    shifts.push({ label: "Extra column shift", delta: input.extraColumnShift });
+  }
+
+  const finalColumnIndex = Math.max(
+    0,
+    Math.min(MILITARY_CRT_COLUMNS.length - 1, baseColumnIndex + totalShift),
+  );
+
+  return Object.freeze({
+    attackerStrength,
+    defenderStrength,
+    baseColumnIndex,
+    baseColumnKey: MILITARY_CRT_COLUMNS[baseColumnIndex]!,
+    finalColumnIndex,
+    finalColumnKey: MILITARY_CRT_COLUMNS[finalColumnIndex]!,
+    totalShift,
+    shifts: Object.freeze(shifts),
+  });
+}
+
+export interface SpaceCombatResolution {
+  readonly profile: SpaceCombatProfile;
+  readonly attackerDie: number;
+  readonly defenderDie: number;
+  readonly attackerLossBudget: number;
+  readonly defenderLossBudget: number;
+}
+
+export function resolveSpaceCombatRound(
+  profile: SpaceCombatProfile,
+  attackerDie: number,
+  defenderDie: number,
+  tableOverrides?: Partial<RuleTableMap>,
+): SpaceCombatResolution {
+  const atkCell = lookupMilitaryCrtCell(profile.finalColumnIndex, attackerDie, tableOverrides);
+  const defCell = lookupMilitaryCrtCell(profile.finalColumnIndex, defenderDie, tableOverrides);
+  return Object.freeze({
+    profile,
+    attackerDie,
+    defenderDie,
+    attackerLossBudget: defCell.attackerLoss,
+    defenderLossBudget: atkCell.defenderLoss,
+  });
+}
+
+/**
+ * Validates `space.declareBattle` ordering & mutual exclusion with PDB attack:
+ * - Mandatory intercepted battles MUST resolve before optional subsequent battles.
+ * - Optional space battle is mutually exclusive with PDB attack for the participating units.
+ */
+export function validateDeclareSpaceBattle(params: {
+  readonly pendingMandatoryInterceptedBattles: number;
+  readonly attackerUnits: readonly SpaceUnitState[];
+  readonly defenderUnits: readonly SpaceUnitState[];
+}): { readonly ok: true } | SpaceActionError {
+  if (params.pendingMandatoryInterceptedBattles > 0) {
+    return {
+      ok: false,
+      code: "MANDATORY_INTERCEPTED_BATTLES_PENDING",
+      message: "All mandatory intercepted battles must resolve before declaring an optional space battle.",
+    };
+  }
+  if (params.attackerUnits.length === 0 || params.defenderUnits.length === 0) {
+    return {
+      ok: false,
+      code: "MISSING_COMBATANTS",
+      message: "Space battle requires attacking and defending space units.",
+    };
+  }
+  if (params.attackerUnits.some((u) => u.attackedPdbThisTurn)) {
+    return {
+      ok: false,
+      code: "MUTUALLY_EXCLUSIVE_WITH_PDB_ATTACK",
+      message: "Units that attacked a PDB this turn cannot also declare an optional space battle.",
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Allocates whole-unit space losses without exceeding the loss budget, and collects any
+ * loaded ground units destroyed when their carrier is eliminated.
+ */
+export function allocateSpaceLosses(params: {
+  readonly availableUnits: readonly SpaceUnitState[];
+  readonly selectedUnitIds: readonly UnitId[];
+  readonly lossBudget: number;
+}):
+  | {
+      readonly ok: true;
+      readonly eliminatedUnitIds: readonly UnitId[];
+      readonly destroyedCargoUnitIds: readonly UnitId[];
+      readonly survivingUnits: readonly SpaceUnitState[];
+      readonly spentStrength: number;
+    }
+  | SpaceActionError {
+  const byId = new Map<UnitId, SpaceUnitState>(params.availableUnits.map((u) => [u.unitId, u]));
+  const selectedSet = new Set<UnitId>();
+  let spentStrength = 0;
+  const destroyedCargo: UnitId[] = [];
+
+  for (const uid of params.selectedUnitIds) {
+    if (selectedSet.has(uid)) {
+      return { ok: false, code: "DUPLICATE_UNIT", message: `Unit ${uid} selected twice.` };
+    }
+    const unit = byId.get(uid);
+    if (unit === undefined) {
+      return { ok: false, code: "UNKNOWN_UNIT", message: `Unit ${uid} is not in this battle.` };
+    }
+    selectedSet.add(uid);
+    spentStrength += unit.spaceCombat;
+    destroyedCargo.push(...unit.loadedGroundUnitIds);
+  }
+
+  if (spentStrength > params.lossBudget) {
+    return {
+      ok: false,
+      code: "EXCEEDS_LOSS_BUDGET",
+      message: `Selected space losses (${spentStrength}) exceed loss budget (${params.lossBudget}).`,
+    };
+  }
+
+  // Whole-unit fulfillment check: cannot leave an unselected unit that still fits within remaining budget
+  const remainingBudget = params.lossBudget - spentStrength;
+  const canStillFit = params.availableUnits.some(
+    (u) => !selectedSet.has(u.unitId) && u.spaceCombat > 0 && u.spaceCombat <= remainingBudget,
+  );
+  if (canStillFit) {
+    return {
+      ok: false,
+      code: "INCOMPLETE_LOSS_ALLOCATION",
+      message: "Loss allocation must fulfill as much of the loss budget as possible with whole units.",
+    };
+  }
+
+  const survivingUnits = params.availableUnits.filter((u) => !selectedSet.has(u.unitId));
+  return Object.freeze({
+    ok: true,
+    eliminatedUnitIds: Object.freeze([...params.selectedUnitIds]),
+    destroyedCargoUnitIds: Object.freeze(destroyedCargo),
+    survivingUnits: Object.freeze(survivingUnits),
+    spentStrength,
+  });
+}
+
+/**
+ * One-sided Raking Fire (`space.rakeFire`):
+ * Distinct from Tier 1 two-way `base.fire`; fires one-sidedly per crossing;
+ * survivors continue movement.
+ */
+export interface RakingFireProfile {
+  readonly firerStrength: number;
+  readonly targetStrength: number;
+  readonly columnIndex: number;
+  readonly columnKey: MilitaryCrtColumnKey;
+}
+
+export function buildRakingFireProfile(
+  firerStrength: number,
+  targetStrength: number,
+  extraShift = 0,
+): RakingFireProfile {
+  if (firerStrength <= 0 || targetStrength <= 0) {
+    throw new RangeError("Raking fire requires positive strength on firer and target.");
+  }
+  const baseCol = computeUnshiftedMilitaryColumnIndex(firerStrength, targetStrength);
+  const columnIndex = Math.max(0, Math.min(MILITARY_CRT_COLUMNS.length - 1, baseCol + extraShift));
+  return Object.freeze({
+    firerStrength,
+    targetStrength,
+    columnIndex,
+    columnKey: MILITARY_CRT_COLUMNS[columnIndex]!,
+  });
+}
+
+export function resolveRakingFireRoll(
+  profile: RakingFireProfile,
+  die: number,
+  tableOverrides?: Partial<RuleTableMap>,
+): {
+  readonly profile: RakingFireProfile;
+  readonly die: number;
+  readonly targetLossBudget: number;
+  readonly firerLossBudget: 0;
+  readonly survivorsContinueMovement: true;
+} {
+  const cell = lookupMilitaryCrtCell(profile.columnIndex, die, tableOverrides);
+  return Object.freeze({
+    profile,
+    die,
+    targetLossBudget: cell.defenderLoss,
+    firerLossBudget: 0,
+    survivorsContinueMovement: true,
+  });
+}
+
+/**
+ * Fleet-Detachment Detection Attack (`space.fleetDetachAttack`):
+ * Uses shield differential, withdrawal rules, and single-round damage resolution.
+ */
+export interface FleetDetachAttackInput {
+  readonly detachmentStrength: number;
+  readonly transportShields: number;
+  readonly transportOffense?: number;
+  readonly withdrawRequested: boolean;
+  readonly die: number;
+}
+
+export interface FleetDetachAttackResult {
+  readonly shieldDifferential: number;
+  readonly outcome: "evaded" | "damaged" | "destroyed";
+  readonly withdrew: boolean;
+  readonly roundsResolved: 1;
+}
+
+export function resolveFleetDetachAttack(
+  input: FleetDetachAttackInput,
+): FleetDetachAttackResult {
+  if (!Number.isInteger(input.die) || input.die < 1 || input.die > 6) {
+    throw new RangeError(`Fleet-detachment attack die must be in [1, 6], got ${input.die}.`);
+  }
+  const shieldDifferential = input.detachmentStrength - input.transportShields;
+  const effectiveRoll = input.die + shieldDifferential - (input.withdrawRequested ? 1 : 0);
+
+  let outcome: "evaded" | "damaged" | "destroyed";
+  if (effectiveRoll >= 6) {
+    outcome = "destroyed";
+  } else if (effectiveRoll >= 4) {
+    outcome = "damaged";
+  } else {
+    outcome = "evaded";
+  }
+
+  return Object.freeze({
+    shieldDifferential,
+    outcome,
+    withdrew: input.withdrawRequested && outcome !== "destroyed",
+    roundsResolved: 1,
+  });
+}
+
+/**
+ * Carrier loading & unloading (`space.loadTransport`, `space.unloadTransport`).
+ */
+export function loadGroundUnitsOntoCarrier(
+  carrier: SpaceUnitState,
+  groundUnitIds: readonly UnitId[],
+): { readonly ok: true; readonly carrier: SpaceUnitState } | SpaceActionError {
+  if (carrier.transportCapacity <= 0) {
+    return {
+      ok: false,
+      code: "NOT_A_CARRIER",
+      message: `Unit ${carrier.unitId} has zero transport capacity.`,
+    };
+  }
+  const existing = new Set<UnitId>(carrier.loadedGroundUnitIds);
+  const toAdd = groundUnitIds.filter((id) => !existing.has(id));
+  if (carrier.loadedGroundUnitIds.length + toAdd.length > carrier.transportCapacity) {
+    return {
+      ok: false,
+      code: "CARRIER_CAPACITY_EXCEEDED",
+      message: `Carrier ${carrier.unitId} capacity is ${carrier.transportCapacity}; cannot load ${carrier.loadedGroundUnitIds.length + toAdd.length} units.`,
+    };
+  }
+  return Object.freeze({
+    ok: true,
+    carrier: Object.freeze({
+      ...carrier,
+      loadedGroundUnitIds: Object.freeze([...carrier.loadedGroundUnitIds, ...toAdd]),
+    }),
+  });
+}
+
+export function unloadGroundUnitsFromCarrier(
+  carrier: SpaceUnitState,
+  groundUnitIds: readonly UnitId[],
+): { readonly ok: true; readonly carrier: SpaceUnitState; readonly unloadedIds: readonly UnitId[] } | SpaceActionError {
+  const loadedSet = new Set<UnitId>(carrier.loadedGroundUnitIds);
+  for (const gid of groundUnitIds) {
+    if (!loadedSet.has(gid)) {
+      return {
+        ok: false,
+        code: "UNIT_NOT_LOADED",
+        message: `Ground unit ${gid} is not loaded on carrier ${carrier.unitId}.`,
+      };
+    }
+  }
+  const removeSet = new Set<UnitId>(groundUnitIds);
+  const remaining = carrier.loadedGroundUnitIds.filter((id) => !removeSet.has(id));
+  return Object.freeze({
+    ok: true,
+    carrier: Object.freeze({
+      ...carrier,
+      loadedGroundUnitIds: Object.freeze(remaining),
+    }),
+    unloadedIds: Object.freeze([...groundUnitIds]),
+  });
+}
+
+/**
+ * Character Space Transfer (`space.transferCharacters`, ERR-04):
+ * Characters in space may transfer to or accompany ONLY military units with which
+ * they began the turn stacked (`startOfTurnMilitaryUnitIds`).
+ */
+export function transferCharacterInSpace(
+  operative: SpaceOperativeLink,
+  targetMilitaryUnitId: UnitId,
+): { readonly ok: true; readonly operative: SpaceOperativeLink } | SpaceActionError {
+  if (!operative.startOfTurnMilitaryUnitIds.includes(targetMilitaryUnitId)) {
+    return {
+      ok: false,
+      code: "ERR04_NOT_STACKED_AT_TURN_START",
+      message: `Operative ${operative.operativeId} may only transfer to a military unit with which they began the turn stacked (ERR-04).`,
+    };
+  }
+  return Object.freeze({
+    ok: true,
+    operative: Object.freeze({
+      ...operative,
+      currentMilitaryUnitId: targetMilitaryUnitId,
+    }),
+  });
+}
+
+/**
+ * Orbit Reorganization (`space.reorganizeOrbit`):
+ * Clears interception status, regroups orbital stacks, and resolves temporary PDB suppression.
+ */
+export function reorganizeOrbitUnits(
+  units: readonly SpaceUnitState[],
+): readonly SpaceUnitState[] {
+  return Object.freeze(
+    units.map((u) =>
+      Object.freeze({
+        ...u,
+        isIntercepting: false,
+        interceptionConsumedThisTurn: false,
+        interceptionGroupId: null,
+        movedThisPhase: false,
+        attackedPdbThisTurn: false,
+      }),
+    ),
+  );
+}
