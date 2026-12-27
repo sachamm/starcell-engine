@@ -99,7 +99,26 @@ function collectAssetFiles(dirPath: string, rootDir: string, out: string[]): voi
   }
 }
 
-function collectJsonContents(dirPath: string, out: string[]): void {
+function collectJsonStringRefs(value: unknown, out: Set<string>): void {
+  if (typeof value === "string") {
+    const normalized = value.replaceAll("\\", "/").replace(/^\.\//, "");
+    out.add(normalized);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectJsonStringRefs(item, out);
+    }
+    return;
+  }
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      collectJsonStringRefs(child, out);
+    }
+  }
+}
+
+function collectJsonRefsFromDir(dirPath: string, out: Set<string>, errors: string[]): void {
   if (!existsSync(dirPath)) {
     return;
   }
@@ -114,9 +133,13 @@ function collectJsonContents(dirPath: string, out: string[]): void {
       continue;
     }
     if (childStat.isDirectory()) {
-      collectJsonContents(abs, out);
+      collectJsonRefsFromDir(abs, out, errors);
     } else if (childStat.isFile() && entry.toLowerCase().endsWith(".json")) {
-      out.push(readFileSync(abs, "utf8"));
+      try {
+        collectJsonStringRefs(JSON.parse(readFileSync(abs, "utf8")), out);
+      } catch {
+        errors.push(`Failed to parse JSON while checking orphans: ${abs}`);
+      }
     }
   }
 }
@@ -187,15 +210,18 @@ export function runProvenanceCheck(
   }
 
   if (options.checkOrphans === true) {
-    const jsonCorpus: string[] = [];
+    const referencedPaths = new Set<string>();
     const manifestPath = path.join(absTarget, "campaign.json");
     if (existsSync(manifestPath)) {
-      jsonCorpus.push(readFileSync(manifestPath, "utf8"));
+      try {
+        collectJsonStringRefs(JSON.parse(readFileSync(manifestPath, "utf8")), referencedPaths);
+      } catch {
+        errors.push(`Failed to parse campaign.json while checking orphans: ${manifestPath}`);
+      }
     }
-    collectJsonContents(path.join(absTarget, "data"), jsonCorpus);
-    const combined = jsonCorpus.join("\n");
+    collectJsonRefsFromDir(path.join(absTarget, "data"), referencedPaths, errors);
     for (const asset of assetFiles) {
-      if (!combined.includes(asset)) {
+      if (!referencedPaths.has(asset)) {
         errors.push(`Orphan asset not referenced by campaign JSON: "${asset}".`);
       }
     }
@@ -214,11 +240,17 @@ function parseCliArgs(argv: readonly string[]): { readonly target: string; reado
   let checkOrphans = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === "--target" && argv[i + 1] !== undefined) {
-      target = path.resolve(argv[i + 1]!);
+    if (arg === "--target") {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        throw new Error("Missing value for --target.");
+      }
+      target = path.resolve(next);
       i += 1;
     } else if (arg === "--check-orphans") {
       checkOrphans = true;
+    } else {
+      throw new Error(`Unknown CLI argument: "${arg}".`);
     }
   }
   return { target, checkOrphans };

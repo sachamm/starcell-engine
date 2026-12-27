@@ -153,10 +153,12 @@ function normalizeRelPath(relPath: string): string {
   return forward;
 }
 
-export function loadHashedDenylist(rootDir?: string): HashedDenylist {
+export function loadHashedDenylist(rootDir?: string, options?: { readonly ignoreTargetDenylist?: boolean }): HashedDenylist {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    ...(rootDir !== undefined ? [path.resolve(rootDir, "scripts", "clean-room-denylist.json")] : []),
+    ...(rootDir !== undefined && options?.ignoreTargetDenylist !== true
+      ? [path.resolve(rootDir, "scripts", "clean-room-denylist.json")]
+      : []),
     path.resolve(scriptDir, "clean-room-denylist.json"),
     path.resolve(scriptDir, "..", "..", "scripts", "clean-room-denylist.json"),
   ];
@@ -203,18 +205,14 @@ function buildExemptHashes(exemptPackTokens: readonly string[] | undefined): Rea
     return set;
   }
   for (const raw of exemptPackTokens) {
+    // Only exempt the complete normalized manifest id/name phrase (never split multi-word names
+    // into globally exempted constituent words).
     const normalized = raw
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, " ")
       .trim();
-    if (normalized.length === 0) {
-      continue;
-    }
-    set.add(sha256Hex(normalized));
-    for (const part of normalized.split(/\s+/)) {
-      if (part.length > 0) {
-        set.add(sha256Hex(part));
-      }
+    if (normalized.length > 0) {
+      set.add(sha256Hex(normalized));
     }
   }
   return set;
@@ -542,10 +540,13 @@ function readCampaignManifestExemptions(rootDir: string): string[] {
 
 export function runCleanRoomCheck(
   rootDir: string,
-  options: { readonly mode?: CleanRoomMode } = {},
+  options: { readonly mode?: CleanRoomMode; readonly denylist?: HashedDenylist } = {},
 ): { readonly scannedCount: number; readonly findings: readonly string[] } {
   const mode: CleanRoomMode = options.mode ?? "engine";
-  const denylist = loadHashedDenylist(rootDir);
+  // In campaign mode, ALWAYS load the trusted engine-owned denylist (never allow target to override it).
+  const denylist =
+    options.denylist ??
+    loadHashedDenylist(rootDir, { ignoreTargetDenylist: mode === "campaign" });
   const exemptPackTokens = mode === "campaign" ? readCampaignManifestExemptions(rootDir) : [];
   const { files: trackedFiles, fromGit } = getTrackedFilesOrWalk(rootDir);
   const trackedSet = new Set(trackedFiles.map((f) => normalizeRelPath(f)));
@@ -592,7 +593,16 @@ export function runCleanRoomCheck(
       const buf = readFileSync(abs);
       if (buf.includes(0) || BINARY_MEDIA_EXTENSIONS.has(ext)) {
         findings.push(`${normalized}: unexpected untracked binary/media asset`);
+        continue;
       }
+      // Run full content scan on eligible untracked text files as well (prevents unstaged IP leaks)
+      const content = buf.toString("utf8");
+      findings.push(
+        ...scanContentForCleanRoomViolations(normalized, content, denylist, {
+          mode,
+          exemptPackTokens,
+        }),
+      );
     }
   }
 
@@ -604,16 +614,22 @@ function parseCliArgs(argv: readonly string[]): { readonly mode: CleanRoomMode; 
   let target = process.cwd();
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === "--mode" && argv[i + 1] !== undefined) {
-      const val = argv[i + 1]!;
+    if (arg === "--mode") {
+      const val = argv[i + 1];
       if (val !== "engine" && val !== "campaign") {
-        throw new Error(`Invalid --mode "${val}". Expected "engine" or "campaign".`);
+        throw new Error(`Invalid or missing --mode "${String(val)}". Expected "engine" or "campaign".`);
       }
       mode = val;
       i += 1;
-    } else if (arg === "--target" && argv[i + 1] !== undefined) {
-      target = path.resolve(argv[i + 1]!);
+    } else if (arg === "--target") {
+      const val = argv[i + 1];
+      if (val === undefined || val.startsWith("--")) {
+        throw new Error("Missing value for --target.");
+      }
+      target = path.resolve(val);
       i += 1;
+    } else {
+      throw new Error(`Unknown CLI argument: "${arg}".`);
     }
   }
   return { mode, target };

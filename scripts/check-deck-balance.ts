@@ -29,9 +29,9 @@ export interface DeckBalanceResult {
 
 interface RawActionCard {
   readonly id?: unknown;
-  readonly urban?: { readonly letters?: unknown; readonly event?: { readonly id?: unknown } };
-  readonly special?: { readonly letters?: unknown; readonly event?: { readonly id?: unknown } };
-  readonly wild?: { readonly letters?: unknown; readonly event?: { readonly id?: unknown } };
+  readonly urban?: { readonly letters?: unknown; readonly event?: { readonly id?: unknown } | null };
+  readonly special?: { readonly letters?: unknown; readonly event?: { readonly id?: unknown } | null };
+  readonly wild?: { readonly letters?: unknown; readonly event?: { readonly id?: unknown } | null };
 }
 
 interface RawGalacticEvent {
@@ -92,8 +92,14 @@ export function validateDeckBalanceData(
           distributions[sec][letter] = (distributions[sec][letter] ?? 0) + 1;
         }
       }
-      if (section.event === undefined || typeof section.event.id !== "string" || section.event.id.length === 0) {
-        errors.push(`actionCards[${i}].${sec}.event: missing event id.`);
+      if (
+        section.event === undefined ||
+        section.event === null ||
+        typeof section.event !== "object" ||
+        typeof section.event.id !== "string" ||
+        section.event.id.length === 0
+      ) {
+        errors.push(`actionCards[${i}].${sec}.event: missing or invalid event object/id.`);
       }
     }
   }
@@ -154,6 +160,7 @@ export function runDeckBalanceCheck(targetDir: string): DeckBalanceResult {
 
   const actionCards: unknown[] = [];
   const galacticEvents: unknown[] = [];
+  const fileErrors: string[] = [];
   const entries = readdirSync(eventsDir).sort();
   for (const entry of entries) {
     if (!entry.toLowerCase().endsWith(".json")) {
@@ -164,28 +171,61 @@ export function runDeckBalanceCheck(targetDir: string): DeckBalanceResult {
     if (stat.isSymbolicLink() || !stat.isFile()) {
       continue;
     }
-    const parsed = JSON.parse(readFileSync(abs, "utf8")) as {
-      readonly actionCards?: unknown;
-      readonly galacticEvents?: unknown;
-    };
-    if (Array.isArray(parsed.actionCards)) {
-      actionCards.push(...parsed.actionCards);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(abs, "utf8"));
+    } catch {
+      fileErrors.push(`data/events/${entry}: invalid JSON.`);
+      continue;
     }
-    if (Array.isArray(parsed.galacticEvents)) {
-      galacticEvents.push(...parsed.galacticEvents);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      fileErrors.push(`data/events/${entry}: root must be a JSON object.`);
+      continue;
+    }
+    const rec = parsed as Record<string, unknown>;
+    if (Object.prototype.hasOwnProperty.call(rec, "actionCards")) {
+      if (!Array.isArray(rec["actionCards"])) {
+        fileErrors.push(`data/events/${entry}: "actionCards" must be an array.`);
+      } else {
+        actionCards.push(...rec["actionCards"]);
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(rec, "galacticEvents")) {
+      if (!Array.isArray(rec["galacticEvents"])) {
+        fileErrors.push(`data/events/${entry}: "galacticEvents" must be an array.`);
+      } else {
+        galacticEvents.push(...rec["galacticEvents"]);
+      }
     }
   }
 
-  return validateDeckBalanceData(actionCards, galacticEvents);
+  const res = validateDeckBalanceData(actionCards, galacticEvents);
+  if (fileErrors.length > 0) {
+    return {
+      ...res,
+      ok: false,
+      errors: [...fileErrors, ...res.errors],
+    };
+  }
+  return res;
 }
 
 function parseTargetArg(argv: readonly string[]): string {
+  let target = process.cwd();
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--target" && argv[i + 1] !== undefined) {
-      return path.resolve(argv[i + 1]!);
+    const arg = argv[i]!;
+    if (arg === "--target") {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        throw new Error("Missing value for --target.");
+      }
+      target = path.resolve(next);
+      i += 1;
+    } else {
+      throw new Error(`Unknown CLI argument: "${arg}".`);
     }
   }
-  return process.cwd();
+  return target;
 }
 
 const isMain =
