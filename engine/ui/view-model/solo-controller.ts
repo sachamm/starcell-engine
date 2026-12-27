@@ -387,6 +387,24 @@ function isQuotaExceededError(err: unknown): boolean {
   return false;
 }
 
+function toAgentSeedBridge(
+  agentSeed: string | SoloAgentSeedBridge | undefined,
+): SoloAgentSeedBridge | undefined {
+  if (agentSeed === undefined) {
+    return undefined;
+  }
+  if (typeof agentSeed !== "string") {
+    return agentSeed;
+  }
+  let current: string | undefined = agentSeed;
+  return {
+    get: () => current,
+    set: (next) => {
+      current = next;
+    },
+  };
+}
+
 export function createSoloSessionStorageWrapper(
   hostStorage: SessionStorageClient,
   aiAgent: SoloAiAgentLike,
@@ -394,10 +412,7 @@ export function createSoloSessionStorageWrapper(
   agentContinuationBridge?: SoloAgentContinuationBridge,
   agentSeed?: string | SoloAgentSeedBridge,
 ): SessionStorageClient {
-  const seedBridge: SoloAgentSeedBridge | undefined =
-    typeof agentSeed === "string"
-      ? { get: () => agentSeed, set: () => {} }
-      : agentSeed;
+  const seedBridge = toAgentSeedBridge(agentSeed);
   return {
     exportSave: async (): Promise<OpaqueSaveBlob> => {
       const aiContinuation = exportAiContinuationEnvelope(aiAgent, seedBridge?.get());
@@ -479,10 +494,7 @@ export function createTrustedLocalPersistence(options: {
   readonly onAfterImport?: () => void;
 }): SoloLocalPersistenceClient {
   const { hostStorage, aiAgent, agentSeed, agentContinuationBridge, getDefaultStorage, onAfterImport } = options;
-  const seedBridge: SoloAgentSeedBridge | undefined =
-    typeof agentSeed === "string"
-      ? { get: () => agentSeed, set: () => {} }
-      : agentSeed;
+  const seedBridge = toAgentSeedBridge(agentSeed);
 
   const resolveStorage = (override?: SoloStorageLike): SoloStorageLike | null => {
     if (override !== undefined) {

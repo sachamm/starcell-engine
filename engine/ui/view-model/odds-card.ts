@@ -866,20 +866,27 @@ export function buildOddsCardFromContinueMission(
       context?.missionName !== undefined && context.missionName.length > 0
         ? `${context.missionName} (${value.missionCode})`
         : `Mission ${value.missionCode}`;
-    const bankedLetters = context?.accumulatedLetters ?? value.bankedShift;
-    const boundedSuffix =
-      preview.kind === "bounded" && preview.lower.bankedShift !== preview.upper.bankedShift
-        ? `${Math.min(preview.lower.bankedShift, preview.upper.bankedShift)}–${Math.max(preview.lower.bankedShift, preview.upper.bankedShift)}`
-        : `${bankedLetters}`;
+    const hasBoundedShiftDiff =
+      preview.kind === "bounded" && preview.lower.bankedShift !== preview.upper.bankedShift;
+    const shiftRangeText = hasBoundedShiftDiff
+      ? `${Math.min(preview.lower.bankedShift, preview.upper.bankedShift)}–${Math.max(preview.lower.bankedShift, preview.upper.bankedShift)}`
+      : `${value.bankedShift}`;
+    const letterText =
+      context?.accumulatedLetters !== undefined
+        ? `${context.accumulatedLetters}`
+        : shiftRangeText;
     const consequences: string[] = [
-      `Bank now to resolve ${missionLabel} with ${boundedSuffix} letter(s), or continue drawing for a higher tier.`,
+      `Bank now to resolve ${missionLabel} with ${letterText} letter(s), or continue drawing for a higher tier.`,
+      ...(hasBoundedShiftDiff && context?.accumulatedLetters !== undefined
+        ? [`Estimated shift range: ${shiftRangeText} (bounded by concealed state).`]
+        : []),
       context?.loyaltyLocked === true
         ? "Planet loyalty is locked under its current control state."
         : "Continuing risks drawing an abort or counter-event before banking.",
     ];
     return {
       outcomeBar: {
-        label: `${missionLabel} — ${boundedSuffix} letter(s) banked`,
+        label: `${missionLabel} — ${letterText} letter(s) banked`,
         percentage: null,
         fractionText: null,
         segments: [],
@@ -887,10 +894,13 @@ export function buildOddsCardFromContinueMission(
       consequences,
       working: {
         title: `Continue vs Bank (${missionLabel})`,
-        baseLabel: `${boundedSuffix} letter(s) accumulated`,
+        baseLabel: `${letterText} letter(s) accumulated`,
         orderedSteps: [
           { label: "Mission", deltaText: missionLabel, privateToViewer: false },
-          { label: "Accumulated letters", deltaText: boundedSuffix, privateToViewer: false },
+          { label: "Accumulated letters", deltaText: letterText, privateToViewer: false },
+          ...(hasBoundedShiftDiff && context?.accumulatedLetters !== undefined
+            ? [{ label: "Estimated shift range", deltaText: shiftRangeText, privateToViewer: false }]
+            : []),
           ...(context?.role !== undefined
             ? [
                 {
@@ -993,19 +1003,30 @@ export function buildOddsCardFromMissionSummary(
     const minDraws = Math.min(preview.lower.bonusDraws, preview.upper.bonusDraws);
     const maxDraws = Math.max(preview.lower.bonusDraws, preview.upper.bonusDraws);
     const drawsText = minDraws === maxDraws ? `${minDraws}` : `${minDraws}–${maxDraws}`;
-    const loFirst = preview.lower.singleLetterProbabilities[0];
-    const hiFirst = preview.upper.singleLetterProbabilities[0];
+    const lowerByLetters = new Map(
+      preview.lower.singleLetterProbabilities.map((entry) => [entry.letters, entry.probability]),
+    );
+    const upperByLetters = new Map(
+      preview.upper.singleLetterProbabilities.map((entry) => [entry.letters, entry.probability]),
+    );
+    const allThresholds = [...new Set([...lowerByLetters.keys(), ...upperByLetters.keys()])].sort(
+      (a, b) => a - b,
+    );
+    const firstThreshold = allThresholds[0];
     const firstRange =
-      loFirst !== undefined && hiFirst !== undefined
-        ? formatBoundedFractionRange(loFirst.probability, hiFirst.probability)
+      firstThreshold !== undefined
+        ? formatBoundedFractionRange(
+            lowerByLetters.get(firstThreshold) ?? { numerator: 0, denominator: 1 },
+            upperByLetters.get(firstThreshold) ?? { numerator: 0, denominator: 1 },
+          )
         : null;
 
     const consequences: string[] = [`Bonus draws: ${drawsText}`];
-    for (let i = 0; i < preview.upper.singleLetterProbabilities.length; i += 1) {
-      const hiEntry = preview.upper.singleLetterProbabilities[i]!;
-      const loEntry = preview.lower.singleLetterProbabilities[i] ?? hiEntry;
-      const r = formatBoundedFractionRange(loEntry.probability, hiEntry.probability);
-      consequences.push(`>= ${hiEntry.letters} ${preview.upper.missionCode}: ${r.fullText}`);
+    for (const letters of allThresholds) {
+      const loProb = lowerByLetters.get(letters) ?? { numerator: 0, denominator: 1 };
+      const hiProb = upperByLetters.get(letters) ?? { numerator: 0, denominator: 1 };
+      const r = formatBoundedFractionRange(loProb, hiProb);
+      consequences.push(`>= ${letters} ${preview.upper.missionCode}: ${r.fullText}`);
     }
 
     return {

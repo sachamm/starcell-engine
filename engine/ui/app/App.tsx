@@ -159,6 +159,8 @@ export function App({ clientFactory }: AppProps) {
     readonly tone: "info" | "error";
   } | null>(null);
   const [drawerRejectionMessage, setDrawerRejectionMessage] = useState<string | null>(null);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [initAttempt, setInitAttempt] = useState<number>(0);
   const [submitSeq, setSubmitSeq] = useState<number>(0);
 
   const [viewMode, setViewMode] = useState<"map" | "list">("map");
@@ -235,6 +237,7 @@ export function App({ clientFactory }: AppProps) {
     setStatusMessage("");
     setStatusToast(null);
     setDrawerRejectionMessage(null);
+    setInitError(null);
     setStorageRecoveryMessage(null);
     setSuppressedItemTriggers({});
     setAiStatus({ state: "idle", message: null, failures: 0 });
@@ -266,7 +269,9 @@ export function App({ clientFactory }: AppProps) {
       })
       .catch(() => {
         if (!cancelled) {
-          notifyUserStatus("Failed to initialize bound seat view.", "error", true);
+          const msg = "Failed to initialize bound seat view.";
+          setInitError(msg);
+          notifyUserStatus(msg, "error", true);
         }
       });
 
@@ -286,7 +291,7 @@ export function App({ clientFactory }: AppProps) {
       unsubscribeAiStatus?.();
       created.dispose?.();
     };
-  }, [clientFactory, sessionMode, seatRole, scenarioId, seed, presetId, fixtureKind, notifyUserStatus]);
+  }, [clientFactory, sessionMode, seatRole, scenarioId, seed, presetId, fixtureKind, initAttempt, notifyUserStatus]);
 
   // Step through queued PresentationBeats according to playback speed
   useEffect(() => {
@@ -653,8 +658,33 @@ export function App({ clientFactory }: AppProps) {
 
   if (observed === null || catalog === null) {
     return (
-      <main class="sp-shell" style="padding:24px;">
-        <p>Initializing bound SeatClient…</p>
+      <main class="sp-shell" style="padding:24px;gap:12px;">
+        <div
+          class="sr-only"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          data-testid="aria-live-region"
+        >
+          {initError ?? statusMessage}
+        </div>
+        {initError !== null ? (
+          <div class="sp-alert-banner" role="alert" data-testid="init-error-banner">
+            <span class="sp-alert-icon" aria-hidden="true">!</span>
+            <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+              <span>{initError}</span>
+              <button
+                type="button"
+                class="sp-btn-alert"
+                onClick={() => setInitAttempt((n) => n + 1)}
+              >
+                Retry Initialization
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p>Initializing bound SeatClient…</p>
+        )}
       </main>
     );
   }
@@ -1077,11 +1107,12 @@ export function App({ clientFactory }: AppProps) {
         </div>
       )}
 
-      {/* U-P2-5: Visible non-blocking status/toast banner for Save, Load, Undo, Import & Rejections */}
+      {/* U-P2-5: Visible non-blocking status/toast banner (announcements consolidated in aria-live-region) */}
       {statusToast !== null && (
         <div
           class={`sp-toast sp-toast-${statusToast.tone}`}
-          role={statusToast.tone === "error" ? "alert" : "status"}
+          role="region"
+          aria-label={statusToast.tone === "error" ? "Error notification" : "Status notification"}
           data-testid="status-toast"
           data-tone={statusToast.tone}
         >

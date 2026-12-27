@@ -345,6 +345,22 @@ test("U-P2-9: Start Rebellion conditional copy is restricted strictly to Insurge
   assert.equal(lockedD.consequences.some((c) => /Start Rebellion/i.test(c)), false);
   assert.ok(lockedD.consequences.some((c) => /loyalty is locked/i.test(c)));
 
+  // 5b. Pre-review P2-2: bounded non-unlocker preview preserves known accumulatedLetters separate from bounded shift range
+  const boundedHegI = buildOddsCardFromContinueMission(
+    {
+      kind: "bounded",
+      lower: { ...basePreview.value, missionCode: "I", bankedShift: 1 },
+      upper: { ...basePreview.value, missionCode: "I", bankedShift: 2 },
+    },
+    "Bank",
+    true,
+    null,
+    { role: "hegemony", loyaltyLocked: false, missionName: "Interrogation", accumulatedLetters: 3 },
+  );
+  assert.ok(boundedHegI.outcomeBar.label.includes("3 letter(s) banked"));
+  assert.equal(boundedHegI.outcomeBar.label.includes("1–2 letter(s)"), false);
+  assert.ok(boundedHegI.consequences.some((c) => c.includes("Estimated shift range: 1–2")));
+
   // 6. Live buildLiveOddsCard integration for Hegemony I mission group
   const { kernel, queries, state } = makeLiveHarness("u-p2-9-live");
   const host = new LocalGameHost(state, { kernel });
@@ -458,17 +474,18 @@ test("U-P2-10: bounded odds render lower–upper ranges across Search, Detection
   assert.equal(boundedOp.outcomeBar.label, "Capture 17–50% (1/6–3/6)");
   assert.ok(boundedOp.working.finalTarget.includes("Col -3 – Col 0"));
 
-  // 4. Bounded Mission Summary
+  // 4. Bounded Mission Summary (including unequal/reordered letter thresholds matched by `letters`)
   const boundedMission = buildOddsCardFromMissionSummary(
     {
       kind: "bounded",
-      lower: { missionCode: "D", bonusDraws: 1, singleLetterProbabilities: [{ letters: 1, probability: { numerator: 3, denominator: 10 } }], breakdown: mkBreakdown("Diplomacy", "3 draws", "1-2 D") },
-      upper: { missionCode: "D", bonusDraws: 3, singleLetterProbabilities: [{ letters: 1, probability: { numerator: 7, denominator: 10 } }], breakdown: mkBreakdown("Diplomacy", "5 draws", "1-2 D") },
+      lower: { missionCode: "D", bonusDraws: 1, singleLetterProbabilities: [{ letters: 2, probability: { numerator: 1, denominator: 10 } }], breakdown: mkBreakdown("Diplomacy", "3 draws", "1-2 D") },
+      upper: { missionCode: "D", bonusDraws: 3, singleLetterProbabilities: [{ letters: 1, probability: { numerator: 7, denominator: 10 } }, { letters: 2, probability: { numerator: 4, denominator: 10 } }], breakdown: mkBreakdown("Diplomacy", "5 draws", "1-2 D") },
     },
     "Assign",
   );
   assert.ok(boundedMission.outcomeBar.label.includes("1–3 bonus draws"));
-  assert.ok(boundedMission.outcomeBar.label.includes("30–70% (3/10–7/10)"));
+  assert.ok(boundedMission.consequences.some((c) => c.includes(">= 1 D: 0–70% (0/1–7/10)")));
+  assert.ok(boundedMission.consequences.some((c) => c.includes(">= 2 D: 10–40% (1/10–4/10)")));
 
   // 5. Bounded Item Use
   const boundedItem = buildOddsCardFromItemUse(
@@ -660,19 +677,68 @@ test("U-P2-14: independent CSPRNG agentSeed is decoupled from matchSeed and pers
   assert.equal(restoredSeedB, seed1);
   assert.equal(liveB.host.getStateHash(), hashBeforeSave);
 
-  // Storage wrapper also persists independent agentSeed
-  const wrapper = createSoloSessionStorageWrapper(
+  // Pre-review P3-4: subsequent AI decisions after load match session A deterministically
+  const hegViewA = await liveA.hegemonyClient.getView();
+  const hegViewB = await liveB.hegemonyClient.getView();
+  const hegPromptA = hegViewA.observed.visiblePrompts?.[0];
+  const hegPromptB = hegViewB.observed.visiblePrompts?.[0];
+  if (hegPromptA !== undefined && hegPromptB !== undefined) {
+    const nextA = aiA.selectDecision({
+      observed: hegViewA.observed,
+      prompt: hegPromptA,
+      legal: liveA.kernel.intents.legalFor(hegViewA.observed, hegPromptA, hegViewA.catalog),
+      catalog: hegViewA.catalog,
+      queries: liveA.queries,
+    });
+    const nextB = aiB.selectDecision({
+      observed: hegViewB.observed,
+      prompt: hegPromptB,
+      legal: liveB.kernel.intents.legalFor(hegViewB.observed, hegPromptB, hegViewB.catalog),
+      catalog: hegViewB.catalog,
+      queries: liveB.queries,
+    });
+    assert.deepEqual(nextB, nextA);
+  }
+
+  // Pre-review P2-1: string-seeded wrappers update their seed on import so re-export carries restored seed A (not stale B)
+  const wrapperA = createSoloSessionStorageWrapper(
     liveA.storageClient,
     aiA,
     undefined,
-    {
-      get: () => liveA.host.getAgentContinuation(),
-      set: (c) => liveA.host.setAgentContinuation(c),
-    },
+    { get: () => liveA.host.getAgentContinuation(), set: (c) => liveA.host.setAgentContinuation(c) },
     seed1,
   );
-  const blob = await wrapper.exportSave();
-  assert.ok(blob.encoded.includes(seed1));
+  const blobFromA = await wrapperA.exportSave();
+  assert.ok(blobFromA.encoded.includes(seed1));
+
+  const wrapperB = createSoloSessionStorageWrapper(
+    liveB.storageClient,
+    aiB,
+    undefined,
+    { get: () => liveB.host.getAgentContinuation(), set: (c) => liveB.host.setAgentContinuation(c) },
+    seed2,
+  );
+  await wrapperB.importSave(blobFromA);
+  const reExportedFromB = await wrapperB.exportSave();
+  assert.ok(reExportedFromB.encoded.includes(seed1));
+  assert.equal(reExportedFromB.encoded.includes(seed2), false);
+
+  const strPersistB = createTrustedLocalPersistence({
+    hostStorage: liveB.storageClient,
+    aiAgent: aiB,
+    agentSeed: seed2,
+    agentContinuationBridge: {
+      get: () => liveB.host.getAgentContinuation(),
+      set: (c) => liveB.host.setAgentContinuation(c),
+    },
+    getDefaultStorage: () => storage,
+  });
+  const loadStrRes = await strPersistB.loadFromLocalSlot("slot_seed");
+  assert.equal(loadStrRes.ok, true);
+  const reSavedStr = await strPersistB.saveToLocalSlot("slot_resaved");
+  assert.equal(reSavedStr.ok, true);
+  const reDecoded = decodeTrustedSoloSaveEnvelope(mem.get("slot_resaved")!);
+  assert.equal(reDecoded?.aiContinuation?.agentSeed, seed1);
 });
 
 test("U-P2-15 & P3 cleanups: ListViewTable renders mission summary, camp, prisoners, coup marker; prisoner lane never labeled Mission-Ready", () => {
@@ -749,4 +815,9 @@ test("U-P2-15 & P3 cleanups: ListViewTable renders mission summary, camp, prison
     rightPanelSrc.includes('op.lane === "military_stack" ? "With Military" : "Mission-Ready"'),
     false,
   );
+
+  // Pre-review P2-3: loading branch renders accessible init-error-banner with retry button
+  const appSrc = readFileSync(path.resolve(process.cwd(), "engine", "ui", "app", "App.tsx"), "utf8");
+  assert.ok(appSrc.includes('data-testid="init-error-banner"'));
+  assert.ok(appSrc.includes("Retry Initialization"));
 });

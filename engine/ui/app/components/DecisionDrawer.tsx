@@ -685,17 +685,25 @@ export function DecisionDrawer({
             type="button"
             disabled={!inputUnlocked || submitting}
             onClick={async () => {
-              const accepted = await Promise.resolve(
-                onSubmitAction({
-                  kind: prompt.kind,
-                  payload: {
-                    pass: true,
-                    summary: `${presentation.passLabel} (${prompt.kind})`,
-                  },
-                }),
-              );
-              if (accepted !== false) {
-                onClose();
+              if (!inputUnlocked || submitting) {
+                return;
+              }
+              setSubmitting(true);
+              try {
+                const accepted = await Promise.resolve(
+                  onSubmitAction({
+                    kind: prompt.kind,
+                    payload: {
+                      pass: true,
+                      summary: `${presentation.passLabel} (${prompt.kind})`,
+                    },
+                  }),
+                );
+                if (accepted !== false) {
+                  onClose();
+                }
+              } finally {
+                setSubmitting(false);
               }
             }}
           >
