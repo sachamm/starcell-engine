@@ -543,6 +543,12 @@ export function runCleanRoomCheck(
   options: { readonly mode?: CleanRoomMode; readonly denylist?: HashedDenylist } = {},
 ): { readonly scannedCount: number; readonly findings: readonly string[] } {
   const mode: CleanRoomMode = options.mode ?? "engine";
+  if (!existsSync(rootDir) || !lstatSync(rootDir).isDirectory()) {
+    return {
+      scannedCount: 0,
+      findings: [`Target directory does not exist or is not a directory: ${rootDir}`],
+    };
+  }
   // In campaign mode, ALWAYS load the trusted engine-owned denylist (never allow target to override it).
   const denylist =
     options.denylist ??

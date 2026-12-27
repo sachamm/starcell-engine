@@ -4,11 +4,15 @@ import type {
   CampaignPack,
   CharacterDef,
   FactionsDef,
+  GalacticEventDef,
   GalaxyDef,
   MissionDef,
+  PlanetarySecretDef,
   PossessionsCatalogDef,
   RollTableRow,
   ScenarioDef,
+  SovereignDef,
+  StrategicAssignmentDef,
   UnitTemplateDef,
 } from "../core/campaign.js";
 import {
@@ -106,6 +110,10 @@ export function validateCampaignManifestShape(data: unknown): ValidationResult<C
     );
   }
 
+  if (manifest.schemaVersion === "0.2.0" && manifest.paths.possessions === undefined) {
+    semanticErrors.push('/paths/possessions: required when schemaVersion is "0.2.0".');
+  }
+
   for (const [key, value] of Object.entries(manifest.paths)) {
     if (typeof value === "string" && !isSafeCampaignRelativePath(value)) {
       semanticErrors.push(
@@ -149,14 +157,31 @@ export function validateCampaignPack(input: RawCampaignPackInput): ValidationRes
     return { ok: false, errors: errors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) };
   }
 
+  const charactersCatalog = input.characters as {
+    readonly characters: readonly CharacterDef[];
+    readonly sovereigns?: readonly SovereignDef[];
+  };
+  const eventsCatalog = input.events as {
+    readonly actionCards: readonly ActionCardDef[];
+    readonly galacticEvents?: readonly GalacticEventDef[];
+    readonly planetarySecrets?: readonly PlanetarySecretDef[];
+    readonly strategicAssignments?: readonly StrategicAssignmentDef[];
+  };
+
   const pack: CampaignPack = {
     manifest: manifestRes.value,
     galaxy: input.galaxy as GalaxyDef,
     factions: input.factions as FactionsDef,
-    characters: (input.characters as { readonly characters: readonly CharacterDef[] }).characters,
+    characters: charactersCatalog.characters,
+    ...(charactersCatalog.sovereigns !== undefined ? { sovereigns: charactersCatalog.sovereigns } : {}),
     units: (input.units as { readonly units: readonly UnitTemplateDef[] }).units,
     missions: (input.missions as { readonly missions: readonly MissionDef[] }).missions,
-    events: (input.events as { readonly actionCards: readonly ActionCardDef[] }).actionCards,
+    events: eventsCatalog.actionCards,
+    ...(eventsCatalog.galacticEvents !== undefined ? { galacticEvents: eventsCatalog.galacticEvents } : {}),
+    ...(eventsCatalog.planetarySecrets !== undefined ? { planetarySecrets: eventsCatalog.planetarySecrets } : {}),
+    ...(eventsCatalog.strategicAssignments !== undefined
+      ? { strategicAssignments: eventsCatalog.strategicAssignments }
+      : {}),
     possessions: possessionsInput as PossessionsCatalogDef,
     scenarios: (input.scenarios as { readonly scenarios: readonly ScenarioDef[] }).scenarios,
   };

@@ -184,6 +184,11 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
         errors.push(`${relPath}: malformed XML (unclosed processing instruction)`);
         break;
       }
+      const piBody = xml.slice(lt + 2, end);
+      if (!/^xml(?:\s|$)/.test(piBody)) {
+        const piTarget = piBody.trim().split(/\s+/, 1)[0] ?? "";
+        errors.push(`${relPath}: forbidden XML processing instruction "<?${piTarget} ...?>"`);
+      }
       i = end + 2;
       continue;
     }
@@ -462,6 +467,14 @@ export function sanitizeSvgContent(relPath: string, content: string): readonly s
         checkCssContent(normalizedPath, val, `<${el.name} style="...">`, violations);
       } else if (/url\s*\(/i.test(val)) {
         checkCssContent(normalizedPath, val, `<${el.name} ${attr.name}="...">`, violations);
+      }
+
+      if (attr.localName === "href") {
+        if (!val.startsWith("#") || val.length <= 1) {
+          violations.push(
+            `${normalizedPath}: forbidden external or relative href "${val}" in attribute "${attr.name}" (only same-document "#id" fragments are allowed)`,
+          );
+        }
       }
 
       const httpMatches = val.match(/https?:\/\/[^\s"'<>)]+/gi);

@@ -93,6 +93,8 @@
         "shields": { "type": "integer", "minimum": 0 },
         "offense": { "type": "integer", "minimum": 0 },
         "factionRestricted": { "type": "boolean" },
+        "nonRepairable": { "type": "boolean" },
+        "genericHegemonyPool": { "type": "boolean" },
         "assetRefs": {
           "type": "object",
           "additionalProperties": false,

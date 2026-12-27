@@ -104,6 +104,19 @@ export function evaluateInstantVictoryPredicate(
       }
       return neutralized >= predicate.count;
     }
+    case "hq_revealed":
+      // Phase 1 Star System has no Hidden HQ state; Milestone 2A/2B wires board HQ disclosure here.
+      return false;
+    case "controlled_planet_count": {
+      const count = getControlledPlanetIds(board, predicate.role, config).length;
+      if (predicate.op === "eq") {
+        return count === predicate.count;
+      }
+      if (predicate.op === "gte") {
+        return count >= predicate.count;
+      }
+      return count <= predicate.count;
+    }
   }
 }
 

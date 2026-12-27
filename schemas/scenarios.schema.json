@@ -84,7 +84,26 @@
           "properties": {
             "keepMobileRevealed": { "type": "boolean" },
             "rebellionControlIgnoresPdb": { "type": "boolean" },
-            "actionResolutionMode": { "type": "string", "enum": ["card_deck", "dice_table"] }
+            "actionResolutionMode": { "type": "string", "enum": ["card_deck", "dice_table"] },
+            "persistInspectedMobileVisibility": { "type": "boolean" },
+            "alternateControlConversion": { "type": "boolean" },
+            "rebellionPropagationEligibility": { "type": "boolean" },
+            "restrictEmergencyCrossProvinceMove": { "type": "boolean" },
+            "disableExposedHqInstantDefeat": { "type": "boolean" },
+            "permanentOperativeEliminationWithCappedSubs": { "type": "boolean" },
+            "largeBattleCasualtyScaling": { "type": "boolean" },
+            "unitDependentSquadGeneration": { "type": "boolean" },
+            "diceBasedMissionResolution": { "type": "boolean" },
+            "expandedMissionEventsAndAbortShield": { "type": "boolean" },
+            "alternateLandingBlockadeEligibility": { "type": "boolean" },
+            "shipOffenseInDefensiveEncounters": { "type": "boolean" },
+            "unifiedOrbitalBattlesAndPdbParticipation": { "type": "boolean" },
+            "alternateHomeworldPropagation": { "type": "boolean" },
+            "expandedSovereignActivationAndPolitics": { "type": "boolean" },
+            "revisedSecretsAndEvents": { "type": "boolean" },
+            "distributedMilitiaRecruitment": { "type": "boolean" },
+            "revisedAtrocityTargetingAndDestruction": { "type": "boolean" },
+            "graduatedEndgameWithoutInstantVictory": { "type": "boolean" }
           }
         },
         "capabilities": { "$ref": "#/$defs/RulesCapabilities" },
@@ -266,6 +285,25 @@
               ]
             }
           }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "hq_revealed" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "role", "op", "count"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "controlled_planet_count" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+            "op": { "type": "string", "enum": ["eq", "gte", "lte"] },
+            "count": { "type": "integer", "minimum": 0 }
+          }
         }
       ]
     },
@@ -371,6 +409,39 @@
           "type": "array",
           "uniqueItems": true,
           "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "activeSovereignIds": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "activeSecretIds": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "activeStrategicAssignmentIds": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "startingForcePoints": {
+          "type": "object",
+          "required": ["hegemony", "insurgent"],
+          "additionalProperties": false,
+          "properties": {
+            "hegemony": { "type": "integer", "minimum": 0 },
+            "insurgent": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "startingResources": {
+          "type": "object",
+          "required": ["hegemony", "insurgent"],
+          "additionalProperties": false,
+          "properties": {
+            "hegemony": { "type": "integer", "minimum": 0 },
+            "insurgent": { "type": "integer", "minimum": 0 }
+          }
         },
         "expectedTurnBand": {
           "type": "array",

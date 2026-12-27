@@ -1,6 +1,8 @@
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { discoverJsonFilesDeterministic } from "../engine/loader/fs-utils.js";
+import { loadManifestFromDirNode } from "../engine/loader/node.js";
 
 /**
  * Reusable Action Deck & Galactic Event Deck balance/integrity validator (`--target <dir>`).
@@ -147,52 +149,59 @@ export function validateDeckBalanceData(
 
 export function runDeckBalanceCheck(targetDir: string): DeckBalanceResult {
   const absTarget = path.resolve(targetDir);
-  const eventsDir = path.join(absTarget, "data", "events");
-  if (!existsSync(eventsDir)) {
+  let eventsRelPath = "data/events";
+  if (existsSync(path.join(absTarget, "campaign.json"))) {
+    const manifestRes = loadManifestFromDirNode(absTarget);
+    if (!manifestRes.ok) {
+      return {
+        ok: false,
+        actionCardCount: 0,
+        galacticEventCount: 0,
+        letterDistributions: { urban: {}, special: {}, wild: {} },
+        errors: manifestRes.errors,
+      };
+    }
+    eventsRelPath = manifestRes.value.paths.events;
+  }
+
+  const discovered = discoverJsonFilesDeterministic(absTarget, eventsRelPath);
+  if (!discovered.ok) {
     return {
       ok: false,
       actionCardCount: 0,
       galacticEventCount: 0,
       letterDistributions: { urban: {}, special: {}, wild: {} },
-      errors: [`Missing events directory: ${eventsDir}`],
+      errors: [`${eventsRelPath}: ${discovered.error}`],
     };
   }
 
   const actionCards: unknown[] = [];
   const galacticEvents: unknown[] = [];
   const fileErrors: string[] = [];
-  const entries = readdirSync(eventsDir).sort();
-  for (const entry of entries) {
-    if (!entry.toLowerCase().endsWith(".json")) {
-      continue;
-    }
-    const abs = path.join(eventsDir, entry);
-    const stat = lstatSync(abs);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      continue;
-    }
+  for (const abs of discovered.files) {
+    const relFile = path.relative(absTarget, abs).replaceAll("\\", "/");
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(abs, "utf8"));
     } catch {
-      fileErrors.push(`data/events/${entry}: invalid JSON.`);
+      fileErrors.push(`${relFile}: invalid JSON.`);
       continue;
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      fileErrors.push(`data/events/${entry}: root must be a JSON object.`);
+      fileErrors.push(`${relFile}: root must be a JSON object.`);
       continue;
     }
     const rec = parsed as Record<string, unknown>;
     if (Object.prototype.hasOwnProperty.call(rec, "actionCards")) {
       if (!Array.isArray(rec["actionCards"])) {
-        fileErrors.push(`data/events/${entry}: "actionCards" must be an array.`);
+        fileErrors.push(`${relFile}: "actionCards" must be an array.`);
       } else {
         actionCards.push(...rec["actionCards"]);
       }
     }
     if (Object.prototype.hasOwnProperty.call(rec, "galacticEvents")) {
       if (!Array.isArray(rec["galacticEvents"])) {
-        fileErrors.push(`data/events/${entry}: "galacticEvents" must be an array.`);
+        fileErrors.push(`${relFile}: "galacticEvents" must be an array.`);
       } else {
         galacticEvents.push(...rec["galacticEvents"]);
       }

@@ -35,7 +35,11 @@
         "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
         "category": {
           "type": "string",
-          "enum": ["militia", "patrol", "line", "insurgent_garrison", "insurgent_mobile"]
+          "enum": ["militia", "patrol", "line", "insurgent_garrison", "insurgent_mobile", "space", "elite"]
+        },
+        "unitClass": {
+          "type": "string",
+          "enum": ["space", "ground", "garrison", "detachment", "elite", "specialist_ambush"]
         },
         "environCombat": { "type": "integer", "minimum": 0 },
         "spaceCombat": { "type": "integer", "minimum": 0 },
