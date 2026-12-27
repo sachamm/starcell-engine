@@ -19,6 +19,7 @@ import {
   executePlanetarySecretEffects,
   findRequiredPlayerChoiceOptions,
   type GalacticEventSelectionMaps,
+  getEffectiveGalacticOperativeStat,
   recomputeGalacticPlanetsControl,
   syncPendingQuestioningResolution,
 } from "./events.js";
@@ -1127,7 +1128,7 @@ export function applyDeclareAtrocity(
           lane: "eliminated",
           planetId: null,
           environId: null,
-          wounds: op.maxEndurance,
+          wounds: Math.max(op.wounds, getEffectiveGalacticOperativeStat(op, "endurance")),
         };
         woundedOperativeIds.push(op.id);
       }
@@ -1190,12 +1191,12 @@ export function applyDeclareAtrocity(
       }
     }
 
-    // Inflict 1 wound to operatives in the devastated environ (eliminating if wounds >= maxEndurance).
+    // Inflict 1 wound to operatives in the devastated environ (eliminating if wounds >= effective endurance).
     for (const oid of Object.keys(state.operatives).sort(compareOrdinal)) {
       const op = state.operatives[oid]!;
       if (op.environId === environId && op.lane !== "eliminated") {
         const nextWounds = op.wounds + 1;
-        const eliminated = nextWounds >= op.maxEndurance;
+        const eliminated = nextWounds >= getEffectiveGalacticOperativeStat(op, "endurance");
         updatedOperatives[op.id] = {
           ...op,
           wounds: nextWounds,

@@ -1594,4 +1594,107 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(queryOutcome.value.projectedReasonNow, "custom_deadline");
     assert.equal(queryOutcome.value.insurgentTerritorialVp, 2);
   });
+
+  it("returns downgraded templates to the simulated pool in explainUpkeepObligations for chained replacements", () => {
+    const preview = explainUpkeepObligations({
+      role: "hegemony",
+      availableResources: 0,
+      units: [
+        {
+          unitId: "a",
+          templateId: "tpl_A",
+          role: "hegemony",
+          upkeepCost: 3,
+          unpaidUpkeepBehavior: "replace_or_remove",
+          replacementUnitId: "tpl_B",
+        },
+        {
+          unitId: "b",
+          templateId: "tpl_C",
+          role: "hegemony",
+          upkeepCost: 4,
+          unpaidUpkeepBehavior: "replace_or_remove",
+          replacementUnitId: "tpl_A",
+        },
+      ],
+      pdbs: [],
+      forcePoolCounts: { tpl_B: 1, tpl_A: 0 },
+    });
+    assert.equal(preview.kind, "exact");
+    const byId = new Map(preview.value.unpaidUnits.map((u) => [u.unitId, u]));
+    assert.equal(byId.get("a")?.outcome, "downgrade_to_veteran");
+    assert.equal(byId.get("a")?.replacementTemplateId, "tpl_B");
+    assert.equal(byId.get("b")?.outcome, "downgrade_to_veteran");
+    assert.equal(byId.get("b")?.replacementTemplateId, "tpl_A");
+
+    // Verify exact parity with authoritative applyPayUpkeep on the same chained replacement setup.
+    const base = createGalacticTestState({
+      turn: 2,
+      stage: "resource_administration",
+      setupStage: "complete",
+      hegemonyResources: 0,
+    });
+    const chainedState = {
+      ...base,
+      resourceAdminSubStage: "upkeep" as const,
+      unitTemplates: {
+        ...base.unitTemplates,
+        tpl_A: {
+          ...base.unitTemplates["heg_elite"]!,
+          id: "tpl_A",
+          upkeepCost: 3,
+          unpaidUpkeepBehavior: "replace_or_remove" as const,
+          replacementUnitId: "tpl_B",
+        },
+        tpl_B: {
+          ...base.unitTemplates["heg_vet"]!,
+          id: "tpl_B",
+          upkeepCost: 1,
+          unpaidUpkeepBehavior: "remove" as const,
+        },
+        tpl_C: {
+          ...base.unitTemplates["heg_elite"]!,
+          id: "tpl_C",
+          upkeepCost: 4,
+          unpaidUpkeepBehavior: "replace_or_remove" as const,
+          replacementUnitId: "tpl_A",
+        },
+      },
+      unitPool: { tpl_B: 1, tpl_A: 0, tpl_C: 0 },
+      units: {
+        a: {
+          id: "a",
+          templateId: "tpl_A",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        b: {
+          id: "b",
+          templateId: "tpl_C",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const applied = applyGalacticAction(chainedState, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: [],
+    }).state;
+    assert.equal(applied.units["a"]?.status, "on_map");
+    assert.equal(applied.units["a"]?.templateId, "tpl_B");
+    assert.equal(applied.units["b"]?.status, "on_map");
+    assert.equal(applied.units["b"]?.templateId, "tpl_A");
+    assert.equal(applied.unitPool["tpl_B"], 0);
+    assert.equal(applied.unitPool["tpl_A"], 0);
+    assert.equal(applied.unitPool["tpl_C"], 1);
+  });
 });

@@ -551,6 +551,7 @@ export function explainUpkeepObligations(
 
     if (behavior === "replace_or_remove" && replacementId !== undefined && poolCount > 0) {
       poolMutable.set(replacementId, poolCount - 1);
+      poolMutable.set(unit.templateId, (poolMutable.get(unit.templateId) ?? 0) + 1);
       unpaidUnits.push(
         Object.freeze({
           unitId: unit.unitId,

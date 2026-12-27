@@ -27,6 +27,7 @@ import {
   selectFixedBaselineHq,
   validateFixedBaselineHqSelection,
   validateGalacticAction,
+  validateOperativeAvailableForMission,
 } from "../../../engine/rules/galactic/index.js";
 import { createGalacticTestState } from "./test-fixture.js";
 
@@ -3831,5 +3832,172 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       chosenStat: "intelligence",
     }).state;
     assert.equal(getEffectiveGalacticOperativeStat(afterChoice.operatives["op_ins_1"]!, "intelligence"), 5);
+  });
+
+  it("rechecks operative survival when Endurance modifiers expire (RUL-18) and uses effective Endurance in atrocities", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+    });
+
+    // 1. RUL-18: temporary +2 phase Endurance expires on finishInsurgentPlayerTurn -> 4 wounds >= 4 base Endurance kills op_ins_1
+    const endBoostSecret = {
+      id: "sec_end_boost",
+      name: "Adrenal Surge",
+      secretType: "cache" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "modify_stat" as const,
+          stat: "endurance" as const,
+          delta: 2,
+          appliesTo: "owner" as const,
+          duration: "phase" as const,
+        },
+      ],
+    };
+    const boosted = executePlanetarySecretEffects(base, endBoostSecret, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+      actorOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(getEffectiveGalacticOperativeStat(boosted.operatives["op_ins_1"]!, "endurance"), 6);
+
+    const woundedWithBoost = {
+      ...boosted,
+      operatives: {
+        ...boosted.operatives,
+        op_ins_1: { ...boosted.operatives["op_ins_1"]!, wounds: 4 },
+      },
+      pendingOrbitalStrike: {
+        actorRole: "insurgent" as const,
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+      },
+    };
+    assert.equal(
+      validateOperativeAvailableForMission(woundedWithBoost, "op_ins_1", "insurgent").valid,
+      true,
+    );
+    const afterExpiry = finishInsurgentPlayerTurn(woundedWithBoost).state;
+    assert.equal(afterExpiry.operatives["op_ins_1"]?.lane, "eliminated");
+    assert.equal(afterExpiry.operatives["op_ins_1"]?.planetId, null);
+    assert.equal(afterExpiry.operatives["op_ins_1"]?.environId, null);
+    assert.equal(afterExpiry.pendingOrbitalStrike, null);
+    assert.equal(
+      validateOperativeAvailableForMission(afterExpiry, "op_ins_1", "insurgent").valid,
+      false,
+    );
+
+    // 2. Active interrogator dying on Endurance expiry clears questioningPrisonerId and pendingQuestioningResolution
+    const hegBoosted = executePlanetarySecretEffects(
+      {
+        ...base,
+        operatives: {
+          ...base.operatives,
+          op_heg_1: {
+            ...base.operatives["op_heg_1"]!,
+            wounds: 4,
+            questioningPrisonerId: "op_ins_prisoner",
+          },
+        },
+        pendingQuestioningResolution: {
+          interrogatorId: "op_heg_1",
+          prisonerId: "op_ins_prisoner",
+        },
+      },
+      endBoostSecret,
+      {
+        planetId: "p_01",
+        environId: "env_p_01",
+        actorRole: "hegemony",
+        actorOperativeId: "op_heg_1",
+      },
+    ).state;
+    assert.equal(hegBoosted.operatives["op_heg_1"]?.lane, "mission_stack");
+    const afterHegExpiry = finishInsurgentPlayerTurn(hegBoosted).state;
+    assert.equal(afterHegExpiry.operatives["op_heg_1"]?.lane, "eliminated");
+    assert.equal(afterHegExpiry.operatives["op_heg_1"]?.questioningPrisonerId, null);
+    assert.equal(afterHegExpiry.pendingQuestioningResolution, null);
+
+    // 3. Negative Endurance modifier killing an operative immediately
+    const endPenaltySecret = {
+      ...endBoostSecret,
+      id: "sec_end_penalty",
+      effects: [
+        {
+          kind: "modify_stat" as const,
+          stat: "endurance" as const,
+          delta: -2,
+          appliesTo: "owner" as const,
+          duration: "passive" as const,
+        },
+      ],
+    };
+    const afterPenalty = executePlanetarySecretEffects(
+      {
+        ...base,
+        operatives: {
+          ...base.operatives,
+          op_ins_1: { ...base.operatives["op_ins_1"]!, wounds: 2 },
+        },
+      },
+      endPenaltySecret,
+      {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+        actorOperativeId: "op_ins_1",
+      },
+    ).state;
+    assert.equal(afterPenalty.operatives["op_ins_1"]?.lane, "eliminated");
+
+    // 4. devastate_environ compares wounds against effective Endurance (3 wounds + 1 devastation = 4 < 6 -> survives)
+    const atrocityState = {
+      ...boosted,
+      stage: "pt2_hegemony" as const,
+      activeRole: "hegemony" as const,
+      operatives: {
+        ...boosted.operatives,
+        op_ins_1: { ...boosted.operatives["op_ins_1"]!, wounds: 3 },
+      },
+      atrocityOpportunity: {
+        active: true,
+        triggerRole: "hegemony" as const,
+        planetId: "p_05",
+        environId: "env_p_05",
+        usedThisOpportunity: false,
+      },
+      units: {
+        u_elite: {
+          id: "u_elite",
+          templateId: "heg_elite",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const afterDevastate = applyGalacticAction(atrocityState, {
+      kind: "galactic.declareAtrocity",
+      actorRole: "hegemony",
+      unitId: "u_elite",
+      atrocityKind: "devastate_environ",
+      planetId: "p_05",
+      environId: "env_p_05",
+    }).state;
+    assert.equal(afterDevastate.operatives["op_ins_1"]?.wounds, 4);
+    assert.equal(afterDevastate.operatives["op_ins_1"]?.lane, "mission_stack");
+    assert.equal(afterDevastate.operatives["op_ins_1"]?.environId, "env_p_05");
   });
 });

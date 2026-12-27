@@ -401,6 +401,7 @@ export function expireGalacticOperativeStatModifiers(
   const expirePhase = options?.expirePhase === true;
   const expiredSourceIds = options?.expiredSourceIds;
   let changed = false;
+  let eliminatedAny = false;
   const updatedOperatives: Record<OperativeId, GalacticOperativeState> = {};
 
   for (const [oid, op] of Object.entries(state.operatives)) {
@@ -432,18 +433,60 @@ export function expireGalacticOperativeStatModifiers(
     });
     if (kept.length !== mods.length) {
       changed = true;
+      let nextOp: GalacticOperativeState;
       if (kept.length === 0) {
         const { activeStatModifiers: _removed, ...rest } = op;
-        updatedOperatives[oid] = rest;
+        nextOp = rest;
       } else {
-        updatedOperatives[oid] = { ...op, activeStatModifiers: kept };
+        nextOp = { ...op, activeStatModifiers: kept };
+      }
+      // RUL-18: re-check survival when temporary Endurance modifiers expire.
+      if (
+        nextOp.lane !== "eliminated" &&
+        nextOp.lane !== "reserve" &&
+        nextOp.wounds >= getEffectiveGalacticOperativeStat(nextOp, "endurance")
+      ) {
+        eliminatedAny = true;
+        updatedOperatives[oid] = {
+          ...nextOp,
+          lane: "eliminated",
+          planetId: null,
+          environId: null,
+        };
+      } else {
+        updatedOperatives[oid] = nextOp;
       }
     } else {
       updatedOperatives[oid] = op;
     }
   }
 
-  return changed ? { ...state, operatives: updatedOperatives } : state;
+  if (!changed) {
+    return state;
+  }
+  if (!eliminatedAny) {
+    return { ...state, operatives: updatedOperatives };
+  }
+  const cleanedOps = clearDanglingQuestioningReferences(updatedOperatives);
+  const isEliminated = (oid: OperativeId): boolean =>
+    !Object.hasOwn(cleanedOps, oid) || cleanedOps[oid]!.lane === "eliminated";
+  return {
+    ...state,
+    operatives: cleanedOps,
+    pendingQuestioningResolution: syncPendingQuestioningResolution(state, cleanedOps),
+    pendingOrbitalStrike:
+      state.pendingOrbitalStrike !== null && isEliminated(state.pendingOrbitalStrike.operativeId)
+        ? null
+        : state.pendingOrbitalStrike,
+    pendingResourceTheft:
+      state.pendingResourceTheft !== null && isEliminated(state.pendingResourceTheft.operativeId)
+        ? null
+        : state.pendingResourceTheft,
+    pendingSpecialQuest:
+      state.pendingSpecialQuest !== null && isEliminated(state.pendingSpecialQuest.operativeId)
+        ? null
+        : state.pendingSpecialQuest,
+  };
 }
 
 function getScopedEnvirons(
@@ -2730,6 +2773,7 @@ function applySingleGalacticEffect(
 
       const updatedOps = { ...state.operatives };
       let changed = false;
+      let eliminatedAny = false;
       for (const oid of targetIds) {
         const op = state.operatives[oid]!;
         if (
@@ -2766,13 +2810,60 @@ function applySingleGalacticEffect(
             ? { includeBoostableTraits: effect.includeBoostableTraits }
             : {}),
         });
-        updatedOps[oid] = {
+        const nextOp: GalacticOperativeState = {
           ...op,
           activeStatModifiers: [...existing, modifier],
         };
+        if (
+          resolvedStat === "endurance" &&
+          nextOp.lane !== "eliminated" &&
+          nextOp.lane !== "reserve" &&
+          nextOp.wounds >= getEffectiveGalacticOperativeStat(nextOp, "endurance")
+        ) {
+          eliminatedAny = true;
+          updatedOps[oid] = {
+            ...nextOp,
+            lane: "eliminated",
+            planetId: null,
+            environId: null,
+          };
+        } else {
+          updatedOps[oid] = nextOp;
+        }
         changed = true;
       }
-      return { ok: true, state: changed ? { ...state, operatives: updatedOps } : state };
+      if (!changed) {
+        return { ok: true, state };
+      }
+      if (!eliminatedAny) {
+        return { ok: true, state: { ...state, operatives: updatedOps } };
+      }
+      const cleanedOps = clearDanglingQuestioningReferences(updatedOps);
+      const isEliminated = (oid: OperativeId): boolean =>
+        !Object.hasOwn(cleanedOps, oid) || cleanedOps[oid]!.lane === "eliminated";
+      return {
+        ok: true,
+        state: {
+          ...state,
+          operatives: cleanedOps,
+          pendingQuestioningResolution: syncPendingQuestioningResolution(state, cleanedOps),
+          pendingOrbitalStrike:
+            state.pendingOrbitalStrike !== null &&
+            isEliminated(state.pendingOrbitalStrike.operativeId)
+              ? null
+              : state.pendingOrbitalStrike,
+          pendingResourceTheft:
+            state.pendingResourceTheft !== null &&
+            isEliminated(state.pendingResourceTheft.operativeId)
+              ? null
+              : state.pendingResourceTheft,
+          pendingSpecialQuest:
+            state.pendingSpecialQuest !== null &&
+            isEliminated(state.pendingSpecialQuest.operativeId)
+              ? null
+              : state.pendingSpecialQuest,
+        },
+      };
     }
 
     default:
