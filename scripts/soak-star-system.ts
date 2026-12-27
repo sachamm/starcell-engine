@@ -426,8 +426,9 @@ async function runSeededLiveCoverageFixtures(
         if (driveRes.ok) {
           const finalSnap = host.getStateSnapshot();
           const evts = finalSnap.events ?? [];
-          const hasCombatRound = evts.some((e) => e.kind === "opcombat.round_resolved");
-          const hasMultiRound = evts.filter((e) => e.kind === "opcombat.round_resolved").length >= 2;
+          const roundCount = evts.filter((e) => e.kind === "opcombat.round_resolved").length;
+          const hasCombatRound = roundCount >= 1;
+          const hasMultiRound = roundCount >= 2;
           const hasNonCombatEffect =
             evts.some((e) => e.kind === "transport.damaged" || e.kind === "creature.non_combat_encounter") ||
             finalSnap.board?.transports["tr_ins_explorer"]?.damaged === true;
@@ -436,7 +437,9 @@ async function runSeededLiveCoverageFixtures(
           if (creature.growth !== undefined && hasMultiRound) creatureBehaviorsExercised.add("growth");
           if (creature.selfWoundColumn !== undefined && hasCombatRound) creatureBehaviorsExercised.add("selfWoundColumn");
           if (creature.attackWhen !== undefined && hasCombatRound) creatureBehaviorsExercised.add("attackWhen");
-          if (creature.maxRounds !== undefined && hasCombatRound) creatureBehaviorsExercised.add("maxRounds");
+          if (creature.maxRounds !== undefined && roundCount >= creature.maxRounds) {
+            creatureBehaviorsExercised.add("maxRounds");
+          }
           if (creature.combatMode === "non_combat" && hasNonCombatEffect) creatureBehaviorsExercised.add("non_combat");
           if (creature.oncePerGame === true && hasOncePerGame) creatureBehaviorsExercised.add("oncePerGame");
         }
@@ -528,7 +531,7 @@ async function runSeededLiveCoverageFixtures(
             verified =
               Number(mods["combatBonus"] ?? 0) > 0 ||
               Number(mods["woundReductionBeforeFirefight"] ?? 0) > 0 ||
-              mods["residentsScaleNumerator"] !== null ||
+              typeof mods["residentsScaleNumerator"] === "number" ||
               mode.effects.some((e) => e.kind === "absorb_wounds");
             if (mode.effects.some((e) => e.kind === "absorb_wounds")) {
               const effRes = executeEffects(mode.effects, ownedState, {
@@ -1328,8 +1331,7 @@ export async function runLiveSoak(
     seedPrefix: options.seed,
     decisionKindsCovered: seenDecisionKinds.size,
     decisionKindsTotal: ALL_DECISION_KINDS.length,
-    fullGameDecisionKinds: [],
-    syntheticDecisionKinds: [...seenDecisionKinds].sort(),
+    fullGameDecisionKinds: [...seenDecisionKinds].sort(),
     eventsCovered: [...eventsCovered].sort(),
     abortProfilesCovered: [...abortProfilesCovered].sort(),
     possessionModesCovered: [...possessionModesCovered].sort(),
