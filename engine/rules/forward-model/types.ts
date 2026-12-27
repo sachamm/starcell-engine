@@ -12,6 +12,7 @@ import type { ActionPayload } from "../../core/actions.js";
 import type { VictoryScheduleDef } from "../../core/campaign.js";
 import type { PublicCatalog } from "../../core/catalog.js";
 import type { HqMode, RulesetConfig, RulesTier } from "../../core/config.js";
+import type { DecisionKind } from "../../core/decisions.js";
 import type { EnvironId, OperativeId, PlanetId, Role, UnitId, UnitTemplateId } from "../../core/ids.js";
 import type {
   ObservedHqImmutableFactV2,
@@ -141,6 +142,10 @@ export interface RulesState {
   readonly deck: RulesDeckState | null;
   readonly waitingOn: readonly { readonly role: Role; readonly waiting: true }[];
   readonly hasActiveDecision: boolean;
+  /** Role that owns `activeDecisionKind`/`activeDecisionOrdinal` (never projected to opponent). */
+  readonly activeDecisionOwnerRole?: Role;
+  readonly activeDecisionKind?: DecisionKind | null;
+  readonly activeDecisionOrdinal?: number | null;
   readonly hq: RulesHqState;
   readonly economy: RulesEconomyState;
   readonly galactic: RulesGalacticState | null;

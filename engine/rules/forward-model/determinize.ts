@@ -278,6 +278,17 @@ export function determinize(
     deck,
     waitingOn: obs.waitingOn.map((w) => ({ role: w.role, waiting: true as const })),
     hasActiveDecision: obs.hasActiveDecision,
+    ...(obs.activeDecisionKind !== undefined || obs.activeDecisionOrdinal !== undefined
+      ? {
+          activeDecisionOwnerRole: obs.viewerRole,
+          ...(obs.activeDecisionKind !== undefined
+            ? { activeDecisionKind: obs.activeDecisionKind }
+            : {}),
+          ...(obs.activeDecisionOrdinal !== undefined
+            ? { activeDecisionOrdinal: obs.activeDecisionOrdinal }
+            : {}),
+        }
+      : {}),
     hq,
     economy: {
       resourcesByRole: {
@@ -580,6 +591,16 @@ export function projectSimStateForSide(
         : null,
     waitingOn: state.waitingOn.map((w) => ({ role: w.role, waiting: true as const })),
     hasActiveDecision: state.hasActiveDecision,
+    ...(state.activeDecisionOwnerRole === viewerRole
+      ? {
+          ...(state.activeDecisionKind !== undefined
+            ? { activeDecisionKind: state.activeDecisionKind }
+            : {}),
+          ...(state.activeDecisionOrdinal !== undefined
+            ? { activeDecisionOrdinal: state.activeDecisionOrdinal }
+            : {}),
+        }
+      : {}),
     hq,
     terminalOutcome: state.terminalOutcome ? deepCloneJson(state.terminalOutcome) : null,
   };

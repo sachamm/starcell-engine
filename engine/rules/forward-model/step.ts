@@ -14,8 +14,9 @@
  */
 
 import type { ActionPayload } from "../../core/actions.js";
-import type { EnvironId, PlanetId, Role, UnitId } from "../../core/ids.js";
+import type { EnvironId, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
+import { classifyMilitaryPresence, lookupPlanetControlCell } from "../../core/planet-control.js";
 import { buildMilitaryCombatProfile, lookupMilitaryCrtCell } from "../tables/military-crt.js";
 import { makeBernoulliNode, makeDieRollNode } from "./chance.js";
 import type {
@@ -591,6 +592,157 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
   };
 }
 
+function normalizePlanetControlState(raw: string): PlanetControlState {
+  if (raw === "hegemony_controlled" || raw === "hegemony_state") return "hegemony_controlled";
+  if (raw === "rebellion" || raw === "in_rebellion") return "rebellion";
+  if (raw === "insurgent_controlled" || raw === "insurgent_state") return "insurgent_controlled";
+  return "rebellion_stopped";
+}
+
+function normalizePdbStatus(raw: string): PdbStatus {
+  return raw === "down" ? "down" : "up";
+}
+
+/**
+ * Recomputes `actualController` (plus Note 3 instant conversion and optional Note 1
+ * interphase conversion) on `planetIds` via the authoritative Planet Control Matrix.
+ * Pure copy-on-write: returns `state.planets` untouched if no planet changed.
+ */
+function recomputePlanetsControl(
+  planets: RulesState["planets"],
+  environs: RulesState["environs"],
+  units: RulesState["units"],
+  planetIds: readonly PlanetId[],
+  applyInterphaseNote1 = false,
+): RulesState["planets"] {
+  let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
+  const seen = new Set<PlanetId>();
+
+  for (const pid of planetIds) {
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    const planet = planets[pid];
+    if (planet === undefined || planet.controlState === "destroyed") continue;
+
+    let hasHeg = false;
+    let hasIns = false;
+    for (const eid of planet.environIds) {
+      const env = environs[eid];
+      if (env === undefined) continue;
+      for (const uid of env.unitIds) {
+        const u = units[uid];
+        if (u === undefined) continue;
+        if (u.role === "hegemony") hasHeg = true;
+        else hasIns = true;
+        if (hasHeg && hasIns) break;
+      }
+      if (hasHeg && hasIns) break;
+    }
+
+    const normState = normalizePlanetControlState(planet.controlState);
+    const normPdb = normalizePdbStatus(planet.pdbStatus);
+    const presence = classifyMilitaryPresence(hasHeg, hasIns);
+    const cell = lookupPlanetControlCell(normState, normPdb, presence);
+
+    let nextControlState = planet.controlState;
+    let nextActualController: string = cell.actualController;
+
+    if (cell.note3InstantHegemonyControl) {
+      nextControlState = "hegemony_controlled";
+      nextActualController = "hegemony";
+    } else if (applyInterphaseNote1 && cell.note1InterphaseToInsurgent) {
+      nextControlState = "insurgent_controlled";
+      nextActualController = "insurgent";
+    }
+
+    if (
+      nextControlState !== planet.controlState ||
+      nextActualController !== planet.actualController
+    ) {
+      if (nextPlanets === null) {
+        nextPlanets = { ...planets };
+      }
+      nextPlanets[pid] = {
+        ...planet,
+        controlState: nextControlState,
+        actualController: nextActualController,
+      };
+    }
+  }
+
+  return nextPlanets ?? planets;
+}
+
+/**
+ * Natural healing before advancing past `turn_end_heal` (T1) or `active_healing` (T2/T3):
+ * clears `wounds = 0` for eligible `role` operatives with `actedThisTurn === false`.
+ */
+function applyForwardModelNaturalHealing(
+  environs: RulesState["environs"],
+  role: Role,
+): RulesState["environs"] {
+  let nextEnvirons: Record<EnvironId, RulesEnvironState> | null = null;
+  for (const [eid, env] of Object.entries(environs)) {
+    let envChanged = false;
+    const nextOps = env.operatives.map((op) => {
+      if (
+        op.role === role &&
+        op.wounds > 0 &&
+        !op.actedThisTurn &&
+        (op.lane === "mission_stack" || op.lane === "military_stack" || op.lane === "prisoner")
+      ) {
+        envChanged = true;
+        return { ...op, wounds: 0 };
+      }
+      return op;
+    });
+    if (envChanged) {
+      if (nextEnvirons === null) {
+        nextEnvirons = { ...environs };
+      }
+      nextEnvirons[eid] = { ...env, operatives: nextOps };
+    }
+  }
+  return nextEnvirons ?? environs;
+}
+
+/**
+ * Resets `actedThisTurn = false` for all operatives of `role` when their player turn ends.
+ */
+function resetOperativesActedThisTurn(
+  environs: RulesState["environs"],
+  role: Role,
+): RulesState["environs"] {
+  let nextEnvirons: Record<EnvironId, RulesEnvironState> | null = null;
+  for (const [eid, env] of Object.entries(environs)) {
+    let envChanged = false;
+    const nextOps = env.operatives.map((op) => {
+      if (op.role === role && op.actedThisTurn) {
+        envChanged = true;
+        return { ...op, actedThisTurn: false };
+      }
+      return op;
+    });
+    if (envChanged) {
+      if (nextEnvirons === null) {
+        nextEnvirons = { ...environs };
+      }
+      nextEnvirons[eid] = { ...env, operatives: nextOps };
+    }
+  }
+  return nextEnvirons ?? environs;
+}
+
+function clearDecisionMetadata(state: RulesState): Partial<RulesState> {
+  if (state.activeDecisionOwnerRole === undefined) {
+    return {};
+  }
+  return {
+    activeDecisionKind: null,
+    activeDecisionOrdinal: null,
+  };
+}
+
 /**
  * Whole-unit casualty fulfillment: selects whole units maximizing fulfilled strength
  * WITHOUT exceeding `lossPoints` (0-1 knapsack for small stacks, fast greedy fallback).
@@ -671,18 +823,29 @@ export function step<S extends RulesState>(
       const nextDstUnitIds = [...dstEnv.unitIds, unitId];
       const nextUnit: RulesUnitState = { ...unit, environId: toEnvironId };
 
+      const nextUnits: RulesState["units"] = {
+        ...state.units,
+        [unitId]: nextUnit,
+      };
+      const nextEnvirons: RulesState["environs"] = {
+        ...state.environs,
+        [srcEnv.id]: { ...srcEnv, unitIds: nextSrcUnitIds },
+        [dstEnv.id]: { ...dstEnv, unitIds: nextDstUnitIds },
+      };
+      const nextPlanets = recomputePlanetsControl(
+        state.planets,
+        nextEnvirons,
+        nextUnits,
+        [srcEnv.planetId, dstEnv.planetId],
+      );
+
       const nextState = {
         ...state,
+        ...clearDecisionMetadata(state),
         obsSeq: state.obsSeq + 1,
-        units: {
-          ...state.units,
-          [unitId]: nextUnit,
-        },
-        environs: {
-          ...state.environs,
-          [srcEnv.id]: { ...srcEnv, unitIds: nextSrcUnitIds },
-          [dstEnv.id]: { ...dstEnv, unitIds: nextDstUnitIds },
-        },
+        planets: nextPlanets,
+        units: nextUnits,
+        environs: nextEnvirons,
       } as S;
 
       events.push({
@@ -782,14 +945,22 @@ export function step<S extends RulesState>(
         unitIds: removedIds.size > 0 ? env.unitIds.filter((id) => !removedIds.has(id)) : env.unitIds,
       };
 
+      const nextEnvirons: RulesState["environs"] = {
+        ...state.environs,
+        [environId]: nextEnv,
+      };
+      const nextPlanets =
+        removedIds.size > 0
+          ? recomputePlanetsControl(state.planets, nextEnvirons, nextUnits, [env.planetId])
+          : state.planets;
+
       const nextState = {
         ...state,
+        ...clearDecisionMetadata(state),
         obsSeq: state.obsSeq + 1,
+        planets: nextPlanets,
         units: nextUnits,
-        environs: {
-          ...state.environs,
-          [environId]: nextEnv,
-        },
+        environs: nextEnvirons,
       } as S;
 
       events.push({
@@ -819,28 +990,152 @@ export function step<S extends RulesState>(
       const roll = chance.resolve(makeDieRollNode(`search_${environId}`, 6));
       const found = roll >= 5;
 
-      if (
-        action.type === "hq.sweep" &&
-        found &&
-        state.hq.mode === "relocatable_extension" &&
-        state.hq.locationEnvironId === environId
-      ) {
-        const nextFacts = appendHqConfirmedFact(state, environId, state.hq.locationPlanetId);
+      if (action.type === "hq.sweep") {
+        if (
+          found &&
+          state.hq.mode === "relocatable_extension" &&
+          state.hq.locationEnvironId === environId
+        ) {
+          const nextFacts = appendHqConfirmedFact(state, environId, state.hq.locationPlanetId);
+          const nextState = {
+            ...state,
+            ...clearDecisionMetadata(state),
+            obsSeq: state.obsSeq + 1,
+            hq: {
+              ...state.hq,
+              hqRevealed: true,
+              immutableFacts: nextFacts,
+            },
+          } as S;
+          events.push({ kind: "hq.swept", data: { environId, roll, found: true } });
+          return { state: nextState, events, terminal: false, outcome: null };
+        }
         const nextState = {
           ...state,
+          ...clearDecisionMetadata(state),
           obsSeq: state.obsSeq + 1,
-          hq: {
-            ...state.hq,
-            hqRevealed: true,
-            immutableFacts: nextFacts,
-          },
         } as S;
-        events.push({ kind: "hq.swept", data: { environId, roll, found: true } });
+        events.push({ kind: "search.resolved", data: { environId, roll, found } });
         return { state: nextState, events, terminal: false, outcome: null };
       }
 
-      const nextState = { ...state, obsSeq: state.obsSeq + 1 } as S;
-      events.push({ kind: "search.resolved", data: { environId, roll, found } });
+      // Ordinary search (`search.declare`): apply searcher visibility costs and resolve
+      // operative-combat consequences on success (wound / capture / elimination).
+      const env = state.environs[environId];
+      if (env === undefined) {
+        const nextState = {
+          ...state,
+          ...clearDecisionMetadata(state),
+          obsSeq: state.obsSeq + 1,
+        } as S;
+        events.push({ kind: "search.resolved", data: { environId, roll, found } });
+        return { state: nextState, events, terminal: false, outcome: null };
+      }
+
+      const opposingRole: Role = state.activeTurnRole === "insurgent" ? "hegemony" : "insurgent";
+      const explicitSearcherRole = data["searchingRole"] as Role | undefined;
+      const hasDetectedOfActive = env.operatives.some(
+        (o) => o.role === state.activeTurnRole && o.detected && o.lane === "mission_stack",
+      );
+      const searchingRole: Role =
+        explicitSearcherRole ?? (hasDetectedOfActive ? opposingRole : state.activeTurnRole);
+      const searchType = (data["searchType"] as string | undefined) ?? "operative";
+
+      let nextUnits = state.units;
+      let nextOps = env.operatives;
+      let nextEliminated = state.eliminatedOperativesByRole;
+      let combatOutcome: string | null = null;
+
+      // Apply searcher visibility costs
+      if (searchType === "military") {
+        let unitsChanged = false;
+        const unitCopy: Record<UnitId, RulesUnitState> = { ...state.units };
+        for (const uid of env.unitIds) {
+          const u = unitCopy[uid];
+          if (u !== undefined && u.role === searchingRole && !u.revealed) {
+            unitCopy[uid] = { ...u, revealed: true };
+            unitsChanged = true;
+          }
+        }
+        if (unitsChanged) nextUnits = unitCopy;
+      } else {
+        let opsChanged = false;
+        const detectedOps = nextOps.map((op) => {
+          if (
+            op.role === searchingRole &&
+            !op.detected &&
+            (op.lane === "mission_stack" || op.lane === "military_stack")
+          ) {
+            opsChanged = true;
+            return { ...op, detected: true };
+          }
+          return op;
+        });
+        if (opsChanged) nextOps = detectedOps;
+      }
+
+      // On successful search, resolve operative combat against first eligible detected enemy op
+      if (found) {
+        const targetIdx = nextOps.findIndex(
+          (op) => op.role !== searchingRole && op.detected && op.lane === "mission_stack",
+        );
+        if (targetIdx >= 0) {
+          const target = nextOps[targetIdx]!;
+          const combatRoll = chance.resolve(makeDieRollNode(`opcombat_${environId}`, 6));
+          if (combatRoll === 6) {
+            // Eliminated
+            nextOps = nextOps.filter((_, i) => i !== targetIdx);
+            const curElim = nextEliminated ?? { insurgent: 0, hegemony: 0 };
+            nextEliminated = {
+              ...curElim,
+              [target.role]: curElim[target.role] + 1,
+            };
+            combatOutcome = "eliminated";
+          } else if (combatRoll === 5) {
+            // Captured
+            nextOps = nextOps.map((op, i) =>
+              i === targetIdx ? { ...op, lane: "prisoner" as const } : op,
+            );
+            combatOutcome = "captured";
+          } else {
+            // Wounded (1 wound on 1-2, 2 wounds on 3-4; >= 3 total wounds eliminates)
+            const addedWounds = combatRoll <= 2 ? 1 : 2;
+            const totalWounds = target.wounds + addedWounds;
+            if (totalWounds >= 3) {
+              nextOps = nextOps.filter((_, i) => i !== targetIdx);
+              const curElim = nextEliminated ?? { insurgent: 0, hegemony: 0 };
+              nextEliminated = {
+                ...curElim,
+                [target.role]: curElim[target.role] + 1,
+              };
+              combatOutcome = "eliminated";
+            } else {
+              nextOps = nextOps.map((op, i) =>
+                i === targetIdx ? { ...op, wounds: totalWounds } : op,
+              );
+              combatOutcome = "wounded";
+            }
+          }
+        }
+      }
+
+      const nextEnvirons =
+        nextOps !== env.operatives
+          ? { ...state.environs, [environId]: { ...env, operatives: nextOps } }
+          : state.environs;
+
+      const nextState = {
+        ...state,
+        ...clearDecisionMetadata(state),
+        obsSeq: state.obsSeq + 1,
+        units: nextUnits,
+        environs: nextEnvirons,
+        ...(nextEliminated !== undefined ? { eliminatedOperativesByRole: nextEliminated } : {}),
+      } as S;
+      events.push({
+        kind: "search.resolved",
+        data: { environId, roll, found, ...(combatOutcome !== null ? { combatOutcome } : {}) },
+      });
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
@@ -926,6 +1221,13 @@ export function step<S extends RulesState>(
     default: {
       const next = nextPhaseForTier(state);
       let nextHq = state.hq;
+      let nextEnvirons = state.environs;
+      let nextPlanets = state.planets;
+
+      // 0. Natural healing before advancing past `turn_end_heal` (T1) or `active_healing` (T2/T3)
+      if (state.phase === "turn_end_heal" || state.phase === "active_healing") {
+        nextEnvirons = applyForwardModelNaturalHealing(nextEnvirons, state.activeTurnRole);
+      }
 
       // 1. Relocation destination recheck & completion strictly BEFORE victory evaluation
       if (
@@ -934,7 +1236,7 @@ export function step<S extends RulesState>(
         state.hq.inTransitDestinationEnvironId !== null
       ) {
         const dstEnvId = state.hq.inTransitDestinationEnvironId;
-        const dstEnv = state.environs[dstEnvId];
+        const dstEnv = nextEnvirons[dstEnvId];
         const destinationOccupiedByHegemony =
           dstEnv === undefined ||
           dstEnv.unitIds.some((uid) => state.units[uid]?.role === "hegemony");
@@ -969,23 +1271,49 @@ export function step<S extends RulesState>(
         }
       }
 
-      // 2. End-of-Player-Turn cooldown decrement (strictly AFTER checkpoint completion)
-      if (next.playerTurnEnded && nextHq.cooldownRemainingPlayerTurns > 0) {
-        nextHq = {
-          ...nextHq,
-          cooldownRemainingPlayerTurns: Math.max(0, nextHq.cooldownRemainingPlayerTurns - 1),
-        };
+      // 1b. Control checkpoint Note 1 interphase conversion (end of Hegemony player turn)
+      if (
+        next.runCheckpoint ||
+        (state.tier === "star_system" && state.phase === "interphase" && state.activeTurnRole === "hegemony")
+      ) {
+        nextPlanets = recomputePlanetsControl(
+          nextPlanets,
+          nextEnvirons,
+          state.units,
+          state.planetOrder,
+          true,
+        );
       }
 
-      // 3. Terminal evaluation using real victorySchedule
+      // 2. End-of-Player-Turn cooldown decrement & operative actedThisTurn reset
+      if (next.playerTurnEnded) {
+        nextEnvirons = resetOperativesActedThisTurn(nextEnvirons, state.activeTurnRole);
+        if (nextHq.cooldownRemainingPlayerTurns > 0) {
+          nextHq = {
+            ...nextHq,
+            cooldownRemainingPlayerTurns: Math.max(0, nextHq.cooldownRemainingPlayerTurns - 1),
+          };
+        }
+      }
+
+      // 3. Terminal evaluation using real victorySchedule (after Note 1 control updates)
       if (next.terminal) {
-        const outcome = evaluateForwardModelVictory(state, "turn_limit_vp");
+        const evalState: RulesState = {
+          ...state,
+          planets: nextPlanets,
+          environs: nextEnvirons,
+          hq: nextHq,
+        };
+        const outcome = evaluateForwardModelVictory(evalState, "turn_limit_vp");
         const nextState = {
           ...state,
+          ...clearDecisionMetadata(state),
           obsSeq: state.obsSeq + 1,
           turn: next.turn,
           phase: "game_over",
           activeTurnRole: next.activeTurnRole,
+          planets: nextPlanets,
+          environs: nextEnvirons,
           galactic: next.galactic,
           hq: nextHq,
           waitingOn: [],
@@ -998,10 +1326,13 @@ export function step<S extends RulesState>(
 
       const nextState = {
         ...state,
+        ...clearDecisionMetadata(state),
         obsSeq: state.obsSeq + 1,
         turn: next.turn,
         phase: next.phase,
         activeTurnRole: next.activeTurnRole,
+        planets: nextPlanets,
+        environs: nextEnvirons,
         galactic: next.galactic,
         hq: nextHq,
       } as S;

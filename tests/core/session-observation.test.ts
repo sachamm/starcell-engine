@@ -7,6 +7,7 @@ import {
   foldObservations,
   FORBIDDEN_V2_OBSERVATION_KEYS,
   LocalGameHost,
+  sha256Hex,
   toObservedStateV2,
   verifyReplay,
 } from "../../engine/core/index.js";
@@ -493,5 +494,41 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.equal((await freshIns.getSnapshot()).obsSeq, beforeInsSnap.obsSeq);
     assert.equal((await freshHeg.getActiveDecision())?.promptOrdinal, beforeHegReq?.promptOrdinal);
     assert.equal((await freshIns.getActiveDecision())?.promptOrdinal, beforeInsReq?.promptOrdinal);
+  });
+
+  it("5068396446: atomically rejects a checksum-valid save with malformed v2SessionState without mutating live host state", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+
+    // Export a valid save from a conceded host (phase = "game_over") and corrupt v2SessionState to {}
+    const source = createStarSystemSession(campaign, scenarioId, "atomic-v2-import-seed");
+    await source.host.createPlayerSession("insurgent").concede();
+    const validBlob = source.host.exportSave();
+    const parsed = JSON.parse(validBlob.encoded) as Record<string, unknown>;
+    parsed["v2SessionState"] = {};
+    const corruptedEncoded = JSON.stringify(parsed);
+    const checksumValidMalformedBlob = {
+      formatVersion: 1 as const,
+      encoded: corruptedEncoded,
+      checksum: sha256Hex(corruptedEncoded),
+    };
+
+    // Active live target host (NOT conceded)
+    const target = createStarSystemSession(campaign, scenarioId, "atomic-v2-import-seed");
+    const beforePhase = target.host.getStateSnapshot().phase;
+    const beforeObsIns = target.host.getObservedStateV2("insurgent");
+    const beforeObsHeg = target.host.getObservedStateV2("hegemony");
+    assert.notEqual(beforePhase, "game_over");
+
+    assert.throws(() => target.host.importSave(checksumValidMalformedBlob));
+
+    // Live host state and V2 projections MUST remain 100% unchanged!
+    assert.equal(target.host.getStateSnapshot().phase, beforePhase);
+    assert.deepEqual(target.host.getObservedStateV2("insurgent"), beforeObsIns);
+    assert.deepEqual(target.host.getObservedStateV2("hegemony"), beforeObsHeg);
   });
 });

@@ -68,6 +68,7 @@ import {
   ReplayValidationError,
   serializeSaveBlob,
   type AuthoritativeSaveSnapshot,
+  type PersistedV2SessionState,
   type ProjectedRoleHistorySnapshot,
   type ReplayHostDriver,
   type SaveValidationExpectations,
@@ -1359,6 +1360,12 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       [candidateState.revision]: snapshot.stateHash,
     };
 
+    // Stage optional V2 session continuation BEFORE mutating ANY live host field (5068396446).
+    const stagedV2 =
+      snapshot.v2SessionState !== undefined
+        ? this.#stageV2SessionState(snapshot.v2SessionState)
+        : null;
+
     // Stage BOTH role projections and canonical signatures before mutating ANY live host field!
     for (const role of CANONICAL_ROLE_ORDER) {
       const stagedObs = this.#projectFor(
@@ -1385,41 +1392,178 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#stateHashesByRevision = candidateHashes;
     this.#resetAndRestoreProjectedHistory(candidateState, snapshot.projectedHistory);
 
-    if (snapshot.v2SessionState !== undefined) {
-      const v2 = snapshot.v2SessionState;
-      this.#v2EventsByRole = {
-        insurgent: deepCloneJson([...v2.eventsByRole.insurgent]),
-        hegemony: deepCloneJson([...v2.eventsByRole.hegemony]),
-      };
-      this.#v2LatestSnapshotByRole = {
-        insurgent: deepCloneJson(v2.latestSnapshotByRole.insurgent),
-        hegemony: deepCloneJson(v2.latestSnapshotByRole.hegemony),
-      };
-      this.#v2HandleTables.insurgent = EphemeralHandleTable.restore(v2.handleTablesByRole.insurgent);
-      this.#v2HandleTables.hegemony = EphemeralHandleTable.restore(v2.handleTablesByRole.hegemony);
-      this.#v2PromptOrdinalsByRole = {
-        insurgent: v2.promptOrdinalsByRole.insurgent,
-        hegemony: v2.promptOrdinalsByRole.hegemony,
-      };
-      this.#v2ActiveDecisionTokensByRole = {
-        insurgent:
-          v2.activeDecisionTokensByRole.insurgent !== null
-            ? { ...v2.activeDecisionTokensByRole.insurgent }
-            : null,
-        hegemony:
-          v2.activeDecisionTokensByRole.hegemony !== null
-            ? { ...v2.activeDecisionTokensByRole.hegemony }
-            : null,
-      };
-      this.#v2TokenCounter = v2.tokenCounter;
-      this.#concessionOutcome =
-        v2.concessionOutcome !== null ? deepCloneJson(v2.concessionOutcome) : null;
+    if (stagedV2 !== null) {
+      this.#v2EventsByRole = stagedV2.eventsByRole;
+      this.#v2LatestSnapshotByRole = stagedV2.latestSnapshotByRole;
+      this.#v2HandleTables.insurgent = stagedV2.handleTablesByRole.insurgent;
+      this.#v2HandleTables.hegemony = stagedV2.handleTablesByRole.hegemony;
+      this.#v2PromptOrdinalsByRole = stagedV2.promptOrdinalsByRole;
+      this.#v2ActiveDecisionTokensByRole = stagedV2.activeDecisionTokensByRole;
+      this.#v2TokenCounter = stagedV2.tokenCounter;
+      this.#concessionOutcome = stagedV2.concessionOutcome;
       this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
     } else {
       this.#concessionOutcome = null;
       this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
       this.#syncV2Streams(CANONICAL_ROLE_ORDER);
     }
+  }
+
+  #stageV2SessionState(raw: PersistedV2SessionState): {
+    readonly eventsByRole: Record<Role, ObservationEvent[]>;
+    readonly latestSnapshotByRole: Record<Role, ObservedStateV2>;
+    readonly handleTablesByRole: Record<Role, EphemeralHandleTable>;
+    readonly promptOrdinalsByRole: Record<Role, number>;
+    readonly activeDecisionTokensByRole: Record<
+      Role,
+      {
+        readonly internalPromptId: PromptId;
+        readonly promptOrdinal: number;
+        readonly decisionToken: string;
+      } | null
+    >;
+    readonly tokenCounter: number;
+    readonly concessionOutcome: GameOutcome | null;
+  } {
+    const isPlain = (v: unknown): v is Record<string, unknown> =>
+      v !== null && typeof v === "object" && !Array.isArray(v);
+    const fail = (msg: string): never => {
+      throw new ReplayValidationError("INVALID_CONTINUATION", msg);
+    };
+
+    if (!isPlain(raw)) {
+      fail("v2SessionState must be a plain object.");
+    }
+    const r = raw as unknown as Record<string, unknown>;
+    if (
+      !isPlain(r["eventsByRole"]) ||
+      !isPlain(r["latestSnapshotByRole"]) ||
+      !isPlain(r["handleTablesByRole"]) ||
+      !isPlain(r["promptOrdinalsByRole"]) ||
+      !isPlain(r["activeDecisionTokensByRole"]) ||
+      typeof r["tokenCounter"] !== "number" ||
+      !Number.isInteger(r["tokenCounter"]) ||
+      r["tokenCounter"] < 0
+    ) {
+      fail("v2SessionState is missing required fields or has invalid tokenCounter.");
+    }
+
+    const eventsByRole = {} as Record<Role, ObservationEvent[]>;
+    const latestSnapshotByRole = {} as Record<Role, ObservedStateV2>;
+    const handleTablesByRole = {} as Record<Role, EphemeralHandleTable>;
+    const promptOrdinalsByRole = {} as Record<Role, number>;
+    const activeDecisionTokensByRole = {} as Record<
+      Role,
+      {
+        readonly internalPromptId: PromptId;
+        readonly promptOrdinal: number;
+        readonly decisionToken: string;
+      } | null
+    >;
+
+    for (const role of CANONICAL_ROLE_ORDER) {
+      const evts = (r["eventsByRole"] as Record<string, unknown>)[role];
+      if (!Array.isArray(evts)) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          `v2SessionState.eventsByRole.${role} must be an array.`,
+        );
+      }
+      for (const e of evts) {
+        if (
+          !isPlain(e) ||
+          typeof e["seq"] !== "number" ||
+          typeof e["turn"] !== "number" ||
+          typeof e["phase"] !== "string" ||
+          typeof e["kind"] !== "string" ||
+          !isPlain(e["body"])
+        ) {
+          fail(`Malformed ObservationEvent in v2SessionState.eventsByRole.${role}.`);
+        }
+      }
+      eventsByRole[role] = deepCloneJson(evts as ObservationEvent[]);
+
+      const snap = (r["latestSnapshotByRole"] as Record<string, unknown>)[role];
+      if (
+        !isPlain(snap) ||
+        snap["viewerRole"] !== role ||
+        typeof snap["obsSeq"] !== "number" ||
+        !Number.isInteger(snap["obsSeq"]) ||
+        snap["obsSeq"] < 0 ||
+        typeof snap["campaignId"] !== "string" ||
+        typeof snap["scenarioId"] !== "string" ||
+        !Array.isArray(snap["planets"])
+      ) {
+        fail(`Malformed latestSnapshotByRole.${role} in v2SessionState.`);
+      }
+      latestSnapshotByRole[role] = deepCloneJson(snap as unknown as ObservedStateV2);
+
+      const ht = (r["handleTablesByRole"] as Record<string, unknown>)[role];
+      if (
+        !isPlain(ht) ||
+        ht["role"] !== role ||
+        typeof ht["nextHandleOrdinal"] !== "number" ||
+        !Number.isInteger(ht["nextHandleOrdinal"]) ||
+        ht["nextHandleOrdinal"] < 1 ||
+        !isPlain(ht["activeByKey"])
+      ) {
+        fail(`Malformed handleTablesByRole.${role} in v2SessionState.`);
+      }
+      handleTablesByRole[role] = EphemeralHandleTable.restore(
+        ht as unknown as Parameters<typeof EphemeralHandleTable.restore>[0],
+      );
+
+      const ord = (r["promptOrdinalsByRole"] as Record<string, unknown>)[role];
+      if (typeof ord !== "number" || !Number.isInteger(ord) || ord < 0) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          `Invalid promptOrdinalsByRole.${role} in v2SessionState.`,
+        );
+      }
+      promptOrdinalsByRole[role] = ord;
+
+      const tok = (r["activeDecisionTokensByRole"] as Record<string, unknown>)[role];
+      if (tok === null) {
+        activeDecisionTokensByRole[role] = null;
+      } else if (
+        isPlain(tok) &&
+        typeof tok["internalPromptId"] === "string" &&
+        typeof tok["promptOrdinal"] === "number" &&
+        typeof tok["decisionToken"] === "string"
+      ) {
+        activeDecisionTokensByRole[role] = {
+          internalPromptId: tok["internalPromptId"],
+          promptOrdinal: tok["promptOrdinal"],
+          decisionToken: tok["decisionToken"],
+        };
+      } else {
+        fail(`Malformed activeDecisionTokensByRole.${role} in v2SessionState.`);
+      }
+    }
+
+    const rawConc = r["concessionOutcome"];
+    let concessionOutcome: GameOutcome | null = null;
+    if (rawConc !== null && rawConc !== undefined) {
+      if (
+        !isPlain(rawConc) ||
+        (rawConc["winner"] !== "insurgent" && rawConc["winner"] !== "hegemony") ||
+        typeof rawConc["reason"] !== "string" ||
+        typeof rawConc["turn"] !== "number"
+      ) {
+        fail("Malformed concessionOutcome in v2SessionState.");
+      }
+      concessionOutcome = deepCloneJson(rawConc as unknown as GameOutcome);
+    }
+
+    return {
+      eventsByRole,
+      latestSnapshotByRole,
+      handleTablesByRole,
+      promptOrdinalsByRole,
+      activeDecisionTokensByRole,
+      tokenCounter: r["tokenCounter"] as number,
+      concessionOutcome,
+    };
   }
 
   /**

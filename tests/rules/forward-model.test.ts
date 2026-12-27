@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { deriveDecisionRng } from "../../engine/ai/v2/rng.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type HqMode, type RulesTier } from "../../engine/core/config.js";
 import type { ObservedStateV2 } from "../../engine/core/observation.js";
+import { computeActualController } from "../../engine/core/projection/board.js";
 import type { GameState } from "../../engine/core/state.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
@@ -1054,5 +1055,289 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const afterOrbit = step(simOrbit, { type: "advance_phase" }, chance).state;
     assert.equal(afterOrbit.activeTurnRole, "insurgent");
     assert.equal(afterOrbit.phase, "opposing_search");
+  });
+
+  it("5068396438: recomputes planet actualController after moving sole Insurgent unit between Hegemony planets with down PDBs", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 2),
+      phase: "movement",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "neither",
+          loyalty: 0,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "down",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_ins_sole",
+                  templateId: "tpl_ins_militia",
+                  role: "insurgent",
+                  environCombat: 2,
+                  mobile: true,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+        {
+          id: "planet_2",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 0,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "down",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_2_a",
+              planetId: "planet_2",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("ctrl-recomp-seed", 1, 1));
+    const moved = step(
+      sim,
+      { type: "ops.move", data: { unitId: "u_ins_sole", destinationEnvironId: "env_2_a" } },
+      new RngChanceSource(deriveDecisionRng("ctrl-recomp-seed", 2, 1)),
+    ).state;
+
+    // Authoritative reference check via computeActualController()
+    const authOrigin = computeActualController(
+      {
+        id: "planet_1",
+        controlState: "hegemony_controlled",
+        loyalty: 0,
+        coupMarker: false,
+        pdbLevel: 1,
+        pdbStatus: "down",
+        popularSurgeEnvironId: null,
+        environIds: ["env_1_a"],
+      },
+      {},
+    );
+    const authDest = computeActualController(
+      {
+        id: "planet_2",
+        controlState: "hegemony_controlled",
+        loyalty: 0,
+        coupMarker: false,
+        pdbLevel: 1,
+        pdbStatus: "down",
+        popularSurgeEnvironId: null,
+        environIds: ["env_2_a"],
+      },
+      {
+        u_ins_sole: {
+          id: "u_ins_sole",
+          templateId: "tpl_ins_militia",
+          role: "insurgent",
+          environId: "env_2_a",
+          status: "on_map",
+          originEnvironId: "env_1_a",
+          movedThisSegment: true,
+          reactedThisSegment: false,
+          revealed: true,
+        },
+      },
+    );
+
+    assert.equal(moved.planets["planet_1"]!.actualController, authOrigin);
+    assert.equal(moved.planets["planet_2"]!.actualController, authDest);
+    assert.equal(moved.planets["planet_1"]!.actualController, "hegemony");
+    assert.equal(moved.planets["planet_2"]!.actualController, "neither");
+  });
+
+  it("5068396444: resolves operative-combat consequences on successful search.declare", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
+      phase: "search",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_heg_searcher",
+                  role: "hegemony",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_ins_target",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: true,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: null,
+                  possessionCount: null,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("search-conseq-seed", 1, 1));
+    // Force search die = 6 (index 5 => found) and operative combat die = 5 (index 4 => captured)
+    const forcedChance = EnumeratingChanceSource.withFixedChoices([5, 4]);
+    const res = step(
+      sim,
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "operative" } },
+      forcedChance,
+    );
+
+    const searcher = res.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_heg_searcher")!;
+    const target = res.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_ins_target")!;
+    assert.equal(searcher.detected, true, "Operative searcher must become auto-detected");
+    assert.equal(target.lane, "prisoner", "Target operative must be captured on combat roll 5");
+  });
+
+  it("5068396449: applies natural healing before advancing past turn_end_heal for inactive wounded operatives only", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "turn_end_heal",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_inactive_wounded",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 2,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_acted_wounded",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 2,
+                  detected: false,
+                  actedThisTurn: true,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("heal-seed", 1, 1));
+    const afterHeal = step(
+      sim,
+      { type: "advance_phase" },
+      new RngChanceSource(deriveDecisionRng("heal-seed", 2, 1)),
+    ).state;
+
+    const inactive = afterHeal.environs["env_1_a"]!.operatives.find((o) => o.id === "op_inactive_wounded")!;
+    const acted = afterHeal.environs["env_1_a"]!.operatives.find((o) => o.id === "op_acted_wounded")!;
+    assert.equal(inactive.wounds, 0, "Inactive wounded operative must heal to 0 wounds");
+    assert.equal(acted.wounds, 2, "Active operative who actedThisTurn must retain wounds");
+  });
+
+  it("5068396452: preserves own activeDecisionKind/activeDecisionOrdinal through determinize() while hiding them from opponent", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obsWithDecision: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      hasActiveDecision: true,
+      activeDecisionKind: "ops.move",
+      activeDecisionOrdinal: 1,
+    };
+
+    const sim = determinize(obsWithDecision, rules, {}, deriveDecisionRng("dec-meta-seed", 1, 1));
+
+    // Same-role projection preserves exact activeDecisionKind & activeDecisionOrdinal (Projection Consistency!)
+    const sameRoleProj = projectSimStateForSide(sim, "insurgent", rules);
+    assert.deepEqual(sameRoleProj, obsWithDecision);
+    assert.equal(sameRoleProj.activeDecisionKind, "ops.move");
+    assert.equal(sameRoleProj.activeDecisionOrdinal, 1);
+
+    // Opposing-role projection MUST omit both!
+    const oppRoleProj = projectSimStateForSide(sim, "hegemony", rules);
+    assert.equal(oppRoleProj.activeDecisionKind, undefined);
+    assert.equal(oppRoleProj.activeDecisionOrdinal, undefined);
   });
 });
