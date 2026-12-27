@@ -8,6 +8,7 @@ import type {
   MissionEnvironFrame,
   MissionGroupResolutionFrame,
   OperativeCombatFrame,
+  RebellionSpawnFrame,
   ResolutionFrame,
   SearchFrame,
 } from "../../core/frames.js";
@@ -31,7 +32,7 @@ import {
   requireBoard,
 } from "../effects/helpers.js";
 import { executeEffects } from "../effects/interpreter.js";
-import type { EffectSideEffect } from "../effects/types.js";
+import type { EffectExecutionResult, EffectSideEffect } from "../effects/types.js";
 import { allowsSameCardRebellion } from "../policies/index.js";
 import { expireRevealGrants } from "../politics/state-helpers.js";
 import { activatePossessionMode, canActivatePossessionMode } from "../possessions/activation.js";
@@ -49,48 +50,77 @@ type ExtendedMissionCardFrame = MissionCardFrame & {
   readonly eventFired?: boolean;
   readonly drawnPlanetLoyalty?: LoyaltyLevel;
   readonly pendingEventTargetGroupId?: EntityId | null;
-  readonly pendingRewardPossessionId?: PossessionId;
-  readonly pendingRewardGroupId?: EntityId;
-  readonly pendingTargetStage?: "event" | "letter";
-  readonly pendingTargetGroupId?: EntityId;
-  readonly pendingTargetLetters?: number;
+  readonly pendingRewardPossessionId?: PossessionId | undefined;
+  readonly pendingRewardGroupId?: EntityId | undefined;
+  readonly pendingRewardStage?: "event" | "letter" | undefined;
+  readonly pendingRewardLetters?: number | undefined;
+  readonly pendingTargetStage?: "event" | "letter" | undefined;
+  readonly pendingTargetGroupId?: EntityId | undefined;
+  readonly pendingTargetLetters?: number | undefined;
   readonly pendingTargetRevealScopeId?: EntityId | undefined;
-  readonly pendingOptionStage?: "event" | "letter";
-  readonly pendingOptionGroupId?: EntityId;
-  readonly pendingOptionLetters?: number;
+  readonly pendingOptionStage?: "event" | "letter" | undefined;
+  readonly pendingOptionGroupId?: EntityId | undefined;
+  readonly pendingOptionLetters?: number | undefined;
   readonly pendingRemainingEffects?: readonly Effect[] | undefined;
   readonly pendingBoundBaseController?: ActualController | undefined;
+  readonly pendingSpawnFrame?: RebellionSpawnFrame | undefined;
 };
 
 type ExtendedMissionGroupResolutionFrame = MissionGroupResolutionFrame & {
   readonly hegemonyIRespondDone?: boolean;
-  readonly pendingChoiceKind?: "option" | "target" | "reward";
-  readonly pendingRewardPossessionId?: PossessionId;
+  readonly pendingChoiceKind?: "option" | "target" | "reward" | undefined;
+  readonly pendingRewardPossessionId?: PossessionId | undefined;
   readonly pendingTargetRevealScopeId?: EntityId | undefined;
   readonly pendingRemainingEffects?: readonly Effect[] | undefined;
   readonly pendingBoundBaseController?: ActualController | undefined;
+  readonly pendingSpawnFrame?: RebellionSpawnFrame | undefined;
 };
 
 type ExtendedBonusDrawBatchFrame = BonusDrawBatchFrame & {
   readonly hegemonyIRespondDone?: boolean;
-  readonly pendingChoiceKind?: "option" | "target" | "reward";
-  readonly pendingRewardPossessionId?: PossessionId;
-  readonly pendingLetters?: number;
+  readonly pendingChoiceKind?: "option" | "target" | "reward" | undefined;
+  readonly pendingRewardPossessionId?: PossessionId | undefined;
+  readonly pendingLetters?: number | undefined;
   readonly pendingTargetRevealScopeId?: EntityId | undefined;
   readonly pendingRemainingEffects?: readonly Effect[] | undefined;
   readonly pendingBoundBaseController?: ActualController | undefined;
+  readonly pendingSpawnFrame?: RebellionSpawnFrame | undefined;
 };
 
 type ExtendedMissionCleanupFrame = MissionCleanupFrame & {
   readonly processedCleanupGroupIds?: readonly EntityId[];
-  readonly pendingCleanupGroupId?: EntityId;
-  readonly pendingCleanupLetters?: number;
-  readonly pendingChoiceKind?: "hegemony_I" | "option" | "target" | "reward";
-  readonly pendingRewardPossessionId?: PossessionId;
+  readonly pendingCleanupGroupId?: EntityId | undefined;
+  readonly pendingCleanupLetters?: number | undefined;
+  readonly pendingChoiceKind?: "hegemony_I" | "option" | "target" | "reward" | undefined;
+  readonly pendingRewardPossessionId?: PossessionId | undefined;
   readonly pendingTargetRevealScopeId?: EntityId | undefined;
   readonly pendingRemainingEffects?: readonly Effect[] | undefined;
   readonly pendingBoundBaseController?: ActualController | undefined;
+  readonly pendingSpawnFrame?: RebellionSpawnFrame | undefined;
 };
+
+function clearCardPendingFields(
+  base: ExtendedMissionCardFrame,
+): ExtendedMissionCardFrame {
+  return {
+    ...base,
+    pendingRewardPossessionId: undefined,
+    pendingRewardGroupId: undefined,
+    pendingRewardStage: undefined,
+    pendingRewardLetters: undefined,
+    pendingTargetStage: undefined,
+    pendingTargetGroupId: undefined,
+    pendingTargetLetters: undefined,
+    pendingTargetRevealScopeId: undefined,
+    pendingOptionStage: undefined,
+    pendingOptionGroupId: undefined,
+    pendingOptionLetters: undefined,
+    pendingRemainingEffects: undefined,
+    pendingBoundBaseController: undefined,
+    pendingSpawnFrame: undefined,
+    chosenOptionId: undefined,
+  };
+}
 
 function expireTemporaryTargetReveal(
   state: GameState,
@@ -575,6 +605,17 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
     };
   }
 
+  if (input.kind === "child_complete" && extFrame.pendingSpawnFrame !== undefined) {
+    return {
+      state,
+      step: {
+        kind: "push",
+        parent: { ...extFrame, pendingSpawnFrame: undefined },
+        child: extFrame.pendingSpawnFrame,
+      },
+    };
+  }
+
   const section = cardDef[envDef.actionSection];
   const eventDef = section.event;
 
@@ -720,6 +761,305 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
     };
   }
 
+  // Shared dispatchers so event/letter initial execution, event.chooseOption, reward.assign,
+  // and missions.chooseTarget stay 100% consistent across chained prompts and rebellion_spawn (#1, #4, #5).
+  const dispatchEventEffectResult = (
+    res: EffectExecutionResult,
+    stateAfterRes: GameState,
+    targetGroup: MissionGroupState | undefined,
+    baseFrame: ExtendedMissionCardFrame,
+  ): ReturnType<FrameHandler<"mission_card">> => {
+    const carrySpawn: RebellionSpawnFrame | undefined =
+      baseFrame.pendingSpawnFrame ??
+      res.pendingFrames.find((f): f is RebellionSpawnFrame => f.kind === "rebellion_spawn");
+    const chooseOptNext = res.sideEffects.find((se) => se.kind === "choose_option_prompt");
+    if (chooseOptNext !== undefined && chooseOptNext.kind === "choose_option_prompt") {
+      const promptAlloc = allocateId(stateAfterRes, "prompt", "prm_event_opt");
+      return {
+        state: promptAlloc.state,
+        step: {
+          kind: "await",
+          frame: {
+            ...clearCardPendingFields(baseFrame),
+            pendingOptionStage: "event",
+            pendingEventTargetGroupId: targetGroup?.id ?? null,
+            pendingRemainingEffects: res.remainingEffects,
+            pendingBoundBaseController: res.boundBaseController,
+            pendingSpawnFrame: carrySpawn,
+          } as ExtendedMissionCardFrame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: promptAlloc.id,
+              role: chooseOptNext.chooserRole,
+              kind: "event.chooseOption",
+              context: {
+                frameId: frame.frameId,
+                environId: frame.environId,
+                eventId: eventDef.id,
+                options: chooseOptNext.options,
+              },
+            },
+          },
+        },
+      };
+    }
+    const rewardNext = res.sideEffects.find((se) => se.kind === "reward_assign_prompt");
+    if (rewardNext !== undefined && rewardNext.kind === "reward_assign_prompt") {
+      const promptAlloc = allocateId(stateAfterRes, "prompt", "prm_reward_assign");
+      return {
+        state: promptAlloc.state,
+        step: {
+          kind: "await",
+          frame: {
+            ...clearCardPendingFields(baseFrame),
+            pendingRewardStage: "event",
+            pendingEventTargetGroupId: targetGroup?.id ?? null,
+            pendingRewardPossessionId: rewardNext.possessionId,
+            pendingRemainingEffects: res.remainingEffects,
+            pendingBoundBaseController: res.boundBaseController,
+            pendingSpawnFrame: carrySpawn,
+          } as ExtendedMissionCardFrame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: promptAlloc.id,
+              role: rewardNext.chooserRole,
+              kind: "reward.assign",
+              context: {
+                frameId: frame.frameId,
+                environId: frame.environId,
+                possessionId: rewardNext.possessionId,
+                eligibleOperativeIds: rewardNext.eligibleOperativeIds,
+              },
+            },
+          },
+        },
+      };
+    }
+    const chooseTarget = res.sideEffects.find((se) => se.kind === "choose_target_prompt");
+    if (chooseTarget !== undefined && chooseTarget.kind === "choose_target_prompt") {
+      const promptAlloc = allocateId(stateAfterRes, "prompt", "prm_evt_target");
+      return {
+        state: promptAlloc.state,
+        step: {
+          kind: "await",
+          frame: {
+            ...clearCardPendingFields(baseFrame),
+            pendingTargetStage: "event",
+            pendingEventTargetGroupId: targetGroup?.id ?? null,
+            pendingRemainingEffects: res.remainingEffects,
+            pendingBoundBaseController: res.boundBaseController,
+            pendingTargetRevealScopeId: chooseTarget.revealScopeId,
+            pendingSpawnFrame: carrySpawn,
+          } as ExtendedMissionCardFrame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: promptAlloc.id,
+              role: chooseTarget.chooserRole,
+              kind: "missions.chooseTarget",
+              context: {
+                frameId: frame.frameId,
+                environId: frame.environId,
+                targetKind: chooseTarget.targetKind,
+                eligibleTargetIds: chooseTarget.eligibleTargetIds,
+              },
+            },
+          },
+        },
+      };
+    }
+    const interruptFrame = buildInterruptFrameFromSideEffects(
+      stateAfterRes,
+      res.sideEffects,
+      frame.environId,
+      phasingRole,
+      targetGroup,
+      services.context,
+    );
+    if (interruptFrame !== null) {
+      if (interruptFrame.kind === "choose_force_prompt") {
+        return {
+          state: interruptFrame.state,
+          step: {
+            kind: "await",
+            frame: {
+              ...clearCardPendingFields(baseFrame),
+              pendingSpawnFrame: carrySpawn,
+              processedTargetIds:
+                targetGroup !== undefined
+                  ? [...baseFrame.processedTargetIds, targetGroup.id]
+                  : baseFrame.processedTargetIds,
+            } as ExtendedMissionCardFrame,
+            decision: { mode: "single", prompt: interruptFrame.prompt },
+          },
+        };
+      }
+      return {
+        state: interruptFrame.state,
+        step: {
+          kind: "push",
+          parent: {
+            ...clearCardPendingFields(baseFrame),
+            pendingSpawnFrame: carrySpawn,
+            eventCursor: 1,
+            eventFired: true,
+          } as ExtendedMissionCardFrame,
+          child: interruptFrame.frame,
+        },
+      };
+    }
+    if (carrySpawn !== undefined) {
+      return {
+        state: stateAfterRes,
+        step: {
+          kind: "push",
+          parent: { ...clearCardPendingFields(baseFrame), eventCursor: 1, eventFired: true } as ExtendedMissionCardFrame,
+          child: carrySpawn,
+        },
+      };
+    }
+    return {
+      state: stateAfterRes,
+      step: {
+        kind: "continue",
+        frame: { ...clearCardPendingFields(baseFrame), eventCursor: 1, eventFired: true } as ExtendedMissionCardFrame,
+      },
+    };
+  };
+
+  const dispatchLetterEffectResult = (
+    exec: EffectExecutionResult,
+    stateAfterExec: GameState,
+    group: MissionGroupState,
+    letters: number,
+    baseFrame: ExtendedMissionCardFrame,
+  ): ReturnType<FrameHandler<"mission_card">> => {
+    const carrySpawn: RebellionSpawnFrame | undefined =
+      baseFrame.pendingSpawnFrame ??
+      exec.pendingFrames.find((f): f is RebellionSpawnFrame => f.kind === "rebellion_spawn");
+    const optPrompt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
+    if (optPrompt !== undefined && optPrompt.kind === "choose_option_prompt") {
+      const promptAlloc = allocateId(stateAfterExec, "prompt", "prm_mis_opt");
+      return {
+        state: promptAlloc.state,
+        step: {
+          kind: "await",
+          frame: {
+            ...clearCardPendingFields(baseFrame),
+            pendingOptionStage: "letter",
+            pendingOptionGroupId: group.id,
+            pendingOptionLetters: letters,
+            pendingRemainingEffects: exec.remainingEffects,
+            pendingBoundBaseController: exec.boundBaseController,
+            pendingSpawnFrame: carrySpawn,
+          } as ExtendedMissionCardFrame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: promptAlloc.id,
+              role: optPrompt.chooserRole,
+              kind: "event.chooseOption",
+              context: {
+                frameId: frame.frameId,
+                environId: frame.environId,
+                groupId: group.id,
+                options: optPrompt.options,
+              },
+            },
+          },
+        },
+      };
+    }
+    const rewardPrompt = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
+    if (rewardPrompt !== undefined && rewardPrompt.kind === "reward_assign_prompt") {
+      const promptAlloc = allocateId(stateAfterExec, "prompt", "prm_reward_assign");
+      return {
+        state: promptAlloc.state,
+        step: {
+          kind: "await",
+          frame: {
+            ...clearCardPendingFields(baseFrame),
+            pendingRewardStage: "letter",
+            pendingRewardGroupId: group.id,
+            pendingRewardLetters: letters,
+            pendingRewardPossessionId: rewardPrompt.possessionId,
+            pendingRemainingEffects: exec.remainingEffects,
+            pendingBoundBaseController: exec.boundBaseController,
+            pendingSpawnFrame: carrySpawn,
+          } as ExtendedMissionCardFrame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: promptAlloc.id,
+              role: rewardPrompt.chooserRole,
+              kind: "reward.assign",
+              context: {
+                frameId: frame.frameId,
+                environId: frame.environId,
+                possessionId: rewardPrompt.possessionId,
+                eligibleOperativeIds: rewardPrompt.eligibleOperativeIds,
+              },
+            },
+          },
+        },
+      };
+    }
+    const targetPrompt = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
+    if (targetPrompt !== undefined && targetPrompt.kind === "choose_target_prompt") {
+      const promptAlloc = allocateId(stateAfterExec, "prompt", "prm_mis_target");
+      return {
+        state: promptAlloc.state,
+        step: {
+          kind: "await",
+          frame: {
+            ...clearCardPendingFields(baseFrame),
+            pendingTargetStage: "letter",
+            pendingTargetGroupId: group.id,
+            pendingTargetLetters: letters,
+            pendingRemainingEffects: exec.remainingEffects,
+            pendingBoundBaseController: exec.boundBaseController,
+            pendingTargetRevealScopeId: targetPrompt.revealScopeId,
+            pendingSpawnFrame: carrySpawn,
+          } as ExtendedMissionCardFrame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: promptAlloc.id,
+              role: targetPrompt.chooserRole,
+              kind: "missions.chooseTarget",
+              context: {
+                frameId: frame.frameId,
+                environId: frame.environId,
+                groupId: group.id,
+                targetKind: targetPrompt.targetKind,
+                eligibleTargetIds: targetPrompt.eligibleTargetIds,
+              },
+            },
+          },
+        },
+      };
+    }
+    if (carrySpawn !== undefined) {
+      return {
+        state: stateAfterExec,
+        step: {
+          kind: "push",
+          parent: { ...clearCardPendingFields(baseFrame), letterCursor: baseFrame.letterCursor + 1 },
+          child: carrySpawn,
+        },
+      };
+    }
+    return {
+      state: stateAfterExec,
+      step: {
+        kind: "continue",
+        frame: { ...clearCardPendingFields(baseFrame), letterCursor: baseFrame.letterCursor + 1 },
+      },
+    };
+  };
+
   // Handle `event.chooseOption` (R2-P1-9: events like locals_raid_enemy; RC2-P1-1: mission outcomes like 2-letter Sabotage S!)
   if (input.kind === "action" && input.action.kind === "event.chooseOption") {
     const chosenOptionId = input.action.payload["optionId"] as string | undefined;
@@ -727,7 +1067,6 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       const groupId = extFrame.pendingOptionGroupId;
       const group = groupId !== undefined ? board.missionGroups[groupId] : undefined;
       const letters = extFrame.pendingOptionLetters ?? 1;
-      let nextState = state;
       if (group !== undefined) {
         const missionDef = findMissionDef(services.context.campaign, group.missionCode, group.role);
         if (missionDef !== undefined) {
@@ -735,7 +1074,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
             extFrame.pendingRemainingEffects ??
             missionDef.outcomesByLetterCount[String(letters)] ??
             [];
-          const exec = executeEffects(outcomeEffects, nextState, {
+          const exec = executeEffects(outcomeEffects, state, {
             ruleContext: services.context,
             actorRole: group.role,
             actorKind: group.isCamp ? "camp" : "operative_group",
@@ -751,142 +1090,21 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
             deferPlayerChoices: true,
             ...(chosenOptionId !== undefined ? { choices: { chosenOptionId } } : {}),
           });
-          nextState = exec.state;
-          const targetPrompt = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
-          if (targetPrompt !== undefined && targetPrompt.kind === "choose_target_prompt") {
-            const promptAlloc = allocateId(nextState, "prompt", "prm_mis_target");
-            const prompt: DecisionPrompt = {
-              promptId: promptAlloc.id,
-              role: targetPrompt.chooserRole,
-              kind: "missions.chooseTarget",
-              context: {
-                frameId: frame.frameId,
-                environId: frame.environId,
-                groupId: group.id,
-                targetKind: targetPrompt.targetKind,
-                eligibleTargetIds: targetPrompt.eligibleTargetIds,
-              },
-            };
-            return {
-              state: promptAlloc.state,
-              step: {
-                kind: "await",
-                frame: {
-                  ...extFrame,
-                  pendingTargetStage: "letter",
-                  pendingTargetGroupId: group.id,
-                  pendingTargetLetters: letters,
-                  pendingRemainingEffects: exec.remainingEffects,
-                  pendingBoundBaseController: exec.boundBaseController,
-                  pendingTargetRevealScopeId: targetPrompt.revealScopeId,
-                  chosenOptionId: undefined,
-                },
-                decision: { mode: "single", prompt },
-              },
-            };
-          }
-          const optPrompt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
-          if (optPrompt !== undefined && optPrompt.kind === "choose_option_prompt") {
-            const promptAlloc = allocateId(nextState, "prompt", "prm_mis_opt");
-            const prompt: DecisionPrompt = {
-              promptId: promptAlloc.id,
-              role: optPrompt.chooserRole,
-              kind: "event.chooseOption",
-              context: {
-                frameId: frame.frameId,
-                environId: frame.environId,
-                groupId: group.id,
-                options: optPrompt.options,
-              },
-            };
-            return {
-              state: promptAlloc.state,
-              step: {
-                kind: "await",
-                frame: {
-                  ...extFrame,
-                  pendingOptionStage: "letter",
-                  pendingOptionGroupId: group.id,
-                  pendingOptionLetters: letters,
-                  pendingRemainingEffects: exec.remainingEffects,
-                  pendingBoundBaseController: exec.boundBaseController,
-                  pendingTargetRevealScopeId: undefined,
-                  chosenOptionId: undefined,
-                },
-                decision: { mode: "single", prompt },
-              },
-            };
-          }
-          const rewardPrompt = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
-          if (rewardPrompt !== undefined && rewardPrompt.kind === "reward_assign_prompt") {
-            const promptAlloc = allocateId(nextState, "prompt", "prm_reward_assign");
-            const prompt: DecisionPrompt = {
-              promptId: promptAlloc.id,
-              role: rewardPrompt.chooserRole,
-              kind: "reward.assign",
-              context: {
-                frameId: frame.frameId,
-                environId: frame.environId,
-                possessionId: rewardPrompt.possessionId,
-                eligibleOperativeIds: rewardPrompt.eligibleOperativeIds,
-              },
-            };
-            return {
-              state: promptAlloc.state,
-              step: {
-                kind: "await",
-                frame: {
-                  ...extFrame,
-                  pendingRewardPossessionId: rewardPrompt.possessionId,
-                  pendingRewardGroupId: group.id,
-                  pendingRemainingEffects: exec.remainingEffects,
-                  pendingBoundBaseController: exec.boundBaseController,
-                  pendingTargetRevealScopeId: undefined,
-                  chosenOptionId: undefined,
-                },
-                decision: { mode: "single", prompt },
-              },
-            };
-          }
-          const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
-          if (spawnFrame !== undefined) {
-            return {
-              state: nextState,
-              step: {
-                kind: "push",
-                parent: {
-                  ...extFrame,
-                  pendingRemainingEffects: undefined,
-                  pendingBoundBaseController: undefined,
-                  pendingTargetRevealScopeId: undefined,
-                  chosenOptionId: undefined,
-                  letterCursor: frame.letterCursor + 1,
-                },
-                child: spawnFrame,
-              },
-            };
-          }
+          return dispatchLetterEffectResult(exec, exec.state, group, letters, extFrame);
         }
       }
       return {
-        state: nextState,
+        state,
         step: {
           kind: "continue",
-          frame: {
-            ...extFrame,
-            pendingRemainingEffects: undefined,
-            pendingBoundBaseController: undefined,
-            pendingTargetRevealScopeId: undefined,
-            chosenOptionId: undefined,
-            letterCursor: frame.letterCursor + 1,
-          },
+          frame: { ...clearCardPendingFields(extFrame), letterCursor: frame.letterCursor + 1 },
         },
       };
     }
 
     const targetGroupId = extFrame.pendingEventTargetGroupId ?? undefined;
     const targetGroup = targetGroupId !== undefined ? board.missionGroups[targetGroupId] : undefined;
-    const evalCtx = {
+    const res = executeEffects(extFrame.pendingRemainingEffects ?? eventDef.effects, state, {
       ruleContext: services.context,
       actorRole: phasingRole,
       environId: frame.environId,
@@ -898,117 +1116,11 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       eventTags: eventDef.tags,
       deferPlayerChoices: true,
       ...(chosenOptionId !== undefined ? { choices: { chosenOptionId } } : {}),
-    };
-    const res = executeEffects(extFrame.pendingRemainingEffects ?? eventDef.effects, state, evalCtx);
-    const chooseOptNext = res.sideEffects.find((se) => se.kind === "choose_option_prompt");
-    if (chooseOptNext !== undefined && chooseOptNext.kind === "choose_option_prompt") {
-      const promptAlloc = allocateId(res.state, "prompt", "prm_event_opt");
-      const prompt: DecisionPrompt = {
-        promptId: promptAlloc.id,
-        role: chooseOptNext.chooserRole,
-        kind: "event.chooseOption",
-        context: {
-          frameId: frame.frameId,
-          environId: frame.environId,
-          eventId: eventDef.id,
-          options: chooseOptNext.options,
-        },
-      };
-      return {
-        state: promptAlloc.state,
-        step: {
-          kind: "await",
-          frame: {
-            ...extFrame,
-            pendingOptionStage: "event",
-            pendingEventTargetGroupId: targetGroup?.id ?? null,
-            pendingRemainingEffects: res.remainingEffects,
-            pendingBoundBaseController: res.boundBaseController,
-            pendingTargetRevealScopeId: undefined,
-            chosenOptionId: undefined,
-          },
-          decision: { mode: "single", prompt },
-        },
-      };
-    }
-    const rewardNext = res.sideEffects.find((se) => se.kind === "reward_assign_prompt");
-    if (rewardNext !== undefined && rewardNext.kind === "reward_assign_prompt") {
-      const promptAlloc = allocateId(res.state, "prompt", "prm_reward_assign");
-      const prompt: DecisionPrompt = {
-        promptId: promptAlloc.id,
-        role: rewardNext.chooserRole,
-        kind: "reward.assign",
-        context: {
-          frameId: frame.frameId,
-          environId: frame.environId,
-          possessionId: rewardNext.possessionId,
-          eligibleOperativeIds: rewardNext.eligibleOperativeIds,
-        },
-      };
-      return {
-        state: promptAlloc.state,
-        step: {
-          kind: "await",
-          frame: {
-            ...extFrame,
-            pendingRewardPossessionId: rewardNext.possessionId,
-            pendingRemainingEffects: res.remainingEffects,
-            pendingBoundBaseController: res.boundBaseController,
-            pendingTargetRevealScopeId: undefined,
-            chosenOptionId: undefined,
-          },
-          decision: { mode: "single", prompt },
-        },
-      };
-    }
-    const chooseTarget = res.sideEffects.find((se) => se.kind === "choose_target_prompt");
-    if (chooseTarget !== undefined && chooseTarget.kind === "choose_target_prompt") {
-      const promptAlloc = allocateId(res.state, "prompt", "prm_evt_target");
-      const prompt: DecisionPrompt = {
-        promptId: promptAlloc.id,
-        role: chooseTarget.chooserRole,
-        kind: "missions.chooseTarget",
-        context: {
-          frameId: frame.frameId,
-          environId: frame.environId,
-          targetKind: chooseTarget.targetKind,
-          eligibleTargetIds: chooseTarget.eligibleTargetIds,
-        },
-      };
-      return {
-        state: promptAlloc.state,
-        step: {
-          kind: "await",
-          frame: {
-            ...extFrame,
-            pendingTargetStage: "event",
-            pendingRemainingEffects: res.remainingEffects,
-            pendingBoundBaseController: res.boundBaseController,
-            pendingTargetRevealScopeId: chooseTarget.revealScopeId,
-            chosenOptionId: undefined,
-          },
-          decision: { mode: "single", prompt },
-        },
-      };
-    }
-    return {
-      state: res.state,
-      step: {
-        kind: "continue",
-        frame: {
-          ...extFrame,
-          pendingRemainingEffects: undefined,
-          pendingBoundBaseController: undefined,
-          pendingTargetRevealScopeId: undefined,
-          chosenOptionId: undefined,
-          eventCursor: 1,
-          eventFired: true,
-        },
-      },
-    };
+    });
+    return dispatchEventEffectResult(res, res.state, targetGroup, extFrame);
   }
 
-  // Handle `reward.assign` (R2-P1-9: multi-operative Mission P possession recipient choice)
+  // Handle `reward.assign` (R2-P1-9, #1, #4, #5: resume stored tail and advance the matching stage cursor)
   if (input.kind === "action" && input.action.kind === "reward.assign") {
     const recipientId = input.action.payload["recipientOperativeId"] as OperativeId | undefined;
     const posId = extFrame.pendingRewardPossessionId;
@@ -1033,14 +1145,82 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         }).state;
       }
     }
+    const rewardStage = extFrame.pendingRewardStage ?? "letter";
+    const tail = extFrame.pendingRemainingEffects;
+    if (rewardStage === "event") {
+      const targetGroup =
+        extFrame.pendingEventTargetGroupId !== undefined && extFrame.pendingEventTargetGroupId !== null
+          ? requireBoard(nextState).missionGroups[extFrame.pendingEventTargetGroupId]
+          : undefined;
+      if (tail !== undefined && tail.length > 0) {
+        const res = executeEffects(tail, nextState, {
+          ruleContext: services.context,
+          actorRole: phasingRole,
+          environId: frame.environId,
+          planetId: env.planetId,
+          ...(targetGroup !== undefined ? { groupId: targetGroup.id, missionCode: targetGroup.missionCode } : {}),
+          ...(extFrame.pendingBoundBaseController !== undefined
+            ? { boundBaseController: extFrame.pendingBoundBaseController }
+            : {}),
+          eventTags: eventDef.tags,
+          deferPlayerChoices: true,
+        });
+        return dispatchEventEffectResult(res, res.state, targetGroup, extFrame);
+      }
+      if (extFrame.pendingSpawnFrame !== undefined) {
+        return {
+          state: nextState,
+          step: {
+            kind: "push",
+            parent: { ...clearCardPendingFields(extFrame), eventCursor: 1, eventFired: true },
+            child: extFrame.pendingSpawnFrame,
+          },
+        };
+      }
+      return {
+        state: nextState,
+        step: {
+          kind: "continue",
+          frame: { ...clearCardPendingFields(extFrame), eventCursor: 1, eventFired: true },
+        },
+      };
+    }
+    const groupId = extFrame.pendingRewardGroupId;
+    const group = groupId !== undefined ? requireBoard(nextState).missionGroups[groupId] : undefined;
+    const letters = extFrame.pendingRewardLetters ?? 1;
+    if (tail !== undefined && tail.length > 0 && group !== undefined) {
+      const exec = executeEffects(tail, nextState, {
+        ruleContext: services.context,
+        actorRole: group.role,
+        actorKind: group.isCamp ? "camp" : "operative_group",
+        environId: frame.environId,
+        planetId: env.planetId,
+        groupId: group.id,
+        missionCode: group.missionCode,
+        ...(group.targetOperativeId !== null ? { designatedTargetId: group.targetOperativeId } : {}),
+        ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+        ...(extFrame.pendingBoundBaseController !== undefined
+          ? { boundBaseController: extFrame.pendingBoundBaseController }
+          : {}),
+        deferPlayerChoices: true,
+      });
+      return dispatchLetterEffectResult(exec, exec.state, group, letters, extFrame);
+    }
+    if (extFrame.pendingSpawnFrame !== undefined) {
+      return {
+        state: nextState,
+        step: {
+          kind: "push",
+          parent: { ...clearCardPendingFields(extFrame), letterCursor: frame.letterCursor + 1 },
+          child: extFrame.pendingSpawnFrame,
+        },
+      };
+    }
     return {
       state: nextState,
       step: {
         kind: "continue",
-        frame: {
-          ...extFrame,
-          letterCursor: frame.letterCursor + 1,
-        },
+        frame: { ...clearCardPendingFields(extFrame), letterCursor: frame.letterCursor + 1 },
       },
     };
   }
@@ -1085,123 +1265,12 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         extFrame.pendingTargetRevealScopeId,
         services.context,
       );
-      const nextOpt = res.sideEffects.find((se) => se.kind === "choose_option_prompt");
-      if (nextOpt !== undefined && nextOpt.kind === "choose_option_prompt") {
-        const promptAlloc = allocateId(afterExpire, "prompt", "prm_event_opt");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              pendingOptionStage: "event",
-              pendingRemainingEffects: res.remainingEffects,
-              pendingBoundBaseController: res.boundBaseController,
-              pendingTargetRevealScopeId: undefined,
-              chosenOptionId: undefined,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: nextOpt.chooserRole,
-                kind: "event.chooseOption",
-                context: {
-                  frameId: frame.frameId,
-                  environId: frame.environId,
-                  eventId: eventDef.id,
-                  options: nextOpt.options,
-                },
-              },
-            },
-          },
-        };
-      }
-      const nextReward = res.sideEffects.find((se) => se.kind === "reward_assign_prompt");
-      if (nextReward !== undefined && nextReward.kind === "reward_assign_prompt") {
-        const promptAlloc = allocateId(afterExpire, "prompt", "prm_reward_assign");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              pendingRewardPossessionId: nextReward.possessionId,
-              pendingRemainingEffects: res.remainingEffects,
-              pendingBoundBaseController: res.boundBaseController,
-              pendingTargetRevealScopeId: undefined,
-              chosenOptionId: undefined,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: nextReward.chooserRole,
-                kind: "reward.assign",
-                context: {
-                  frameId: frame.frameId,
-                  environId: frame.environId,
-                  possessionId: nextReward.possessionId,
-                  eligibleOperativeIds: nextReward.eligibleOperativeIds,
-                },
-              },
-            },
-          },
-        };
-      }
-      const nextTarget = res.sideEffects.find((se) => se.kind === "choose_target_prompt");
-      if (nextTarget !== undefined && nextTarget.kind === "choose_target_prompt") {
-        const promptAlloc = allocateId(afterExpire, "prompt", "prm_evt_target");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              pendingTargetStage: "event",
-              pendingRemainingEffects: res.remainingEffects,
-              pendingBoundBaseController: res.boundBaseController,
-              pendingTargetRevealScopeId: nextTarget.revealScopeId,
-              chosenOptionId: undefined,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: nextTarget.chooserRole,
-                kind: "missions.chooseTarget",
-                context: {
-                  frameId: frame.frameId,
-                  environId: frame.environId,
-                  targetKind: nextTarget.targetKind,
-                  eligibleTargetIds: nextTarget.eligibleTargetIds,
-                },
-              },
-            },
-          },
-        };
-      }
-      return {
-        state: afterExpire,
-        step: {
-          kind: "continue",
-          frame: {
-            ...extFrame,
-            chosenOptionId: undefined,
-            pendingTargetRevealScopeId: undefined,
-            pendingRemainingEffects: undefined,
-            pendingBoundBaseController: undefined,
-            eventCursor: 1,
-            eventFired: true,
-          },
-        },
-      };
+      return dispatchEventEffectResult(res, afterExpire, targetGroup, extFrame);
     }
 
     const groupId = extFrame.pendingTargetGroupId;
     const group = groupId !== undefined ? board.missionGroups[groupId] : undefined;
     const letters = extFrame.pendingTargetLetters ?? 1;
-    let nextState = state;
     if (group !== undefined) {
       const missionDef = findMissionDef(services.context.campaign, group.missionCode, group.role);
       if (missionDef !== undefined) {
@@ -1209,7 +1278,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           extFrame.pendingRemainingEffects ??
           missionDef.outcomesByLetterCount[String(letters)] ??
           [];
-        const exec = executeEffects(outcomeEffects, nextState, {
+        const exec = executeEffects(outcomeEffects, state, {
           ruleContext: services.context,
           actorRole: group.role,
           actorKind: group.isCamp ? "camp" : "operative_group",
@@ -1225,151 +1294,24 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           deferPlayerChoices: true,
           choices,
         });
-        nextState = expireTemporaryTargetReveal(
+        const afterExpire = expireTemporaryTargetReveal(
           exec.state,
           extFrame.pendingTargetRevealScopeId,
           services.context,
         );
-        const nextOpt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
-        if (nextOpt !== undefined && nextOpt.kind === "choose_option_prompt") {
-          const promptAlloc = allocateId(nextState, "prompt", "prm_mis_opt");
-          return {
-            state: promptAlloc.state,
-            step: {
-              kind: "await",
-              frame: {
-                ...extFrame,
-                pendingOptionStage: "letter",
-                pendingOptionGroupId: group.id,
-                pendingOptionLetters: letters,
-                pendingRemainingEffects: exec.remainingEffects,
-                pendingBoundBaseController: exec.boundBaseController,
-                pendingTargetRevealScopeId: undefined,
-                chosenOptionId: undefined,
-              },
-              decision: {
-                mode: "single",
-                prompt: {
-                  promptId: promptAlloc.id,
-                  role: nextOpt.chooserRole,
-                  kind: "event.chooseOption",
-                  context: {
-                    frameId: frame.frameId,
-                    environId: frame.environId,
-                    groupId: group.id,
-                    options: nextOpt.options,
-                  },
-                },
-              },
-            },
-          };
-        }
-        const nextReward = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
-        if (nextReward !== undefined && nextReward.kind === "reward_assign_prompt") {
-          const promptAlloc = allocateId(nextState, "prompt", "prm_reward_assign");
-          return {
-            state: promptAlloc.state,
-            step: {
-              kind: "await",
-              frame: {
-                ...extFrame,
-                pendingRewardPossessionId: nextReward.possessionId,
-                pendingRewardGroupId: group.id,
-                pendingRemainingEffects: exec.remainingEffects,
-                pendingBoundBaseController: exec.boundBaseController,
-                pendingTargetRevealScopeId: undefined,
-                chosenOptionId: undefined,
-              },
-              decision: {
-                mode: "single",
-                prompt: {
-                  promptId: promptAlloc.id,
-                  role: nextReward.chooserRole,
-                  kind: "reward.assign",
-                  context: {
-                    frameId: frame.frameId,
-                    environId: frame.environId,
-                    possessionId: nextReward.possessionId,
-                    eligibleOperativeIds: nextReward.eligibleOperativeIds,
-                  },
-                },
-              },
-            },
-          };
-        }
-        const nextTarget = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
-        if (nextTarget !== undefined && nextTarget.kind === "choose_target_prompt") {
-          const promptAlloc = allocateId(nextState, "prompt", "prm_mis_target");
-          return {
-            state: promptAlloc.state,
-            step: {
-              kind: "await",
-              frame: {
-                ...extFrame,
-                pendingTargetStage: "letter",
-                pendingTargetGroupId: group.id,
-                pendingTargetLetters: letters,
-                pendingRemainingEffects: exec.remainingEffects,
-                pendingBoundBaseController: exec.boundBaseController,
-                pendingTargetRevealScopeId: nextTarget.revealScopeId,
-                chosenOptionId: undefined,
-              },
-              decision: {
-                mode: "single",
-                prompt: {
-                  promptId: promptAlloc.id,
-                  role: nextTarget.chooserRole,
-                  kind: "missions.chooseTarget",
-                  context: {
-                    frameId: frame.frameId,
-                    environId: frame.environId,
-                    groupId: group.id,
-                    targetKind: nextTarget.targetKind,
-                    eligibleTargetIds: nextTarget.eligibleTargetIds,
-                  },
-                },
-              },
-            },
-          };
-        }
-        const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
-        if (spawnFrame !== undefined) {
-          return {
-            state: nextState,
-            step: {
-              kind: "push",
-              parent: {
-                ...extFrame,
-                chosenOptionId: undefined,
-                pendingTargetRevealScopeId: undefined,
-                pendingRemainingEffects: undefined,
-                pendingBoundBaseController: undefined,
-                letterCursor: frame.letterCursor + 1,
-              },
-              child: spawnFrame,
-            },
-          };
-        }
+        return dispatchLetterEffectResult(exec, afterExpire, group, letters, extFrame);
       }
-    } else {
-      nextState = expireTemporaryTargetReveal(
-        nextState,
-        extFrame.pendingTargetRevealScopeId,
-        services.context,
-      );
     }
+    const afterExpire = expireTemporaryTargetReveal(
+      state,
+      extFrame.pendingTargetRevealScopeId,
+      services.context,
+    );
     return {
-      state: nextState,
+      state: afterExpire,
       step: {
         kind: "continue",
-        frame: {
-          ...extFrame,
-          chosenOptionId: undefined,
-          pendingTargetRevealScopeId: undefined,
-          pendingRemainingEffects: undefined,
-          pendingBoundBaseController: undefined,
-          letterCursor: frame.letterCursor + 1,
-        },
+        frame: { ...clearCardPendingFields(extFrame), letterCursor: frame.letterCursor + 1 },
       },
     };
   }
@@ -1412,7 +1354,12 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       state: combatAlloc.state,
       step: {
         kind: "push",
-        parent: { ...extFrame, eventCursor: 1, eventFired: true },
+        parent: {
+          ...extFrame,
+          pendingSpawnFrame: extFrame.pendingSpawnFrame,
+          eventCursor: 1,
+          eventFired: true,
+        },
         child: combatFrame,
       },
     };
@@ -1500,110 +1447,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
 
       if (condPassed) {
         const res = executeEffects(eventDef.effects, nextState, evalCtx);
-        nextState = res.state;
-
-        // R2-P1-9: Check for event.chooseOption or missions.chooseTarget side effects
-        const chooseOpt = res.sideEffects.find((se) => se.kind === "choose_option_prompt");
-        if (chooseOpt !== undefined && chooseOpt.kind === "choose_option_prompt") {
-          const promptAlloc = allocateId(nextState, "prompt", "prm_event_opt");
-          const prompt: DecisionPrompt = {
-            promptId: promptAlloc.id,
-            role: chooseOpt.chooserRole,
-            kind: "event.chooseOption",
-            context: {
-              frameId: frame.frameId,
-              environId: frame.environId,
-              eventId: eventDef.id,
-              options: chooseOpt.options,
-            },
-          };
-          return {
-            state: promptAlloc.state,
-            step: {
-              kind: "await",
-              frame: {
-                ...extFrame,
-                pendingEventTargetGroupId: targetGroup?.id ?? null,
-                pendingRemainingEffects: res.remainingEffects,
-                pendingBoundBaseController: res.boundBaseController,
-              },
-              decision: { mode: "single", prompt },
-            },
-          };
-        }
-
-        const chooseTarget = res.sideEffects.find((se) => se.kind === "choose_target_prompt");
-        if (chooseTarget !== undefined && chooseTarget.kind === "choose_target_prompt") {
-          const promptAlloc = allocateId(nextState, "prompt", "prm_evt_target");
-          const prompt: DecisionPrompt = {
-            promptId: promptAlloc.id,
-            role: chooseTarget.chooserRole,
-            kind: "missions.chooseTarget",
-            context: {
-              frameId: frame.frameId,
-              environId: frame.environId,
-              targetKind: chooseTarget.targetKind,
-              eligibleTargetIds: chooseTarget.eligibleTargetIds,
-            },
-          };
-          return {
-            state: promptAlloc.state,
-            step: {
-              kind: "await",
-              frame: {
-                ...extFrame,
-                pendingEventTargetGroupId: targetGroup?.id ?? null,
-                pendingTargetStage: "event",
-                pendingRemainingEffects: res.remainingEffects,
-                pendingBoundBaseController: res.boundBaseController,
-                ...(chooseTarget.revealScopeId !== undefined
-                  ? { pendingTargetRevealScopeId: chooseTarget.revealScopeId }
-                  : {}),
-              },
-              decision: { mode: "single", prompt },
-            },
-          };
-        }
-
-        // Check for interrupt side effects (search, found_attack, creature, residents)
-        const interruptFrame = buildInterruptFrameFromSideEffects(
-          nextState,
-          res.sideEffects,
-          frame.environId,
-          phasingRole,
-          targetGroup,
-          services.context,
-        );
-        if (interruptFrame !== null) {
-          if (interruptFrame.kind === "choose_force_prompt") {
-            return {
-              state: interruptFrame.state,
-              step: {
-                kind: "await",
-                frame: {
-                  ...extFrame,
-                  processedTargetIds:
-                    targetGroup !== undefined
-                      ? [...frame.processedTargetIds, targetGroup.id]
-                      : frame.processedTargetIds,
-                },
-                decision: { mode: "single", prompt: interruptFrame.prompt },
-              },
-            };
-          }
-          return {
-            state: interruptFrame.state,
-            step: {
-              kind: "push",
-              parent: { ...extFrame, eventCursor: 1, eventFired: true },
-              child: interruptFrame.frame,
-            },
-          };
-        }
-        return {
-          state: nextState,
-          step: { kind: "continue", frame: { ...extFrame, eventCursor: 1, eventFired: true } },
-        };
+        return dispatchEventEffectResult(res, res.state, targetGroup, extFrame);
       }
       return {
         state: nextState,
@@ -1754,121 +1598,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
         deferPlayerChoices: true,
       });
-      nextState = exec.state;
-
-      // RC2-P1-1: Handle choose_option_prompt returned by deferPlayerChoices (e.g. 2-letter Sabotage S)
-      const optionPrompt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
-      if (optionPrompt !== undefined && optionPrompt.kind === "choose_option_prompt") {
-        const promptAlloc = allocateId(nextState, "prompt", "prm_mis_opt");
-        const prompt: DecisionPrompt = {
-          promptId: promptAlloc.id,
-          role: optionPrompt.chooserRole,
-          kind: "event.chooseOption",
-          context: {
-            frameId: frame.frameId,
-            environId: frame.environId,
-            groupId: group.id,
-            options: optionPrompt.options,
-          },
-        };
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...workingFrame,
-              pendingOptionStage: "letter",
-              pendingOptionGroupId: group.id,
-              pendingOptionLetters: nextLetters,
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-            },
-            decision: { mode: "single", prompt },
-          },
-        };
-      }
-
-      // R2-P1-9: Handle reward.assign or missions.chooseTarget from mission outcome
-      const rewardPrompt = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
-      if (rewardPrompt !== undefined && rewardPrompt.kind === "reward_assign_prompt") {
-        const promptAlloc = allocateId(nextState, "prompt", "prm_reward_assign");
-        const prompt: DecisionPrompt = {
-          promptId: promptAlloc.id,
-          role: rewardPrompt.chooserRole,
-          kind: "reward.assign",
-          context: {
-            frameId: frame.frameId,
-            environId: frame.environId,
-            possessionId: rewardPrompt.possessionId,
-            eligibleOperativeIds: rewardPrompt.eligibleOperativeIds,
-          },
-        };
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...workingFrame,
-              pendingRewardPossessionId: rewardPrompt.possessionId,
-              pendingRewardGroupId: group.id,
-            },
-            decision: { mode: "single", prompt },
-          },
-        };
-      }
-
-      const targetPrompt = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
-      if (targetPrompt !== undefined && targetPrompt.kind === "choose_target_prompt") {
-        const promptAlloc = allocateId(nextState, "prompt", "prm_mis_target");
-        const prompt: DecisionPrompt = {
-          promptId: promptAlloc.id,
-          role: targetPrompt.chooserRole,
-          kind: "missions.chooseTarget",
-          context: {
-            frameId: frame.frameId,
-            environId: frame.environId,
-            groupId: group.id,
-            targetKind: targetPrompt.targetKind,
-            eligibleTargetIds: targetPrompt.eligibleTargetIds,
-          },
-        };
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...workingFrame,
-              pendingTargetStage: "letter",
-              pendingTargetGroupId: group.id,
-              pendingTargetLetters: nextLetters,
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-              ...(targetPrompt.revealScopeId !== undefined
-                ? { pendingTargetRevealScopeId: targetPrompt.revealScopeId }
-                : {}),
-            },
-            decision: { mode: "single", prompt },
-          },
-        };
-      }
-
-      // If `start_rebellion` emitted RebellionSpawnFrame, push it and resume exact letterCursor + 1!
-      const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
-      if (spawnFrame !== undefined) {
-        return {
-          state: nextState,
-          step: {
-            kind: "push",
-            parent: { ...workingFrame, letterCursor: workingFrame.letterCursor + 1 },
-            child: spawnFrame,
-          },
-        };
-      }
-
-      return {
-        state: nextState,
-        step: { kind: "continue", frame: { ...workingFrame, letterCursor: workingFrame.letterCursor + 1 } },
-      };
+      return dispatchLetterEffectResult(exec, exec.state, group, nextLetters, workingFrame);
     }
 
     // Multi-letter mission meeting minLetters (e.g. D/C/S/I/T/F at >=1, Stop R at >=2) -> Bank or Continue
@@ -2235,6 +1965,9 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
         ...(choices !== undefined ? { choices } : {}),
       });
       nextState = exec.state;
+      const carrySpawn: RebellionSpawnFrame | undefined =
+        extFrame.pendingSpawnFrame ??
+        exec.pendingFrames.find((f): f is RebellionSpawnFrame => f.kind === "rebellion_spawn");
 
       // RC2-P2-9: Handle deferred option/target/reward prompts on bank path
       const optionPrompt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
@@ -2261,7 +1994,9 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
               pendingChoiceKind: "option",
               pendingRemainingEffects: exec.remainingEffects,
               pendingBoundBaseController: exec.boundBaseController,
+              pendingRewardPossessionId: undefined,
               pendingTargetRevealScopeId: undefined,
+              pendingSpawnFrame: carrySpawn,
               chosenOptionId: undefined,
             } as ExtendedMissionGroupResolutionFrame,
             decision: { mode: "single", prompt },
@@ -2294,6 +2029,7 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
               pendingRemainingEffects: exec.remainingEffects,
               pendingBoundBaseController: exec.boundBaseController,
               pendingTargetRevealScopeId: undefined,
+              pendingSpawnFrame: carrySpawn,
               chosenOptionId: undefined,
             } as ExtendedMissionGroupResolutionFrame,
             decision: { mode: "single", prompt },
@@ -2325,7 +2061,9 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
               pendingChoiceKind: "target",
               pendingRemainingEffects: exec.remainingEffects,
               pendingBoundBaseController: exec.boundBaseController,
+              pendingRewardPossessionId: undefined,
               pendingTargetRevealScopeId: targetPrompt.revealScopeId,
+              pendingSpawnFrame: carrySpawn,
               chosenOptionId: undefined,
             } as ExtendedMissionGroupResolutionFrame,
             decision: { mode: "single", prompt },
@@ -2333,14 +2071,23 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
         };
       }
 
-      const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
-      if (spawnFrame !== undefined) {
+      if (carrySpawn !== undefined) {
         return {
           state: nextState,
           step: {
             kind: "push",
-            parent: { ...extFrame, bankedState: "banked" },
-            child: spawnFrame,
+            parent: {
+              ...extFrame,
+              bankedState: "banked",
+              pendingChoiceKind: undefined,
+              pendingRewardPossessionId: undefined,
+              pendingTargetRevealScopeId: undefined,
+              pendingRemainingEffects: undefined,
+              pendingBoundBaseController: undefined,
+              pendingSpawnFrame: undefined,
+              chosenOptionId: undefined,
+            } as ExtendedMissionGroupResolutionFrame,
+            child: carrySpawn,
           },
         };
       }
@@ -2445,6 +2192,29 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
           },
         };
       }
+    }
+    if (extFrame.pendingRemainingEffects !== undefined && extFrame.pendingRemainingEffects.length > 0) {
+      return completeBankWithEffects(nextState);
+    }
+    if (extFrame.pendingSpawnFrame !== undefined) {
+      return {
+        state: nextState,
+        step: {
+          kind: "push",
+          parent: {
+            ...extFrame,
+            bankedState: "banked",
+            pendingChoiceKind: undefined,
+            pendingRewardPossessionId: undefined,
+            pendingTargetRevealScopeId: undefined,
+            pendingRemainingEffects: undefined,
+            pendingBoundBaseController: undefined,
+            pendingSpawnFrame: undefined,
+            chosenOptionId: undefined,
+          } as ExtendedMissionGroupResolutionFrame,
+          child: extFrame.pendingSpawnFrame,
+        },
+      };
     }
     return {
       state: nextState,
@@ -2615,6 +2385,9 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
       });
       nextState = exec.state;
 
+      const carrySpawn: RebellionSpawnFrame | undefined =
+        extFrame.pendingSpawnFrame ??
+        exec.pendingFrames.find((f): f is RebellionSpawnFrame => f.kind === "rebellion_spawn");
       // RC2-P2-9: Handle deferred choices in bonus draw path
       const optionPrompt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
       if (optionPrompt !== undefined && optionPrompt.kind === "choose_option_prompt") {
@@ -2641,7 +2414,9 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
               pendingChoiceKind: "option",
               pendingRemainingEffects: exec.remainingEffects,
               pendingBoundBaseController: exec.boundBaseController,
+              pendingRewardPossessionId: undefined,
               pendingTargetRevealScopeId: undefined,
+              pendingSpawnFrame: carrySpawn,
               chosenOptionId: undefined,
             } as ExtendedBonusDrawBatchFrame,
             decision: { mode: "single", prompt },
@@ -2675,6 +2450,7 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
               pendingRemainingEffects: exec.remainingEffects,
               pendingBoundBaseController: exec.boundBaseController,
               pendingTargetRevealScopeId: undefined,
+              pendingSpawnFrame: carrySpawn,
               chosenOptionId: undefined,
             } as ExtendedBonusDrawBatchFrame,
             decision: { mode: "single", prompt },
@@ -2707,7 +2483,9 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
               pendingChoiceKind: "target",
               pendingRemainingEffects: exec.remainingEffects,
               pendingBoundBaseController: exec.boundBaseController,
+              pendingRewardPossessionId: undefined,
               pendingTargetRevealScopeId: targetPrompt.revealScopeId,
+              pendingSpawnFrame: carrySpawn,
               chosenOptionId: undefined,
             } as ExtendedBonusDrawBatchFrame,
             decision: { mode: "single", prompt },
@@ -2715,14 +2493,24 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
         };
       }
 
-      const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
-      if (spawnFrame !== undefined) {
+      if (carrySpawn !== undefined) {
         return {
           state: nextState,
           step: {
             kind: "push",
-            parent: { ...extFrame, resolvedLetters: totalLetters, failureEffectStatus: "not_applicable" },
-            child: spawnFrame,
+            parent: {
+              ...extFrame,
+              resolvedLetters: totalLetters,
+              failureEffectStatus: "not_applicable",
+              pendingChoiceKind: undefined,
+              pendingRewardPossessionId: undefined,
+              pendingTargetRevealScopeId: undefined,
+              pendingRemainingEffects: undefined,
+              pendingBoundBaseController: undefined,
+              pendingSpawnFrame: undefined,
+              chosenOptionId: undefined,
+            } as ExtendedBonusDrawBatchFrame,
+            child: carrySpawn,
           },
         };
       }
@@ -2835,6 +2623,30 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
           },
         };
       }
+    }
+    if (extFrame.pendingRemainingEffects !== undefined && extFrame.pendingRemainingEffects.length > 0) {
+      return applyBonusOutcome(nextState, extFrame.pendingLetters ?? frame.resolvedLetters);
+    }
+    if (extFrame.pendingSpawnFrame !== undefined) {
+      return {
+        state: nextState,
+        step: {
+          kind: "push",
+          parent: {
+            ...extFrame,
+            resolvedLetters: extFrame.pendingLetters ?? frame.resolvedLetters,
+            failureEffectStatus: "not_applicable",
+            pendingChoiceKind: undefined,
+            pendingRewardPossessionId: undefined,
+            pendingTargetRevealScopeId: undefined,
+            pendingRemainingEffects: undefined,
+            pendingBoundBaseController: undefined,
+            pendingSpawnFrame: undefined,
+            chosenOptionId: undefined,
+          } as ExtendedBonusDrawBatchFrame,
+          child: extFrame.pendingSpawnFrame,
+        },
+      };
     }
     const released = releaseBonusDrawBatch(nextState, frame.frameId);
     return {
@@ -2985,7 +2797,150 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
   let nextState = state;
   const processed = new Set<EntityId>(extFrame.processedCleanupGroupIds ?? []);
 
-  // Handle resumed deferred choices in cleanup (RC2-P2-8 & RC2-P2-9)
+  const dispatchCleanupEffectResult = (
+    exec: EffectExecutionResult,
+    stateAfterExec: GameState,
+    group: MissionGroupState,
+    letters: number,
+  ): ReturnType<FrameHandler<"mission_cleanup">> => {
+    const carrySpawn: RebellionSpawnFrame | undefined =
+      extFrame.pendingSpawnFrame ??
+      exec.pendingFrames.find((f): f is RebellionSpawnFrame => f.kind === "rebellion_spawn");
+    const clearedBase: ExtendedMissionCleanupFrame = {
+      ...extFrame,
+      processedCleanupGroupIds: [...processed],
+      pendingCleanupGroupId: undefined,
+      pendingCleanupLetters: undefined,
+      pendingChoiceKind: undefined,
+      pendingRewardPossessionId: undefined,
+      pendingTargetRevealScopeId: undefined,
+      pendingRemainingEffects: undefined,
+      pendingBoundBaseController: undefined,
+      pendingSpawnFrame: undefined,
+      chosenOptionId: undefined,
+    };
+    const nextOpt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
+    if (nextOpt !== undefined && nextOpt.kind === "choose_option_prompt") {
+      const promptAlloc = allocateId(stateAfterExec, "prompt", "prm_clean_opt");
+      return {
+        state: promptAlloc.state,
+        step: {
+          kind: "await",
+          frame: {
+            ...clearedBase,
+            pendingCleanupGroupId: group.id,
+            pendingCleanupLetters: letters,
+            pendingChoiceKind: "option",
+            pendingRemainingEffects: exec.remainingEffects,
+            pendingBoundBaseController: exec.boundBaseController,
+            pendingSpawnFrame: carrySpawn,
+          } as ExtendedMissionCleanupFrame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: promptAlloc.id,
+              role: nextOpt.chooserRole,
+              kind: "event.chooseOption",
+              context: {
+                frameId: frame.frameId,
+                environId: frame.environId,
+                groupId: group.id,
+                options: nextOpt.options,
+              },
+            },
+          },
+        },
+      };
+    }
+    const nextReward = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
+    if (nextReward !== undefined && nextReward.kind === "reward_assign_prompt") {
+      const promptAlloc = allocateId(stateAfterExec, "prompt", "prm_clean_reward");
+      return {
+        state: promptAlloc.state,
+        step: {
+          kind: "await",
+          frame: {
+            ...clearedBase,
+            pendingCleanupGroupId: group.id,
+            pendingCleanupLetters: letters,
+            pendingChoiceKind: "reward",
+            pendingRewardPossessionId: nextReward.possessionId,
+            pendingRemainingEffects: exec.remainingEffects,
+            pendingBoundBaseController: exec.boundBaseController,
+            pendingSpawnFrame: carrySpawn,
+          } as ExtendedMissionCleanupFrame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: promptAlloc.id,
+              role: nextReward.chooserRole,
+              kind: "reward.assign",
+              context: {
+                frameId: frame.frameId,
+                environId: frame.environId,
+                possessionId: nextReward.possessionId,
+                eligibleOperativeIds: nextReward.eligibleOperativeIds,
+              },
+            },
+          },
+        },
+      };
+    }
+    const nextTarget = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
+    if (nextTarget !== undefined && nextTarget.kind === "choose_target_prompt") {
+      const promptAlloc = allocateId(stateAfterExec, "prompt", "prm_clean_target");
+      return {
+        state: promptAlloc.state,
+        step: {
+          kind: "await",
+          frame: {
+            ...clearedBase,
+            pendingCleanupGroupId: group.id,
+            pendingCleanupLetters: letters,
+            pendingChoiceKind: "target",
+            pendingRemainingEffects: exec.remainingEffects,
+            pendingBoundBaseController: exec.boundBaseController,
+            pendingTargetRevealScopeId: nextTarget.revealScopeId,
+            pendingSpawnFrame: carrySpawn,
+          } as ExtendedMissionCleanupFrame,
+          decision: {
+            mode: "single",
+            prompt: {
+              promptId: promptAlloc.id,
+              role: nextTarget.chooserRole,
+              kind: "missions.chooseTarget",
+              context: {
+                frameId: frame.frameId,
+                environId: frame.environId,
+                ...(env !== undefined ? { planetId: env.planetId } : {}),
+                groupId: group.id,
+                missionCode: group.missionCode,
+                targetKind: nextTarget.targetKind,
+                eligibleTargetIds: nextTarget.eligibleTargetIds,
+              },
+            },
+          },
+        },
+      };
+    }
+    processed.add(group.id);
+    const doneBase: ExtendedMissionCleanupFrame = {
+      ...clearedBase,
+      processedCleanupGroupIds: [...processed],
+    };
+    if (carrySpawn !== undefined) {
+      return {
+        state: stateAfterExec,
+        step: { kind: "push", parent: doneBase, child: carrySpawn },
+      };
+    }
+    return {
+      state: stateAfterExec,
+      step: { kind: "continue", frame: doneBase },
+    };
+  };
+
+  // Handle resumed deferred choices in cleanup (RC2-P2-8, RC2-P2-9, #1, #4, #5)
   if (input.kind === "action" && extFrame.pendingCleanupGroupId !== undefined) {
     const groupId = extFrame.pendingCleanupGroupId;
     const group = board.missionGroups[groupId];
@@ -3028,7 +2983,6 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
           },
         };
       }
-      // Fall through to execute outcome for this group
       if (missionDef !== undefined && env !== undefined) {
         const b2 = requireBoard(nextState);
         nextState = {
@@ -3053,122 +3007,7 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
           ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
           deferPlayerChoices: true,
         });
-        nextState = exec.state;
-        const opt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
-        if (opt !== undefined && opt.kind === "choose_option_prompt") {
-          const promptAlloc = allocateId(nextState, "prompt", "prm_clean_opt");
-          return {
-            state: promptAlloc.state,
-            step: {
-              kind: "await",
-              frame: {
-                ...extFrame,
-                pendingChoiceKind: "option",
-                pendingRemainingEffects: exec.remainingEffects,
-                pendingBoundBaseController: exec.boundBaseController,
-                pendingTargetRevealScopeId: undefined,
-                chosenOptionId: undefined,
-              },
-              decision: {
-                mode: "single",
-                prompt: {
-                  promptId: promptAlloc.id,
-                  role: opt.chooserRole,
-                  kind: "event.chooseOption",
-                  context: { frameId: frame.frameId, environId: frame.environId, groupId: group.id, options: opt.options },
-                },
-              },
-            },
-          };
-        }
-        const rewardPrompt = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
-        if (rewardPrompt !== undefined && rewardPrompt.kind === "reward_assign_prompt") {
-          const promptAlloc = allocateId(nextState, "prompt", "prm_clean_reward");
-          return {
-            state: promptAlloc.state,
-            step: {
-              kind: "await",
-              frame: {
-                ...extFrame,
-                pendingChoiceKind: "reward",
-                pendingRewardPossessionId: rewardPrompt.possessionId,
-                pendingRemainingEffects: exec.remainingEffects,
-                pendingBoundBaseController: exec.boundBaseController,
-                pendingTargetRevealScopeId: undefined,
-                chosenOptionId: undefined,
-              },
-              decision: {
-                mode: "single",
-                prompt: {
-                  promptId: promptAlloc.id,
-                  role: rewardPrompt.chooserRole,
-                  kind: "reward.assign",
-                  context: {
-                    frameId: frame.frameId,
-                    environId: frame.environId,
-                    possessionId: rewardPrompt.possessionId,
-                    eligibleOperativeIds: rewardPrompt.eligibleOperativeIds,
-                  },
-                },
-              },
-            },
-          };
-        }
-        const targetPrompt = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
-        if (targetPrompt !== undefined && targetPrompt.kind === "choose_target_prompt") {
-          const promptAlloc = allocateId(nextState, "prompt", "prm_clean_target");
-          return {
-            state: promptAlloc.state,
-            step: {
-              kind: "await",
-              frame: {
-                ...extFrame,
-                pendingChoiceKind: "target",
-                pendingRemainingEffects: exec.remainingEffects,
-                pendingBoundBaseController: exec.boundBaseController,
-                pendingTargetRevealScopeId: targetPrompt.revealScopeId,
-                chosenOptionId: undefined,
-              },
-              decision: {
-                mode: "single",
-                prompt: {
-                  promptId: promptAlloc.id,
-                  role: targetPrompt.chooserRole,
-                  kind: "missions.chooseTarget",
-                  context: {
-                    frameId: frame.frameId,
-                    environId: frame.environId,
-                    planetId: env.planetId,
-                    groupId: group.id,
-                    missionCode: group.missionCode,
-                    targetKind: targetPrompt.targetKind,
-                    eligibleTargetIds: targetPrompt.eligibleTargetIds,
-                  },
-                },
-              },
-            },
-          };
-        }
-        const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
-        if (spawnFrame !== undefined) {
-          processed.add(group.id);
-          return {
-            state: nextState,
-            step: {
-              kind: "push",
-              parent: {
-                ...extFrame,
-                processedCleanupGroupIds: [...processed],
-                pendingCleanupGroupId: undefined,
-                pendingRemainingEffects: undefined,
-                pendingBoundBaseController: undefined,
-                pendingTargetRevealScopeId: undefined,
-                chosenOptionId: undefined,
-              },
-              child: spawnFrame,
-            },
-          };
-        }
+        return dispatchCleanupEffectResult(exec, exec.state, group, letters);
       }
       processed.add(group.id);
       return {
@@ -3181,6 +3020,7 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
             pendingCleanupGroupId: undefined,
             pendingRemainingEffects: undefined,
             pendingBoundBaseController: undefined,
+            pendingSpawnFrame: undefined,
           },
         },
       };
@@ -3207,148 +3047,7 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         deferPlayerChoices: true,
         ...(chosenOptionId !== undefined ? { choices: { chosenOptionId } } : {}),
       });
-      const nextOpt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
-      if (nextOpt !== undefined && nextOpt.kind === "choose_option_prompt") {
-        const promptAlloc = allocateId(exec.state, "prompt", "prm_clean_opt");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: group.id,
-              pendingCleanupLetters: letters,
-              pendingChoiceKind: "option",
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-              pendingTargetRevealScopeId: undefined,
-              chosenOptionId: undefined,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: nextOpt.chooserRole,
-                kind: "event.chooseOption",
-                context: { frameId: frame.frameId, environId: frame.environId, groupId: group.id, options: nextOpt.options },
-              },
-            },
-          },
-        };
-      }
-      const nextReward = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
-      if (nextReward !== undefined && nextReward.kind === "reward_assign_prompt") {
-        const promptAlloc = allocateId(exec.state, "prompt", "prm_clean_reward");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: group.id,
-              pendingCleanupLetters: letters,
-              pendingChoiceKind: "reward",
-              pendingRewardPossessionId: nextReward.possessionId,
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-              pendingTargetRevealScopeId: undefined,
-              chosenOptionId: undefined,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: nextReward.chooserRole,
-                kind: "reward.assign",
-                context: {
-                  frameId: frame.frameId,
-                  environId: frame.environId,
-                  possessionId: nextReward.possessionId,
-                  eligibleOperativeIds: nextReward.eligibleOperativeIds,
-                },
-              },
-            },
-          },
-        };
-      }
-      const targetPrompt = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
-      if (targetPrompt !== undefined && targetPrompt.kind === "choose_target_prompt") {
-        const promptAlloc = allocateId(exec.state, "prompt", "prm_clean_target");
-        const prompt: DecisionPrompt = {
-          promptId: promptAlloc.id,
-          role: targetPrompt.chooserRole,
-          kind: "missions.chooseTarget",
-          context: {
-            frameId: frame.frameId,
-            environId: frame.environId,
-            planetId: env.planetId,
-            groupId: group.id,
-            missionCode: group.missionCode,
-            targetKind: targetPrompt.targetKind,
-            eligibleTargetIds: targetPrompt.eligibleTargetIds,
-          },
-        };
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: group.id,
-              pendingCleanupLetters: letters,
-              pendingChoiceKind: "target",
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-              pendingTargetRevealScopeId: targetPrompt.revealScopeId,
-              chosenOptionId: undefined,
-            },
-            decision: { mode: "single", prompt },
-          },
-        };
-      }
-      const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
-      if (spawnFrame !== undefined) {
-        processed.add(group.id);
-        return {
-          state: exec.state,
-          step: {
-            kind: "push",
-            parent: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: undefined,
-              pendingRemainingEffects: undefined,
-              pendingBoundBaseController: undefined,
-              chosenOptionId: undefined,
-            },
-            child: spawnFrame,
-          },
-        };
-      }
-      const afterExpire = expireTemporaryTargetReveal(
-        exec.state,
-        extFrame.pendingTargetRevealScopeId,
-        services.context,
-      );
-      processed.add(group.id);
-      return {
-        state: afterExpire,
-        step: {
-          kind: "continue",
-          frame: {
-            ...extFrame,
-            processedCleanupGroupIds: [...processed],
-            pendingCleanupGroupId: undefined,
-            pendingTargetRevealScopeId: undefined,
-            pendingRemainingEffects: undefined,
-            pendingBoundBaseController: undefined,
-            chosenOptionId: undefined,
-          },
-        },
-      };
+      return dispatchCleanupEffectResult(exec, exec.state, group, letters);
     }
 
     if (input.action.kind === "missions.chooseTarget" && group !== undefined && missionDef !== undefined && env !== undefined) {
@@ -3389,146 +3088,7 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         extFrame.pendingTargetRevealScopeId,
         services.context,
       );
-      const nextOpt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
-      if (nextOpt !== undefined && nextOpt.kind === "choose_option_prompt") {
-        const promptAlloc = allocateId(afterExpire, "prompt", "prm_clean_opt");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: group.id,
-              pendingCleanupLetters: letters,
-              pendingChoiceKind: "option",
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-              pendingTargetRevealScopeId: undefined,
-              chosenOptionId: undefined,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: nextOpt.chooserRole,
-                kind: "event.chooseOption",
-                context: { frameId: frame.frameId, environId: frame.environId, groupId: group.id, options: nextOpt.options },
-              },
-            },
-          },
-        };
-      }
-      const nextReward = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
-      if (nextReward !== undefined && nextReward.kind === "reward_assign_prompt") {
-        const promptAlloc = allocateId(afterExpire, "prompt", "prm_clean_reward");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: group.id,
-              pendingCleanupLetters: letters,
-              pendingChoiceKind: "reward",
-              pendingRewardPossessionId: nextReward.possessionId,
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-              pendingTargetRevealScopeId: undefined,
-              chosenOptionId: undefined,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: nextReward.chooserRole,
-                kind: "reward.assign",
-                context: {
-                  frameId: frame.frameId,
-                  environId: frame.environId,
-                  possessionId: nextReward.possessionId,
-                  eligibleOperativeIds: nextReward.eligibleOperativeIds,
-                },
-              },
-            },
-          },
-        };
-      }
-      const nextTarget = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
-      if (nextTarget !== undefined && nextTarget.kind === "choose_target_prompt") {
-        const promptAlloc = allocateId(afterExpire, "prompt", "prm_clean_target");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: group.id,
-              pendingCleanupLetters: letters,
-              pendingChoiceKind: "target",
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-              pendingTargetRevealScopeId: nextTarget.revealScopeId,
-              chosenOptionId: undefined,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: nextTarget.chooserRole,
-                kind: "missions.chooseTarget",
-                context: {
-                  frameId: frame.frameId,
-                  environId: frame.environId,
-                  planetId: env.planetId,
-                  groupId: group.id,
-                  missionCode: group.missionCode,
-                  targetKind: nextTarget.targetKind,
-                  eligibleTargetIds: nextTarget.eligibleTargetIds,
-                },
-              },
-            },
-          },
-        };
-      }
-      const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
-      if (spawnFrame !== undefined) {
-        processed.add(group.id);
-        return {
-          state: afterExpire,
-          step: {
-            kind: "push",
-            parent: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: undefined,
-              pendingTargetRevealScopeId: undefined,
-              pendingRemainingEffects: undefined,
-              pendingBoundBaseController: undefined,
-              chosenOptionId: undefined,
-            },
-            child: spawnFrame,
-          },
-        };
-      }
-      processed.add(group.id);
-      return {
-        state: afterExpire,
-        step: {
-          kind: "continue",
-          frame: {
-            ...extFrame,
-            processedCleanupGroupIds: [...processed],
-            pendingCleanupGroupId: undefined,
-            pendingTargetRevealScopeId: undefined,
-            pendingRemainingEffects: undefined,
-            pendingBoundBaseController: undefined,
-            chosenOptionId: undefined,
-          },
-        },
-      };
+      return dispatchCleanupEffectResult(exec, afterExpire, group, letters);
     }
 
     if (input.action.kind === "reward.assign" && group !== undefined) {
@@ -3550,13 +3110,47 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
           };
         }
       }
+      const tail = extFrame.pendingRemainingEffects;
+      if (tail !== undefined && tail.length > 0 && env !== undefined) {
+        const exec = executeEffects(tail, nextState, {
+          ruleContext: services.context,
+          actorRole: group.role,
+          actorKind: group.isCamp ? "camp" : "operative_group",
+          environId: frame.environId,
+          planetId: env.planetId,
+          groupId: group.id,
+          missionCode: group.missionCode,
+          ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+          ...(extFrame.pendingBoundBaseController !== undefined
+            ? { boundBaseController: extFrame.pendingBoundBaseController }
+            : {}),
+          deferPlayerChoices: true,
+        });
+        return dispatchCleanupEffectResult(exec, exec.state, group, letters);
+      }
       processed.add(group.id);
+      const doneBase: ExtendedMissionCleanupFrame = {
+        ...extFrame,
+        processedCleanupGroupIds: [...processed],
+        pendingCleanupGroupId: undefined,
+        pendingCleanupLetters: undefined,
+        pendingChoiceKind: undefined,
+        pendingRewardPossessionId: undefined,
+        pendingTargetRevealScopeId: undefined,
+        pendingRemainingEffects: undefined,
+        pendingBoundBaseController: undefined,
+        pendingSpawnFrame: undefined,
+        chosenOptionId: undefined,
+      };
+      if (extFrame.pendingSpawnFrame !== undefined) {
+        return {
+          state: nextState,
+          step: { kind: "push", parent: doneBase, child: extFrame.pendingSpawnFrame },
+        };
+      }
       return {
         state: nextState,
-        step: {
-          kind: "continue",
-          frame: { ...extFrame, processedCleanupGroupIds: [...processed], pendingCleanupGroupId: undefined },
-        },
+        step: { kind: "continue", frame: doneBase },
       };
     }
   }
@@ -3671,104 +3265,17 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         deferPlayerChoices: true,
       });
       nextState = exec.state;
-
-      // RC2-P2-9: Handle deferred option/target/reward prompts in cleanup path
-      const optPrompt = exec.sideEffects.find((se) => se.kind === "choose_option_prompt");
-      if (optPrompt !== undefined && optPrompt.kind === "choose_option_prompt") {
-        const promptAlloc = allocateId(nextState, "prompt", "prm_clean_opt");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: group.id,
-              pendingCleanupLetters: capped,
-              pendingChoiceKind: "option",
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: optPrompt.chooserRole,
-                kind: "event.chooseOption",
-                context: { frameId: frame.frameId, environId: frame.environId, groupId: group.id, options: optPrompt.options },
-              },
-            },
-          },
-        };
-      }
-      const rewardPrompt = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
-      if (rewardPrompt !== undefined && rewardPrompt.kind === "reward_assign_prompt") {
-        const promptAlloc = allocateId(nextState, "prompt", "prm_clean_reward");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: group.id,
-              pendingCleanupLetters: capped,
-              pendingChoiceKind: "reward",
-              pendingRewardPossessionId: rewardPrompt.possessionId,
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: rewardPrompt.chooserRole,
-                kind: "reward.assign",
-                context: {
-                  frameId: frame.frameId,
-                  environId: frame.environId,
-                  possessionId: rewardPrompt.possessionId,
-                  eligibleOperativeIds: rewardPrompt.eligibleOperativeIds,
-                },
-              },
-            },
-          },
-        };
-      }
-      const targetPrompt = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
-      if (targetPrompt !== undefined && targetPrompt.kind === "choose_target_prompt") {
-        const promptAlloc = allocateId(nextState, "prompt", "prm_clean_target");
-        return {
-          state: promptAlloc.state,
-          step: {
-            kind: "await",
-            frame: {
-              ...extFrame,
-              processedCleanupGroupIds: [...processed],
-              pendingCleanupGroupId: group.id,
-              pendingCleanupLetters: capped,
-              pendingChoiceKind: "target",
-              pendingRemainingEffects: exec.remainingEffects,
-              pendingBoundBaseController: exec.boundBaseController,
-              ...(targetPrompt.revealScopeId !== undefined
-                ? { pendingTargetRevealScopeId: targetPrompt.revealScopeId }
-                : {}),
-            },
-            decision: {
-              mode: "single",
-              prompt: {
-                promptId: promptAlloc.id,
-                role: targetPrompt.chooserRole,
-                kind: "missions.chooseTarget",
-                context: {
-                  frameId: frame.frameId,
-                  environId: frame.environId,
-                  groupId: group.id,
-                  targetKind: targetPrompt.targetKind,
-                  eligibleTargetIds: targetPrompt.eligibleTargetIds,
-                },
-              },
-            },
-          },
-        };
+      const hasDeferredPrompt = exec.sideEffects.some(
+        (se) =>
+          se.kind === "choose_option_prompt" ||
+          se.kind === "reward_assign_prompt" ||
+          se.kind === "choose_target_prompt",
+      );
+      const pendingSpawn = exec.pendingFrames.find(
+        (f): f is RebellionSpawnFrame => f.kind === "rebellion_spawn",
+      );
+      if (hasDeferredPrompt || pendingSpawn !== undefined) {
+        return dispatchCleanupEffectResult(exec, nextState, group, capped);
       }
       processed.add(group.id);
     } else {

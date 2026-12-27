@@ -64,7 +64,7 @@ import {
   type SeatPromptTokenSnapshot,
   type UndoCheckpointVerificationContext,
 } from "./replay.js";
-import { createRng, RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "./rng.js";
+import { createRng, restoreRng, RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "./rng.js";
 import {
   CANONICAL_ROLE_ORDER,
   collectCanonicalBarrierActions,
@@ -787,6 +787,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ? { expectedDeckMultiset: this.#expectedDeckMultiset }
         : {}),
       keepMobileRevealed: this.#getRulesetConfig().variantFlags.keepMobileRevealed,
+      possessionCountsVisible: this.#getRulesetConfig().visibility.possessionCountsVisible,
       unitTemplatesById: this.#unitTemplatesById,
     };
   }
@@ -1565,6 +1566,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       keepMobileRevealed:
         baseExpectations.keepMobileRevealed ??
         this.#getRulesetConfig().variantFlags.keepMobileRevealed,
+      possessionCountsVisible:
+        baseExpectations.possessionCountsVisible ??
+        this.#getRulesetConfig().visibility.possessionCountsVisible,
       undoAllowlist: baseExpectations.undoAllowlist ?? this.#undoAllowlist,
       ...(this.#kernel !== undefined
         ? {
@@ -2026,6 +2030,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         const { eventVisibilityBySeq: _vis, ...rest } = st;
         return rest;
       };
+      let capturedCheckpointState: GameState | undefined;
+      if (ctx.undoCheckpointRevision === 0) {
+        capturedCheckpointState = genesisSandbox.getStateSnapshot();
+      }
       const genesisStrippedHash = computeStateHash(stripVis(genesisSandbox.getStateSnapshot()), {
         barrierCommitments: null,
       });
@@ -2053,6 +2061,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
             message: `Legacy v2 save failed replay at revision ${rec.revision}: ${stepRes.error ?? "unknown error"}.`,
           };
         }
+        if (ctx.undoCheckpointRevision === rec.revision) {
+          capturedCheckpointState = genesisSandbox.getStateSnapshot();
+        }
         if (ctx.stateHashesByRevision?.[rec.revision] !== undefined) {
           const stepStrippedHash = computeStateHash(stripVis(genesisSandbox.getStateSnapshot()), {
             barrierCommitments: genesisSandbox.#barrierCommitments,
@@ -2066,6 +2077,25 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
               message: `Legacy v2 save hash mismatch at revision ${rec.revision}.`,
             };
           }
+        }
+      }
+      if (ctx.undoCheckpointState !== undefined) {
+        if (capturedCheckpointState === undefined) {
+          return {
+            ok: false,
+            message: "Legacy v2 undo checkpoint revision could not be reconstructed.",
+          };
+        }
+        const normCpRng = restoreRng(ctx.undoCheckpointState.rng);
+        const normLegacyCp: GameState = { ...ctx.undoCheckpointState, rng: normCpRng };
+        if (
+          computeStateHash(stripVis(capturedCheckpointState), { barrierCommitments: null }) !==
+          computeStateHash(normLegacyCp, { barrierCommitments: null })
+        ) {
+          return {
+            ok: false,
+            message: "Legacy v2 undo checkpoint state diverges from authoritative deterministic replay.",
+          };
         }
       }
       const finalReplayState = genesisSandbox.getStateSnapshot();
@@ -2114,6 +2144,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         upgradedStateHash: genesisSandbox.getStateHash(),
         upgradedStateHashesByRevision: genesisSandbox.getStateHashesByRevision(),
         upgradedProjectedHistory: replayedHistory,
+        ...(capturedCheckpointState !== undefined
+          ? { upgradedCheckpointState: capturedCheckpointState }
+          : {}),
       };
     } catch (err) {
       return {

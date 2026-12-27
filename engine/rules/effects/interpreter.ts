@@ -1234,7 +1234,9 @@ function executeSingleEffect(
             possessionId: picked.id,
             eligibleOperativeIds: [...eligibleHolders].sort(compareOrdinal),
           });
-          return { state: nextState, sideEffects, pendingFrames: [], events };
+          // Explicit empty remainingEffects marks this leaf as already drawn so resumption
+          // executes strictly the enclosing effect tail (never re-drawing this possession).
+          return { state: nextState, sideEffects, pendingFrames: [], events, remainingEffects: [] };
         }
 
         const recipientId =
@@ -2184,7 +2186,10 @@ function executeEffectsInternal(
     pendingFrames.push(...res.pendingFrames);
     events.push(...res.events);
     const pausedForPrompt = res.sideEffects.some(
-      (se) => se.kind === "choose_option_prompt" || se.kind === "choose_target_prompt",
+      (se) =>
+        se.kind === "choose_option_prompt" ||
+        se.kind === "choose_target_prompt" ||
+        se.kind === "reward_assign_prompt",
     );
     if (pausedForPrompt) {
       const tail = effects.slice(idx + 1);

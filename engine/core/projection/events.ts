@@ -892,12 +892,17 @@ export function materializeSingleEventForRole(
   globalToLocalSeq: ReadonlyMap<number, number>,
   options?: EventProjectionOptions,
 ): { readonly entry: EventLogEntry; readonly beat: PresentationBeat } {
-  const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(viewerRole, options);
+  const effectiveOpts: EventProjectionOptions =
+    options?.currentTurn !== undefined ? options : { ...options, currentTurn: event.turn };
+  const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(
+    viewerRole,
+    effectiveOpts,
+  );
   const preservedVisibleTokens = buildPreservedVisibleTokens(
     concealedUnitIds,
     concealedTemplateIds,
-    options?.board,
-    options?.unitTemplatesById,
+    effectiveOpts.board,
+    effectiveOpts.unitTemplatesById,
   );
   const parentGlobal = event.payload["causalParentGlobalSeq"];
   const causalParentSeq =
@@ -967,13 +972,32 @@ export function projectEventsForRole(
     return [];
   }
 
-  const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(viewerRole, options);
-  const preservedVisibleTokens = buildPreservedVisibleTokens(
-    concealedUnitIds,
-    concealedTemplateIds,
-    options?.board,
-    options?.unitTemplatesById,
-  );
+  const cacheByTurn = new Map<
+    number,
+    {
+      readonly concealedUnitIds: ReadonlySet<EntityId>;
+      readonly concealedTemplateIds: ReadonlySet<string>;
+      readonly preservedVisibleTokens: readonly string[];
+    }
+  >();
+  const getVisibilityForTurn = (turn: number) => {
+    const cached = cacheByTurn.get(turn);
+    if (cached !== undefined) return cached;
+    const effectiveOpts: EventProjectionOptions =
+      options?.currentTurn !== undefined ? options : { ...options, currentTurn: turn };
+    const sets = buildConcealedUnitSets(viewerRole, effectiveOpts);
+    const entry = {
+      ...sets,
+      preservedVisibleTokens: buildPreservedVisibleTokens(
+        sets.concealedUnitIds,
+        sets.concealedTemplateIds,
+        effectiveOpts.board,
+        effectiveOpts.unitTemplatesById,
+      ),
+    };
+    cacheByTurn.set(turn, entry);
+    return entry;
+  };
   const globalToLocalSeq = new Map<number, number>();
   const entries: EventLogEntry[] = [];
   let localSeq = 0;
@@ -993,6 +1017,8 @@ export function projectEventsForRole(
       typeof parentGlobal === "number" ? (globalToLocalSeq.get(parentGlobal) ?? null) : null;
 
     if (localSeq > afterViewerSeq) {
+      const { concealedUnitIds, concealedTemplateIds, preservedVisibleTokens } =
+        getVisibilityForTurn(event.turn);
       entries.push({
         seq: localSeq,
         turn: event.turn,
@@ -1059,13 +1085,32 @@ export function materializeBeatsForRole(
     return [];
   }
 
-  const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(viewerRole, options);
-  const preservedVisibleTokens = buildPreservedVisibleTokens(
-    concealedUnitIds,
-    concealedTemplateIds,
-    options?.board,
-    options?.unitTemplatesById,
-  );
+  const cacheByTurn = new Map<
+    number,
+    {
+      readonly concealedUnitIds: ReadonlySet<EntityId>;
+      readonly concealedTemplateIds: ReadonlySet<string>;
+      readonly preservedVisibleTokens: readonly string[];
+    }
+  >();
+  const getVisibilityForTurn = (turn: number) => {
+    const cached = cacheByTurn.get(turn);
+    if (cached !== undefined) return cached;
+    const effectiveOpts: EventProjectionOptions =
+      options?.currentTurn !== undefined ? options : { ...options, currentTurn: turn };
+    const sets = buildConcealedUnitSets(viewerRole, effectiveOpts);
+    const entry = {
+      ...sets,
+      preservedVisibleTokens: buildPreservedVisibleTokens(
+        sets.concealedUnitIds,
+        sets.concealedTemplateIds,
+        effectiveOpts.board,
+        effectiveOpts.unitTemplatesById,
+      ),
+    };
+    cacheByTurn.set(turn, entry);
+    return entry;
+  };
   const globalToLocalSeq = new Map<number, number>();
   const beats: PresentationBeat[] = [];
   let localSeq = 0;
@@ -1087,6 +1132,8 @@ export function materializeBeatsForRole(
     const parentGlobal = event.payload["causalParentGlobalSeq"];
     const causalParentSeq =
       typeof parentGlobal === "number" ? (globalToLocalSeq.get(parentGlobal) ?? null) : null;
+    const { concealedUnitIds, concealedTemplateIds, preservedVisibleTokens } =
+      getVisibilityForTurn(event.turn);
 
     beats.push({
       beatId: `beat_${localSeq}`,
@@ -1183,9 +1230,211 @@ function isPlainRecordValue(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Formats untrusted JSON values for diagnostics without invoking object `.toString()` / coercion (#8).
+ */
+export function formatUntrustedValue(value: unknown): string {
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (
+    typeof value === "number" ||
+    typeof value === "boolean" ||
+    value === null ||
+    value === undefined
+  ) {
+    return String(value);
+  }
+  return Array.isArray(value) ? "<array>" : `<${typeof value}>`;
+}
+
+export interface InitialLastKnownValidationOptions {
+  readonly isRevisionZero: boolean;
+  readonly currentTurn: number;
+  readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef> | undefined;
+  readonly revealGrants?: readonly RevealGrant[] | undefined;
+  readonly keepMobileRevealed?: boolean | undefined;
+  readonly possessionCountsVisible?: boolean | undefined;
+}
+
+const DYNAMIC_INITIAL_FACT_KEYS: ReadonlySet<string> = new Set([
+  "status",
+  "revealed",
+  "wounds",
+  "detected",
+  "lane",
+  "possessionCount",
+  "damaged",
+]);
+
+/**
+ * Authenticates a sequence-zero `LastKnownSnapshot` against authoritative board state,
+ * reveal rules, and visibility policies for units, operatives, and transports (#2).
+ */
+export function validateInitialLastKnownSnapshot(
+  snap: LastKnownSnapshot,
+  viewerRole: Role,
+  board: StarSystemBoardState,
+  options: InitialLastKnownValidationOptions,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const entityId = snap.entityId;
+  const facts = snap.disclosedFacts;
+
+  if (snap.observedTurn !== 1) {
+    return {
+      ok: false,
+      reason: `snapshot at observedSeq 0 must have observedTurn 1, got ${formatUntrustedValue(snap.observedTurn)}`,
+    };
+  }
+
+  if (!options.isRevisionZero) {
+    for (const fk of Object.keys(facts)) {
+      if (DYNAMIC_INITIAL_FACT_KEYS.has(fk)) {
+        return {
+          ok: false,
+          reason: `snapshot dynamic fact "${fk}" at observedSeq 0 cannot be corroborated after revision 0`,
+        };
+      }
+    }
+  }
+
+  const rawUnit =
+    isPlainRecordValue(board.units) && Object.hasOwn(board.units, entityId)
+      ? board.units[entityId]
+      : undefined;
+  if (isPlainRecordValue(rawUnit)) {
+    const unit = rawUnit as unknown as StarSystemBoardState["units"][string];
+    if (unit.role !== viewerRole) {
+      const visible = isUnitVisibleToViewer(unit, viewerRole, options.unitTemplatesById?.get(unit.templateId), {
+        ...(options.unitTemplatesById !== undefined ? { unitTemplatesById: options.unitTemplatesById } : {}),
+        ...(options.keepMobileRevealed !== undefined
+          ? { keepMobileRevealed: options.keepMobileRevealed }
+          : {}),
+        currentTurn: options.currentTurn,
+        ...(options.revealGrants !== undefined ? { revealGrants: options.revealGrants } : {}),
+      });
+      if (!visible) {
+        return {
+          ok: false,
+          reason: `snapshot at observedSeq 0 lacks initial disclosure basis for unit "${entityId}"`,
+        };
+      }
+    }
+    if (options.isRevisionZero) {
+      if (snap.observedEnviron !== null && snap.observedEnviron !== unit.environId) {
+        return {
+          ok: false,
+          reason: `snapshot observedEnviron at revision 0 does not match unit "${entityId}"`,
+        };
+      }
+      if (Object.hasOwn(facts, "status") && facts["status"] !== unit.status) {
+        return {
+          ok: false,
+          reason: `snapshot status at revision 0 does not match unit "${entityId}"`,
+        };
+      }
+      if (Object.hasOwn(facts, "revealed") && facts["revealed"] !== unit.revealed) {
+        return {
+          ok: false,
+          reason: `snapshot revealed flag at revision 0 does not match unit "${entityId}"`,
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  const rawOp =
+    isPlainRecordValue(board.operatives) && Object.hasOwn(board.operatives, entityId)
+      ? board.operatives[entityId]
+      : undefined;
+  if (isPlainRecordValue(rawOp)) {
+    const op = rawOp as unknown as StarSystemBoardState["operatives"][string];
+    if (
+      Object.hasOwn(facts, "possessionCount") &&
+      op.role !== viewerRole &&
+      options.possessionCountsVisible !== true
+    ) {
+      return {
+        ok: false,
+        reason: `enemy operative "${entityId}" possessionCount is hidden`,
+      };
+    }
+    if (options.isRevisionZero) {
+      if (snap.observedEnviron !== null && snap.observedEnviron !== op.environId) {
+        return {
+          ok: false,
+          reason: `snapshot observedEnviron at revision 0 does not match operative "${entityId}"`,
+        };
+      }
+      if (Object.hasOwn(facts, "wounds") && facts["wounds"] !== op.wounds) {
+        return {
+          ok: false,
+          reason: `snapshot wounds at revision 0 does not match operative "${entityId}"`,
+        };
+      }
+      if (Object.hasOwn(facts, "detected") && facts["detected"] !== op.detected) {
+        return {
+          ok: false,
+          reason: `snapshot detected at revision 0 does not match operative "${entityId}"`,
+        };
+      }
+      if (Object.hasOwn(facts, "lane") && facts["lane"] !== op.lane) {
+        return {
+          ok: false,
+          reason: `snapshot lane at revision 0 does not match operative "${entityId}"`,
+        };
+      }
+      if (Object.hasOwn(facts, "possessionCount")) {
+        let actualCount = 0;
+        if (isPlainRecordValue(board.possessions)) {
+          for (const rawPos of Object.values(board.possessions)) {
+            if (
+              isPlainRecordValue(rawPos) &&
+              rawPos["zone"] === "owned" &&
+              rawPos["ownerOperativeId"] === op.id
+            ) {
+              actualCount += 1;
+            }
+          }
+        }
+        if (facts["possessionCount"] !== actualCount) {
+          return {
+            ok: false,
+            reason: `snapshot possessionCount at revision 0 does not match operative "${entityId}"`,
+          };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  const rawTr =
+    isPlainRecordValue(board.transports) && Object.hasOwn(board.transports, entityId)
+      ? board.transports[entityId]
+      : undefined;
+  if (isPlainRecordValue(rawTr)) {
+    const tr = rawTr as unknown as StarSystemBoardState["transports"][string];
+    if (options.isRevisionZero) {
+      if (snap.observedEnviron !== null && snap.observedEnviron !== tr.environId) {
+        return {
+          ok: false,
+          reason: `snapshot observedEnviron at revision 0 does not match transport "${entityId}"`,
+        };
+      }
+      if (Object.hasOwn(facts, "damaged") && facts["damaged"] !== tr.damaged) {
+        return {
+          ok: false,
+          reason: `snapshot damaged at revision 0 does not match transport "${entityId}"`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/**
  * Validates exact runtime type, range, enum membership, entity-kind applicability,
- * and authoritative template parity (when `unitTemplatesById` is supplied) for a single
- * `LastKnownSnapshot.disclosedFacts` entry.
+ * and authoritative template parity (failing closed if unit templates are absent) for a single
+ * `LastKnownSnapshot.disclosedFacts` entry (#2, #8).
  */
 export function validateLastKnownDisclosedFact(
   entityId: EntityId,
@@ -1241,7 +1490,7 @@ export function validateLastKnownDisclosedFact(
       if (hasBoard && !isUnit) {
         return { ok: false, reason: `${key} applies only to military units` };
       }
-      if (unitTemplatesById !== undefined && hasBoard && isUnit) {
+      if (hasBoard && isUnit) {
         if (unitTemplate === undefined) {
           return { ok: false, reason: `cannot verify ${key} without authoritative unit template` };
         }
@@ -1257,7 +1506,7 @@ export function validateLastKnownDisclosedFact(
       if (hasBoard && !isUnit) {
         return { ok: false, reason: "mobile applies only to military units" };
       }
-      if (unitTemplatesById !== undefined && hasBoard && isUnit) {
+      if (hasBoard && isUnit) {
         if (unitTemplate === undefined) {
           return { ok: false, reason: "cannot verify mobile without authoritative unit template" };
         }
@@ -1276,12 +1525,12 @@ export function validateLastKnownDisclosedFact(
       return { ok: true };
     case "category":
       if (typeof value !== "string" || !VALID_LAST_KNOWN_UNIT_CATEGORIES.has(value)) {
-        return { ok: false, reason: `invalid unit category "${String(value)}"` };
+        return { ok: false, reason: `invalid unit category ${formatUntrustedValue(value)}` };
       }
       if (hasBoard && !isUnit) {
         return { ok: false, reason: "category applies only to military units" };
       }
-      if (unitTemplatesById !== undefined && hasBoard && isUnit) {
+      if (hasBoard && isUnit) {
         if (unitTemplate === undefined) {
           return { ok: false, reason: "cannot verify category without authoritative unit template" };
         }
@@ -1292,7 +1541,7 @@ export function validateLastKnownDisclosedFact(
       return { ok: true };
     case "status":
       if (typeof value !== "string" || !VALID_LAST_KNOWN_UNIT_STATUSES.has(value)) {
-        return { ok: false, reason: `invalid unit status "${String(value)}"` };
+        return { ok: false, reason: `invalid unit status ${formatUntrustedValue(value)}` };
       }
       if (hasBoard && !isUnit) {
         return { ok: false, reason: "status applies only to military units" };
@@ -1300,7 +1549,7 @@ export function validateLastKnownDisclosedFact(
       return { ok: true };
     case "role":
       if (typeof value !== "string" || !VALID_LAST_KNOWN_ROLES.has(value)) {
-        return { ok: false, reason: `invalid role "${String(value)}"` };
+        return { ok: false, reason: `invalid role ${formatUntrustedValue(value)}` };
       }
       if (hasBoard) {
         if (isUnit && unitRecord!["role"] !== value) {
@@ -1333,7 +1582,7 @@ export function validateLastKnownDisclosedFact(
       return { ok: true };
     case "lane":
       if (typeof value !== "string" || !VALID_LAST_KNOWN_OPERATIVE_LANES.has(value)) {
-        return { ok: false, reason: `invalid operative lane "${String(value)}"` };
+        return { ok: false, reason: `invalid operative lane ${formatUntrustedValue(value)}` };
       }
       if (hasBoard && !isOp) {
         return { ok: false, reason: "lane applies only to operatives" };
@@ -1366,6 +1615,7 @@ export function projectLastKnownForRole(
   unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>,
   revealGrants?: readonly RevealGrant[],
   keepMobileRevealed?: boolean,
+  possessionCountsVisible?: boolean,
 ): LastKnownSnapshot[] {
   if (!Array.isArray(snapshots) || snapshots.length === 0) {
     return [];
@@ -1406,23 +1656,16 @@ export function projectLastKnownForRole(
     ) {
       continue;
     }
-    if (
-      snap.observedSeq === 0 &&
-      board !== undefined &&
-      Object.hasOwn(board.units, snap.entityId) &&
-      isPlainRecordValue(board.units[snap.entityId]) &&
-      board.units[snap.entityId]!.role !== viewerRole
-    ) {
-      const unit = board.units[snap.entityId]!;
-      const template = unitTemplatesById?.get(unit.templateId);
-      if (
-        !isUnitVisibleToViewer(unit, viewerRole, template, {
-          ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
-          ...(keepMobileRevealed !== undefined ? { keepMobileRevealed } : {}),
-          currentTurn,
-          ...(revealGrants !== undefined ? { revealGrants } : {}),
-        })
-      ) {
+    if (snap.observedSeq === 0 && board !== undefined) {
+      const initCheck = validateInitialLastKnownSnapshot(snap, viewerRole, board, {
+        isRevisionZero: maxViewerSeq === 0,
+        currentTurn,
+        unitTemplatesById,
+        revealGrants,
+        keepMobileRevealed,
+        possessionCountsVisible,
+      });
+      if (!initCheck.ok) {
         continue;
       }
     }

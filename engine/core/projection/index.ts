@@ -22,8 +22,10 @@ import {
   projectEventsForRole,
   projectLastKnownForRole,
   recordLastKnownSnapshot,
+  validateInitialLastKnownSnapshot,
   validateLastKnownDisclosedFact,
   type EventProjectionOptions,
+  type InitialLastKnownValidationOptions,
 } from "./events.js";
 import {
   collectConcealedEnemyUnitIds,
@@ -109,6 +111,7 @@ export function projectStateForSide(
     options.unitTemplatesById,
     state.revealGrants,
     options.ruleset?.variantFlags.keepMobileRevealed,
+    options.ruleset?.visibility.possessionCountsVisible,
   );
 
   let eliminatedOperativeCountsByRole: Readonly<Record<Role, number>> | undefined;
@@ -240,9 +243,11 @@ export {
   projectPromptContext,
   projectPrompts,
   recordLastKnownSnapshot,
+  validateInitialLastKnownSnapshot,
   validateLastKnownDisclosedFact,
   type EventProjectionOptions,
   type ExpireRevealGrantsOptions,
+  type InitialLastKnownValidationOptions,
   type PromptProjectionOptions,
   type RevealExpiryTrigger,
   type RevealGrantActiveOptions,

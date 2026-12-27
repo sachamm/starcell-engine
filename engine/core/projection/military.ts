@@ -40,14 +40,8 @@ export function isRevealGrantExpired(
   if (grant.expiry.kind !== "end_of_turn") {
     return false;
   }
-  if (options?.currentTurn === undefined || !Number.isSafeInteger(options.currentTurn)) {
-    return false;
-  }
-  if (grant.expiry.turn >= options.currentTurn) {
-    return false;
-  }
   if (
-    options.keepMobileRevealed === true &&
+    options?.keepMobileRevealed === true &&
     options.units !== undefined &&
     Object.hasOwn(options.units, grant.targetEntityId)
   ) {
@@ -59,7 +53,11 @@ export function isRevealGrantExpired(
       }
     }
   }
-  return true;
+  // Fail closed for turn-limited grants when no valid current turn is supplied (#3).
+  if (options?.currentTurn === undefined || !Number.isSafeInteger(options.currentTurn)) {
+    return true;
+  }
+  return grant.expiry.turn < options.currentTurn;
 }
 
 /**

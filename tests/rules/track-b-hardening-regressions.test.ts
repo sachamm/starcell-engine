@@ -2453,3 +2453,554 @@ test("F11 & F12: purchaseProvinceUnits enforces authoritative unitCatalog preced
   assert.equal(ctorReinf.ok, false);
   if (!ctorReinf.ok) assert.equal(ctorReinf.code, "FORCE_POOL_EXHAUSTED");
 });
+
+test("Pre-review #1: deferred acquire_possession suspends before eliminate_enemy_units reveals concealed targets", () => {
+  const baseCampaign = loadSandbox();
+  const baseCard = baseCampaign.events[0]!;
+  const eventDef = {
+    id: "evt_pr1_reward_then_elim",
+    tags: [] as const,
+    targetScope: "environ" as const,
+    effects: [
+      {
+        kind: "choose_one" as const,
+        chooser: "phasing" as const,
+        onNoneFeasible: "skip" as const,
+        options: [
+          {
+            id: "reward_and_elim",
+            effects: [
+              { kind: "acquire_possession" as const, count: 1 },
+              {
+                kind: "eliminate_enemy_units" as const,
+                maxUnits: 1,
+                targetScope: "environ" as const,
+                chooser: "phasing" as const,
+              },
+            ],
+          },
+          { id: "skip", effects: [] },
+        ],
+      },
+    ],
+  };
+  const patchedCard = {
+    ...baseCard,
+    urban: { ...baseCard.urban, event: eventDef, letters: [] as const },
+    special: { ...baseCard.special, event: eventDef, letters: [] as const },
+    wild: { ...baseCard.wild, event: eventDef, letters: [] as const },
+  };
+  const patchedCampaign: CampaignPack = {
+    ...baseCampaign,
+    events: [patchedCard, ...baseCampaign.events.slice(1)],
+  };
+  const kernel = createStarSystemKernel(patchedCampaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const templates = new Map(patchedCampaign.units.map((u) => [u.id, u]));
+  const base = createStarSystemGameState({
+    campaign: patchedCampaign,
+    scenarioId: "scn_spark",
+    seed: "00000000000000000000000000000011",
+  });
+  const board = base.board!;
+  const envId = Object.keys(board.environs).sort()[0]!;
+  const insOps = Object.values(board.operatives).filter((o) => o.role === "insurgent");
+  const hegTemplate = patchedCampaign.units.find((u) => u.role === "hegemony" && u.hiddenStrength)!;
+  assert.ok(insOps.length >= 2);
+  const op1 = insOps[0]!.id;
+  const op2 = insOps[1]!.id;
+  const state: GameState = {
+    ...base,
+    phase: "mission",
+    activeTurnRole: "insurgent",
+    revealGrants: [],
+    board: {
+      ...board,
+      activeTurnPhase: "mission",
+      operatives: {
+        ...board.operatives,
+        [op1]: { ...board.operatives[op1]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+        [op2]: { ...board.operatives[op2]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+      },
+      units: {
+        u_c1: { id: "u_c1", templateId: hegTemplate.id, role: "hegemony", environId: envId, status: "on_map", originEnvironId: null, movedThisSegment: false, reactedThisSegment: false, revealed: false },
+        u_c2: { id: "u_c2", templateId: hegTemplate.id, role: "hegemony", environId: envId, status: "on_map", originEnvironId: null, movedThisSegment: false, reactedThisSegment: false, revealed: false },
+        u_c3: { id: "u_c3", templateId: hegTemplate.id, role: "hegemony", environId: envId, status: "on_map", originEnvironId: null, movedThisSegment: false, reactedThisSegment: false, revealed: false },
+      },
+      possessions: Object.fromEntries(
+        Object.entries(board.possessions).map(([id, p]) => [id, { ...p, zone: "deck" as const, ownerOperativeId: null }]),
+      ),
+      missionGroups: {
+        grp_pr1: {
+          id: "grp_pr1",
+          role: "insurgent",
+          environId: envId,
+          missionCode: "D",
+          memberIds: [op1, op2],
+          targetOperativeId: null,
+          isCamp: false,
+          declaredPossessionIds: [],
+          accumulatedLetters: 0,
+          banked: false,
+          aborted: false,
+          completed: false,
+          searchedThisPhase: false,
+        },
+      },
+    },
+  };
+  const cardFrame: MissionCardFrame = {
+    kind: "mission_card",
+    frameId: "mc_pr1",
+    environId: envId,
+    cardId: patchedCard.id,
+    eventCursor: 0,
+    letterCursor: 0,
+    processedTargetIds: [],
+    pendingMultiGroupCompletionIds: [],
+  };
+
+  // Enter -> event.chooseOption
+  const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+  assert.equal(s1.step.kind, "await");
+  assert.ok(s1.step.kind === "await" && s1.step.decision.mode === "single" && s1.step.decision.prompt.kind === "event.chooseOption");
+
+  // Choose option -> awaits reward.assign with ZERO reveal grants created and all 3 units concealed
+  const s2 = handleMissionCardFrame(s1.state, s1.step.frame as MissionCardFrame, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "event.chooseOption", payload: { optionId: "reward_and_elim" } },
+  });
+  assert.equal(s2.step.kind, "await");
+  assert.ok(s2.step.kind === "await" && s2.step.decision.mode === "single" && s2.step.decision.prompt.kind === "reward.assign");
+  assert.equal((s2.state.revealGrants ?? []).length, 0);
+  const concealedAtReward = collectConcealedEnemyUnitIds(s2.state.board, "insurgent", {
+    unitTemplatesById: templates,
+    currentTurn: s2.state.turn,
+    revealGrants: s2.state.revealGrants ?? [],
+    keepMobileRevealed: false,
+  });
+  assert.deepEqual([...concealedAtReward].sort(), ["u_c1", "u_c2", "u_c3"]);
+
+  // Assign reward -> awaits missions.chooseTarget with temporary reveal grants active for all 3 units
+  const s3 = handleMissionCardFrame(s2.state, s2.step.frame as MissionCardFrame, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "reward.assign", payload: { recipientOperativeId: op1 } },
+  });
+  assert.equal(s3.step.kind, "await");
+  assert.ok(s3.step.kind === "await" && s3.step.decision.mode === "single" && s3.step.decision.prompt.kind === "missions.chooseTarget");
+  assert.equal((s3.state.revealGrants ?? []).length, 3);
+  assert.deepEqual(
+    (s3.state.revealGrants ?? []).map((g) => g.targetEntityId).sort(),
+    ["u_c1", "u_c2", "u_c3"],
+  );
+
+  // Choose target -> eliminates u_c2 and expires all temporary reveal grants
+  const s4 = handleMissionCardFrame(s3.state, s3.step.frame as MissionCardFrame, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "missions.chooseTarget", payload: { targetId: "u_c2" } },
+  });
+  assert.equal(s4.step.kind, "continue");
+  assert.equal(s4.state.board!.units["u_c2"]!.status, "eliminated");
+  assert.equal((s4.state.revealGrants ?? []).length, 0);
+});
+
+test("Pre-review #4: reward.assign preserves eventCursor, chains sequential rewards/effects, and works in cleanup", () => {
+  const makeRewardTestEnv = (eventEffects: CampaignPack["events"][number]["urban"]["event"]["effects"], cleanupEffects?: CampaignPack["missions"][number]["outcomesByLetterCount"][string]) => {
+    const baseCampaign = loadSandbox();
+    const baseCard = baseCampaign.events[0]!;
+    const eventDef = {
+      id: "evt_pr4_reward",
+      tags: [] as const,
+      targetScope: "environ" as const,
+      effects: [
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [{ id: "go", effects: eventEffects }, { id: "skip", effects: [] }],
+        },
+      ],
+    };
+    const patchedCard = {
+      ...baseCard,
+      urban: { ...baseCard.urban, event: eventDef, letters: [] as const },
+      special: { ...baseCard.special, event: eventDef, letters: [] as const },
+      wild: { ...baseCard.wild, event: eventDef, letters: [] as const },
+    };
+    const patchedMissions =
+      cleanupEffects === undefined
+        ? baseCampaign.missions
+        : baseCampaign.missions.map((m) =>
+            m.code === "D" && m.role === "insurgent"
+              ? { ...m, minLetters: 1, outcomesByLetterCount: { ...m.outcomesByLetterCount, "1": cleanupEffects } }
+              : m,
+          );
+    const patchedCampaign: CampaignPack = {
+      ...baseCampaign,
+      events: [patchedCard, ...baseCampaign.events.slice(1)],
+      missions: patchedMissions,
+    };
+    const kernel = createStarSystemKernel(patchedCampaign);
+    const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+    const base = createStarSystemGameState({
+      campaign: patchedCampaign,
+      scenarioId: "scn_spark",
+      seed: "00000000000000000000000000000014",
+    });
+    const board = base.board!;
+    const envId = Object.keys(board.environs).sort()[0]!;
+    const insOps = Object.values(board.operatives).filter((o) => o.role === "insurgent");
+    assert.ok(insOps.length >= 2);
+    const op1 = insOps[0]!.id;
+    const op2 = insOps[1]!.id;
+    const deckPoss = Object.fromEntries(
+      Object.entries(board.possessions).map(([id, p]) => [id, { ...p, zone: "deck" as const, ownerOperativeId: null }]),
+    );
+    assert.ok(Object.keys(deckPoss).length >= 2);
+    const state: GameState = {
+      ...base,
+      phase: "mission",
+      activeTurnRole: "insurgent",
+      board: {
+        ...board,
+        activeTurnPhase: "mission",
+        operatives: {
+          ...board.operatives,
+          [op1]: { ...board.operatives[op1]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+          [op2]: { ...board.operatives[op2]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+        },
+        possessions: deckPoss,
+        missionGroups: {
+          grp_pr4: {
+            id: "grp_pr4",
+            role: "insurgent",
+            environId: envId,
+            missionCode: "D",
+            memberIds: [op1, op2],
+            targetOperativeId: null,
+            isCamp: false,
+            declaredPossessionIds: [],
+            accumulatedLetters: cleanupEffects !== undefined ? 1 : 0,
+            banked: false,
+            aborted: false,
+            completed: false,
+            searchedThisPhase: false,
+          },
+        },
+      },
+    };
+    const cardFrame: MissionCardFrame = {
+      kind: "mission_card",
+      frameId: "mc_pr4",
+      environId: envId,
+      cardId: patchedCard.id,
+      eventCursor: 0,
+      letterCursor: 0,
+      processedTargetIds: [],
+      pendingMultiGroupCompletionIds: [],
+    };
+    return { services, state, cardFrame, envId, op1, op2 };
+  };
+
+  // 4a: single reward advances eventCursor to 1 (not letterCursor) and does NOT re-offer event.chooseOption
+  {
+    const { services, state, cardFrame, op1 } = makeRewardTestEnv([
+      { kind: "acquire_possession" as const, count: 1 },
+    ]);
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    assert.ok(s1.step.kind === "await" && s1.step.decision.mode === "single" && s1.step.decision.prompt.kind === "event.chooseOption");
+    const s2 = handleMissionCardFrame(s1.state, s1.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "event.chooseOption", payload: { optionId: "go" } },
+    });
+    assert.ok(s2.step.kind === "await" && s2.step.decision.mode === "single" && s2.step.decision.prompt.kind === "reward.assign");
+    const s3 = handleMissionCardFrame(s2.state, s2.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "reward.assign", payload: { recipientOperativeId: op1 } },
+    });
+    assert.equal(s3.step.kind, "continue");
+    if (s3.step.kind === "continue" && s3.step.frame.kind === "mission_card") {
+      assert.equal(s3.step.frame.eventCursor, 1);
+      assert.equal(s3.step.frame.letterCursor, 0);
+      const s4 = handleMissionCardFrame(s3.state, s3.step.frame, services, { kind: "enter" });
+      assert.equal(s4.step.kind, "complete");
+    }
+  }
+
+  // 4b: two consecutive acquire_possession(1) emit two sequential reward.assign prompts
+  {
+    const { services, state, cardFrame, op1, op2 } = makeRewardTestEnv([
+      { kind: "acquire_possession" as const, count: 1 },
+      { kind: "acquire_possession" as const, count: 1 },
+    ]);
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    const s2 = handleMissionCardFrame(s1.state, (s1.step as { frame: MissionCardFrame }).frame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "event.chooseOption", payload: { optionId: "go" } },
+    });
+    assert.ok(s2.step.kind === "await" && s2.step.decision.mode === "single" && s2.step.decision.prompt.kind === "reward.assign");
+    const s3 = handleMissionCardFrame(s2.state, s2.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "reward.assign", payload: { recipientOperativeId: op1 } },
+    });
+    assert.ok(s3.step.kind === "await" && s3.step.decision.mode === "single" && s3.step.decision.prompt.kind === "reward.assign");
+    const s4 = handleMissionCardFrame(s3.state, s3.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "reward.assign", payload: { recipientOperativeId: op2 } },
+    });
+    assert.equal(s4.step.kind, "continue");
+    const owned = Object.values(s4.state.board!.possessions).filter((p) => p.zone === "owned");
+    assert.equal(owned.length, 2);
+    assert.deepEqual(owned.map((p) => p.ownerOperativeId).sort(), [op1, op2].sort());
+  }
+
+  // 4c: [acquire_possession(1), wound_operative] prompts reward.assign then missions.chooseTarget and applies wound
+  {
+    const { services, state, cardFrame, op1, op2 } = makeRewardTestEnv([
+      { kind: "acquire_possession" as const, count: 1 },
+      { kind: "wound_operative" as const, chooser: "phasing" as const, target: "any_mission_operative_in_environ" as const, wounds: 1 },
+    ]);
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    const s2 = handleMissionCardFrame(s1.state, (s1.step as { frame: MissionCardFrame }).frame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "event.chooseOption", payload: { optionId: "go" } },
+    });
+    assert.ok(s2.step.kind === "await" && s2.step.decision.mode === "single" && s2.step.decision.prompt.kind === "reward.assign");
+    const s3 = handleMissionCardFrame(s2.state, s2.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "reward.assign", payload: { recipientOperativeId: op1 } },
+    });
+    assert.ok(s3.step.kind === "await" && s3.step.decision.mode === "single" && s3.step.decision.prompt.kind === "missions.chooseTarget");
+    const s4 = handleMissionCardFrame(s3.state, s3.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "missions.chooseTarget", payload: { targetId: op2 } },
+    });
+    assert.equal(s4.step.kind, "continue");
+    assert.equal(s4.state.board!.operatives[op2]!.wounds, 1);
+  }
+
+  // 4d: mission_cleanup with [acquire_possession(1), wound_operative] prompts reward.assign then missions.chooseTarget and completes
+  {
+    const { services, state, envId, op1, op2 } = makeRewardTestEnv(
+      [],
+      [
+        { kind: "acquire_possession" as const, count: 1 },
+        { kind: "wound_operative" as const, chooser: "phasing" as const, target: "any_mission_operative_in_environ" as const, wounds: 1 },
+      ],
+    );
+    const cleanFrame: MissionCleanupFrame = {
+      kind: "mission_cleanup",
+      frameId: "clean_pr4",
+      environId: envId,
+      deferredCompletionGroupIds: ["grp_pr4"],
+      outstandingFailureRollGroupIds: [],
+      cardsRestored: false,
+      finalReshuffleDone: false,
+    };
+    const c1 = handleMissionCleanupFrame(state, cleanFrame, services, { kind: "enter" });
+    assert.ok(c1.step.kind === "await" && c1.step.decision.mode === "single" && c1.step.decision.prompt.kind === "reward.assign");
+    const c2 = handleMissionCleanupFrame(c1.state, c1.step.frame as MissionCleanupFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "reward.assign", payload: { recipientOperativeId: op1 } },
+    });
+    assert.ok(c2.step.kind === "await" && c2.step.decision.mode === "single" && c2.step.decision.prompt.kind === "missions.chooseTarget");
+    const c3 = handleMissionCleanupFrame(c2.state, c2.step.frame as MissionCleanupFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "missions.chooseTarget", payload: { targetId: op2 } },
+    });
+    assert.equal(c3.step.kind, "continue");
+    assert.equal(c3.state.board!.operatives[op2]!.wounds, 1);
+    const c4 = handleMissionCleanupFrame(c3.state, (c3.step as { frame: MissionCleanupFrame }).frame, services, { kind: "enter" });
+    assert.equal(c4.step.kind, "complete");
+  }
+});
+
+test("Pre-review #5: rebellion_spawn is dispatched from event options, chained choices, and ordinary cleanup", () => {
+  const makeRebEnv = (
+    eventEffects: CampaignPack["events"][number]["urban"]["event"]["effects"],
+    cleanupEffects?: CampaignPack["missions"][number]["outcomesByLetterCount"][string],
+  ) => {
+    const baseCampaign = loadSandbox();
+    const baseCard = baseCampaign.events[0]!;
+    const eventDef = {
+      id: "evt_pr5_reb",
+      tags: [] as const,
+      targetScope: "environ" as const,
+      effects: [
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [{ id: "rebel", effects: eventEffects }, { id: "skip", effects: [] }],
+        },
+      ],
+    };
+    const patchedCard = {
+      ...baseCard,
+      urban: { ...baseCard.urban, event: eventDef, letters: [] as const },
+      special: { ...baseCard.special, event: eventDef, letters: [] as const },
+      wild: { ...baseCard.wild, event: eventDef, letters: [] as const },
+    };
+    const patchedMissions =
+      cleanupEffects === undefined
+        ? baseCampaign.missions
+        : baseCampaign.missions.map((m) =>
+            m.code === "D" && m.role === "insurgent"
+              ? { ...m, minLetters: 1, outcomesByLetterCount: { ...m.outcomesByLetterCount, "1": cleanupEffects } }
+              : m,
+          );
+    const patchedCampaign: CampaignPack = {
+      ...baseCampaign,
+      events: [patchedCard, ...baseCampaign.events.slice(1)],
+      missions: patchedMissions,
+    };
+    const kernel = createStarSystemKernel(patchedCampaign);
+    const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+    const base = createStarSystemGameState({
+      campaign: patchedCampaign,
+      scenarioId: "scn_spark",
+      seed: "00000000000000000000000000000015",
+    });
+    const board = base.board!;
+    const envId = Object.keys(board.environs).sort()[0]!;
+    const planetId = board.environs[envId]!.planetId;
+    const insOps = Object.values(board.operatives).filter((o) => o.role === "insurgent");
+    assert.ok(insOps.length >= 2);
+    const op1 = insOps[0]!.id;
+    const op2 = insOps[1]!.id;
+    const state: GameState = {
+      ...base,
+      phase: "mission",
+      activeTurnRole: "insurgent",
+      board: {
+        ...board,
+        activeTurnPhase: "mission",
+        planets: {
+          ...board.planets,
+          [planetId]: { ...board.planets[planetId]!, controlState: "hegemony_controlled", loyalty: -2 },
+        },
+        operatives: {
+          ...board.operatives,
+          [op1]: { ...board.operatives[op1]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+          [op2]: { ...board.operatives[op2]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+        },
+        missionGroups: {
+          grp_pr5: {
+            id: "grp_pr5",
+            role: "insurgent",
+            environId: envId,
+            missionCode: "D",
+            memberIds: [op1, op2],
+            targetOperativeId: null,
+            isCamp: false,
+            declaredPossessionIds: [],
+            accumulatedLetters: cleanupEffects !== undefined ? 1 : 0,
+            banked: false,
+            aborted: false,
+            completed: false,
+            searchedThisPhase: false,
+          },
+        },
+      },
+    };
+    const cardFrame: MissionCardFrame = {
+      kind: "mission_card",
+      frameId: "mc_pr5",
+      environId: envId,
+      cardId: patchedCard.id,
+      eventCursor: 0,
+      letterCursor: 0,
+      processedTargetIds: [],
+      pendingMultiGroupCompletionIds: [],
+    };
+    return { services, state, cardFrame, envId, op1, op2 };
+  };
+
+  // 5a: event option [start_rebellion] pushes rebellion_spawn
+  {
+    const { services, state, cardFrame } = makeRebEnv([{ kind: "start_rebellion" as const }]);
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    const s2 = handleMissionCardFrame(s1.state, (s1.step as { frame: MissionCardFrame }).frame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "event.chooseOption", payload: { optionId: "rebel" } },
+    });
+    assert.equal(s2.step.kind, "push");
+    if (s2.step.kind === "push") assert.equal(s2.step.child.kind, "rebellion_spawn");
+  }
+
+  // 5b: event option [wound_operative, start_rebellion] pushes rebellion_spawn after target choice
+  {
+    const { services, state, cardFrame, op1 } = makeRebEnv([
+      { kind: "wound_operative" as const, chooser: "phasing" as const, target: "any_mission_operative_in_environ" as const, wounds: 1 },
+      { kind: "start_rebellion" as const },
+    ]);
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    const s2 = handleMissionCardFrame(s1.state, (s1.step as { frame: MissionCardFrame }).frame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "event.chooseOption", payload: { optionId: "rebel" } },
+    });
+    assert.ok(s2.step.kind === "await" && s2.step.decision.mode === "single" && s2.step.decision.prompt.kind === "missions.chooseTarget");
+    const s3 = handleMissionCardFrame(s2.state, s2.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "missions.chooseTarget", payload: { targetId: op1 } },
+    });
+    assert.equal(s3.step.kind, "push");
+    if (s3.step.kind === "push") assert.equal(s3.step.child.kind, "rebellion_spawn");
+  }
+
+  // 5c: event option [start_rebellion, wound_operative] carries pendingSpawnFrame across target choice
+  {
+    const { services, state, cardFrame, op2 } = makeRebEnv([
+      { kind: "start_rebellion" as const },
+      { kind: "wound_operative" as const, chooser: "phasing" as const, target: "any_mission_operative_in_environ" as const, wounds: 1 },
+    ]);
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    const s2 = handleMissionCardFrame(s1.state, (s1.step as { frame: MissionCardFrame }).frame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "event.chooseOption", payload: { optionId: "rebel" } },
+    });
+    assert.ok(s2.step.kind === "await" && s2.step.decision.mode === "single" && s2.step.decision.prompt.kind === "missions.chooseTarget");
+    const s3 = handleMissionCardFrame(s2.state, s2.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "missions.chooseTarget", payload: { targetId: op2 } },
+    });
+    assert.equal(s3.step.kind, "push");
+    if (s3.step.kind === "push") assert.equal(s3.step.child.kind, "rebellion_spawn");
+    assert.equal(s3.state.board!.operatives[op2]!.wounds, 1);
+  }
+
+  // 5d: ordinary cleanup completion path with [start_rebellion] pushes rebellion_spawn
+  {
+    const { services, state, envId } = makeRebEnv([], [{ kind: "start_rebellion" as const }]);
+    const cleanFrame: MissionCleanupFrame = {
+      kind: "mission_cleanup",
+      frameId: "clean_pr5",
+      environId: envId,
+      deferredCompletionGroupIds: ["grp_pr5"],
+      outstandingFailureRollGroupIds: [],
+      cardsRestored: false,
+      finalReshuffleDone: false,
+    };
+    const c1 = handleMissionCleanupFrame(state, cleanFrame, services, { kind: "enter" });
+    assert.equal(c1.step.kind, "push");
+    if (c1.step.kind === "push") assert.equal(c1.step.child.kind, "rebellion_spawn");
+  }
+});

@@ -7,6 +7,7 @@ import type { LossAllocationFrame } from "../../engine/core/frames.js";
 import { LocalGameHost } from "../../engine/core/host.js";
 import { checkStateInvariants } from "../../engine/core/invariants.js";
 import {
+  hasActiveRevealGrant,
   materializeBeatsForRole,
   projectEventsForRole,
   projectStateForSide,
@@ -2551,4 +2552,599 @@ test("F1, F2, F3, F4, F5, F6, F15: genesis hash enforcement, lastKnown template 
     }),
   });
   assert.equal(checkStateInvariants(nullGuardPrisoner).ok, false);
+});
+
+test("Pre-review #2, #3, #6, #7, #8: lastKnown auth, fail-closed grant expiry, mobile undo import, legacy v2 undo migration, and safe category formatting", async () => {
+  const templates = makeTemplates();
+  const catalogWithUnits = {
+    ...new LocalGameHost(makeState()).getRoleView("insurgent").catalog,
+    units: [...templates.values()],
+  };
+  const nonMobileTemplates = new Map<string, UnitTemplateDef>([
+    ["heg_patrol", { ...templates.get("heg_patrol")!, mobile: false }],
+    ["heg_line", templates.get("heg_line")!],
+  ]);
+
+  const makeV3Snapshot = (
+    state: GameState,
+    projectedHistory?: AuthoritativeSaveSnapshot["projectedHistory"],
+  ): AuthoritativeSaveSnapshot => {
+    const hash = computeStateHash(state);
+    const stateHashesByRevision: Record<number, string> = {};
+    for (let r = 0; r <= state.revision; r += 1) {
+      stateHashesByRevision[r] = hash;
+    }
+    return {
+      header: {
+        formatVersion: 1,
+        stateSchemaVersion: 1,
+        commandSchemaVersion: 1,
+        rulesVersion: "0.1.0",
+        rulesFingerprint: state.rulesFingerprint ?? "mock-rules-fp",
+        campaignId: state.campaignId,
+        campaignVersion: "0.1.0",
+        campaignFingerprint: state.campaignFingerprint ?? "mock-campaign-fp",
+        scenarioId: state.scenarioId,
+        setup: {},
+        rng: {
+          algorithm: "xoshiro128ss-v1",
+          initializationVersion: 1,
+          seed: state.rng.seed,
+        },
+      },
+      state,
+      stateHash: hash,
+      stateHashVersion: 2,
+      barrierCommitments: null,
+      undoState: null,
+      replayPosition: state.actionLog.length,
+      stateHashesByRevision,
+      projectedHistory: projectedHistory ?? {
+        projectionVersion: CURRENT_PROJECTION_POLICY_VERSION,
+        eventsByRole: { insurgent: [], hegemony: [] },
+        beatsByRole: { insurgent: [], hegemony: [] },
+        projectedEventCount: 0,
+      },
+    };
+  };
+
+  // #2a: rev-0 enemy operative with 0 wounds rejects fabricated wounds, detected, possessionCount, lane
+  const baseBoard2 = makeBoard({
+    operatives: {
+      op_ins_1: {
+        id: "op_ins_1",
+        role: "insurgent",
+        environId: "env_01",
+        lane: "mission_stack",
+        wounds: 0,
+        detected: false,
+        actedThisTurn: false,
+        disabledThisPhase: false,
+        movedThisSegment: false,
+        guardedById: null,
+        transportId: null,
+        activeModifiers: [],
+      },
+      op_heg_1: {
+        id: "op_heg_1",
+        role: "hegemony",
+        environId: "env_01",
+        lane: "mission_stack",
+        wounds: 0,
+        detected: false,
+        actedThisTurn: false,
+        disabledThisPhase: false,
+        movedThisSegment: false,
+        guardedById: null,
+        transportId: null,
+        activeModifiers: [],
+      },
+    },
+  });
+  for (const [label, facts] of [
+    ["wounds", { wounds: 77 }],
+    ["detected", { detected: true }],
+    ["possessionCount", { possessionCount: 20 }],
+    ["lane", { lane: "military_stack" }],
+  ] as const) {
+    const forgedState = makeState({
+      board: baseBoard2,
+      lastKnownByRole: {
+        insurgent: [
+          {
+            entityId: "op_heg_1",
+            observedTurn: 1,
+            observedSeq: 0,
+            observedEnviron: "env_01",
+            disclosedFacts: { ...facts },
+          },
+        ],
+        hegemony: [],
+      },
+    });
+    const inv = checkStateInvariants(forgedState, { unitTemplatesById: templates });
+    assert.equal(inv.ok, false, `checkStateInvariants must reject rev-0 ${label}`);
+
+    const blob = serializeSaveBlob(makeV3Snapshot(forgedState));
+    assert.throws(
+      () => deserializeSaveBlob(blob, { unitTemplatesById: templates }),
+      (err: unknown) =>
+        err instanceof ReplayValidationError &&
+        (err.code === "INVARIANT_VIOLATION" || err.code === "INVALID_CONTINUATION"),
+      `standalone deserializeSaveBlob must reject rev-0 ${label}`,
+    );
+
+    const nonKernelHost = new LocalGameHost(makeState({ board: baseBoard2 }), {
+      catalog: catalogWithUnits,
+      replayHeader: {
+        rulesFingerprint: forgedState.rulesFingerprint ?? "mock-rules-fp",
+        campaignFingerprint: forgedState.campaignFingerprint ?? "mock-campaign-fp",
+      },
+    });
+    assert.throws(
+      () => nonKernelHost.importSave(blob),
+      (err: unknown) =>
+        err instanceof ReplayValidationError &&
+        (err.code === "INVARIANT_VIOLATION" || err.code === "INVALID_CONTINUATION"),
+      `non-kernel importSave must reject rev-0 ${label}`,
+    );
+
+    const proj = projectStateForSide(forgedState, "insurgent", { unitTemplatesById: templates });
+    assert.equal(
+      (proj.lastKnown ?? []).some((s) => s.entityId === "op_heg_1"),
+      false,
+      `projectStateForSide must drop forged rev-0 ${label}`,
+    );
+  }
+  // #2a-extra: dynamic operative fact at observedSeq: 0 is also rejected when state.revision > 0
+  const forgedAfterRev0 = makeState({
+    revision: 1,
+    actionLog: [
+      {
+        revision: 1,
+        turn: 1,
+        phase: "movement",
+        role: "insurgent",
+        action: { type: "ops.reorganize", data: {} },
+      },
+    ],
+    board: baseBoard2,
+    lastKnownByRole: {
+      insurgent: [
+        {
+          entityId: "op_heg_1",
+          observedTurn: 1,
+          observedSeq: 0,
+          observedEnviron: "env_01",
+          disclosedFacts: { wounds: 77 },
+        },
+      ],
+      hegemony: [],
+    },
+  });
+  assert.equal(checkStateInvariants(forgedAfterRev0, { unitTemplatesById: templates }).ok, false);
+  assert.throws(
+    () => deserializeSaveBlob(serializeSaveBlob(makeV3Snapshot(forgedAfterRev0)), { unitTemplatesById: templates }),
+    (err: unknown) =>
+      err instanceof ReplayValidationError &&
+      (err.code === "INVARIANT_VIOLATION" || err.code === "INVALID_CONTINUATION"),
+  );
+  assert.equal(
+    (projectStateForSide(forgedAfterRev0, "insurgent", { unitTemplatesById: templates }).lastKnown ?? []).some(
+      (s) => s.entityId === "op_heg_1",
+    ),
+    false,
+  );
+
+  // #2b: cross-entity attribution via free-text summary must be rejected
+  const crossEvt: DomainEvent = {
+    id: "evt_cross",
+    seq: 1,
+    turn: 1,
+    phase: "mission",
+    kind: "operative.wounded",
+    actorRole: "hegemony",
+    visibility: "public",
+    payload: {
+      operativeId: "op_ins_2",
+      wounds: 1,
+      environId: "env_01",
+      summary: "op_ins_1 saw op_ins_2 wounded",
+    },
+  };
+  const crossBoard = makeBoard({
+    operatives: {
+      ...baseBoard2.operatives,
+      op_ins_2: {
+        ...baseBoard2.operatives["op_ins_1"]!,
+        id: "op_ins_2",
+        wounds: 1,
+      },
+    },
+  });
+  const crossInsEvt = projectEventsForRole([crossEvt], "insurgent", 0, {
+    board: crossBoard,
+    unitTemplatesById: templates,
+    currentTurn: 1,
+  });
+  const crossInsBeat = materializeBeatsForRole([crossEvt], "insurgent", 0, {
+    board: crossBoard,
+    unitTemplatesById: templates,
+    currentTurn: 1,
+  });
+  const crossHegEvt = projectEventsForRole([crossEvt], "hegemony", 0, {
+    board: crossBoard,
+    unitTemplatesById: templates,
+    currentTurn: 1,
+  });
+  const crossHegBeat = materializeBeatsForRole([crossEvt], "hegemony", 0, {
+    board: crossBoard,
+    unitTemplatesById: templates,
+    currentTurn: 1,
+  });
+  const crossState = makeState({
+    board: crossBoard,
+    events: [crossEvt],
+    eventVisibilityBySeq: { 1: { insurgent: [], hegemony: [] } },
+    lastKnownByRole: {
+      insurgent: [
+        {
+          entityId: "op_ins_1",
+          observedTurn: 1,
+          observedSeq: 1,
+          observedEnviron: "env_01",
+          disclosedFacts: { wounds: 1 },
+        },
+      ],
+      hegemony: [],
+    },
+  });
+  assert.throws(
+    () =>
+      deserializeSaveBlob(
+        serializeSaveBlob(
+          makeV3Snapshot(crossState, {
+            projectionVersion: CURRENT_PROJECTION_POLICY_VERSION,
+            eventsByRole: { insurgent: crossInsEvt, hegemony: crossHegEvt },
+            beatsByRole: { insurgent: crossInsBeat, hegemony: crossHegBeat },
+            projectedEventCount: 1,
+          }),
+        ),
+        { unitTemplatesById: templates },
+      ),
+    (err: unknown) => err instanceof ReplayValidationError && err.code === "INVALID_CONTINUATION",
+  );
+
+  // #2c: standalone deserializeSaveBlob WITHOUT unitTemplatesById rejects template-derived unit facts
+  const revealedUnitBoard = makeBoard({
+    units: {
+      u_heg_1: { ...makeBoard().units["u_heg_1"]!, revealed: true },
+    },
+  });
+  for (const unitFacts of [{ category: "line" }, { environCombat: 99 }, { mobile: false }]) {
+    const forgedUnitLk = makeState({
+      board: revealedUnitBoard,
+      lastKnownByRole: {
+        insurgent: [
+          {
+            entityId: "u_heg_1",
+            observedTurn: 1,
+            observedSeq: 0,
+            observedEnviron: "env_01",
+            disclosedFacts: unitFacts,
+          },
+        ],
+        hegemony: [],
+      },
+    });
+    assert.throws(
+      () => deserializeSaveBlob(serializeSaveBlob(makeV3Snapshot(forgedUnitLk))),
+      (err: unknown) =>
+        err instanceof ReplayValidationError &&
+        (err.code === "INVARIANT_VIOLATION" || err.code === "INVALID_CONTINUATION"),
+    );
+  }
+
+  // #3: direct projectEventsForRole / materializeBeatsForRole / hasActiveRevealGrant fail closed without currentTurn
+  const turn1Grant: RevealGrant = {
+    id: "g_t1",
+    targetEntityId: "u_heg_1",
+    viewerRole: "insurgent",
+    expiry: { kind: "end_of_turn", turn: 1 },
+  };
+  const turn2Event: DomainEvent = {
+    id: "evt_t2",
+    seq: 1,
+    turn: 2,
+    phase: "movement",
+    kind: "movement.resolved",
+    actorRole: "hegemony",
+    visibility: "public",
+    payload: { unitId: "u_heg_1", summary: "u_heg_1 moved" },
+  };
+  const projTurn2 = projectEventsForRole([turn2Event], "insurgent", 0, {
+    board: makeBoard(),
+    unitTemplatesById: nonMobileTemplates,
+    revealGrants: [turn1Grant],
+  });
+  assert.equal(projTurn2[0]?.summary.includes("u_heg_1"), false);
+  const beatsTurn2 = materializeBeatsForRole([turn2Event], "insurgent", 0, {
+    board: makeBoard(),
+    unitTemplatesById: nonMobileTemplates,
+    revealGrants: [turn1Grant],
+  });
+  assert.equal(beatsTurn2[0]?.summary.includes("u_heg_1"), false);
+  assert.equal(
+    hasActiveRevealGrant([turn1Grant], "u_heg_1", "insurgent", {
+      units: makeBoard().units,
+      unitTemplatesById: nonMobileTemplates,
+      keepMobileRevealed: false,
+    }),
+    false,
+  );
+
+  // #6: Turn-2 state with mobile end_of_turn grant (turn 1), keepMobileRevealed: true, and reversible undo exports/imports/undoes cleanly
+  const makeReversibleKernel = (emitInitialEvent: boolean) => {
+    const modA = createMockDomainModuleA();
+    return composeRulesKernel(
+      [
+        {
+          ...modA,
+          phaseDriver: {
+            advance(state, _services, input) {
+              const b = state.board!;
+              const nextSeq = b.allocators.nextPromptSeq;
+              if (input?.kind === "action" && input.action.kind === "ops.reorganize") {
+                const nextEvents =
+                  emitInitialEvent && (state.events?.length ?? 0) === 0
+                    ? [
+                        {
+                          id: "evt_hist_1",
+                          seq: 1,
+                          turn: 1,
+                          phase: "movement",
+                          kind: "ops.reorganized",
+                          actorRole: "insurgent" as const,
+                          visibility: "public" as const,
+                          payload: { environId: "env_01", summary: "reorganized env_01" },
+                        },
+                      ]
+                    : state.events;
+                return {
+                  state: {
+                    ...state,
+                    ...(nextEvents !== undefined ? { events: nextEvents } : {}),
+                    board: {
+                      ...b,
+                      allocators: { ...b.allocators, nextPromptSeq: nextSeq + 1 },
+                    },
+                  },
+                  step: {
+                    kind: "await",
+                    frame: {
+                      kind: "stabilization",
+                      frameId: `stab_pr_${nextSeq}`,
+                      pendingCustodyIds: [],
+                      pendingTransportReassignments: [],
+                      pendingStackOverflowEnvironIds: [],
+                      controlFixpointPending: false,
+                      instantVictoryCheckPending: false,
+                    },
+                    decision: {
+                      mode: "single",
+                      prompt: {
+                        promptId: `prompt_${nextSeq}`,
+                        role: "insurgent",
+                        kind: "ops.reorganize",
+                        context: { environId: "env_01" },
+                      },
+                    },
+                  },
+                };
+              }
+              return {
+                state: {
+                  ...state,
+                  board: {
+                    ...b,
+                    allocators: { ...b.allocators, nextPromptSeq: nextSeq + 1 },
+                  },
+                },
+                step: {
+                  kind: "await",
+                  frame: {
+                    kind: "stabilization",
+                    frameId: `stab_pr_${nextSeq}`,
+                    pendingCustodyIds: [],
+                    pendingTransportReassignments: [],
+                    pendingStackOverflowEnvironIds: [],
+                    controlFixpointPending: false,
+                    instantVictoryCheckPending: false,
+                  },
+                  decision: {
+                    mode: "single",
+                    prompt: {
+                      promptId: `prompt_${nextSeq}`,
+                      role: "insurgent",
+                      kind: "ops.reorganize",
+                      context: { environId: "env_01" },
+                    },
+                  },
+                },
+              };
+            },
+          },
+        },
+        createMockDomainModuleB(),
+      ],
+      (() => {
+        const baseCtx = createMockRuleContext();
+        return {
+          ...baseCtx,
+          ruleset: {
+            ...baseCtx.ruleset,
+            config: {
+              ...baseCtx.ruleset.config,
+              variantFlags: {
+                ...baseCtx.ruleset.config.variantFlags,
+                keepMobileRevealed: true,
+              },
+            },
+          },
+        };
+      })(),
+      createMockIntentKernel(),
+    );
+  };
+
+  const mobileKernel = makeReversibleKernel(false);
+  const mobileBaseState = makeState({
+    turn: 2,
+    revealGrants: [
+      {
+        id: "g_mob_t1",
+        targetEntityId: "u_heg_1",
+        viewerRole: "insurgent",
+        expiry: { kind: "end_of_turn", turn: 1 },
+      },
+    ],
+  });
+  const mobHost1 = new LocalGameHost(mobileBaseState, {
+    kernel: mobileKernel,
+    catalog: catalogWithUnits,
+    sessionMode: "solo",
+    humanRole: "insurgent",
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  const mobSeat1 = mobHost1.createSeatClient("insurgent");
+  const mobV0 = await mobSeat1.getView();
+  assert.equal(
+    (
+      await mobSeat1.submit({
+        expectedView: mobV0.view,
+        promptId: mobV0.observed.visiblePrompts![0]!.promptId,
+        action: { kind: "ops.reorganize", payload: {} },
+      })
+    ).ok,
+    true,
+  );
+  const mobBlob = mobHost1.exportSave();
+  const mobHost2 = new LocalGameHost(mobileBaseState, {
+    kernel: mobileKernel,
+    catalog: catalogWithUnits,
+    sessionMode: "solo",
+    humanRole: "insurgent",
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  mobHost2.importSave(mobBlob);
+  const mobSeat2 = mobHost2.createSeatClient("insurgent");
+  const mobV2 = await mobSeat2.getView();
+  const mobUndoRes = await mobSeat2.undo(mobV2.view);
+  assert.equal(mobUndoRes.ok, true);
+
+  // #7: Legacy v2 save WITH historical event AND reversible undo checkpoint migrates cleanly, undoes, and re-exports as v3
+  const v2Kernel = makeReversibleKernel(true);
+  const v2BaseState = makeState({ turn: 1 });
+  const v2Host1 = new LocalGameHost(v2BaseState, {
+    kernel: v2Kernel,
+    sessionMode: "solo",
+    humanRole: "insurgent",
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  const v2Seat1 = v2Host1.createSeatClient("insurgent");
+  const v2V0 = await v2Seat1.getView();
+  assert.equal(
+    (
+      await v2Seat1.submit({
+        expectedView: v2V0.view,
+        promptId: v2V0.observed.visiblePrompts![0]!.promptId,
+        action: { kind: "ops.reorganize", payload: {} },
+      })
+    ).ok,
+    true,
+  );
+  const v2V1 = await v2Seat1.getView();
+  assert.equal(
+    (
+      await v2Seat1.submit({
+        expectedView: v2V1.view,
+        promptId: v2V1.observed.visiblePrompts![0]!.promptId,
+        action: { kind: "ops.reorganize", payload: {} },
+      })
+    ).ok,
+    true,
+  );
+  const modernBlob = v2Host1.exportSave();
+  const modernSnap = JSON.parse(modernBlob.encoded) as Record<string, unknown>;
+  const stripVis = (st: GameState): GameState => {
+    const { eventVisibilityBySeq: _v, ...rest } = st;
+    return rest;
+  };
+  const legacyFinalState = stripVis(modernSnap["state"] as GameState);
+  const legacyUndoRaw = deepCloneJson(modernSnap["undoState"] as Record<string, unknown>);
+  const legacyCp = legacyUndoRaw["checkpoint"] as Record<string, unknown>;
+  const legacyCpState = stripVis(legacyCp["state"] as GameState);
+  legacyCp["state"] = legacyCpState;
+  const origHashes = modernSnap["stateHashesByRevision"] as Record<string, string>;
+  // Rebuild legacy checkpoint & final hashes by stripping eventVisibilityBySeq on rev 0, rev 1, rev 2
+  const legacyHashes: Record<number, string> = {
+    0: origHashes["0"]!,
+    1: computeStateHash(legacyCpState),
+    2: computeStateHash(legacyFinalState),
+  };
+  const legacyPh = deepCloneJson(modernSnap["projectedHistory"] as Record<string, unknown>);
+  legacyPh["projectionVersion"] = 2;
+  const legacyBlob = serializeSaveBlob({
+    ...(modernSnap as unknown as AuthoritativeSaveSnapshot),
+    state: legacyFinalState,
+    stateHash: legacyHashes[2]!,
+    stateHashesByRevision: legacyHashes,
+    undoState: legacyUndoRaw as unknown as AuthoritativeSaveSnapshot["undoState"],
+    projectedHistory: legacyPh as unknown as NonNullable<AuthoritativeSaveSnapshot["projectedHistory"]>,
+  });
+  const v2Host2 = new LocalGameHost(v2BaseState, {
+    kernel: v2Kernel,
+    sessionMode: "solo",
+    humanRole: "insurgent",
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  v2Host2.importSave(legacyBlob);
+  const v2Seat2 = v2Host2.createSeatClient("insurgent");
+  const v2V2 = await v2Seat2.getView();
+  const v2UndoRes = await v2Seat2.undo(v2V2.view);
+  assert.equal(v2UndoRes.ok, true);
+  const reexported = JSON.parse(v2Host2.exportSave().encoded) as AuthoritativeSaveSnapshot;
+  assert.equal(reexported.projectedHistory?.projectionVersion, CURRENT_PROJECTION_POLICY_VERSION);
+
+  // #8: JSON-parsed category: { toString: null } returns structured INVARIANT_VIOLATION, never TypeError
+  const safeFmtState = JSON.parse(
+    JSON.stringify(
+      makeState({
+        lastKnownByRole: {
+          insurgent: [
+            {
+              entityId: "u_heg_1",
+              observedTurn: 1,
+              observedSeq: 0,
+              observedEnviron: "env_01",
+              disclosedFacts: { category: { toString: null } },
+            },
+          ],
+          hegemony: [],
+        },
+      }),
+    ),
+  ) as GameState;
+  const safeFmtInv = checkStateInvariants(safeFmtState, { unitTemplatesById: templates });
+  assert.equal(safeFmtInv.ok, false);
+  if (!safeFmtInv.ok) {
+    assert.ok(safeFmtInv.violations.length > 0);
+  }
+  assert.throws(
+    () =>
+      deserializeSaveBlob(serializeSaveBlob(makeV3Snapshot(safeFmtState)), {
+        unitTemplatesById: templates,
+      }),
+    (err: unknown) => err instanceof ReplayValidationError && err.code === "INVARIANT_VIOLATION",
+  );
 });

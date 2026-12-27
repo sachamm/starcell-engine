@@ -13,7 +13,9 @@ import { ALL_FRAME_KINDS, type ResolutionFrame, type ResolutionFrameKind } from 
 import type { CardId, EntityId, Role, UnitTemplateId } from "./ids.js";
 import {
   countVisibleEventsForRole,
+  formatUntrustedValue,
   hasTokenBoundaryMatch,
+  validateInitialLastKnownSnapshot,
   validateLastKnownDisclosedFact,
 } from "./projection/events.js";
 import {
@@ -272,6 +274,8 @@ export function validateRevealGrants(
             message: "end_of_turn RevealGrant must specify a safe integer turn >= 1.",
           });
         } else if (
+          options?.currentTurn !== undefined &&
+          Number.isSafeInteger(options.currentTurn) &&
           typeof targetEntityId === "string" &&
           targetEntityId.length > 0 &&
           typeof viewerRole === "string" &&
@@ -328,6 +332,7 @@ export interface InvariantCheckOptions {
   readonly expectedDeckMultiset?: readonly CardId[];
   readonly keepMobileRevealed?: boolean;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
+  readonly possessionCountsVisible?: boolean;
 }
 
 const IN_TRANSIT_ALLOWED_FRAMES: ReadonlySet<ResolutionFrameKind> = new Set([
@@ -1143,7 +1148,7 @@ export function checkStateInvariants(
           ) {
             violations.push({
               code: "LAST_KNOWN_INVALID_TURN",
-              message: `lastKnownByRole.${role} snapshot has out-of-bounds observedTurn (${String(observedTurn)}).`,
+              message: `lastKnownByRole.${role} snapshot has out-of-bounds observedTurn (${formatUntrustedValue(observedTurn)}).`,
             });
           }
           if (
@@ -1155,7 +1160,7 @@ export function checkStateInvariants(
           ) {
             violations.push({
               code: "LAST_KNOWN_SEQ_OUT_OF_BOUNDS",
-              message: `lastKnownByRole.${role} snapshot observedSeq (${String(observedSeq)}) exceeds viewer event count (${maxViewerSeq}).`,
+              message: `lastKnownByRole.${role} snapshot observedSeq (${formatUntrustedValue(observedSeq)}) exceeds viewer event count (${maxViewerSeq}).`,
             });
           }
           if (
@@ -1163,28 +1168,38 @@ export function checkStateInvariants(
             eventsWellFormed &&
             typeof entityId === "string" &&
             entityId.length > 0 &&
-            Object.hasOwn(state.board!.units, entityId) &&
-            isPlainRecord(state.board!.units[entityId]) &&
-            state.board!.units[entityId]!.role !== role &&
             typeof observedSeq === "number" &&
             Number.isSafeInteger(observedSeq) &&
             observedSeq >= 0 &&
             observedSeq <= maxViewerSeq
           ) {
-            const enemyUnit = state.board!.units[entityId]!;
             if (observedSeq === 0) {
-              const initiallyVisible =
-                enemyUnit.revealed === true ||
-                hasActiveRevealGrant(
-                  validGrantsForDisclosure,
+              const initCheck = validateInitialLastKnownSnapshot(
+                {
                   entityId,
-                  role,
-                  grantActiveOptions,
-                );
-              if (!initiallyVisible) {
+                  observedTurn: typeof observedTurn === "number" ? observedTurn : 1,
+                  observedSeq: 0,
+                  observedEnviron:
+                    typeof observedEnviron === "string" || observedEnviron === null
+                      ? observedEnviron
+                      : null,
+                  disclosedFacts: isPlainRecord(disclosedFacts) ? disclosedFacts : {},
+                },
+                role,
+                state.board!,
+                {
+                  isRevisionZero: state.revision === 0,
+                  currentTurn: state.turn,
+                  unitTemplatesById: options.unitTemplatesById,
+                  revealGrants: validGrantsForDisclosure,
+                  keepMobileRevealed: options.keepMobileRevealed,
+                  possessionCountsVisible: options.possessionCountsVisible,
+                },
+              );
+              if (!initCheck.ok) {
                 violations.push({
                   code: "LAST_KNOWN_UNAUTHORIZED_FACT",
-                  message: `lastKnownByRole.${role} snapshot at observedSeq 0 discloses concealed enemy unit "${entityId}".`,
+                  message: `lastKnownByRole.${role} ${initCheck.reason}.`,
                   entityIds: [entityId],
                 });
               }
@@ -1193,10 +1208,13 @@ export function checkStateInvariants(
               if (obsEvt === undefined || obsEvt.turn !== observedTurn) {
                 violations.push({
                   code: "LAST_KNOWN_INVALID_TURN",
-                  message: `lastKnownByRole.${role} snapshot observedTurn (${String(observedTurn)}) does not match event at observedSeq ${observedSeq}.`,
+                  message: `lastKnownByRole.${role} snapshot observedTurn (${formatUntrustedValue(observedTurn)}) does not match event at observedSeq ${observedSeq}.`,
                   entityIds: [entityId],
                 });
               } else if (
+                Object.hasOwn(state.board!.units, entityId) &&
+                isPlainRecord(state.board!.units[entityId]) &&
+                state.board!.units[entityId]!.role !== role &&
                 isPlainRecord(state.eventVisibilityBySeq) &&
                 Object.hasOwn(state.eventVisibilityBySeq, obsEvt.seq) &&
                 isPlainRecord(state.eventVisibilityBySeq[obsEvt.seq]) &&
