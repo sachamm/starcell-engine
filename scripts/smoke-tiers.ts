@@ -266,7 +266,7 @@ async function runStarSystemSingleSeed(
 // Tier 2 Province Smoke Runner
 // ============================================================================
 
-function runProvinceSingleSeed(
+export function runProvinceSingleSeed(
   campaign: CampaignPack,
   scenario: ScenarioDef,
   seed: number,
@@ -278,6 +278,7 @@ function runProvinceSingleSeed(
   readonly hash: string;
   readonly infiniteLoop: boolean;
   readonly invariantViolations: readonly string[];
+  readonly actionLog: readonly string[];
 } {
   const compiled = compileRuleset(scenario.ruleset);
   const hqMode = compiled.hqMode;
@@ -474,7 +475,7 @@ function runProvinceSingleSeed(
       }
     } else if (
       clock.phase === "opposing_search" &&
-      clock.activeRole === "hegemony" &&
+      clock.activeRole === "insurgent" &&
       hqMode === "relocatable_extension"
     ) {
       const searchGroupsByEnviron: Record<
@@ -528,7 +529,9 @@ function runProvinceSingleSeed(
         if (res.state !== undefined) {
           hqState = res.state;
         }
-        actionLog.push(`T${clock.gameTurn}:hq.sweep:${chosen.environId}:d${sweepDie.value}`);
+        actionLog.push(
+          `T${clock.gameTurn}:slot${clock.turnSlot}:hq.sweep:${chosen.environId}:d${sweepDie.value}`,
+        );
       }
     } else if (clock.phase === "end_of_player_turn" && clock.turnSlot === 1) {
       hqState = decrementHqCooldown(hqState);
@@ -597,6 +600,7 @@ function runProvinceSingleSeed(
     hash,
     infiniteLoop,
     invariantViolations,
+    actionLog,
   };
 }
 
@@ -732,6 +736,7 @@ export function buildInitialGalacticStateFromCampaign(
           planetId: p.id,
           environType: env.environType,
           size: env.size,
+          coupRating: env.coupRating,
           isHqEligible: env.isHqEligible ?? env.environType !== "urban",
           devastated: false,
           suppressed: false,
@@ -861,13 +866,27 @@ export function buildInitialGalacticStateFromCampaign(
     assignmentCatalog[a.id] = a;
   }
 
-  // Possessions inventory (required when Galactic Events execute acquire_possession / lose_possession)
+  // Possessions inventory (assign authored starting possessions as owned & exclude from deck)
+  const activeInsurgentOps = Object.values(operatives)
+    .filter((op) => op.role === "insurgent" && op.lane !== "reserve")
+    .sort((a, b) => compareOrdinal(a.id, b.id));
+  const startingPossessionIds = new Set<EntityId>(
+    scenario.startingForces.insurgent.possessionIds ?? [],
+  );
   const possessions: Record<EntityId, GalacticPossessionState> = {};
-  for (const pos of campaign.possessions.possessions) {
+  let ownedCursor = 0;
+  for (const pos of [...campaign.possessions.possessions].sort((a, b) =>
+    compareOrdinal(a.id, b.id),
+  )) {
+    const isStartingOwned =
+      startingPossessionIds.has(pos.id) && activeInsurgentOps.length > 0;
+    const ownerId = isStartingOwned
+      ? activeInsurgentOps[ownedCursor++ % activeInsurgentOps.length]!.id
+      : null;
     possessions[pos.id] = {
       id: pos.id,
-      zone: "deck",
-      ownerOperativeId: null,
+      zone: isStartingOwned ? "owned" : "deck",
+      ownerOperativeId: ownerId,
     };
   }
 

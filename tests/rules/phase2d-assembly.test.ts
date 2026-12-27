@@ -46,6 +46,7 @@ import {
   buildEventOptionsForState,
   buildInitialGalacticStateFromCampaign,
   buildSetupDeployUnitPlacements,
+  runProvinceSingleSeed,
   runTierSmoke,
 } from "../../scripts/smoke-tiers.js";
 import {
@@ -2226,4 +2227,157 @@ test("Phase 2D regression: smoke-tiers preserves authored recruitmentSources (up
   ).length;
   assert.ok(spawnedCount > 0, "Expected uprising militia to spawn when recruitmentSources includes uprising");
   assert.equal(afterReb.unitPool["u_ins_uprising"], beforePool - spawnedCount);
+});
+
+// ============================================================================
+// 10. Codex PR #8 Review Round 6 Regressions
+// ============================================================================
+
+test("Phase 2D regression: smoke-tiers initializes starting possessions as owned and preserves coupRating", () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({ ...s, provinceId: "prov_alpha" })),
+    },
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_possessions_and_coup",
+        activeProvinceIds: ["prov_alpha"],
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "disabled" },
+      },
+    ],
+  };
+
+  const state = buildInitialGalacticStateFromCampaign(campaign, campaign.scenarios[0]!, 1);
+  const startingIds = baseScn.startingForces.insurgent.possessionIds ?? [];
+  assert.ok(startingIds.length > 0);
+  for (const pid of startingIds) {
+    assert.equal(state.possessions?.[pid]?.zone, "owned");
+    assert.ok(
+      state.possessions?.[pid]?.ownerOperativeId !== null,
+      `Expected starting possession "${pid}" to have an owner`,
+    );
+    assert.equal(state.operatives[state.possessions![pid]!.ownerOperativeId!]?.role, "insurgent");
+  }
+  for (const [pid, pos] of Object.entries(state.possessions ?? {})) {
+    if (!startingIds.includes(pid)) {
+      assert.equal(pos.zone, "deck");
+      assert.equal(pos.ownerOperativeId, null);
+    }
+  }
+
+  // lose_possession removes one of the owned starting possessions cleanly
+  const loseTarget = [...startingIds].sort()[0]!;
+  const afterLose = executeGalacticEventEffects(
+    state,
+    {
+      id: "gev_syn_lose_pos",
+      name: "Synthetic Seizure",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "any",
+      effects: [
+        {
+          kind: "lose_possession",
+          target: "mission_group",
+          count: 1,
+          chooser: "phasing",
+          disposal: "return_to_deck",
+        },
+      ],
+    },
+    { actorRole: "insurgent", chosenPossessionIds: [loseTarget] },
+  ).state;
+  assert.notEqual(afterLose.possessions?.[loseTarget]?.zone, "owned");
+
+  // Authored coupRating preserved on Galactic environs
+  assert.equal(state.environs["env_urban"]?.coupRating, 1);
+  assert.equal(state.environs["env_wild"]?.coupRating, null);
+  assert.equal(
+    evaluateGalacticCondition(
+      state,
+      { kind: "has_coup_rating", expected: true },
+      { actorRole: "insurgent", environId: "env_urban", planetId: "planet_01" },
+    ),
+    true,
+  );
+  assert.equal(
+    evaluateGalacticCondition(
+      state,
+      { kind: "has_coup_rating", expected: true },
+      { actorRole: "insurgent", environId: "env_wild", planetId: "planet_01" },
+    ),
+    false,
+  );
+});
+
+test("Phase 2D regression: Province relocatable_extension HQ sweeps execute strictly during Insurgent player turn (slot1)", () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({
+        ...s,
+        provinceId: "prov_alpha",
+        planets: [
+          ...s.planets.map((p) => ({
+            ...p,
+            environs: p.environs.map((e, idx) => ({
+              ...e,
+              hidingCapacity: e.size,
+              isHqEligible: idx === 0,
+            })),
+          })),
+        ],
+      })),
+    },
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_prov_sweep_slot",
+        turnLimit: 4,
+        activeProvinceIds: ["prov_alpha"],
+        ruleset: {
+          ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+          tier: "province",
+          hqMode: "relocatable_extension",
+        },
+      },
+    ],
+  };
+
+  const res = runProvinceSingleSeed(campaign, campaign.scenarios[0]!, 1);
+  assert.equal(res.invariantViolations.length, 0);
+  assert.equal(res.infiniteLoop, false);
+  const sweepEntries = res.actionLog.filter((entry) => entry.includes(":hq.sweep:"));
+  assert.ok(sweepEntries.length > 0, "Expected at least one Hegemony HQ sweep in Province smoke run");
+  for (const entry of sweepEntries) {
+    assert.match(entry, /:slot1:hq\.sweep:/, `Unexpected non-slot1 HQ sweep: ${entry}`);
+  }
 });
