@@ -118,9 +118,14 @@ export const operativeCombatPossessionModifier: ModifierProvider = {
     let negateCreatureSurprise = false;
     let immuneToMentalCreatures = false;
 
+    const board = requireBoard(state);
     for (const id of declaredIds) {
       const def = findPossessionDef(context.campaign, id);
       if (def === undefined) continue;
+      const pos = board.possessions[id];
+      const owner = pos?.ownerOperativeId !== null && pos?.ownerOperativeId !== undefined
+        ? board.operatives[pos.ownerOperativeId]
+        : undefined;
       for (const mode of def.modes) {
         if (mode.trigger !== "on_character_combat" && mode.trigger !== "passive") continue;
         for (const eff of mode.effects) {
@@ -141,9 +146,13 @@ export const operativeCombatPossessionModifier: ModifierProvider = {
             ) {
               continue;
             }
-            if (eff.stat === "combat") {
+            // R2-P2-1: Avoid double-counting if this item's modify_stat is already active on owner.activeModifiers
+            const alreadyAppliedOnOwner =
+              owner !== undefined &&
+              owner.activeModifiers.some((m) => m.sourceId === id && m.stat === eff.stat);
+            if (eff.stat === "combat" && !alreadyAppliedOnOwner) {
               combatBonus += eff.delta;
-            } else if (eff.stat === "wound_reduction") {
+            } else if (eff.stat === "wound_reduction" && !alreadyAppliedOnOwner) {
               woundReductionBeforeFirefight += eff.delta;
             }
           } else if (eff.kind === "scale_stat" && eff.target === "hostile_residents_combat") {

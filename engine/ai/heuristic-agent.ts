@@ -750,10 +750,51 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
       case "item.respond":
       case "search.respond": {
         if (isPassAction(action)) {
-          return 1;
+          return p["optOut"] === true ? 0.5 : 1;
+        }
+        if (asString(p["possessionId"]) !== null) {
+          return 7;
         }
         const declared = asStringArray(p["declaredItemIds"]);
-        return declared.length > 0 ? 5 : 2;
+        return declared.length > 0 ? 6 : 2;
+      }
+
+      case "opcombat.allocateWounds": {
+        const alloc = p["allocations"];
+        if (alloc !== null && typeof alloc === "object" && !Array.isArray(alloc)) {
+          const vals = Object.values(alloc as Record<string, number>);
+          const maxW = vals.length > 0 ? Math.max(...vals) : 0;
+          // Prefer spreading wounds evenly to avoid unnecessary operative kills
+          return 10 - maxW * 2;
+        }
+        return 0;
+      }
+
+      case "missions.chooseEnviron": {
+        if (environId !== null) {
+          const found = findObservedEnviron(observed, environId);
+          if (found !== null) {
+            return this.#scoreMissionEnvironUtility(found.planet, found.environ, catalog);
+          }
+        }
+        return 0;
+      }
+
+      case "turn.replaceTransport": {
+        return asString(p["operativeId"]) !== null ? 10 : 0;
+      }
+
+      case "reward.assign":
+      case "missions.chooseTarget":
+      case "event.chooseOption": {
+        return isPassAction(action) ? 0 : 6;
+      }
+
+      case "setup.assignPossessions":
+      case "ops.prisoners":
+      case "ops.reorganize":
+      case "missions.rearrange": {
+        return 2;
       }
 
       default: {
@@ -787,5 +828,13 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
     } else {
       this.#belief.clear();
     }
+  }
+
+  exportState(): AgentMemorySnapshot {
+    return this.snapshotMemory();
+  }
+
+  importState(snapshot: AgentMemorySnapshot): void {
+    this.restoreMemory(snapshot);
   }
 }

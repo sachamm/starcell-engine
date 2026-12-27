@@ -9,6 +9,7 @@ import {
   applyMissionStackContagion,
   findCharacterDef,
   findEnvironDef,
+  findUnitTemplate,
   getActualController,
   getOnMapUnitsInEnviron,
   getOperativesInEnviron,
@@ -171,8 +172,11 @@ export const reactionFrameHandler: FrameHandler<"reaction"> = (
     // Case (a) or (b): Military unit (optionally + co-located leader)
     if (unitId !== null) {
       const unit = nextUnits[unitId];
+      const unitTpl = unit !== undefined ? findUnitTemplate(services.context.campaign, unit.templateId) : undefined;
       if (
         unit === undefined ||
+        unitTpl === undefined ||
+        !unitTpl.mobile ||
         unit.role !== frame.reactingRole ||
         unit.status !== "on_map" ||
         unit.environId === null ||

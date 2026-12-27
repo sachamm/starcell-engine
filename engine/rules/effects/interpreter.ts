@@ -14,7 +14,8 @@ import type {
   UnitId,
 } from "../../core/ids.js";
 import { nextInt, rollDie } from "../../core/rng.js";
-import type { ActiveStatModifier, GameState, QueuedReinforcement, UnitState } from "../../core/state.js";
+import type { ActiveStatModifier, GameState, UnitState } from "../../core/state.js";
+import { canOperativeHoldPossession } from "../possessions/disposal.js";
 import { isLoyaltyLocked, oppositeRole, shiftLoyaltyValue } from "../queries/tables.js";
 import { evaluateCondition } from "./conditions.js";
 import {
@@ -306,6 +307,26 @@ function executeSingleEffect(
         // onNoneFeasible: "skip"
         return { state, sideEffects: [], pendingFrames: [], events: [] };
       }
+      if (
+        ctx.deferPlayerChoices === true &&
+        ctx.choices?.chosenOptionId === undefined &&
+        effect.chooser !== "random" &&
+        feasible.length >= 2
+      ) {
+        const chooserRole = resolveChooserRole(effect.chooser, ctx.actorRole);
+        return {
+          state,
+          sideEffects: [
+            {
+              kind: "choose_option_prompt",
+              chooserRole,
+              options: feasible.map((o) => o.id),
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
+      }
       let selected =
         ctx.choices?.chosenOptionId !== undefined
           ? feasible.find((o) => o.id === ctx.choices!.chosenOptionId)
@@ -419,53 +440,11 @@ function executeSingleEffect(
         return { state, sideEffects: [], pendingFrames: [], events: [] };
       }
 
-      // Queue scenario rebellion-triggered reinforcements
-      const scenario = campaign.scenarios.find((s) => s.id === state.scenarioId);
-      const newQueued: QueuedReinforcement[] = [...board.queuedReinforcements];
-      let nextState: GameState = {
-        ...state,
-        board: {
-          ...board,
-          planets: {
-            ...board.planets,
-            [planetId]: {
-              ...planet,
-              controlState: "rebellion",
-            },
-          },
-        },
-      };
-
-      if (scenario !== undefined) {
-        for (const r of scenario.reinforcements) {
-          if (r.trigger.kind === "on_planet_enters_rebellion") {
-            const alloc = allocateId(nextState, "entity", "qreinf");
-            nextState = alloc.state;
-            newQueued.push({
-              id: alloc.id,
-              role: r.role,
-              unitTemplateId: r.unitTemplateId,
-              count: r.trigger.countPerOccurrence * r.count,
-              ...(r.alternateIfPdbRepairedUnitTemplateId !== undefined
-                ? { alternateIfPdbRepairedUnitTemplateId: r.alternateIfPdbRepairedUnitTemplateId }
-                : {}),
-              source: "rebellion",
-            });
-          }
-        }
-      }
-
-      nextState = {
-        ...nextState,
-        board: {
-          ...requireBoard(nextState),
-          queuedReinforcements: newQueued,
-        },
-      };
-      nextState = enforceCampRemovalForPlanet(nextState, planetId);
-
-      const frameAlloc = allocateId(nextState, "frame", "rebellion_spawn");
-      nextState = frameAlloc.state;
+      // R2-P1-3: Let RebellionSpawnFrame own BOTH the controlState transition (so it computes
+      // accurate rebellion_stopped vs hegemony_controlled + popular_surge FP yields before flipping)
+      // and scenario reinforcement queueing (single queue, single rebellion.started event).
+      const frameAlloc = allocateId(state, "frame", "rebellion_spawn");
+      const nextState = frameAlloc.state;
       const spawnFrame: RebellionSpawnFrame = {
         kind: "rebellion_spawn",
         frameId: frameAlloc.id,
@@ -474,14 +453,11 @@ function executeSingleEffect(
         withheldUnitIds: [],
         placedCombatEnvironIds: [],
       };
-      const ev = appendDomainEvent(nextState, "planet.rebellion_started", ctx.actorRole, "public", {
-        planetId,
-      });
       return {
-        state: ev.state,
+        state: nextState,
         sideEffects: [{ kind: "rebellion_started", planetId }],
         pendingFrames: [spawnFrame],
-        events: [ev.event],
+        events: [],
       };
     }
 
@@ -634,6 +610,28 @@ function executeSingleEffect(
       }
       if (candidates.length === 0) {
         return { state, sideEffects: [], pendingFrames: [], events: [] };
+      }
+
+      if (
+        ctx.deferPlayerChoices === true &&
+        (ctx.choices?.chosenUnitIds === undefined || ctx.choices.chosenUnitIds.length === 0) &&
+        effect.chooser !== "random" &&
+        candidates.length > effect.maxUnits
+      ) {
+        const chooserRole = resolveChooserRole(effect.chooser, ctx.actorRole);
+        return {
+          state,
+          sideEffects: [
+            {
+              kind: "choose_target_prompt",
+              chooserRole,
+              targetKind: "unit",
+              eligibleTargetIds: candidates.map((c) => c.id).sort(compareOrdinal),
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
       }
 
       const selectedIds: UnitId[] = [];
@@ -1028,14 +1026,23 @@ function executeSingleEffect(
         .sort((a, b) => compareOrdinal(a.id, b.id));
       if (deckItems.length === 0) return { state, sideEffects: [], pendingFrames: [], events: [] };
 
-      const recipientId =
-        ctx.choices?.chosenOperativeIds?.[0] ??
-        ctx.actorOperativeId ??
-        (ctx.groupId !== undefined ? board.missionGroups[ctx.groupId]?.memberIds[0] : undefined);
-      if (recipientId === undefined) return { state, sideEffects: [], pendingFrames: [], events: [] };
+      const groupMembers: readonly OperativeId[] =
+        ctx.groupId !== undefined && board.missionGroups[ctx.groupId] !== undefined
+          ? board.missionGroups[ctx.groupId]!.memberIds.filter((id) => {
+              const o = board.operatives[id];
+              return o !== undefined && (o.lane === "mission_stack" || o.lane === "military_stack");
+            })
+          : ctx.actorOperativeId !== undefined
+            ? [ctx.actorOperativeId]
+            : [];
+
+      const requestedRecipient = ctx.choices?.chosenOperativeIds?.[0];
+      const fallbackRecipient = requestedRecipient ?? ctx.actorOperativeId ?? groupMembers[0];
+      if (fallbackRecipient === undefined) return { state, sideEffects: [], pendingFrames: [], events: [] };
 
       let nextState = state;
       const events: DomainEvent[] = [];
+      const sideEffects: EffectSideEffect[] = [];
       const pool = [...deckItems];
 
       for (let i = 0; i < effect.count && pool.length > 0; i += 1) {
@@ -1043,6 +1050,37 @@ function executeSingleEffect(
         nextState = { ...nextState, rng: draw.next };
         const [picked] = pool.splice(draw.value, 1);
         if (picked === undefined) break;
+
+        // R2-P3: Enforce holding limits (canOperativeHoldPossession)
+        const eligibleHolders = (
+          groupMembers.length > 0 ? groupMembers : [fallbackRecipient]
+        ).filter((opId) => canOperativeHoldPossession(nextState, opId, picked.id, ctx.ruleContext));
+
+        if (eligibleHolders.length === 0) {
+          // No operative in group can hold this possession -> remains in deck
+          continue;
+        }
+
+        // If deferPlayerChoices and multiple eligible recipients in group, let player choose via reward.assign
+        if (
+          ctx.deferPlayerChoices === true &&
+          requestedRecipient === undefined &&
+          eligibleHolders.length >= 2 &&
+          effect.count === 1
+        ) {
+          sideEffects.push({
+            kind: "reward_assign_prompt",
+            chooserRole: ctx.actorRole,
+            possessionId: picked.id,
+            eligibleOperativeIds: [...eligibleHolders].sort(compareOrdinal),
+          });
+          return { state: nextState, sideEffects, pendingFrames: [], events };
+        }
+
+        const recipientId =
+          requestedRecipient !== undefined && eligibleHolders.includes(requestedRecipient)
+            ? requestedRecipient
+            : eligibleHolders[0]!;
 
         const curBoard = requireBoard(nextState);
         nextState = {
@@ -1066,7 +1104,7 @@ function executeSingleEffect(
         nextState = ev.state;
         events.push(ev.event);
       }
-      return { state: nextState, sideEffects: [], pendingFrames: [], events };
+      return { state: nextState, sideEffects, pendingFrames: [], events };
     }
 
     case "lose_possession": {

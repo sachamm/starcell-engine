@@ -75,6 +75,12 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
       const nextTransports: Record<TransportId, TransportState> = { ...b.transports };
       const nextOps: Record<OperativeId, OperativeState> = { ...b.operatives };
       if (newOwnerId === null) {
+        if (transport.ownerOperativeId !== null && nextOps[transport.ownerOperativeId] !== undefined) {
+          const prevOwner = nextOps[transport.ownerOperativeId]!;
+          if (prevOwner.transportId === transportId) {
+            nextOps[prevOwner.id] = { ...prevOwner, transportId: null };
+          }
+        }
         nextTransports[transportId] = {
           ...transport,
           zone: "deck",
@@ -86,6 +92,16 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
         const ownerOp = nextOps[newOwnerId];
         if (ownerOp === undefined) {
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        if (
+          transport.ownerOperativeId !== null &&
+          transport.ownerOperativeId !== newOwnerId &&
+          nextOps[transport.ownerOperativeId] !== undefined
+        ) {
+          const prevOwner = nextOps[transport.ownerOperativeId]!;
+          if (prevOwner.transportId === transportId) {
+            nextOps[prevOwner.id] = { ...prevOwner, transportId: null };
+          }
         }
         nextTransports[transportId] = {
           ...transport,
@@ -196,10 +212,17 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
         pilot.environId === transport.environId &&
         (pilot.lane === "mission_stack" || pilot.lane === "military_stack");
       if (!stillStacked) {
+        const nextOps: Record<OperativeId, OperativeState> = { ...b.operatives };
+        for (const op of Object.values(nextOps)) {
+          if (op.transportId === transportId) {
+            nextOps[op.id] = { ...op, transportId: null };
+          }
+        }
         nextState = {
           ...nextState,
           board: {
             ...b,
+            operatives: nextOps,
             transports: {
               ...b.transports,
               [transportId]: {
@@ -233,11 +256,18 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
     const coLocatedUnits = getOnMapUnitsInEnviron(b, transport.environId, transport.role);
 
     if (coLocatedOps.length === 0 && coLocatedUnits.length === 0) {
-      // Unstacked transport returns to Possession Deck
+      // Unstacked transport returns to Possession Deck (clear any dangling owner.transportId)
+      const nextOps: Record<OperativeId, OperativeState> = { ...b.operatives };
+      for (const op of Object.values(nextOps)) {
+        if (op.transportId === transportId) {
+          nextOps[op.id] = { ...op, transportId: null };
+        }
+      }
       nextState = {
         ...nextState,
         board: {
           ...b,
+          operatives: nextOps,
           transports: {
             ...b.transports,
             [transportId]: {

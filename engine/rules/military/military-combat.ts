@@ -3,10 +3,11 @@ import type {
   MilitaryCombatFrame,
   OperativeCombatFrame,
 } from "../../core/frames.js";
-import type { EntityId, EnvironId, GrantId, OperativeId, Role, UnitId } from "../../core/ids.js";
+import type { EntityId, EnvironId, GrantId, OperativeId, PossessionId, Role, UnitId } from "../../core/ids.js";
 import { rollDie } from "../../core/rng.js";
 import type { GameState, MissionGroupState, OperativeState } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
+import { activatePossessionMode, canActivatePossessionMode } from "../possessions/activation.js";
 import {
   addRevealGrant,
   allocateFrameId,
@@ -327,8 +328,7 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
         const nextFrame: MilitaryCombatFrame = {
           ...frame,
           defenderLeaderId: leaderId,
-          declarationStage: "resolve",
-          frozenInputs: { ...(frame.frozenInputs ?? {}), leaderStep: "done" },
+          frozenInputs: { ...(frame.frozenInputs ?? {}), leaderStep: "item_respond" },
         };
         return { state: nextState, step: { kind: "continue", frame: nextFrame } };
       }
@@ -337,8 +337,7 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
         const nextFrame: MilitaryCombatFrame = {
           ...frame,
           defenderLeaderId: null,
-          declarationStage: "resolve",
-          frozenInputs: { ...(frame.frozenInputs ?? {}), leaderStep: "done" },
+          frozenInputs: { ...(frame.frozenInputs ?? {}), leaderStep: "item_respond" },
         };
         return { state, step: { kind: "continue", frame: nextFrame } };
       }
@@ -356,6 +355,132 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
           decision: { mode: "single", prompt: prompted.prompt },
         },
       };
+    }
+
+    // R2-P1-6: Public-predicate item.respond after leaders are named with an Insurgent operative on the planet
+    if (leaderStep === "item_respond") {
+      const envState = board.environs[environId];
+      const planetId = envState?.planetId;
+      const planet = planetId !== undefined ? board.planets[planetId] : undefined;
+      const triggerKey = "military:leaders_named";
+
+      if (input.kind === "action" && input.action.kind === "item.respond") {
+        const payload = input.action.payload;
+        let nextState = state;
+        const optOut = payload["optOut"] === true || typeof payload["optOutTriggerKey"] === "string";
+        if (optOut) {
+          const keyToStore =
+            typeof payload["optOutTriggerKey"] === "string"
+              ? payload["optOutTriggerKey"]
+              : triggerKey;
+          const curBoard = requireBoard(nextState);
+          const existing = curBoard.itemRespondOptOutsByRole[input.role] ?? [];
+          if (!existing.includes(keyToStore)) {
+            nextState = {
+              ...nextState,
+              board: {
+                ...curBoard,
+                itemRespondOptOutsByRole: {
+                  ...curBoard.itemRespondOptOutsByRole,
+                  [input.role]: [...existing, keyToStore],
+                },
+              },
+            };
+          }
+        }
+
+        let nextAttLeader = frame.attackerLeaderId;
+        let nextDefLeader = frame.defenderLeaderId;
+        if (payload["pass"] !== true) {
+          const posId = payload["possessionId"] as PossessionId | undefined;
+          if (posId === undefined) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          const posDef = campaign.possessions.possessions.find((p) => p.id === posId);
+          const requestedModeId = payload["modeId"] as string | undefined;
+          const modeDef =
+            requestedModeId !== undefined
+              ? posDef?.modes.find((m) => m.id === requestedModeId)
+              : posDef?.modes.find((m) => m.trigger === "on_activated_use" || m.trigger === "on_military_combat");
+          if (modeDef === undefined) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          const targetOpId = payload["targetOperativeId"] as OperativeId | undefined;
+          const checkCtx = {
+            trigger: modeDef.trigger,
+            activeTurnRole: state.activeTurnRole ?? frame.phasingRole,
+            currentPhase: "movement" as const,
+            evalContext: {
+              ruleContext: services.context,
+              actorRole: input.role,
+              environId,
+              ...(planetId !== undefined ? { planetId } : {}),
+            },
+          };
+          const elig = canActivatePossessionMode(nextState, posId, modeDef.id, checkCtx);
+          if (!elig.ok) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          const act = activatePossessionMode(nextState, posId, modeDef.id, checkCtx, {
+            contextTag: `${frame.frameId}_leaders`,
+            ...(targetOpId !== undefined ? { choices: { chosenTargetOperativeId: targetOpId } } : {}),
+          });
+          nextState = act.state;
+          const bAfter = requireBoard(nextState);
+          if (nextAttLeader !== null && bAfter.operatives[nextAttLeader]?.disabledThisPhase) {
+            nextAttLeader = null;
+          }
+          if (nextDefLeader !== null && bAfter.operatives[nextDefLeader]?.disabledThisPhase) {
+            nextDefLeader = null;
+          }
+        }
+
+        const nextFrame: MilitaryCombatFrame = {
+          ...frame,
+          attackerLeaderId: nextAttLeader,
+          defenderLeaderId: nextDefLeader,
+          declarationStage: "resolve",
+          frozenInputs: { ...(frame.frozenInputs ?? {}), leaderStep: "done" },
+        };
+        return { state: nextState, step: { kind: "continue", frame: nextFrame } };
+      }
+
+      const hasInsurgentOpOnPlanet =
+        planet !== undefined &&
+        planet.environIds.some((eid) =>
+          getOperativesInEnviron(board, eid, "insurgent").some(
+            (o) => (o.lane === "mission_stack" || o.lane === "military_stack") && !o.disabledThisPhase,
+          ),
+        );
+      const anyLeaderNamed = frame.attackerLeaderId !== null || frame.defenderLeaderId !== null;
+      const optedOut = (board.itemRespondOptOutsByRole["insurgent"] ?? []).includes(triggerKey);
+
+      if (anyLeaderNamed && hasInsurgentOpOnPlanet && !optedOut) {
+        const prompted = makePrompt(state, "insurgent", "item.respond", {
+          frameId: frame.frameId,
+          environId,
+          planetId: planetId ?? null,
+          attackerLeaderId: frame.attackerLeaderId,
+          defenderLeaderId: frame.defenderLeaderId,
+          trigger: "on_activated_use",
+          triggerKey,
+        });
+        return {
+          state: prompted.state,
+          step: {
+            kind: "await",
+            frame,
+            decision: { mode: "single", prompt: prompted.prompt },
+          },
+        };
+      }
+
+      const nextFrame: MilitaryCombatFrame = {
+        ...frame,
+        declarationStage: "resolve",
+        frozenInputs: { ...(frame.frozenInputs ?? {}), leaderStep: "done" },
+      };
+      return { state, step: { kind: "continue", frame: nextFrame } };
     }
   }
 

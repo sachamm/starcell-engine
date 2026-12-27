@@ -53,6 +53,10 @@ export function computeRebellionEnvironFp(
   return Object.freeze(result);
 }
 
+export type ExtendedRebellionSpawnFrame = RebellionSpawnFrame & {
+  readonly fpByEnviron?: Readonly<Record<EnvironId, number>>;
+};
+
 /**
  * Handles `RebellionSpawnFrame` (SS-POL-06..07):
  * - Transitions planet to `rebellion` and removes any `insurgent_camp` on that planet.
@@ -75,7 +79,7 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
   }
 
   let nextState = state;
-  let currentFrame: RebellionSpawnFrame = frame;
+  let currentFrame: ExtendedRebellionSpawnFrame = frame as ExtendedRebellionSpawnFrame;
 
   // On initial entry: compute FP before flipping controlState, flip to rebellion, remove camps, queue reinforcements
   if (input.kind === "enter") {
@@ -94,7 +98,7 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
       }
     }
 
-    // Queue any rebellion-triggered scenario reinforcements
+    // Queue any rebellion-triggered scenario reinforcements (single authoritative queue)
     const scenario = findScenarioDef(services.context.campaign, nextState.scenarioId);
     const newQueued: QueuedReinforcement[] = [...board.queuedReinforcements];
     let allocators = board.allocators;
@@ -105,13 +109,14 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
           `reinf_reb_${r.role}`,
         );
         allocators = allocated.allocators;
+        const totalCount = r.trigger.countPerOccurrence * r.count;
         const entry: QueuedReinforcement =
           r.alternateIfPdbRepairedUnitTemplateId !== undefined
             ? {
                 id: allocated.entityId,
                 role: r.role,
                 unitTemplateId: r.unitTemplateId,
-                count: r.trigger.countPerOccurrence,
+                count: totalCount,
                 alternateIfPdbRepairedUnitTemplateId: r.alternateIfPdbRepairedUnitTemplateId,
                 source: "rebellion",
               }
@@ -119,7 +124,7 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
                 id: allocated.entityId,
                 role: r.role,
                 unitTemplateId: r.unitTemplateId,
-                count: r.trigger.countPerOccurrence,
+                count: totalCount,
                 source: "rebellion",
               };
         newQueued.push(entry);
@@ -160,7 +165,12 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
     );
 
     if (nonZeroEnvirons.length === 0) {
-      return finishRebellionSpawn(nextState, currentFrame);
+      const doneFrame: ExtendedRebellionSpawnFrame = {
+        ...currentFrame,
+        fpByEnviron,
+        remainingPlacementEnvironIds: [],
+      };
+      return finishRebellionSpawn(nextState, doneFrame);
     }
 
     const firstEnvId = nonZeroEnvirons[0]!;
@@ -170,11 +180,16 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
       availableFp: fpByEnviron[firstEnvId] ?? 0,
       fpByEnviron,
     });
+    const nextAwaitFrame: ExtendedRebellionSpawnFrame = {
+      ...currentFrame,
+      fpByEnviron,
+      remainingPlacementEnvironIds: nonZeroEnvirons,
+    };
     return {
       state: prompted.state,
       step: {
         kind: "await",
-        frame: { ...currentFrame, remainingPlacementEnvironIds: nonZeroEnvirons },
+        frame: nextAwaitFrame,
         decision: { mode: "single", prompt: prompted.prompt },
       },
     };
@@ -191,10 +206,12 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
       return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
     }
 
+    // R2-P1-2: Strictly use server-computed fpByEnviron stored in frame; NEVER trust client-supplied availableFp
+    const storedFpMap = currentFrame.fpByEnviron;
     const availableFp =
-      typeof input.action.payload["availableFp"] === "number"
-        ? input.action.payload["availableFp"]
-        : envDef.resourceRating * (planet.popularSurgeEnvironId === currentEnvId ? 2 : 1);
+      storedFpMap !== undefined
+        ? (storedFpMap[currentEnvId] ?? 0)
+        : (computeRebellionEnvironFp(nextState, services.context, frame.planetId)[currentEnvId] ?? 0);
 
     const purchases =
       (input.action.payload["unitTemplateIds"] as readonly UnitTemplateId[] | undefined) ?? [];
@@ -290,14 +307,15 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
     }
 
     const nextEnvId = restEnvirons[0]!;
-    const nextEnvDef = findEnvironDef(services.context.campaign, nextEnvId);
     const nextFp =
-      (nextEnvDef?.resourceRating ?? 0) *
-      (planet.popularSurgeEnvironId === nextEnvId ? 2 : 1);
+      currentFrame.fpByEnviron !== undefined
+        ? (currentFrame.fpByEnviron[nextEnvId] ?? 0)
+        : (computeRebellionEnvironFp(nextState, services.context, frame.planetId)[nextEnvId] ?? 0);
     const prompted = makePrompt(nextState, "insurgent", "rebellion.purchase", {
       planetId: frame.planetId,
       environId: nextEnvId,
       availableFp: nextFp,
+      ...(currentFrame.fpByEnviron !== undefined ? { fpByEnviron: currentFrame.fpByEnviron } : {}),
     });
     return {
       state: prompted.state,

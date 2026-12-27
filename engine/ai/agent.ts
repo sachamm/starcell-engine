@@ -57,6 +57,11 @@ export interface StarSystemAgent extends PlayerAgent {
   selectDecision(input: AgentDecisionInput): GameAction;
   snapshotMemory(): AgentMemorySnapshot;
   restoreMemory(snapshot: AgentMemorySnapshot): void;
+  /**
+   * Serializable continuation state for deterministic save/reload & AI continuation (Review 3/3 P2-5).
+   */
+  exportState(): AgentMemorySnapshot;
+  importState(snapshot: AgentMemorySnapshot): void;
 }
 
 export interface CandidateEnumerationResult {

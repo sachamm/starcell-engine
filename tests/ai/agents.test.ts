@@ -495,3 +495,43 @@ test("Regression: benchmark seed bench:1:pair:136:scn_spark completes cleanly af
 
   assert.fail("Expected bench:1:pair:136:scn_spark to finish within 1200 decisions");
 });
+
+test("Review 3/3 P2-5: RandomLegalAgent and StarSystemHeuristicAgent exportState()/importState() round-trip continuation state cleanly", () => {
+  const r1 = new RandomLegalAgent({ role: "insurgent", policy: "aggressive", seed: "cont-rand-1" });
+  const r2 = new RandomLegalAgent({ role: "insurgent", policy: "aggressive", seed: "different-seed" });
+  const fixture = DECISION_FIXTURES["missions.drawOrStop"];
+  const catalog = createSyntheticPublicCatalog();
+  const legalDraw = {
+    mode: "enumerated" as const,
+    actions: [
+      { kind: "missions.drawOrStop" as const, payload: { decision: "draw" } },
+      { kind: "missions.drawOrStop" as const, payload: { decision: "stop" } },
+    ],
+  };
+  r1.selectDecision({ observed: fixture.observed, prompt: fixture.prompt, legal: legalDraw, catalog });
+  const exportedR = r1.exportState();
+  assert.equal(exportedR.agentId, r1.id);
+  assert.equal(exportedR.policyVersion, r1.policyVersion);
+  r2.importState(exportedR);
+  assert.deepEqual(r2.exportState(), exportedR);
+
+  const h1 = new StarSystemHeuristicAgent({ role: "hegemony", seed: "cont-heur-1" });
+  const h2 = new StarSystemHeuristicAgent({ role: "hegemony", seed: "other-seed" });
+  const assignFixture = DECISION_FIXTURES["missions.assign"];
+  const legalAssign = {
+    mode: "enumerated" as const,
+    actions: [{ kind: "missions.assign" as const, payload: { assignments: [] } }],
+  };
+  h1.selectDecision({
+    observed: assignFixture.observed,
+    prompt: assignFixture.prompt,
+    legal: legalAssign,
+    catalog,
+  });
+  const exportedH = h1.exportState();
+  assert.equal(exportedH.agentId, h1.id);
+  assert.equal(exportedH.policyVersion, h1.policyVersion);
+  assert.ok(exportedH.belief !== undefined);
+  h2.importState(exportedH);
+  assert.deepEqual(h2.exportState(), exportedH);
+});

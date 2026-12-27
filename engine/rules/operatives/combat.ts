@@ -29,9 +29,13 @@ import {
   getUnitsInEnviron,
   requireBoard,
 } from "../effects/helpers.js";
-import { executeEffects } from "../effects/interpreter.js";
+import { executeEffects, expireModifiersForPhase } from "../effects/interpreter.js";
 import { disposeOperativeEquipment } from "../possessions/disposal.js";
-import { activatePossessionMode, rollPerCombatBreakdowns } from "../possessions/activation.js";
+import {
+  activatePossessionMode,
+  canActivatePossessionMode,
+  rollPerCombatBreakdowns,
+} from "../possessions/activation.js";
 import { operativeCombatPossessionModifier } from "../possessions/modifiers.js";
 import {
   applyShieldAndMode,
@@ -267,14 +271,48 @@ export const operativeCombatProfileProvider: ProfileProviderFn = (state, params,
   return buildOperativeCombatProfile(state, params, context) as unknown as Readonly<Record<string, unknown>>;
 };
 
+function findCaptorGuardId(
+  state: GameState,
+  environId: EnvironId,
+  captorRole: Role,
+  preferredIds?: readonly string[],
+): string | null {
+  const board = requireBoard(state);
+  if (preferredIds !== undefined) {
+    for (const id of preferredIds) {
+      const op = board.operatives[id];
+      if (
+        op !== undefined &&
+        op.role === captorRole &&
+        op.environId === environId &&
+        (op.lane === "mission_stack" || op.lane === "military_stack")
+      ) {
+        return op.id;
+      }
+      const u = board.units[id];
+      if (u !== undefined && u.role === captorRole && u.status === "on_map" && u.environId === environId) {
+        return u.id;
+      }
+    }
+  }
+  const opGuard = getOperativesInEnviron(board, environId, captorRole).find(
+    (o) => o.lane === "mission_stack" || o.lane === "military_stack",
+  );
+  if (opGuard !== undefined) return opGuard.id;
+  const unitGuard = getUnitsInEnviron(board, environId, captorRole)[0];
+  return unitGuard?.id ?? null;
+}
+
 function negateCombatCaptures(
   state: GameState,
   captiveIds: readonly OperativeId[],
   environId: EnvironId,
+  confiscatedByCaptive?: Readonly<Record<string, readonly PossessionId[]>>,
 ): GameState {
   if (captiveIds.length === 0) return state;
   const board = requireBoard(state);
   const nextOps = { ...board.operatives };
+  const nextPoss = { ...board.possessions };
   for (const id of captiveIds) {
     const op = nextOps[id];
     if (op !== undefined && op.lane === "prisoner") {
@@ -284,6 +322,20 @@ function negateCombatCaptures(
         environId,
         guardedById: null,
       };
+      // R2-P3: Return gear confiscated during this same combat when captures are negated
+      const gearIds = confiscatedByCaptive?.[id] ?? [];
+      for (const posId of gearIds) {
+        const pos = nextPoss[posId];
+        if (pos !== undefined && pos.zone === "confiscated") {
+          nextPoss[posId] = {
+            ...pos,
+            zone: "owned",
+            ownerOperativeId: id,
+            confiscatedByRole: null,
+            declaredInContext: null,
+          };
+        }
+      }
     }
   }
   return {
@@ -291,6 +343,7 @@ function negateCombatCaptures(
     board: {
       ...board,
       operatives: nextOps,
+      possessions: nextPoss,
     },
   };
 }
@@ -398,7 +451,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
   const declaredAttackerItems =
     (frame.modifiers["declaredAttackerItemIds"] as readonly PossessionId[] | undefined) ?? [];
 
-  // Helper to finish combat cleanly (rolls per_combat breakdowns per RUL-16)
+  // Helper to finish combat cleanly (rolls per_combat breakdowns per RUL-16 & expires combat modifiers per R2-P2-1)
   const finishCombat = (
     curState: GameState,
     payload: Readonly<Record<string, unknown>>,
@@ -408,8 +461,13 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       [...declaredAttackerItems, ...declaredDefenderItems],
       context,
     );
+    const exp = expireModifiersForPhase(bd.state, ["combat_round", "combat"], {
+      ruleContext: context,
+      actorRole: frame.defenderRole,
+      environId: frame.environId,
+    });
     return {
-      state: bd.state,
+      state: exp.state,
       step: {
         kind: "complete",
         result: {
@@ -424,6 +482,115 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
 
   // Stage 1: Engage (mode & objective lock, creature attackWhen/non_combat/onEncounter)
   if (frame.returnStage === "engage") {
+    // R2-P1-6: Public-predicate item.respond trigger family #1: Insurgent-attacked combat round > 1
+    const roundRespondKey = `itemRespondDoneRound_${frame.round}`;
+    if (
+      frame.round > 1 &&
+      frame.defenderRole === "insurgent" &&
+      frame.modifiers[roundRespondKey] !== true
+    ) {
+      const triggerKey = "combat:round_gt_1";
+      if (input.kind === "action" && input.action.kind === "item.respond") {
+        const payload = input.action.payload;
+        let nextState = state;
+        const optOut = payload["optOut"] === true || typeof payload["optOutTriggerKey"] === "string";
+        if (optOut) {
+          const keyToStore =
+            typeof payload["optOutTriggerKey"] === "string"
+              ? payload["optOutTriggerKey"]
+              : triggerKey;
+          const curBoard = requireBoard(nextState);
+          const existing = curBoard.itemRespondOptOutsByRole[input.role] ?? [];
+          if (!existing.includes(keyToStore)) {
+            nextState = {
+              ...nextState,
+              board: {
+                ...curBoard,
+                itemRespondOptOutsByRole: {
+                  ...curBoard.itemRespondOptOutsByRole,
+                  [input.role]: [...existing, keyToStore],
+                },
+              },
+            };
+          }
+        }
+        if (payload["pass"] !== true) {
+          const posId = payload["possessionId"] as PossessionId | undefined;
+          if (posId === undefined) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          const posDef = context.campaign.possessions.possessions.find((p) => p.id === posId);
+          const requestedModeId = payload["modeId"] as string | undefined;
+          const modeDef =
+            requestedModeId !== undefined
+              ? posDef?.modes.find((m) => m.id === requestedModeId)
+              : posDef?.modes.find(
+                  (m) => m.trigger === "on_activated_use" || m.trigger === "on_character_combat",
+                );
+          if (modeDef === undefined) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          const targetOpId = payload["targetOperativeId"] as OperativeId | undefined;
+          const currentPhase: "movement" | "search" | "mission" =
+            state.phase === "mission"
+              ? "mission"
+              : state.phase === "movement" || state.phase === "military_combat"
+                ? "movement"
+                : "search";
+          const checkCtx = {
+            trigger: modeDef.trigger,
+            activeTurnRole: state.activeTurnRole ?? frame.defenderRole,
+            currentPhase,
+            evalContext: {
+              ruleContext: context,
+              actorRole: input.role,
+              environId: frame.environId,
+            },
+          };
+          const elig = canActivatePossessionMode(nextState, posId, modeDef.id, checkCtx);
+          if (!elig.ok) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          const act = activatePossessionMode(nextState, posId, modeDef.id, checkCtx, {
+            contextTag: `${frame.frameId}_r${frame.round}`,
+            ...(targetOpId !== undefined ? { choices: { chosenTargetOperativeId: targetOpId } } : {}),
+          });
+          nextState = act.state;
+        }
+        return {
+          state: nextState,
+          step: {
+            kind: "continue",
+            frame: {
+              ...frame,
+              modifiers: { ...frame.modifiers, [roundRespondKey]: true },
+            },
+          },
+        };
+      }
+
+      const optedOut = (board.itemRespondOptOutsByRole["insurgent"] ?? []).includes(triggerKey);
+      if (!optedOut) {
+        const promptAlloc = allocateId(state, "prompt", "prm_item_respond_combat");
+        const prompt: DecisionPrompt = {
+          promptId: promptAlloc.id,
+          role: "insurgent",
+          kind: "item.respond",
+          context: {
+            frameId: frame.frameId,
+            environId: frame.environId,
+            round: frame.round,
+            trigger: "on_activated_use",
+            triggerKey,
+          },
+        };
+        return {
+          state: promptAlloc.state,
+          step: { kind: "await", frame, decision: { mode: "single", prompt } },
+        };
+      }
+    }
+
     if (input.kind === "enter") {
       // Handle Creature declarative preconditions & non-combat encounters
       if ((frame.source === "creature" || frame.source === "security_drones") && creatureDef !== undefined) {
@@ -572,6 +739,115 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       };
     }
 
+    // R2-P1-6: Public-predicate item.respond trigger family #1: Insurgent-attacked combat round > 1
+    const roundRespondKey = `itemRespondDoneRound_${frame.round}`;
+    if (
+      frame.round > 1 &&
+      frame.defenderRole === "insurgent" &&
+      frame.modifiers[roundRespondKey] !== true
+    ) {
+      const triggerKey = "combat:round_gt_1";
+      if (input.kind === "action" && input.action.kind === "item.respond") {
+        const payload = input.action.payload;
+        let nextState = state;
+        const optOut = payload["optOut"] === true || typeof payload["optOutTriggerKey"] === "string";
+        if (optOut) {
+          const keyToStore =
+            typeof payload["optOutTriggerKey"] === "string"
+              ? payload["optOutTriggerKey"]
+              : triggerKey;
+          const curBoard = requireBoard(nextState);
+          const existing = curBoard.itemRespondOptOutsByRole[input.role] ?? [];
+          if (!existing.includes(keyToStore)) {
+            nextState = {
+              ...nextState,
+              board: {
+                ...curBoard,
+                itemRespondOptOutsByRole: {
+                  ...curBoard.itemRespondOptOutsByRole,
+                  [input.role]: [...existing, keyToStore],
+                },
+              },
+            };
+          }
+        }
+        if (payload["pass"] !== true) {
+          const posId = payload["possessionId"] as PossessionId | undefined;
+          if (posId === undefined) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          const posDef = context.campaign.possessions.possessions.find((p) => p.id === posId);
+          const requestedModeId = payload["modeId"] as string | undefined;
+          const modeDef =
+            requestedModeId !== undefined
+              ? posDef?.modes.find((m) => m.id === requestedModeId)
+              : posDef?.modes.find(
+                  (m) => m.trigger === "on_activated_use" || m.trigger === "on_character_combat",
+                );
+          if (modeDef === undefined) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          const targetOpId = payload["targetOperativeId"] as OperativeId | undefined;
+          const currentPhase: "movement" | "search" | "mission" =
+            state.phase === "mission"
+              ? "mission"
+              : state.phase === "movement" || state.phase === "military_combat"
+                ? "movement"
+                : "search";
+          const checkCtx = {
+            trigger: modeDef.trigger,
+            activeTurnRole: state.activeTurnRole ?? frame.defenderRole,
+            currentPhase,
+            evalContext: {
+              ruleContext: context,
+              actorRole: input.role,
+              environId: frame.environId,
+            },
+          };
+          const elig = canActivatePossessionMode(nextState, posId, modeDef.id, checkCtx);
+          if (!elig.ok) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          const act = activatePossessionMode(nextState, posId, modeDef.id, checkCtx, {
+            contextTag: `${frame.frameId}_r${frame.round}`,
+            ...(targetOpId !== undefined ? { choices: { chosenTargetOperativeId: targetOpId } } : {}),
+          });
+          nextState = act.state;
+        }
+        return {
+          state: nextState,
+          step: {
+            kind: "continue",
+            frame: {
+              ...frame,
+              modifiers: { ...frame.modifiers, [roundRespondKey]: true },
+            },
+          },
+        };
+      }
+
+      const optedOut = (board.itemRespondOptOutsByRole["insurgent"] ?? []).includes(triggerKey);
+      if (!optedOut) {
+        const promptAlloc = allocateId(state, "prompt", "prm_item_respond_combat");
+        const prompt: DecisionPrompt = {
+          promptId: promptAlloc.id,
+          role: "insurgent",
+          kind: "item.respond",
+          context: {
+            frameId: frame.frameId,
+            environId: frame.environId,
+            round: frame.round,
+            trigger: "on_activated_use",
+            triggerKey,
+          },
+        };
+        return {
+          state: promptAlloc.state,
+          step: { kind: "await", frame, decision: { mode: "single", prompt } },
+        };
+      }
+    }
+
     if (input.kind === "enter") {
       const promptAlloc = allocateId(state, "prompt", "prm_opcombat_posture");
       const prompt: DecisionPrompt = {
@@ -650,6 +926,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         const captor = frame.attackerRole ?? oppositeRole(frame.defenderRole);
         const disposed = disposeOperativeEquipment(nextState, targetId, "captured", context, { captorRole: captor });
         nextState = disposed.state;
+        const guardId = findCaptorGuardId(nextState, frame.environId, captor, frame.attackerIds);
         const b2 = requireBoard(nextState);
         nextState = {
           ...nextState,
@@ -657,7 +934,12 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
             ...b2,
             operatives: {
               ...b2.operatives,
-              [targetId]: { ...b2.operatives[targetId]!, lane: "prisoner", detected: false },
+              [targetId]: {
+                ...b2.operatives[targetId]!,
+                lane: "prisoner",
+                detected: false,
+                guardedById: guardId,
+              },
             },
           },
         };
@@ -673,31 +955,55 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     const objective = frame.objective ?? "kill";
     const breakOffAttempt = (frame.posture?.["breakOffAttempt"] as "none" | "inactive_only" | "all" | undefined) ?? "none";
 
-    // Activate any newly declared single-use/per_use combat items
+    // Activate any newly declared single-use/per_use combat items (R2-P3: support non-first modes like bodyguard_bot absorb_wounds)
+    let defenderAbsorbedWounds = 0;
+    let attackerAbsorbedWounds = 0;
+    const declaredModeByItem =
+      (frame.modifiers["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
     for (const posId of [...declaredAttackerItems, ...declaredDefenderItems]) {
       const pos = requireBoard(nextState).possessions[posId];
-      if (pos === undefined || pos.zone !== "owned" || pos.declaredInContext === frame.frameId) continue;
+      if (pos === undefined || pos.zone !== "owned" || pos.ownerOperativeId === null) continue;
+      if (pos.declaredInContext === frame.frameId) continue;
       const def = context.campaign.possessions.possessions.find((p) => p.id === posId);
-      const combatModeDef = def?.modes.find((m) => m.trigger === "on_character_combat");
-      if (combatModeDef !== undefined) {
-        const act = activatePossessionMode(
-          nextState,
-          posId,
-          combatModeDef.id,
-          {
-            trigger: "on_character_combat",
-            activeTurnRole: state.activeTurnRole ?? frame.defenderRole,
-            currentPhase: "search",
-            evalContext: {
-              ruleContext: context,
-              actorRole: requireBoard(nextState).operatives[pos.ownerOperativeId!]?.role ?? frame.defenderRole,
-              environId: frame.environId,
-              combatMode: mode,
-            },
+      if (def === undefined) continue;
+      const requestedModeId = declaredModeByItem[posId];
+      const modesToTry =
+        requestedModeId !== undefined
+          ? def.modes.filter((m) => m.id === requestedModeId)
+          : def.modes.filter((m) => m.trigger === "on_character_combat");
+      const ownerRole = requireBoard(nextState).operatives[pos.ownerOperativeId]?.role ?? frame.defenderRole;
+      for (const combatModeDef of modesToTry) {
+        const checkCtx = {
+          trigger: "on_character_combat" as const,
+          activeTurnRole: state.activeTurnRole ?? frame.defenderRole,
+          currentPhase: "search" as const,
+          evalContext: {
+            ruleContext: context,
+            actorRole: ownerRole,
+            environId: frame.environId,
+            combatMode: mode,
           },
-          { contextTag: frame.frameId },
-        );
+        };
+        if (!canActivatePossessionMode(nextState, posId, combatModeDef.id, checkCtx).ok) {
+          continue;
+        }
+        const act = activatePossessionMode(nextState, posId, combatModeDef.id, checkCtx, {
+          contextTag: frame.frameId,
+        });
         nextState = act.state;
+        for (const se of act.sideEffects) {
+          if (se.kind === "absorb_wounds") {
+            if (ownerRole === frame.defenderRole) {
+              defenderAbsorbedWounds += se.count;
+            } else {
+              attackerAbsorbedWounds += se.count;
+            }
+          }
+        }
+        // Only activate first matching mode when no explicit modeId was requested (unless item was not expended)
+        if (requestedModeId !== undefined || requireBoard(nextState).possessions[posId]?.zone !== "owned") {
+          break;
+        }
       }
     }
 
@@ -823,174 +1129,348 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       }
     }
 
-    // Apply wounds to Defenders FIRST (before capture selection)
-    const defWoundRes = applyWoundsToOperatives(
-      nextState,
-      remainingActive,
-      totalDefWounds,
-      undefined,
-      context,
-    );
-    nextState = defWoundRes.state;
+    // Apply absorb_wounds (e.g., bodyguard_bot Mode 3)
+    totalDefWounds = Math.max(0, totalDefWounds - defenderAbsorbedWounds);
+    totalAttWounds = Math.max(0, totalAttWounds - attackerAbsorbedWounds);
 
-    // Apply wounds to Attackers (operatives / creature / squad / residents)
-    let attackersEliminated = false;
-    let nextCreatureWounds = creatureWounds;
-    if (frame.source === "operatives") {
-      const attWoundRes = applyWoundsToOperatives(
-        nextState,
-        frame.attackerIds,
-        totalAttWounds,
-        undefined,
-        context,
-      );
-      nextState = attWoundRes.state;
-      const livingAtt = frame.attackerIds.filter((id) => {
-        const o = requireBoard(nextState).operatives[id];
-        return o !== undefined && o.lane !== "eliminated";
-      });
-      attackersEliminated = livingAtt.length === 0;
-    } else if (frame.source === "creature" || frame.source === "security_drones") {
-      if (creatureDef?.selfWoundColumn !== undefined) {
-        const selfRoll = rollDie(nextState.rng, 6, "dice");
-        nextState = { ...nextState, rng: selfRoll.next };
-        totalAttWounds += lookupOperativeCrt(creatureDef.selfWoundColumn, selfRoll.value).leftWounds;
-      }
-      nextCreatureWounds += totalAttWounds;
-      if (creatureDef !== undefined) {
-        const stats = computeCreatureEffectiveStats(
-          creatureDef,
-          frame.round,
-          nextCreatureWounds,
-          remainingActive,
-          nextState,
-          context,
-        );
-        attackersEliminated = nextCreatureWounds >= stats.endurance;
-      }
-    } else if (frame.source === "squad" && frame.attackerRole !== null) {
-      // Squad endurance check (military units are immune to Squad losses)
-      const units = getUnitsInEnviron(requireBoard(nextState), frame.environId, frame.attackerRole);
-      let milStr = 0;
-      for (const u of units) {
-        milStr += findUnitTemplateDef(context.campaign, u.templateId)?.environCombat ?? 0;
-      }
-      const squadEndurance = lookupSquadProfile(milStr, false).endurance;
-      nextCreatureWounds += totalAttWounds;
-      attackersEliminated = nextCreatureWounds >= squadEndurance;
-    } else if (frame.source === "hostile_residents" && speciesDef !== undefined) {
-      nextCreatureWounds += totalAttWounds;
-      attackersEliminated = nextCreatureWounds >= speciesDef.endurance;
-    }
-
-    // Apply captures from surviving Active Defenders (up to 2/round)
-    const newCaptives: OperativeId[] = [...frame.combatCaptiveIds];
-    if (objective === "capture" && totalCaptures > 0 && !attackersEliminated) {
-      const survivingActive = remainingActive.filter((id) => {
-        const o = requireBoard(nextState).operatives[id];
-        return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
-      });
-      const pool = [...survivingActive];
-      const captor = frame.attackerRole ?? oppositeRole(frame.defenderRole);
-      for (let c = 0; c < totalCaptures && pool.length > 0; c += 1) {
-        const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
-        nextState = { ...nextState, rng: draw.next };
-        const [picked] = pool.splice(draw.value, 1);
-        if (picked === undefined) break;
-        const disposed = disposeOperativeEquipment(nextState, picked, "captured", context, {
-          captorRole: captor,
-        });
-        nextState = disposed.state;
-        const b2 = requireBoard(nextState);
-        nextState = {
-          ...nextState,
-          board: {
-            ...b2,
-            operatives: {
-              ...b2.operatives,
-              [picked]: { ...b2.operatives[picked]!, lane: "prisoner", detected: false },
-            },
-          },
-        };
-        newCaptives.push(picked);
-      }
-    }
-
-    // Same-combat capture negation: if attackers eliminated in ANY round of this combat, negate ALL captures!
-    if (attackersEliminated && newCaptives.length > 0) {
-      nextState = negateCombatCaptures(nextState, newCaptives, frame.environId);
-    }
-
-    // Creature onDefeated / onSurvivesRound hooks
-    if ((frame.source === "creature" || frame.source === "security_drones") && creatureDef !== undefined) {
-      if (attackersEliminated && creatureDef.onDefeated !== undefined) {
-        const defRes = executeEffects(creatureDef.onDefeated, nextState, {
-          ruleContext: context,
-          actorRole: frame.defenderRole,
+    // R2-P1-9: Wire opcombat.allocateWounds when multiple active defenders must allocate >= 1 wound
+    if (totalDefWounds > 0 && remainingActive.length > 1) {
+      const promptAlloc = allocateId(nextState, "prompt", "prm_opcombat_wounds");
+      const prompt: DecisionPrompt = {
+        promptId: promptAlloc.id,
+        role: frame.defenderRole,
+        kind: "opcombat.allocateWounds",
+        context: {
+          frameId: frame.frameId,
           environId: frame.environId,
-        });
-        nextState = defRes.state;
-      } else if (!attackersEliminated && creatureDef.onSurvivesRound !== undefined) {
-        const hook = creatureDef.onSurvivesRound.find((h) => h.round === frame.round);
-        if (hook !== undefined) {
-          const survRes = executeEffects(hook.effects, nextState, {
-            ruleContext: context,
-            actorRole: frame.defenderRole,
-            environId: frame.environId,
-          });
-          nextState = survRes.state;
+          round: frame.round,
+          targetOperativeIds: remainingActive,
+          requiredWounds: totalDefWounds,
+        },
+      };
+      const waitingFrame: OperativeCombatFrame = {
+        ...frame,
+        activeDefenderIds: remainingActive,
+        inactiveDefenderIds: remainingInactive,
+        rolls: { attacker: lastAttRoll, ...(lastDefRoll !== undefined ? { defender: lastDefRoll } : {}) },
+        modifiers: {
+          ...frame.modifiers,
+          pendingRoundOutcome: {
+            totalDefWounds,
+            totalAttWounds,
+            totalCaptures,
+            columnLabel: profile.finalColumnLabel,
+            lastAttRoll,
+            ...(lastDefRoll !== undefined ? { lastDefRoll } : {}),
+          },
+        },
+        returnStage: "allocate_wounds",
+      };
+      return {
+        state: promptAlloc.state,
+        step: { kind: "await", frame: waitingFrame, decision: { mode: "single", prompt } },
+      };
+    }
+
+    return finalizeCombatRound(
+      nextState,
+      frame,
+      remainingActive,
+      remainingInactive,
+      totalDefWounds,
+      totalAttWounds,
+      totalCaptures,
+      profile.finalColumnLabel,
+      lastAttRoll,
+      lastDefRoll,
+      undefined,
+      creatureDef,
+      speciesDef,
+      creatureWounds,
+      context,
+      finishCombat,
+    );
+  }
+
+  // Stage 3b: Receive `opcombat.allocateWounds` and finish round
+  if (
+    frame.returnStage === "allocate_wounds" &&
+    input.kind === "action" &&
+    input.action.kind === "opcombat.allocateWounds"
+  ) {
+    const pending = frame.modifiers["pendingRoundOutcome"] as
+      | {
+          readonly totalDefWounds: number;
+          readonly totalAttWounds: number;
+          readonly totalCaptures: number;
+          readonly columnLabel: string;
+          readonly lastAttRoll: number;
+          readonly lastDefRoll?: number;
         }
-      }
+      | undefined;
+    if (pending === undefined) {
+      return finishCombat(state, { completed: true });
     }
-
-    const roundEv = appendDomainEvent(nextState, "opcombat.round_resolved", frame.attackerRole, "public", {
-      round: frame.round,
-      column: profile.finalColumnLabel,
-      attackerRoll: lastAttRoll,
-      defenderRoll: lastDefRoll ?? null,
-      defenderWounds: totalDefWounds,
-      attackerWounds: totalAttWounds,
-      captures: attackersEliminated ? 0 : totalCaptures,
-      attackersEliminated,
-    });
-    nextState = roundEv.state;
-
-    // Check combat termination
-    const stillStandingDefenders = [...remainingActive, ...remainingInactive].filter((id) => {
-      const o = requireBoard(nextState).operatives[id];
-      return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
-    });
-    const hitMaxRounds = creatureDef?.maxRounds !== undefined && frame.round >= creatureDef.maxRounds;
-
-    if (attackersEliminated || stillStandingDefenders.length === 0 || hitMaxRounds) {
-      return finishCombat(nextState, {
-        rounds: frame.round,
-        attackersEliminated,
-        defendersRemaining: stillStandingDefenders.length,
-        captives: attackersEliminated ? [] : newCaptives,
-      });
-    }
-
-    // Continue to next round
-    const nextRoundFrame: OperativeCombatFrame = {
-      ...frame,
-      defenderIds: stillStandingDefenders,
-      activeDefenderIds: stillStandingDefenders,
-      inactiveDefenderIds: [],
-      round: frame.round + 1,
-      modifiers: {
-        ...frame.modifiers,
-        creatureWounds: nextCreatureWounds,
-      },
-      rolls: { attacker: lastAttRoll, ...(lastDefRoll !== undefined ? { defender: lastDefRoll } : {}) },
-      combatCaptiveIds: newCaptives,
-      returnStage: "posture",
-    };
-    return {
-      state: nextState,
-      step: { kind: "continue", frame: nextRoundFrame },
-    };
+    const allocations = input.action.payload["allocations"] as Readonly<Record<string, number>> | undefined;
+    return finalizeCombatRound(
+      state,
+      frame,
+      frame.activeDefenderIds,
+      frame.inactiveDefenderIds,
+      pending.totalDefWounds,
+      pending.totalAttWounds,
+      pending.totalCaptures,
+      pending.columnLabel,
+      pending.lastAttRoll,
+      pending.lastDefRoll,
+      allocations,
+      creatureDef,
+      speciesDef,
+      creatureWounds,
+      context,
+      finishCombat,
+    );
   }
 
   return finishCombat(state, { completed: true });
 };
+
+function finalizeCombatRound(
+  initialState: GameState,
+  frame: OperativeCombatFrame,
+  remainingActive: readonly OperativeId[],
+  remainingInactive: readonly OperativeId[],
+  totalDefWounds: number,
+  totalAttWounds: number,
+  totalCaptures: number,
+  columnLabel: string,
+  lastAttRoll: number,
+  lastDefRoll: number | undefined,
+  defenderAllocations: Readonly<Record<string, number>> | undefined,
+  creatureDef: CreatureDef | undefined,
+  speciesDef: ReturnType<typeof findSpeciesDef>,
+  creatureWounds: number,
+  context: RuleContext,
+  finishCombat: (
+    curState: GameState,
+    payload: Readonly<Record<string, unknown>>,
+  ) => { readonly state: GameState; readonly step: ReturnType<FrameHandler<"operative_combat">>["step"] },
+): { readonly state: GameState; readonly step: ReturnType<FrameHandler<"operative_combat">>["step"] } {
+  let nextState = initialState;
+  const objective = frame.objective ?? "kill";
+
+  // Apply wounds to Defenders FIRST (before capture selection)
+  const defWoundRes = applyWoundsToOperatives(
+    nextState,
+    remainingActive,
+    totalDefWounds,
+    defenderAllocations,
+    context,
+  );
+  nextState = defWoundRes.state;
+
+  // Apply wounds to Attackers (operatives / creature / squad / residents)
+  let attackersEliminated = false;
+  let nextCreatureWounds = creatureWounds;
+  let survivingAttackerIds: readonly string[] = frame.attackerIds;
+
+  if (frame.source === "operatives") {
+    // R2-P2-8: Only living attackers can absorb wounds
+    const currentLivingAtt = frame.attackerIds.filter((id) => {
+      const o = requireBoard(nextState).operatives[id];
+      return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
+    });
+    const attWoundRes = applyWoundsToOperatives(
+      nextState,
+      currentLivingAtt,
+      totalAttWounds,
+      undefined,
+      context,
+    );
+    nextState = attWoundRes.state;
+    const livingAttAfter = currentLivingAtt.filter((id) => {
+      const o = requireBoard(nextState).operatives[id];
+      return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
+    });
+    survivingAttackerIds = livingAttAfter;
+    attackersEliminated = livingAttAfter.length === 0;
+  } else if (frame.source === "creature" || frame.source === "security_drones") {
+    if (creatureDef?.selfWoundColumn !== undefined) {
+      const selfRoll = rollDie(nextState.rng, 6, "dice");
+      nextState = { ...nextState, rng: selfRoll.next };
+      totalAttWounds += lookupOperativeCrt(creatureDef.selfWoundColumn, selfRoll.value).leftWounds;
+    }
+    nextCreatureWounds += totalAttWounds;
+    if (creatureDef !== undefined) {
+      const stats = computeCreatureEffectiveStats(
+        creatureDef,
+        frame.round,
+        nextCreatureWounds,
+        remainingActive,
+        nextState,
+        context,
+      );
+      attackersEliminated = nextCreatureWounds >= stats.endurance;
+    }
+  } else if (frame.source === "squad" && frame.attackerRole !== null) {
+    // Squad endurance check (military units are immune to Squad losses)
+    // R2-P2-9: Pass real leader flag to lookupSquadProfile!
+    const curBoard = requireBoard(nextState);
+    const units = getUnitsInEnviron(curBoard, frame.environId, frame.attackerRole);
+    let milStr = 0;
+    for (const u of units) {
+      milStr += findUnitTemplateDef(context.campaign, u.templateId)?.environCombat ?? 0;
+    }
+    const hasLeader =
+      frame.modifiers["hasLeaderBonus"] === true ||
+      getOperativesInEnviron(curBoard, frame.environId, frame.attackerRole, "military_stack").some((o) => {
+        const c = findCharacterDef(context.campaign, o.id);
+        return c !== undefined && !o.disabledThisPhase && getEffectiveOperativeStat(o, c, "leadership") >= 1;
+      });
+    const squadEndurance = lookupSquadProfile(milStr, hasLeader).endurance;
+    nextCreatureWounds += totalAttWounds;
+    attackersEliminated = nextCreatureWounds >= squadEndurance;
+  } else if (frame.source === "hostile_residents" && speciesDef !== undefined) {
+    nextCreatureWounds += totalAttWounds;
+    attackersEliminated = nextCreatureWounds >= speciesDef.endurance;
+  }
+
+  // Apply captures from surviving Active Defenders (up to 2/round)
+  const newCaptives: OperativeId[] = [...frame.combatCaptiveIds];
+  const prevConfiscated =
+    (frame.modifiers["confiscatedByCaptive"] as Readonly<Record<string, readonly PossessionId[]>> | undefined) ??
+    {};
+  const nextConfiscated: Record<string, readonly PossessionId[]> = { ...prevConfiscated };
+
+  if (objective === "capture" && totalCaptures > 0 && !attackersEliminated) {
+    const survivingActive = remainingActive.filter((id) => {
+      const o = requireBoard(nextState).operatives[id];
+      return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
+    });
+    const pool = [...survivingActive];
+    const captor = frame.attackerRole ?? oppositeRole(frame.defenderRole);
+    for (let c = 0; c < totalCaptures && pool.length > 0; c += 1) {
+      const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+      nextState = { ...nextState, rng: draw.next };
+      const [picked] = pool.splice(draw.value, 1);
+      if (picked === undefined) break;
+      // Record owned possessions before capture disposal so same-combat negation can restore them (R2-P3)
+      const ownedBefore = Object.values(requireBoard(nextState).possessions)
+        .filter((p) => p.zone === "owned" && p.ownerOperativeId === picked)
+        .map((p) => p.id)
+        .sort(compareOrdinal);
+      if (ownedBefore.length > 0) {
+        nextConfiscated[picked] = ownedBefore;
+      }
+      const disposed = disposeOperativeEquipment(nextState, picked, "captured", context, {
+        captorRole: captor,
+      });
+      nextState = disposed.state;
+      // R2-P1-8: Assign captor guard on combat capture
+      const guardId = findCaptorGuardId(nextState, frame.environId, captor, survivingAttackerIds);
+      const b2 = requireBoard(nextState);
+      nextState = {
+        ...nextState,
+        board: {
+          ...b2,
+          operatives: {
+            ...b2.operatives,
+            [picked]: {
+              ...b2.operatives[picked]!,
+              lane: "prisoner",
+              detected: false,
+              guardedById: guardId,
+            },
+          },
+        },
+      };
+      newCaptives.push(picked);
+    }
+  }
+
+  // Same-combat capture negation: if attackers eliminated in ANY round of this combat, negate ALL captures & return confiscated gear!
+  if (attackersEliminated && newCaptives.length > 0) {
+    nextState = negateCombatCaptures(nextState, newCaptives, frame.environId, nextConfiscated);
+  }
+
+  // Creature onDefeated / onSurvivesRound hooks
+  if ((frame.source === "creature" || frame.source === "security_drones") && creatureDef !== undefined) {
+    if (attackersEliminated && creatureDef.onDefeated !== undefined) {
+      const defRes = executeEffects(creatureDef.onDefeated, nextState, {
+        ruleContext: context,
+        actorRole: frame.defenderRole,
+        environId: frame.environId,
+      });
+      nextState = defRes.state;
+    } else if (!attackersEliminated && creatureDef.onSurvivesRound !== undefined) {
+      const hook = creatureDef.onSurvivesRound.find((h) => h.round === frame.round);
+      if (hook !== undefined) {
+        const survRes = executeEffects(hook.effects, nextState, {
+          ruleContext: context,
+          actorRole: frame.defenderRole,
+          environId: frame.environId,
+        });
+        nextState = survRes.state;
+      }
+    }
+  }
+
+  // R2-P2-1: Expire combat_round modifiers at end of round
+  const roundExp = expireModifiersForPhase(nextState, ["combat_round"], {
+    ruleContext: context,
+    actorRole: frame.defenderRole,
+    environId: frame.environId,
+  });
+  nextState = roundExp.state;
+
+  const roundEv = appendDomainEvent(nextState, "opcombat.round_resolved", frame.attackerRole, "public", {
+    round: frame.round,
+    column: columnLabel,
+    attackerRoll: lastAttRoll,
+    defenderRoll: lastDefRoll ?? null,
+    defenderWounds: totalDefWounds,
+    attackerWounds: totalAttWounds,
+    captures: attackersEliminated ? 0 : totalCaptures,
+    attackersEliminated,
+  });
+  nextState = roundEv.state;
+
+  // Check combat termination
+  const stillStandingDefenders = [...remainingActive, ...remainingInactive].filter((id) => {
+    const o = requireBoard(nextState).operatives[id];
+    return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
+  });
+  const hitMaxRounds = creatureDef?.maxRounds !== undefined && frame.round >= creatureDef.maxRounds;
+
+  if (attackersEliminated || stillStandingDefenders.length === 0 || hitMaxRounds) {
+    return finishCombat(nextState, {
+      rounds: frame.round,
+      attackersEliminated,
+      defendersRemaining: stillStandingDefenders.length,
+      captives: attackersEliminated ? [] : newCaptives,
+    });
+  }
+
+  // Continue to next round (R2-P2-8: prune eliminated attackers!)
+  const { pendingRoundOutcome: _omit, ...restModifiers } = frame.modifiers;
+  const nextRoundFrame: OperativeCombatFrame = {
+    ...frame,
+    attackerIds: survivingAttackerIds,
+    defenderIds: stillStandingDefenders,
+    activeDefenderIds: stillStandingDefenders,
+    inactiveDefenderIds: [],
+    round: frame.round + 1,
+    modifiers: {
+      ...restModifiers,
+      creatureWounds: nextCreatureWounds,
+      confiscatedByCaptive: nextConfiscated,
+    },
+    rolls: { attacker: lastAttRoll, ...(lastDefRoll !== undefined ? { defender: lastDefRoll } : {}) },
+    combatCaptiveIds: newCaptives,
+    returnStage: "posture",
+  };
+  return {
+    state: nextState,
+    step: { kind: "continue", frame: nextRoundFrame },
+  };
+}

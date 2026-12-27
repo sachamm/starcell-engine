@@ -45,6 +45,7 @@ export interface EffectEvalContext {
   readonly searcherKind?: "military" | "operative";
   readonly eventTags?: readonly string[];
   readonly choices?: EffectChoices;
+  readonly deferPlayerChoices?: boolean;
 }
 
 export type EffectSideEffect =
@@ -93,6 +94,23 @@ export type EffectSideEffect =
       readonly numerator: number;
       readonly denominator: number;
       readonly rounding: "down" | "up";
+    }
+  | {
+      readonly kind: "choose_option_prompt";
+      readonly chooserRole: Role;
+      readonly options: readonly string[];
+    }
+  | {
+      readonly kind: "reward_assign_prompt";
+      readonly chooserRole: Role;
+      readonly possessionId: PossessionId;
+      readonly eligibleOperativeIds: readonly OperativeId[];
+    }
+  | {
+      readonly kind: "choose_target_prompt";
+      readonly chooserRole: Role;
+      readonly targetKind: "unit" | "operative" | "prisoner";
+      readonly eligibleTargetIds: readonly EntityId[];
     }
   | {
       readonly kind: "override_rule_flag";
