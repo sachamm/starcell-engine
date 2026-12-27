@@ -1,0 +1,2782 @@
+{
+  "provinces": [
+    {
+      "id": "prov_north",
+      "name": "Northern Province",
+      "capitalPlanetId": "pln_01",
+      "taxScheduleSlot": 1,
+      "adjacentProvinceIds": [
+        "prov_east",
+        "prov_west"
+      ]
+    },
+    {
+      "id": "prov_east",
+      "name": "Eastern Province",
+      "capitalPlanetId": "pln_12",
+      "taxScheduleSlot": 2,
+      "adjacentProvinceIds": [
+        "prov_north",
+        "prov_south"
+      ]
+    },
+    {
+      "id": "prov_south",
+      "name": "Southern Province",
+      "capitalPlanetId": "pln_23",
+      "taxScheduleSlot": 3,
+      "adjacentProvinceIds": [
+        "prov_east",
+        "prov_west"
+      ]
+    },
+    {
+      "id": "prov_west",
+      "name": "Western Province",
+      "capitalPlanetId": "pln_34",
+      "taxScheduleSlot": 4,
+      "adjacentProvinceIds": [
+        "prov_south",
+        "prov_north"
+      ]
+    }
+  ],
+  "provincePolygons": {
+    "prov_north": [
+      {
+        "x": 0,
+        "y": 0
+      },
+      {
+        "x": 300,
+        "y": 0
+      },
+      {
+        "x": 300,
+        "y": 300
+      },
+      {
+        "x": 0,
+        "y": 300
+      }
+    ],
+    "prov_east": [
+      {
+        "x": 300,
+        "y": 0
+      },
+      {
+        "x": 600,
+        "y": 0
+      },
+      {
+        "x": 600,
+        "y": 300
+      },
+      {
+        "x": 300,
+        "y": 300
+      }
+    ],
+    "prov_south": [
+      {
+        "x": 300,
+        "y": 300
+      },
+      {
+        "x": 600,
+        "y": 300
+      },
+      {
+        "x": 600,
+        "y": 600
+      },
+      {
+        "x": 300,
+        "y": 600
+      }
+    ],
+    "prov_west": [
+      {
+        "x": 0,
+        "y": 300
+      },
+      {
+        "x": 300,
+        "y": 300
+      },
+      {
+        "x": 300,
+        "y": 600
+      },
+      {
+        "x": 0,
+        "y": 600
+      }
+    ]
+  },
+  "populationHomeworlds": {
+    "polity_navigators": [
+      "pln_04",
+      "pln_15"
+    ],
+    "polity_artificers": [
+      "pln_26",
+      "pln_37"
+    ]
+  },
+  "systems": [
+    {
+      "id": "sys_n01",
+      "name": "System N-01",
+      "provinceId": "prov_north",
+      "coordinates": {
+        "x": 100,
+        "y": 100
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_n02",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_n05",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": true,
+      "planets": [
+        {
+          "id": "pln_01",
+          "name": "World 01",
+          "earlyStart": 2,
+          "lateStart": 1,
+          "defaultPdbLevel": 2,
+          "isProvincialCapital": true,
+          "isCentralGovernmentSeat": true,
+          "taxValue": 5,
+          "forcePointValue": 3,
+          "sovereignId": "sov_01",
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_01",
+              "name": "Sector Hub 01",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 4,
+              "resourceRating": 3,
+              "coupRating": 2,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_02",
+              "name": "Outer Basin 02",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_wild"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            },
+            {
+              "id": "env_03",
+              "name": "Deep Conduit 03",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 2,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 4,
+              "searchModifier": -1,
+              "isHqEligible": false
+            }
+          ]
+        },
+        {
+          "id": "pln_02",
+          "name": "World 02",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_04",
+              "name": "Sector Hub 04",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_05",
+              "name": "Outer Basin 05",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_03",
+          "name": "World 03",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_06",
+              "name": "Sector Hub 06",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_07",
+              "name": "Outer Basin 07",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_n02",
+      "name": "System N-02",
+      "provinceId": "prov_north",
+      "coordinates": {
+        "x": 170,
+        "y": 100
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_n03",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_n01",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_e05",
+          "jumpDistance": 2,
+          "hazardModifier": 1
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_04",
+          "name": "World 04",
+          "earlyStart": 2,
+          "lateStart": 1,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "starFaringPopulations": [
+            "polity_navigators"
+          ],
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_08",
+              "name": "Sector Hub 08",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_09",
+              "name": "Outer Basin 09",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_05",
+          "name": "World 05",
+          "earlyStart": -2,
+          "lateStart": -2,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_10",
+              "name": "Sector Hub 10",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_11",
+              "name": "Outer Basin 11",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_n03",
+      "name": "System N-03",
+      "provinceId": "prov_north",
+      "coordinates": {
+        "x": 240,
+        "y": 100
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_n04",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_n02",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_06",
+          "name": "World 06",
+          "earlyStart": -1,
+          "lateStart": -2,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_12",
+              "name": "Sector Hub 12",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_13",
+              "name": "Outer Basin 13",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_wild"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_07",
+          "name": "World 07",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "lateStartInsurgentControlled": true,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_14",
+              "name": "Sector Hub 14",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_15",
+              "name": "Outer Basin 15",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_n04",
+      "name": "System N-04",
+      "provinceId": "prov_north",
+      "coordinates": {
+        "x": 100,
+        "y": 190
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_n05",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_n03",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_08",
+          "name": "World 08",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_16",
+              "name": "Sector Hub 16",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_17",
+              "name": "Outer Basin 17",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_09",
+          "name": "World 09",
+          "earlyStart": 2,
+          "lateStart": 1,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_18",
+              "name": "Sector Hub 18",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_19",
+              "name": "Outer Basin 19",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_n05",
+      "name": "System N-05",
+      "provinceId": "prov_north",
+      "coordinates": {
+        "x": 170,
+        "y": 190
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_n01",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_n04",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_w02",
+          "jumpDistance": 2,
+          "hazardModifier": 1
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_10",
+          "name": "World 10",
+          "earlyStart": -2,
+          "lateStart": -2,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_20",
+              "name": "Sector Hub 20",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_21",
+              "name": "Outer Basin 21",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_11",
+          "name": "World 11",
+          "earlyStart": -1,
+          "lateStart": -2,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_22",
+              "name": "Sector Hub 22",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_23",
+              "name": "Outer Basin 23",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_wild"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_e01",
+      "name": "System E-01",
+      "provinceId": "prov_east",
+      "coordinates": {
+        "x": 400,
+        "y": 100
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_e02",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_e05",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_12",
+          "name": "World 12",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 2,
+          "isProvincialCapital": true,
+          "taxValue": 4,
+          "forcePointValue": 2,
+          "sovereignId": "sov_02",
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_24",
+              "name": "Sector Hub 24",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 4,
+              "resourceRating": 3,
+              "coupRating": 2,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_25",
+              "name": "Outer Basin 25",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            },
+            {
+              "id": "env_26",
+              "name": "Deep Conduit 26",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 2,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 4,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_13",
+          "name": "World 13",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_27",
+              "name": "Sector Hub 27",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_28",
+              "name": "Outer Basin 28",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_14",
+          "name": "World 14",
+          "earlyStart": 2,
+          "lateStart": 1,
+          "lateStartInsurgentControlled": true,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_29",
+              "name": "Sector Hub 29",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_30",
+              "name": "Outer Basin 30",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_e02",
+      "name": "System E-02",
+      "provinceId": "prov_east",
+      "coordinates": {
+        "x": 470,
+        "y": 100
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_e03",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_e01",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_s05",
+          "jumpDistance": 2,
+          "hazardModifier": 1
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_15",
+          "name": "World 15",
+          "earlyStart": -2,
+          "lateStart": -2,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "starFaringPopulations": [
+            "polity_navigators"
+          ],
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_31",
+              "name": "Sector Hub 31",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_32",
+              "name": "Outer Basin 32",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_16",
+          "name": "World 16",
+          "earlyStart": -1,
+          "lateStart": -2,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_33",
+              "name": "Sector Hub 33",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_34",
+              "name": "Outer Basin 34",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_wild"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_e03",
+      "name": "System E-03",
+      "provinceId": "prov_east",
+      "coordinates": {
+        "x": 540,
+        "y": 100
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_e04",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_e02",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_17",
+          "name": "World 17",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_35",
+              "name": "Sector Hub 35",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_36",
+              "name": "Outer Basin 36",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_18",
+          "name": "World 18",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_37",
+              "name": "Sector Hub 37",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_38",
+              "name": "Outer Basin 38",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_e04",
+      "name": "System E-04",
+      "provinceId": "prov_east",
+      "coordinates": {
+        "x": 400,
+        "y": 190
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_e05",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_e03",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_19",
+          "name": "World 19",
+          "earlyStart": 2,
+          "lateStart": 1,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_39",
+              "name": "Sector Hub 39",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_40",
+              "name": "Outer Basin 40",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_20",
+          "name": "World 20",
+          "earlyStart": -2,
+          "lateStart": -2,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_41",
+              "name": "Sector Hub 41",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_42",
+              "name": "Outer Basin 42",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_e05",
+      "name": "System E-05",
+      "provinceId": "prov_east",
+      "coordinates": {
+        "x": 470,
+        "y": 190
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_e01",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_e04",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_n02",
+          "jumpDistance": 2,
+          "hazardModifier": 1
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_21",
+          "name": "World 21",
+          "earlyStart": -1,
+          "lateStart": -2,
+          "lateStartInsurgentControlled": true,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_43",
+              "name": "Sector Hub 43",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_44",
+              "name": "Outer Basin 44",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_wild"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_22",
+          "name": "World 22",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_45",
+              "name": "Sector Hub 45",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_46",
+              "name": "Outer Basin 46",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_s01",
+      "name": "System S-01",
+      "provinceId": "prov_south",
+      "coordinates": {
+        "x": 400,
+        "y": 400
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_s02",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_s05",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_23",
+          "name": "World 23",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 2,
+          "isProvincialCapital": true,
+          "taxValue": 4,
+          "forcePointValue": 2,
+          "sovereignId": "sov_03",
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_47",
+              "name": "Sector Hub 47",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 4,
+              "resourceRating": 3,
+              "coupRating": 2,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_48",
+              "name": "Outer Basin 48",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            },
+            {
+              "id": "env_49",
+              "name": "Deep Conduit 49",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 2,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 4,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_24",
+          "name": "World 24",
+          "earlyStart": 2,
+          "lateStart": 1,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_50",
+              "name": "Sector Hub 50",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_51",
+              "name": "Outer Basin 51",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_25",
+          "name": "World 25",
+          "earlyStart": -2,
+          "lateStart": -2,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_52",
+              "name": "Sector Hub 52",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_53",
+              "name": "Outer Basin 53",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_s02",
+      "name": "System S-02",
+      "provinceId": "prov_south",
+      "coordinates": {
+        "x": 470,
+        "y": 400
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_s03",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_s01",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_w05",
+          "jumpDistance": 2,
+          "hazardModifier": 1
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_26",
+          "name": "World 26",
+          "earlyStart": -1,
+          "lateStart": -2,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "starFaringPopulations": [
+            "polity_artificers"
+          ],
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_54",
+              "name": "Sector Hub 54",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_55",
+              "name": "Outer Basin 55",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_wild"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_27",
+          "name": "World 27",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_56",
+              "name": "Sector Hub 56",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_57",
+              "name": "Outer Basin 57",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_s03",
+      "name": "System S-03",
+      "provinceId": "prov_south",
+      "coordinates": {
+        "x": 540,
+        "y": 400
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_s04",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_s02",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_28",
+          "name": "World 28",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "lateStartInsurgentControlled": true,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_58",
+              "name": "Sector Hub 58",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_59",
+              "name": "Outer Basin 59",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_29",
+          "name": "World 29",
+          "earlyStart": 2,
+          "lateStart": 1,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_60",
+              "name": "Sector Hub 60",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_61",
+              "name": "Outer Basin 61",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_s04",
+      "name": "System S-04",
+      "provinceId": "prov_south",
+      "coordinates": {
+        "x": 400,
+        "y": 490
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_s05",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_s03",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_30",
+          "name": "World 30",
+          "earlyStart": -2,
+          "lateStart": -2,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_62",
+              "name": "Sector Hub 62",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_63",
+              "name": "Outer Basin 63",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_31",
+          "name": "World 31",
+          "earlyStart": -1,
+          "lateStart": -2,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_64",
+              "name": "Sector Hub 64",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_65",
+              "name": "Outer Basin 65",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_wild"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_s05",
+      "name": "System S-05",
+      "provinceId": "prov_south",
+      "coordinates": {
+        "x": 470,
+        "y": 490
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_s01",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_s04",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_e02",
+          "jumpDistance": 2,
+          "hazardModifier": 1
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_32",
+          "name": "World 32",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_66",
+              "name": "Sector Hub 66",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_67",
+              "name": "Outer Basin 67",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_33",
+          "name": "World 33",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_68",
+              "name": "Sector Hub 68",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_69",
+              "name": "Outer Basin 69",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_w01",
+      "name": "System W-01",
+      "provinceId": "prov_west",
+      "coordinates": {
+        "x": 100,
+        "y": 400
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_w02",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_w05",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_34",
+          "name": "World 34",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 2,
+          "isProvincialCapital": true,
+          "taxValue": 4,
+          "forcePointValue": 2,
+          "sovereignId": "sov_04",
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_70",
+              "name": "Sector Hub 70",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 4,
+              "resourceRating": 3,
+              "coupRating": 2,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_71",
+              "name": "Outer Basin 71",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            },
+            {
+              "id": "env_72",
+              "name": "Deep Conduit 72",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 2,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 4,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_35",
+          "name": "World 35",
+          "earlyStart": -2,
+          "lateStart": -2,
+          "lateStartInsurgentControlled": true,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_73",
+              "name": "Sector Hub 73",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_74",
+              "name": "Outer Basin 74",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_36",
+          "name": "World 36",
+          "earlyStart": -1,
+          "lateStart": -2,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_75",
+              "name": "Sector Hub 75",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_76",
+              "name": "Outer Basin 76",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_wild"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_w02",
+      "name": "System W-02",
+      "provinceId": "prov_west",
+      "coordinates": {
+        "x": 170,
+        "y": 400
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_w03",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_w01",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_n05",
+          "jumpDistance": 2,
+          "hazardModifier": 1
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_37",
+          "name": "World 37",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "starFaringPopulations": [
+            "polity_artificers"
+          ],
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_77",
+              "name": "Sector Hub 77",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_78",
+              "name": "Outer Basin 78",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_38",
+          "name": "World 38",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_79",
+              "name": "Sector Hub 79",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_80",
+              "name": "Outer Basin 80",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_w03",
+      "name": "System W-03",
+      "provinceId": "prov_west",
+      "coordinates": {
+        "x": 240,
+        "y": 400
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_w04",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_w02",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_39",
+          "name": "World 39",
+          "earlyStart": 2,
+          "lateStart": 1,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_81",
+              "name": "Sector Hub 81",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_82",
+              "name": "Outer Basin 82",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_40",
+          "name": "World 40",
+          "earlyStart": -2,
+          "lateStart": -2,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_83",
+              "name": "Sector Hub 83",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_84",
+              "name": "Outer Basin 84",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_w04",
+      "name": "System W-04",
+      "provinceId": "prov_west",
+      "coordinates": {
+        "x": 100,
+        "y": 490
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_w05",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_w03",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_41",
+          "name": "World 41",
+          "earlyStart": -1,
+          "lateStart": -2,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_85",
+              "name": "Sector Hub 85",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_86",
+              "name": "Outer Basin 86",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_wild"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_42",
+          "name": "World 42",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "lateStartInsurgentControlled": true,
+          "defaultPdbLevel": 0,
+          "taxValue": 1,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_87",
+              "name": "Sector Hub 87",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_88",
+              "name": "Outer Basin 88",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys_w05",
+      "name": "System W-05",
+      "provinceId": "prov_west",
+      "coordinates": {
+        "x": 170,
+        "y": 490
+      },
+      "spaceRoutes": [
+        {
+          "toSystemId": "sys_w01",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_w04",
+          "jumpDistance": 1,
+          "hazardModifier": 0
+        },
+        {
+          "toSystemId": "sys_s02",
+          "jumpDistance": 2,
+          "hazardModifier": 1
+        }
+      ],
+      "hqForbidden": false,
+      "planets": [
+        {
+          "id": "pln_43",
+          "name": "World 43",
+          "earlyStart": 1,
+          "lateStart": 0,
+          "defaultPdbLevel": 1,
+          "taxValue": 2,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_89",
+              "name": "Sector Hub 89",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_90",
+              "name": "Outer Basin 90",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_orbital"
+              ],
+              "creatureId": "cr_predator",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_44",
+          "name": "World 44",
+          "earlyStart": 2,
+          "lateStart": 1,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": false,
+          "environs": [
+            {
+              "id": "env_91",
+              "name": "Sector Hub 91",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_92",
+              "name": "Outer Basin 92",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "speciesProfiles": [
+    {
+      "id": "sp_urban",
+      "name": "Civic Guilds",
+      "combat": 5,
+      "endurance": 4,
+      "combatMode": "firefight",
+      "environTypes": [
+        "urban"
+      ]
+    },
+    {
+      "id": "sp_wild",
+      "name": "Frontier Clans",
+      "combat": 4,
+      "endurance": 3,
+      "combatMode": "hand_to_hand",
+      "environTypes": [
+        "wild"
+      ]
+    },
+    {
+      "id": "sp_deep",
+      "name": "Subsurface Miners",
+      "combat": 5,
+      "endurance": 5,
+      "combatMode": "firefight",
+      "environTypes": [
+        "subterranean",
+        "fire"
+      ]
+    },
+    {
+      "id": "sp_orbital",
+      "name": "Hydro-Aero Navigators",
+      "combat": 6,
+      "endurance": 4,
+      "combatMode": "hand_to_hand",
+      "environTypes": [
+        "liquid",
+        "air"
+      ]
+    }
+  ],
+  "creatures": [
+    {
+      "id": "cr_sentry_01",
+      "name": "Autonomous Sentry Unit",
+      "attackStat": "combat",
+      "combat": 4,
+      "endurance": 2,
+      "combatMode": "hand_to_hand",
+      "breakOff": "normal"
+    },
+    {
+      "id": "cr_sentry_02",
+      "name": "Autonomous Sentry Pair",
+      "attackStat": "combat",
+      "combat": 7,
+      "endurance": 4,
+      "combatMode": "hand_to_hand",
+      "breakOff": "normal"
+    },
+    {
+      "id": "cr_predator",
+      "name": "Apex Stalker Beast",
+      "attackStat": "combat",
+      "combat": 6,
+      "endurance": 5,
+      "combatMode": "hand_to_hand",
+      "surpriseShift": 2,
+      "breakOff": "not_first_round",
+      "woundsReduceStrength": true
+    },
+    {
+      "id": "cr_anomaly",
+      "name": "Cognitive Anomaly",
+      "attackStat": "intelligence",
+      "combat": 5,
+      "endurance": 3,
+      "combatMode": "firefight",
+      "breakOff": "never"
+    },
+    {
+      "id": "cr_hazard",
+      "name": "Geothermal Eruption",
+      "attackStat": "combat",
+      "combat": 0,
+      "endurance": 1,
+      "combatMode": "non_combat",
+      "breakOff": "never",
+      "onEncounter": [
+        {
+          "kind": "wound_operative",
+          "target": "mission_group",
+          "wounds": 1,
+          "chooser": "random"
+        }
+      ]
+    }
+  ],
+  "sentryFallbacks": {
+    "one": "cr_sentry_01",
+    "two": "cr_sentry_02"
+  }
+}

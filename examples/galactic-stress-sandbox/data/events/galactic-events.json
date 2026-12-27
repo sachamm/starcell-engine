@@ -1,0 +1,538 @@
+{
+  "galacticEvents": [
+    {
+      "id": "ge_01",
+      "name": "Treasury Windfall",
+      "targetPhase": "galactic_event",
+      "visibility": "public",
+      "duration": "immediate",
+      "effects": [
+        {
+          "kind": "adjust_resource",
+          "target": "hegemony",
+          "currency": "resources",
+          "delta": 3
+        }
+      ]
+    },
+    {
+      "id": "ge_02",
+      "name": "Clandestine Supply Drop",
+      "targetPhase": "galactic_event",
+      "visibility": "public",
+      "duration": "immediate",
+      "effects": [
+        {
+          "kind": "adjust_resource",
+          "target": "insurgent",
+          "currency": "resources",
+          "delta": 3
+        }
+      ]
+    },
+    {
+      "id": "ge_03",
+      "name": "Sector Austerity",
+      "targetPhase": "resource_administration",
+      "visibility": "public",
+      "duration": "until_game_turn_end",
+      "effects": [
+        {
+          "kind": "adjust_resource",
+          "target": "hegemony",
+          "currency": "resources",
+          "delta": -2
+        }
+      ]
+    },
+    {
+      "id": "ge_04",
+      "name": "Emergency Levy",
+      "targetPhase": "resource_administration",
+      "visibility": "public",
+      "duration": "until_game_turn_end",
+      "effects": [
+        {
+          "kind": "adjust_resource",
+          "target": "hegemony",
+          "currency": "resources",
+          "delta": 2
+        }
+      ]
+    },
+    {
+      "id": "ge_05",
+      "name": "Shadow Network Tithe",
+      "targetPhase": "resource_administration",
+      "visibility": "public",
+      "duration": "permanent",
+      "effects": [
+        {
+          "kind": "adjust_resource",
+          "target": "insurgent",
+          "currency": "resources",
+          "delta": 1
+        }
+      ]
+    },
+    {
+      "id": "ge_06",
+      "name": "Strategic Realignment",
+      "targetPhase": "strategic_assignment",
+      "visibility": "public",
+      "duration": "until_game_turn_end",
+      "effects": [
+        {
+          "kind": "reveal_enemy_military",
+          "scope": "planet",
+          "duration": "turn"
+        }
+      ]
+    },
+    {
+      "id": "ge_07",
+      "name": "Command Intelligence Brief",
+      "targetPhase": "strategic_assignment",
+      "visibility": "public",
+      "duration": "immediate",
+      "effects": [
+        {
+          "kind": "set_intel_objective"
+        }
+      ]
+    },
+    {
+      "id": "ge_08",
+      "name": "Hyperroute Turbulence",
+      "targetPhase": "movement",
+      "visibility": "public",
+      "duration": "until_game_turn_end",
+      "effects": [
+        {
+          "kind": "modify_stat",
+          "stat": "navigation",
+          "delta": -1,
+          "appliesTo": "owner",
+          "duration": "phase"
+        }
+      ]
+    },
+    {
+      "id": "ge_09",
+      "name": "Clear Transit Corridors",
+      "targetPhase": "movement",
+      "visibility": "public",
+      "duration": "until_game_turn_end",
+      "effects": [
+        {
+          "kind": "modify_stat",
+          "stat": "navigation",
+          "delta": 1,
+          "appliesTo": "owner",
+          "duration": "phase"
+        }
+      ]
+    },
+    {
+      "id": "ge_10",
+      "name": "Diplomatic Initiative",
+      "targetPhase": "missions",
+      "visibility": "public",
+      "duration": "until_game_turn_end",
+      "effects": [
+        {
+          "kind": "modify_stat",
+          "stat": "diplomacy",
+          "delta": 1,
+          "appliesTo": "owner",
+          "duration": "phase"
+        }
+      ]
+    },
+    {
+      "id": "ge_11",
+      "name": "Encrypted Comms Burst",
+      "targetPhase": "missions",
+      "visibility": "public",
+      "duration": "until_game_turn_end",
+      "effects": [
+        {
+          "kind": "modify_stat",
+          "stat": "intelligence",
+          "delta": 1,
+          "appliesTo": "owner",
+          "duration": "phase"
+        }
+      ]
+    },
+    {
+      "id": "ge_12",
+      "name": "Orbital Sweep Calibration",
+      "targetPhase": "opposing_search",
+      "visibility": "public",
+      "duration": "until_game_turn_end",
+      "effects": [
+        {
+          "kind": "modify_stat",
+          "stat": "search",
+          "delta": 1,
+          "appliesTo": "owner",
+          "duration": "phase"
+        }
+      ]
+    },
+    {
+      "id": "ge_13",
+      "name": "Ion Interference",
+      "targetPhase": "opposing_search",
+      "visibility": "public",
+      "duration": "until_game_turn_end",
+      "effects": [
+        {
+          "kind": "modify_stat",
+          "stat": "hiding",
+          "delta": 1,
+          "appliesTo": "owner",
+          "duration": "phase"
+        }
+      ]
+    },
+    {
+      "id": "ge_14",
+      "name": "Civic Discontent Wave",
+      "targetPhase": "galactic_event",
+      "visibility": "public",
+      "duration": "immediate",
+      "effects": [
+        {
+          "kind": "shift_loyalty",
+          "delta": 1,
+          "direction": "toward_insurgent",
+          "allowTriggerRebellion": false
+        }
+      ]
+    },
+    {
+      "id": "ge_15",
+      "name": "Loyalist Rally",
+      "targetPhase": "galactic_event",
+      "visibility": "public",
+      "duration": "immediate",
+      "effects": [
+        {
+          "kind": "shift_loyalty",
+          "delta": 1,
+          "direction": "toward_hegemony",
+          "allowTriggerRebellion": false
+        }
+      ]
+    },
+    {
+      "id": "ge_16",
+      "name": "Galactic Mobilization Doctrine",
+      "targetPhase": "any",
+      "visibility": "public",
+      "duration": "permanent",
+      "effects": [
+        {
+          "kind": "modify_stat",
+          "stat": "leadership",
+          "delta": 1,
+          "appliesTo": "owner",
+          "duration": "phase"
+        }
+      ]
+    }
+  ],
+  "planetarySecrets": [
+    {
+      "id": "sec_01",
+      "name": "Subsurface Supply Vault",
+      "secretType": "cache",
+      "revealTiming": "deliberate",
+      "privateToDiscoverer": true,
+      "removableByArchive": false,
+      "oneShot": true,
+      "rebellionResourceExempt": false,
+      "effects": [
+        {
+          "kind": "adjust_resource",
+          "target": "actor",
+          "currency": "resources",
+          "delta": 4
+        }
+      ]
+    },
+    {
+      "id": "sec_02",
+      "name": "Automated Security Ambush",
+      "secretType": "trap",
+      "revealTiming": "insurgent_opposing_search_start",
+      "privateToDiscoverer": false,
+      "removableByArchive": true,
+      "oneShot": true,
+      "rebellionResourceExempt": false,
+      "effects": [
+        {
+          "kind": "detect_operatives",
+          "scope": "phasing_in_environ"
+        }
+      ]
+    },
+    {
+      "id": "sec_03",
+      "name": "Sympathetic Local Syndicate",
+      "secretType": "native_ally",
+      "revealTiming": "deliberate",
+      "privateToDiscoverer": false,
+      "removableByArchive": false,
+      "oneShot": true,
+      "rebellionResourceExempt": true,
+      "effects": [
+        {
+          "kind": "shift_loyalty",
+          "delta": 1,
+          "direction": "toward_insurgent",
+          "allowTriggerRebellion": false
+        }
+      ]
+    },
+    {
+      "id": "sec_04",
+      "name": "Cipher Archive Node",
+      "secretType": "archive_intel",
+      "revealTiming": "intel_reveal",
+      "privateToDiscoverer": true,
+      "removableByArchive": false,
+      "oneShot": true,
+      "rebellionResourceExempt": false,
+      "effects": [
+        {
+          "kind": "set_intel_objective"
+        }
+      ]
+    },
+    {
+      "id": "sec_05",
+      "name": "Unstable Tectonic Fault",
+      "secretType": "hazard",
+      "revealTiming": "insurgent_opposing_search_start",
+      "privateToDiscoverer": false,
+      "removableByArchive": true,
+      "oneShot": false,
+      "rebellionResourceExempt": false,
+      "effects": [
+        {
+          "kind": "wound_operative",
+          "target": "active_actor",
+          "wounds": 1,
+          "chooser": "random"
+        }
+      ]
+    },
+    {
+      "id": "sec_06",
+      "name": "Ancient Relay Spire",
+      "secretType": "special_site",
+      "revealTiming": "global",
+      "privateToDiscoverer": false,
+      "removableByArchive": false,
+      "oneShot": false,
+      "rebellionResourceExempt": true,
+      "effects": [
+        {
+          "kind": "reveal_enemy_military",
+          "scope": "planet",
+          "duration": "turn"
+        }
+      ]
+    },
+    {
+      "id": "sec_07",
+      "name": "Hidden Munitions Depot",
+      "secretType": "cache",
+      "revealTiming": "deliberate",
+      "privateToDiscoverer": true,
+      "removableByArchive": false,
+      "oneShot": true,
+      "rebellionResourceExempt": false,
+      "effects": [
+        {
+          "kind": "adjust_resource",
+          "target": "actor",
+          "currency": "resources",
+          "delta": 3
+        }
+      ]
+    },
+    {
+      "id": "sec_08",
+      "name": "Sensor Minefield",
+      "secretType": "trap",
+      "revealTiming": "insurgent_opposing_search_start",
+      "privateToDiscoverer": false,
+      "removableByArchive": true,
+      "oneShot": true,
+      "rebellionResourceExempt": false,
+      "effects": [
+        {
+          "kind": "set_pdb_status",
+          "owner": "opponent",
+          "status": "down"
+        }
+      ]
+    },
+    {
+      "id": "sec_09",
+      "name": "Frontier Enclave Pact",
+      "secretType": "native_ally",
+      "revealTiming": "deliberate",
+      "privateToDiscoverer": false,
+      "removableByArchive": false,
+      "oneShot": true,
+      "rebellionResourceExempt": false,
+      "effects": [
+        {
+          "kind": "shift_loyalty",
+          "delta": 1,
+          "direction": "toward_actor",
+          "allowTriggerRebellion": false
+        }
+      ]
+    },
+    {
+      "id": "sec_10",
+      "name": "Telemetry Listening Post",
+      "secretType": "archive_intel",
+      "revealTiming": "intel_reveal",
+      "privateToDiscoverer": true,
+      "removableByArchive": false,
+      "oneShot": true,
+      "rebellionResourceExempt": false,
+      "effects": [
+        {
+          "kind": "detect_operatives",
+          "scope": "enemy_on_planet"
+        }
+      ]
+    }
+  ],
+  "strategicAssignments": [
+    {
+      "id": "sa_01",
+      "name": "Northern Sector Patrol",
+      "provinceIds": [
+        "prov_north"
+      ]
+    },
+    {
+      "id": "sa_02",
+      "name": "Eastern Sector Patrol",
+      "provinceIds": [
+        "prov_east"
+      ]
+    },
+    {
+      "id": "sa_03",
+      "name": "Southern Sector Patrol",
+      "provinceIds": [
+        "prov_south"
+      ]
+    },
+    {
+      "id": "sa_04",
+      "name": "Western Sector Patrol",
+      "provinceIds": [
+        "prov_west"
+      ]
+    },
+    {
+      "id": "sa_05",
+      "name": "North-East Corridor",
+      "provinceIds": [
+        "prov_north",
+        "prov_east"
+      ]
+    },
+    {
+      "id": "sa_06",
+      "name": "East-South Corridor",
+      "provinceIds": [
+        "prov_east",
+        "prov_south"
+      ]
+    },
+    {
+      "id": "sa_07",
+      "name": "South-West Corridor",
+      "provinceIds": [
+        "prov_south",
+        "prov_west"
+      ]
+    },
+    {
+      "id": "sa_08",
+      "name": "West-North Corridor",
+      "provinceIds": [
+        "prov_west",
+        "prov_north"
+      ]
+    },
+    {
+      "id": "sa_09",
+      "name": "North-South Axis",
+      "provinceIds": [
+        "prov_north",
+        "prov_south"
+      ]
+    },
+    {
+      "id": "sa_10",
+      "name": "East-West Axis",
+      "provinceIds": [
+        "prov_east",
+        "prov_west"
+      ]
+    },
+    {
+      "id": "sa_11",
+      "name": "Northern Rim Sweep",
+      "provinceIds": [
+        "prov_west",
+        "prov_north",
+        "prov_east"
+      ]
+    },
+    {
+      "id": "sa_12",
+      "name": "Southern Rim Sweep",
+      "provinceIds": [
+        "prov_east",
+        "prov_south",
+        "prov_west"
+      ]
+    },
+    {
+      "id": "sa_13",
+      "name": "Galactic Interdiction",
+      "provinceIds": [
+        "prov_north",
+        "prov_east",
+        "prov_south",
+        "prov_west"
+      ],
+      "specialRule": "interdiction_priority"
+    },
+    {
+      "id": "sa_14",
+      "name": "Capital Reserve Mandate",
+      "provinceIds": [
+        "prov_north",
+        "prov_east",
+        "prov_south",
+        "prov_west"
+      ],
+      "specialRule": "capital_defense_priority"
+    }
+  ]
+}
