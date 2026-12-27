@@ -792,7 +792,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
             effects: [
               {
                 kind: "disable_enemy_operative",
-                targetFilter: { detected: false, samePlanet: false },
+                targetFilter: { detected: false, samePlanet: true },
                 duration: "phase",
                 soleCombatantRule: "victor_choice_capture_or_kill",
               },

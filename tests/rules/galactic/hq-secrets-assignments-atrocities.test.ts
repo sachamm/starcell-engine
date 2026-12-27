@@ -10,6 +10,7 @@ import {
   buildGalacticPrompt,
   computeGalacticTerritorialVp,
   computeOrbitalStrikeDifficulty,
+  executeGalacticEventEffects,
   executePlanetarySecretEffects,
   finishInsurgentPlayerTurn,
   isHegemonySystemMovementAllowedByAssignment,
@@ -2655,5 +2656,245 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(withheldUprising.planetId, null);
     assert.equal(withheldUprising.environId, null);
     assert.equal(withheldUprising.originEnvironId, "env_p_18");
+  });
+
+  it("requires environId for environ-scoped effects and evaluates co_assigned_mission_can_reach_loyalty directionally", () => {
+    const base = createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" });
+
+    // 1. Environ-scoped effects select no targets when environId is omitted.
+    const multiEnvState = {
+      ...base,
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+      planets: {
+        ...base.planets,
+        p_18: { ...base.planets["p_18"]!, environIds: ["env_p_18", "env_p_18_b"] },
+      },
+      environs: {
+        ...base.environs,
+        env_p_18_b: {
+          id: "env_p_18_b",
+          planetId: "p_18",
+          environType: "urban" as const,
+          size: 2,
+          isHqEligible: false,
+          devastated: false,
+          suppressed: false,
+        },
+      },
+      units: {
+        u_heg_a: {
+          id: "u_heg_a",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: false,
+        },
+        u_heg_b: {
+          id: "u_heg_b",
+          templateId: "heg_militia",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18_b",
+          status: "on_map" as const,
+          revealed: false,
+        },
+      },
+      operatives: {
+        ...base.operatives,
+        op_heg_unseen: {
+          ...base.operatives["op_heg_1"]!,
+          id: "op_heg_unseen",
+          planetId: "p_18",
+          environId: "env_p_18",
+          detected: false,
+        },
+        op_ins_cap: {
+          ...base.operatives["op_ins_prisoner"]!,
+          id: "op_ins_cap",
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "prisoner" as const,
+        },
+      },
+    };
+
+    const revealEnvSecret = {
+      id: "sec_reveal_env_only",
+      name: "Local Scanner Sweep",
+      secretType: "archive_intel" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "reveal_enemy_military" as const, scope: "environ" as const, duration: "turn" as const }],
+    };
+    const revealNoEnvState = {
+      ...multiEnvState,
+      planetarySecretCatalog: { ...multiEnvState.planetarySecretCatalog, sec_reveal_env_only: revealEnvSecret },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_reveal_env_only",
+          secretType: "archive_intel" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    const afterRevealNoEnv = applyGalacticAction(revealNoEnvState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+    }).state;
+    assert.equal(afterRevealNoEnv.units["u_heg_a"]?.revealed, false);
+    assert.equal(afterRevealNoEnv.units["u_heg_b"]?.revealed, false);
+
+    const afterRevealWithEnv = executePlanetarySecretEffects(multiEnvState, revealEnvSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterRevealWithEnv.units["u_heg_a"]?.revealed, true);
+    assert.equal(afterRevealWithEnv.units["u_heg_b"]?.revealed, false);
+
+    // eliminate_enemy_units (environ), detect_operatives (enemy_in_environ), and free_prisoners (environ)
+    const afterElimNoEnv = executePlanetarySecretEffects(
+      multiEnvState,
+      {
+        ...revealEnvSecret,
+        id: "sec_elim_env_only",
+        effects: [{ kind: "eliminate_enemy_units" as const, maxUnits: 1, targetScope: "environ" as const, chooser: "random" as const }],
+      },
+      { planetId: "p_18", actorRole: "insurgent" },
+    ).state;
+    assert.equal(afterElimNoEnv.units["u_heg_a"]?.status, "on_map");
+    assert.equal(afterElimNoEnv.units["u_heg_b"]?.status, "on_map");
+
+    const afterDetectNoEnv = executePlanetarySecretEffects(
+      multiEnvState,
+      {
+        ...revealEnvSecret,
+        id: "sec_detect_env_only",
+        effects: [{ kind: "detect_operatives" as const, scope: "enemy_in_environ" as const }],
+      },
+      { planetId: "p_18", actorRole: "insurgent" },
+    ).state;
+    assert.equal(afterDetectNoEnv.operatives["op_heg_unseen"]?.detected, false);
+
+    const afterFreeNoEnv = executePlanetarySecretEffects(
+      multiEnvState,
+      {
+        ...revealEnvSecret,
+        id: "sec_free_env_only",
+        effects: [{ kind: "free_prisoners" as const, maxCount: 1, scope: "environ" as const }],
+      },
+      { planetId: "p_18", actorRole: "insurgent" },
+    ).state;
+    assert.equal(afterFreeNoEnv.operatives["op_ins_cap"]?.lane, "prisoner");
+
+    // 2. co_assigned_mission_can_reach_loyalty honors actor direction, combined shifts, and loyalty locks.
+    const makeReachEvent = (level: -2 | -1 | 0 | 1 | 2) => ({
+      id: `ge_reach_${level}`,
+      name: "Directional Reach Test",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: { kind: "co_assigned_mission_can_reach_loyalty" as const, codes: ["D" as const, "C" as const], level },
+          then: [{ kind: "record_popular_surge" as const }],
+        },
+      ],
+    });
+    const loyaltyState = (loyalty: -2 | -1 | 0 | 1 | 2, controlState: "hegemony_controlled" | "rebellion" | "insurgent_controlled" = "hegemony_controlled") => ({
+      ...base,
+      planets: {
+        ...base.planets,
+        p_05: { ...base.planets["p_05"]!, loyalty, controlState, popularSurgeEnvironId: null },
+      },
+    });
+
+    // Hegemony at loyalty 1: cannot reach 0 (opposite direction), can reach 2.
+    assert.equal(
+      executeGalacticEventEffects(loyaltyState(1), makeReachEvent(0), {
+        planetId: "p_05",
+        actorRole: "hegemony",
+        coAssignedMissionCodes: ["D"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      null,
+    );
+    assert.equal(
+      executeGalacticEventEffects(loyaltyState(1), makeReachEvent(2), {
+        planetId: "p_05",
+        actorRole: "hegemony",
+        coAssignedMissionCodes: ["D"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      "env_p_05",
+    );
+
+    // Hegemony at loyalty -2: one D (max 2) cannot reach 1; D + C (combined 4) can reach 1.
+    assert.equal(
+      executeGalacticEventEffects(loyaltyState(-2), makeReachEvent(1), {
+        planetId: "p_05",
+        actorRole: "hegemony",
+        coAssignedMissionCodes: ["D"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      null,
+    );
+    assert.equal(
+      executeGalacticEventEffects(loyaltyState(-2), makeReachEvent(1), {
+        planetId: "p_05",
+        actorRole: "hegemony",
+        coAssignedMissionCodes: ["D", "C"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      "env_p_05",
+    );
+
+    // Insurgent at loyalty -1: cannot reach 0 (opposite direction), can reach -2.
+    assert.equal(
+      executeGalacticEventEffects(loyaltyState(-1), makeReachEvent(0), {
+        planetId: "p_05",
+        actorRole: "insurgent",
+        coAssignedMissionCodes: ["D"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      null,
+    );
+    assert.equal(
+      executeGalacticEventEffects(loyaltyState(-1), makeReachEvent(-2), {
+        planetId: "p_05",
+        actorRole: "insurgent",
+        coAssignedMissionCodes: ["D"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      "env_p_05",
+    );
+
+    // Loyalty-locked planets always return false.
+    assert.equal(
+      executeGalacticEventEffects(loyaltyState(-2, "rebellion"), makeReachEvent(-2), {
+        planetId: "p_05",
+        actorRole: "insurgent",
+        coAssignedMissionCodes: ["D"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      null,
+    );
+    assert.equal(
+      executeGalacticEventEffects(loyaltyState(-2, "insurgent_controlled"), makeReachEvent(-2), {
+        planetId: "p_05",
+        actorRole: "insurgent",
+        coAssignedMissionCodes: ["D"],
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      null,
+    );
   });
 });
