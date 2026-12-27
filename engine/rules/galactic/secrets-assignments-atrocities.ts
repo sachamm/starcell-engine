@@ -21,6 +21,7 @@ import {
   type GalacticEventSelectionMaps,
   getEffectiveGalacticOperativeStat,
   makeGalacticStageEventKey,
+  normalizeGalacticTargetPhase,
   placeGalacticWithheldUnits,
   preflightGalacticEffects,
   recomputeGalacticPlanetsControl,
@@ -917,8 +918,10 @@ export function validateRevealAssignment(
       reason: "Strategic Assignment reveal is only valid during the Strategic Assignment Stage.",
     };
   }
+  const noCardsInCatalog = Object.keys(state.strategicAssignments.catalog).length === 0;
   const shouldLiftNow =
-    state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn;
+    noCardsInCatalog ||
+    (state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn);
   if (!shouldLiftNow && state.strategicAssignments.nextIndex >= state.strategicAssignments.queueOrder.length) {
     return {
       valid: false,
@@ -971,7 +974,8 @@ export function validateRevealAssignment(
     if (
       def === undefined ||
       def.effects.length === 0 ||
-      (def.targetPhase !== "any" && !pt1Phases.includes(def.targetPhase))
+      (def.targetPhase !== "any" &&
+        !pt1Phases.includes(normalizeGalacticTargetPhase(def.targetPhase)))
     ) {
       continue;
     }
@@ -1010,8 +1014,10 @@ export function applyRevealAssignment(
   }
 
   // Lift restrictions strictly at the next Game Turn's Strategic Assignment Stage after HQ disclosure.
+  const noCardsInCatalog = Object.keys(state.strategicAssignments.catalog).length === 0;
   const shouldLiftNow =
-    state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn;
+    noCardsInCatalog ||
+    (state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn);
   const selectionMaps = extractEventSelectionMaps(action);
 
   if (shouldLiftNow) {
@@ -1033,10 +1039,13 @@ export function applyRevealAssignment(
       kind: "galactic.assignments_lifted",
       actorRole: "hegemony",
       procedureRoot: "galactic.strategic_assignment",
-      summary: `Strategic Assignment restrictions lifted on Turn ${state.turn} (HQ was disclosed on Turn ${state.hq.disclosedOnTurn}).`,
+      summary: noCardsInCatalog
+        ? `Strategic Assignment stage bypassed on Turn ${state.turn} (no active Strategic Assignment cards).`
+        : `Strategic Assignment restrictions lifted on Turn ${state.turn} (HQ was disclosed on Turn ${state.hq.disclosedOnTurn}).`,
       detail: {
         hqDisclosedOnTurn: state.hq.disclosedOnTurn,
         liftedOnTurn: state.turn,
+        noCardsInCatalog,
       },
     });
     const placedWithheld = placeGalacticWithheldUnits(
@@ -1106,6 +1115,13 @@ export function validateReconstructAssignments(
     return {
       valid: false,
       reason: "Strategic Assignment reconstruction occurs during the Strategic Assignment Stage.",
+    };
+  }
+  if (Object.keys(state.strategicAssignments.catalog).length === 0) {
+    return {
+      valid: false,
+      reason:
+        "No Strategic Assignment cards are active in this scenario; revealAssignment bypasses the stage directly.",
     };
   }
   if (state.strategicAssignments.nextIndex < state.strategicAssignments.queueOrder.length) {

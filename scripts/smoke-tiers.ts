@@ -1,12 +1,21 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { RandomLegalAgent } from "../engine/ai/index.js";
-import type { CampaignPack, Effect, PlanetDef, ScenarioDef } from "../engine/core/campaign.js";
-import { compareOrdinal } from "../engine/core/canonical.js";
+import type { CampaignPack, PlanetDef, ScenarioDef, StatKey } from "../engine/core/campaign.js";
+import { canonicalStringify, compareOrdinal } from "../engine/core/canonical.js";
 import type { SeatClient } from "../engine/core/client.js";
 import type { HqMode, RulesTier } from "../engine/core/config.js";
 import { LocalGameHost } from "../engine/core/host.js";
-import type { EntityId, EnvironId, PlanetId, Role, SystemId, UnitTemplateId } from "../engine/core/ids.js";
+import type {
+  EntityId,
+  EnvironId,
+  OperativeId,
+  PlanetId,
+  Role,
+  SystemId,
+  UnitId,
+  UnitTemplateId,
+} from "../engine/core/ids.js";
 import { checkStateInvariants } from "../engine/core/invariants.js";
 import { createRng, nextInt, rollDie, type SeededRngState } from "../engine/core/rng.js";
 import { loadCampaignPackFromDir } from "../engine/loader/node.js";
@@ -14,8 +23,9 @@ import { compileRuleset, computeCanonicalFingerprint } from "../engine/rules/com
 import {
   advanceGalacticSubPhase,
   applyGalacticAction,
+  buildEventChoiceScope,
   buildGalacticPrompt,
-  evaluateGalacticCondition,
+  executeGalacticEventEffects,
   finishInsurgentPlayerTurn,
   finishResourceAdministrationStage,
   getScheduledTaxSlotForTurn,
@@ -860,8 +870,8 @@ export function buildInitialGalacticStateFromCampaign(
     ruleset: scenario.ruleset,
     resourceCaps: { hegemony: hegCap, insurgent: insCap },
     resources: {
-      hegemony: Math.min(hegCap, scenario.startingForcePoints?.hegemony ?? 12),
-      insurgent: Math.min(insCap, scenario.startingForcePoints?.insurgent ?? 8),
+      hegemony: Math.min(hegCap, Math.max(0, scenario.startingResources?.hegemony ?? 12)),
+      insurgent: Math.min(insCap, Math.max(0, scenario.startingResources?.insurgent ?? 8)),
     },
     provinces,
     systems,
@@ -933,97 +943,144 @@ export function buildInitialGalacticStateFromCampaign(
   };
 }
 
-function collectChooseOneOptions(
-  state: GalacticState,
-  effects: readonly Effect[],
-  out: string[],
-  rngBox: { rng: SeededRngState },
-): void {
-  for (const eff of effects) {
-    if (eff.kind === "choose_one" && eff.options.length > 0) {
-      const feasible = eff.options.filter(
-        (opt) =>
-          opt.feasibleWhen === undefined ||
-          evaluateGalacticCondition(state, opt.feasibleWhen, { actorRole: state.activeRole }),
-      );
-      if (feasible.length === 0) {
-        continue;
-      }
-      if (eff.chooser === "random") {
-        let chosen = feasible[0]!;
-        if (feasible.length > 1) {
-          const draw = nextInt(rngBox.rng, 0, feasible.length - 1, "dice");
-          rngBox.rng = draw.next;
-          chosen = feasible[draw.value]!;
-        }
-        collectChooseOneOptions(state, chosen.effects, out, rngBox);
-        continue;
-      }
-      const selected = feasible[0]!;
-      if (feasible.length >= 2) {
-        out.push(selected.id);
-      }
-      collectChooseOneOptions(state, selected.effects, out, rngBox);
-    } else if (eff.kind === "conditional") {
-      const condHolds = evaluateGalacticCondition(state, eff.when, { actorRole: state.activeRole });
-      collectChooseOneOptions(state, condHolds ? eff.then : (eff.else ?? []), out, rngBox);
-    } else if (eff.kind === "roll_table") {
-      const drawn = rollDie(rngBox.rng, 6, "dice");
-      rngBox.rng = drawn.next;
-      const row = eff.rows.find((r) => drawn.value >= r.from && drawn.value <= r.to);
-      if (row !== undefined) {
-        collectChooseOneOptions(state, row.effects, out, rngBox);
-      }
-    }
-  }
-}
-
 export function buildEventOptionsForState(state: GalacticState): GalacticEventChoiceOptions {
   const chosenOptionIdByEventId: Record<EntityId, string | readonly string[]> = {};
-  const chosenOperativeIdsByEventId: Record<EntityId, readonly EntityId[]> = {};
-  const chosenUnitIdsByEventId: Record<EntityId, readonly EntityId[]> = {};
+  const chosenOperativeIdsByEventId: Record<
+    EntityId,
+    readonly OperativeId[] | readonly (readonly OperativeId[])[]
+  > = {};
+  const chosenUnitIdsByEventId: Record<
+    EntityId,
+    readonly UnitId[] | readonly (readonly UnitId[])[]
+  > = {};
   const chosenPossessionIdsByEventId: Record<EntityId, readonly EntityId[]> = {};
-  const chosenStatByEventId: Record<EntityId, "intelligence"> = {};
+  const chosenStatByEventId: Record<EntityId, StatKey> = {};
 
-  const activeOpsForActiveRole = Object.values(state.operatives)
-    .filter(
-      (o) =>
-        o.role === state.activeRole &&
-        o.lane !== "eliminated" &&
-        o.lane !== "prisoner" &&
-        o.lane !== "reserve",
-    )
-    .sort((a, b) => compareOrdinal(a.id, b.id));
-  const allActiveOps = Object.values(state.operatives)
-    .filter((o) => o.lane !== "eliminated" && o.lane !== "prisoner" && o.lane !== "reserve")
-    .sort((a, b) => compareOrdinal(a.id, b.id));
-  const defaultOp = activeOpsForActiveRole[0] ?? allActiveOps[0];
-
-  const onMapUnits = Object.values(state.units)
-    .filter((u) => u.status === "on_map")
-    .sort((a, b) => compareOrdinal(a.id, b.id));
-  const ownedPossessions = Object.values(state.possessions ?? {})
-    .filter((p) => p.zone === "owned")
-    .sort((a, b) => compareOrdinal(a.id, b.id));
+  const evalState: GalacticState =
+    state.stage === "strategic_assignment" ? { ...state, activeRole: "insurgent" } : state;
 
   for (const [eid, def] of Object.entries(state.galacticEvents.catalog)) {
-    const opts: string[] = [];
-    collectChooseOneOptions(state, def.effects, opts, { rng: state.rng });
-    if (opts.length === 1) {
-      chosenOptionIdByEventId[eid] = opts[0]!;
-    } else if (opts.length > 1) {
-      chosenOptionIdByEventId[eid] = opts;
+    if (def.effects.length === 0) {
+      continue;
     }
-    if (defaultOp !== undefined) {
-      chosenOperativeIdsByEventId[eid] = [defaultOp.id];
+    const optionList: string[] = [];
+    const unitGroups: UnitId[][] = [];
+    const opGroups: OperativeId[][] = [];
+    const possessionIds: EntityId[] = [];
+    let chosenStat: StatKey | undefined;
+
+    for (let iter = 0; iter < 32; iter += 1) {
+      const before = canonicalStringify({
+        optionList,
+        unitGroups,
+        opGroups,
+        possessionIds,
+        chosenStat,
+      });
+      const singleMap: GalacticEventChoiceOptions = {
+        ...(optionList.length > 0
+          ? {
+              chosenOptionIdByEventId: {
+                [eid]: optionList.length === 1 ? optionList[0]! : [...optionList],
+              },
+            }
+          : {}),
+        ...(unitGroups.length > 0
+          ? {
+              chosenUnitIdsByEventId: {
+                [eid]: unitGroups.length === 1 ? [...unitGroups[0]!] : unitGroups.map((g) => [...g]),
+              },
+            }
+          : {}),
+        ...(opGroups.length > 0
+          ? {
+              chosenOperativeIdsByEventId: {
+                [eid]: opGroups.length === 1 ? [...opGroups[0]!] : opGroups.map((g) => [...g]),
+              },
+            }
+          : {}),
+        ...(possessionIds.length > 0
+          ? { chosenPossessionIdsByEventId: { [eid]: [...possessionIds] } }
+          : {}),
+        ...(chosenStat !== undefined ? { chosenStatByEventId: { [eid]: chosenStat } } : {}),
+      };
+      const scope = buildEventChoiceScope(eid, singleMap);
+      const res = executeGalacticEventEffects(evalState, def, {
+        ...(scope ?? {}),
+        deferPlayerChoices: true,
+      });
+      if (res.pendingChoice === undefined || res.unsupportedEffect !== undefined) {
+        break;
+      }
+      const choice = res.pendingChoice;
+      if (choice.kind === "choose_one") {
+        const pick = choice.feasibleOptionIds[0];
+        if (pick === undefined) {
+          break;
+        }
+        optionList[choice.choiceIndex] = pick;
+      } else if (
+        choice.kind === "eliminate_enemy_units" ||
+        choice.kind === "subvert_enemy_units"
+      ) {
+        const picks = choice.feasibleOptionIds.slice(0, choice.requiredCount);
+        if (picks.length < choice.requiredCount) {
+          break;
+        }
+        unitGroups[choice.choiceIndex] = [...picks];
+      } else if (
+        choice.kind === "wound_operative" ||
+        choice.kind === "kill_operatives" ||
+        choice.kind === "free_prisoners" ||
+        choice.kind === "acquire_possession"
+      ) {
+        const picks = choice.feasibleOptionIds.slice(0, choice.requiredCount);
+        if (picks.length < choice.requiredCount) {
+          break;
+        }
+        opGroups[choice.choiceIndex] = [...picks];
+      } else if (choice.kind === "lose_possession") {
+        const picks = choice.feasibleOptionIds.slice(0, choice.requiredCount);
+        if (picks.length < choice.requiredCount) {
+          break;
+        }
+        possessionIds.push(...picks);
+      } else if (choice.kind === "modify_stat") {
+        chosenStat = (choice.feasibleOptionIds[0] as StatKey | undefined) ?? "intelligence";
+      }
+      const after = canonicalStringify({
+        optionList,
+        unitGroups,
+        opGroups,
+        possessionIds,
+        chosenStat,
+      });
+      if (after === before) {
+        break;
+      }
     }
-    if (onMapUnits.length > 0) {
-      chosenUnitIdsByEventId[eid] = [onMapUnits[0]!.id];
+
+    if (optionList.length === 1) {
+      chosenOptionIdByEventId[eid] = optionList[0]!;
+    } else if (optionList.length > 1) {
+      chosenOptionIdByEventId[eid] = [...optionList];
     }
-    if (ownedPossessions.length > 0) {
-      chosenPossessionIdsByEventId[eid] = [ownedPossessions[0]!.id];
+    if (unitGroups.length === 1) {
+      chosenUnitIdsByEventId[eid] = [...unitGroups[0]!];
+    } else if (unitGroups.length > 1) {
+      chosenUnitIdsByEventId[eid] = unitGroups.map((g) => [...g]);
     }
-    chosenStatByEventId[eid] = "intelligence";
+    if (opGroups.length === 1) {
+      chosenOperativeIdsByEventId[eid] = [...opGroups[0]!];
+    } else if (opGroups.length > 1) {
+      chosenOperativeIdsByEventId[eid] = opGroups.map((g) => [...g]);
+    }
+    if (possessionIds.length > 0) {
+      chosenPossessionIdsByEventId[eid] = [...possessionIds];
+    }
+    if (chosenStat !== undefined) {
+      chosenStatByEventId[eid] = chosenStat;
+    }
   }
 
   return {

@@ -29,10 +29,12 @@ import { executeEffects } from "../../engine/rules/effects/interpreter.js";
 import {
   advanceGalacticSubPhase,
   applyActiveGalacticEventsForPhase,
+  buildGalacticPrompt,
   evaluateGalacticCondition,
   executeGalacticEventEffects,
   normalizeGalacticTargetPhase,
   resolveGalacticEventStage,
+  validateGalacticAction,
   type GalacticState,
 } from "../../engine/rules/galactic/index.js";
 import * as rulesQueries from "../../engine/rules/queries/index.js";
@@ -1323,4 +1325,298 @@ test("Phase 2D regression: smoke-tiers honors lateStartInsurgentControlled indep
   assert.equal(state.planets["p_ctrl_override"]!.loyalty, 1);
   assert.equal(state.planets["p_ctrl_override"]!.controlState, "insurgent_controlled");
   assert.equal(state.planets["p_ctrl_override"]!.actualController, "insurgent");
+});
+
+test("Phase 2D regression: smoke-tiers resolves event choices against sequentially updated state", async () => {
+  const sequentialEvent: GalacticEventDef = {
+    id: "gev_syn_seq_choice",
+    name: "Synthetic Mutate Then Conditional Choice",
+    duration: "immediate",
+    visibility: "public",
+    targetPhase: "any",
+    effects: [
+      { kind: "set_loyalty", level: 1, allowTriggerRebellion: false },
+      {
+        kind: "conditional",
+        when: { kind: "planet_loyalty_in", levels: [1] },
+        then: [
+          {
+            kind: "choose_one",
+            chooser: "phasing",
+            onNoneFeasible: "skip",
+            options: [
+              {
+                id: "post_a",
+                effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 1 }],
+              },
+              {
+                id: "post_b",
+                effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 }],
+              },
+            ],
+          },
+        ],
+        else: [
+          {
+            kind: "choose_one",
+            chooser: "phasing",
+            onNoneFeasible: "skip",
+            options: [
+              {
+                id: "pre_a",
+                effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 1 }],
+              },
+              {
+                id: "pre_b",
+                effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 2 }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const baseState = createSyntheticGalacticState([sequentialEvent]);
+  const neutralState: GalacticState = {
+    ...baseState,
+    planets: {
+      ...baseState.planets,
+      planet_01: { ...baseState.planets["planet_01"]!, loyalty: 0 },
+    },
+  };
+  const opts = buildEventOptionsForState(neutralState);
+  assert.equal(opts.chosenOptionIdByEventId?.["gev_syn_seq_choice"], "post_a");
+
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({
+        ...s,
+        provinceId: "prov_alpha",
+        planets: [
+          ...s.planets.map((p) => ({
+            ...p,
+            earlyStart: 0 as const,
+            taxValue: 2,
+            isProvincialCapital: true,
+            secretEligible: true,
+            environs: p.environs.map((e, idx) => ({ ...e, hidingCapacity: e.size, isHqEligible: idx === 0 })),
+          })),
+          {
+            id: "planet_hq_site",
+            name: "Hidden Outpost World",
+            earlyStart: 0 as const,
+            lateStart: -1 as const,
+            defaultPdbLevel: 0 as const,
+            taxValue: 1,
+            isProvincialCapital: false,
+            secretEligible: false,
+            environs: [
+              {
+                id: "env_hq_site",
+                name: "Deep Caverns",
+                environType: "subterranean" as const,
+                actionSection: "special" as const,
+                size: 2,
+                resourceRating: 1,
+                coupRating: null,
+                speciesTags: [],
+                creatureId: null,
+                hidingCapacity: 3,
+                isHqEligible: true,
+              },
+            ],
+          },
+        ],
+      })),
+    },
+    units: base.units.map((u) => ({
+      ...u,
+      availableTiers: ["star_system", "province", "galactic"],
+    })),
+    galacticEvents: [sequentialEvent],
+    strategicAssignments: [{ id: "sa_syn_01", name: "Synthetic Assignment", provinceIds: ["prov_alpha"] }],
+    planetarySecrets: [
+      {
+        id: "sec_syn_01",
+        name: "Synthetic Cache",
+        secretType: "cache",
+        revealTiming: "insurgent_opposing_search_start",
+        privateToDiscoverer: false,
+        removableByArchive: false,
+        oneShot: true,
+        rebellionResourceExempt: false,
+        effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 1 }],
+      },
+    ],
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_syn_seq_event",
+        turnLimit: 2,
+        activeProvinceIds: ["prov_alpha"],
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "fixed_baseline" },
+      },
+    ],
+  };
+  const smoke = await runTierSmoke(campaign, "scn_syn_seq_event", { seeds: 5 });
+  assert.equal(smoke.faults, 0, smoke.errors.join("\n"));
+  assert.equal(smoke.replayMismatches, 0);
+});
+
+test("Phase 2D regression: smoke-tiers initializes Galactic treasuries from startingResources", () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({ ...s, provinceId: "prov_alpha" })),
+    },
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_with_starting_res",
+        activeProvinceIds: ["prov_alpha"],
+        startingForcePoints: { hegemony: 5, insurgent: 4 },
+        startingResources: { hegemony: 40, insurgent: 30 },
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "fixed_baseline" },
+      },
+      {
+        ...baseScn,
+        id: "scn_fp_only",
+        activeProvinceIds: ["prov_alpha"],
+        startingForcePoints: { hegemony: 5, insurgent: 4 },
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "fixed_baseline" },
+      },
+    ],
+  };
+
+  const withRes = buildInitialGalacticStateFromCampaign(campaign, campaign.scenarios[0]!, 1);
+  assert.deepEqual(withRes.resources, { hegemony: 40, insurgent: 30 });
+
+  const fpOnly = buildInitialGalacticStateFromCampaign(campaign, campaign.scenarios[1]!, 1);
+  assert.deepEqual(fpOnly.resources, { hegemony: 12, insurgent: 8 });
+});
+
+test("Phase 2D regression: empty Strategic Assignment catalog bypasses reconstruction", async () => {
+  const emptyAssignState: GalacticState = {
+    ...createSyntheticGalacticState([]),
+    stage: "strategic_assignment",
+    activeRole: "hegemony",
+  };
+  const prompt = buildGalacticPrompt(emptyAssignState, "p_empty_sa");
+  assert.ok(prompt !== null);
+  assert.equal(prompt.kind, "galactic.revealAssignment");
+  assert.equal(prompt.context["willLiftRestrictions"], true);
+  assert.equal(prompt.context["exhausted"], false);
+  assert.equal(
+    validateGalacticAction(emptyAssignState, {
+      kind: "galactic.reconstructAssignments",
+      orderedCardIds: [],
+    }).valid,
+    false,
+  );
+
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({
+        ...s,
+        provinceId: "prov_alpha",
+        planets: [
+          ...s.planets.map((p) => ({
+            ...p,
+            taxValue: 2,
+            isProvincialCapital: true,
+            secretEligible: true,
+            environs: p.environs.map((e, idx) => ({ ...e, hidingCapacity: e.size, isHqEligible: idx === 0 })),
+          })),
+          {
+            id: "planet_hq_site",
+            name: "Hidden Outpost World",
+            earlyStart: 0 as const,
+            lateStart: -1 as const,
+            defaultPdbLevel: 0 as const,
+            taxValue: 1,
+            isProvincialCapital: false,
+            secretEligible: false,
+            environs: [
+              {
+                id: "env_hq_site",
+                name: "Deep Caverns",
+                environType: "subterranean" as const,
+                actionSection: "special" as const,
+                size: 2,
+                resourceRating: 1,
+                coupRating: null,
+                speciesTags: [],
+                creatureId: null,
+                hidingCapacity: 3,
+                isHqEligible: true,
+              },
+            ],
+          },
+        ],
+      })),
+    },
+    units: base.units.map((u) => ({
+      ...u,
+      availableTiers: ["star_system", "province", "galactic"],
+    })),
+    strategicAssignments: [],
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_empty_assignments",
+        turnLimit: 3,
+        activeProvinceIds: ["prov_alpha"],
+        activeStrategicAssignmentIds: [],
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "fixed_baseline" },
+      },
+    ],
+  };
+
+  const smoke = await runTierSmoke(campaign, "scn_empty_assignments", { seeds: 5 });
+  assert.equal(smoke.faults, 0, smoke.errors.join("\n"));
+  assert.equal(smoke.infiniteLoops, 0);
+  assert.equal(smoke.invariantViolations, 0);
+  assert.equal(smoke.replayParityPercent, 100);
 });
