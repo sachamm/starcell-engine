@@ -110,7 +110,7 @@ export function RightPanel({
       ? liveControlPreview !== null && liveControlPreview.kind === "exact"
         ? {
             explanation: liveControlPreview.value,
-            popularSurgeActive: planet.popularSurgeEnvironId !== null,
+            popularSurgeActive: planet.popularSurgeEnvironId != null,
           }
         : buildPlanetControlExplanation(observed, catalog, planet.id)
       : null;

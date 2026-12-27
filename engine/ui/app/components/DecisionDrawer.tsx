@@ -12,6 +12,7 @@ import {
   getDecisionPresentation,
 } from "../../view-model/decision-presentation.js";
 import {
+  applyComposedOptionStep,
   buildLiveOddsCard,
   formatLegalActionLabel,
 } from "../../view-model/live-decision.js";
@@ -175,12 +176,12 @@ export function DecisionDrawer({
   // Live legal action selection state (reset whenever promptId changes)
   const [selectedEnumeratedIdx, setSelectedEnumeratedIdx] = useState<number>(0);
   const [composedDraft, setComposedDraft] = useState<Record<string, unknown>>({});
-  const [selectedComposedOptionId, setSelectedComposedOptionId] = useState<string | null>(null);
+  const [selectedByStep, setSelectedByStep] = useState<Readonly<Record<string, string>>>({});
 
   useEffect(() => {
     setSelectedEnumeratedIdx(0);
     setComposedDraft({});
-    setSelectedComposedOptionId(null);
+    setSelectedByStep({});
   }, [prompt?.promptId]);
 
   // Focus trap & return on close (Gate J accessibility)
@@ -257,17 +258,17 @@ export function DecisionDrawer({
     }
 
     const baseDesc = legal.builder.describe(composedDraft);
+    const activeOptionId = selectedByStep[baseDesc.step] ?? null;
     let effectiveDraft: Record<string, unknown> = composedDraft;
-    let activeOptionId = selectedComposedOptionId;
     if (activeOptionId === null && !baseDesc.canCommit) {
       const firstEnabled = baseDesc.options.find((o) => o.enabled);
       if (firstEnabled !== undefined) {
-        activeOptionId = firstEnabled.id;
-        effectiveDraft = {
-          ...composedDraft,
-          [baseDesc.step]: firstEnabled.id,
-          ...(firstEnabled.data ?? {}),
-        };
+        effectiveDraft = applyComposedOptionStep(
+          composedDraft,
+          baseDesc.step,
+          firstEnabled.id,
+          firstEnabled.data,
+        );
       }
     }
     const desc = legal.builder.describe(effectiveDraft);
@@ -275,13 +276,14 @@ export function DecisionDrawer({
     return {
       mode: "composed" as const,
       desc,
-      activeOptionId,
+      activeOptionId: selectedByStep[desc.step] ?? null,
+      hasDraftSteps: Object.keys(composedDraft).length > 0,
       action: builtAction,
       canCommit: desc.canCommit && builtAction !== null,
       commitDisabledReason: desc.commitDisabledReason ?? null,
       draft: effectiveDraft,
     };
-  }, [legal, prompt, selectedEnumeratedIdx, composedDraft, selectedComposedOptionId]);
+  }, [legal, prompt, selectedEnumeratedIdx, composedDraft, selectedByStep]);
 
   if (!open || prompt === null) {
     return null;
@@ -425,11 +427,11 @@ export function DecisionDrawer({
                       aria-pressed={isSelected}
                       disabled={!opt.enabled}
                       onClick={() => {
-                        setSelectedComposedOptionId(opt.id);
-                        setComposedDraft({
-                          [liveResolution.desc.step]: opt.id,
-                          ...(opt.data ?? {}),
-                        });
+                        const step = liveResolution.desc.step;
+                        setSelectedByStep((prev) => ({ ...prev, [step]: opt.id }));
+                        setComposedDraft((prev) =>
+                          applyComposedOptionStep(prev, step, opt.id, opt.data),
+                        );
                       }}
                     >
                       {opt.label}
@@ -440,6 +442,17 @@ export function DecisionDrawer({
                   </div>
                 );
               })}
+              {liveResolution.hasDraftSteps && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setComposedDraft({});
+                    setSelectedByStep({});
+                  }}
+                >
+                  Reset Selection
+                </button>
+              )}
             </div>
           </fieldset>
         )}

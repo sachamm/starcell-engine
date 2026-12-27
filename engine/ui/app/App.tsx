@@ -206,6 +206,9 @@ export function App({ clientFactory }: AppProps) {
     });
 
     const unsubscribe = created.client.subscribe((update) => {
+      if (update.beats.length > 0) {
+        setStatusMessage("");
+      }
       setPlayback((prev) => enqueueViewUpdate(prev, update));
     });
 
@@ -425,7 +428,7 @@ export function App({ clientFactory }: AppProps) {
           threshold: liveVictoryPreview.value.vpThreshold,
         }
       : computeInsurgentVp(observed, catalog);
-  const liveAnnouncement = playback.lastAnnouncement || statusMessage;
+  const liveAnnouncement = statusMessage || playback.lastAnnouncement;
 
   return (
     <div

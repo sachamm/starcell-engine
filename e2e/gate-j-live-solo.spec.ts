@@ -97,6 +97,14 @@ async function playLiveHumanSteps(
       sawOddsCard = true;
     }
 
+    // Explicitly click an enabled legal option button when present before committing
+    const firstOptionBtn = dialog
+      .locator('[data-testid="live-legal-options"] button:not([disabled])')
+      .first();
+    if ((await firstOptionBtn.count()) > 0) {
+      await firstOptionBtn.click();
+    }
+
     const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
     await expect(commitBtn).toBeEnabled({ timeout: 5000 });
     await commitBtn.click();

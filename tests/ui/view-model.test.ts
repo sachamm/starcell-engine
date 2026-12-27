@@ -6,6 +6,7 @@ import type { PresentationBeat, ViewUpdate } from "../../engine/core/client.js";
 import { ALL_DECISION_KINDS } from "../../engine/core/decisions.js";
 import {
   advancePlaybackBeat,
+  applyComposedOptionStep,
   buildOddsCardFromContinueMission,
   buildOddsCardFromDetection,
   buildOddsCardFromItemUse,
@@ -456,4 +457,15 @@ test("live-decision helpers format enumerated labels and find legal pass actions
     ],
   });
   assert.deepEqual(pass, { kind: "base.fire", payload: { fire: false } });
+
+  // Multi-step composed ActionBuilder preserves prior step selections across steps
+  let draft: Record<string, unknown> = {};
+  draft = applyComposedOptionStep(draft, "select_unit", "unit_1", { unitId: "unit_1" });
+  draft = applyComposedOptionStep(draft, "select_destination", "env_02", {
+    destinationEnvironId: "env_02",
+  });
+  assert.equal(draft["select_unit"], "unit_1");
+  assert.equal(draft["unitId"], "unit_1");
+  assert.equal(draft["select_destination"], "env_02");
+  assert.equal(draft["destinationEnvironId"], "env_02");
 });

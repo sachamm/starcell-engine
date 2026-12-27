@@ -135,8 +135,9 @@ function xorMask(bytes: Uint8Array): Uint8Array {
 }
 
 /**
- * Encodes an OpaqueSaveBlob into an opaque masked base64 string for browser localStorage
- * so zero raw GameState / RNG / deck / concealed-unit substrings ever appear in storage.
+ * Obfuscates an OpaqueSaveBlob into a masked base64 envelope for browser localStorage
+ * so raw save JSON substrings do not appear in plaintext storage (client-side
+ * obfuscation, not cryptographic secrecy).
  */
 export function encodeOpaqueSaveEnvelope(blob: OpaqueSaveBlob): string {
   const json = JSON.stringify(blob);
@@ -285,6 +286,23 @@ export function isPassLikeAction(action: GameAction): boolean {
     p["operativeId"] === null ||
     p["ownerOperativeId"] === null
   );
+}
+
+/**
+ * Pure step transition helper for composed multi-step ActionBuilders:
+ * merges the newly selected option into the existing draft without discarding prior steps.
+ */
+export function applyComposedOptionStep(
+  prevDraft: Readonly<Record<string, unknown>>,
+  step: string,
+  optionId: string,
+  optionData?: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  return {
+    ...prevDraft,
+    [step]: optionId,
+    ...(optionData ?? {}),
+  };
 }
 
 /**

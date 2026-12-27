@@ -10,6 +10,7 @@ import type {
   SeatSession,
 } from "./client-factory.js";
 import { createFixtureSeatSession } from "./fixture-client.js";
+import { findLegalPassAction } from "../view-model/live-decision.js";
 
 export interface MountStarcellAppOptions {
   readonly clientFactory?: SeatClientFactory;
@@ -17,6 +18,7 @@ export interface MountStarcellAppOptions {
 
 const FIXED_AI_STEP_DELAY_MS = 16;
 const MAX_AI_STEPS_PER_BURST = 32;
+const MAX_CONSECUTIVE_AI_FAILURES = 3;
 
 /**
  * Sole UI composition root permitted by `scripts/check-boundaries.ts` to construct
@@ -51,13 +53,15 @@ export function createLiveSoloSeatSession(options: SeatClientFactoryOptions): Se
 
   let disposed = false;
   let aiBusy = false;
+  let consecutiveFailures = 0;
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
 
   const runAiTurnBurst = async (): Promise<void> => {
-    if (disposed || aiBusy) {
+    if (disposed || aiBusy || consecutiveFailures >= MAX_CONSECUTIVE_AI_FAILURES) {
       return;
     }
     aiBusy = true;
+    let shouldReschedule = false;
     try {
       for (let step = 0; step < MAX_AI_STEPS_PER_BURST && !disposed; step += 1) {
         const aiView = await aiClient.getView();
@@ -81,37 +85,63 @@ export function createLiveSoloSeatSession(options: SeatClientFactoryOptions): Se
           promptId: prompt.promptId,
           action,
         });
-        if (!res.ok) {
-          if (res.code === "STALE_REVISION") {
+        if (res.ok) {
+          consecutiveFailures = 0;
+          continue;
+        }
+        if (res.code === "STALE_REVISION") {
+          continue;
+        }
+        // Fallback once to a legal pass action before counting a hard failure
+        const fallbackPass = findLegalPassAction(legal);
+        if (fallbackPass !== null) {
+          const fallbackRes = await aiClient.submit({
+            expectedView: aiView.view,
+            promptId: prompt.promptId,
+            action: fallbackPass,
+          });
+          if (fallbackRes.ok) {
+            consecutiveFailures = 0;
             continue;
           }
-          break;
         }
+        consecutiveFailures += 1;
+        break;
       }
-      // If the AI still has pending prompts after a burst, schedule another tick
-      if (!disposed) {
+      // Schedule another tick only if we haven't hit the failure cap and AI still has a prompt
+      if (!disposed && consecutiveFailures < MAX_CONSECUTIVE_AI_FAILURES) {
         const followUp = await aiClient.getView();
         if (
           !disposed &&
           followUp.observed.phase !== "game_over" &&
           followUp.observed.visiblePrompts?.some((p) => p.role === aiRole)
         ) {
-          scheduleAiStep();
+          shouldReschedule = true;
         }
       }
+    } catch {
+      consecutiveFailures += 1;
     } finally {
       aiBusy = false;
+    }
+
+    if (shouldReschedule && !disposed && consecutiveFailures < MAX_CONSECUTIVE_AI_FAILURES) {
+      scheduleAiStep();
     }
   };
 
   const scheduleAiStep = (): void => {
-    if (disposed || pendingTimer !== null) {
+    if (disposed || pendingTimer !== null || consecutiveFailures >= MAX_CONSECUTIVE_AI_FAILURES) {
       return;
     }
+    const backoffDelay =
+      consecutiveFailures === 0
+        ? FIXED_AI_STEP_DELAY_MS
+        : FIXED_AI_STEP_DELAY_MS * (1 << consecutiveFailures);
     pendingTimer = setTimeout(() => {
       pendingTimer = null;
       void runAiTurnBurst();
-    }, FIXED_AI_STEP_DELAY_MS);
+    }, backoffDelay);
   };
 
   const unsubscribeAi = aiClient.subscribe((update) => {
