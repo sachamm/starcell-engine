@@ -348,6 +348,13 @@ export interface GalacticQuestDef {
   readonly rewardResources?: number;
 }
 
+export interface GalacticPossessionState {
+  readonly id: EntityId;
+  readonly zone: "deck" | "owned" | "removed";
+  readonly ownerOperativeId: OperativeId | null;
+  readonly tags?: readonly string[];
+}
+
 export interface GalacticQuestProgressState {
   readonly completedQuestIds: readonly EntityId[];
   readonly flags: Readonly<Record<string, boolean>>;
@@ -411,6 +418,9 @@ export interface GalacticState {
   readonly units: Readonly<Record<UnitId, GalacticUnitState>>;
   readonly operatives: Readonly<Record<OperativeId, GalacticOperativeState>>;
   readonly startingOperativeCountByRole?: Readonly<Record<Role, number>>;
+  readonly possessions?: Readonly<Record<EntityId, GalacticPossessionState>>;
+  readonly archiveDiscoveryAuthorized?: boolean;
+  readonly authorizedArchiveDiscoveryPlanetIds?: readonly PlanetId[];
   readonly galacticEvents: GalacticEventDeckState;
   readonly strategicAssignments: StrategicAssignmentState;
   readonly planetarySecretCatalog: Readonly<Record<EntityId, PlanetarySecretDef>>;
@@ -542,6 +552,7 @@ export interface RevealSecretAction {
   readonly chosenUnitIdGroups?: readonly (readonly UnitId[])[];
   readonly chosenOperativeIds?: readonly OperativeId[];
   readonly chosenOperativeIdGroups?: readonly (readonly OperativeId[])[];
+  readonly chosenPossessionIds?: readonly EntityId[];
   readonly chosenStat?: StatKey;
   readonly viaOrbitalIntel?: boolean;
   readonly discoverySource?: "opposing_search" | "archive";

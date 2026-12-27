@@ -20,6 +20,7 @@ import {
   getEffectiveGalacticOperativeStat,
   propagateGalacticMissionStackDetection,
   recomputeGalacticPlanetsControl,
+  syncGalacticPossessionsOwnership,
   syncPendingQuestioningResolution,
 } from "./events.js";
 import { applyHegemonyHqIntelGain } from "./hq-fixed.js";
@@ -1071,6 +1072,9 @@ export function resolveOrbitalStrikeWithRoll(
         ])
       : syncedState.planets;
 
+  const nextPossessions = counterfireEliminated
+    ? syncGalacticPossessionsOwnership(syncedState, nextOperatives)
+    : undefined;
   const nextState: GalacticState = {
     ...syncedState,
     pendingOrbitalStrike: null,
@@ -1082,6 +1086,7 @@ export function resolveOrbitalStrikeWithRoll(
       [targetEnviron.id]: updatedEnviron,
     },
     operatives: nextOperatives,
+    ...(nextPossessions !== undefined ? { possessions: nextPossessions } : {}),
     ...(counterfireEliminated
       ? {
           pendingQuestioningResolution: syncPendingQuestioningResolution(

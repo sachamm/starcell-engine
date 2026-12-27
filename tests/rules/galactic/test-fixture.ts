@@ -432,6 +432,11 @@ export function createGalacticTestState(options?: {
     },
     units: {},
     operatives,
+    possessions: {
+      pos_01: { id: "pos_01", zone: "deck", ownerOperativeId: null },
+      pos_02: { id: "pos_02", zone: "deck", ownerOperativeId: null },
+      pos_03: { id: "pos_03", zone: "deck", ownerOperativeId: null },
+    },
     startingOperativeCountByRole: {
       hegemony: Object.values(operatives).filter(
         (op) => op.role === "hegemony" && op.lane !== "eliminated" && op.lane !== "reserve",

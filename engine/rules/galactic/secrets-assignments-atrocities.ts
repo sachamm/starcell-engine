@@ -18,12 +18,13 @@ import {
   enforceGalacticCampRemovalForPlanets,
   executeGalacticEventEffects,
   executePlanetarySecretEffects,
-  findRequiredPlayerChoiceOptions,
   type GalacticEventSelectionMaps,
   getEffectiveGalacticOperativeStat,
   makeGalacticStageEventKey,
   placeGalacticWithheldUnits,
+  preflightGalacticEffects,
   recomputeGalacticPlanetsControl,
+  syncGalacticPossessionsOwnership,
   syncPendingQuestioningResolution,
 } from "./events.js";
 import { applyTier3HqDestruction, interruptHqRelocationOnHegemonyEntry } from "./hq-fixed.js";
@@ -327,6 +328,8 @@ function collectSecretContextRequirements(
           }
           break;
         case "capture_mission_group":
+        case "acquire_possession":
+        case "lose_possession":
           requiresMissionGroup = true;
           break;
         case "heal_operatives":
@@ -347,6 +350,42 @@ function collectSecretContextRequirements(
 
   visitEffects(effects);
   return { requiresEnviron, requiresActor, requiresMissionGroup };
+}
+
+/**
+ * Authoritatively authorizes archive discovery (globally when `planetId` is omitted,
+ * or for a specific target planet) so `galactic.revealSecret` may use `discoverySource: "archive"`.
+ */
+export function authorizeArchiveDiscovery(
+  state: GalacticState,
+  planetId?: PlanetId,
+): GalacticStepResult {
+  if (planetId !== undefined && !Object.hasOwn(state.planets, planetId)) {
+    throw new Error(`Unknown planet "${planetId}" for archive discovery authorization.`);
+  }
+  const nextState: GalacticState =
+    planetId === undefined
+      ? {
+          ...state,
+          archiveDiscoveryAuthorized: true,
+        }
+      : {
+          ...state,
+          authorizedArchiveDiscoveryPlanetIds: Array.from(
+            new Set<PlanetId>([...(state.authorizedArchiveDiscoveryPlanetIds ?? []), planetId]),
+          ).sort(compareOrdinal),
+        };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.archive_discovery_authorized",
+    actorRole: "insurgent",
+    procedureRoot: "galactic.planetary_secrets",
+    summary:
+      planetId !== undefined
+        ? `Authorized archive secret discovery on planet "${planetId}".`
+        : "Authorized archive secret discovery.",
+    detail: { planetId: planetId ?? null },
+  });
+  return { state: withBeat, beats: [beat] };
 }
 
 /**
@@ -462,6 +501,24 @@ export function validateRevealSecret(
     }
   }
   const discoverySource = action.discoverySource ?? "opposing_search";
+  if (discoverySource === "archive") {
+    const hasRevealedArchiveIntel = Object.values(state.planetarySecrets).some(
+      (s) => s.revealed && !s.permanentlyRemoved && s.secretType === "archive_intel",
+    );
+    const hasAuthorizedPlanet =
+      state.authorizedArchiveDiscoveryPlanetIds?.includes(action.planetId) ?? false;
+    if (
+      state.archiveDiscoveryAuthorized !== true &&
+      !hasAuthorizedPlanet &&
+      !hasRevealedArchiveIntel
+    ) {
+      return {
+        valid: false,
+        reason:
+          'Archive secret discovery ("archive") requires authoritative archive discovery authorization (such as a revealed archive_intel Planetary Secret).',
+      };
+    }
+  }
   const isArchiveTrapDiscovery =
     discoverySource === "archive" && placed.secretType === "trap" && placed.removableByArchive;
   const secretDef = Object.hasOwn(state.planetarySecretCatalog, placed.secretId)
@@ -495,7 +552,7 @@ export function validateRevealSecret(
         reason: `Planetary Secret "${placed.secretId}" requires a discovererOperativeId or missionGroupOperativeIds discovery context.`,
       };
     }
-    const missingChoice = findRequiredPlayerChoiceOptions(state, secretDef.effects, {
+    const preflight = preflightGalacticEffects(state, secretDef.effects, {
       planetId: action.planetId,
       actorRole: "insurgent",
       ...(ctx.environId !== undefined ? { environId: ctx.environId } : {}),
@@ -520,12 +577,15 @@ export function validateRevealSecret(
       ...(action.chosenOperativeIdGroups !== undefined
         ? { chosenOperativeIdGroups: action.chosenOperativeIdGroups }
         : {}),
+      ...(action.chosenPossessionIds !== undefined
+        ? { chosenPossessionIds: action.chosenPossessionIds }
+        : {}),
       ...(action.chosenStat !== undefined ? { chosenStat: action.chosenStat } : {}),
     });
-    if (missingChoice !== null) {
+    if (!preflight.ok) {
       return {
         valid: false,
-        reason: `Planetary Secret "${placed.secretId}": ${missingChoice.reason}`,
+        reason: `Planetary Secret "${placed.secretId}": ${preflight.reason}`,
       };
     }
   }
@@ -580,6 +640,9 @@ export function applyRevealSecret(
       ...(action.chosenOperativeIdGroups !== undefined
         ? { chosenOperativeIdGroups: action.chosenOperativeIdGroups }
         : {}),
+      ...(action.chosenPossessionIds !== undefined
+        ? { chosenPossessionIds: action.chosenPossessionIds }
+        : {}),
       ...(action.chosenStat !== undefined ? { chosenStat: action.chosenStat } : {}),
     });
     workingState = exec.state;
@@ -597,6 +660,11 @@ export function applyRevealSecret(
   const archiveTrapTarget = isArchiveTrapDiscovery
     ? action.planetId
     : workingState.pendingArchiveTrapPlanetId;
+  const remainingAuthorizedPlanets =
+    discoverySource === "archive" &&
+    workingState.authorizedArchiveDiscoveryPlanetIds?.includes(action.planetId)
+      ? workingState.authorizedArchiveDiscoveryPlanetIds.filter((pid) => pid !== action.planetId)
+      : workingState.authorizedArchiveDiscoveryPlanetIds;
 
   const nextState: GalacticState = {
     ...workingState,
@@ -605,6 +673,10 @@ export function applyRevealSecret(
       [action.planetId]: updatedSecret,
     },
     pendingArchiveTrapPlanetId: archiveTrapTarget,
+    ...(placed.secretType === "archive_intel" ? { archiveDiscoveryAuthorized: true } : {}),
+    ...(remainingAuthorizedPlanets !== undefined
+      ? { authorizedArchiveDiscoveryPlanetIds: remainingAuthorizedPlanets }
+      : {}),
   };
 
   const { state: withBeat, beat } = appendPresentationBeat(nextState, {
@@ -911,6 +983,12 @@ export function validateRevealAssignment(
       return {
         valid: false,
         reason: `Active Galactic Event "${def.id}": ${res.pendingChoice.reason}`,
+      };
+    }
+    if (res.unsupportedEffect !== undefined) {
+      return {
+        valid: false,
+        reason: `Active Galactic Event "${def.id}": ${res.unsupportedEffect.reason}`,
       };
     }
     workingState = res.state;
@@ -1585,6 +1663,7 @@ export function applyDeclareAtrocity(
           action.planetId,
         ])
       : updatedPlanets;
+  const nextPossessions = syncGalacticPossessionsOwnership(state, cleanedOperatives);
   let nextState: GalacticState = enforceGalacticCampRemovalForPlanets(
     {
       ...state,
@@ -1592,6 +1671,7 @@ export function applyDeclareAtrocity(
       environs: updatedEnvirons,
       units: updatedUnits,
       operatives: cleanedOperatives,
+      ...(nextPossessions !== undefined ? { possessions: nextPossessions } : {}),
       pendingOrbitalStrike: nextPendingOrbitalStrike,
       pendingResourceTheft: nextPendingResourceTheft,
       pendingSpecialQuest: nextPendingSpecialQuest,

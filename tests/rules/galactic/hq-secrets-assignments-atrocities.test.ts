@@ -9,6 +9,7 @@ import {
   applySetupDeploy,
   applyTier3HqDestruction,
   areStrategicAssignmentRestrictionsActive,
+  authorizeArchiveDiscovery,
   authorizeOrbitalStrikeAttempt,
   buildGalacticPrompt,
   computeGalacticTerritorialVp,
@@ -255,7 +256,16 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       false,
     );
 
-    // Archive discovery (`discoverySource: "archive"`) DOES queue mandatory archive trap removal
+    // Archive discovery (`discoverySource: "archive"`) requires authoritative authorization first
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        discoverySource: "archive",
+      }).valid,
+      false,
+    );
+    state = authorizeArchiveDiscovery(state, "p_18").state;
     state = applyGalacticAction(state, {
       kind: "galactic.revealSecret",
       planetId: "p_18",
@@ -263,6 +273,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     }).state;
     assert.equal(state.planetarySecrets["p_18"]?.revealed, true);
     assert.equal(state.pendingArchiveTrapPlanetId, "p_18");
+    assert.equal(state.authorizedArchiveDiscoveryPlanetIds?.includes("p_18") ?? false, false);
 
     // Mandatory archive trap removal prompt has passLabel: null
     const prompt = buildGalacticPrompt(state, "p-trap");
@@ -5154,5 +5165,383 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     }).state;
     assert.equal(groupTrapApplied.operatives["op_ins_1"]?.wounds, 1);
     assert.equal(groupTrapApplied.operatives["op_ins_2"]?.wounds, 0);
+  });
+
+  it("requires authoritative archive authorization before exempting traps, executes acquire_possession/lose_possession, and rejects unsupported effects before consuming secrets", () => {
+    const base = {
+      ...createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" }),
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+      operatives: {
+        ...createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" })
+          .operatives,
+      },
+    };
+    const opOnP18 = {
+      ...base.operatives["op_ins_1"]!,
+      planetId: "p_18",
+      environId: "env_p_18",
+      lane: "mission_stack" as const,
+      wounds: 0,
+    };
+
+    // 1. Exact Codex repro (5067533052): archive trap exemption requires authoritative authorization
+    const trapSecret = {
+      id: "sec_archive_wound_trap",
+      name: "Vault Detonator",
+      secretType: "trap" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: true,
+      oneShot: true,
+      rebellionResourceExempt: true,
+      effects: [
+        {
+          kind: "wound_operative" as const,
+          target: "active_actor" as const,
+          wounds: 1,
+          chooser: "random" as const,
+        },
+      ],
+    };
+    const archiveIntelSecret = {
+      id: "sec_archive_key",
+      name: "Sector Cipher Archive",
+      secretType: "archive_intel" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [],
+    };
+    const nonRemovableTrap = {
+      ...trapSecret,
+      id: "sec_nonremovable_trap",
+      removableByArchive: false,
+    };
+    const trapBase = {
+      ...base,
+      operatives: { ...base.operatives, op_ins_1: opOnP18 },
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_archive_wound_trap: trapSecret,
+        sec_archive_key: archiveIntelSecret,
+        sec_nonremovable_trap: nonRemovableTrap,
+      },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_archive_wound_trap",
+          secretType: "trap" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: true,
+          rebellionResourceExempt: true,
+          oneShot: true,
+          consumed: false,
+        },
+        p_19: {
+          planetId: "p_19",
+          secretId: "sec_archive_key",
+          secretType: "archive_intel" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    // Without authorization, discoverySource: "archive" is rejected without consuming trap or wounding
+    assert.equal(
+      validateGalacticAction(trapBase, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        discovererOperativeId: "op_ins_1",
+        discoverySource: "archive",
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      applyGalacticAction(trapBase, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        discovererOperativeId: "op_ins_1",
+        discoverySource: "archive",
+      }),
+    );
+    assert.equal(trapBase.operatives["op_ins_1"]?.wounds, 0);
+    assert.equal(trapBase.planetarySecrets["p_18"]?.consumed, false);
+
+    // Ordinary opposing_search applies the trap wound
+    const normalTrap = applyGalacticAction(trapBase, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+      discoverySource: "opposing_search",
+    }).state;
+    assert.equal(normalTrap.operatives["op_ins_1"]?.wounds, 1);
+
+    // Authorizing via revealed archive_intel permits archive discovery to bypass trap & queue removal
+    const afterArchiveIntel = applyGalacticAction(trapBase, {
+      kind: "galactic.revealSecret",
+      planetId: "p_19",
+    }).state;
+    assert.equal(afterArchiveIntel.archiveDiscoveryAuthorized, true);
+    const viaArchiveIntel = applyGalacticAction(afterArchiveIntel, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+      discoverySource: "archive",
+    }).state;
+    assert.equal(viaArchiveIntel.operatives["op_ins_1"]?.wounds, 0);
+    assert.equal(viaArchiveIntel.pendingArchiveTrapPlanetId, "p_18");
+
+    // Per-planet authorizeArchiveDiscovery authorizes p_18 and is consumed on archive discovery
+    const viaAuthorizedPlanet = applyGalacticAction(authorizeArchiveDiscovery(trapBase, "p_18").state, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+      discoverySource: "archive",
+    }).state;
+    assert.equal(viaAuthorizedPlanet.operatives["op_ins_1"]?.wounds, 0);
+    assert.equal(viaAuthorizedPlanet.pendingArchiveTrapPlanetId, "p_18");
+    assert.equal(viaAuthorizedPlanet.authorizedArchiveDiscoveryPlanetIds?.includes("p_18") ?? false, false);
+
+    // A trap with removableByArchive: false still applies its wound even when archive discovery is authorized
+    const nonRemovableState = {
+      ...authorizeArchiveDiscovery(trapBase, "p_18").state,
+      planetarySecrets: {
+        ...trapBase.planetarySecrets,
+        p_18: {
+          ...trapBase.planetarySecrets["p_18"]!,
+          secretId: "sec_nonremovable_trap",
+          removableByArchive: false,
+        },
+      },
+    };
+    const nonRemovableAfter = applyGalacticAction(nonRemovableState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+      discoverySource: "archive",
+    }).state;
+    assert.equal(nonRemovableAfter.operatives["op_ins_1"]?.wounds, 1);
+    assert.equal(nonRemovableAfter.pendingArchiveTrapPlanetId, null);
+
+    // 2. Exact Codex repro (5067533055): acquire_possession, lose_possession, ownership sync & unsupported effect rejection
+    const acquireSecret = {
+      id: "sec_cache_acquire",
+      name: "Smuggler Armory",
+      secretType: "cache" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "acquire_possession" as const, count: 1 }],
+    };
+    const acquireCondSecret = {
+      ...acquireSecret,
+      id: "sec_cond_deck",
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: { kind: "possession_deck_nonempty" as const },
+          then: [{ kind: "acquire_possession" as const, count: 1 }],
+        },
+      ],
+    };
+    const loseSecret = {
+      ...acquireSecret,
+      id: "sec_lose_pos",
+      effects: [
+        {
+          kind: "lose_possession" as const,
+          target: "mission_group" as const,
+          count: 1,
+          chooser: "phasing" as const,
+          disposal: "return_to_deck" as const,
+        },
+      ],
+    };
+    const unsupportedSecret = {
+      ...acquireSecret,
+      id: "sec_unsupported_search",
+      effects: [
+        {
+          kind: "trigger_search" as const,
+          onlyUnsearchedGroup: false,
+          allowTwoSearches: false,
+        },
+      ],
+    };
+    const posBase = {
+      ...base,
+      operatives: { ...base.operatives, op_ins_1: opOnP18 },
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_cache_acquire: acquireSecret,
+        sec_cond_deck: acquireCondSecret,
+        sec_lose_pos: loseSecret,
+        sec_unsupported_search: unsupportedSecret,
+      },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_cache_acquire",
+          secretType: "cache" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    // With initialized possessions deck: grants 1 possession to op_ins_1, consumes secret, 0 inert modifiers
+    const acquired = applyGalacticAction(posBase, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+    }).state;
+    const ownedAfterAcquire = Object.values(acquired.possessions!).filter((p) => p.zone === "owned");
+    const deckAfterAcquire = Object.values(acquired.possessions!).filter((p) => p.zone === "deck");
+    assert.equal(ownedAfterAcquire.length, 1);
+    assert.equal(ownedAfterAcquire[0]?.ownerOperativeId, "op_ins_1");
+    assert.equal(deckAfterAcquire.length, 2);
+    assert.equal(acquired.planetarySecrets["p_18"]?.consumed, true);
+    assert.equal(acquired.galacticEvents.activeEventModifiers?.length ?? 0, 0);
+
+    // Without initialized possessions inventory: rejected before consuming the secret
+    const { possessions: _omitPossessions, ...noInventoryState } = posBase;
+    assert.equal(
+      validateGalacticAction(noInventoryState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        discovererOperativeId: "op_ins_1",
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      applyGalacticAction(noInventoryState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        discovererOperativeId: "op_ins_1",
+      }),
+    );
+    assert.equal(noInventoryState.planetarySecrets["p_18"]?.revealed, false);
+    assert.equal(noInventoryState.planetarySecrets["p_18"]?.consumed, false);
+
+    // possession_deck_nonempty reflects actual deck contents (true with deck items, false when empty)
+    const condNonEmptyState = {
+      ...posBase,
+      planetarySecrets: {
+        p_18: { ...posBase.planetarySecrets["p_18"]!, secretId: "sec_cond_deck" },
+      },
+    };
+    const afterCondNonEmpty = applyGalacticAction(condNonEmptyState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(
+      Object.values(afterCondNonEmpty.possessions!).filter((p) => p.zone === "owned").length,
+      1,
+    );
+    const emptyDeckState = {
+      ...condNonEmptyState,
+      possessions: {
+        pos_01: { id: "pos_01", zone: "removed" as const, ownerOperativeId: null },
+      },
+    };
+    const afterCondEmpty = applyGalacticAction(emptyDeckState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(
+      Object.values(afterCondEmpty.possessions!).filter((p) => p.zone === "owned").length,
+      0,
+    );
+
+    // lose_possession returns owned possession to deck
+    const acquiredId = ownedAfterAcquire[0]!.id;
+    const loseState = {
+      ...acquired,
+      planetarySecrets: {
+        p_18: {
+          ...posBase.planetarySecrets["p_18"]!,
+          secretId: "sec_lose_pos",
+          revealed: false,
+          consumed: false,
+        },
+      },
+    };
+    const afterLose = applyGalacticAction(loseState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+      chosenPossessionIds: [acquiredId],
+    }).state;
+    assert.equal(afterLose.possessions![acquiredId]?.zone, "deck");
+    assert.equal(afterLose.possessions![acquiredId]?.ownerOperativeId, null);
+
+    // Eliminating an operative returns its owned possessions back to the deck
+    const killSecret = {
+      ...acquireSecret,
+      id: "sec_kill_owner",
+      effects: [
+        {
+          kind: "kill_operatives" as const,
+          scope: "mission_group" as const,
+          count: 1,
+          chooser: "random" as const,
+        },
+      ],
+    };
+    const afterKill = executePlanetarySecretEffects(acquired, killSecret, {
+      planetId: "p_18",
+      actorRole: "insurgent",
+      actorOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(afterKill.operatives["op_ins_1"]?.lane, "eliminated");
+    assert.equal(afterKill.possessions![acquiredId]?.zone, "deck");
+    assert.equal(afterKill.possessions![acquiredId]?.ownerOperativeId, null);
+
+    // Unsupported effect kind is rejected BEFORE consuming the secret and stores 0 inert modifiers
+    const unsupportedState = {
+      ...posBase,
+      planetarySecrets: {
+        p_18: {
+          ...posBase.planetarySecrets["p_18"]!,
+          secretId: "sec_unsupported_search",
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(unsupportedState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        discovererOperativeId: "op_ins_1",
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      executePlanetarySecretEffects(unsupportedState, unsupportedSecret, {
+        planetId: "p_18",
+        actorRole: "insurgent",
+        actorOperativeId: "op_ins_1",
+      }),
+    );
+    assert.equal(unsupportedState.planetarySecrets["p_18"]?.revealed, false);
+    assert.equal(unsupportedState.planetarySecrets["p_18"]?.consumed, false);
+    assert.equal(unsupportedState.galacticEvents.activeEventModifiers?.length ?? 0, 0);
   });
 });

@@ -25,12 +25,12 @@ import { clampLoyalty, resolveLevel2PdbUpkeepCost } from "../queries/galactic-qu
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/planet-control.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import type {
-  ActiveGalacticEventModifier,
   GalacticActiveStatModifier,
   GalacticEnvironState,
   GalacticMissionPhaseFlags,
   GalacticOperativeState,
   GalacticPlanetState,
+  GalacticPossessionState,
   GalacticStage,
   GalacticState,
   GalacticStepResult,
@@ -47,12 +47,19 @@ export interface RequiredPlayerChoice {
     | "wound_operative"
     | "kill_operatives"
     | "free_prisoners"
-    | "modify_stat";
+    | "modify_stat"
+    | "acquire_possession"
+    | "lose_possession";
   readonly chooser: "phasing" | "non_phasing" | "owner";
   readonly chooserRole: Role;
   readonly choiceIndex: number;
   readonly requiredCount: number;
   readonly feasibleOptionIds: readonly string[];
+  readonly reason: string;
+}
+
+export interface UnsupportedGalacticEffect {
+  readonly kind: Effect["kind"];
   readonly reason: string;
 }
 
@@ -113,6 +120,7 @@ export interface GalacticEffectExecutionResult {
   readonly appliedEffectKinds: readonly Effect["kind"][];
   readonly eliminatedUnits?: readonly EliminatedUnitDisclosure[];
   readonly pendingChoice?: RequiredPlayerChoice;
+  readonly unsupportedEffect?: UnsupportedGalacticEffect;
 }
 
 export interface EffectExecutionScope {
@@ -129,6 +137,7 @@ export interface EffectExecutionScope {
   readonly chosenUnitIdGroups?: readonly (readonly UnitId[])[];
   readonly chosenOperativeIds?: readonly OperativeId[];
   readonly chosenOperativeIdGroups?: readonly (readonly OperativeId[])[];
+  readonly chosenPossessionIds?: readonly EntityId[];
   readonly chosenStat?: StatKey;
   readonly deferPlayerChoices?: boolean;
   readonly actorKind?: "operative_group" | "camp";
@@ -533,11 +542,13 @@ export function expireGalacticOperativeStatModifiers(
     return { ...state, operatives: updatedOperatives };
   }
   const cleanedOps = clearDanglingQuestioningReferences(updatedOperatives);
+  const nextPossessions = syncGalacticPossessionsOwnership(state, cleanedOps);
   const isEliminated = (oid: OperativeId): boolean =>
     !Object.hasOwn(cleanedOps, oid) || cleanedOps[oid]!.lane === "eliminated";
   return {
     ...state,
     operatives: cleanedOps,
+    ...(nextPossessions !== undefined ? { possessions: nextPossessions } : {}),
     pendingQuestioningResolution: syncPendingQuestioningResolution(state, cleanedOps),
     pendingOrbitalStrike:
       state.pendingOrbitalStrike !== null && isEliminated(state.pendingOrbitalStrike.operativeId)
@@ -552,6 +563,35 @@ export function expireGalacticOperativeStatModifiers(
         ? null
         : state.pendingSpecialQuest,
   };
+}
+
+export function syncGalacticPossessionsOwnership(
+  state: Pick<GalacticState, "possessions">,
+  operatives: Readonly<Record<OperativeId, GalacticOperativeState>>,
+): Readonly<Record<EntityId, GalacticPossessionState>> | undefined {
+  if (state.possessions === undefined) {
+    return undefined;
+  }
+  let changed = false;
+  const nextPossessions: Record<EntityId, GalacticPossessionState> = {};
+  for (const [id, pos] of Object.entries(state.possessions)) {
+    if (pos.zone === "owned" && pos.ownerOperativeId !== null) {
+      const owner = Object.hasOwn(operatives, pos.ownerOperativeId)
+        ? operatives[pos.ownerOperativeId]
+        : undefined;
+      if (owner === undefined || owner.lane === "eliminated" || owner.lane === "prisoner") {
+        changed = true;
+        nextPossessions[id] = {
+          ...pos,
+          zone: "deck",
+          ownerOperativeId: null,
+        };
+        continue;
+      }
+    }
+    nextPossessions[id] = pos;
+  }
+  return changed ? nextPossessions : state.possessions;
 }
 
 function getScopedEnvirons(
@@ -1186,6 +1226,9 @@ function evaluateGalacticCondition(
       return activeCount <= startingCount;
     }
     case "possession_deck_nonempty":
+      if (state.possessions !== undefined) {
+        return Object.values(state.possessions).some((p) => p.zone === "deck");
+      }
       return scope?.possessionDeckNonempty === true;
     case "co_assigned_mission_can_reach_loyalty": {
       let maxCombinedShift = 0;
@@ -1287,26 +1330,83 @@ function inferUnitCategory(tpl: GalacticUnitTemplate): GalacticUnitTemplate["cat
   return tpl.mobile ? "patrol" : "militia";
 }
 
-function appendEventModifier(
-  state: GalacticState,
-  eventId: EntityId,
-  targetPhase: string,
-  effect: Effect,
-): GalacticState {
-  const existing = state.galacticEvents.activeEventModifiers ?? [];
-  const nextModifier: ActiveGalacticEventModifier = Object.freeze({
-    eventId,
-    targetPhase,
-    effect,
-    appliedOnTurn: state.turn,
-  });
-  return {
-    ...state,
-    galacticEvents: {
-      ...state.galacticEvents,
-      activeEventModifiers: [...existing, nextModifier],
-    },
+const SUPPORTED_GALACTIC_EFFECT_KINDS = new Set<Effect["kind"]>([
+  "conditional",
+  "choose_one",
+  "roll_table",
+  "shift_loyalty",
+  "set_loyalty",
+  "start_rebellion",
+  "stop_rebellion",
+  "set_pdb_status",
+  "modify_pdb_level",
+  "establish_camp",
+  "record_popular_surge",
+  "set_mission_phase_flag",
+  "set_intel_objective",
+  "recruit_operative",
+  "capture_mission_group",
+  "subvert_enemy_units",
+  "eliminate_enemy_units",
+  "reveal_enemy_military",
+  "free_prisoners",
+  "heal_operatives",
+  "wound_operative",
+  "kill_operatives",
+  "detect_operatives",
+  "disable_enemy_operative",
+  "modify_stat",
+  "abort_mission",
+  "negate_mission",
+  "acquire_possession",
+  "lose_possession",
+]);
+
+function findUnsupportedEffectInRollTables(
+  effects: readonly Effect[],
+  hasPossessionsInventory: boolean,
+): UnsupportedGalacticEffect | null {
+  const visit = (list: readonly Effect[], insideRollTable: boolean): UnsupportedGalacticEffect | null => {
+    for (const effect of list) {
+      if (insideRollTable) {
+        if (!SUPPORTED_GALACTIC_EFFECT_KINDS.has(effect.kind)) {
+          return {
+            kind: effect.kind,
+            reason: `Effect "${effect.kind}" inside roll_table is not supported by the Galactic effect interpreter.`,
+          };
+        }
+        if (
+          (effect.kind === "acquire_possession" || effect.kind === "lose_possession") &&
+          !hasPossessionsInventory
+        ) {
+          return {
+            kind: effect.kind,
+            reason: `Effect "${effect.kind}" requires an initialized possessions inventory on GalacticState.`,
+          };
+        }
+      }
+      if (effect.kind === "conditional") {
+        const resThen = visit(effect.then, insideRollTable);
+        if (resThen !== null) return resThen;
+        if (effect.else !== undefined) {
+          const resElse = visit(effect.else, insideRollTable);
+          if (resElse !== null) return resElse;
+        }
+      } else if (effect.kind === "choose_one") {
+        for (const opt of effect.options) {
+          const resOpt = visit(opt.effects, insideRollTable);
+          if (resOpt !== null) return resOpt;
+        }
+      } else if (effect.kind === "roll_table") {
+        for (const row of effect.rows) {
+          const resRow = visit(row.effects, true);
+          if (resRow !== null) return resRow;
+        }
+      }
+    }
+    return null;
   };
+  return visit(effects, false);
 }
 
 interface EffectSelectionCursors {
@@ -1318,6 +1418,11 @@ interface EffectSelectionCursors {
   unmatchedForcedOperativeGroup: RequiredPlayerChoice | null;
 }
 
+type InternalEffectStepResult =
+  | { readonly ok: true; readonly state: GalacticState }
+  | { readonly ok: false; readonly missingChoice: RequiredPlayerChoice }
+  | { readonly ok: false; readonly unsupportedEffect: UnsupportedGalacticEffect };
+
 type InternalEffectListResult =
   | {
       readonly ok: true;
@@ -1328,6 +1433,10 @@ type InternalEffectListResult =
   | {
       readonly ok: false;
       readonly missingChoice: RequiredPlayerChoice;
+    }
+  | {
+      readonly ok: false;
+      readonly unsupportedEffect: UnsupportedGalacticEffect;
     };
 
 function resolveChoiceSelections(scope?: EffectExecutionScope): readonly string[] {
@@ -1587,7 +1696,7 @@ function applySingleGalacticEffect(
   eliminatedUnits: EliminatedUnitDisclosure[],
   scope: EffectExecutionScope | undefined,
   cursors: EffectSelectionCursors,
-): { readonly ok: true; readonly state: GalacticState } | { readonly ok: false; readonly missingChoice: RequiredPlayerChoice } {
+): InternalEffectStepResult {
   appliedKinds.push(effect.kind);
   const actorRole = scope?.actorRole ?? state.activeRole;
   const scopedPlanetId = resolveEffectivePlanetId(state, scope);
@@ -2286,11 +2395,13 @@ function applySingleGalacticEffect(
         return { ok: true, state };
       }
       const cleanedOps = clearDanglingQuestioningReferences(updatedOps);
+      const nextPossessions = syncGalacticPossessionsOwnership(state, cleanedOps);
       return {
         ok: true,
         state: {
           ...state,
           operatives: cleanedOps,
+          ...(nextPossessions !== undefined ? { possessions: nextPossessions } : {}),
           pendingQuestioningResolution: syncPendingQuestioningResolution(state, cleanedOps),
         },
       };
@@ -2872,12 +2983,14 @@ function applySingleGalacticEffect(
         environId: eliminated ? null : op.environId,
       };
       const cleanedOps = clearDanglingQuestioningReferences(updatedOps);
+      const nextPossessions = syncGalacticPossessionsOwnership(state, cleanedOps);
       return {
         ok: true,
         state: {
           ...state,
           rng: nextRng,
           operatives: cleanedOps,
+          ...(nextPossessions !== undefined ? { possessions: nextPossessions } : {}),
           pendingQuestioningResolution: syncPendingQuestioningResolution(state, cleanedOps),
         },
       };
@@ -3049,12 +3162,14 @@ function applySingleGalacticEffect(
         };
       }
       const cleanedOps = clearDanglingQuestioningReferences(updatedOps);
+      const nextPossessions = syncGalacticPossessionsOwnership(state, cleanedOps);
       return {
         ok: true,
         state: {
           ...state,
           rng: nextRng,
           operatives: cleanedOps,
+          ...(nextPossessions !== undefined ? { possessions: nextPossessions } : {}),
           pendingQuestioningResolution: syncPendingQuestioningResolution(state, cleanedOps),
         },
       };
@@ -3312,6 +3427,7 @@ function applySingleGalacticEffect(
         return { ok: true, state: { ...state, operatives: updatedOps } };
       }
       const cleanedOps = clearDanglingQuestioningReferences(updatedOps);
+      const nextPossessions = syncGalacticPossessionsOwnership(state, cleanedOps);
       const isEliminated = (oid: OperativeId): boolean =>
         !Object.hasOwn(cleanedOps, oid) || cleanedOps[oid]!.lane === "eliminated";
       return {
@@ -3319,6 +3435,7 @@ function applySingleGalacticEffect(
         state: {
           ...state,
           operatives: cleanedOps,
+          ...(nextPossessions !== undefined ? { possessions: nextPossessions } : {}),
           pendingQuestioningResolution: syncPendingQuestioningResolution(state, cleanedOps),
           pendingOrbitalStrike:
             state.pendingOrbitalStrike !== null &&
@@ -3403,8 +3520,260 @@ function applySingleGalacticEffect(
       };
     }
 
+    case "acquire_possession": {
+      if (state.possessions === undefined) {
+        return {
+          ok: false,
+          unsupportedEffect: {
+            kind: "acquire_possession",
+            reason:
+              'Effect "acquire_possession" requires an initialized possessions inventory on GalacticState.',
+          },
+        };
+      }
+      const drawCount = Math.max(0, Math.floor(effect.count));
+      if (drawCount === 0) {
+        return { ok: true, state };
+      }
+      const deckItems = Object.values(state.possessions)
+        .filter((p) => p.zone === "deck")
+        .sort((a, b) => compareOrdinal(a.id, b.id));
+      if (deckItems.length === 0) {
+        return { ok: true, state };
+      }
+
+      const eligibleRecipients =
+        scope?.missionGroupOperativeIds !== undefined && scope.missionGroupOperativeIds.length > 0
+          ? [...new Set(scope.missionGroupOperativeIds)]
+              .filter((oid) => {
+                const op = Object.hasOwn(state.operatives, oid) ? state.operatives[oid] : undefined;
+                return op !== undefined && op.role === actorRole && isOperativeActiveDeployed(op);
+              })
+              .sort(compareOrdinal)
+          : scope?.actorOperativeId !== undefined
+            ? (() => {
+                const op = Object.hasOwn(state.operatives, scope.actorOperativeId)
+                  ? state.operatives[scope.actorOperativeId]
+                  : undefined;
+                return op !== undefined && op.role === actorRole && isOperativeActiveDeployed(op)
+                  ? [op.id]
+                  : [];
+              })()
+            : Object.keys(state.operatives)
+                .filter((oid) => {
+                  const op = state.operatives[oid]!;
+                  return (
+                    op.role === actorRole &&
+                    isOperativeActiveDeployed(op) &&
+                    matchesLocationScope(op, scope)
+                  );
+                })
+                .sort(compareOrdinal);
+      if (eligibleRecipients.length === 0) {
+        return { ok: true, state };
+      }
+
+      const eligibleSet = new Set(eligibleRecipients);
+      const operativeGroups = resolveOperativeGroupSelections(scope);
+      const currentIdx = cursors.operativeGroupIndex;
+      const currentSelection = operativeGroups[currentIdx];
+      let recipientId: OperativeId;
+      if (eligibleRecipients.length === 1) {
+        if (currentSelection !== undefined) {
+          if (isExactIdGroupMatch(currentSelection, eligibleSet)) {
+            cursors.operativeGroupIndex += 1;
+          } else if (cursors.unmatchedForcedOperativeGroup === null) {
+            cursors.unmatchedForcedOperativeGroup = {
+              kind: "acquire_possession",
+              chooser: "phasing",
+              chooserRole: actorRole,
+              choiceIndex: currentIdx,
+              requiredCount: 1,
+              feasibleOptionIds: eligibleRecipients,
+              reason: `acquire_possession #${currentIdx} for event "${eventId}" must select: ${eligibleRecipients.join(", ")}.`,
+            };
+          }
+        }
+        recipientId = eligibleRecipients[0]!;
+      } else if (
+        scope?.actorOperativeId !== undefined &&
+        eligibleSet.has(scope.actorOperativeId) &&
+        currentSelection === undefined
+      ) {
+        recipientId = scope.actorOperativeId;
+      } else {
+        if (
+          currentSelection === undefined ||
+          currentSelection.length !== 1 ||
+          !eligibleSet.has(currentSelection[0]!)
+        ) {
+          return {
+            ok: false,
+            missingChoice: {
+              kind: "acquire_possession",
+              chooser: "phasing",
+              chooserRole: actorRole,
+              choiceIndex: currentIdx,
+              requiredCount: 1,
+              feasibleOptionIds: eligibleRecipients,
+              reason: `acquire_possession #${currentIdx} for event "${eventId}" requires 1 explicit chosenOperativeIds among: ${eligibleRecipients.join(", ")}.`,
+            },
+          };
+        }
+        cursors.operativeGroupIndex += 1;
+        recipientId = currentSelection[0]!;
+      }
+
+      let nextRng = state.rng;
+      const pool = [...deckItems];
+      const nextPossessions: Record<EntityId, GalacticPossessionState> = { ...state.possessions };
+      const picks = Math.min(drawCount, pool.length);
+      for (let i = 0; i < picks; i += 1) {
+        const draw = nextInt(nextRng, 0, pool.length - 1, "deck");
+        nextRng = draw.next;
+        const [picked] = pool.splice(draw.value, 1);
+        if (picked === undefined) {
+          break;
+        }
+        nextPossessions[picked.id] = {
+          ...picked,
+          zone: "owned",
+          ownerOperativeId: recipientId,
+        };
+      }
+      return {
+        ok: true,
+        state: {
+          ...state,
+          rng: nextRng,
+          possessions: nextPossessions,
+        },
+      };
+    }
+
+    case "lose_possession": {
+      if (state.possessions === undefined) {
+        return {
+          ok: false,
+          unsupportedEffect: {
+            kind: "lose_possession",
+            reason:
+              'Effect "lose_possession" requires an initialized possessions inventory on GalacticState.',
+          },
+        };
+      }
+      const groupIds =
+        scope?.missionGroupOperativeIds !== undefined && scope.missionGroupOperativeIds.length > 0
+          ? [...new Set(scope.missionGroupOperativeIds)]
+          : scope?.actorOperativeId !== undefined
+            ? [scope.actorOperativeId]
+            : Object.keys(state.operatives).filter((oid) => {
+                const op = state.operatives[oid]!;
+                return (
+                  op.role === actorRole &&
+                  isOperativeActiveDeployed(op) &&
+                  matchesLocationScope(op, scope)
+                );
+              });
+      const groupSet = new Set(groupIds);
+      const ownedIds = Object.values(state.possessions)
+        .filter(
+          (p) =>
+            p.zone === "owned" && p.ownerOperativeId !== null && groupSet.has(p.ownerOperativeId),
+        )
+        .map((p) => p.id)
+        .sort(compareOrdinal);
+      const requiredCount = Math.min(Math.max(0, Math.floor(effect.count)), ownedIds.length);
+      if (requiredCount === 0) {
+        return { ok: true, state };
+      }
+
+      let nextRng = state.rng;
+      let chosenIds: readonly EntityId[];
+      if (effect.chooser === "random") {
+        const pool = [...ownedIds];
+        const picked: EntityId[] = [];
+        while (picked.length < requiredCount && pool.length > 0) {
+          const draw = nextInt(nextRng, 0, pool.length - 1, "deck");
+          nextRng = draw.next;
+          const [id] = pool.splice(draw.value, 1);
+          picked.push(id!);
+        }
+        chosenIds = picked;
+      } else {
+        const ownedSet = new Set(ownedIds);
+        const explicitSelection = scope?.chosenPossessionIds;
+        if (ownedIds.length <= requiredCount) {
+          if (
+            explicitSelection !== undefined &&
+            !isExactIdGroupMatch(explicitSelection, ownedSet)
+          ) {
+            return {
+              ok: false,
+              missingChoice: {
+                kind: "lose_possession",
+                chooser: effect.chooser,
+                chooserRole: resolveChooserRole(effect.chooser, actorRole),
+                choiceIndex: 0,
+                requiredCount,
+                feasibleOptionIds: ownedIds,
+                reason: `lose_possession (${effect.chooser}) for event "${eventId}" must select: ${ownedIds.join(", ")}.`,
+              },
+            };
+          }
+          chosenIds = ownedIds;
+        } else {
+          if (
+            explicitSelection === undefined ||
+            explicitSelection.length !== requiredCount ||
+            new Set(explicitSelection).size !== requiredCount ||
+            !explicitSelection.every((pid) => ownedSet.has(pid))
+          ) {
+            return {
+              ok: false,
+              missingChoice: {
+                kind: "lose_possession",
+                chooser: effect.chooser,
+                chooserRole: resolveChooserRole(effect.chooser, actorRole),
+                choiceIndex: 0,
+                requiredCount,
+                feasibleOptionIds: ownedIds,
+                reason: `lose_possession (${effect.chooser}) for event "${eventId}" requires ${requiredCount} explicit chosenPossessionIds among: ${ownedIds.join(", ")}.`,
+              },
+            };
+          }
+          chosenIds = [...explicitSelection];
+        }
+      }
+
+      const nextZone = effect.disposal === "return_to_deck" ? "deck" : "removed";
+      const nextPossessions: Record<EntityId, GalacticPossessionState> = { ...state.possessions };
+      for (const pid of chosenIds) {
+        const pos = nextPossessions[pid]!;
+        nextPossessions[pid] = {
+          ...pos,
+          zone: nextZone,
+          ownerOperativeId: null,
+        };
+      }
+      return {
+        ok: true,
+        state: {
+          ...state,
+          rng: nextRng,
+          possessions: nextPossessions,
+        },
+      };
+    }
+
     default:
-      return { ok: true, state: appendEventModifier(state, eventId, targetPhase, effect) };
+      return {
+        ok: false,
+        unsupportedEffect: {
+          kind: effect.kind,
+          reason: `Effect "${effect.kind}" in event "${eventId}" is not supported by the Galactic effect interpreter.`,
+        },
+      };
   }
 }
 
@@ -3417,7 +3786,7 @@ function applyGalacticEffectList(
   eliminatedUnits: EliminatedUnitDisclosure[],
   scope: EffectExecutionScope | undefined,
   cursors: EffectSelectionCursors,
-): { readonly ok: true; readonly state: GalacticState } | { readonly ok: false; readonly missingChoice: RequiredPlayerChoice } {
+): InternalEffectStepResult {
   let current = state;
   for (const effect of effects) {
     const step = applySingleGalacticEffect(
@@ -3509,6 +3878,21 @@ export function executeGalacticEventEffects(
   if (def.effects.length === 0) {
     return { state, appliedEffectKinds: [], eliminatedUnits: [] };
   }
+  const unsupportedRoll = findUnsupportedEffectInRollTables(
+    def.effects,
+    state.possessions !== undefined,
+  );
+  if (unsupportedRoll !== null) {
+    if (scope?.deferPlayerChoices === true) {
+      return {
+        state,
+        appliedEffectKinds: [],
+        eliminatedUnits: [],
+        unsupportedEffect: unsupportedRoll,
+      };
+    }
+    throw new Error(unsupportedRoll.reason);
+  }
   const res = runGalacticEffectList(state, def.effects, def.id, def.targetPhase, scope);
   if (!res.ok) {
     if (scope?.deferPlayerChoices === true) {
@@ -3516,16 +3900,62 @@ export function executeGalacticEventEffects(
         state,
         appliedEffectKinds: [],
         eliminatedUnits: [],
-        pendingChoice: res.missingChoice,
+        ...("missingChoice" in res
+          ? { pendingChoice: res.missingChoice }
+          : { unsupportedEffect: res.unsupportedEffect }),
       };
     }
-    throw new Error(res.missingChoice.reason);
+    throw new Error("missingChoice" in res ? res.missingChoice.reason : res.unsupportedEffect.reason);
   }
   return {
     state: res.state,
     appliedEffectKinds: res.appliedEffectKinds,
     eliminatedUnits: res.eliminatedUnits,
   };
+}
+
+/**
+ * Preflights an effect list for unsupported effects (including unrolled roll_table branches)
+ * and missing explicit player selections.
+ */
+export function preflightGalacticEffects(
+  state: GalacticState,
+  effects: readonly Effect[],
+  scope?: EffectExecutionScope,
+):
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly missingChoice?: RequiredPlayerChoice;
+      readonly unsupportedEffect?: UnsupportedGalacticEffect;
+    } {
+  if (effects.length === 0) {
+    return { ok: true };
+  }
+  const unsupportedRoll = findUnsupportedEffectInRollTables(
+    effects,
+    state.possessions !== undefined,
+  );
+  if (unsupportedRoll !== null) {
+    return {
+      ok: false,
+      reason: unsupportedRoll.reason,
+      unsupportedEffect: unsupportedRoll,
+    };
+  }
+  const res = runGalacticEffectList(state, effects, "<preflight>", "<preflight>", scope);
+  if (!res.ok) {
+    if ("missingChoice" in res) {
+      return { ok: false, reason: res.missingChoice.reason, missingChoice: res.missingChoice };
+    }
+    return {
+      ok: false,
+      reason: res.unsupportedEffect.reason,
+      unsupportedEffect: res.unsupportedEffect,
+    };
+  }
+  return { ok: true };
 }
 
 /**
@@ -3541,7 +3971,7 @@ export function findRequiredPlayerChoiceOptions(
     return null;
   }
   const res = runGalacticEffectList(state, effects, "<preflight>", "<preflight>", scope);
-  return res.ok ? null : res.missingChoice;
+  return !res.ok && "missingChoice" in res ? res.missingChoice : null;
 }
 
 /**
@@ -3563,12 +3993,28 @@ export function executePlanetarySecretEffects(
     readonly chosenUnitIdGroups?: readonly (readonly UnitId[])[];
     readonly chosenOperativeIds?: readonly OperativeId[];
     readonly chosenOperativeIdGroups?: readonly (readonly OperativeId[])[];
+    readonly chosenPossessionIds?: readonly EntityId[];
     readonly chosenStat?: StatKey;
     readonly deferPlayerChoices?: boolean;
   },
 ): GalacticEffectExecutionResult {
   if (def.effects.length === 0) {
     return { state, appliedEffectKinds: [], eliminatedUnits: [] };
+  }
+  const unsupportedRoll = findUnsupportedEffectInRollTables(
+    def.effects,
+    state.possessions !== undefined,
+  );
+  if (unsupportedRoll !== null) {
+    if (context.deferPlayerChoices === true) {
+      return {
+        state,
+        appliedEffectKinds: [],
+        eliminatedUnits: [],
+        unsupportedEffect: unsupportedRoll,
+      };
+    }
+    throw new Error(unsupportedRoll.reason);
   }
   const scope: EffectExecutionScope = {
     planetId: context.planetId,
@@ -3595,6 +4041,9 @@ export function executePlanetarySecretEffects(
     ...(context.chosenOperativeIdGroups !== undefined
       ? { chosenOperativeIdGroups: context.chosenOperativeIdGroups }
       : {}),
+    ...(context.chosenPossessionIds !== undefined
+      ? { chosenPossessionIds: context.chosenPossessionIds }
+      : {}),
     ...(context.chosenStat !== undefined ? { chosenStat: context.chosenStat } : {}),
     ...(context.deferPlayerChoices !== undefined
       ? { deferPlayerChoices: context.deferPlayerChoices }
@@ -3607,10 +4056,12 @@ export function executePlanetarySecretEffects(
         state,
         appliedEffectKinds: [],
         eliminatedUnits: [],
-        pendingChoice: res.missingChoice,
+        ...("missingChoice" in res
+          ? { pendingChoice: res.missingChoice }
+          : { unsupportedEffect: res.unsupportedEffect }),
       };
     }
-    throw new Error(res.missingChoice.reason);
+    throw new Error("missingChoice" in res ? res.missingChoice.reason : res.unsupportedEffect.reason);
   }
   return {
     state: res.state,
