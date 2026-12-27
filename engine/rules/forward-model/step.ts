@@ -15,7 +15,7 @@
 
 import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
-import type { EnvironId, LoyaltyLevel, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
+import type { EnvironId, LoyaltyLevel, PdbLevel, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../../core/planet-control.js";
 import {
@@ -23,7 +23,11 @@ import {
   HEGEMONY_DEFAULT_RESOURCE_CAP,
   type TaxRateChoice,
 } from "../queries/galactic-queries.js";
-import { buildMilitaryCombatProfile, lookupMilitaryCrtCell } from "../tables/military-crt.js";
+import {
+  buildMilitaryCombatProfile,
+  lookupMilitaryCrtCell,
+  resolveDefenseFireRoll,
+} from "../tables/military-crt.js";
 import { lookupSearchCell, resolveSearchCheck } from "../tables/search.js";
 import { makeBernoulliNode, makeDieRollNode } from "./chance.js";
 import type {
@@ -943,6 +947,84 @@ export function step<S extends RulesState>(
         return { state, events, terminal: false, outcome: null };
       }
 
+      // Interplanetary movement: resolve opposing up Level 1–2 PDB defense fire on departure
+      // and arrival BEFORE committing the unit to the destination (5068612870).
+      let workingPlanets: RulesState["planets"] = state.planets;
+      if (srcEnv.planetId !== dstEnv.planetId) {
+        const legs: readonly { readonly leg: "departure" | "arrival"; readonly planetId: PlanetId }[] =
+          [
+            { leg: "departure", planetId: srcEnv.planetId },
+            { leg: "arrival", planetId: dstEnv.planetId },
+          ];
+        for (const { leg, planetId } of legs) {
+          const planet = workingPlanets[planetId];
+          if (
+            planet !== undefined &&
+            planet.actualController !== unit.role &&
+            planet.actualController !== "neither" &&
+            planet.pdbStatus === "up" &&
+            (planet.pdbLevel === 1 || planet.pdbLevel === 2)
+          ) {
+            const die = chance.resolve(makeDieRollNode(`pdb_fire_${leg}_${planetId}`, 6));
+            const df = resolveDefenseFireRoll(planet.pdbLevel as PdbLevel, die);
+            if (
+              df.resultingBaseLevel !== planet.pdbLevel ||
+              df.resultingBaseStatus !== planet.pdbStatus
+            ) {
+              workingPlanets = {
+                ...workingPlanets,
+                [planetId]: {
+                  ...planet,
+                  pdbLevel: df.resultingBaseLevel,
+                  pdbStatus: df.resultingBaseStatus,
+                },
+              };
+            }
+            events.push({
+              kind: "defense_fire.resolved",
+              data: {
+                leg,
+                planetId,
+                unitId,
+                die,
+                movingUnitLosses: df.movingUnitLosses,
+                baseDamageEffect: df.baseDamageEffect,
+              },
+            });
+
+            if (df.movingUnitLosses >= Math.max(1, unit.environCombat)) {
+              const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
+              delete nextUnits[unitId];
+              const nextSrcUnitIds = srcEnv.unitIds.filter((id) => id !== unitId);
+              const nextEnvirons: RulesState["environs"] = {
+                ...state.environs,
+                [srcEnv.id]: { ...srcEnv, unitIds: nextSrcUnitIds },
+              };
+              const nextPlanets = recomputePlanetsControl(
+                workingPlanets,
+                nextEnvirons,
+                nextUnits,
+                [srcEnv.planetId, dstEnv.planetId],
+              );
+              const nextState = {
+                ...state,
+                ...clearDecisionMetadata(state),
+                obsSeq: state.obsSeq + 1,
+                planets: nextPlanets,
+                units: nextUnits,
+                environs: nextEnvirons,
+                movedUnitIds: [...(state.movedUnitIds ?? []), unitId],
+              } as S;
+              events.push({
+                kind: "unit.eliminated_in_transit",
+                data: { unitId, leg, planetId },
+              });
+              return { state: nextState, events, terminal: false, outcome: null };
+            }
+          }
+        }
+      }
+
       const nextSrcUnitIds = srcEnv.unitIds.filter((id) => id !== unitId);
       const nextDstUnitIds = [...dstEnv.unitIds, unitId];
       const nextUnit: RulesUnitState = { ...unit, environId: toEnvironId };
@@ -957,7 +1039,7 @@ export function step<S extends RulesState>(
         [dstEnv.id]: { ...dstEnv, unitIds: nextDstUnitIds },
       };
       const nextPlanets = recomputePlanetsControl(
-        state.planets,
+        workingPlanets,
         nextEnvirons,
         nextUnits,
         [srcEnv.planetId, dstEnv.planetId],

@@ -9,6 +9,8 @@ import { computeActualController } from "../../engine/core/projection/board.js";
 import type { GameState } from "../../engine/core/state.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
+import { validateDeclareTaxation } from "../../engine/rules/galactic/economy.js";
+import type { GalacticState } from "../../engine/rules/galactic/types.js";
 import { computePlanetTaxation } from "../../engine/rules/queries/galactic-queries.js";
 import { lookupSearchCell } from "../../engine/rules/tables/search.js";
 import { computeInsurgentVp, evaluateInstantVictory, evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
@@ -1809,5 +1811,320 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         `Loyalty shift mismatch for rate=${rate}`,
       );
     }
+  });
+
+  it("5068612868: enumerates scheduled provinceId and ratesByPlanetId in galactic.declareTaxation passing authoritative validateDeclareTaxation()", () => {
+    const baseRules = makeRules("galactic", "relocatable_extension");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        systems: [
+          {
+            id: "sys_1",
+            name: "Sys 1",
+            provinceId: "prov_1",
+            planets: [
+              {
+                id: "planet_1",
+                name: "P1",
+                provinceId: "prov_1",
+                taxScheduleSlot: 1,
+                taxValue: 5,
+                isProvincialCapital: true,
+                isCentralGovernmentSeat: true,
+                initialLoyalty: 1,
+                initialPdbLevel: 1,
+                environs: [{ id: "env_1_a", name: "E1", type: "urban", size: 2, hidingCapacity: 2, searchModifier: 0 }],
+              },
+              {
+                id: "planet_2",
+                name: "P2",
+                provinceId: "prov_1",
+                taxScheduleSlot: 1,
+                taxValue: 3,
+                isProvincialCapital: false,
+                isCentralGovernmentSeat: false,
+                initialLoyalty: 1,
+                initialPdbLevel: 1,
+                environs: [{ id: "env_2_a", name: "E2", type: "urban", size: 2, hidingCapacity: 2, searchModifier: 0 }],
+              },
+            ],
+          },
+          {
+            id: "sys_2",
+            name: "Sys 2",
+            provinceId: "prov_2",
+            planets: [
+              {
+                id: "planet_3",
+                name: "P3",
+                provinceId: "prov_2",
+                taxScheduleSlot: 2,
+                taxValue: 4,
+                isProvincialCapital: true,
+                isCentralGovernmentSeat: false,
+                initialLoyalty: 1,
+                initialPdbLevel: 1,
+                environs: [{ id: "env_3_a", name: "E3", type: "urban", size: 2, hidingCapacity: 2, searchModifier: 0 }],
+              },
+            ],
+          },
+        ] as never,
+      },
+    };
+
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("galactic", "relocatable_extension", "hegemony", 3),
+      turn: 2,
+      phase: "resource_administration",
+    };
+
+    // Enumerate both headless and active-prompt taxation actions
+    const headlessTax = buildLegalActionSpace(obs, rules)
+      .enumerate()
+      .filter((a) => a.type === "galactic.declareTaxation");
+    const promptTax = buildLegalActionSpace(obs, rules, {
+      kind: "galactic.declareTaxation",
+      context: {},
+    }).enumerate();
+
+    assert.equal(headlessTax.length, 3);
+    assert.equal(promptTax.length, 3);
+
+    // Construct matching authoritative GalacticState at Turn 2 (scheduled slot 1 -> prov_1)
+    const authState = {
+      turn: 2,
+      stage: "resource_administration",
+      resourceAdminSubStage: "taxation",
+      provinces: {
+        prov_1: {
+          id: "prov_1",
+          name: "Province 1",
+          capitalPlanetId: "planet_1",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: ["prov_2"],
+          capitalLost: false,
+          lastTaxedTurn: null,
+        },
+        prov_2: {
+          id: "prov_2",
+          name: "Province 2",
+          capitalPlanetId: "planet_3",
+          taxScheduleSlot: 2,
+          adjacentProvinceIds: ["prov_1"],
+          capitalLost: false,
+          lastTaxedTurn: null,
+        },
+      },
+      planets: {
+        planet_1: {
+          id: "planet_1",
+          systemId: "sys_1",
+          provinceId: "prov_1",
+          taxValue: 5,
+          loyalty: 1,
+          initialLoyalty: 1,
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          politicalState: "active",
+          pdbLevel: 1,
+          pdbStatus: "up",
+          pdbUpkeepCost: 0,
+          isProvincialCapital: true,
+          isFirstProvinceCapital: true,
+          isCentralGovernmentSeat: true,
+          isStarFaringHomeworld: false,
+          secretEligible: false,
+          suppressedUntilTurn: null,
+          environIds: ["env_1_a"],
+        },
+        planet_2: {
+          id: "planet_2",
+          systemId: "sys_1",
+          provinceId: "prov_1",
+          taxValue: 3,
+          loyalty: 1,
+          initialLoyalty: 1,
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          politicalState: "active",
+          pdbLevel: 1,
+          pdbStatus: "up",
+          pdbUpkeepCost: 0,
+          isProvincialCapital: false,
+          isFirstProvinceCapital: false,
+          isCentralGovernmentSeat: false,
+          isStarFaringHomeworld: false,
+          secretEligible: false,
+          suppressedUntilTurn: null,
+          environIds: ["env_2_a"],
+        },
+        planet_3: {
+          id: "planet_3",
+          systemId: "sys_2",
+          provinceId: "prov_2",
+          taxValue: 4,
+          loyalty: 1,
+          initialLoyalty: 1,
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          politicalState: "active",
+          pdbLevel: 1,
+          pdbStatus: "up",
+          pdbUpkeepCost: 0,
+          isProvincialCapital: true,
+          isFirstProvinceCapital: false,
+          isCentralGovernmentSeat: false,
+          isStarFaringHomeworld: false,
+          secretEligible: false,
+          suppressedUntilTurn: null,
+          environIds: ["env_3_a"],
+        },
+      },
+    } as unknown as GalacticState;
+
+    for (const action of [...headlessTax, ...promptTax]) {
+      const provinceId = action.data?.["provinceId"] as string;
+      const ratesByPlanetId = action.data?.["ratesByPlanetId"] as Record<string, "full" | "reduced" | "waived">;
+      assert.equal(provinceId, "prov_1");
+      assert.equal(ratesByPlanetId["planet_1"], "waived", "Central Government Seat must default to waived");
+      const validation = validateDeclareTaxation(authState, {
+        kind: "galactic.declareTaxation",
+        provinceId,
+        ratesByPlanetId,
+      });
+      assert.equal(validation.valid, true, `Expected valid taxation action, got: ${validation.valid ? "ok" : validation.reason}`);
+    }
+  });
+
+  it("5068612870: resolves interplanetary PDB defense fire before arrival (and leaves same-planet movement fire-free)", () => {
+    const rules = makeRules("star_system", "disabled");
+    const enumerator = new EnumeratingChanceSource();
+
+    const makeInterplanetaryObs = (srcPdbLevel: number, dstPdbLevel: number): ObservedStateV2 => ({
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 2),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: srcPdbLevel,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_ins_raider",
+                  templateId: "tpl_ins_militia",
+                  role: "insurgent",
+                  environCombat: 2,
+                  mobile: true,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+            {
+              id: "env_1_b",
+              planetId: "planet_1",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+        {
+          id: "planet_2",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: dstPdbLevel,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_2_a",
+              planetId: "planet_2",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    });
+
+    // 1. Entering enemy-controlled up Level 2 PDB (departure Level 0 -> arrival Level 2 fires on 3-1 column)
+    const simArrivalFire = determinize(
+      makeInterplanetaryObs(0, 2),
+      rules,
+      {},
+      deriveDecisionRng("pdb-arr-seed", 1, 1),
+    );
+    const arrivalBranches = enumerator.enumerateBranches((ch) =>
+      step(
+        simArrivalFire,
+        { type: "ops.move", data: { unitId: "u_ins_raider", destinationEnvironId: "env_2_a" } },
+        ch,
+      ),
+    );
+    assert.equal(arrivalBranches.length, 6, "Arrival Level 2 PDB must trigger a 6-sided defense fire roll");
+    // On 3-1 column, defenderLoss is 2, 3, 3, 3, 4, 5 -> ALL 6 rolls >= strength 2 -> eliminated before arrival!
+    const eliminatedCount = arrivalBranches.filter(
+      (b) => b.result.state.units["u_ins_raider"] === undefined && !b.result.state.environs["env_2_a"]!.unitIds.includes("u_ins_raider"),
+    ).length;
+    assert.ok(eliminatedCount > 0, "Elimination branches must prevent arrival at destination");
+
+    // 2. Departing enemy-controlled up Level 2 PDB (departure Level 2 fires BEFORE arrival!)
+    const simDepartureFire = determinize(
+      makeInterplanetaryObs(2, 0),
+      rules,
+      {},
+      deriveDecisionRng("pdb-dep-seed", 1, 1),
+    );
+    const depBranches = enumerator.enumerateBranches((ch) =>
+      step(
+        simDepartureFire,
+        { type: "ops.move", data: { unitId: "u_ins_raider", destinationEnvironId: "env_2_a" } },
+        ch,
+      ),
+    );
+    assert.equal(depBranches.length, 6, "Departure Level 2 PDB must trigger a 6-sided defense fire roll");
+    assert.ok(
+      depBranches.some((b) => b.result.events.some((e) => e.kind === "unit.eliminated_in_transit")),
+      "Departure PDB elimination must prevent arrival at destination",
+    );
+
+    // 3. Same-planet movement (env_1_a -> env_1_b) must consume ZERO defense fire chance draws!
+    let samePlanetCalls = 0;
+    const spyChance = {
+      resolve<T>(node: import("../../engine/rules/forward-model/types.js").ChanceNode<T>): T {
+        samePlanetCalls += 1;
+        return node.outcomes[0]!.value;
+      },
+    };
+    const samePlanetRes = step(
+      simDepartureFire,
+      { type: "ops.move", data: { unitId: "u_ins_raider", destinationEnvironId: "env_1_b" } },
+      spyChance,
+    );
+    assert.equal(samePlanetCalls, 0, "Same-planet movement must incur zero PDB defense fire");
+    assert.equal(samePlanetRes.state.units["u_ins_raider"]!.environId, "env_1_b");
   });
 });

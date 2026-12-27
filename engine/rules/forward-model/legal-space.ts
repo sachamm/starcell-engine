@@ -77,6 +77,120 @@ export function createLegalActionSpace(actions: readonly ActionPayload[]): Legal
   };
 }
 
+function enumerateTaxationActions(
+  obs: ObservedStateV2,
+  rules: PublicRules,
+  promptContext?: Readonly<Record<string, unknown>>,
+): ActionPayload[] {
+  if (obs.turn <= 1 || obs.taxationResolvedThisTurn === true) {
+    return [];
+  }
+
+  const obsPlanetById = new Map(obs.planets.map((p) => [p.id, p] as const));
+  interface ProvInfo {
+    readonly provinceId: string;
+    readonly taxScheduleSlot: number | null;
+    readonly planets: {
+      readonly planetId: string;
+      readonly isProvincialCapital: boolean;
+      readonly isCentralGovernmentSeat: boolean;
+    }[];
+  }
+  const provincesById = new Map<string, ProvInfo>();
+  const provinceOrder: string[] = [];
+
+  for (const sys of rules.catalog.systems) {
+    const sysRec = sys as unknown as Record<string, unknown>;
+    const sysProvId = typeof sysRec["provinceId"] === "string" ? sysRec["provinceId"] : undefined;
+    for (const pDef of sys.planets) {
+      const pRec = pDef as unknown as Record<string, unknown>;
+      const provId = typeof pRec["provinceId"] === "string" ? pRec["provinceId"] : sysProvId;
+      if (provId === undefined) continue;
+      let info = provincesById.get(provId);
+      if (info === undefined) {
+        info = {
+          provinceId: provId,
+          taxScheduleSlot:
+            typeof pRec["taxScheduleSlot"] === "number" ? pRec["taxScheduleSlot"] : null,
+          planets: [],
+        };
+        provincesById.set(provId, info);
+        provinceOrder.push(provId);
+      } else if (info.taxScheduleSlot === null && typeof pRec["taxScheduleSlot"] === "number") {
+        info = { ...info, taxScheduleSlot: pRec["taxScheduleSlot"] };
+        provincesById.set(provId, info);
+      }
+      info.planets.push({
+        planetId: pDef.id,
+        isProvincialCapital: pRec["isProvincialCapital"] === true,
+        isCentralGovernmentSeat: pRec["isCentralGovernmentSeat"] === true,
+      });
+    }
+  }
+
+  const out: ActionPayload[] = [];
+  if (provinceOrder.length === 0) {
+    for (const rate of ["full", "reduced", "waived"] as const) {
+      const ratesByPlanetId: Record<string, "full" | "reduced" | "waived"> = {};
+      for (const p of obs.planets) {
+        ratesByPlanetId[p.id] = rate;
+      }
+      out.push({
+        type: "galactic.declareTaxation",
+        data: { taxRate: rate, ratesByPlanetId },
+      });
+    }
+    return out;
+  }
+
+  // Compute scheduled slot matching getScheduledTaxSlotForTurn(): slots[(turn - 2) % slots.length]
+  const distinctSlots = Array.from(
+    new Set(
+      [...provincesById.values()]
+        .map((p) => p.taxScheduleSlot)
+        .filter((s): s is number => s !== null),
+    ),
+  ).sort((a, b) => a - b);
+  const scheduledSlot =
+    distinctSlots.length > 0 ? distinctSlots[(obs.turn - 2) % distinctSlots.length]! : null;
+  const pinnedProvId =
+    typeof promptContext?.["provinceId"] === "string" ? promptContext["provinceId"] : undefined;
+
+  for (const provId of provinceOrder) {
+    if (pinnedProvId !== undefined && provId !== pinnedProvId) continue;
+    const info = provincesById.get(provId)!;
+    if (scheduledSlot !== null && info.taxScheduleSlot !== null && info.taxScheduleSlot !== scheduledSlot) {
+      continue;
+    }
+    // Exclude provinces whose Provincial Capital is lost
+    const capLost = info.planets.some((p) => {
+      if (!p.isProvincialCapital) return false;
+      const obsP = obsPlanetById.get(p.planetId);
+      return obsP === undefined || obsP.controlState === "destroyed" || obsP.actualController !== "hegemony";
+    });
+    if (capLost) continue;
+
+    for (const rate of ["full", "reduced", "waived"] as const) {
+      const ratesByPlanetId: Record<string, "full" | "reduced" | "waived"> = {};
+      for (const p of info.planets) {
+        const obsP = obsPlanetById.get(p.planetId);
+        if (obsP !== undefined && obsP.controlState === "destroyed") continue;
+        ratesByPlanetId[p.planetId] = p.isCentralGovernmentSeat ? "waived" : rate;
+      }
+      out.push({
+        type: "galactic.declareTaxation",
+        data: {
+          provinceId: provId,
+          taxRate: rate,
+          ratesByPlanetId,
+        },
+      });
+    }
+  }
+
+  return out;
+}
+
 /**
  * Reconstructs the public-only `LegalActionSpace` strictly from `(obs, rules, activePrompt?)`.
  *
@@ -270,9 +384,7 @@ export function buildLegalActionSpace(
       }
 
       case "galactic.declareTaxation": {
-        for (const rate of ["full", "reduced", "waived"] as const) {
-          actions.push({ type: "galactic.declareTaxation", data: { taxRate: rate } });
-        }
+        actions.push(...enumerateTaxationActions(obs, rules, ctx));
         return createLegalActionSpace(actions);
       }
 
@@ -416,12 +528,7 @@ export function buildLegalActionSpace(
     obs.turn >= 2 &&
     obs.taxationResolvedThisTurn !== true
   ) {
-    for (const rate of ["full", "reduced", "waived"] as const) {
-      actions.push({
-        type: "galactic.declareTaxation",
-        data: { taxRate: rate },
-      });
-    }
+    actions.push(...enumerateTaxationActions(obs, rules));
   }
 
   // 6. Phase advancement in headless forward-model rollouts (only when no active authoritative prompt)
