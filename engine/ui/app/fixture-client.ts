@@ -1055,6 +1055,7 @@ export function createFixtureSeatSession(options: SeatClientFactoryOptions): Sea
   return {
     client,
     storage: client,
-    modeLabel: "Fixture SeatClient (Wave 3 Ready)",
+    mode: "fixtures",
+    modeLabel: "Fixture SeatClient (Decision Preview)",
   };
 }

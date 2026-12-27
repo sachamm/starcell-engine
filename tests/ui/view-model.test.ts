@@ -6,6 +6,7 @@ import type { PresentationBeat, ViewUpdate } from "../../engine/core/client.js";
 import { ALL_DECISION_KINDS } from "../../engine/core/decisions.js";
 import {
   advancePlaybackBeat,
+  applyComposedOptionStep,
   buildOddsCardFromContinueMission,
   buildOddsCardFromDetection,
   buildOddsCardFromItemUse,
@@ -15,10 +16,14 @@ import {
   createPlaybackState,
   DECISION_COPY,
   DECISION_PRESENTATION,
+  decodeOpaqueSaveEnvelope,
+  encodeOpaqueSaveEnvelope,
   enqueueViewUpdate,
+  findLegalPassAction,
   formatContinueMissionCopy,
   formatExposureWarnings,
   formatHealingReadinessBadge,
+  formatLegalActionLabel,
   formatOrderedShieldMath,
   formatPlanetControlLifecycle,
   formatStartRebellionAssignmentHint,
@@ -402,4 +407,65 @@ test("engine/ui contains zero hotseat constructs and zero axe-core references", 
   }
 
   scanDir(uiRoot);
+});
+
+test("opaque save envelope round-trips cleanly without exposing plaintext secrets", () => {
+  const blob = {
+    formatVersion: 1 as const,
+    encoded: JSON.stringify({
+      rng: { algorithm: "xoshiro128ss-v1", seed: "0123456789abcdef0123456789abcdef" },
+      hidden: ["unit_heg_line", "personal_shield", "drawPile"],
+    }),
+    checksum: "abc123def456",
+  };
+
+  const stored = encodeOpaqueSaveEnvelope(blob);
+  assert.ok(stored.startsWith("scv1:"));
+  assert.equal(stored.includes("xoshiro128ss"), false);
+  assert.equal(stored.includes("unit_heg_line"), false);
+  assert.equal(stored.includes("personal_shield"), false);
+  assert.equal(stored.includes("drawPile"), false);
+
+  const decoded = decodeOpaqueSaveEnvelope(stored);
+  assert.deepEqual(decoded, blob);
+  assert.equal(decodeOpaqueSaveEnvelope("invalid-data"), null);
+});
+
+test("live-decision helpers format enumerated labels and find legal pass actions", () => {
+  const catalog = createSyntheticPublicCatalog();
+  assert.equal(
+    formatLegalActionLabel({ kind: "base.fire", payload: { fire: true } }, catalog),
+    "Fire Planetary Defenses",
+  );
+  assert.equal(
+    formatLegalActionLabel({ kind: "base.fire", payload: { fire: false } }, catalog),
+    "Hold Fire",
+  );
+  assert.equal(
+    formatLegalActionLabel(
+      { kind: "opcombat.engage", payload: { mode: "firefight", objective: "capture" } },
+      catalog,
+    ),
+    "Firefight (2× wounds) · Capture (−2 cols)",
+  );
+
+  const pass = findLegalPassAction({
+    mode: "enumerated",
+    actions: [
+      { kind: "base.fire", payload: { fire: true } },
+      { kind: "base.fire", payload: { fire: false } },
+    ],
+  });
+  assert.deepEqual(pass, { kind: "base.fire", payload: { fire: false } });
+
+  // Multi-step composed ActionBuilder preserves prior step selections across steps
+  let draft: Record<string, unknown> = {};
+  draft = applyComposedOptionStep(draft, "select_unit", "unit_1", { unitId: "unit_1" });
+  draft = applyComposedOptionStep(draft, "select_destination", "env_02", {
+    destinationEnvironId: "env_02",
+  });
+  assert.equal(draft["select_unit"], "unit_1");
+  assert.equal(draft["unitId"], "unit_1");
+  assert.equal(draft["select_destination"], "env_02");
+  assert.equal(draft["destinationEnvironId"], "env_02");
 });

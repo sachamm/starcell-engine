@@ -27,7 +27,7 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     page,
   }) => {
     // Run 1: Normal speed
-    await page.goto("/?preset=u5_full_loop&role=insurgent");
+    await page.goto("/?mode=fixtures&preset=u5_full_loop&role=insurgent");
     await page.getByLabel("Playback Speed").selectOption("Normal");
     await page.keyboard.press("d"); // shortcut opens decision drawer
     await expect(page.getByRole("dialog")).toBeVisible();
@@ -40,7 +40,7 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     const normalLogTexts = await page.locator('[data-testid="causal-event-log"] li').allInnerTexts();
 
     // Run 2: Skip speed
-    await page.goto("/?preset=u5_full_loop&role=insurgent");
+    await page.goto("/?mode=fixtures&preset=u5_full_loop&role=insurgent");
     await page.getByLabel("Playback Speed").selectOption("Skip");
     await page.keyboard.press("d");
     await page.getByRole("button", { name: "Commit Move Order" }).click();
@@ -74,7 +74,7 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/?preset=u1_orbital");
+    await page.goto("/?mode=fixtures&preset=u1_orbital");
     await expect(page.getByText("Starcell Survey")).toBeVisible();
 
     // 1. All visible interactive buttons & selects >= 32px height and width

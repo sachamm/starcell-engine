@@ -35,5 +35,6 @@ export function buildSeatSummaryViewModel(observed: ObservedState): SeatSummaryV
 
 export * from "./decision-presentation.js";
 export * from "./list-view.js";
+export * from "./live-decision.js";
 export * from "./odds-card.js";
 export * from "./playback.js";
