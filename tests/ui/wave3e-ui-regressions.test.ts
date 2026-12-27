@@ -484,6 +484,27 @@ test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat pr
   });
   assert.deepEqual(creaturePreview, { kind: "unknown", reason: "unrevealed_target_state" });
 
+  // Pre-review P2: explicitly empty attackerIds returns incomplete_draft (never falls back to all attackers)
+  const emptyAttackersPreview = queries.previewOperativeCombatRound(hegObs, hegCatalog, {
+    environId: "env_01",
+    mode: "firefight",
+    objective: "capture",
+    activeDefenderIds: ["op_ins_02"],
+    source: "operatives",
+    attackerIds: [],
+  });
+  assert.deepEqual(emptyAttackersPreview, { kind: "unknown", reason: "incomplete_draft" });
+
+  // Pre-review P2: targeted search with unavailable targetGroupId returns unrevealed_target_state (never falls back to all hiding ops)
+  const unknownTargetSearch = queries.previewSearchOdds(hegObs, hegCatalog, {
+    environId: "env_01",
+    searchType: "military",
+    searcherIds: [],
+    leaderId: "op_heg_01",
+    targetGroupId: "grp_missing_or_hidden",
+  });
+  assert.deepEqual(unknownTargetSearch, { kind: "unknown", reason: "unrevealed_target_state" });
+
   // FS3-P2-3: solo_v1: continuation wrapper without `state` is rejected BEFORE importState is called
   let importStateCalled = false;
   const fakeAgent: SoloAiAgentLike = {

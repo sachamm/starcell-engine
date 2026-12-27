@@ -471,14 +471,14 @@ export function createRulesQuerySet(
       const allHidingOps = environ.operatives.filter(
         (o) => o.role === hidingRole && o.lane === "mission_stack",
       );
-      const targetGroup =
-        params.targetGroupId !== undefined && params.targetGroupId !== null
-          ? environ.missionGroups.find((g) => g.id === params.targetGroupId)
-          : undefined;
-      const hidingOps =
-        targetGroup !== undefined && targetGroup.memberIds !== null
-          ? allHidingOps.filter((o) => targetGroup.memberIds!.includes(o.id))
-          : allHidingOps;
+      let hidingOps = allHidingOps;
+      if (params.targetGroupId !== undefined && params.targetGroupId !== null) {
+        const targetGroup = environ.missionGroups.find((g) => g.id === params.targetGroupId);
+        if (targetGroup === undefined || targetGroup.memberIds === null) {
+          return { kind: "unknown", reason: "unrevealed_target_state" };
+        }
+        hidingOps = allHidingOps.filter((o) => targetGroup.memberIds!.includes(o.id));
+      }
       const hidingItemIds = new Set<string>();
       for (const op of hidingOps) {
         if (op.ownedPossessionIds !== null) {
@@ -813,7 +813,10 @@ export function createRulesQuerySet(
           return c !== undefined && c.leadership >= 1;
         });
         attackerCombat = lookupSquadProfile(milStr, hasLeader).combat;
-      } else if (params.attackerIds !== undefined && params.attackerIds.length > 0) {
+      } else if (params.attackerIds !== undefined) {
+        if (params.attackerIds.length === 0) {
+          return { kind: "unknown", reason: "incomplete_draft" };
+        }
         const attackerIdSet = new Set(params.attackerIds);
         for (const op of loc.environ.operatives) {
           if (

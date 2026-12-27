@@ -1072,9 +1072,9 @@ export function buildLiveOddsCard(
         disabledReason,
       );
     }
-    const attackerIds = asStringArray(
-      draft["attackerIds"] ?? payload?.["attackerIds"] ?? ctx["attackerIds"],
-    );
+    const rawAttackerIds = draft["attackerIds"] ?? payload?.["attackerIds"] ?? ctx["attackerIds"];
+    const hasExplicitAttackers = Array.isArray(rawAttackerIds);
+    const attackerIds = asStringArray(rawAttackerIds);
     const rawSource = asNonEmptyString(draft["source"] ?? payload?.["source"] ?? ctx["source"]);
     const source =
       rawSource === "operatives" ||
@@ -1090,7 +1090,7 @@ export function buildLiveOddsCard(
       objective: rawObjective as CombatObjective,
       activeDefenderIds,
       ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
-      ...(attackerIds.length > 0 ? { attackerIds } : {}),
+      ...(hasExplicitAttackers ? { attackerIds } : {}),
       ...(source !== undefined ? { source } : {}),
     });
     return buildOddsCardFromOperativeCombat(preview, commitLabel, enabled, disabledReason);
