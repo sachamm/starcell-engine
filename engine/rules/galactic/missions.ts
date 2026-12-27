@@ -13,15 +13,19 @@ import { rollDie } from "../../core/rng.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { clampRoleResources } from "./economy.js";
 import {
+  clearDanglingQuestioningReferences,
   eliminateGalacticUnitWithReveal,
   type EliminatedUnitDisclosure,
   expireGalacticOperativeStatModifiers,
   getEffectiveGalacticOperativeStat,
+  propagateGalacticMissionStackDetection,
   recomputeGalacticPlanetsControl,
+  syncPendingQuestioningResolution,
 } from "./events.js";
 import { applyHegemonyHqIntelGain } from "./hq-fixed.js";
 import type {
   ChooseIntelRewardAction,
+  GalacticOperativeState,
   GalacticState,
   GalacticStepResult,
   GalacticUnitState,
@@ -966,6 +970,9 @@ export function resolveOrbitalStrikeWithRoll(
   let updatedOp = op;
   let updatedEnviron = targetEnviron;
 
+  let counterfireEliminated = false;
+  let counterfireTriggered = false;
+
   if (total >= difficulty) {
     outcomeBand = "full_success";
     updatedEnviron = { ...targetEnviron, suppressed: true, suppressedUntilTurn: syncedState.turn };
@@ -991,14 +998,30 @@ export function resolveOrbitalStrikeWithRoll(
     updatedEnviron = { ...targetEnviron, suppressed: true, suppressedUntilTurn: syncedState.turn };
   } else {
     outcomeBand = "zero_success_counterfire";
+    counterfireTriggered = true;
     const nextWounds = op.wounds + 1;
     const eliminated = nextWounds >= getEffectiveGalacticOperativeStat(op, "endurance");
+    counterfireEliminated = eliminated;
     updatedOp = {
       ...op,
       wounds: nextWounds,
       detected: true,
       lane: eliminated ? "eliminated" : op.lane,
+      planetId: eliminated ? null : op.planetId,
+      environId: eliminated ? null : op.environId,
     };
+  }
+
+  let nextOperatives: Record<OperativeId, GalacticOperativeState> = {
+    ...syncedState.operatives,
+    [op.id]: updatedOp,
+  };
+  if (counterfireTriggered) {
+    if (!counterfireEliminated && op.environId !== null) {
+      nextOperatives = propagateGalacticMissionStackDetection(nextOperatives, op.environId, op.role);
+    } else if (counterfireEliminated) {
+      nextOperatives = clearDanglingQuestioningReferences(nextOperatives);
+    }
   }
 
   const nextPlanets =
@@ -1018,10 +1041,15 @@ export function resolveOrbitalStrikeWithRoll(
       ...syncedState.environs,
       [targetEnviron.id]: updatedEnviron,
     },
-    operatives: {
-      ...syncedState.operatives,
-      [op.id]: updatedOp,
-    },
+    operatives: nextOperatives,
+    ...(counterfireEliminated
+      ? {
+          pendingQuestioningResolution: syncPendingQuestioningResolution(
+            syncedState,
+            nextOperatives,
+          ),
+        }
+      : {}),
   };
 
   const { state: withBeat, beat } = appendPresentationBeat(nextState, {

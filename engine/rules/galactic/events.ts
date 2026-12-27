@@ -601,6 +601,36 @@ export function isGalacticOperativeDetectedForTargeting(op: GalacticOperativeSta
   return false;
 }
 
+/**
+ * Propagates detection strictly across co-located friendly `mission_stack` operatives
+ * in `environId` (leaving `military_stack`, `prisoner`, `eliminated`, and `reserve` untouched).
+ */
+export function propagateGalacticMissionStackDetection(
+  operatives: Readonly<Record<OperativeId, GalacticOperativeState>>,
+  environId: EnvironId | null,
+  role: Role,
+): Record<OperativeId, GalacticOperativeState> {
+  if (environId === null) {
+    return { ...operatives };
+  }
+  let changed = false;
+  const next: Record<OperativeId, GalacticOperativeState> = {};
+  for (const [oid, op] of Object.entries(operatives)) {
+    if (
+      op.role === role &&
+      op.lane === "mission_stack" &&
+      op.environId === environId &&
+      !op.detected
+    ) {
+      changed = true;
+      next[oid] = { ...op, detected: true };
+    } else {
+      next[oid] = op;
+    }
+  }
+  return changed ? next : { ...operatives };
+}
+
 export function makeGalacticStageEventKey(
   state: Pick<GalacticState, "turn" | "playerTurnOrdinal" | "stage">,
   eventId: EntityId,

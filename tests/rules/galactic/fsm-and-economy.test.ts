@@ -1899,4 +1899,114 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     s = advanceGalacticSubPhase(s, "movement").state;
     assert.equal(s.planets["p_05"]?.loyalty, -1);
   });
+
+  it("dispatches non-immediate active Galactic Events targeting galactic_event on draw turn and subsequent turns", () => {
+    const base = createGalacticTestState({
+      turn: 1,
+      stage: "galactic_event",
+      setupStage: "complete",
+    });
+    const permEvent = {
+      id: "ge_stage1_perm",
+      name: "Permanent Unrest Broadcast",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "permanent" as const,
+      effects: [
+        {
+          kind: "shift_loyalty" as const,
+          delta: 1,
+          direction: "toward_insurgent" as const,
+          allowTriggerRebellion: false,
+        },
+      ],
+    };
+    const turnEvent = {
+      id: "ge_stage1_turn",
+      name: "Temporary Signal Boost",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "until_game_turn_end" as const,
+      effects: [
+        {
+          kind: "shift_loyalty" as const,
+          delta: 1,
+          direction: "toward_insurgent" as const,
+          allowTriggerRebellion: false,
+        },
+      ],
+    };
+    let s: typeof base = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_05: { ...base.planets["p_05"]!, loyalty: 2 as const },
+      },
+      galacticEvents: {
+        ...base.galacticEvents,
+        catalog: {
+          ...base.galacticEvents.catalog,
+          ge_stage1_perm: permEvent,
+          ge_stage1_turn: turnEvent,
+        },
+        drawPile: ["ge_stage1_perm", "ge_stage1_turn"],
+      },
+    };
+
+    // Turn 1: Permanent event targeting galactic_event fires once during Stage 1 (2 -> 1), not twice in resource_administration
+    s = resolveGalacticEventStage(s).state;
+    assert.equal(s.stage, "resource_administration");
+    assert.equal(s.planets["p_05"]?.loyalty, 1);
+    assert.equal(s.galacticEvents.activeEvents.some((e) => e.eventId === "ge_stage1_perm"), true);
+
+    // Advance Turn 1 -> Turn 2
+    s = applyGalacticAction(s, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
+    }).state;
+    s = finishResourceAdministrationStage(s).state;
+    s = applyGalacticAction(s, { kind: "galactic.revealAssignment" }).state;
+    s = finishInsurgentPlayerTurn(s).state;
+    s = runHegemonyCheckpoint(s).state;
+    s = finishInsurgentPlayerTurn(s).state;
+    s = runHegemonyCheckpoint(s).state;
+    assert.equal(s.turn, 2);
+
+    // Turn 2: Draws until_game_turn_end event targeting galactic_event; BOTH permanent + until_game_turn_end fire once (1 -> -1)
+    s = resolveGalacticEventStage(s).state;
+    assert.equal(s.planets["p_05"]?.loyalty, -1);
+
+    // Reset p_05 loyalty to 2 and advance Turn 2 -> Turn 3 (ge_stage1_turn expires at PT4)
+    s = {
+      ...s,
+      planets: {
+        ...s.planets,
+        p_05: { ...s.planets["p_05"]!, loyalty: 2 as const },
+      },
+    };
+    s = applyGalacticAction(s, {
+      kind: "galactic.declareTaxation",
+      provinceId: "prov_1",
+      ratesByPlanetId: {},
+    }).state;
+    s = applyGalacticAction(s, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
+    }).state;
+    s = finishResourceAdministrationStage(s).state;
+    s = applyGalacticAction(s, { kind: "galactic.revealAssignment" }).state;
+    s = finishInsurgentPlayerTurn(s).state;
+    s = runHegemonyCheckpoint(s).state;
+    s = finishInsurgentPlayerTurn(s).state;
+    s = runHegemonyCheckpoint(s).state;
+    assert.equal(s.turn, 3);
+    assert.equal(s.galacticEvents.activeEvents.some((e) => e.eventId === "ge_stage1_turn"), false);
+    assert.equal(s.galacticEvents.activeEvents.some((e) => e.eventId === "ge_stage1_perm"), true);
+
+    // Turn 3: Only retained permanent event fires once (2 -> 1)
+    s = resolveGalacticEventStage(s).state;
+    assert.equal(s.planets["p_05"]?.loyalty, 1);
+  });
 });

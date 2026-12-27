@@ -277,14 +277,9 @@ export function resolveGalacticEventStage(
 
   let nextState: GalacticState = {
     ...state,
-    stage: "resource_administration",
+    stage: "galactic_event",
     subPhase: "start",
     activeRole: "hegemony",
-    // Taxation is strictly excluded on Turn 1; start directly at upkeep on Turn 1.
-    resourceAdminSubStage: state.turn === 1 ? "upkeep" : "taxation",
-    upkeepCompletedThisTurn: false,
-    purchaseCompletedByRole: { hegemony: false, insurgent: false },
-    pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
   };
   nextState = expireGalacticOperativeStatModifiers(nextState, {
     expirePhase: true,
@@ -364,14 +359,45 @@ export function resolveGalacticEventStage(
     return immediateWinCheck;
   }
 
+  // Trigger any active duration-based Galactic Events targeting `galactic_event` before leaving Stage 1.
+  const galacticEventRes = applyActiveGalacticEventsForPhase(
+    immediateWinCheck.state,
+    "galactic_event",
+    options,
+  );
+  const postGalacticEventCheck = finalizeImmediateVictoryIfTriggered(galacticEventRes.state, [
+    ...immediateWinCheck.beats,
+    ...galacticEventRes.beats,
+  ]);
+  if (postGalacticEventCheck.state.stage === "game_over") {
+    return postGalacticEventCheck;
+  }
+
+  let adminState: GalacticState = {
+    ...postGalacticEventCheck.state,
+    stage: "resource_administration",
+    subPhase: "start",
+    activeRole: "hegemony",
+    // Taxation is strictly excluded on Turn 1; start directly at upkeep on Turn 1.
+    resourceAdminSubStage: state.turn === 1 ? "upkeep" : "taxation",
+    upkeepCompletedThisTurn: false,
+    purchaseCompletedByRole: { hegemony: false, insurgent: false },
+    pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
+  };
+  adminState = expireGalacticOperativeStatModifiers(adminState, {
+    expirePhase: false,
+    nextStage: "resource_administration",
+    nextPhase: "start",
+  });
+
   // Trigger any active duration-based Galactic Events targeting `resource_administration`.
   const adminEventRes = applyActiveGalacticEventsForPhase(
-    immediateWinCheck.state,
+    adminState,
     "resource_administration",
     options,
   );
   return finalizeImmediateVictoryIfTriggered(adminEventRes.state, [
-    ...immediateWinCheck.beats,
+    ...postGalacticEventCheck.beats,
     ...adminEventRes.beats,
   ]);
 }

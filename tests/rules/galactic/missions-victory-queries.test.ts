@@ -1808,4 +1808,74 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       }),
     );
   });
+
+  it("propagates zero-success Orbital Strike counterfire detection to co-located friendly mission_stack operatives", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+    });
+    const stateWithStack = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_1: {
+          ...base.operatives["op_ins_1"]!,
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "mission_stack" as const,
+          detected: false,
+          wounds: 0,
+        },
+        op_ins_co_mission: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_co_mission",
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "mission_stack" as const,
+          detected: false,
+        },
+        op_ins_co_mil: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_co_mil",
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "military_stack" as const,
+          detected: false,
+        },
+        op_ins_other_env: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_other_env",
+          planetId: "p_06",
+          environId: "env_p_06",
+          lane: "mission_stack" as const,
+          detected: false,
+        },
+      },
+    };
+    const authorized = authorizeOrbitalStrikeAttempt(stateWithStack, {
+      actorRole: "insurgent",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_01", // PDB 2 up -> difficulty 8; roll 1 + nav 3 = 4 -> counterfire
+      targetEnvironId: "env_p_01",
+    }).state;
+    const res = resolveOrbitalStrikeWithRoll(
+      authorized,
+      {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+        targetEnvironId: "env_p_01",
+        attributeUsed: "navigation",
+      },
+      1,
+    );
+    assert.equal(res.detail?.["outcomeBand"], "zero_success_counterfire");
+    assert.equal(res.state.operatives["op_ins_1"]?.wounds, 1);
+    assert.equal(res.state.operatives["op_ins_1"]?.detected, true);
+    assert.equal(res.state.operatives["op_ins_co_mission"]?.detected, true);
+    assert.equal(res.state.operatives["op_ins_co_mil"]?.detected, false);
+    assert.equal(res.state.operatives["op_ins_other_env"]?.detected, false);
+  });
 });
