@@ -3,8 +3,9 @@
  * (`docs/RULES_SPEC_T3.md` §4).
  */
 
+import type { Condition, Effect } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
-import type { EntityId, EnvironId, PlanetId, Role, UnitId } from "../../core/ids.js";
+import type { EntityId, EnvironId, OperativeId, PlanetId, Role, UnitId } from "../../core/ids.js";
 import { clampLoyalty } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import {
@@ -132,6 +133,222 @@ export function applyPlaceSecrets(
   return { state: withBeat, beats: [beat] };
 }
 
+interface ResolvedSecretDiscoveryContext {
+  readonly environId: EnvironId | undefined;
+  readonly actorOperativeId: OperativeId | undefined;
+  readonly missionGroupOperativeIds: readonly OperativeId[] | undefined;
+}
+
+interface SecretContextRequirements {
+  readonly requiresEnviron: boolean;
+  readonly requiresActor: boolean;
+  readonly requiresMissionGroup: boolean;
+}
+
+function resolveSecretDiscoveryContext(
+  state: GalacticState,
+  action: RevealSecretAction,
+): ResolvedSecretDiscoveryContext {
+  const explicitDiscoverer =
+    action.discovererOperativeId !== undefined &&
+    Object.hasOwn(state.operatives, action.discovererOperativeId)
+      ? state.operatives[action.discovererOperativeId]
+      : undefined;
+
+  let groupEnvironId: EnvironId | undefined;
+  if (
+    action.missionGroupOperativeIds !== undefined &&
+    action.missionGroupOperativeIds.length > 0
+  ) {
+    const groupEnvs = new Set<EnvironId>();
+    let allValid = true;
+    for (const memberId of action.missionGroupOperativeIds) {
+      const op = Object.hasOwn(state.operatives, memberId) ? state.operatives[memberId] : undefined;
+      if (op === undefined || op.environId === null) {
+        allValid = false;
+        break;
+      }
+      groupEnvs.add(op.environId);
+    }
+    if (allValid && groupEnvs.size === 1) {
+      groupEnvironId = [...groupEnvs][0];
+    }
+  }
+
+  const insurgentOpsOnPlanet = Object.values(state.operatives)
+    .filter(
+      (op) =>
+        op.role === "insurgent" &&
+        (op.lane === "military_stack" || op.lane === "mission_stack") &&
+        op.planetId === action.planetId &&
+        op.environId !== null,
+    )
+    .sort((a, b) => compareOrdinal(a.id, b.id));
+
+  const distinctInsurgentEnvirons = Array.from(
+    new Set<EnvironId>(insurgentOpsOnPlanet.map((op) => op.environId!)),
+  ).sort(compareOrdinal);
+
+  const resolvedEnvironId =
+    action.environId ??
+    (explicitDiscoverer?.environId ?? undefined) ??
+    groupEnvironId ??
+    (distinctInsurgentEnvirons.length === 1 ? distinctInsurgentEnvirons[0] : undefined);
+
+  let resolvedActorOperativeId: OperativeId | undefined;
+  if (action.discovererOperativeId !== undefined) {
+    resolvedActorOperativeId = action.discovererOperativeId;
+  } else if (resolvedEnvironId !== undefined) {
+    const opsInEnviron = insurgentOpsOnPlanet.filter((op) => op.environId === resolvedEnvironId);
+    if (opsInEnviron.length === 1) {
+      resolvedActorOperativeId = opsInEnviron[0]!.id;
+    }
+  }
+
+  const resolvedMissionGroupOperativeIds =
+    action.missionGroupOperativeIds !== undefined && action.missionGroupOperativeIds.length > 0
+      ? action.missionGroupOperativeIds
+      : undefined;
+
+  return {
+    environId: resolvedEnvironId,
+    actorOperativeId: resolvedActorOperativeId,
+    missionGroupOperativeIds: resolvedMissionGroupOperativeIds,
+  };
+}
+
+function collectSecretContextRequirements(
+  effects: readonly Effect[],
+  planetEnvironCount: number,
+): SecretContextRequirements {
+  let requiresEnviron = false;
+  let requiresActor = false;
+  let requiresMissionGroup = false;
+
+  const visitCondition = (condition: Condition): void => {
+    switch (condition.kind) {
+      case "all_of":
+      case "any_of":
+        for (const sub of condition.conditions) {
+          visitCondition(sub);
+        }
+        break;
+      case "not":
+        visitCondition(condition.condition);
+        break;
+      case "enemy_present_in_environ":
+      case "enemy_leader_with_military":
+        requiresEnviron = true;
+        break;
+      case "detected_enemy_operative_present":
+      case "friendly_prisoner_present":
+        if (condition.scope === "environ") {
+          requiresEnviron = true;
+        }
+        break;
+      case "environ_type_in":
+      case "has_coup_rating":
+      case "has_coup_marker":
+      case "friendly_camp_in_environ":
+        if (planetEnvironCount > 1) {
+          requiresEnviron = true;
+        }
+        break;
+      default:
+        break;
+    }
+  };
+
+  const visitEffects = (list: readonly Effect[]): void => {
+    for (const effect of list) {
+      switch (effect.kind) {
+        case "conditional":
+          visitCondition(effect.when);
+          visitEffects(effect.then);
+          if (effect.else !== undefined) {
+            visitEffects(effect.else);
+          }
+          break;
+        case "choose_one":
+          for (const option of effect.options) {
+            if (option.feasibleWhen !== undefined) {
+              visitCondition(option.feasibleWhen);
+            }
+            visitEffects(option.effects);
+          }
+          break;
+        case "roll_table":
+          for (const row of effect.rows) {
+            visitEffects(row.effects);
+          }
+          break;
+        case "establish_camp":
+        case "subvert_enemy_units":
+        case "free_prisoners":
+        case "set_mission_phase_flag":
+        case "record_popular_surge":
+        case "negate_mission":
+          requiresEnviron = true;
+          break;
+        case "eliminate_enemy_units":
+          if (effect.targetScope === "environ") {
+            requiresEnviron = true;
+          }
+          break;
+        case "reveal_enemy_military":
+          if (effect.scope === "environ") {
+            requiresEnviron = true;
+          }
+          break;
+        case "disable_enemy_operative":
+          if (!effect.targetFilter.samePlanet) {
+            requiresEnviron = true;
+          }
+          break;
+        case "detect_operatives":
+          if (effect.scope === "phasing_in_environ" || effect.scope === "enemy_in_environ") {
+            requiresEnviron = true;
+          } else if (effect.scope === "mission_group") {
+            requiresMissionGroup = true;
+          }
+          break;
+        case "wound_operative":
+          if (effect.target === "any_mission_operative_in_environ") {
+            requiresEnviron = true;
+          } else if (effect.target === "active_actor") {
+            requiresActor = true;
+          } else if (effect.target === "mission_group") {
+            requiresMissionGroup = true;
+          }
+          break;
+        case "kill_operatives":
+          if (effect.scope === "mission_group") {
+            requiresMissionGroup = true;
+          }
+          break;
+        case "capture_mission_group":
+          requiresMissionGroup = true;
+          break;
+        case "heal_operatives":
+          requiresActor = true;
+          break;
+        case "modify_stat":
+          if (effect.appliesTo === "owner") {
+            requiresMissionGroup = true;
+          } else if (effect.appliesTo === "owner_force") {
+            requiresEnviron = true;
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  };
+
+  visitEffects(effects);
+  return { requiresEnviron, requiresActor, requiresMissionGroup };
+}
+
 /**
  * Normal Planetary Secret reveal (including orbital-intelligence traits/objects)
  * occurs strictly at the START of the Opposing Search phase during an Insurgent Player Turn —
@@ -178,6 +395,7 @@ export function validateRevealSecret(
       };
     }
   }
+  let explicitDiscovererEnvironId: EnvironId | undefined;
   if (action.discovererOperativeId !== undefined) {
     const op = Object.hasOwn(state.operatives, action.discovererOperativeId)
       ? state.operatives[action.discovererOperativeId]
@@ -187,6 +405,7 @@ export function validateRevealSecret(
       op.role !== "insurgent" ||
       (op.lane !== "military_stack" && op.lane !== "mission_stack") ||
       op.planetId !== action.planetId ||
+      op.environId === null ||
       (action.environId !== undefined && op.environId !== action.environId)
     ) {
       return {
@@ -194,8 +413,10 @@ export function validateRevealSecret(
         reason: `Discoverer operative "${action.discovererOperativeId}" must be an active Insurgent operative on planet "${action.planetId}".`,
       };
     }
+    explicitDiscovererEnvironId = op.environId;
   }
   if (action.missionGroupOperativeIds !== undefined) {
+    const seenGroupEnvs = new Set<EnvironId>();
     for (const memberId of action.missionGroupOperativeIds) {
       const op = Object.hasOwn(state.operatives, memberId)
         ? state.operatives[memberId]
@@ -205,11 +426,20 @@ export function validateRevealSecret(
         op.role !== "insurgent" ||
         (op.lane !== "military_stack" && op.lane !== "mission_stack") ||
         op.planetId !== action.planetId ||
-        (action.environId !== undefined && op.environId !== action.environId)
+        op.environId === null ||
+        (action.environId !== undefined && op.environId !== action.environId) ||
+        (explicitDiscovererEnvironId !== undefined && op.environId !== explicitDiscovererEnvironId)
       ) {
         return {
           valid: false,
-          reason: `Mission group operative "${memberId}" must be an active Insurgent operative on planet "${action.planetId}".`,
+          reason: `Mission group operative "${memberId}" must be an active Insurgent operative in the discovery environ on planet "${action.planetId}".`,
+        };
+      }
+      seenGroupEnvs.add(op.environId);
+      if (seenGroupEnvs.size > 1) {
+        return {
+          valid: false,
+          reason: `Mission group operatives must all occupy the same environ on planet "${action.planetId}".`,
         };
       }
     }
@@ -238,21 +468,40 @@ export function validateRevealSecret(
     ? state.planetarySecretCatalog[placed.secretId]
     : undefined;
   if (secretDef !== undefined && secretDef.effects.length > 0 && !isArchiveTrapDiscovery) {
-    const discoverer =
-      action.discovererOperativeId !== undefined &&
-      Object.hasOwn(state.operatives, action.discovererOperativeId)
-        ? state.operatives[action.discovererOperativeId]
-        : undefined;
-    const resolvedEnvironId = action.environId ?? discoverer?.environId ?? undefined;
+    const ctx = resolveSecretDiscoveryContext(state, action);
+    const planetEnvironCount = Object.hasOwn(state.planets, action.planetId)
+      ? state.planets[action.planetId]!.environIds.length
+      : 0;
+    const reqs = collectSecretContextRequirements(secretDef.effects, planetEnvironCount);
+    if (reqs.requiresEnviron && ctx.environId === undefined) {
+      return {
+        valid: false,
+        reason: `Planetary Secret "${placed.secretId}" requires an environId or discovererOperativeId discovery context.`,
+      };
+    }
+    if (reqs.requiresActor && ctx.actorOperativeId === undefined) {
+      return {
+        valid: false,
+        reason: `Planetary Secret "${placed.secretId}" requires a discovererOperativeId discovery context.`,
+      };
+    }
+    if (
+      reqs.requiresMissionGroup &&
+      ctx.actorOperativeId === undefined &&
+      ctx.missionGroupOperativeIds === undefined
+    ) {
+      return {
+        valid: false,
+        reason: `Planetary Secret "${placed.secretId}" requires a discovererOperativeId or missionGroupOperativeIds discovery context.`,
+      };
+    }
     const missingChoice = findRequiredPlayerChoiceOptions(state, secretDef.effects, {
       planetId: action.planetId,
       actorRole: "insurgent",
-      ...(resolvedEnvironId !== undefined ? { environId: resolvedEnvironId } : {}),
-      ...(action.discovererOperativeId !== undefined
-        ? { actorOperativeId: action.discovererOperativeId }
-        : {}),
-      ...(action.missionGroupOperativeIds !== undefined
-        ? { missionGroupOperativeIds: action.missionGroupOperativeIds }
+      ...(ctx.environId !== undefined ? { environId: ctx.environId } : {}),
+      ...(ctx.actorOperativeId !== undefined ? { actorOperativeId: ctx.actorOperativeId } : {}),
+      ...(ctx.missionGroupOperativeIds !== undefined
+        ? { missionGroupOperativeIds: ctx.missionGroupOperativeIds }
         : {}),
       ...(action.designatedTargetOperativeId !== undefined
         ? { designatedTargetOperativeId: action.designatedTargetOperativeId }
@@ -305,21 +554,14 @@ export function applyRevealSecret(
   let eliminatedUnitDisclosures: readonly EliminatedUnitDisclosure[] = [];
   const secretDef = state.planetarySecretCatalog[placed.secretId];
   if (secretDef !== undefined && secretDef.effects.length > 0 && !isArchiveTrapDiscovery) {
-    const discoverer =
-      action.discovererOperativeId !== undefined &&
-      Object.hasOwn(state.operatives, action.discovererOperativeId)
-        ? state.operatives[action.discovererOperativeId]
-        : undefined;
-    const resolvedEnvironId = action.environId ?? discoverer?.environId ?? undefined;
+    const ctx = resolveSecretDiscoveryContext(workingState, action);
     const exec = executePlanetarySecretEffects(workingState, secretDef, {
       planetId: action.planetId,
       actorRole: "insurgent",
-      ...(resolvedEnvironId !== undefined ? { environId: resolvedEnvironId } : {}),
-      ...(action.discovererOperativeId !== undefined
-        ? { actorOperativeId: action.discovererOperativeId }
-        : {}),
-      ...(action.missionGroupOperativeIds !== undefined
-        ? { missionGroupOperativeIds: action.missionGroupOperativeIds }
+      ...(ctx.environId !== undefined ? { environId: ctx.environId } : {}),
+      ...(ctx.actorOperativeId !== undefined ? { actorOperativeId: ctx.actorOperativeId } : {}),
+      ...(ctx.missionGroupOperativeIds !== undefined
+        ? { missionGroupOperativeIds: ctx.missionGroupOperativeIds }
         : {}),
       ...(action.designatedTargetOperativeId !== undefined
         ? { designatedTargetOperativeId: action.designatedTargetOperativeId }

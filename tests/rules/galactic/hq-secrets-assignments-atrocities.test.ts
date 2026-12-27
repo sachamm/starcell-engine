@@ -2771,9 +2771,16 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
         },
       },
     };
-    const afterRevealNoEnv = applyGalacticAction(revealNoEnvState, {
-      kind: "galactic.revealSecret",
+    assert.equal(
+      validateGalacticAction(revealNoEnvState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+      }).valid,
+      false,
+    );
+    const afterRevealNoEnv = executePlanetarySecretEffects(multiEnvState, revealEnvSecret, {
       planetId: "p_18",
+      actorRole: "insurgent",
     }).state;
     assert.equal(afterRevealNoEnv.units["u_heg_a"]?.revealed, false);
     assert.equal(afterRevealNoEnv.units["u_heg_b"]?.revealed, false);
@@ -4914,5 +4921,238 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(partialPlaced.units["a_withheld"]?.status, "on_map");
     assert.equal(partialPlaced.units["a_withheld"]?.environId, "env_p_18");
     assert.equal(partialPlaced.units["z_withheld"]?.status, "withheld");
+  });
+
+  it("derives unambiguous discovery context and rejects ambiguous or missing context on location-scoped Planetary Secrets", () => {
+    const base = {
+      ...createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" }),
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+    };
+    const trapEnvironSecret = {
+      id: "sec_trap_env_wound",
+      name: "Perimeter Charge",
+      secretType: "trap" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: true,
+      effects: [
+        {
+          kind: "wound_operative" as const,
+          target: "any_mission_operative_in_environ" as const,
+          wounds: 1,
+          chooser: "random" as const,
+        },
+      ],
+    };
+    const placedTrap = {
+      planetId: "p_18",
+      secretId: "sec_trap_env_wound",
+      secretType: "trap" as const,
+      revealed: false,
+      inspectedByRoles: [],
+      permanentlyRemoved: false,
+      removableByArchive: false,
+      rebellionResourceExempt: true,
+      oneShot: true,
+      consumed: false,
+    };
+
+    // 1. Exact Codex repro: omitting environId & discovererOperativeId when one Insurgent operative is on p_18
+    // authoritatively derives env_p_18 and wounds the operative identically to supplying discovererOperativeId
+    const singleOpState = {
+      ...base,
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_trap_env_wound: trapEnvironSecret,
+      },
+      planetarySecrets: { p_18: placedTrap },
+      operatives: {
+        ...base.operatives,
+        op_ins_1: {
+          ...base.operatives["op_ins_1"]!,
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "mission_stack" as const,
+          wounds: 0,
+        },
+      },
+    };
+    const omittedReveal = applyGalacticAction(singleOpState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+    }).state;
+    const explicitReveal = applyGalacticAction(singleOpState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(omittedReveal.operatives["op_ins_1"]?.wounds, 1);
+    assert.equal(explicitReveal.operatives["op_ins_1"]?.wounds, 1);
+    assert.equal(omittedReveal.planetarySecrets["p_18"]?.consumed, true);
+
+    // 2. Ambiguous multi-environ case: Insurgent operatives in both environs on p_18 -> rejected when omitted
+    const ambiguousEnvState = {
+      ...singleOpState,
+      planets: {
+        ...singleOpState.planets,
+        p_18: { ...singleOpState.planets["p_18"]!, environIds: ["env_p_18", "env_p_18_b"] },
+      },
+      environs: {
+        ...singleOpState.environs,
+        env_p_18_b: {
+          id: "env_p_18_b",
+          planetId: "p_18",
+          environType: "urban" as const,
+          size: 2,
+          isHqEligible: false,
+          devastated: false,
+          suppressed: false,
+        },
+      },
+      operatives: {
+        ...singleOpState.operatives,
+        op_ins_b: {
+          ...singleOpState.operatives["op_ins_1"]!,
+          id: "op_ins_b",
+          planetId: "p_18",
+          environId: "env_p_18_b",
+          lane: "mission_stack" as const,
+          wounds: 0,
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(ambiguousEnvState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      applyGalacticAction(ambiguousEnvState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+      }),
+    );
+    assert.equal(ambiguousEnvState.planetarySecrets["p_18"]?.revealed, false);
+    assert.equal(ambiguousEnvState.planetarySecrets["p_18"]?.consumed, false);
+    const disambiguated = applyGalacticAction(ambiguousEnvState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_b",
+    }).state;
+    assert.equal(disambiguated.operatives["op_ins_b"]?.wounds, 1);
+    assert.equal(disambiguated.operatives["op_ins_1"]?.wounds, 0);
+
+    // 3. Missing Insurgent operative on p_18 with environ-scoped trap -> rejected rather than silently consumed
+    const noOpState = {
+      ...singleOpState,
+      operatives: {
+        ...singleOpState.operatives,
+        op_ins_1: {
+          ...singleOpState.operatives["op_ins_1"]!,
+          planetId: "p_05",
+          environId: "env_p_05",
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(noOpState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+      }).valid,
+      false,
+    );
+
+    // 4. Ambiguous actor / mission group in the SAME environ -> supplying only environId is rejected
+    const trapActorSecret = {
+      ...trapEnvironSecret,
+      id: "sec_trap_active_actor",
+      effects: [
+        {
+          kind: "wound_operative" as const,
+          target: "active_actor" as const,
+          wounds: 1,
+          chooser: "random" as const,
+        },
+      ],
+    };
+    const trapGroupSecret = {
+      ...trapEnvironSecret,
+      id: "sec_trap_mission_group",
+      effects: [
+        {
+          kind: "wound_operative" as const,
+          target: "mission_group" as const,
+          wounds: 1,
+          chooser: "random" as const,
+        },
+      ],
+    };
+    const sameEnvTwoOpsBase = {
+      ...singleOpState,
+      operatives: {
+        ...singleOpState.operatives,
+        op_ins_2: {
+          ...singleOpState.operatives["op_ins_1"]!,
+          id: "op_ins_2",
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "mission_stack" as const,
+          wounds: 0,
+        },
+      },
+      planetarySecretCatalog: {
+        ...singleOpState.planetarySecretCatalog,
+        sec_trap_active_actor: trapActorSecret,
+        sec_trap_mission_group: trapGroupSecret,
+      },
+    };
+    const actorTrapState = {
+      ...sameEnvTwoOpsBase,
+      planetarySecrets: {
+        p_18: { ...placedTrap, secretId: "sec_trap_active_actor" },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(actorTrapState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        environId: "env_p_18",
+      }).valid,
+      false,
+    );
+    const actorTrapApplied = applyGalacticAction(actorTrapState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_2",
+    }).state;
+    assert.equal(actorTrapApplied.operatives["op_ins_2"]?.wounds, 1);
+    assert.equal(actorTrapApplied.operatives["op_ins_1"]?.wounds, 0);
+
+    const groupTrapState = {
+      ...sameEnvTwoOpsBase,
+      planetarySecrets: {
+        p_18: { ...placedTrap, secretId: "sec_trap_mission_group" },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(groupTrapState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        environId: "env_p_18",
+      }).valid,
+      false,
+    );
+    const groupTrapApplied = applyGalacticAction(groupTrapState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discovererOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(groupTrapApplied.operatives["op_ins_1"]?.wounds, 1);
+    assert.equal(groupTrapApplied.operatives["op_ins_2"]?.wounds, 0);
   });
 });
