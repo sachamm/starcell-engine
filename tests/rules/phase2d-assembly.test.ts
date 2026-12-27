@@ -2062,3 +2062,168 @@ test("Phase 2D regression: smoke-tiers preserves hqMode disabled without eligibl
   assert.equal(smoke.invariantViolations, 0);
   assert.equal(smoke.replayParityPercent, 100);
 });
+
+// ============================================================================
+// 9. Codex PR #8 Review Round 5 Regressions
+// ============================================================================
+
+test("Phase 2D regression: preserves separate per-stage choices for targetPhase 'any' events firing in both stages", () => {
+  const dualStageEvent: GalacticEventDef = {
+    id: "gev_any_dual_stage",
+    name: "Synthetic Dual-Stage Event",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "any",
+    effects: [
+      {
+        kind: "conditional",
+        when: { kind: "planet_loyalty_in", levels: [1] },
+        then: [
+          {
+            kind: "choose_one",
+            chooser: "phasing",
+            onNoneFeasible: "skip",
+            options: [
+              {
+                id: "pre_a",
+                effects: [
+                  { kind: "set_loyalty", level: 0, allowTriggerRebellion: false },
+                  { kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 1 },
+                ],
+              },
+              {
+                id: "pre_b",
+                effects: [
+                  { kind: "set_loyalty", level: 0, allowTriggerRebellion: false },
+                  { kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 },
+                ],
+              },
+            ],
+          },
+        ],
+        else: [
+          {
+            kind: "choose_one",
+            chooser: "phasing",
+            onNoneFeasible: "skip",
+            options: [
+              {
+                id: "post_a",
+                effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 2 }],
+              },
+              {
+                id: "post_b",
+                effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 3 }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const base = createSyntheticGalacticState([dualStageEvent]);
+  const state: GalacticState = {
+    ...base,
+    stage: "galactic_event",
+    activeRole: "hegemony",
+    galacticEvents: {
+      catalog: { [dualStageEvent.id]: dualStageEvent },
+      drawPile: [],
+      activeEvents: [
+        {
+          eventId: dualStageEvent.id,
+          name: dualStageEvent.name,
+          duration: "until_game_turn_end",
+          drawnOnTurn: 2,
+          targetPhase: "any",
+        },
+      ],
+      resolvedEventIds: [],
+    },
+  };
+
+  const opts = buildEventOptionsForState(state);
+  assert.equal(opts.byStage?.galactic_event?.chosenOptionIdByEventId?.["gev_any_dual_stage"], "pre_a");
+  assert.equal(
+    opts.byStage?.resource_administration?.chosenOptionIdByEventId?.["gev_any_dual_stage"],
+    "post_a",
+  );
+
+  const resolved = resolveGalacticEventStage(state, opts).state;
+  assert.equal(resolved.planets["planet_01"]!.loyalty, 0);
+  assert.equal(resolved.resources.hegemony, 11);
+  assert.equal(resolved.resources.insurgent, 12);
+});
+
+test("Phase 2D regression: smoke-tiers preserves authored recruitmentSources (uprising militia spawns on start_rebellion)", () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const insTpl = base.units.find((u) => u.role === "insurgent")!;
+  const hegTpl = base.units.find((u) => u.role === "hegemony")!;
+
+  const { recruitmentSources: _omitted, ...hegTplWithoutSources } = hegTpl;
+  void _omitted;
+
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({ ...s, provinceId: "prov_alpha" })),
+    },
+    units: [
+      {
+        ...insTpl,
+        id: "u_ins_uprising",
+        recruitmentSources: ["uprising"],
+        availableTiers: ["star_system", "province", "galactic"],
+      },
+      {
+        ...hegTplWithoutSources,
+        id: "u_heg_default_src",
+        availableTiers: ["star_system", "province", "galactic"],
+      },
+    ],
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_uprising_sources",
+        activeProvinceIds: ["prov_alpha"],
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "disabled" },
+      },
+    ],
+  };
+
+  const state = buildInitialGalacticStateFromCampaign(campaign, campaign.scenarios[0]!, 1);
+  assert.deepEqual(state.unitTemplates["u_ins_uprising"]?.recruitmentSources, ["uprising"]);
+  assert.deepEqual(state.unitTemplates["u_heg_default_src"]?.recruitmentSources, ["resource_track"]);
+
+  const beforePool = state.unitPool["u_ins_uprising"]!;
+  const afterReb = executeGalacticEventEffects(
+    state,
+    {
+      id: "gev_syn_uprising",
+      name: "Synthetic Uprising",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "any",
+      effects: [{ kind: "start_rebellion" }],
+    },
+    { actorRole: "insurgent", planetId: "planet_01", environId: "env_01" },
+  ).state;
+  const spawnedCount = Object.values(afterReb.units).filter(
+    (u) => u.status === "on_map" && u.templateId === "u_ins_uprising",
+  ).length;
+  assert.ok(spawnedCount > 0, "Expected uprising militia to spawn when recruitmentSources includes uprising");
+  assert.equal(afterReb.unitPool["u_ins_uprising"], beforePool - spawnedCount);
+});

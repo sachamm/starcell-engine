@@ -33,6 +33,7 @@ import {
   buildGalacticPrompt,
   clearPhaseDisabledOperatives,
   executeGalacticEventEffects,
+  expireGalacticOperativeStatModifiers,
   finishInsurgentPlayerTurn,
   finishResourceAdministrationStage,
   getScheduledTaxSlotForTurn,
@@ -768,7 +769,8 @@ export function buildInitialGalacticStateFromCampaign(
       role: u.role,
       category: u.category,
       recruitmentCategory: recCat,
-      recruitmentSources: ["resource_track"],
+      recruitmentSources:
+        u.recruitmentSources !== undefined ? [...u.recruitmentSources] : ["resource_track"],
       resourceCost: u.resourceCost ?? Math.max(1, u.forcePointCost),
       upkeepCost: u.upkeepCost ?? 0,
       unpaidUpkeepBehavior:
@@ -1138,22 +1140,58 @@ function solveEventChoicesSequentially(
   return nextState;
 }
 
-export function buildEventOptionsForState(
-  state: GalacticState,
-  targetPhases?: readonly string[],
-): GalacticEventChoiceOptions {
-  const outMaps: EventSelectionOutputMaps = {
+function createEmptySelectionMaps(): EventSelectionOutputMaps {
+  return {
     chosenOptionIdByEventId: {},
     chosenOperativeIdsByEventId: {},
     chosenUnitIdsByEventId: {},
     chosenPossessionIdsByEventId: {},
     chosenStatByEventId: {},
   };
+}
+
+function mergeSelectionMapsWithoutOverwrite(
+  target: EventSelectionOutputMaps,
+  source: EventSelectionOutputMaps,
+): void {
+  for (const [k, v] of Object.entries(source.chosenOptionIdByEventId)) {
+    if (!Object.hasOwn(target.chosenOptionIdByEventId, k)) {
+      target.chosenOptionIdByEventId[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(source.chosenOperativeIdsByEventId)) {
+    if (!Object.hasOwn(target.chosenOperativeIdsByEventId, k)) {
+      target.chosenOperativeIdsByEventId[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(source.chosenUnitIdsByEventId)) {
+    if (!Object.hasOwn(target.chosenUnitIdsByEventId, k)) {
+      target.chosenUnitIdsByEventId[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(source.chosenPossessionIdsByEventId)) {
+    if (!Object.hasOwn(target.chosenPossessionIdsByEventId, k)) {
+      target.chosenPossessionIdsByEventId[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(source.chosenStatByEventId)) {
+    if (!Object.hasOwn(target.chosenStatByEventId, k)) {
+      target.chosenStatByEventId[k] = v;
+    }
+  }
+}
+
+export function buildEventOptionsForState(
+  state: GalacticState,
+  targetPhases?: readonly string[],
+): GalacticEventChoiceOptions {
+  const outMaps = createEmptySelectionMaps();
 
   const runActivePhaseBatch = (
     current: GalacticState,
     phases: readonly string[],
     firedSet: Set<string>,
+    targetMaps: EventSelectionOutputMaps,
   ): GalacticState => {
     const phaseSet = new Set(phases.map(normalizeGalacticTargetPhase));
     let next = current;
@@ -1170,7 +1208,7 @@ export function buildEventOptionsForState(
       if (firedSet.has(eventKey)) {
         continue;
       }
-      next = solveEventChoicesSequentially(next, def, outMaps);
+      next = solveEventChoicesSequentially(next, def, targetMaps);
       firedSet.add(eventKey);
       next = {
         ...next,
@@ -1246,7 +1284,7 @@ export function buildEventOptionsForState(
       });
     }
     const firedSet = new Set(simState.galacticEvents.firedEventKeysThisStage ?? []);
-    runActivePhaseBatch(simState, targetPhases, firedSet);
+    runActivePhaseBatch(simState, targetPhases, firedSet, outMaps);
   } else if (state.stage === "galactic_event") {
     let simState: GalacticState = {
       ...state,
@@ -1281,14 +1319,32 @@ export function buildEventOptionsForState(
       }
     }
     const firedSet = new Set(simState.galacticEvents.firedEventKeysThisStage ?? []);
-    simState = runActivePhaseBatch(simState, ["galactic_event"], firedSet);
-    simState = {
-      ...simState,
-      stage: "resource_administration",
-      subPhase: "start",
-      activeRole: "hegemony",
+    const galacticStageMaps = createEmptySelectionMaps();
+    simState = runActivePhaseBatch(simState, ["galactic_event"], firedSet, galacticStageMaps);
+    simState = expireGalacticOperativeStatModifiers(
+      {
+        ...simState,
+        stage: "resource_administration",
+        subPhase: "start",
+        activeRole: "hegemony",
+      },
+      {
+        expirePhase: false,
+        nextStage: "resource_administration",
+        nextPhase: "start",
+      },
+    );
+    const adminStageMaps = createEmptySelectionMaps();
+    runActivePhaseBatch(simState, ["resource_administration"], firedSet, adminStageMaps);
+    mergeSelectionMapsWithoutOverwrite(outMaps, galacticStageMaps);
+    mergeSelectionMapsWithoutOverwrite(outMaps, adminStageMaps);
+    return {
+      ...outMaps,
+      byStage: {
+        galactic_event: galacticStageMaps,
+        resource_administration: adminStageMaps,
+      },
     };
-    runActivePhaseBatch(simState, ["resource_administration"], firedSet);
   } else {
     let simState: GalacticState = state;
     const activeIds = new Set<EntityId>();

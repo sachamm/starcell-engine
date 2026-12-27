@@ -51,7 +51,44 @@ export interface RelocationRecheckHook {
   (state: GalacticState): GalacticStepResult;
 }
 
-export type GalacticEventChoiceOptions = GalacticEventSelectionMaps;
+export interface GalacticEventChoiceOptions extends GalacticEventSelectionMaps {
+  readonly byStage?: Readonly<Partial<Record<GalacticStage, GalacticEventSelectionMaps>>>;
+}
+
+function resolveStageEventOptions(
+  stage: GalacticStage,
+  options?: GalacticEventChoiceOptions,
+): GalacticEventSelectionMaps | undefined {
+  if (options === undefined) {
+    return undefined;
+  }
+  const stageOverride = options.byStage?.[stage];
+  if (stageOverride === undefined) {
+    return options;
+  }
+  return {
+    chosenOptionIdByEventId: {
+      ...(options.chosenOptionIdByEventId ?? {}),
+      ...(stageOverride.chosenOptionIdByEventId ?? {}),
+    },
+    chosenUnitIdsByEventId: {
+      ...(options.chosenUnitIdsByEventId ?? {}),
+      ...(stageOverride.chosenUnitIdsByEventId ?? {}),
+    },
+    chosenOperativeIdsByEventId: {
+      ...(options.chosenOperativeIdsByEventId ?? {}),
+      ...(stageOverride.chosenOperativeIdsByEventId ?? {}),
+    },
+    chosenPossessionIdsByEventId: {
+      ...(options.chosenPossessionIdsByEventId ?? {}),
+      ...(stageOverride.chosenPossessionIdsByEventId ?? {}),
+    },
+    chosenStatByEventId: {
+      ...(options.chosenStatByEventId ?? {}),
+      ...(stageOverride.chosenStatByEventId ?? {}),
+    },
+  };
+}
 
 function finalizeImmediateVictoryIfTriggered(
   state: GalacticState,
@@ -327,7 +364,10 @@ export function resolveGalacticEventStage(
       let eliminatedUnits: readonly unknown[] = [];
       if (def.duration === "immediate") {
         // Execute immediate declarative effects BEFORE marking the event resolved.
-        const scope = buildEventChoiceScope(def.id, options);
+        const scope = buildEventChoiceScope(
+          def.id,
+          resolveStageEventOptions("galactic_event", options),
+        );
         const exec = executeGalacticEventEffects(nextState, def, scope);
         nextState = exec.state;
         appliedEffectKinds = exec.appliedEffectKinds;
@@ -397,7 +437,7 @@ export function resolveGalacticEventStage(
   const galacticEventRes = applyActiveGalacticEventsForPhase(
     immediateWinCheck.state,
     "galactic_event",
-    options,
+    resolveStageEventOptions("galactic_event", options),
   );
   const postGalacticEventCheck = finalizeImmediateVictoryIfTriggered(galacticEventRes.state, [
     ...immediateWinCheck.beats,
@@ -428,7 +468,7 @@ export function resolveGalacticEventStage(
   const adminEventRes = applyActiveGalacticEventsForPhase(
     adminState,
     "resource_administration",
-    options,
+    resolveStageEventOptions("resource_administration", options),
   );
   return finalizeImmediateVictoryIfTriggered(adminEventRes.state, [
     ...postGalacticEventCheck.beats,
