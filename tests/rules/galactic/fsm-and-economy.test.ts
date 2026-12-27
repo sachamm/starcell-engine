@@ -21,7 +21,7 @@ import {
   validateGalacticAction,
   validateOperativeAvailableForMission,
 } from "../../../engine/rules/galactic/index.js";
-import { createGalacticTestState } from "./test-fixture.js";
+import { completeResourceAdministration, createGalacticTestState } from "./test-fixture.js";
 
 describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
   it("runs the 5-stage Galactic Setup sequence and advances into Turn 1 Galactic Event", () => {
@@ -112,7 +112,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       paidUnitIds: [],
       paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
     }).state;
-    state = finishResourceAdministrationStage(state).state;
+    state = finishResourceAdministrationStage(completeResourceAdministration(state)).state;
     assert.equal(state.stage, "strategic_assignment");
 
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
@@ -175,7 +175,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       ratesByPlanetId: {},
     }).state;
     state = applyGalacticAction(state, { kind: "galactic.payUpkeep", paidUnitIds: [], paidPdbPlanetIds: [] }).state;
-    state = finishResourceAdministrationStage(state).state;
+    state = finishResourceAdministrationStage(completeResourceAdministration(state)).state;
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
     state = finishInsurgentPlayerTurn(state).state;
     state = runHegemonyCheckpoint(state).state;
@@ -196,7 +196,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       ratesByPlanetId: {},
     }).state;
     state = applyGalacticAction(state, { kind: "galactic.payUpkeep", paidUnitIds: [], paidPdbPlanetIds: [] }).state;
-    state = finishResourceAdministrationStage(state).state;
+    state = finishResourceAdministrationStage(completeResourceAdministration(state)).state;
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
     state = finishInsurgentPlayerTurn(state).state;
     state = runHegemonyCheckpoint(state).state;
@@ -629,7 +629,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       paidUnitIds: ["u_heg_hidden"],
       paidPdbPlanetIds: [],
     }).state;
-    state = finishResourceAdministrationStage(state).state;
+    state = finishResourceAdministrationStage(completeResourceAdministration(state)).state;
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
     state = finishInsurgentPlayerTurn(state).state;
     state = runHegemonyCheckpoint(state).state;
@@ -652,7 +652,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       paidUnitIds: ["u_heg_hidden"],
       paidPdbPlanetIds: [],
     }).state;
-    state = finishResourceAdministrationStage(state).state;
+    state = finishResourceAdministrationStage(completeResourceAdministration(state)).state;
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
     assert.equal(state.units["u_heg_hidden"]?.revealed, true);
 
@@ -684,7 +684,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       paidUnitIds: ["u_heg_hidden"],
       paidPdbPlanetIds: [],
     }).state;
-    state = finishResourceAdministrationStage(state).state;
+    state = finishResourceAdministrationStage(completeResourceAdministration(state)).state;
     state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
     // Expired `ge_turn_reveal` did NOT re-reveal `u_heg_hidden`
     assert.equal(state.units["u_heg_hidden"]?.revealed, false);
@@ -755,7 +755,9 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       ...occupiedState,
       units: {},
     };
-    const afterUnoccupied = runHegemonyCheckpoint(unoccupiedState).state;
+    const afterUnoccupied = runHegemonyCheckpoint(unoccupiedState, {
+      relocationArrivalDetected: false,
+    }).state;
     assert.equal(afterUnoccupied.hq.locationPlanetId, "p_06");
     assert.equal(afterUnoccupied.hq.locationEnvironId, "env_p_06");
     assert.equal(afterUnoccupied.hq.inTransitDestinationPlanetId, null);
@@ -824,7 +826,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       paidUnitIds: [],
       paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
     }).state;
-    state = finishResourceAdministrationStage(state).state;
+    state = finishResourceAdministrationStage(completeResourceAdministration(state)).state;
     assert.equal(state.operatives["op_ins_1"]?.disabled, false);
     assert.equal(state.operatives["op_ins_1"]?.disabledUntilPhaseEnd, false);
     assert.equal(validateOperativeAvailableForMission(state, "op_ins_1", "insurgent").valid, true);
@@ -998,7 +1000,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     }).state;
     assert.equal(state.upkeepCompletedThisTurn, true);
     assert.equal(state.resourceAdminSubStage, "purchase");
-    state = finishResourceAdministrationStage(state).state;
+    state = finishResourceAdministrationStage(completeResourceAdministration(state)).state;
     assert.equal(state.stage, "strategic_assignment");
 
     // 2. Prototype-safe force-pool validation rejects template ID "constructor" with pool 0
@@ -1972,7 +1974,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       paidUnitIds: [],
       paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
     }).state;
-    s = finishResourceAdministrationStage(s).state;
+    s = finishResourceAdministrationStage(completeResourceAdministration(s)).state;
     s = applyGalacticAction(s, { kind: "galactic.revealAssignment" }).state;
     s = finishInsurgentPlayerTurn(s).state;
     s = runHegemonyCheckpoint(s).state;
@@ -2002,7 +2004,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       paidUnitIds: [],
       paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
     }).state;
-    s = finishResourceAdministrationStage(s).state;
+    s = finishResourceAdministrationStage(completeResourceAdministration(s)).state;
     s = applyGalacticAction(s, { kind: "galactic.revealAssignment" }).state;
     s = finishInsurgentPlayerTurn(s).state;
     s = runHegemonyCheckpoint(s).state;

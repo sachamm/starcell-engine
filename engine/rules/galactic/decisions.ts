@@ -11,6 +11,7 @@ import {
   applyDeclareTaxation,
   applyPayUpkeep,
   applyPurchaseUnits,
+  hasTaxableScheduledProvince,
   validateAdjustPdbPosture,
   validateDeclareTaxation,
   validatePayUpkeep,
@@ -38,6 +39,7 @@ import {
   applyReconstructAssignments,
   applyRevealAssignment,
   applyRevealSecret,
+  getSeatVisibleSecretChoiceOptions,
   validateArchiveRemoveTrap,
   validateArrangeAssignments,
   validateDeclareAtrocity,
@@ -253,9 +255,16 @@ export function validateGalacticAction(
     return { valid: false, reason: "Match has already ended; no further actions are permitted." };
   }
 
-  // Mandatory pending-decision guards with deterministic precedence
-  // (archive trap removal always resolves before intel reward selection so both never deadlock).
-  if (syncedState.pendingArchiveTrapPlanetId !== null) {
+  // Mandatory pending-decision guards with deterministic precedence: an open secret first, then
+  // archive trap removal, then intel reward selection, so they never deadlock.
+  if ((syncedState.pendingSecretResolution ?? null) !== null) {
+    if (action.kind !== "galactic.revealSecret") {
+      return {
+        valid: false,
+        reason: "A pending Planetary Secret decision must be resolved first.",
+      };
+    }
+  } else if (syncedState.pendingArchiveTrapPlanetId !== null) {
     if (action.kind !== "galactic.archiveRemoveTrap") {
       return {
         valid: false,
@@ -313,7 +322,7 @@ export function applyGalacticAction(
       };
       const beatRes = appendPresentationBeat(terminalState, {
         kind: "galactic.victory_achieved",
-        actorRole: immediateOutcome.winner,
+        actorRole: immediateOutcome.winner === "none" ? null : immediateOutcome.winner,
         procedureRoot: "galactic.victory",
         summary: `${immediateOutcome.winner} won immediately via "${immediateOutcome.reason}" on Turn ${immediateOutcome.turn}.`,
         detail: {
@@ -344,6 +353,24 @@ export function buildGalacticPrompt(
 ): GalacticDecisionPrompt | null {
   if (state.outcome !== null || state.stage === "game_over") {
     return null;
+  }
+
+  const pendingSecret = state.pendingSecretResolution ?? null;
+  if (pendingSecret !== null) {
+    const { choice } = pendingSecret;
+    return Object.freeze({
+      promptId,
+      role: choice.chooserRole,
+      kind: "galactic.revealSecret",
+      passLabel: null,
+      context: Object.freeze({
+        planetId: pendingSecret.planetId,
+        choiceKind: choice.kind,
+        requiredCount: choice.requiredCount,
+        // Never the raw feasible IDs: they would identify concealed units to the other seat.
+        options: Object.freeze(getSeatVisibleSecretChoiceOptions(state, choice)),
+      }),
+    });
   }
 
   if (state.pendingArchiveTrapPlanetId !== null) {
@@ -421,6 +448,24 @@ export function buildGalacticPrompt(
     });
   }
 
+  const opportunity = state.atrocityOpportunity;
+  if (
+    opportunity.active &&
+    !opportunity.usedThisOpportunity &&
+    opportunity.deciderRole !== undefined
+  ) {
+    return Object.freeze({
+      promptId,
+      role: opportunity.deciderRole,
+      kind: "galactic.declareAtrocity",
+      passLabel: "Decline Atrocity",
+      context: Object.freeze({
+        planetId: opportunity.planetId,
+        environId: opportunity.environId,
+      }),
+    });
+  }
+
   if (state.stage === "setup") {
     if (state.setupStage === "setup_place_secrets") {
       return Object.freeze({
@@ -460,7 +505,7 @@ export function buildGalacticPrompt(
   }
 
   if (state.stage === "resource_administration") {
-    if (state.resourceAdminSubStage === "taxation" && state.turn > 1) {
+    if (state.resourceAdminSubStage === "taxation" && hasTaxableScheduledProvince(state)) {
       return Object.freeze({
         promptId,
         role: "hegemony",

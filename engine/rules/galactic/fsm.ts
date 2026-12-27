@@ -16,8 +16,12 @@
 import type { EntityId, EnvironId, PlanetId, UnitId, UnitTemplateId } from "../../core/ids.js";
 import type { PresentationBeat } from "../../core/presentation.js";
 import { rollDie } from "../../core/rng.js";
+import {
+  buildOrbitalDetectionProfile,
+  resolveOrbitalDetectionRoll,
+} from "../province/orbital-detection.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
-import { getScheduledTaxSlotForTurn, isProvincialCapitalLost } from "./economy.js";
+import { hasTaxableScheduledProvince } from "./economy.js";
 import {
   applyActiveGalacticEventsForPhase,
   buildEventChoiceScope,
@@ -49,6 +53,14 @@ import { evaluateGalacticVictory } from "./victory.js";
 
 export interface RelocationRecheckHook {
   (state: GalacticState): GalacticStepResult;
+}
+
+/** Ratings of the transport carrying a relocating HQ; Tier 3 state does not record them. */
+export interface GalacticRelocationTransport {
+  readonly maneuver: number;
+  readonly pilotNavigation: number;
+  readonly ignorePilotNavCap?: boolean;
+  readonly alreadyDetected?: boolean;
 }
 
 export interface GalacticEventChoiceOptions extends GalacticEventSelectionMaps {
@@ -90,6 +102,60 @@ function resolveStageEventOptions(
   };
 }
 
+/** Stops the FSM while a seat still owes a Planetary Secret decision. Names no detail. */
+function assertNoPendingSecretResolution(state: GalacticState): void {
+  if ((state.pendingSecretResolution ?? null) !== null) {
+    throw new Error("A pending Planetary Secret decision must be resolved first.");
+  }
+}
+
+/**
+ * Rolls HQ transport arrival detection with the shared orbital detection rules
+ * (`docs/RULES_SPEC_T2.md` §2.2). Tier 3 has no separate orbit lane, so every Hegemony unit at
+ * the planet contributes its `spaceCombat`. Consumes no die when detection is impossible.
+ */
+function rollRelocationArrivalDetection(
+  state: GalacticState,
+  planet: GalacticPlanetState,
+  transport: GalacticRelocationTransport | undefined,
+): { readonly state: GalacticState; readonly detected: boolean } {
+  const pdbIsHostile = planet.actualController === "hegemony";
+  const profile = buildOrbitalDetectionProfile({
+    ...(transport ?? { maneuver: 0, pilotNavigation: 1 }),
+    alreadyDetected: transport?.alreadyDetected ?? false,
+    pdbLevel: pdbIsHostile ? planet.pdbLevel : null,
+    pdbStatus: pdbIsHostile ? planet.pdbStatus : "absent",
+    scannerPdbShift: pdbIsHostile ? (planet.effectivePdbLevelDelta ?? 0) : 0,
+    orbitalUnits: Object.values(state.units)
+      .filter(
+        (unit) =>
+          unit.status === "on_map" && unit.role === "hegemony" && unit.planetId === planet.id,
+      )
+      .map((unit) => ({
+        unitId: unit.id,
+        spaceCombat: Object.hasOwn(state.unitTemplates, unit.templateId)
+          ? state.unitTemplates[unit.templateId]!.spaceCombat
+          : 0,
+        isIntercepting: false,
+      })),
+  });
+  if (!profile.consumesRng) {
+    return { state, detected: false };
+  }
+  if (transport === undefined) {
+    throw new Error(
+      "HQ relocation arrival can be detected: supply relocationTransport or relocationArrivalDetected.",
+    );
+  }
+  const draw = rollDie(state.rng, 6, "dice");
+  const { outcome } = resolveOrbitalDetectionRoll(
+    profile,
+    draw.value,
+    state.ruleset.tableOverrides,
+  );
+  return { state: { ...state, rng: draw.next }, detected: outcome !== "U" };
+}
+
 function finalizeImmediateVictoryIfTriggered(
   state: GalacticState,
   beats: readonly PresentationBeat[],
@@ -108,7 +174,7 @@ function finalizeImmediateVictoryIfTriggered(
   };
   const beatRes = appendPresentationBeat(terminalState, {
     kind: "galactic.victory_achieved",
-    actorRole: immediateOutcome.winner,
+    actorRole: immediateOutcome.winner === "none" ? null : immediateOutcome.winner,
     procedureRoot: "galactic.victory",
     summary: `${immediateOutcome.winner} won immediately via "${immediateOutcome.reason}" on Turn ${immediateOutcome.turn}.`,
     detail: {
@@ -470,10 +536,19 @@ export function resolveGalacticEventStage(
     "resource_administration",
     resolveStageEventOptions("resource_administration", options),
   );
-  return finalizeImmediateVictoryIfTriggered(adminEventRes.state, [
+  const entered = finalizeImmediateVictoryIfTriggered(adminEventRes.state, [
     ...postGalacticEventCheck.beats,
     ...adminEventRes.beats,
   ]);
+  if (
+    entered.state.stage === "resource_administration" &&
+    entered.state.resourceAdminSubStage === "taxation" &&
+    !hasTaxableScheduledProvince(entered.state)
+  ) {
+    const skipped = skipUnavailableTaxation(entered.state);
+    return { state: skipped.state, beats: [...entered.beats, ...skipped.beats] };
+  }
+  return entered;
 }
 
 /**
@@ -484,18 +559,10 @@ export function skipUnavailableTaxation(state: GalacticState): GalacticStepResul
   if (state.stage !== "resource_administration" || state.resourceAdminSubStage !== "taxation") {
     throw new Error("skipUnavailableTaxation is only valid during the taxation sub-stage.");
   }
-  if (state.turn > 1) {
-    const scheduledSlot = getScheduledTaxSlotForTurn(state);
-    const hasTaxableScheduledProvince = Object.values(state.provinces).some(
-      (p) =>
-        (scheduledSlot === null || p.taxScheduleSlot === scheduledSlot) &&
-        !isProvincialCapitalLost(state, p.id),
+  if (hasTaxableScheduledProvince(state)) {
+    throw new Error(
+      `Cannot skip taxation on Turn ${state.turn}: a scheduled province is legally taxable.`,
     );
-    if (hasTaxableScheduledProvince) {
-      throw new Error(
-        `Cannot skip taxation on Turn ${state.turn}: a scheduled province is legally taxable.`,
-      );
-    }
   }
   const nextState: GalacticState = {
     ...state,
@@ -523,6 +590,11 @@ export function finishResourceAdministrationStage(
   }
   if (!state.upkeepCompletedThisTurn) {
     throw new Error("Compulsory upkeep must be resolved before exiting Resource Administration.");
+  }
+  if (state.resourceAdminSubStage !== "done") {
+    throw new Error(
+      "Both roles must complete (or skip) purchases and PDB posture before exiting Resource Administration.",
+    );
   }
 
   const nextState: GalacticState = {
@@ -647,6 +719,7 @@ export function finishInsurgentPlayerTurn(
   if (state.stage !== "pt1_insurgent" && state.stage !== "pt3_insurgent") {
     throw new Error(`Cannot finish Insurgent Player Turn from stage "${state.stage}".`);
   }
+  assertNoPendingSecretResolution(state);
 
   const nextStage = state.stage === "pt1_insurgent" ? "pt2_hegemony" : "pt4_hegemony";
   const nextTurnSlot = state.stage === "pt1_insurgent" ? 2 : 4;
@@ -702,7 +775,9 @@ export function runHegemonyCheckpoint(
   state: GalacticState,
   options?: GalacticEventChoiceOptions & {
     readonly relocationRecheckHook?: RelocationRecheckHook;
+    /** Arrival result already rolled by the host; takes precedence over `relocationTransport`. */
     readonly relocationArrivalDetected?: boolean;
+    readonly relocationTransport?: GalacticRelocationTransport;
   },
 ): GalacticStepResult {
   const isMidTurn = state.stage === "pt2_hegemony" || state.stage === "mid_turn_checkpoint";
@@ -757,26 +832,13 @@ export function runHegemonyCheckpoint(
       if (options?.relocationArrivalDetected !== undefined) {
         arrivalDetected = options.relocationArrivalDetected;
       } else {
-        const hasHegemonyOnPlanet =
-          Object.values(current.units).some(
-            (unit) =>
-              unit.status === "on_map" &&
-              unit.role === "hegemony" &&
-              unit.planetId === destPlanetId,
-          ) ||
-          Object.values(current.operatives).some(
-            (op) =>
-              op.role === "hegemony" &&
-              (op.lane === "military_stack" || op.lane === "mission_stack") &&
-              op.planetId === destPlanetId,
-          );
-        if (hasHegemonyOnPlanet) {
-          const draw = rollDie(current.rng, 6, "dice");
-          current = { ...current, rng: draw.next };
-          arrivalDetected = draw.value === 1;
-        } else {
-          arrivalDetected = false;
-        }
+        const roll = rollRelocationArrivalDetection(
+          current,
+          destPlanet,
+          options?.relocationTransport,
+        );
+        current = roll.state;
+        arrivalDetected = roll.detected;
       }
       const wasRevealed = current.hq.revealed;
       const anyDetection = departureDetected || arrivalDetected;
@@ -1050,12 +1112,18 @@ export function runHegemonyCheckpoint(
     };
     const beatRes = appendPresentationBeat(current, {
       kind: "galactic.victory_achieved",
-      actorRole: victoryOutcome.winner,
+      actorRole: victoryOutcome.winner === "none" ? null : victoryOutcome.winner,
       procedureRoot: "galactic.checkpoint",
-      summary: `${victoryOutcome.winner} won the Galactic match via "${victoryOutcome.reason}" on Turn ${victoryOutcome.turn}.`,
+      summary:
+        victoryOutcome.winner === "none"
+          ? `The Galactic match ended in a draw via "${victoryOutcome.reason}" on Turn ${victoryOutcome.turn}.`
+          : `${victoryOutcome.winner} won the Galactic match via "${victoryOutcome.reason}" on Turn ${victoryOutcome.turn}.`,
       detail: {
         winner: victoryOutcome.winner,
         reason: victoryOutcome.reason,
+        ...(victoryOutcome.ladderTier !== undefined
+          ? { ladderTier: victoryOutcome.ladderTier }
+          : {}),
         insurgentTerritorialVp: victoryOutcome.insurgentTerritorialVp,
         territorialThreshold: victoryOutcome.territorialThreshold,
         subSteps: executedSubSteps,
@@ -1141,6 +1209,7 @@ export function advanceGalacticSubPhase(
   nextSubPhase: string,
   options?: GalacticEventChoiceOptions,
 ): GalacticStepResult {
+  assertNoPendingSecretResolution(state);
   const canonicalNextSubPhase = normalizeGalacticTargetPhase(nextSubPhase);
   const phaseChanged = nextSubPhase !== state.subPhase;
   const leavingMissionWindow =

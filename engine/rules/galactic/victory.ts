@@ -10,7 +10,9 @@
  * - Turn 20 deadline with `scoringRole`, `deadlineScoreThreshold` vs `tieBreaker`.
  * - Exact conjunction for `instant_exposed_hq_zero_planets`:
  *   `hqRevealed === true && insurgentControlledPlanetCount === 0` (HQ disclosure alone NEVER wins).
- * - Respects `disableExposedHqInstantDefeat` & `graduatedEndgameWithoutInstantVictory` variant flags.
+ * - Respects `disableExposedHqInstantDefeat`.
+ * - `graduatedEndgameWithoutInstantVictory` (`VAR-EO-14`) replaces the whole AST: no outcome before the
+ *   deadline, then the shared graduated VP ladder (which can end in a draw).
  * - Deterministic `terminalPrecedence`:
  *   `instant_all_operatives_neutralized > instant_exposed_hq_zero_planets > insurgent_territorial_threshold > turn_deadline_hegemony`.
  */
@@ -28,6 +30,7 @@ import {
   DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
   DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD,
 } from "../queries/galactic-queries.js";
+import { classifyGraduatedVpLadder } from "../variants/politics-and-galactic.js";
 import type { GalacticPlanetState, GalacticState, GalacticVictoryOutcome } from "./types.js";
 
 export type GalacticEvaluationWindow =
@@ -347,19 +350,34 @@ export function evaluateGalacticVictory(
     territorialWeights,
   );
 
+  // `VAR-EO-14` replaces every ordinary victory path: play continues to the deadline and the
+  // Insurgent territorial VP is then classified on the graduated ladder.
+  if (state.ruleset.variantFlags.graduatedEndgameWithoutInstantVictory === true) {
+    const turnDeadline = ast.endOfGameScoring?.turnDeadline ?? state.turnLimit;
+    if (window !== "end_of_game_turn" || state.turn < turnDeadline) {
+      return null;
+    }
+    const ladderVp = computeGalacticTerritorialVp(state, "insurgent", territorialWeights);
+    const ladder = classifyGraduatedVpLadder(ladderVp);
+    return Object.freeze({
+      winner: ladder.winner === "draw" ? "none" : ladder.winner,
+      reason: "graduated_endgame_ladder",
+      ladderTier: ladder.tier,
+      scoringRole: "insurgent",
+      insurgentTerritorialVp: ladderVp,
+      territorialThreshold,
+      turn: state.turn,
+      playerTurnOrdinal: state.playerTurnOrdinal,
+    });
+  }
+
   const instantById = new Map(ast.instantPredicates.map((p) => [p.id, p]));
-  const allInstantDisabled = Boolean(
-    state.ruleset.variantFlags.graduatedEndgameWithoutInstantVictory,
-  );
   const exposedHqDisabled = Boolean(state.ruleset.variantFlags.disableExposedHqInstantDefeat);
 
   for (const ruleId of ast.terminalPrecedence) {
     // 1. Instant predicates
     const instant = instantById.get(ruleId);
     if (instant !== undefined) {
-      if (allInstantDisabled) {
-        continue;
-      }
       if (exposedHqDisabled && instant.id === "instant_exposed_hq_zero_planets") {
         continue;
       }
@@ -419,10 +437,14 @@ export function evaluateGalacticVictory(
         let winner: Role;
         if (eog.deadlineScoreThreshold !== undefined) {
           const thresholdRole = eog.deadlineScoreThreshold.role;
+          // A missed threshold is a loss for the threshold role; `tieBreaker` only settles
+          // tied comparative scores.
           winner =
             scoresByRole[thresholdRole] >= eog.deadlineScoreThreshold.minScore
               ? thresholdRole
-              : eog.tieBreaker;
+              : thresholdRole === "insurgent"
+                ? "hegemony"
+                : "insurgent";
         } else if (scoresByRole.insurgent > scoresByRole.hegemony) {
           winner = "insurgent";
         } else if (scoresByRole.hegemony > scoresByRole.insurgent) {

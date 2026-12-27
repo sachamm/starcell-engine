@@ -195,6 +195,12 @@ export function resolveQuestionPrisonerMissionCompletion(
   }
   const nextState: GalacticState = {
     ...state,
+    // A completed interrogation disturbs the prisoner for the rest of the Player Turn, so no
+    // later restart/suspend cycle may offer healing again.
+    operatives: {
+      ...state.operatives,
+      [prisoner.id]: { ...prisoner, disturbedThisTurn: true, healingConsumedThisTurn: true },
+    },
     pendingQuestioningResolution: Object.freeze({
       interrogatorId: interrogator.id,
       prisonerId: prisoner.id,
@@ -217,6 +223,14 @@ export function validateQuestionPrisoner(
   state: GalacticState,
   action: QuestionPrisonerAction,
 ): GalacticValidationResult {
+  // The mode arrives from a client: never let a missing or unknown one reach a handler branch.
+  if (
+    action.mode !== "start" &&
+    action.mode !== "resolve" &&
+    action.mode !== "suspend_and_heal_choice"
+  ) {
+    return { valid: false, reason: "Question Prisoner requires a recognized mode." };
+  }
   if (action.mode === "start" && (!isHegemonyPlayerTurn(state) || !isGalacticMissionWindow(state))) {
     return {
       valid: false,
@@ -429,6 +443,7 @@ export function applyQuestionPrisoner(
       [prisoner.id]: {
         ...prisoner,
         disturbedThisTurn: true,
+        healingConsumedThisTurn: true,
       },
     },
   };
@@ -486,11 +501,25 @@ export function hasAvailableInsurgentIntelReward(state: GalacticState): boolean 
  * - Hegemony: host-automatic 2-planet HQ exclusions (NEVER opens `galactic.chooseIntelReward`).
  * - Insurgent: opens `pendingIntelRewardRole = "insurgent"` only when at least one of the 3 rewards
  *   is legal; otherwise resolves cleanly with a no-reward beat so the FSM never deadlocks.
+ * The completion is bound to the operative that earned it, so negation in its environ blocks it
+ * and later cancellations only reach rewards earned in their own scope.
  */
 export function resolveGalacticIntelligenceCompletion(
   state: GalacticState,
   completingRole: Role,
+  params: { readonly operativeId: OperativeId },
 ): GalacticStepResult {
+  const opCheck = validateOperativeAvailableForMission(state, params.operativeId, completingRole);
+  if (!opCheck.valid) {
+    throw new Error(opCheck.reason);
+  }
+  const { environId, planetId } = state.operatives[params.operativeId]!;
+  if (environId === null) {
+    throw new Error(`Operative "${params.operativeId}" is not in an environ.`);
+  }
+  if (isMissionCodeNegatedInEnviron(state, environId, "I")) {
+    throw new Error(`Mission code "I" is negated in environ "${environId}".`);
+  }
   if (completingRole === "hegemony") {
     return applyHegemonyHqIntelGain(state);
   }
@@ -510,6 +539,11 @@ export function resolveGalacticIntelligenceCompletion(
   const nextState: GalacticState = {
     ...state,
     pendingIntelRewardRole: "insurgent",
+    pendingIntelRewardOrigin: Object.freeze({
+      operativeId: params.operativeId,
+      environId,
+      planetId,
+    }),
   };
   const { state: withBeat, beat } = appendPresentationBeat(nextState, {
     kind: "galactic.intel_reward_pending",
@@ -590,6 +624,7 @@ export function applyChooseIntelReward(
     const nextState: GalacticState = {
       ...state,
       pendingIntelRewardRole: null,
+      pendingIntelRewardOrigin: null,
       planetarySecrets: {
         ...state.planetarySecrets,
         [action.reward.planetId]: Object.freeze({
@@ -617,6 +652,7 @@ export function applyChooseIntelReward(
     const nextState: GalacticState = {
       ...state,
       pendingIntelRewardRole: null,
+      pendingIntelRewardOrigin: null,
       strategicAssignments: {
         ...state.strategicAssignments,
         // Strictly exposes ONLY the single next unrevealed card to Insurgent (role-private).
@@ -655,6 +691,7 @@ export function applyChooseIntelReward(
   const nextState: GalacticState = {
     ...state,
     pendingIntelRewardRole: null,
+    pendingIntelRewardOrigin: null,
     units: updatedUnits,
   };
   const { state: withBeat, beat } = appendPresentationBeat(nextState, {
@@ -816,12 +853,11 @@ export function applyResourceTheft(
     kind: "galactic.resource_theft_resolved",
     actorRole: "insurgent",
     procedureRoot: "galactic.missions",
-    summary: `Insurgent Resource Theft on "${action.targetPlanetId}" accrued ${actualStolen} resource(s) (capped at ${nextInsurgent}).`,
+    summary: `Insurgent Resource Theft on "${action.targetPlanetId}" accrued ${actualStolen} resource(s).`,
     detail: {
       operativeId: action.operativeId,
       targetPlanetId: action.targetPlanetId,
       amountStolen: actualStolen,
-      resultingInsurgentResources: nextInsurgent,
       resultingHegemonyResources: nextHegemony,
     },
   });
@@ -1058,9 +1094,10 @@ export function resolveOrbitalStrikeWithRoll(
     [op.id]: updatedOp,
   };
   if (counterfireTriggered) {
-    if (!counterfireEliminated && op.environId !== null) {
-      nextOperatives = propagateGalacticMissionStackDetection(nextOperatives, op.environId, op.role);
-    } else if (counterfireEliminated) {
+    // Counterfire exposes the striker's stack whether or not the striker survives, so propagate
+    // from the environ the strike was launched from.
+    nextOperatives = propagateGalacticMissionStackDetection(nextOperatives, op.environId, op.role);
+    if (counterfireEliminated) {
       nextOperatives = clearDanglingQuestioningReferences(nextOperatives);
     }
   }
@@ -1146,6 +1183,13 @@ export function applyOrbitalStrike(
 // 5. Special Quest (`galactic.specialQuest`)
 // ============================================================================
 
+/** Quest flags are campaign-authored names, so inherited object properties must never match. */
+function hasQuestFlag(state: GalacticState, flag: string): boolean {
+  return (
+    Object.hasOwn(state.questProgress.flags, flag) && state.questProgress.flags[flag] === true
+  );
+}
+
 /**
  * Marks a successful Special Quest mission completion so `galactic.specialQuest` can consume it
  * once to apply progression flags and rewards.
@@ -1177,7 +1221,7 @@ export function resolveSpecialQuestMissionCompletion(
   }
   const questDef = catalog[params.questId]!;
   for (const reqFlag of questDef.requiredFlags ?? []) {
-    if (!state.questProgress.flags[reqFlag]) {
+    if (!hasQuestFlag(state, reqFlag)) {
       throw new Error(
         `Special Quest "${params.questId}" missing required progression flag "${reqFlag}".`,
       );
@@ -1245,7 +1289,7 @@ export function validateSpecialQuest(
   }
   const questDef = catalog[action.questId]!;
   for (const reqFlag of questDef.requiredFlags ?? []) {
-    if (!state.questProgress.flags[reqFlag]) {
+    if (!hasQuestFlag(state, reqFlag)) {
       return {
         valid: false,
         reason: `Special Quest "${action.questId}" missing required progression flag "${reqFlag}".`,
@@ -1285,10 +1329,11 @@ export function applySpecialQuest(
   }
 
   const questDef = state.questCatalog![action.questId]!;
-  const nextFlags: Record<string, boolean> = { ...state.questProgress.flags };
-  for (const flag of questDef.setFlags ?? []) {
-    nextFlags[flag] = true;
-  }
+  // `Object.fromEntries` defines own properties even for names such as `__proto__`.
+  const nextFlags: Readonly<Record<string, boolean>> = Object.fromEntries([
+    ...Object.entries(state.questProgress.flags),
+    ...(questDef.setFlags ?? []).map((flag) => [flag, true] as const),
+  ]);
 
   const rewardResources = Math.max(0, questDef.rewardResources ?? 0);
   const nextInsurgentResources = clampRoleResources(
@@ -1322,7 +1367,6 @@ export function applySpecialQuest(
       choiceId: action.choiceId ?? null,
       setFlags: questDef.setFlags ?? [],
       rewardResources,
-      resultingInsurgentResources: nextInsurgentResources,
     },
   });
 

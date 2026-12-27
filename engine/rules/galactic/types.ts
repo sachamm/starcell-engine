@@ -34,6 +34,8 @@ import type {
 import type { PresentationBeat } from "../../core/presentation.js";
 import type { SeededRngState } from "../../core/rng.js";
 import type { AtrocityKind, TaxRateChoice } from "../queries/galactic-queries.js";
+import type { RequiredPlayerChoice } from "./events.js";
+import type { GraduatedEndgameTier } from "../variants/politics-and-galactic.js";
 
 import {
   TIER3_DECISION_KINDS as GALACTIC_DECISION_KINDS,
@@ -307,7 +309,10 @@ export interface GalacticHqState {
 
 export interface AtrocityOpportunityState {
   readonly active: boolean;
+  /** Seat whose mission triggered the opportunity. */
   readonly triggerRole: Role | null;
+  /** Seat that may declare or decline; set by `openAtrocityOpportunity`. */
+  readonly deciderRole?: Role;
   readonly planetId: PlanetId | null;
   readonly environId: EnvironId | null;
   readonly usedThisOpportunity: boolean;
@@ -352,6 +357,36 @@ export interface PendingQuestioningResolutionState {
   readonly prisonerId: OperativeId;
 }
 
+/** Where a pending Galactic Intelligence reward was earned, so cancellations can be scoped. */
+export interface PendingIntelRewardOriginState {
+  readonly operativeId: OperativeId;
+  readonly environId: EnvironId;
+  readonly planetId: PlanetId | null;
+}
+
+export interface SecretResolutionSelections {
+  readonly optionIds: readonly string[];
+  readonly unitIdGroups: readonly (readonly UnitId[])[];
+  readonly operativeIdGroups: readonly (readonly OperativeId[])[];
+  readonly possessionIds: readonly EntityId[];
+  readonly stats: readonly StatKey[];
+}
+
+/**
+ * A publicly revealed Planetary Secret whose effects still need decisions. The reveal is already
+ * committed; no effect applies until every choice has been made by its own seat.
+ * HOST-ONLY: `choice` may name concealed units. Clients see it through `buildGalacticPrompt`.
+ */
+export interface PendingSecretResolutionState {
+  readonly planetId: PlanetId;
+  readonly environId: EnvironId | null;
+  readonly actorOperativeId: OperativeId | null;
+  readonly missionGroupOperativeIds: readonly OperativeId[] | null;
+  readonly designatedTargetOperativeId: OperativeId | null;
+  readonly selections: SecretResolutionSelections;
+  readonly choice: RequiredPlayerChoice;
+}
+
 export interface PendingOrbitalStrikeState {
   readonly actorRole: Role;
   readonly operativeId: OperativeId;
@@ -366,8 +401,11 @@ export interface PendingSpecialQuestState {
 }
 
 export interface GalacticVictoryOutcome {
-  readonly winner: Role;
+  /** `"none"` is a completed match without a winner (graduated-ladder draw). */
+  readonly winner: Role | "none";
   readonly reason: string;
+  /** Present only when `VAR-EO-14` resolved the match on the graduated VP ladder. */
+  readonly ladderTier?: GraduatedEndgameTier;
   readonly scoringRole: Role;
   readonly insurgentTerritorialVp: number;
   readonly territorialThreshold: number;
@@ -415,7 +453,11 @@ export interface GalacticState {
   readonly intelMissionVpByRole: Readonly<Record<Role, number>>;
   readonly intelObjectiveAchievedByRole?: Readonly<Record<Role, boolean>>;
   readonly pendingArchiveTrapPlanetId: PlanetId | null;
+  readonly pendingSecretResolution?: PendingSecretResolutionState | null;
+  /** Planets whose secret a resolved orbital-intelligence object or trait may reveal remotely. */
+  readonly authorizedOrbitalIntelPlanetIds?: readonly PlanetId[];
   readonly pendingIntelRewardRole: Role | null;
+  readonly pendingIntelRewardOrigin?: PendingIntelRewardOriginState | null;
   readonly pendingResourceTheft: PendingResourceTheftState | null;
   readonly pendingQuestioningResolution: PendingQuestioningResolutionState | null;
   readonly pendingOrbitalStrike: PendingOrbitalStrikeState | null;
@@ -505,7 +547,7 @@ export interface RevealAssignmentAction {
     Record<EntityId, readonly OperativeId[] | readonly (readonly OperativeId[])[]>
   >;
   readonly chosenPossessionIdsByEventId?: Readonly<Record<EntityId, readonly EntityId[]>>;
-  readonly chosenStatByEventId?: Readonly<Record<EntityId, StatKey>>;
+  readonly chosenStatByEventId?: Readonly<Record<EntityId, StatKey | readonly StatKey[]>>;
 }
 
 export interface ReconstructAssignmentsAction {
@@ -522,9 +564,16 @@ export interface EmergencyMoveAction {
   readonly destinationEnvironId: EnvironId;
 }
 
+/**
+ * Commits a reveal, or answers the pending choice of a committed one. Selections are consumed in
+ * order, only for choices that belong to `chooserRole`. When the chooser does not own the
+ * candidates, concealed ones are selected with `CONCEALED_CHOICE_ID`, never by unit ID.
+ */
 export interface RevealSecretAction {
   readonly kind: "galactic.revealSecret";
   readonly planetId: PlanetId;
+  /** Submitting seat, bound by the host like every other action role. Defaults to `insurgent`. */
+  readonly chooserRole?: Role;
   readonly environId?: EnvironId;
   readonly discovererOperativeId?: OperativeId;
   readonly missionGroupOperativeIds?: readonly OperativeId[];
@@ -537,6 +586,8 @@ export interface RevealSecretAction {
   readonly chosenOperativeIdGroups?: readonly (readonly OperativeId[])[];
   readonly chosenPossessionIds?: readonly EntityId[];
   readonly chosenStat?: StatKey;
+  /** Ordered selections, one per `owner_choice` stat effect. */
+  readonly chosenStats?: readonly StatKey[];
   readonly viaOrbitalIntel?: boolean;
   readonly discoverySource?: "opposing_search" | "archive";
 }
@@ -553,6 +604,13 @@ export interface DeclareAtrocityAction {
   readonly atrocityKind: AtrocityKind;
   readonly planetId: PlanetId;
   readonly environId: EnvironId | null;
+}
+
+/** Closes an open opportunity without an atrocity; every other seat rule still applies. */
+export interface DeclineAtrocityAction {
+  readonly kind: "galactic.declareAtrocity";
+  readonly actorRole: Role;
+  readonly decline: true;
 }
 
 export interface QuestionPrisonerAction {
@@ -612,6 +670,7 @@ export type GalacticAction =
   | RevealSecretAction
   | ArchiveRemoveTrapAction
   | DeclareAtrocityAction
+  | DeclineAtrocityAction
   | QuestionPrisonerAction
   | ChooseIntelRewardAction
   | OrbitalStrikeAction
