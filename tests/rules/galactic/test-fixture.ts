@@ -128,6 +128,7 @@ export function createGalacticTestState(options?: {
       id: eid,
       planetId: pid,
       environType: i % 2 === 0 ? "wild" : "urban",
+      size: 2,
       isHqEligible: true,
       devastated: false,
       suppressed: false,

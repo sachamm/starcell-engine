@@ -796,30 +796,55 @@ function applyRebellionUprisingRecruitment(
     preferredEnvironId !== undefined && Object.hasOwn(state.environs, preferredEnvironId)
       ? state.environs[preferredEnvironId]
       : undefined;
-  const targetEnvironId =
-    preferredEnv !== undefined && preferredEnv.planetId === planetId && !preferredEnv.devastated
-      ? preferredEnv.id
-      : ([...planet.environIds]
-          .sort(compareOrdinal)
-          .find((eid) => Object.hasOwn(state.environs, eid) && !state.environs[eid]!.devastated) ??
-        null);
+  const candidateEnvironIds = [
+    ...(preferredEnv !== undefined &&
+    preferredEnv.planetId === planetId &&
+    !preferredEnv.devastated
+      ? [preferredEnv.id]
+      : []),
+    ...[...planet.environIds]
+      .sort(compareOrdinal)
+      .filter(
+        (eid) =>
+          eid !== preferredEnv?.id &&
+          Object.hasOwn(state.environs, eid) &&
+          !state.environs[eid]!.devastated,
+      ),
+  ];
+  const hasCapacity = (eid: EnvironId): boolean => {
+    const env = state.environs[eid]!;
+    if (env.size === undefined) {
+      return true;
+    }
+    let onMapFriendlyCount = 0;
+    for (const unit of Object.values(state.units)) {
+      if (unit.status === "on_map" && unit.role === "insurgent" && unit.environId === eid) {
+        onMapFriendlyCount += 1;
+      }
+    }
+    return onMapFriendlyCount < env.size;
+  };
+  const openEnvironId = candidateEnvironIds.find(hasCapacity) ?? null;
+  const fallbackEnvironId = candidateEnvironIds[0] ?? null;
 
   let updatedUnits = state.units;
   let updatedPool = state.unitPool;
   let nextUnitSeq = state.nextUnitSeq;
-  if (militiaTplId !== undefined && targetEnvironId !== null) {
+  if (militiaTplId !== undefined && fallbackEnvironId !== null) {
     const unitId = `gal-unit-${nextUnitSeq}`;
     nextUnitSeq += 1;
+    const isWithheld = openEnvironId === null;
     updatedUnits = {
       ...state.units,
       [unitId]: {
         id: unitId,
         templateId: militiaTplId,
         role: "insurgent",
-        provinceId: planet.provinceId,
-        planetId: planet.id,
-        environId: targetEnvironId,
-        status: "on_map",
+        provinceId: isWithheld ? null : planet.provinceId,
+        planetId: isWithheld ? null : planet.id,
+        environId: isWithheld ? null : openEnvironId,
+        originEnvironId: isWithheld ? fallbackEnvironId : openEnvironId,
+        status: isWithheld ? "withheld" : "on_map",
         revealed: true,
       },
     };
@@ -1672,6 +1697,16 @@ function applySingleGalacticEffect(
           return true;
         });
       if (spawnTplId !== undefined) {
+        let currentFriendlyCount = 0;
+        for (const u of Object.values(updatedUnits)) {
+          if (u.status === "on_map" && u.role === actorRole && u.environId === env.id) {
+            currentFriendlyCount += 1;
+          }
+        }
+        const shouldWithhold =
+          env.size !== undefined &&
+          currentFriendlyCount >= env.size &&
+          effect.onOverStack === "withhold";
         updatedPool[spawnTplId] = updatedPool[spawnTplId]! - 1;
         const unitId = `gal-unit-${nextUnitSeq}`;
         nextUnitSeq += 1;
@@ -1679,10 +1714,11 @@ function applySingleGalacticEffect(
           id: unitId,
           templateId: spawnTplId,
           role: actorRole,
-          provinceId: envPlanet.provinceId,
-          planetId: env.planetId,
-          environId: env.id,
-          status: "on_map",
+          provinceId: shouldWithhold ? null : envPlanet.provinceId,
+          planetId: shouldWithhold ? null : env.planetId,
+          environId: shouldWithhold ? null : env.id,
+          originEnvironId: env.id,
+          status: shouldWithhold ? "withheld" : "on_map",
           revealed: true,
         };
       }

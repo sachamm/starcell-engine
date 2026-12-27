@@ -150,6 +150,7 @@ export interface GalacticEnvironState {
   readonly id: EnvironId;
   readonly planetId: PlanetId;
   readonly environType: EnvironType;
+  readonly size?: number;
   readonly isHqEligible: boolean;
   readonly devastated: boolean;
   readonly suppressed: boolean;
@@ -191,7 +192,8 @@ export interface GalacticUnitState {
   readonly provinceId: EntityId | null;
   readonly planetId: PlanetId | null;
   readonly environId: EnvironId | null;
-  readonly status: "on_map" | "eliminated" | "pool";
+  readonly originEnvironId?: EnvironId | null;
+  readonly status: "on_map" | "withheld" | "eliminated" | "pool";
   readonly revealed: boolean;
   readonly revealedUntilTurnEnd?: boolean;
 }

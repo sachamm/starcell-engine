@@ -13,6 +13,7 @@ import {
   executePlanetarySecretEffects,
   finishInsurgentPlayerTurn,
   isHegemonySystemMovementAllowedByAssignment,
+  recomputeGalacticPlanetControl,
   runHegemonyCheckpoint,
   selectFixedBaselineHq,
   validateFixedBaselineHqSelection,
@@ -2519,5 +2520,140 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     }).state;
     assert.equal(killed.operatives["op_ins_1"]?.lane, "mission_stack");
     assert.equal(killed.operatives["op_ins_2"]?.lane, "eliminated");
+  });
+
+  it("withholds subversion and uprising reinforcements when an environ is at capacity and excludes withheld units from control", () => {
+    const base = createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" });
+    const subvertSecret = {
+      id: "sec_subvert_full",
+      name: "Overfull Defection",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "subvert_enemy_units" as const,
+          chooser: "non_phasing" as const,
+          removeOptions: [{ unitCategory: "militia" as const, count: 1 }],
+          spawnUnitCategory: "insurgent_mobile" as const,
+          matchEnvironType: true as const,
+          onOverStack: "withhold" as const,
+        },
+      ],
+    };
+
+    // env_p_18 has size: 2 and already holds 2 on-map Insurgent units plus 1 Hegemony militia.
+    const fullState = {
+      ...base,
+      units: {
+        u_ins_1: {
+          id: "u_ins_1",
+          templateId: "ins_militia",
+          role: "insurgent" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_ins_2: {
+          id: "u_ins_2",
+          templateId: "ins_militia",
+          role: "insurgent" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_heg_mil: {
+          id: "u_heg_mil",
+          templateId: "heg_militia",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+
+    const afterSubvert = executePlanetarySecretEffects(fullState, subvertSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterSubvert.units["u_heg_mil"]?.status, "eliminated");
+    assert.equal(
+      afterSubvert.unitPool["ins_wild_ranger"],
+      base.unitPool["ins_wild_ranger"]! - 1,
+    );
+    const withheldSubvert = Object.values(afterSubvert.units).find(
+      (u) => u.templateId === "ins_wild_ranger",
+    );
+    assert.ok(withheldSubvert !== undefined);
+    assert.equal(withheldSubvert.status, "withheld");
+    assert.equal(withheldSubvert.provinceId, null);
+    assert.equal(withheldSubvert.planetId, null);
+    assert.equal(withheldSubvert.environId, null);
+    assert.equal(withheldSubvert.originEnvironId, "env_p_18");
+    const onMapInsurgentCount = Object.values(afterSubvert.units).filter(
+      (u) => u.status === "on_map" && u.role === "insurgent" && u.environId === "env_p_18",
+    ).length;
+    assert.equal(onMapInsurgentCount, 2);
+
+    // Withheld units never count as on-map military presence in recomputeGalacticPlanetControl.
+    const controlCheckPlanet = {
+      ...base.planets["p_18"]!,
+      controlState: "rebellion" as const,
+      pdbStatus: "down" as const,
+      actualController: "neither" as const,
+    };
+    const recomputed = recomputeGalacticPlanetControl(
+      controlCheckPlanet,
+      { [withheldSubvert.id]: withheldSubvert },
+      base.ruleset,
+    );
+    assert.equal(recomputed.actualController, "neither");
+
+    // Uprising recruitment also withholds when the planet's only environ is at capacity.
+    const startRebSecret = {
+      ...subvertSecret,
+      id: "sec_start_reb_full",
+      effects: [{ kind: "start_rebellion" as const }],
+    };
+    const rebFullState = {
+      ...fullState,
+      planets: {
+        ...fullState.planets,
+        p_18: {
+          ...fullState.planets["p_18"]!,
+          controlState: "hegemony_controlled" as const,
+          pdbStatus: "down" as const,
+        },
+      },
+      units: {
+        u_ins_1: fullState.units.u_ins_1,
+        u_ins_2: fullState.units.u_ins_2,
+      },
+    };
+    const afterReb = executePlanetarySecretEffects(rebFullState, startRebSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    const withheldUprising = Object.values(afterReb.units).find(
+      (u) => u.id !== "u_ins_1" && u.id !== "u_ins_2",
+    );
+    assert.ok(withheldUprising !== undefined);
+    assert.equal(withheldUprising.status, "withheld");
+    assert.equal(withheldUprising.provinceId, null);
+    assert.equal(withheldUprising.planetId, null);
+    assert.equal(withheldUprising.environId, null);
+    assert.equal(withheldUprising.originEnvironId, "env_p_18");
   });
 });
