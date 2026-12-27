@@ -1087,7 +1087,10 @@ export function createRulesQuerySet(
               : undefined);
           const hasSurpriseShift =
             creature.surpriseShift !== undefined && creature.surpriseShift !== 0;
-          if ((creature.growth !== undefined || hasSurpriseShift) && round === undefined) {
+          if (
+            (creature.growth !== undefined || (hasSurpriseShift && !negateCreatureSurprise)) &&
+            round === undefined
+          ) {
             return { kind: "unknown", reason: "incomplete_draft" };
           }
           if (creature.woundsReduceStrength === true && creatureWounds === undefined) {

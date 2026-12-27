@@ -4046,9 +4046,59 @@ test("PR #9 Codex P2 (f9dc0a1): previewBreakOff uses creature.attackStat for def
     breakOff: "normal" as const,
     surpriseShift: 2,
   };
+  const surpriseAndGrowthCreature = {
+    id: "cr_ambush_grow",
+    name: "Growing Ambush Beast",
+    attackStat: "combat" as const,
+    combat: 4,
+    endurance: 4,
+    combatMode: "hand_to_hand" as const,
+    breakOff: "normal" as const,
+    surpriseShift: 2,
+    growth: { fromRound: 2, everyRounds: 1, strength: 1, endurance: 0 },
+  };
   const catalog = {
     ...baseCatalog,
-    creatures: [mentalCreature, surpriseCreature],
+    creatures: [mentalCreature, surpriseCreature, surpriseAndGrowthCreature],
+    possessions: [
+      {
+        id: "pos_negate_surprise",
+        name: "Motion Sensor",
+        classificationByProfile: {
+          faq: { kind: "object" as const, countsAsPassenger: false, countsForHidingPenalty: false, maxPerOperative: null },
+          as_printed: { kind: "object" as const, countsAsPassenger: false, countsForHidingPenalty: false, maxPerOperative: null },
+        },
+        modes: [
+          {
+            id: "sense_mode",
+            label: "Negate Surprise",
+            trigger: "on_character_combat" as const,
+            durability: { kind: "permanent" as const },
+            effects: [{ kind: "override_rule_flag" as const, flag: "negate_creature_surprise" as const }],
+          },
+        ],
+      },
+      {
+        id: "pos_split_mods",
+        name: "Tactical Rig",
+        classificationByProfile: {
+          faq: { kind: "object" as const, countsAsPassenger: false, countsForHidingPenalty: false, maxPerOperative: null },
+          as_printed: { kind: "object" as const, countsAsPassenger: false, countsForHidingPenalty: false, maxPerOperative: null },
+        },
+        modes: [
+          {
+            id: "rig_mode",
+            label: "Split Modifiers",
+            trigger: "passive" as const,
+            durability: { kind: "permanent" as const },
+            effects: [
+              { kind: "modify_stat" as const, stat: "combat" as const, delta: 3, appliesTo: "owner" as const, duration: "passive" as const },
+              { kind: "modify_stat" as const, stat: "intelligence" as const, delta: 1, appliesTo: "owner" as const, duration: "passive" as const },
+            ],
+          },
+        ],
+      },
+    ],
     characters: [
       {
         id: "op_ins_1",
@@ -4063,7 +4113,7 @@ test("PR #9 Codex P2 (f9dc0a1): previewBreakOff uses creature.attackStat for def
       },
     ],
   };
-  const makeView = (promptContext: Record<string, unknown>): ObservedState => ({
+  const makeView = (promptContext: Record<string, unknown>, defenderWounds = 0): ObservedState => ({
     ...baseView,
     planets: (baseView.planets ?? []).map((p) => ({
       ...p,
@@ -4077,7 +4127,7 @@ test("PR #9 Codex P2 (f9dc0a1): previewBreakOff uses creature.attackStat for def
                   role: "insurgent" as const,
                   environId: "env_01",
                   lane: "mission_stack" as const,
-                  wounds: 0,
+                  wounds: defenderWounds,
                   detected: true,
                   actedThisTurn: false,
                   disabledThisPhase: false,
@@ -4123,6 +4173,19 @@ test("PR #9 Codex P2 (f9dc0a1): previewBreakOff uses creature.attackStat for def
     assert.equal(boMental.value.inactiveThreshold, expected.inactive);
   }
 
+  // Pre-review P3: wounded defender with +3 combat and +1 intelligence modifiers -> wounds do not reduce Int, only +1 Int applies (5 vs 6 -> diff -1)
+  const boMentalWoundedMod = queries.previewBreakOff(
+    makeView({ creatureId: "cr_mental_5" }, 2),
+    catalog,
+    { environId: "env_01", attempt: "all", declaredItemIds: ["pos_split_mods"] },
+  );
+  assert.equal(boMentalWoundedMod.kind, "exact");
+  if (boMentalWoundedMod.kind === "exact") {
+    const expected = lookupBreakOffThresholdsBrowser(operativeDiffBaseColumn(-1));
+    assert.equal(boMentalWoundedMod.value.activeThreshold, expected.active);
+    assert.equal(boMentalWoundedMod.value.inactiveThreshold, expected.inactive);
+  }
+
   // surpriseShift: +2 on round 1, 0 on round 2, unknown when round missing
   const boSurpriseR1 = queries.previewBreakOff(
     makeView({ creatureId: "cr_ambush", round: 1 }),
@@ -4155,4 +4218,24 @@ test("PR #9 Codex P2 (f9dc0a1): previewBreakOff uses creature.attackStat for def
     { environId: "env_01", attempt: "all" },
   );
   assert.deepEqual(boSurpriseNoRound, { kind: "unknown", reason: "incomplete_draft" });
+
+  // Pre-review P2: negate_creature_surprise yields exact unshifted thresholds without a round; growth still requires one
+  const boNegatedNoRound = queries.previewBreakOff(
+    makeView({ creatureId: "cr_ambush" }),
+    catalog,
+    { environId: "env_01", attempt: "all", declaredItemIds: ["pos_negate_surprise"] },
+  );
+  assert.equal(boNegatedNoRound.kind, "exact");
+  if (boNegatedNoRound.kind === "exact") {
+    const expected = lookupBreakOffThresholdsBrowser(operativeDiffBaseColumn(3));
+    assert.equal(boNegatedNoRound.value.activeThreshold, expected.active);
+    assert.equal(boNegatedNoRound.value.inactiveThreshold, expected.inactive);
+  }
+
+  const boGrowNegatedNoRound = queries.previewBreakOff(
+    makeView({ creatureId: "cr_ambush_grow" }),
+    catalog,
+    { environId: "env_01", attempt: "all", declaredItemIds: ["pos_negate_surprise"] },
+  );
+  assert.deepEqual(boGrowNegatedNoRound, { kind: "unknown", reason: "incomplete_draft" });
 });
