@@ -11,6 +11,7 @@ import { compareOrdinal } from "./canonical.js";
 import { ALL_DECISION_KINDS, type DecisionWindow } from "./decisions.js";
 import { ALL_FRAME_KINDS, type ResolutionFrame, type ResolutionFrameKind } from "./frames.js";
 import type { CardId, EntityId, Role, UnitTemplateId } from "./ids.js";
+import type { RevealGrant } from "./events.js";
 import {
   countVisibleEventsForRole,
   formatUntrustedValue,
@@ -229,7 +230,7 @@ export function validateRevealGrants(
     if (typeof viewerRole !== "string" || !VALID_ROLES.has(viewerRole)) {
       violations.push({
         code: "REVEAL_GRANT_INVALID",
-        message: `RevealGrant.viewerRole is invalid: "${String(viewerRole)}".`,
+        message: `RevealGrant.viewerRole is invalid: ${formatUntrustedValue(viewerRole)}.`,
       });
     }
     if (!isPlainRecord(expiry) || typeof expiry["kind"] !== "string") {
@@ -333,6 +334,8 @@ export interface InvariantCheckOptions {
   readonly keepMobileRevealed?: boolean;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
   readonly possessionCountsVisible?: boolean;
+  readonly initialBoard?: StarSystemBoardState;
+  readonly initialRevealGrants?: readonly RevealGrant[];
 }
 
 const IN_TRANSIT_ALLOWED_FRAMES: ReadonlySet<ResolutionFrameKind> = new Set([
@@ -482,13 +485,13 @@ function checkDecisionWindow(
     if (!VALID_ROLES.has(window.prompt.role)) {
       violations.push({
         code: "PROMPT_INVALID_ROLE",
-        message: `Active single decision prompt has invalid role "${String(window.prompt.role)}".`,
+        message: `Active single decision prompt has invalid role ${formatUntrustedValue(window.prompt.role)}.`,
       });
     }
     if (!VALID_DECISION_KINDS.has(window.prompt.kind)) {
       violations.push({
         code: "PROMPT_INVALID_KIND",
-        message: `Active single decision prompt has unknown DecisionKind "${String(window.prompt.kind)}".`,
+        message: `Active single decision prompt has unknown DecisionKind ${formatUntrustedValue(window.prompt.kind)}.`,
       });
     }
     if (!isPlainRecord(window.prompt.context)) {
@@ -555,13 +558,13 @@ function checkDecisionWindow(
     if (typeof role !== "string" || !VALID_ROLES.has(role)) {
       violations.push({
         code: "PROMPT_INVALID_ROLE",
-        message: `Simultaneous decision window contains prompt with invalid role "${String(role)}".`,
+        message: `Simultaneous decision window contains prompt with invalid role ${formatUntrustedValue(role)}.`,
       });
     }
     if (typeof kind !== "string" || !VALID_DECISION_KINDS.has(kind)) {
       violations.push({
         code: "PROMPT_INVALID_KIND",
-        message: `Simultaneous decision window contains prompt with unknown DecisionKind "${String(kind)}".`,
+        message: `Simultaneous decision window contains prompt with unknown DecisionKind ${formatUntrustedValue(kind)}.`,
       });
     }
     if (!isPlainRecord(context)) {
@@ -702,7 +705,7 @@ export function checkStateInvariants(
   ) {
     violations.push({
       code: "INVALID_ACTIVE_TURN_ROLE",
-      message: `GameState.activeTurnRole must be a valid Role (got "${String(state.activeTurnRole)}").`,
+      message: `GameState.activeTurnRole must be a valid Role (got ${formatUntrustedValue(state.activeTurnRole)}).`,
     });
   }
 
@@ -739,7 +742,7 @@ export function checkStateInvariants(
           eventsWellFormed = false;
           violations.push({
             code: "EVENT_SEQ_NOT_MONOTONIC",
-            message: `Event sequence numbers must be strictly monotonically increasing positive safe integers (got ${String(seq)} after ${prevSeq}).`,
+            message: `Event sequence numbers must be strictly monotonically increasing positive safe integers (got ${formatUntrustedValue(seq)} after ${prevSeq}).`,
           });
           break;
         }
@@ -810,7 +813,7 @@ export function checkStateInvariants(
     if (typeof frame.kind !== "string" || !VALID_FRAME_KINDS.has(frame.kind)) {
       violations.push({
         code: "FRAME_UNKNOWN_KIND",
-        message: `ResolutionFrame has unknown kind "${String(frame.kind)}".`,
+        message: `ResolutionFrame has unknown kind ${formatUntrustedValue(frame.kind)}.`,
       });
     }
     if (typeof frame.frameId !== "string" || frame.frameId.length === 0) {
@@ -918,7 +921,7 @@ export function checkStateInvariants(
           if (matchIdx === -1) {
             violations.push({
               code: "DECISION_WINDOW_PENDING_MISMATCH",
-              message: `pendingDecision (${String(pd["role"])}:${String(pd["kind"])}:${String(pd["promptId"])}) does not match an unmatched prompt in activeDecisionWindow.`,
+              message: `pendingDecision (${formatUntrustedValue(pd["role"])}:${formatUntrustedValue(pd["kind"])}:${formatUntrustedValue(pd["promptId"])}) does not match an unmatched prompt in activeDecisionWindow.`,
             });
           } else {
             consumedWindowIndices.add(matchIdx);
@@ -1194,6 +1197,8 @@ export function checkStateInvariants(
                   revealGrants: validGrantsForDisclosure,
                   keepMobileRevealed: options.keepMobileRevealed,
                   possessionCountsVisible: options.possessionCountsVisible,
+                  initialBoard: options.initialBoard,
+                  initialRevealGrants: options.initialRevealGrants,
                 },
               );
               if (!initCheck.ok) {
@@ -1306,7 +1311,7 @@ export function checkStateInvariants(
     if (!VALID_STAR_SYSTEM_PHASES.has(board.activeTurnPhase)) {
       violations.push({
         code: "BOARD_INVALID_PHASE",
-        message: `board.activeTurnPhase has invalid value "${String(board.activeTurnPhase)}".`,
+        message: `board.activeTurnPhase has invalid value ${formatUntrustedValue(board.activeTurnPhase)}.`,
       });
     }
 
@@ -1535,28 +1540,28 @@ export function checkStateInvariants(
       if (!VALID_PLANET_CONTROL_STATES.has(planet.controlState)) {
         violations.push({
           code: "PLANET_INVALID_ENUM",
-          message: `Planet "${planet.id}" has invalid controlState "${String(planet.controlState)}".`,
+          message: `Planet "${planet.id}" has invalid controlState ${formatUntrustedValue(planet.controlState)}.`,
           entityIds: [planet.id],
         });
       }
       if (!VALID_LOYALTY_LEVELS.has(planet.loyalty)) {
         violations.push({
           code: "PLANET_INVALID_ENUM",
-          message: `Planet "${planet.id}" has invalid loyalty "${String(planet.loyalty)}".`,
+          message: `Planet "${planet.id}" has invalid loyalty ${formatUntrustedValue(planet.loyalty)}.`,
           entityIds: [planet.id],
         });
       }
       if (!VALID_PDB_LEVELS.has(planet.pdbLevel)) {
         violations.push({
           code: "PLANET_INVALID_ENUM",
-          message: `Planet "${planet.id}" has invalid pdbLevel "${String(planet.pdbLevel)}".`,
+          message: `Planet "${planet.id}" has invalid pdbLevel ${formatUntrustedValue(planet.pdbLevel)}.`,
           entityIds: [planet.id],
         });
       }
       if (!VALID_PDB_STATUSES.has(planet.pdbStatus)) {
         violations.push({
           code: "PLANET_INVALID_ENUM",
-          message: `Planet "${planet.id}" has invalid pdbStatus "${String(planet.pdbStatus)}".`,
+          message: `Planet "${planet.id}" has invalid pdbStatus ${formatUntrustedValue(planet.pdbStatus)}.`,
           entityIds: [planet.id],
         });
       }
@@ -1616,7 +1621,7 @@ export function checkStateInvariants(
           } else if (envObj["planetId"] !== planet.id) {
             violations.push({
               code: "PLANET_ENVIRON_OWNERSHIP_MISMATCH",
-              message: `Planet "${planet.id}" lists environ "${envId}", but environ.planetId is "${String(envObj["planetId"])}".`,
+              message: `Planet "${planet.id}" lists environ "${envId}", but environ.planetId is ${formatUntrustedValue(envObj["planetId"])}.`,
               entityIds: [planet.id, envId],
             });
           }
@@ -1690,14 +1695,14 @@ export function checkStateInvariants(
       if (!VALID_ROLES.has(unit.role)) {
         violations.push({
           code: "UNIT_INVALID_ENUM",
-          message: `Unit "${unit.id}" has invalid role "${String(unit.role)}".`,
+          message: `Unit "${unit.id}" has invalid role ${formatUntrustedValue(unit.role)}.`,
           entityIds: [unit.id],
         });
       }
       if (!VALID_UNIT_STATUSES.has(unit.status)) {
         violations.push({
           code: "UNIT_INVALID_ENUM",
-          message: `Unit "${unit.id}" has invalid status "${String(unit.status)}".`,
+          message: `Unit "${unit.id}" has invalid status ${formatUntrustedValue(unit.status)}.`,
           entityIds: [unit.id],
         });
       }
@@ -1762,14 +1767,14 @@ export function checkStateInvariants(
       if (!VALID_ROLES.has(op.role)) {
         violations.push({
           code: "OPERATIVE_INVALID_ENUM",
-          message: `Operative "${op.id}" has invalid role "${String(op.role)}".`,
+          message: `Operative "${op.id}" has invalid role ${formatUntrustedValue(op.role)}.`,
           entityIds: [op.id],
         });
       }
       if (!VALID_OPERATIVE_LANES.has(op.lane)) {
         violations.push({
           code: "OPERATIVE_INVALID_ENUM",
-          message: `Operative "${op.id}" has invalid lane "${String(op.lane)}".`,
+          message: `Operative "${op.id}" has invalid lane ${formatUntrustedValue(op.lane)}.`,
           entityIds: [op.id],
         });
       }
@@ -1838,7 +1843,7 @@ export function checkStateInvariants(
           } else if (tr["zone"] === "deck" || tr["zone"] === "removed") {
             violations.push({
               code: "OPERATIVE_INVALID_TRANSPORT",
-              message: `Operative "${op.id}" references transport "${op.transportId}" in zone "${String(tr["zone"])}".`,
+              message: `Operative "${op.id}" references transport "${op.transportId}" in zone ${formatUntrustedValue(tr["zone"])}.`,
               entityIds: [op.id, op.transportId],
             });
           }
@@ -1940,7 +1945,7 @@ export function checkStateInvariants(
       if (!VALID_POSSESSION_ZONES.has(pos.zone)) {
         violations.push({
           code: "POSSESSION_INVALID_ENUM",
-          message: `Possession "${pos.id}" has invalid zone "${String(pos.zone)}".`,
+          message: `Possession "${pos.id}" has invalid zone ${formatUntrustedValue(pos.zone)}.`,
           entityIds: [pos.id],
         });
       }
@@ -1955,7 +1960,7 @@ export function checkStateInvariants(
       } else if (pos.confiscatedByRole !== null && !VALID_ROLES.has(pos.confiscatedByRole)) {
         violations.push({
           code: "POSSESSION_INVALID_ENUM",
-          message: `Possession "${pos.id}" has invalid confiscatedByRole "${String(pos.confiscatedByRole)}".`,
+          message: `Possession "${pos.id}" has invalid confiscatedByRole ${formatUntrustedValue(pos.confiscatedByRole)}.`,
           entityIds: [pos.id],
         });
       }
@@ -1995,14 +2000,14 @@ export function checkStateInvariants(
       if (!VALID_ROLES.has(tr.role)) {
         violations.push({
           code: "TRANSPORT_INVALID_ENUM",
-          message: `Transport "${tr.id}" has invalid role "${String(tr.role)}".`,
+          message: `Transport "${tr.id}" has invalid role ${formatUntrustedValue(tr.role)}.`,
           entityIds: [tr.id],
         });
       }
       if (!VALID_TRANSPORT_ZONES.has(tr.zone)) {
         violations.push({
           code: "TRANSPORT_INVALID_ENUM",
-          message: `Transport "${tr.id}" has invalid zone "${String(tr.zone)}".`,
+          message: `Transport "${tr.id}" has invalid zone ${formatUntrustedValue(tr.zone)}.`,
           entityIds: [tr.id],
         });
       }
@@ -2058,14 +2063,14 @@ export function checkStateInvariants(
       if (!VALID_ROLES.has(mg.role)) {
         violations.push({
           code: "MISSION_GROUP_INVALID_ENUM",
-          message: `MissionGroup "${mg.id}" has invalid role "${String(mg.role)}".`,
+          message: `MissionGroup "${mg.id}" has invalid role ${formatUntrustedValue(mg.role)}.`,
           entityIds: [mg.id],
         });
       }
       if (!VALID_MISSION_CODES.has(mg.missionCode)) {
         violations.push({
           code: "MISSION_GROUP_INVALID_ENUM",
-          message: `MissionGroup "${mg.id}" has invalid missionCode "${String(mg.missionCode)}".`,
+          message: `MissionGroup "${mg.id}" has invalid missionCode ${formatUntrustedValue(mg.missionCode)}.`,
           entityIds: [mg.id],
         });
       }

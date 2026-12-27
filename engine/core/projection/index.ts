@@ -1,8 +1,9 @@
 import type { UnitTemplateDef } from "../campaign.js";
 import { canonicalStringify } from "../canonical.js";
 import type { RulesetConfig } from "../config.js";
+import type { RevealGrant } from "../events.js";
 import type { PromptId, Role, UnitTemplateId } from "../ids.js";
-import type { GameState } from "../state.js";
+import type { GameState, StarSystemBoardState } from "../state.js";
 import type { UndoStatus } from "../undo.js";
 import {
   computeActualController,
@@ -49,6 +50,8 @@ export interface ProjectionOptions {
   readonly barrierCommittedRoles?: ReadonlySet<Role>;
   readonly seatPromptToken?: PromptId;
   readonly undoStatus?: UndoStatus;
+  readonly initialBoard?: StarSystemBoardState;
+  readonly initialRevealGrants?: readonly RevealGrant[];
 }
 
 /**
@@ -112,6 +115,9 @@ export function projectStateForSide(
     state.revealGrants,
     options.ruleset?.variantFlags.keepMobileRevealed,
     options.ruleset?.visibility.possessionCountsVisible,
+    state.revision === 0,
+    options.initialBoard,
+    options.initialRevealGrants,
   );
 
   let eliminatedOperativeCountsByRole: Readonly<Record<Role, number>> | undefined;

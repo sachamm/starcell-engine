@@ -3,7 +3,7 @@ import type { UnitTemplateDef } from "./campaign.js";
 import { canonicalStringify, deepCloneJson } from "./canonical.js";
 import type { OpaqueSaveBlob } from "./client.js";
 import { ALL_DECISION_KINDS, type DecisionKind } from "./decisions.js";
-import type { DomainEvent, EventLogEntry } from "./events.js";
+import type { DomainEvent, EventLogEntry, RevealGrant } from "./events.js";
 import type { EntityId, PromptId, Role, UnitTemplateId } from "./ids.js";
 import { checkStateInvariants, type InvariantCheckOptions } from "./invariants.js";
 import type { PresentationBeat } from "./presentation.js";
@@ -22,7 +22,7 @@ import type {
 } from "./replay-types.js";
 import { getTotalDraws, restoreRng, RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "./rng.js";
 import type { BarrierCommitments } from "./scheduler/types.js";
-import type { GameState } from "./state.js";
+import type { GameState, StarSystemBoardState } from "./state.js";
 import type { UndoBarrierReason } from "./undo.js";
 import { DEFAULT_UNDO_ALLOWLIST, type SerializedUndoState } from "./undo-runtime.js";
 
@@ -59,6 +59,14 @@ const ENTITY_SUBJECT_KEYS: ReadonlySet<string> = new Set([
   "revealedUnitId",
   "guardId",
   "guardedById",
+  "ownerOperativeId",
+  "recipientOperativeId",
+  "pilotId",
+  "leaderId",
+  "attackerLeaderId",
+  "defenderLeaderId",
+  "memberId",
+  "id",
 ]);
 const ENTITY_ARRAY_KEYS: ReadonlySet<string> = new Set([
   "entityIds",
@@ -71,6 +79,10 @@ const ENTITY_ARRAY_KEYS: ReadonlySet<string> = new Set([
   "eliminatedOperativeIds",
   "woundedOperativeIds",
   "capturedOperativeIds",
+  "memberIds",
+  "attackerIds",
+  "defenderIds",
+  "survivorIds",
 ]);
 const ENVIRON_LOCATION_KEYS: ReadonlySet<string> = new Set([
   "environId",
@@ -120,7 +132,6 @@ function collectStructuredEntityEvidence(
   let disclosed = false;
   const attributedEnvirons = new Set<string>();
   const attributedRecords: Record<string, unknown>[] = [];
-  const unscopedEnvirons = new Set<string>();
 
   const addEnvirons = (rec: Record<string, unknown>, target: Set<string>): void => {
     for (const key of ENVIRON_LOCATION_KEYS) {
@@ -131,44 +142,39 @@ function collectStructuredEntityEvidence(
     }
   };
 
-  const visitRecord = (
-    rec: Record<string, unknown>,
-    outerSubjects: ReadonlySet<string> | undefined,
-    depth: number,
-  ): void => {
+  const visitChildren = (rec: Record<string, unknown>, depth: number): void => {
     if (depth > 8) return;
-    const directSubjects = extractDirectSubjectIds(rec);
-    const effectiveSubjects =
-      directSubjects.size > 0 ? directSubjects : (outerSubjects ?? new Set<string>());
-
-    if (effectiveSubjects.has(entityId)) {
-      disclosed = true;
-      addEnvirons(rec, attributedEnvirons);
-      if (effectiveSubjects.size === 1) {
-        attributedRecords.push(rec);
-      }
-    } else if (effectiveSubjects.size === 0) {
-      addEnvirons(rec, unscopedEnvirons);
-    }
-
     for (const [k, v] of Object.entries(rec)) {
       if (k === "summary" || ENTITY_SUBJECT_KEYS.has(k) || ENTITY_ARRAY_KEYS.has(k)) {
         continue;
       }
       if (isPlainRecord(v)) {
-        visitRecord(v, effectiveSubjects.size > 0 ? effectiveSubjects : undefined, depth + 1);
+        visitRecord(v, depth + 1);
       } else if (Array.isArray(v)) {
         for (const item of v) {
           if (isPlainRecord(item)) {
-            visitRecord(item, effectiveSubjects.size > 0 ? effectiveSubjects : undefined, depth + 1);
+            visitRecord(item, depth + 1);
           }
         }
       }
     }
   };
 
-  visitRecord(projEvt.data, undefined, 0);
-  visitRecord(projBeat.detail, undefined, 0);
+  const visitRecord = (rec: Record<string, unknown>, depth: number): void => {
+    if (depth > 8) return;
+    const directSubjects = extractDirectSubjectIds(rec);
+    if (directSubjects.has(entityId)) {
+      disclosed = true;
+      if (directSubjects.size === 1) {
+        addEnvirons(rec, attributedEnvirons);
+        attributedRecords.push(rec);
+      }
+    }
+    visitChildren(rec, depth);
+  };
+
+  visitRecord(projEvt.data, 0);
+  visitRecord(projBeat.detail, 0);
   for (const patch of projBeat.patches) {
     const patchSubjects = new Set<string>();
     for (const id of patch.entityIds) {
@@ -182,31 +188,23 @@ function collectStructuredEntityEvidence(
     }
     if (patchSubjects.has(entityId)) {
       disclosed = true;
-      addEnvirons(patch.detail, attributedEnvirons);
       if (patchSubjects.size === 1) {
+        addEnvirons(patch.detail, attributedEnvirons);
         attributedRecords.push(patch.detail);
       }
     }
-    for (const [k, v] of Object.entries(patch.detail)) {
-      if (k === "summary" || ENTITY_SUBJECT_KEYS.has(k) || ENTITY_ARRAY_KEYS.has(k)) {
-        continue;
-      }
-      if (isPlainRecord(v)) {
-        visitRecord(v, patchSubjects.size > 0 ? patchSubjects : undefined, 1);
-      } else if (Array.isArray(v)) {
-        for (const item of v) {
-          if (isPlainRecord(item)) {
-            visitRecord(item, patchSubjects.size > 0 ? patchSubjects : undefined, 1);
-          }
-        }
-      }
-    }
+    visitChildren(patch.detail, 1);
   }
 
-  if (disclosed) {
-    for (const env of unscopedEnvirons) {
-      attributedEnvirons.add(env);
-    }
+  // Sole top-level container fallback for multi-entity events whose outer record has no direct subject IDs.
+  if (
+    disclosed &&
+    attributedEnvirons.size === 0 &&
+    extractDirectSubjectIds(projEvt.data).size === 0 &&
+    typeof projEvt.data["environId"] === "string" &&
+    projEvt.data["environId"].length > 0
+  ) {
+    attributedEnvirons.add(projEvt.data["environId"]);
   }
 
   return { disclosed, attributedEnvirons, attributedRecords };
@@ -723,6 +721,14 @@ export interface SaveValidationExpectations {
   readonly keepMobileRevealed?: boolean;
   readonly possessionCountsVisible?: boolean;
   readonly undoAllowlist?: ReadonlySet<DecisionKind>;
+  readonly resolveInitialGenesis?: (
+    header: ReplayHeader,
+  ) =>
+    | {
+        readonly board?: StarSystemBoardState;
+        readonly revealGrants?: readonly RevealGrant[];
+      }
+    | undefined;
   readonly verifyUndoCheckpointTransition?: (
     ctx: UndoCheckpointVerificationContext,
   ) => { readonly ok: true } | { readonly ok: false; readonly message: string };
@@ -987,16 +993,31 @@ export function deserializeSaveBlob(
 
   // Validate committed-boundary conservation and frame/prompt structural invariants BEFORE
   // inspecting activeDecisionWindow.prompts or barrierCommitments (prevents native TypeErrors).
+  const initialGenesis =
+    normalizedState.revision > 0 ? expected?.resolveInitialGenesis?.(header) : undefined;
+  const effectiveUnitTemplatesById =
+    expected?.unitTemplatesById ?? expected?.invariants?.unitTemplatesById;
+  const effectiveKeepMobileRevealed =
+    expected?.keepMobileRevealed ?? expected?.invariants?.keepMobileRevealed;
+  const effectivePossessionCountsVisible =
+    expected?.possessionCountsVisible ?? expected?.invariants?.possessionCountsVisible;
+  const effectiveInitialBoard = expected?.invariants?.initialBoard ?? initialGenesis?.board;
+  const effectiveInitialRevealGrants =
+    expected?.invariants?.initialRevealGrants ?? initialGenesis?.revealGrants;
   const mergedInvariantOptions: InvariantCheckOptions = {
     ...expected?.invariants,
-    ...(expected?.unitTemplatesById !== undefined
-      ? { unitTemplatesById: expected.unitTemplatesById }
+    ...(effectiveUnitTemplatesById !== undefined
+      ? { unitTemplatesById: effectiveUnitTemplatesById }
       : {}),
-    ...(expected?.keepMobileRevealed !== undefined
-      ? { keepMobileRevealed: expected.keepMobileRevealed }
+    ...(effectiveKeepMobileRevealed !== undefined
+      ? { keepMobileRevealed: effectiveKeepMobileRevealed }
       : {}),
-    ...(expected?.possessionCountsVisible !== undefined
-      ? { possessionCountsVisible: expected.possessionCountsVisible }
+    ...(effectivePossessionCountsVisible !== undefined
+      ? { possessionCountsVisible: effectivePossessionCountsVisible }
+      : {}),
+    ...(effectiveInitialBoard !== undefined ? { initialBoard: effectiveInitialBoard } : {}),
+    ...(effectiveInitialRevealGrants !== undefined
+      ? { initialRevealGrants: effectiveInitialRevealGrants }
       : {}),
   };
   const inv = checkStateInvariants(normalizedState, mergedInvariantOptions);
@@ -1455,7 +1476,7 @@ export function deserializeSaveBlob(
         }
 
         const board = normalizedState.board;
-        const unitTemplatesById = expected?.unitTemplatesById;
+        const unitTemplatesById = effectiveUnitTemplatesById;
 
         const globalToLocal = new Map<number, number>();
         for (let i = 0; i < expectedVisible.length; i += 1) {
@@ -1542,8 +1563,8 @@ export function deserializeSaveBlob(
             {
               ...(board !== undefined ? { board } : {}),
               ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
-              ...(expected?.keepMobileRevealed !== undefined
-                ? { keepMobileRevealed: expected.keepMobileRevealed }
+              ...(effectiveKeepMobileRevealed !== undefined
+                ? { keepMobileRevealed: effectiveKeepMobileRevealed }
                 : {}),
               currentTurn: authEvt.turn,
               ...(normalizedState.revealGrants !== undefined
@@ -1971,7 +1992,7 @@ export function deserializeSaveBlob(
   // Verify every lastKnownByRole snapshot has valid template-authenticated facts and disclosure basis (TA-P1-3, F2, #2).
   if (finalNormalizedState.board !== undefined && finalNormalizedState.lastKnownByRole !== undefined) {
     const lkBoard = finalNormalizedState.board;
-    const lkTemplates = expected?.unitTemplatesById;
+    const lkTemplates = effectiveUnitTemplatesById;
     for (const r of ["insurgent", "hegemony"] as const) {
       for (const lkSnap of finalNormalizedState.lastKnownByRole[r]) {
         for (const [fk, fv] of Object.entries(lkSnap.disclosedFacts)) {
@@ -1998,11 +2019,15 @@ export function deserializeSaveBlob(
             ...(finalNormalizedState.revealGrants !== undefined
               ? { revealGrants: finalNormalizedState.revealGrants }
               : {}),
-            ...(expected?.keepMobileRevealed !== undefined
-              ? { keepMobileRevealed: expected.keepMobileRevealed }
+            ...(effectiveKeepMobileRevealed !== undefined
+              ? { keepMobileRevealed: effectiveKeepMobileRevealed }
               : {}),
-            ...(expected?.possessionCountsVisible !== undefined
-              ? { possessionCountsVisible: expected.possessionCountsVisible }
+            ...(effectivePossessionCountsVisible !== undefined
+              ? { possessionCountsVisible: effectivePossessionCountsVisible }
+              : {}),
+            ...(effectiveInitialBoard !== undefined ? { initialBoard: effectiveInitialBoard } : {}),
+            ...(effectiveInitialRevealGrants !== undefined
+              ? { initialRevealGrants: effectiveInitialRevealGrants }
               : {}),
           });
           if (!initCheck.ok) {

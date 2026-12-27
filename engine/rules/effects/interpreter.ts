@@ -2166,6 +2166,13 @@ function executeSingleEffect(
   }
 }
 
+const INTERRUPT_SIDE_EFFECT_KINDS: ReadonlySet<EffectSideEffect["kind"]> = new Set([
+  "trigger_search",
+  "found_attack",
+  "trigger_creature_encounter",
+  "trigger_residents_encounter",
+]);
+
 function executeEffectsInternal(
   effects: readonly Effect[],
   state: GameState,
@@ -2191,12 +2198,17 @@ function executeEffectsInternal(
         se.kind === "choose_target_prompt" ||
         se.kind === "reward_assign_prompt",
     );
-    if (pausedForPrompt) {
+    const pausedForInterrupt =
+      ctx.deferPlayerChoices === true &&
+      res.sideEffects.some((se) => INTERRUPT_SIDE_EFFECT_KINDS.has(se.kind));
+    if (pausedForPrompt || pausedForInterrupt) {
       const tail = effects.slice(idx + 1);
       const remainingEffects: readonly Effect[] =
         res.remainingEffects !== undefined
           ? [...res.remainingEffects, ...tail]
-          : [effect, ...tail];
+          : pausedForPrompt
+            ? [effect, ...tail]
+            : tail;
       return {
         state: currentState,
         sideEffects,

@@ -1254,6 +1254,8 @@ export interface InitialLastKnownValidationOptions {
   readonly revealGrants?: readonly RevealGrant[] | undefined;
   readonly keepMobileRevealed?: boolean | undefined;
   readonly possessionCountsVisible?: boolean | undefined;
+  readonly initialBoard?: StarSystemBoardState | undefined;
+  readonly initialRevealGrants?: readonly RevealGrant[] | undefined;
 }
 
 const DYNAMIC_INITIAL_FACT_KEYS: ReadonlySet<string> = new Set([
@@ -1267,8 +1269,8 @@ const DYNAMIC_INITIAL_FACT_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Authenticates a sequence-zero `LastKnownSnapshot` against authoritative board state,
- * reveal rules, and visibility policies for units, operatives, and transports (#2).
+ * Authenticates a sequence-zero `LastKnownSnapshot` against authoritative genesis (or revision-zero)
+ * board state, viewer disclosure eligibility, and visibility policies (#2, P1-2, P2-3).
  */
 export function validateInitialLastKnownSnapshot(
   snap: LastKnownSnapshot,
@@ -1279,6 +1281,13 @@ export function validateInitialLastKnownSnapshot(
   const entityId = snap.entityId;
   const facts = snap.disclosedFacts;
 
+  if (!isPlainRecordValue(facts)) {
+    return {
+      ok: false,
+      reason: "snapshot disclosedFacts must be a plain object",
+    };
+  }
+
   if (snap.observedTurn !== 1) {
     return {
       ok: false,
@@ -1286,7 +1295,17 @@ export function validateInitialLastKnownSnapshot(
     };
   }
 
-  if (!options.isRevisionZero) {
+  const authBoard = options.isRevisionZero ? board : options.initialBoard;
+  const authGrants = options.isRevisionZero ? options.revealGrants : options.initialRevealGrants;
+  const lookupBoard = authBoard ?? board;
+
+  if (authBoard === undefined) {
+    if (snap.observedEnviron !== null) {
+      return {
+        ok: false,
+        reason: "snapshot observedEnviron at observedSeq 0 cannot be corroborated after revision 0",
+      };
+    }
     for (const fk of Object.keys(facts)) {
       if (DYNAMIC_INITIAL_FACT_KEYS.has(fk)) {
         return {
@@ -1298,8 +1317,8 @@ export function validateInitialLastKnownSnapshot(
   }
 
   const rawUnit =
-    isPlainRecordValue(board.units) && Object.hasOwn(board.units, entityId)
-      ? board.units[entityId]
+    isPlainRecordValue(lookupBoard.units) && Object.hasOwn(lookupBoard.units, entityId)
+      ? lookupBoard.units[entityId]
       : undefined;
   if (isPlainRecordValue(rawUnit)) {
     const unit = rawUnit as unknown as StarSystemBoardState["units"][string];
@@ -1309,8 +1328,14 @@ export function validateInitialLastKnownSnapshot(
         ...(options.keepMobileRevealed !== undefined
           ? { keepMobileRevealed: options.keepMobileRevealed }
           : {}),
-        currentTurn: options.currentTurn,
-        ...(options.revealGrants !== undefined ? { revealGrants: options.revealGrants } : {}),
+        currentTurn: authBoard !== undefined ? 1 : options.currentTurn,
+        ...(authBoard !== undefined
+          ? authGrants !== undefined
+            ? { revealGrants: authGrants }
+            : {}
+          : options.revealGrants !== undefined
+            ? { revealGrants: options.revealGrants }
+            : {}),
       });
       if (!visible) {
         return {
@@ -1319,7 +1344,7 @@ export function validateInitialLastKnownSnapshot(
         };
       }
     }
-    if (options.isRevisionZero) {
+    if (authBoard !== undefined) {
       if (snap.observedEnviron !== null && snap.observedEnviron !== unit.environId) {
         return {
           ok: false,
@@ -1343,11 +1368,22 @@ export function validateInitialLastKnownSnapshot(
   }
 
   const rawOp =
-    isPlainRecordValue(board.operatives) && Object.hasOwn(board.operatives, entityId)
-      ? board.operatives[entityId]
+    isPlainRecordValue(lookupBoard.operatives) && Object.hasOwn(lookupBoard.operatives, entityId)
+      ? lookupBoard.operatives[entityId]
       : undefined;
   if (isPlainRecordValue(rawOp)) {
     const op = rawOp as unknown as StarSystemBoardState["operatives"][string];
+    if (op.role !== viewerRole) {
+      const onMapVisible =
+        op.environId !== null &&
+        (op.lane === "mission_stack" || op.lane === "military_stack" || op.lane === "prisoner");
+      if (!onMapVisible) {
+        return {
+          ok: false,
+          reason: `snapshot at observedSeq 0 lacks initial visibility for off-map enemy operative "${entityId}"`,
+        };
+      }
+    }
     if (
       Object.hasOwn(facts, "possessionCount") &&
       op.role !== viewerRole &&
@@ -1358,7 +1394,7 @@ export function validateInitialLastKnownSnapshot(
         reason: `enemy operative "${entityId}" possessionCount is hidden`,
       };
     }
-    if (options.isRevisionZero) {
+    if (authBoard !== undefined) {
       if (snap.observedEnviron !== null && snap.observedEnviron !== op.environId) {
         return {
           ok: false,
@@ -1385,8 +1421,8 @@ export function validateInitialLastKnownSnapshot(
       }
       if (Object.hasOwn(facts, "possessionCount")) {
         let actualCount = 0;
-        if (isPlainRecordValue(board.possessions)) {
-          for (const rawPos of Object.values(board.possessions)) {
+        if (isPlainRecordValue(authBoard.possessions)) {
+          for (const rawPos of Object.values(authBoard.possessions)) {
             if (
               isPlainRecordValue(rawPos) &&
               rawPos["zone"] === "owned" &&
@@ -1408,12 +1444,21 @@ export function validateInitialLastKnownSnapshot(
   }
 
   const rawTr =
-    isPlainRecordValue(board.transports) && Object.hasOwn(board.transports, entityId)
-      ? board.transports[entityId]
+    isPlainRecordValue(lookupBoard.transports) && Object.hasOwn(lookupBoard.transports, entityId)
+      ? lookupBoard.transports[entityId]
       : undefined;
   if (isPlainRecordValue(rawTr)) {
     const tr = rawTr as unknown as StarSystemBoardState["transports"][string];
-    if (options.isRevisionZero) {
+    if (tr.role !== viewerRole) {
+      const onMapVisible = tr.zone === "on_map" && tr.environId !== null;
+      if (!onMapVisible) {
+        return {
+          ok: false,
+          reason: `snapshot at observedSeq 0 lacks initial visibility for off-map enemy transport "${entityId}"`,
+        };
+      }
+    }
+    if (authBoard !== undefined) {
       if (snap.observedEnviron !== null && snap.observedEnviron !== tr.environId) {
         return {
           ok: false,
@@ -1427,8 +1472,13 @@ export function validateInitialLastKnownSnapshot(
         };
       }
     }
+    return { ok: true };
   }
-  return { ok: true };
+
+  return {
+    ok: false,
+    reason: `snapshot at observedSeq 0 is not supported for entity "${entityId}"`,
+  };
 }
 
 /**
@@ -1552,6 +1602,9 @@ export function validateLastKnownDisclosedFact(
         return { ok: false, reason: `invalid role ${formatUntrustedValue(value)}` };
       }
       if (hasBoard) {
+        if (!isUnit && !isOp && !isTransport) {
+          return { ok: false, reason: "role applies only to units, operatives, and transports" };
+        }
         if (isUnit && unitRecord!["role"] !== value) {
           return { ok: false, reason: "role does not match unit role" };
         }
@@ -1616,6 +1669,9 @@ export function projectLastKnownForRole(
   revealGrants?: readonly RevealGrant[],
   keepMobileRevealed?: boolean,
   possessionCountsVisible?: boolean,
+  isRevisionZero?: boolean,
+  initialBoard?: StarSystemBoardState,
+  initialRevealGrants?: readonly RevealGrant[],
 ): LastKnownSnapshot[] {
   if (!Array.isArray(snapshots) || snapshots.length === 0) {
     return [];
@@ -1656,19 +1712,6 @@ export function projectLastKnownForRole(
     ) {
       continue;
     }
-    if (snap.observedSeq === 0 && board !== undefined) {
-      const initCheck = validateInitialLastKnownSnapshot(snap, viewerRole, board, {
-        isRevisionZero: maxViewerSeq === 0,
-        currentTurn,
-        unitTemplatesById,
-        revealGrants,
-        keepMobileRevealed,
-        possessionCountsVisible,
-      });
-      if (!initCheck.ok) {
-        continue;
-      }
-    }
     if (snap.observedEnviron !== null) {
       if (typeof snap.observedEnviron !== "string" || snap.observedEnviron.length === 0) {
         continue;
@@ -1683,6 +1726,21 @@ export function projectLastKnownForRole(
       Array.isArray(snap.disclosedFacts)
     ) {
       continue;
+    }
+    if (snap.observedSeq === 0 && board !== undefined) {
+      const initCheck = validateInitialLastKnownSnapshot(snap, viewerRole, board, {
+        isRevisionZero: isRevisionZero ?? false,
+        currentTurn,
+        unitTemplatesById,
+        revealGrants,
+        keepMobileRevealed,
+        possessionCountsVisible,
+        initialBoard,
+        initialRevealGrants,
+      });
+      if (!initCheck.ok) {
+        continue;
+      }
     }
     const cleanFacts: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(snap.disclosedFacts)) {

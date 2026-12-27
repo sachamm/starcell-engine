@@ -10,6 +10,7 @@ import {
   hasActiveRevealGrant,
   materializeBeatsForRole,
   projectEventsForRole,
+  projectLastKnownForRole,
   projectStateForSide,
 } from "../../engine/core/projection/index.js";
 import {
@@ -3147,4 +3148,582 @@ test("Pre-review #2, #3, #6, #7, #8: lastKnown auth, fail-closed grant expiry, m
       }),
     (err: unknown) => err instanceof ReplayValidationError && err.code === "INVARIANT_VIOLATION",
   );
+});
+
+test("Pre-review b3519b8 fixes: nested attribution, initial entity visibility, rev-0 lifecycle, interrupt options, and safe board diagnostics", async () => {
+  const templates = makeTemplates();
+  const catalogWithUnits = {
+    ...new LocalGameHost(makeState()).getRoleView("insurgent").catalog,
+    units: [...templates.values()],
+  };
+  const makeV3Snapshot = (
+    state: GameState,
+    projectedHistory?: AuthoritativeSaveSnapshot["projectedHistory"],
+  ): AuthoritativeSaveSnapshot => {
+    const hash = computeStateHash(state);
+    const stateHashesByRevision: Record<number, string> = {};
+    for (let r = 0; r <= state.revision; r += 1) {
+      stateHashesByRevision[r] = hash;
+    }
+    return {
+      header: {
+        formatVersion: 1,
+        stateSchemaVersion: 1,
+        commandSchemaVersion: 1,
+        rulesVersion: "0.1.0",
+        rulesFingerprint: state.rulesFingerprint ?? "mock-rules-fp",
+        campaignId: state.campaignId,
+        campaignVersion: "0.1.0",
+        campaignFingerprint: state.campaignFingerprint ?? "mock-campaign-fp",
+        scenarioId: state.scenarioId,
+        setup: {},
+        rng: {
+          algorithm: "xoshiro128ss-v1",
+          initializationVersion: 1,
+          seed: state.rng.seed,
+        },
+      },
+      state,
+      stateHash: hash,
+      stateHashVersion: 2,
+      barrierCommitments: null,
+      undoState: null,
+      replayPosition: state.actionLog.length,
+      stateHashesByRevision,
+      projectedHistory: projectedHistory ?? {
+        projectionVersion: CURRENT_PROJECTION_POLICY_VERSION,
+        eventsByRole: { insurgent: [], hegemony: [] },
+        beatsByRole: { insurgent: [], hegemony: [] },
+        projectedEventCount: 0,
+      },
+    };
+  };
+
+  const baseBoard = makeBoard({
+    operatives: {
+      op_ins_1: {
+        id: "op_ins_1",
+        role: "insurgent",
+        environId: "env_01",
+        lane: "mission_stack",
+        wounds: 0,
+        detected: false,
+        actedThisTurn: false,
+        disabledThisPhase: false,
+        movedThisSegment: false,
+        guardedById: null,
+        transportId: null,
+        activeModifiers: [],
+      },
+      op_ins_2: {
+        id: "op_ins_2",
+        role: "insurgent",
+        environId: "env_01",
+        lane: "mission_stack",
+        wounds: 1,
+        detected: false,
+        actedThisTurn: false,
+        disabledThisPhase: false,
+        movedThisSegment: false,
+        guardedById: null,
+        transportId: null,
+        activeModifiers: [],
+      },
+      op_heg_1: {
+        id: "op_heg_1",
+        role: "hegemony",
+        environId: "env_01",
+        lane: "mission_stack",
+        wounds: 0,
+        detected: false,
+        actedThisTurn: false,
+        disabledThisPhase: false,
+        movedThisSegment: false,
+        guardedById: null,
+        transportId: null,
+        activeModifiers: [],
+      },
+      op_heg_res: {
+        id: "op_heg_res",
+        role: "hegemony",
+        environId: null,
+        lane: "reserve",
+        wounds: 0,
+        detected: false,
+        actedThisTurn: false,
+        disabledThisPhase: false,
+        movedThisSegment: false,
+        guardedById: null,
+        transportId: null,
+        activeModifiers: [],
+      },
+    },
+    environs: {
+      ...makeBoard().environs,
+      env_02: {
+        ...makeBoard().environs["env_01"]!,
+        id: "env_02",
+      },
+    },
+    planets: {
+      ...makeBoard().planets,
+      planet_01: {
+        ...makeBoard().planets["planet_01"]!,
+        environIds: ["env_01", "env_02"],
+      },
+    },
+    transports: {
+      tr_heg_deck: {
+        id: "tr_heg_deck",
+        role: "hegemony",
+        zone: "deck",
+        environId: null,
+        ownerOperativeId: null,
+        damaged: false,
+        movedThisSegment: false,
+      },
+    },
+    possessions: {
+      secret_item: {
+        id: "secret_item",
+        zone: "owned",
+        ownerOperativeId: "op_heg_1",
+        confiscatedByRole: null,
+        usedThisPhaseCount: {},
+        declaredInContext: null,
+      },
+    },
+  });
+
+  const makeProjectedHistoryForEvent = (evt: DomainEvent): AuthoritativeSaveSnapshot["projectedHistory"] => ({
+    projectionVersion: CURRENT_PROJECTION_POLICY_VERSION,
+    eventsByRole: {
+      insurgent: projectEventsForRole([evt], "insurgent", 0, {
+        board: baseBoard,
+        unitTemplatesById: templates,
+        currentTurn: 1,
+      }),
+      hegemony: projectEventsForRole([evt], "hegemony", 0, {
+        board: baseBoard,
+        unitTemplatesById: templates,
+        currentTurn: 1,
+      }),
+    },
+    beatsByRole: {
+      insurgent: materializeBeatsForRole([evt], "insurgent", 0, {
+        board: baseBoard,
+        unitTemplatesById: templates,
+        currentTurn: 1,
+      }),
+      hegemony: materializeBeatsForRole([evt], "hegemony", 0, {
+        board: baseBoard,
+        unitTemplatesById: templates,
+        currentTurn: 1,
+      }),
+    },
+    projectedEventCount: 1,
+  });
+
+  // P1-1: nested subject / map / ownerOperativeId / sibling environ / mismatched patch must NOT authenticate op_ins_1
+  const crossCases: {
+    readonly label: string;
+    readonly payload: Record<string, unknown>;
+    readonly observedEnviron: string | null;
+    readonly disclosedFacts: Record<string, unknown>;
+  }[] = [
+    {
+      label: "nested victim.id",
+      payload: { operativeId: "op_ins_1", victim: { id: "op_ins_2", wounds: 1 } },
+      observedEnviron: null,
+      disclosedFacts: { wounds: 1 },
+    },
+    {
+      label: "byOperative map",
+      payload: { operativeId: "op_ins_1", byOperative: { op_ins_2: { wounds: 1 } } },
+      observedEnviron: null,
+      disclosedFacts: { wounds: 1 },
+    },
+    {
+      label: "nested ownerOperativeId",
+      payload: { operativeId: "op_ins_1", nested: { ownerOperativeId: "op_ins_2", wounds: 1 } },
+      observedEnviron: null,
+      disclosedFacts: { wounds: 1 },
+    },
+    {
+      label: "unrelated sibling environId",
+      payload: { operativeId: "op_ins_1", environId: "env_01", sibling: { environId: "env_02" } },
+      observedEnviron: "env_02",
+      disclosedFacts: {},
+    },
+    {
+      label: "patch entityIds mismatch",
+      payload: {
+        patches: [
+          {
+            kind: "operative_moved",
+            entityIds: ["op_ins_1"],
+            detail: { operativeId: "op_ins_2", environId: "env_02" },
+          },
+        ],
+      },
+      observedEnviron: "env_02",
+      disclosedFacts: {},
+    },
+  ];
+  for (const tc of crossCases) {
+    const evt: DomainEvent = {
+      id: "evt_p1_1",
+      seq: 1,
+      turn: 1,
+      phase: "mission",
+      kind: "operative.updated",
+      actorRole: "hegemony",
+      visibility: "public",
+      payload: tc.payload,
+    };
+    const st = makeState({
+      board: baseBoard,
+      events: [evt],
+      eventVisibilityBySeq: { 1: { insurgent: [], hegemony: [] } },
+      lastKnownByRole: {
+        insurgent: [
+          {
+            entityId: "op_ins_1",
+            observedTurn: 1,
+            observedSeq: 1,
+            observedEnviron: tc.observedEnviron,
+            disclosedFacts: tc.disclosedFacts,
+          },
+        ],
+        hegemony: [],
+      },
+    });
+    assert.throws(
+      () =>
+        deserializeSaveBlob(
+          serializeSaveBlob(makeV3Snapshot(st, makeProjectedHistoryForEvent(evt))),
+          { unitTemplatesById: templates },
+        ),
+      (err: unknown) => err instanceof ReplayValidationError && err.code === "INVALID_CONTINUATION",
+      `Must reject ${tc.label}`,
+    );
+  }
+
+  // P1-2: initial snapshots must reject enemy reserve operatives, off-map transports, and possessions
+  const hiddenInitialCases: {
+    readonly label: string;
+    readonly entityId: string;
+    readonly observedEnviron: string | null;
+    readonly disclosedFacts: Record<string, unknown>;
+  }[] = [
+    {
+      label: "enemy reserve operative",
+      entityId: "op_heg_res",
+      observedEnviron: null,
+      disclosedFacts: { lane: "reserve", wounds: 0 },
+    },
+    {
+      label: "enemy off-map transport",
+      entityId: "tr_heg_deck",
+      observedEnviron: null,
+      disclosedFacts: { damaged: false },
+    },
+    {
+      label: "enemy possession with fabricated role",
+      entityId: "secret_item",
+      observedEnviron: null,
+      disclosedFacts: { role: "insurgent" },
+    },
+  ];
+  for (const tc of hiddenInitialCases) {
+    const st = makeState({
+      board: baseBoard,
+      lastKnownByRole: {
+        insurgent: [
+          {
+            entityId: tc.entityId,
+            observedTurn: 1,
+            observedSeq: 0,
+            observedEnviron: tc.observedEnviron,
+            disclosedFacts: tc.disclosedFacts,
+          },
+        ],
+        hegemony: [],
+      },
+    });
+    assert.equal(checkStateInvariants(st, { unitTemplatesById: templates }).ok, false, tc.label);
+    const blob = serializeSaveBlob(makeV3Snapshot(st));
+    assert.throws(
+      () => deserializeSaveBlob(blob, { unitTemplatesById: templates }),
+      (err: unknown) =>
+        err instanceof ReplayValidationError &&
+        (err.code === "INVARIANT_VIOLATION" || err.code === "INVALID_CONTINUATION"),
+      `standalone deserializeSaveBlob must reject ${tc.label}`,
+    );
+    const nonKernelHost = new LocalGameHost(makeState({ board: baseBoard }), {
+      catalog: catalogWithUnits,
+      replayHeader: {
+        rulesFingerprint: st.rulesFingerprint ?? "mock-rules-fp",
+        campaignFingerprint: st.campaignFingerprint ?? "mock-campaign-fp",
+      },
+    });
+    assert.throws(
+      () => nonKernelHost.importSave(blob),
+      (err: unknown) =>
+        err instanceof ReplayValidationError &&
+        (err.code === "INVARIANT_VIOLATION" || err.code === "INVALID_CONTINUATION"),
+      `non-kernel importSave must reject ${tc.label}`,
+    );
+    assert.equal(
+      (projectStateForSide(st, "insurgent", { unitTemplatesById: templates }).lastKnown ?? []).some(
+        (s) => s.entityId === tc.entityId,
+      ),
+      false,
+      `projectStateForSide must drop ${tc.label}`,
+    );
+  }
+
+  // P2-3: valid rev-0 operative snapshot allows first command via initialBoard; rev-1 without initialBoard rejects fabricated observedEnviron
+  const rev0OpState = makeState({
+    board: baseBoard,
+    lastKnownByRole: {
+      insurgent: [
+        {
+          entityId: "op_heg_1",
+          observedTurn: 1,
+          observedSeq: 0,
+          observedEnviron: "env_01",
+          disclosedFacts: { wounds: 0 },
+        },
+      ],
+      hegemony: [],
+    },
+  });
+  const modA = createMockDomainModuleA();
+  const revKernel = composeRulesKernel(
+    [
+      {
+        ...modA,
+        phaseDriver: {
+          advance(state) {
+            const b = state.board!;
+            const nextSeq = b.allocators.nextPromptSeq;
+            return {
+              state: {
+                ...state,
+                board: { ...b, allocators: { ...b.allocators, nextPromptSeq: nextSeq + 1 } },
+              },
+              step: {
+                kind: "await",
+                frame: {
+                  kind: "stabilization",
+                  frameId: `stab_p23_${nextSeq}`,
+                  pendingCustodyIds: [],
+                  pendingTransportReassignments: [],
+                  pendingStackOverflowEnvironIds: [],
+                  controlFixpointPending: false,
+                  instantVictoryCheckPending: false,
+                },
+                decision: {
+                  mode: "single",
+                  prompt: {
+                    promptId: `prompt_${nextSeq}`,
+                    role: "insurgent",
+                    kind: "ops.reorganize",
+                    context: { environId: "env_01" },
+                  },
+                },
+              },
+            };
+          },
+        },
+      },
+      createMockDomainModuleB(),
+    ],
+    createMockRuleContext(),
+    createMockIntentKernel(),
+  );
+  const p23Host = new LocalGameHost(rev0OpState, {
+    kernel: revKernel,
+    catalog: catalogWithUnits,
+    sessionMode: "solo",
+    humanRole: "insurgent",
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  const p23Seat = p23Host.createSeatClient("insurgent");
+  const p23View = await p23Seat.getView();
+  const p23Submit = await p23Seat.submit({
+    expectedView: p23View.view,
+    promptId: p23View.observed.visiblePrompts![0]!.promptId,
+    action: { kind: "ops.reorganize", payload: {} },
+  });
+  assert.equal(p23Submit.ok, true);
+  assert.equal(p23Host.getStateSnapshot().revision, 1);
+
+  const unrelatedEvt: DomainEvent = {
+    id: "evt_unrel",
+    seq: 1,
+    turn: 1,
+    phase: "movement",
+    kind: "ops.reorganized",
+    actorRole: "insurgent",
+    visibility: "public",
+    payload: { summary: "noop" },
+  };
+  const rev1ForgedEnv = makeState({
+    revision: 1,
+    actionLog: [
+      {
+        revision: 1,
+        turn: 1,
+        phase: "movement",
+        role: "insurgent",
+        action: { type: "ops.reorganize", data: {} },
+      },
+    ],
+    board: baseBoard,
+    events: [unrelatedEvt],
+    eventVisibilityBySeq: { 1: { insurgent: [], hegemony: [] } },
+    lastKnownByRole: {
+      insurgent: [
+        {
+          entityId: "op_heg_1",
+          observedTurn: 1,
+          observedSeq: 0,
+          observedEnviron: "env_01",
+          disclosedFacts: {},
+        },
+      ],
+      hegemony: [],
+    },
+  });
+  assert.equal(
+    (projectStateForSide(rev1ForgedEnv, "insurgent", { unitTemplatesById: templates }).lastKnown ?? []).some(
+      (s) => s.entityId === "op_heg_1",
+    ),
+    false,
+  );
+  assert.throws(
+    () =>
+      deserializeSaveBlob(
+        serializeSaveBlob(makeV3Snapshot(rev1ForgedEnv, makeProjectedHistoryForEvent(unrelatedEvt))),
+        { unitTemplatesById: templates },
+      ),
+    (err: unknown) =>
+      err instanceof ReplayValidationError &&
+      (err.code === "INVARIANT_VIOLATION" || err.code === "INVALID_CONTINUATION"),
+  );
+
+  // P2-5: ownerOperativeId authenticates static role; nested invariants.unitTemplatesById matches top-level
+  const posEvt: DomainEvent = {
+    id: "evt_pos",
+    seq: 1,
+    turn: 1,
+    phase: "mission",
+    kind: "possession.acquired",
+    actorRole: "insurgent",
+    visibility: "public",
+    payload: { possessionId: "secret_item", ownerOperativeId: "op_ins_1" },
+  };
+  const posState = makeState({
+    board: baseBoard,
+    events: [posEvt],
+    eventVisibilityBySeq: { 1: { insurgent: [], hegemony: [] } },
+    lastKnownByRole: {
+      insurgent: [
+        {
+          entityId: "op_ins_1",
+          observedTurn: 1,
+          observedSeq: 1,
+          observedEnviron: null,
+          disclosedFacts: { role: "insurgent" },
+        },
+      ],
+      hegemony: [],
+    },
+  });
+  assert.doesNotThrow(() =>
+    deserializeSaveBlob(serializeSaveBlob(makeV3Snapshot(posState, makeProjectedHistoryForEvent(posEvt))), {
+      unitTemplatesById: templates,
+    }),
+  );
+
+  const revealedPatrolBoard = makeBoard({
+    units: {
+      u_heg_1: { ...makeBoard().units["u_heg_1"]!, revealed: true },
+    },
+  });
+  const nestedTplState = makeState({
+    board: revealedPatrolBoard,
+    lastKnownByRole: {
+      insurgent: [
+        {
+          entityId: "u_heg_1",
+          observedTurn: 1,
+          observedSeq: 0,
+          observedEnviron: "env_01",
+          disclosedFacts: { category: "patrol", environCombat: 1 },
+        },
+      ],
+      hegemony: [],
+    },
+  });
+  assert.doesNotThrow(() =>
+    deserializeSaveBlob(serializeSaveBlob(makeV3Snapshot(nestedTplState)), {
+      invariants: { unitTemplatesById: templates },
+    }),
+  );
+
+  // P3-6: disclosedFacts: null at observedSeq: 0 returns [] without throwing TypeError
+  const nullFactsSnap = {
+    entityId: "op_heg_1",
+    observedTurn: 1,
+    observedSeq: 0,
+    observedEnviron: "env_01",
+    disclosedFacts: null as unknown as Record<string, unknown>,
+  };
+  assert.deepEqual(
+    projectLastKnownForRole([nullFactsSnap], "insurgent", 0, 1, baseBoard, undefined, templates, undefined, false, false, true),
+    [],
+  );
+  assert.deepEqual(
+    projectStateForSide(makeState({ board: baseBoard, lastKnownByRole: { insurgent: [nullFactsSnap], hegemony: [] } }), "insurgent", {
+      unitTemplatesById: templates,
+    }).lastKnown,
+    [],
+  );
+
+  // P3-7: { toString: null } in unit role/status and operative lane returns structured INVARIANT_VIOLATION, never TypeError
+  const badUnitRole = JSON.parse(
+    JSON.stringify(
+      makeState({
+        board: makeBoard({
+          units: { u_heg_1: { ...makeBoard().units["u_heg_1"]!, role: { toString: null } as unknown as "hegemony" } },
+        }),
+      }),
+    ),
+  ) as GameState;
+  const badUnitStatus = JSON.parse(
+    JSON.stringify(
+      makeState({
+        board: makeBoard({
+          units: { u_heg_1: { ...makeBoard().units["u_heg_1"]!, status: { toString: null } as unknown as "on_map" } },
+        }),
+      }),
+    ),
+  ) as GameState;
+  const badOpLane = JSON.parse(
+    JSON.stringify(
+      makeState({
+        board: makeBoard({
+          operatives: { op_ins_1: { ...baseBoard.operatives["op_ins_1"]!, lane: { toString: null } as unknown as "mission_stack" } },
+        }),
+      }),
+    ),
+  ) as GameState;
+  for (const badState of [badUnitRole, badUnitStatus, badOpLane]) {
+    const res = checkStateInvariants(badState, { unitTemplatesById: templates });
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.ok(res.violations.length > 0);
+  }
 });

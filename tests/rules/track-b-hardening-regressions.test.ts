@@ -3004,3 +3004,217 @@ test("Pre-review #5: rebellion_spawn is dispatched from event options, chained c
     if (c1.step.kind === "push") assert.equal(c1.step.child.kind, "rebellion_spawn");
   }
 });
+
+test("Pre-review b3519b8 P2-4: interrupts preceding deferred rewards/targets execute first and resume tail", () => {
+  const makeInterruptEnv = (
+    eventEffects: CampaignPack["events"][number]["urban"]["event"]["effects"],
+    includeEnemyForces: boolean,
+  ) => {
+    const baseCampaign = loadSandbox();
+    const baseCard = baseCampaign.events[0]!;
+    const eventDef = {
+      id: "evt_p24_interrupt_tail",
+      tags: [] as const,
+      targetScope: "environ" as const,
+      effects: eventEffects,
+    };
+    const patchedCard = {
+      ...baseCard,
+      urban: { ...baseCard.urban, event: eventDef, letters: [] as const },
+      special: { ...baseCard.special, event: eventDef, letters: [] as const },
+      wild: { ...baseCard.wild, event: eventDef, letters: [] as const },
+    };
+    const patchedCampaign: CampaignPack = {
+      ...baseCampaign,
+      events: [patchedCard, ...baseCampaign.events.slice(1)],
+    };
+    const kernel = createStarSystemKernel(patchedCampaign);
+    const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+    const base = createStarSystemGameState({
+      campaign: patchedCampaign,
+      scenarioId: "scn_spark",
+      seed: "00000000000000000000000000000024",
+    });
+    const board = base.board!;
+    const envId = Object.keys(board.environs).sort()[0]!;
+    const planetId = board.environs[envId]!.planetId;
+    const insOps = Object.values(board.operatives).filter((o) => o.role === "insurgent");
+    const hegOps = Object.values(board.operatives).filter((o) => o.role === "hegemony");
+    const hegTemplate = patchedCampaign.units.find((u) => u.role === "hegemony" && u.hiddenStrength)!;
+    assert.ok(insOps.length >= 2 && hegOps.length >= 1);
+    const op1 = insOps[0]!.id;
+    const op2 = insOps[1]!.id;
+    const hOp1 = hegOps[0]!.id;
+    const deckPoss = Object.fromEntries(
+      Object.entries(board.possessions).map(([id, p]) => [id, { ...p, zone: "deck" as const, ownerOperativeId: null }]),
+    );
+    const nextUnits: GameState["board"] extends infer B
+      ? B extends { units: infer U }
+        ? U
+        : never
+      : never = includeEnemyForces
+      ? {
+          u_p24_h: {
+            id: "u_p24_h",
+            templateId: hegTemplate.id,
+            role: "hegemony",
+            environId: envId,
+            status: "on_map",
+            originEnvironId: null,
+            movedThisSegment: false,
+            reactedThisSegment: false,
+            revealed: false,
+          },
+        }
+      : {};
+    const state: GameState = {
+      ...base,
+      phase: "mission",
+      activeTurnRole: "insurgent",
+      board: {
+        ...board,
+        activeTurnPhase: "mission",
+        planets: {
+          ...board.planets,
+          [planetId]: { ...board.planets[planetId]!, controlState: "hegemony_controlled", loyalty: -2 },
+        },
+        units: nextUnits,
+        operatives: {
+          ...board.operatives,
+          [op1]: { ...board.operatives[op1]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+          [op2]: { ...board.operatives[op2]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+          ...(includeEnemyForces
+            ? {
+                [hOp1]: { ...board.operatives[hOp1]!, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false },
+              }
+            : {}),
+        },
+        possessions: deckPoss,
+        missionGroups: {
+          grp_p24: {
+            id: "grp_p24",
+            role: "insurgent",
+            environId: envId,
+            missionCode: "D",
+            memberIds: [op1, op2],
+            targetOperativeId: null,
+            isCamp: false,
+            declaredPossessionIds: [],
+            accumulatedLetters: 0,
+            banked: false,
+            aborted: false,
+            completed: false,
+            searchedThisPhase: false,
+          },
+        },
+      },
+    };
+    const cardFrame: MissionCardFrame = {
+      kind: "mission_card",
+      frameId: "mc_p24",
+      environId: envId,
+      cardId: patchedCard.id,
+      eventCursor: 0,
+      letterCursor: 0,
+      processedTargetIds: [],
+      pendingMultiGroupCompletionIds: [],
+    };
+    return { services, state, cardFrame, op1 };
+  };
+
+  // 1. trigger_search -> acquire_possession: pushes search FIRST, then awaits reward.assign on child_complete
+  {
+    const { services, state, cardFrame, op1 } = makeInterruptEnv(
+      [
+        { kind: "trigger_search" as const, onlyUnsearchedGroup: true, allowTwoSearches: false },
+        { kind: "acquire_possession" as const, count: 1 },
+      ],
+      true,
+    );
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    assert.equal(s1.step.kind, "push");
+    if (s1.step.kind !== "push") return;
+    assert.equal(s1.step.child.kind, "search");
+    const s2 = handleMissionCardFrame(s1.state, s1.step.parent as MissionCardFrame, services, {
+      kind: "child_complete",
+      result: { frameId: s1.step.child.frameId, kind: "search", status: "completed", payload: {} },
+    });
+    assert.ok(s2.step.kind === "await" && s2.step.decision.mode === "single" && s2.step.decision.prompt.kind === "reward.assign");
+    const s3 = handleMissionCardFrame(s2.state, s2.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "reward.assign", payload: { recipientOperativeId: op1 } },
+    });
+    assert.equal(s3.step.kind, "continue");
+    if (s3.step.kind === "continue" && s3.step.frame.kind === "mission_card") {
+      assert.equal(s3.step.frame.eventCursor, 1);
+    }
+  }
+
+  // 2. found_attack(non_phasing_choice) -> acquire_possession -> start_rebellion: chooseForce -> combat -> reward -> spawn
+  {
+    const { services, state, cardFrame, op1 } = makeInterruptEnv(
+      [
+        { kind: "found_attack" as const, attackers: "non_phasing_choice" as const },
+        { kind: "acquire_possession" as const, count: 1 },
+        { kind: "start_rebellion" as const },
+      ],
+      true,
+    );
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    assert.ok(s1.step.kind === "await" && s1.step.decision.mode === "single" && s1.step.decision.prompt.kind === "event.chooseForce");
+    const s2 = handleMissionCardFrame(s1.state, s1.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "hegemony",
+      action: { kind: "event.chooseForce", payload: { force: "operatives" } },
+    });
+    assert.equal(s2.step.kind, "push");
+    if (s2.step.kind !== "push") return;
+    assert.equal(s2.step.child.kind, "operative_combat");
+    const s3 = handleMissionCardFrame(s2.state, s2.step.parent as MissionCardFrame, services, {
+      kind: "child_complete",
+      result: { frameId: s2.step.child.frameId, kind: "operative_combat", status: "completed", payload: {} },
+    });
+    assert.ok(s3.step.kind === "await" && s3.step.decision.mode === "single" && s3.step.decision.prompt.kind === "reward.assign");
+    const s4 = handleMissionCardFrame(s3.state, s3.step.frame as MissionCardFrame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "reward.assign", payload: { recipientOperativeId: op1 } },
+    });
+    assert.equal(s4.step.kind, "push");
+    if (s4.step.kind === "push") assert.equal(s4.step.child.kind, "rebellion_spawn");
+  }
+
+  // 3. found_attack(operatives) -> wound_operative: pushes combat FIRST, then awaits missions.chooseTarget on child_complete
+  {
+    const { services, state, cardFrame } = makeInterruptEnv(
+      [
+        { kind: "found_attack" as const, attackers: "operatives" as const },
+        { kind: "wound_operative" as const, chooser: "phasing" as const, target: "any_mission_operative_in_environ" as const, wounds: 1 },
+      ],
+      true,
+    );
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    assert.equal(s1.step.kind, "push");
+    if (s1.step.kind !== "push") return;
+    assert.equal(s1.step.child.kind, "operative_combat");
+    const s2 = handleMissionCardFrame(s1.state, s1.step.parent as MissionCardFrame, services, {
+      kind: "child_complete",
+      result: { frameId: s1.step.child.frameId, kind: "operative_combat", status: "completed", payload: {} },
+    });
+    assert.ok(s2.step.kind === "await" && s2.step.decision.mode === "single" && s2.step.decision.prompt.kind === "missions.chooseTarget");
+  }
+
+  // 4. No-op found_attack(squad) -> acquire_possession (no enemy units): advances directly to reward.assign
+  {
+    const { services, state, cardFrame } = makeInterruptEnv(
+      [
+        { kind: "found_attack" as const, attackers: "squad" as const },
+        { kind: "acquire_possession" as const, count: 1 },
+      ],
+      false,
+    );
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    assert.ok(s1.step.kind === "await" && s1.step.decision.mode === "single" && s1.step.decision.prompt.kind === "reward.assign");
+  }
+});

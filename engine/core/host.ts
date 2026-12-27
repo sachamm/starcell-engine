@@ -21,7 +21,7 @@ import type {
 } from "./client.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type RulesetConfig } from "./config.js";
 import type { DecisionKind, DecisionWindow, PendingDecision, VisiblePrompt } from "./decisions.js";
-import type { DomainEvent, EventLogEntry } from "./events.js";
+import type { DomainEvent, EventLogEntry, RevealGrant } from "./events.js";
 import type { CardId, EntityId, PromptId, Role, ScenarioId, UnitTemplateId } from "./ids.js";
 import {
   checkStateInvariants,
@@ -76,7 +76,7 @@ import {
   type BarrierCommitments,
   type TransactionUndoFlags,
 } from "./scheduler/index.js";
-import type { GameState } from "./state.js";
+import type { GameState, StarSystemBoardState } from "./state.js";
 import type { GameHost, SubmitActionResult } from "./kernel.js";
 import type { UndoStatus } from "./undo.js";
 import {
@@ -358,6 +358,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   #projectedEventCount = 0;
   #initialGenesisState: GameState;
   #initialGenesisHash: string;
+  #activeInitialBoard: StarSystemBoardState | undefined;
+  #activeInitialRevealGrants: readonly RevealGrant[] | undefined;
   #sessionGeneration = 0;
   readonly #notificationQueue: QueuedNotification[] = [];
   #dispatchingNotifications = false;
@@ -432,6 +434,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     );
     this.#initialGenesisState = deepCloneJson(this.#state);
     this.#initialGenesisHash = this.#stateHashesByRevision[this.#state.revision]!;
+    this.#activeInitialBoard =
+      this.#initialGenesisState.board !== undefined
+        ? deepCloneJson(this.#initialGenesisState.board)
+        : undefined;
+    this.#activeInitialRevealGrants =
+      this.#initialGenesisState.revealGrants !== undefined
+        ? deepCloneJson(this.#initialGenesisState.revealGrants)
+        : undefined;
   }
 
   #makeViewVersion<R extends Role>(
@@ -789,6 +799,12 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       keepMobileRevealed: this.#getRulesetConfig().variantFlags.keepMobileRevealed,
       possessionCountsVisible: this.#getRulesetConfig().visibility.possessionCountsVisible,
       unitTemplatesById: this.#unitTemplatesById,
+      ...(this.#activeInitialBoard !== undefined
+        ? { initialBoard: this.#activeInitialBoard }
+        : {}),
+      ...(this.#activeInitialRevealGrants !== undefined
+        ? { initialRevealGrants: this.#activeInitialRevealGrants }
+        : {}),
     };
   }
 
@@ -822,6 +838,12 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ...(committedRoles !== undefined ? { barrierCommittedRoles: committedRoles } : {}),
       ...(seatToken !== undefined ? { seatPromptToken: seatToken } : {}),
       undoStatus,
+      ...(this.#activeInitialBoard !== undefined
+        ? { initialBoard: this.#activeInitialBoard }
+        : {}),
+      ...(this.#activeInitialRevealGrants !== undefined
+        ? { initialRevealGrants: this.#activeInitialRevealGrants }
+        : {}),
     };
   }
 
@@ -1560,6 +1582,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ? { invariants: { expectedDeckMultiset: this.#expectedDeckMultiset } }
         : {}),
     };
+    let resolvedImportedInitialBoard = this.#activeInitialBoard;
+    let resolvedImportedInitialGrants = this.#activeInitialRevealGrants;
     const expectations: SaveValidationExpectations = {
       ...baseExpectations,
       unitTemplatesById: baseExpectations.unitTemplatesById ?? this.#unitTemplatesById,
@@ -1570,6 +1594,48 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         baseExpectations.possessionCountsVisible ??
         this.#getRulesetConfig().visibility.possessionCountsVisible,
       undoAllowlist: baseExpectations.undoAllowlist ?? this.#undoAllowlist,
+      resolveInitialGenesis: (h: ReplayHeader) => {
+        if (
+          h.campaignId === this.#initialGenesisState.campaignId &&
+          h.scenarioId === this.#initialGenesisState.scenarioId &&
+          h.rng.seed === this.#initialGenesisState.rng.seed
+        ) {
+          resolvedImportedInitialBoard =
+            this.#initialGenesisState.board !== undefined
+              ? deepCloneJson(this.#initialGenesisState.board)
+              : undefined;
+          resolvedImportedInitialGrants =
+            this.#initialGenesisState.revealGrants !== undefined
+              ? deepCloneJson(this.#initialGenesisState.revealGrants)
+              : undefined;
+          return {
+            ...(resolvedImportedInitialBoard !== undefined
+              ? { board: resolvedImportedInitialBoard }
+              : {}),
+            ...(resolvedImportedInitialGrants !== undefined
+              ? { revealGrants: resolvedImportedInitialGrants }
+              : {}),
+          };
+        }
+        if (this.#kernel !== undefined && this.#createGenesisState !== undefined) {
+          const genesis = this.#resolveAuthoritativeGenesis(h);
+          resolvedImportedInitialBoard =
+            genesis.state.board !== undefined ? deepCloneJson(genesis.state.board) : undefined;
+          resolvedImportedInitialGrants =
+            genesis.state.revealGrants !== undefined
+              ? deepCloneJson(genesis.state.revealGrants)
+              : undefined;
+          return {
+            ...(resolvedImportedInitialBoard !== undefined
+              ? { board: resolvedImportedInitialBoard }
+              : {}),
+            ...(resolvedImportedInitialGrants !== undefined
+              ? { revealGrants: resolvedImportedInitialGrants }
+              : {}),
+          };
+        }
+        return undefined;
+      },
       ...(this.#kernel !== undefined
         ? {
             verifyUndoCheckpointTransition: (ctx: UndoCheckpointVerificationContext) =>
@@ -1682,6 +1748,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#promptTokens = candidatePromptTokens;
     this.#agentContinuation = candidateAgentContinuation;
     this.#stateHashesByRevision = candidateHashes;
+    this.#activeInitialBoard = resolvedImportedInitialBoard;
+    this.#activeInitialRevealGrants = resolvedImportedInitialGrants;
     this.#sessionGeneration = nextSessionGeneration;
     this.#commitProjectedHistory(stagedHistory);
 

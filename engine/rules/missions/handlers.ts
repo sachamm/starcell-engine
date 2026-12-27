@@ -605,17 +605,6 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
     };
   }
 
-  if (input.kind === "child_complete" && extFrame.pendingSpawnFrame !== undefined) {
-    return {
-      state,
-      step: {
-        kind: "push",
-        parent: { ...extFrame, pendingSpawnFrame: undefined },
-        child: extFrame.pendingSpawnFrame,
-      },
-    };
-  }
-
   const section = cardDef[envDef.actionSection];
   const eventDef = section.event;
 
@@ -879,6 +868,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       services.context,
     );
     if (interruptFrame !== null) {
+      const hasTail = res.remainingEffects !== undefined && res.remainingEffects.length > 0;
       if (interruptFrame.kind === "choose_force_prompt") {
         return {
           state: interruptFrame.state,
@@ -886,6 +876,9 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
             kind: "await",
             frame: {
               ...clearCardPendingFields(baseFrame),
+              pendingEventTargetGroupId: targetGroup?.id ?? null,
+              pendingRemainingEffects: hasTail ? res.remainingEffects : undefined,
+              pendingBoundBaseController: res.boundBaseController,
               pendingSpawnFrame: carrySpawn,
               processedTargetIds:
                 targetGroup !== undefined
@@ -902,13 +895,39 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           kind: "push",
           parent: {
             ...clearCardPendingFields(baseFrame),
+            pendingEventTargetGroupId: targetGroup?.id ?? null,
+            pendingRemainingEffects: hasTail ? res.remainingEffects : undefined,
+            pendingBoundBaseController: res.boundBaseController,
             pendingSpawnFrame: carrySpawn,
-            eventCursor: 1,
-            eventFired: true,
+            eventCursor: hasTail ? 0 : 1,
+            eventFired: !hasTail,
           } as ExtendedMissionCardFrame,
           child: interruptFrame.frame,
         },
       };
+    }
+    if (res.remainingEffects !== undefined && res.remainingEffects.length > 0) {
+      const tailRes = executeEffects(res.remainingEffects, stateAfterRes, {
+        ruleContext: services.context,
+        actorRole: phasingRole,
+        environId: frame.environId,
+        planetId: env.planetId,
+        ...(targetGroup !== undefined ? { groupId: targetGroup.id, missionCode: targetGroup.missionCode } : {}),
+        ...(res.boundBaseController !== undefined
+          ? { boundBaseController: res.boundBaseController }
+          : {}),
+        eventTags: eventDef.tags,
+        deferPlayerChoices: true,
+      });
+      return dispatchEventEffectResult(
+        tailRes,
+        tailRes.state,
+        targetGroup,
+        {
+          ...clearCardPendingFields(baseFrame),
+          pendingSpawnFrame: carrySpawn,
+        },
+      );
     }
     if (carrySpawn !== undefined) {
       return {
@@ -1059,6 +1078,42 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       },
     };
   };
+
+  if (input.kind === "child_complete") {
+    if (extFrame.pendingRemainingEffects !== undefined && extFrame.pendingRemainingEffects.length > 0) {
+      const targetGroup =
+        extFrame.pendingEventTargetGroupId !== undefined && extFrame.pendingEventTargetGroupId !== null
+          ? board.missionGroups[extFrame.pendingEventTargetGroupId]
+          : undefined;
+      const res = executeEffects(extFrame.pendingRemainingEffects, state, {
+        ruleContext: services.context,
+        actorRole: phasingRole,
+        environId: frame.environId,
+        planetId: env.planetId,
+        ...(targetGroup !== undefined ? { groupId: targetGroup.id, missionCode: targetGroup.missionCode } : {}),
+        ...(extFrame.pendingBoundBaseController !== undefined
+          ? { boundBaseController: extFrame.pendingBoundBaseController }
+          : {}),
+        eventTags: eventDef.tags,
+        deferPlayerChoices: true,
+      });
+      return dispatchEventEffectResult(res, res.state, targetGroup, extFrame);
+    }
+    if (extFrame.pendingSpawnFrame !== undefined) {
+      return {
+        state,
+        step: {
+          kind: "push",
+          parent: {
+            ...clearCardPendingFields(extFrame),
+            eventCursor: 1,
+            eventFired: true,
+          } as ExtendedMissionCardFrame,
+          child: extFrame.pendingSpawnFrame,
+        },
+      };
+    }
+  }
 
   // Handle `event.chooseOption` (R2-P1-9: events like locals_raid_enemy; RC2-P1-1: mission outcomes like 2-letter Sabotage S!)
   if (input.kind === "action" && input.action.kind === "event.chooseOption") {
@@ -1350,16 +1405,21 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       combatCaptiveIds: [],
       returnStage: "engage",
     };
+    const hasTail =
+      extFrame.pendingRemainingEffects !== undefined && extFrame.pendingRemainingEffects.length > 0;
     return {
       state: combatAlloc.state,
       step: {
         kind: "push",
         parent: {
           ...extFrame,
+          pendingEventTargetGroupId: extFrame.pendingEventTargetGroupId ?? null,
+          pendingRemainingEffects: hasTail ? extFrame.pendingRemainingEffects : undefined,
+          pendingBoundBaseController: extFrame.pendingBoundBaseController,
           pendingSpawnFrame: extFrame.pendingSpawnFrame,
-          eventCursor: 1,
-          eventFired: true,
-        },
+          eventCursor: hasTail ? 0 : 1,
+          eventFired: !hasTail,
+        } as ExtendedMissionCardFrame,
         child: combatFrame,
       },
     };
