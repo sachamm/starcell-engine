@@ -706,7 +706,8 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
 
   // Tier 1 (Star System: 2 player turns per Game Turn)
   const order = T1_PHASE_ORDER;
-  const idx = (order as readonly string[]).indexOf(state.phase);
+  const normalizedT1Phase = state.phase === "missions" ? "mission" : state.phase;
+  const idx = (order as readonly string[]).indexOf(normalizedT1Phase);
   if (idx >= 0 && idx < order.length - 1) {
     const nextPhase = order[idx + 1]!;
     return {
@@ -899,12 +900,202 @@ function resetOperativesActedThisTurn(
 
 function clearDecisionMetadata(state: RulesState): Partial<RulesState> {
   if (state.activeDecisionOwnerRole === undefined) {
-    return {};
+    return { hasActiveDecision: false };
   }
   return {
+    hasActiveDecision: false,
     activeDecisionKind: null,
     activeDecisionOrdinal: null,
   };
+}
+
+/**
+ * Shared phase-advancement transition used by `advance_phase`, `pass`,
+ * `{ pass: true }` / `{ done: true }` on optional phase actions, and `missions.drawOrStop` (`stop`).
+ */
+function advancePhaseStep<S extends RulesState>(
+  state: S,
+  chance: ChanceSource,
+  events: ForwardModelEvent[],
+): ForwardStepResult<S> {
+  const next = nextPhaseForTier(state);
+  let nextHq = state.hq;
+  let nextEnvirons = state.environs;
+  let nextPlanets = state.planets;
+
+  // 0. Natural healing before advancing past `turn_end_heal` (T1) or `active_healing` (T2/T3)
+  if (state.phase === "turn_end_heal" || state.phase === "active_healing") {
+    nextEnvirons = applyForwardModelNaturalHealing(nextEnvirons, state.activeTurnRole);
+  }
+
+  // 1. Relocation destination recheck & completion strictly BEFORE victory evaluation
+  if (
+    next.runCheckpoint &&
+    state.hq.mode === "relocatable_extension" &&
+    state.hq.inTransitDestinationEnvironId !== null
+  ) {
+    const dstEnvId = state.hq.inTransitDestinationEnvironId;
+    const dstEnv = nextEnvirons[dstEnvId];
+    const destinationOccupiedByHegemony =
+      dstEnv === undefined ||
+      dstEnv.unitIds.some((uid) => state.units[uid]?.role === "hegemony");
+
+    if (destinationOccupiedByHegemony) {
+      const interruptionCooldown = state.tier === "galactic" ? 4 : 2;
+      nextHq = {
+        ...state.hq,
+        inTransitDestinationEnvironId: null,
+        inTransitDestinationPlanetId: null,
+        departureDetected: false,
+        cooldownRemainingPlayerTurns: interruptionCooldown,
+      };
+    } else {
+      const arrivalDetected = chance.resolve(makeBernoulliNode(`hq_arr_${dstEnvId}`, 0.25));
+      const keepRevealed = state.hq.hqRevealed && (state.hq.departureDetected || arrivalDetected);
+      const nextFacts = keepRevealed
+        ? appendHqConfirmedFact(state, dstEnvId, state.hq.inTransitDestinationPlanetId)
+        : state.hq.immutableFacts;
+      nextHq = {
+        ...state.hq,
+        locationEnvironId: dstEnvId,
+        locationPlanetId: state.hq.inTransitDestinationPlanetId,
+        inTransitDestinationEnvironId: null,
+        inTransitDestinationPlanetId: null,
+        departureDetected: false,
+        hqRevealed: keepRevealed,
+        immutableFacts: nextFacts,
+      };
+    }
+  }
+
+  // 1b. Control checkpoint Note 1 interphase conversion (end of Hegemony player turn)
+  if (
+    next.runCheckpoint ||
+    (state.tier === "star_system" && state.phase === "interphase" && state.activeTurnRole === "hegemony")
+  ) {
+    nextPlanets = recomputePlanetsControl(
+      nextPlanets,
+      nextEnvirons,
+      state.units,
+      state.planetOrder,
+      true,
+    );
+  }
+
+  // 2. End-of-Player-Turn cooldown decrement & operative actedThisTurn reset
+  if (next.playerTurnEnded) {
+    nextEnvirons = resetOperativesActedThisTurn(nextEnvirons, state.activeTurnRole);
+    if (nextHq.cooldownRemainingPlayerTurns > 0) {
+      nextHq = {
+        ...nextHq,
+        cooldownRemainingPlayerTurns: Math.max(0, nextHq.cooldownRemainingPlayerTurns - 1),
+      };
+    }
+  }
+
+  // 2b. Evaluate instant victory at checkpoints (5068456335) BEFORE waiting for turnLimit
+  const shouldCheckInstantVictory =
+    next.runCheckpoint ||
+    state.phase === "turn_end_heal" ||
+    state.phase === "interphase" ||
+    state.phase === "control_checkpoint_victory" ||
+    state.phase === "mid_turn_checkpoint" ||
+    state.phase === "end_of_turn_checkpoint";
+
+  if (shouldCheckInstantVictory) {
+    const evalState: RulesState = {
+      ...state,
+      planets: nextPlanets,
+      environs: nextEnvirons,
+      hq: nextHq,
+    };
+    const timing: "active_turn" | "interphase" =
+      state.phase === "interphase" ||
+      state.phase === "control_checkpoint_victory" ||
+      state.phase === "mid_turn_checkpoint" ||
+      state.phase === "end_of_turn_checkpoint" ||
+      next.runCheckpoint
+        ? "interphase"
+        : "active_turn";
+    const instantOutcome = evaluateForwardModelInstantVictory(evalState, timing);
+    if (instantOutcome !== null) {
+      const nextState = {
+        ...state,
+        ...clearDecisionMetadata(state),
+        obsSeq: state.obsSeq + 1,
+        turn: next.turn,
+        phase: "game_over",
+        activeTurnRole: next.activeTurnRole,
+        planets: nextPlanets,
+        environs: nextEnvirons,
+        galactic: next.galactic,
+        hq: nextHq,
+        waitingOn: [],
+        hasActiveDecision: false,
+        terminalOutcome: instantOutcome,
+      } as S;
+      events.push({
+        kind: "game.ended",
+        data: { reason: instantOutcome.reason, winner: instantOutcome.winner },
+      });
+      return { state: nextState, events, terminal: true, outcome: instantOutcome };
+    }
+  }
+
+  // 3. Terminal evaluation using real victorySchedule (after Note 1 control updates)
+  if (next.terminal) {
+    const evalState: RulesState = {
+      ...state,
+      planets: nextPlanets,
+      environs: nextEnvirons,
+      hq: nextHq,
+    };
+    const outcome = evaluateForwardModelVictory(evalState, "turn_limit_vp");
+    const nextState = {
+      ...state,
+      ...clearDecisionMetadata(state),
+      obsSeq: state.obsSeq + 1,
+      turn: next.turn,
+      phase: "game_over",
+      activeTurnRole: next.activeTurnRole,
+      planets: nextPlanets,
+      environs: nextEnvirons,
+      galactic: next.galactic,
+      hq: nextHq,
+      waitingOn: [],
+      hasActiveDecision: false,
+      terminalOutcome: outcome,
+    } as S;
+    events.push({ kind: "game.ended", data: { reason: outcome.reason, winner: outcome.winner } });
+    return { state: nextState, events, terminal: true, outcome };
+  }
+
+  const nextState = {
+    ...state,
+    ...clearDecisionMetadata(state),
+    obsSeq: state.obsSeq + 1,
+    turn: next.turn,
+    phase: next.phase,
+    activeTurnRole: next.activeTurnRole,
+    planets: nextPlanets,
+    environs: nextEnvirons,
+    galactic: next.galactic,
+    hq: nextHq,
+    ...(state.movedUnitIds !== undefined && next.phase !== state.phase
+      ? { movedUnitIds: [] }
+      : {}),
+    ...(state.resolvedCombatEnvironIds !== undefined && next.phase !== state.phase
+      ? { resolvedCombatEnvironIds: [] }
+      : {}),
+    ...(state.resolvedSearchKeys !== undefined && next.phase !== state.phase
+      ? { resolvedSearchKeys: [] }
+      : {}),
+    ...(state.taxationResolvedThisTurn !== undefined && next.turn > state.turn
+      ? { taxationResolvedThisTurn: false }
+      : {}),
+  } as S;
+  events.push({ kind: "phase.advanced", data: { turn: next.turn, phase: next.phase } });
+  return { state: nextState, events, terminal: false, outcome: null };
 }
 
 /**
@@ -965,36 +1156,90 @@ export function step<S extends RulesState>(
   switch (action.type) {
     case "ops.move":
     case "move_unit": {
-      if (data["pass"] === true) {
-        return { state: { ...state, obsSeq: state.obsSeq + 1 } as S, events, terminal: false, outcome: null };
+      if (data["pass"] === true || data["done"] === true) {
+        return advancePhaseStep(state, chance, events);
       }
-      const escortIds = Array.isArray(data["escortUnitIds"])
-        ? (data["escortUnitIds"] as readonly UnitId[])
-        : undefined;
-      const cohortIds = Array.isArray(data["cohortIds"])
-        ? (data["cohortIds"] as readonly UnitId[])
-        : undefined;
-      const unitId = (data["unitId"] ?? escortIds?.[0] ?? cohortIds?.[0]) as UnitId | undefined;
+
       const toEnvironId = (data["destinationEnvironId"] ?? data["toEnvironId"]) as EnvironId | undefined;
-      if (unitId === undefined || toEnvironId === undefined) {
+      if (toEnvironId === undefined) {
         return { state, events, terminal: false, outcome: null };
       }
-      if (state.movedUnitIds?.includes(unitId)) {
-        return { state, events, terminal: false, outcome: null };
-      }
-      const unit = state.units[unitId];
       const dstEnv = state.environs[toEnvironId];
-      if (unit === undefined || !unit.mobile || dstEnv === undefined || unit.environId === toEnvironId) {
-        return { state, events, terminal: false, outcome: null };
-      }
-      const srcEnv = state.environs[unit.environId];
-      if (srcEnv === undefined) {
+      if (dstEnv === undefined) {
         return { state, events, terminal: false, outcome: null };
       }
 
+      // Collect ALL valid mobile unmoved military units in escortUnitIds / cohortIds / unitId (5068733133)
+      const movedSet = new Set<UnitId>(state.movedUnitIds ?? []);
+      const candidateUnitIds: UnitId[] = [];
+      const seenUnitIds = new Set<UnitId>();
+      const pushCandidateUnit = (id: unknown): void => {
+        if (typeof id !== "string" || seenUnitIds.has(id)) return;
+        const u = state.units[id];
+        if (u !== undefined && u.mobile && !movedSet.has(id)) {
+          seenUnitIds.add(id);
+          candidateUnitIds.push(id);
+        }
+      };
+      if (Array.isArray(data["escortUnitIds"])) {
+        for (const id of data["escortUnitIds"]) pushCandidateUnit(id);
+      }
+      if (Array.isArray(data["cohortIds"])) {
+        for (const id of data["cohortIds"]) pushCandidateUnit(id);
+      }
+      if (typeof data["unitId"] === "string") {
+        pushCandidateUnit(data["unitId"]);
+      }
+
+      if (candidateUnitIds.length === 0) {
+        return { state, events, terminal: false, outcome: null };
+      }
+
+      const requestedOriginId =
+        typeof data["originEnvironId"] === "string" ? data["originEnvironId"] : undefined;
+      const firstUnit = state.units[candidateUnitIds[0]!]!;
+      const originEnvironId =
+        requestedOriginId !== undefined && state.environs[requestedOriginId] !== undefined
+          ? requestedOriginId
+          : firstUnit.environId;
+      const srcEnv = state.environs[originEnvironId];
+      if (srcEnv === undefined || srcEnv.id === dstEnv.id) {
+        return { state, events, terminal: false, outcome: null };
+      }
+
+      const moverRole = firstUnit.role;
+      const movingUnits = candidateUnitIds
+        .map((id) => state.units[id]!)
+        .filter((u) => u.environId === srcEnv.id && u.role === moverRole);
+      if (movingUnits.length === 0) {
+        return { state, events, terminal: false, outcome: null };
+      }
+
+      // Collect any accompanying operatives in cohortIds / passengerIds
+      const movingOpIdSet = new Set<string>();
+      const rawCohortOps = [
+        ...(Array.isArray(data["cohortIds"]) ? data["cohortIds"] : []),
+        ...(Array.isArray(data["passengerIds"]) ? data["passengerIds"] : []),
+      ];
+      for (const id of rawCohortOps) {
+        if (typeof id !== "string" || state.units[id] !== undefined) continue;
+        const op = srcEnv.operatives.find(
+          (o) =>
+            o.id === id &&
+            o.role === moverRole &&
+            !o.actedThisTurn &&
+            !o.disabledThisPhase &&
+            (o.lane === "mission_stack" || o.lane === "military_stack"),
+        );
+        if (op !== undefined) movingOpIdSet.add(op.id);
+      }
+
       // Interplanetary movement: resolve opposing up Level 1–2 PDB defense fire on departure
-      // and arrival BEFORE committing the unit to the destination (5068612870).
+      // and arrival against the COMBINED moving escort cohort (5068612870 & 5068733133).
       let workingPlanets: RulesState["planets"] = state.planets;
+      let survivingUnits: RulesUnitState[] = [...movingUnits];
+      const eliminatedUnitIds = new Set<UnitId>();
+
       if (srcEnv.planetId !== dstEnv.planetId) {
         const legs: readonly { readonly leg: "departure" | "arrival"; readonly planetId: PlanetId }[] =
           [
@@ -1002,10 +1247,11 @@ export function step<S extends RulesState>(
             { leg: "arrival", planetId: dstEnv.planetId },
           ];
         for (const { leg, planetId } of legs) {
+          if (survivingUnits.length === 0) break;
           const planet = workingPlanets[planetId];
           if (
             planet !== undefined &&
-            planet.actualController !== unit.role &&
+            planet.actualController !== moverRole &&
             planet.actualController !== "neither" &&
             planet.pdbStatus === "up" &&
             (planet.pdbLevel === 1 || planet.pdbLevel === 2)
@@ -1025,63 +1271,67 @@ export function step<S extends RulesState>(
                 },
               };
             }
+            const victims = selectWholeUnitCasualties(survivingUnits, df.movingUnitLosses);
+            const victimSet = new Set<UnitId>(victims);
+            for (const vid of victims) {
+              eliminatedUnitIds.add(vid);
+            }
+            if (victims.length > 0) {
+              survivingUnits = survivingUnits.filter((u) => !victimSet.has(u.id));
+            }
             events.push({
               kind: "defense_fire.resolved",
               data: {
                 leg,
                 planetId,
-                unitId,
+                unitId: movingUnits[0]!.id,
+                unitIds: movingUnits.map((u) => u.id),
                 die,
                 movingUnitLosses: df.movingUnitLosses,
+                eliminatedUnitIds: victims,
                 baseDamageEffect: df.baseDamageEffect,
               },
             });
-
-            if (df.movingUnitLosses >= Math.max(1, unit.environCombat)) {
-              const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
-              delete nextUnits[unitId];
-              const nextSrcUnitIds = srcEnv.unitIds.filter((id) => id !== unitId);
-              const nextEnvirons: RulesState["environs"] = {
-                ...state.environs,
-                [srcEnv.id]: { ...srcEnv, unitIds: nextSrcUnitIds },
-              };
-              const nextPlanets = recomputePlanetsControl(
-                workingPlanets,
-                nextEnvirons,
-                nextUnits,
-                [srcEnv.planetId, dstEnv.planetId],
-              );
-              const nextState = {
-                ...state,
-                ...clearDecisionMetadata(state),
-                obsSeq: state.obsSeq + 1,
-                planets: nextPlanets,
-                units: nextUnits,
-                environs: nextEnvirons,
-                movedUnitIds: [...(state.movedUnitIds ?? []), unitId],
-              } as S;
+            for (const vid of victims) {
               events.push({
                 kind: "unit.eliminated_in_transit",
-                data: { unitId, leg, planetId },
+                data: { unitId: vid, leg, planetId },
               });
-              return { state: nextState, events, terminal: false, outcome: null };
             }
           }
         }
       }
 
-      const nextSrcUnitIds = srcEnv.unitIds.filter((id) => id !== unitId);
-      const nextDstUnitIds = [...dstEnv.unitIds, unitId];
-      const nextUnit: RulesUnitState = { ...unit, environId: toEnvironId };
+      const movingUnitIdSet = new Set<UnitId>(movingUnits.map((u) => u.id));
+      const survivingUnitIds = survivingUnits.map((u) => u.id);
+      const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
+      for (const vid of eliminatedUnitIds) {
+        delete nextUnits[vid];
+      }
+      for (const su of survivingUnits) {
+        nextUnits[su.id] = { ...su, environId: toEnvironId };
+      }
 
-      const nextUnits: RulesState["units"] = {
-        ...state.units,
-        [unitId]: nextUnit,
-      };
+      const nextSrcUnitIds = srcEnv.unitIds.filter((id) => !movingUnitIdSet.has(id));
+      const nextDstUnitIds =
+        survivingUnitIds.length > 0 ? [...dstEnv.unitIds, ...survivingUnitIds] : dstEnv.unitIds;
+
+      let nextSrcOps = srcEnv.operatives;
+      let nextDstOps = dstEnv.operatives;
+      if (movingOpIdSet.size > 0 && survivingUnits.length > 0) {
+        const movedOps = srcEnv.operatives
+          .filter((o) => movingOpIdSet.has(o.id))
+          .map((o) => ({ ...o, environId: toEnvironId, actedThisTurn: true }));
+        nextSrcOps = srcEnv.operatives.filter((o) => !movingOpIdSet.has(o.id));
+        nextDstOps = [...dstEnv.operatives, ...movedOps];
+      }
+
       const nextEnvirons: RulesState["environs"] = {
         ...state.environs,
-        [srcEnv.id]: { ...srcEnv, unitIds: nextSrcUnitIds },
-        [dstEnv.id]: { ...dstEnv, unitIds: nextDstUnitIds },
+        [srcEnv.id]: { ...srcEnv, unitIds: nextSrcUnitIds, operatives: nextSrcOps },
+        ...(survivingUnitIds.length > 0 || movingOpIdSet.size > 0
+          ? { [dstEnv.id]: { ...dstEnv, unitIds: nextDstUnitIds, operatives: nextDstOps } }
+          : {}),
       };
       const nextPlanets = recomputePlanetsControl(
         workingPlanets,
@@ -1089,7 +1339,7 @@ export function step<S extends RulesState>(
         nextUnits,
         [srcEnv.planetId, dstEnv.planetId],
       );
-      const nextMovedUnitIds = [...(state.movedUnitIds ?? []), unitId];
+      const nextMovedUnitIds = [...(state.movedUnitIds ?? []), ...movingUnits.map((u) => u.id)];
 
       const nextState = {
         ...state,
@@ -1101,17 +1351,44 @@ export function step<S extends RulesState>(
         movedUnitIds: nextMovedUnitIds,
       } as S;
 
-      events.push({
-        kind: "unit.moved",
-        data: { unitId, fromEnvironId: srcEnv.id, toEnvironId },
-      });
+      if (survivingUnitIds.length > 0) {
+        events.push({
+          kind: "unit.moved",
+          data: {
+            unitId: survivingUnitIds[0]!,
+            unitIds: survivingUnitIds,
+            fromEnvironId: srcEnv.id,
+            toEnvironId,
+          },
+        });
+      }
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
     case "combat.declare":
     case "military_combat": {
+      if (data["pass"] === true) {
+        return advancePhaseStep(state, chance, events);
+      }
       if (data["attack"] === false) {
-        return { state: { ...state, obsSeq: state.obsSeq + 1 } as S, events, terminal: false, outcome: null };
+        const declEnvId = data["environId"] as EnvironId | undefined;
+        if (declEnvId === undefined) {
+          return advancePhaseStep(state, chance, events);
+        }
+        const nextResolved = state.resolvedCombatEnvironIds?.includes(declEnvId)
+          ? state.resolvedCombatEnvironIds
+          : [...(state.resolvedCombatEnvironIds ?? []), declEnvId];
+        return {
+          state: {
+            ...state,
+            ...clearDecisionMetadata(state),
+            obsSeq: state.obsSeq + 1,
+            resolvedCombatEnvironIds: nextResolved,
+          } as S,
+          events,
+          terminal: false,
+          outcome: null,
+        };
       }
       const environId = data["environId"] as EnvironId | undefined;
       if (environId === undefined) {
@@ -1231,7 +1508,7 @@ export function step<S extends RulesState>(
     case "search.declare":
     case "hq.sweep": {
       if (data["pass"] === true) {
-        return { state: { ...state, obsSeq: state.obsSeq + 1 } as S, events, terminal: false, outcome: null };
+        return advancePhaseStep(state, chance, events);
       }
       const environId = data["environId"] as EnvironId | undefined;
       if (environId === undefined) {
@@ -1527,7 +1804,7 @@ export function step<S extends RulesState>(
 
     case "hq.initiateRelocation": {
       if (data["pass"] === true) {
-        return { state: { ...state, obsSeq: state.obsSeq + 1 } as S, events, terminal: false, outcome: null };
+        return advancePhaseStep(state, chance, events);
       }
       const dstEnvId = data["destinationEnvironId"] as EnvironId | undefined;
       const dstPlanetId = data["destinationPlanetId"] as PlanetId | undefined;
@@ -1657,6 +1934,167 @@ export function step<S extends RulesState>(
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
+    case "missions.drawOrStop": {
+      const decision = typeof data["decision"] === "string" ? data["decision"] : "stop";
+      if (decision === "stop") {
+        // Complete mission cleanup: clear active turn role's mission groups & reshuffle deck
+        let nextEnvirons: Record<EnvironId, RulesEnvironState> | null = null;
+        for (const [eid, env] of Object.entries(state.environs)) {
+          if (env.missionGroups.some((g) => g.role === state.activeTurnRole)) {
+            if (nextEnvirons === null) nextEnvirons = { ...state.environs };
+            nextEnvirons[eid] = {
+              ...env,
+              missionGroups: env.missionGroups.filter((g) => g.role !== state.activeTurnRole),
+            };
+          }
+        }
+        const nextDeck =
+          state.deck !== null
+            ? {
+                ...state.deck,
+                discardPileCount: 0,
+                resolvingCount: 0,
+              }
+            : null;
+        const cleanedState = {
+          ...state,
+          environs: nextEnvirons ?? state.environs,
+          deck: nextDeck,
+        } as S;
+        events.push({ kind: "missions.stopped", data: { role: state.activeTurnRole } });
+        return advancePhaseStep(cleanedState, chance, events);
+      }
+
+      // decision === "draw": draw from deck (or chance source when empty), advance active mission
+      // group progress, and STAY in the missions phase (5068733136).
+      let drawnCardId: string;
+      let nextDeck = state.deck;
+      if (state.deck !== null && state.deck.drawPile.length > 0) {
+        drawnCardId = state.deck.drawPile[0]!;
+        nextDeck = {
+          ...state.deck,
+          drawPile: state.deck.drawPile.slice(1),
+          discardPileCount: state.deck.discardPileCount + 1,
+        };
+      } else {
+        const roll = chance.resolve(makeDieRollNode("mission_draw_card", 6));
+        drawnCardId = `draw_${roll}`;
+        if (state.deck !== null) {
+          nextDeck = {
+            ...state.deck,
+            discardPileCount: state.deck.discardPileCount + 1,
+          };
+        }
+      }
+
+      const targetEnvironId =
+        typeof data["environId"] === "string" ? data["environId"] : undefined;
+      let nextEnvirons: Record<EnvironId, RulesEnvironState> | null = null;
+      let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
+      const completedGroupIds: string[] = [];
+
+      for (const [eid, env] of Object.entries(state.environs)) {
+        if (targetEnvironId !== undefined && eid !== targetEnvironId) continue;
+        const activeIdx = env.missionGroups.findIndex((g) => g.role === state.activeTurnRole);
+        if (activeIdx < 0) continue;
+        const grp = env.missionGroups[activeIdx]!;
+        const nextLetters = grp.accumulatedLetters + 1;
+        const completed = nextLetters >= 3;
+        const updatedGroups = completed
+          ? env.missionGroups.filter((_, i) => i !== activeIdx)
+          : env.missionGroups.map((g, i) =>
+              i === activeIdx ? { ...g, accumulatedLetters: nextLetters } : g,
+            );
+        if (nextEnvirons === null) nextEnvirons = { ...state.environs };
+        nextEnvirons[eid] = { ...env, missionGroups: updatedGroups };
+
+        if (completed) {
+          completedGroupIds.push(grp.id);
+          const planet = (nextPlanets ?? state.planets)[env.planetId];
+          if (planet !== undefined && planet.loyalty !== null) {
+            const delta = state.activeTurnRole === "insurgent" ? -1 : 1;
+            const nextLoyalty = Math.max(-3, Math.min(3, planet.loyalty + delta));
+            if (nextLoyalty !== planet.loyalty) {
+              if (nextPlanets === null) nextPlanets = { ...state.planets };
+              nextPlanets[env.planetId] = { ...planet, loyalty: nextLoyalty };
+            }
+          }
+        }
+        break;
+      }
+
+      const nextState = {
+        ...state,
+        ...clearDecisionMetadata(state),
+        obsSeq: state.obsSeq + 1,
+        deck: nextDeck,
+        environs: nextEnvirons ?? state.environs,
+        planets: nextPlanets ?? state.planets,
+      } as S;
+      events.push({
+        kind: "missions.drawn",
+        data: {
+          cardId: drawnCardId,
+          remainingDrawPile: nextDeck?.drawPile.length ?? 0,
+          completedGroupIds,
+        },
+      });
+      return { state: nextState, events, terminal: false, outcome: null };
+    }
+
+    case "loss.allocate":
+    case "loss.allocateTransit":
+    case "stack.overflow": {
+      const requestedIds = Array.isArray(data["unitIds"])
+        ? (data["unitIds"] as readonly UnitId[])
+        : [];
+      const removedIds: UnitId[] = [];
+      const affectedPlanetIds: PlanetId[] = [];
+      let nextUnits: Record<UnitId, RulesUnitState> | null = null;
+      let nextEnvirons: Record<EnvironId, RulesEnvironState> | null = null;
+
+      for (const uid of requestedIds) {
+        const curUnits = nextUnits ?? state.units;
+        const unit = curUnits[uid];
+        if (unit === undefined) continue;
+        if (nextUnits === null) nextUnits = { ...state.units };
+        delete nextUnits[uid];
+        removedIds.push(uid);
+
+        const curEnvs = nextEnvirons ?? state.environs;
+        const env = curEnvs[unit.environId];
+        if (env !== undefined) {
+          if (nextEnvirons === null) nextEnvirons = { ...state.environs };
+          nextEnvirons[env.id] = {
+            ...env,
+            unitIds: env.unitIds.filter((id) => id !== uid),
+          };
+          affectedPlanetIds.push(env.planetId);
+        }
+      }
+
+      const finalUnits = nextUnits ?? state.units;
+      const finalEnvirons = nextEnvirons ?? state.environs;
+      const finalPlanets =
+        affectedPlanetIds.length > 0
+          ? recomputePlanetsControl(state.planets, finalEnvirons, finalUnits, affectedPlanetIds)
+          : state.planets;
+
+      const nextState = {
+        ...state,
+        ...clearDecisionMetadata(state),
+        obsSeq: state.obsSeq + 1,
+        units: finalUnits,
+        environs: finalEnvirons,
+        planets: finalPlanets,
+      } as S;
+      events.push({
+        kind: "losses.allocated",
+        data: { kind: action.type, removedUnitIds: removedIds },
+      });
+      return { state: nextState, events, terminal: false, outcome: null };
+    }
+
     case "concede": {
       const concedingRole = (data["role"] as Role | undefined) ?? state.activeTurnRole;
       const winner: Role = concedingRole === "insurgent" ? "hegemony" : "insurgent";
@@ -1680,186 +2118,7 @@ export function step<S extends RulesState>(
     case "advance_phase":
     case "pass":
     default: {
-      const next = nextPhaseForTier(state);
-      let nextHq = state.hq;
-      let nextEnvirons = state.environs;
-      let nextPlanets = state.planets;
-
-      // 0. Natural healing before advancing past `turn_end_heal` (T1) or `active_healing` (T2/T3)
-      if (state.phase === "turn_end_heal" || state.phase === "active_healing") {
-        nextEnvirons = applyForwardModelNaturalHealing(nextEnvirons, state.activeTurnRole);
-      }
-
-      // 1. Relocation destination recheck & completion strictly BEFORE victory evaluation
-      if (
-        next.runCheckpoint &&
-        state.hq.mode === "relocatable_extension" &&
-        state.hq.inTransitDestinationEnvironId !== null
-      ) {
-        const dstEnvId = state.hq.inTransitDestinationEnvironId;
-        const dstEnv = nextEnvirons[dstEnvId];
-        const destinationOccupiedByHegemony =
-          dstEnv === undefined ||
-          dstEnv.unitIds.some((uid) => state.units[uid]?.role === "hegemony");
-
-        if (destinationOccupiedByHegemony) {
-          // Failed destination recheck: retain origin, clear transit, apply interruption
-          // cooldown strictly BEFORE end-of-Player-Turn decrement, and consume ZERO arrival rolls.
-          const interruptionCooldown = state.tier === "galactic" ? 4 : 2;
-          nextHq = {
-            ...state.hq,
-            inTransitDestinationEnvironId: null,
-            inTransitDestinationPlanetId: null,
-            departureDetected: false,
-            cooldownRemainingPlayerTurns: interruptionCooldown,
-          };
-        } else {
-          const arrivalDetected = chance.resolve(makeBernoulliNode(`hq_arr_${dstEnvId}`, 0.25));
-          const keepRevealed = state.hq.hqRevealed && (state.hq.departureDetected || arrivalDetected);
-          const nextFacts = keepRevealed
-            ? appendHqConfirmedFact(state, dstEnvId, state.hq.inTransitDestinationPlanetId)
-            : state.hq.immutableFacts;
-          nextHq = {
-            ...state.hq,
-            locationEnvironId: dstEnvId,
-            locationPlanetId: state.hq.inTransitDestinationPlanetId,
-            inTransitDestinationEnvironId: null,
-            inTransitDestinationPlanetId: null,
-            departureDetected: false,
-            hqRevealed: keepRevealed,
-            immutableFacts: nextFacts,
-          };
-        }
-      }
-
-      // 1b. Control checkpoint Note 1 interphase conversion (end of Hegemony player turn)
-      if (
-        next.runCheckpoint ||
-        (state.tier === "star_system" && state.phase === "interphase" && state.activeTurnRole === "hegemony")
-      ) {
-        nextPlanets = recomputePlanetsControl(
-          nextPlanets,
-          nextEnvirons,
-          state.units,
-          state.planetOrder,
-          true,
-        );
-      }
-
-      // 2. End-of-Player-Turn cooldown decrement & operative actedThisTurn reset
-      if (next.playerTurnEnded) {
-        nextEnvirons = resetOperativesActedThisTurn(nextEnvirons, state.activeTurnRole);
-        if (nextHq.cooldownRemainingPlayerTurns > 0) {
-          nextHq = {
-            ...nextHq,
-            cooldownRemainingPlayerTurns: Math.max(0, nextHq.cooldownRemainingPlayerTurns - 1),
-          };
-        }
-      }
-
-      // 2b. Evaluate instant victory at checkpoints (5068456335) BEFORE waiting for turnLimit
-      const shouldCheckInstantVictory =
-        next.runCheckpoint ||
-        state.phase === "turn_end_heal" ||
-        state.phase === "interphase" ||
-        state.phase === "control_checkpoint_victory" ||
-        state.phase === "mid_turn_checkpoint" ||
-        state.phase === "end_of_turn_checkpoint";
-
-      if (shouldCheckInstantVictory) {
-        const evalState: RulesState = {
-          ...state,
-          planets: nextPlanets,
-          environs: nextEnvirons,
-          hq: nextHq,
-        };
-        const timing: "active_turn" | "interphase" =
-          state.phase === "interphase" ||
-          state.phase === "control_checkpoint_victory" ||
-          state.phase === "mid_turn_checkpoint" ||
-          state.phase === "end_of_turn_checkpoint" ||
-          next.runCheckpoint
-            ? "interphase"
-            : "active_turn";
-        const instantOutcome = evaluateForwardModelInstantVictory(evalState, timing);
-        if (instantOutcome !== null) {
-          const nextState = {
-            ...state,
-            ...clearDecisionMetadata(state),
-            obsSeq: state.obsSeq + 1,
-            turn: next.turn,
-            phase: "game_over",
-            activeTurnRole: next.activeTurnRole,
-            planets: nextPlanets,
-            environs: nextEnvirons,
-            galactic: next.galactic,
-            hq: nextHq,
-            waitingOn: [],
-            hasActiveDecision: false,
-            terminalOutcome: instantOutcome,
-          } as S;
-          events.push({
-            kind: "game.ended",
-            data: { reason: instantOutcome.reason, winner: instantOutcome.winner },
-          });
-          return { state: nextState, events, terminal: true, outcome: instantOutcome };
-        }
-      }
-
-      // 3. Terminal evaluation using real victorySchedule (after Note 1 control updates)
-      if (next.terminal) {
-        const evalState: RulesState = {
-          ...state,
-          planets: nextPlanets,
-          environs: nextEnvirons,
-          hq: nextHq,
-        };
-        const outcome = evaluateForwardModelVictory(evalState, "turn_limit_vp");
-        const nextState = {
-          ...state,
-          ...clearDecisionMetadata(state),
-          obsSeq: state.obsSeq + 1,
-          turn: next.turn,
-          phase: "game_over",
-          activeTurnRole: next.activeTurnRole,
-          planets: nextPlanets,
-          environs: nextEnvirons,
-          galactic: next.galactic,
-          hq: nextHq,
-          waitingOn: [],
-          hasActiveDecision: false,
-          terminalOutcome: outcome,
-        } as S;
-        events.push({ kind: "game.ended", data: { reason: outcome.reason, winner: outcome.winner } });
-        return { state: nextState, events, terminal: true, outcome };
-      }
-
-      const nextState = {
-        ...state,
-        ...clearDecisionMetadata(state),
-        obsSeq: state.obsSeq + 1,
-        turn: next.turn,
-        phase: next.phase,
-        activeTurnRole: next.activeTurnRole,
-        planets: nextPlanets,
-        environs: nextEnvirons,
-        galactic: next.galactic,
-        hq: nextHq,
-        ...(state.movedUnitIds !== undefined && next.phase !== state.phase
-          ? { movedUnitIds: [] }
-          : {}),
-        ...(state.resolvedCombatEnvironIds !== undefined && next.phase !== state.phase
-          ? { resolvedCombatEnvironIds: [] }
-          : {}),
-        ...(state.resolvedSearchKeys !== undefined && next.phase !== state.phase
-          ? { resolvedSearchKeys: [] }
-          : {}),
-        ...(state.taxationResolvedThisTurn !== undefined && next.turn > state.turn
-          ? { taxationResolvedThisTurn: false }
-          : {}),
-      } as S;
-      events.push({ kind: "phase.advanced", data: { turn: next.turn, phase: next.phase } });
-      return { state: nextState, events, terminal: false, outcome: null };
+      return advancePhaseStep(state, chance, events);
     }
   }
 }

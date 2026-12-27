@@ -2541,4 +2541,247 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       }
     }
   });
+
+  it("5068733131: passing ops.move advances out of movement and clears active decision metadata", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      hasActiveDecision: true,
+      movedUnitIds: ["u_prev"],
+    };
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("pass-move-seed", 1, 1));
+    const res = step(
+      sim,
+      { type: "ops.move", data: { pass: true } },
+      new RngChanceSource(deriveDecisionRng("pass-move-seed", 2, 1)),
+    );
+    assert.notEqual(res.state.phase, "movement");
+    assert.equal(res.state.phase, "reaction");
+    assert.equal(res.state.hasActiveDecision, false);
+    assert.deepEqual(res.state.movedUnitIds, []);
+  });
+
+  it("5068733133: moves the entire selected military escort cohort together and shares interplanetary defense fire", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 2),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "insurgent_controlled",
+          actualController: "insurgent",
+          loyalty: -2,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_esc_1",
+                  templateId: "tpl_ins_militia",
+                  role: "insurgent",
+                  environCombat: 1,
+                  mobile: true,
+                },
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_esc_2",
+                  templateId: "tpl_ins_militia",
+                  role: "insurgent",
+                  environCombat: 1,
+                  mobile: true,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+            {
+              id: "env_1_b",
+              planetId: "planet_1",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+        {
+          id: "planet_2",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 2,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_2_a",
+              planetId: "planet_2",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    // 1. Same-planet move of both escort units together
+    const simSame = determinize(obs, rules, {}, deriveDecisionRng("escort-same-seed", 1, 1));
+    const sameRes = step(
+      simSame,
+      {
+        type: "ops.move",
+        data: {
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_1_b",
+          escortUnitIds: ["u_esc_1", "u_esc_2"],
+          cohortIds: ["u_esc_1", "u_esc_2"],
+          mode: "military_escort",
+        },
+      },
+      new RngChanceSource(deriveDecisionRng("escort-same-seed", 2, 1)),
+    );
+    assert.equal(sameRes.state.units["u_esc_1"]!.environId, "env_1_b");
+    assert.equal(sameRes.state.units["u_esc_2"]!.environId, "env_1_b");
+    assert.deepEqual(sameRes.state.environs["env_1_a"]!.unitIds, []);
+    assert.deepEqual(sameRes.state.environs["env_1_b"]!.unitIds, ["u_esc_1", "u_esc_2"]);
+    assert.equal(sameRes.state.movedUnitIds?.includes("u_esc_1"), true);
+    assert.equal(sameRes.state.movedUnitIds?.includes("u_esc_2"), true);
+
+    // 2. Interplanetary move to Hegemony PDB Level 1 (up): single defense-fire roll (die 2 on 1-1 => 1 loss)
+    // eliminates u_esc_1 while u_esc_2 survives and arrives at env_2_a!
+    let defenseRolls = 0;
+    const oneLossChance = {
+      resolve<T>(node: import("../../engine/rules/forward-model/types.js").ChanceNode<T>): T {
+        defenseRolls += 1;
+        // Level 1 PDB (col 1-1) die 2 (index 1) deals 1 movingUnitLoss ("3/1")
+        return node.outcomes[1]!.value;
+      },
+    };
+    const interRes = step(
+      simSame,
+      {
+        type: "ops.move",
+        data: {
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_2_a",
+          escortUnitIds: ["u_esc_1", "u_esc_2"],
+          cohortIds: ["u_esc_1", "u_esc_2"],
+          mode: "military_escort",
+        },
+      },
+      oneLossChance,
+    );
+    assert.equal(defenseRolls, 1, "Combined escort cohort must share ONE arrival PDB defense-fire roll");
+    const arrivedCount = interRes.state.environs["env_2_a"]!.unitIds.length;
+    assert.equal(arrivedCount, 1, "1 unit eliminated by 1-loss PDB hit, 1 unit survives and arrives");
+    assert.equal(interRes.state.environs["env_1_a"]!.unitIds.length, 0);
+    assert.equal(interRes.state.movedUnitIds?.includes("u_esc_1"), true);
+    assert.equal(interRes.state.movedUnitIds?.includes("u_esc_2"), true);
+  });
+
+  it("5068733136: resolves missions.drawOrStop (draw advances deck/progress in missions vs stop advances to turn_end_heal) and loss.allocate", () => {
+    const rules = makeRules("star_system", "disabled");
+    const baseObs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "missions",
+      activeTurnRole: "insurgent",
+      deckSummary: {
+        drawPileCount: 3,
+        discardPileCount: 0,
+        resolvingCount: 0,
+        reservedBonusCount: 0,
+      },
+      planets: [
+        {
+          ...baseObs.planets[0]!,
+          environs: [
+            {
+              ...baseObs.planets[0]!.environs[0]!,
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_loss_1",
+                  templateId: "tpl_ins_militia",
+                  role: "insurgent",
+                  environCombat: 1,
+                  mobile: true,
+                },
+              ],
+              missionGroups: [
+                {
+                  id: "grp_1",
+                  role: "insurgent",
+                  environId: baseObs.planets[0]!.environs[0]!.id,
+                  missionCode: "D",
+                  memberIds: ["op_ins_1"],
+                  isCamp: false,
+                  accumulatedLetters: 1,
+                  aborted: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(
+      obs,
+      rules,
+      { actionDeckOrder: ["card_a", "card_b", "card_c"] },
+      deriveDecisionRng("missions-draw-seed", 1, 1),
+    );
+
+    // 1. decision: "draw" draws top card, increments accumulatedLetters, and STAYS in missions!
+    const drawRes = step(
+      sim,
+      { type: "missions.drawOrStop", data: { decision: "draw" } },
+      new RngChanceSource(deriveDecisionRng("missions-draw-seed", 2, 1)),
+    );
+    assert.equal(drawRes.state.phase, "missions");
+    assert.equal(drawRes.state.deck?.drawPile.length, 2);
+    assert.equal(drawRes.state.deck?.discardPileCount, 1);
+    const envId = baseObs.planets[0]!.environs[0]!.id;
+    assert.equal(drawRes.state.environs[envId]!.missionGroups[0]!.accumulatedLetters, 2);
+    assert.equal(drawRes.events.some((e) => e.kind === "missions.drawn"), true);
+
+    // 2. decision: "stop" clears mission groups, reshuffles deck, and advances to turn_end_heal!
+    const stopRes = step(
+      drawRes.state,
+      { type: "missions.drawOrStop", data: { decision: "stop" } },
+      new RngChanceSource(deriveDecisionRng("missions-draw-seed", 3, 1)),
+    );
+    assert.equal(stopRes.state.phase, "turn_end_heal");
+    assert.equal(stopRes.state.environs[envId]!.missionGroups.length, 0);
+    assert.equal(stopRes.state.deck?.discardPileCount, 0);
+    assert.equal(stopRes.events.some((e) => e.kind === "missions.stopped"), true);
+
+    // 3. Proactive loss.allocate removes selected unitIds without advancing the phase!
+    const lossRes = step(
+      sim,
+      { type: "loss.allocate", data: { unitIds: ["u_loss_1"] } },
+      new RngChanceSource(deriveDecisionRng("missions-draw-seed", 4, 1)),
+    );
+    assert.equal(lossRes.state.phase, "missions");
+    assert.equal(lossRes.state.units["u_loss_1"], undefined);
+    assert.equal(lossRes.state.environs[envId]!.unitIds.includes("u_loss_1"), false);
+  });
 });
