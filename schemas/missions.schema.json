@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/missions.schema.json",
+  "title": "Starcell Missions Catalog",
+  "description": "Declarative mission definitions, prerequisites, bonus draw formulas, and outcomes.",
+  "type": "object",
+  "required": ["missions"],
+  "additionalProperties": false,
+  "properties": {
+    "missions": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/Mission" }
+    }
+  },
+  "$defs": {
+    "Mission": {
+      "type": "object",
+      "required": [
+        "id",
+        "code",
+        "role",
+        "name",
+        "allowedForCamp",
+        "minLetters",
+        "maxLetters",
+        "multiLetterBehavior",
+        "assignPrerequisites",
+        "bonusDrawFormula",
+        "outcomesByLetterCount",
+        "availableTiers"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "code": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/MissionCode" },
+        "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+        "name": { "type": "string", "minLength": 1 },
+        "allowedForCamp": { "type": "boolean" },
+        "minLetters": { "type": "integer", "minimum": 1 },
+        "maxLetters": { "type": "integer", "minimum": 1 },
+        "multiLetterBehavior": {
+          "type": "string",
+          "enum": ["immediate_single", "bank_or_continue"]
+        },
+        "assignPrerequisites": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Condition" }
+        },
+        "completionPrerequisites": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Condition" }
+        },
+        "bonusDrawFormula": {
+          "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/BonusDrawFormula"
+        },
+        "outcomesByLetterCount": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[1-9][0-9]*$"
+          },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+          }
+        },
+        "onFailureEffects": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+        },
+        "onAbortEffects": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+        },
+        "availableTiers": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RulesetTier" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,90 @@
+{
+  "scenarios": [
+    {
+      "id": "scn_spark",
+      "name": "First Spark in Alpha",
+      "setupMode": "early_uprising",
+      "ruleset": {
+        "schemaVersion": 1,
+        "tier": "star_system",
+        "baseline": "official_2e",
+        "corrections": {
+          "officialErrata": true,
+          "officialFaq": true,
+          "scannerVsLevel0Mode": "faq_down",
+          "possessionClassification": "faq",
+          "detectionDeclineMode": "mandatory_when_eligible",
+          "sameCardLoyaltyAndRebellion": "strictly_subsequent_draw"
+        },
+        "visibility": {
+          "undetectedOperativeVisibility": "public_untargetable",
+          "possessionCountsVisible": false,
+          "missionAssignmentsVisible": true
+        },
+        "variantFlags": {
+          "keepMobileRevealed": false,
+          "rebellionControlIgnoresPdb": false,
+          "actionResolutionMode": "card_deck"
+        }
+      },
+      "turnLimit": 6,
+      "activeSystemIds": ["sys_alpha"],
+      "reserveOperativeIds": ["op_ins_06", "op_heg_04"],
+      "startingForces": {
+        "hegemony": {
+          "units": [
+            { "unitTemplateId": "unit_heg_militia", "count": 4 },
+            { "unitTemplateId": "unit_heg_patrol", "count": 2 },
+            { "unitTemplateId": "unit_heg_line", "count": 1 }
+          ],
+          "operativeIds": ["op_heg_01", "op_heg_02", "op_heg_03"],
+          "transportIds": ["tr_heg_exclusive", "tr_heg_standard"]
+        },
+        "insurgent": {
+          "units": [
+            { "unitTemplateId": "unit_ins_garrison_wild", "count": 1 }
+          ],
+          "operativeIds": ["op_ins_01", "op_ins_02", "op_ins_03", "op_ins_04", "op_ins_05"],
+          "transportIds": ["tr_ins_explorer", "tr_ins_uncapped_proto"],
+          "possessionIds": ["sniper_weapon", "sensor_scanner", "diplomatic_droid", "field_medikit"]
+        }
+      },
+      "reinforcements": [
+        {
+          "id": "reinf_heg_rebellion_response",
+          "role": "hegemony",
+          "trigger": {
+            "kind": "on_planet_enters_rebellion",
+            "countPerOccurrence": 1
+          },
+          "unitTemplateId": "unit_heg_patrol",
+          "count": 1
+        }
+      ],
+      "victorySchedule": {
+        "vpThreshold": 8,
+        "insurgentControlledPlanet": 9,
+        "rebellionPlanet": 6,
+        "unrestNonRebellionPlanet": 3,
+        "patrioticPlanet": -2,
+        "killedEnemyOperative": 1,
+        "killedFriendlyOperative": -1,
+        "capturedEnemyOperative": 2,
+        "capturedFriendlyOperative": -2,
+        "insurgentIntelObjective": 1,
+        "hegemonyIntelObjective": -1
+      },
+      "instantVictory": {
+        "insurgent": {
+          "kind": "all_planets_controlled",
+          "role": "insurgent"
+        },
+        "hegemony": {
+          "kind": "min_operatives_neutralized",
+          "targetRole": "insurgent",
+          "count": "all"
+        }
+      }
+    }
+  ]
+}

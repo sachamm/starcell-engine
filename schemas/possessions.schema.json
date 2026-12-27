@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/possessions.schema.json",
+  "title": "Starcell Possessions & Transports Catalog",
+  "description": "Declarative possessions (with faq/as_printed classification profiles) and transports.",
+  "type": "object",
+  "required": ["possessions", "transports"],
+  "additionalProperties": false,
+  "properties": {
+    "possessions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Possession" }
+    },
+    "transports": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Transport" }
+    }
+  },
+  "$defs": {
+    "PossessionClassification": {
+      "type": "object",
+      "required": ["kind", "countsAsPassenger", "countsForHidingPenalty", "maxPerOperative"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "enum": ["weapon", "object", "companion"] },
+        "countsAsPassenger": { "type": "boolean" },
+        "countsForHidingPenalty": { "type": "boolean" },
+        "maxPerOperative": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "Possession": {
+      "type": "object",
+      "required": ["id", "name", "classificationByProfile", "modes"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "classificationByProfile": {
+          "type": "object",
+          "required": ["faq", "as_printed"],
+          "additionalProperties": false,
+          "properties": {
+            "faq": { "$ref": "#/$defs/PossessionClassification" },
+            "as_printed": { "$ref": "#/$defs/PossessionClassification" }
+          }
+        },
+        "modes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/PossessionMode" }
+        }
+      }
+    },
+    "Transport": {
+      "type": "object",
+      "required": ["id", "name", "role", "maneuver", "passengers"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+        "maneuver": { "type": "integer", "minimum": 0 },
+        "passengers": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "ignorePilotNavCap": { "type": "boolean" },
+        "tags": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "ownerOperativeId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "exclusivePilotId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "reusableReplacementPool": { "type": "boolean" }
+      }
+    }
+  }
+}

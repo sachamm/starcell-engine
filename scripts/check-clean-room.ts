@@ -126,6 +126,25 @@ export function loadHashedDenylist(rootDir: string): HashedDenylist {
   return parsed;
 }
 
+function isBenignMissionCodeProperty(key: string, child: unknown): boolean {
+  if (key !== "code") {
+    return false;
+  }
+  if (typeof child === "string" && /^[A-Z]$/.test(child)) {
+    return true;
+  }
+  if (
+    child !== null &&
+    typeof child === "object" &&
+    !Array.isArray(child) &&
+    (child as Record<string, unknown>)["$ref"] ===
+      "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/MissionCode"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function inspectJsonForExecutableCode(value: unknown, jsonPath: string, findings: string[], relPath: string): void {
   if (typeof value === "string") {
     if (EXECUTABLE_JSON_VALUE_RE.test(value)) {
@@ -141,7 +160,7 @@ function inspectJsonForExecutableCode(value: unknown, jsonPath: string, findings
   }
   if (value !== null && typeof value === "object") {
     for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      if (EXECUTABLE_JSON_KEYS.has(key)) {
+      if (EXECUTABLE_JSON_KEYS.has(key) && !isBenignMissionCodeProperty(key, child)) {
         findings.push(`${relPath} (${jsonPath}.${key}): forbidden executable key "${key}" inside JSON`);
       }
       inspectJsonForExecutableCode(child, `${jsonPath}.${key}`, findings, relPath);

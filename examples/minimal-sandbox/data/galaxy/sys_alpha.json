@@ -1,0 +1,190 @@
+{
+  "systems": [
+    {
+      "id": "sys_alpha",
+      "name": "Alpha Sector System",
+      "planets": [
+        {
+          "id": "planet_01",
+          "name": "Alpha Prime",
+          "earlyStart": 1,
+          "lateStart": -1,
+          "defaultPdbLevel": 2,
+          "environs": [
+            {
+              "id": "env_01",
+              "name": "Citadel Concourse",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 4,
+              "resourceRating": 3,
+              "coupRating": 2,
+              "speciesTags": ["sp_citadel"],
+              "creatureId": null
+            },
+            {
+              "id": "env_02",
+              "name": "Verdant Fringe",
+              "environType": "wild",
+              "actionSection": "wild",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": ["sp_forager"],
+              "creatureId": "cr_stalker"
+            },
+            {
+              "id": "env_03",
+              "name": "Tidal Basin",
+              "environType": "liquid",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": ["sp_pelagic"],
+              "creatureId": "cr_stalker"
+            }
+          ]
+        },
+        {
+          "id": "planet_02",
+          "name": "Alpha Minor",
+          "earlyStart": 0,
+          "lateStart": -2,
+          "lateStartInsurgentControlled": true,
+          "defaultPdbLevel": 1,
+          "environs": [
+            {
+              "id": "env_04",
+              "name": "Deep Cavern Network",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": ["sp_delver"],
+              "creatureId": "cr_mind_wisp"
+            },
+            {
+              "id": "env_05",
+              "name": "Caldera Ridge",
+              "environType": "fire",
+              "actionSection": "wild",
+              "size": 2,
+              "resourceRating": 1,
+              "coupRating": null,
+              "speciesTags": ["sp_delver"],
+              "creatureId": "cr_hazard_vent"
+            },
+            {
+              "id": "env_06",
+              "name": "Upper Cloud Deck",
+              "environType": "air",
+              "actionSection": "special",
+              "size": 2,
+              "resourceRating": 1,
+              "coupRating": null,
+              "speciesTags": ["sp_pelagic"],
+              "creatureId": null
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "speciesProfiles": [
+    {
+      "id": "sp_citadel",
+      "name": "Citadel Guildfolk",
+      "combat": 5,
+      "endurance": 4,
+      "combatMode": "firefight",
+      "environTypes": ["urban"]
+    },
+    {
+      "id": "sp_forager",
+      "name": "Fringe Foragers",
+      "combat": 4,
+      "endurance": 3,
+      "combatMode": "hand_to_hand",
+      "environTypes": ["wild"]
+    },
+    {
+      "id": "sp_pelagic",
+      "name": "Pelagic Navigators",
+      "combat": 6,
+      "endurance": 4,
+      "combatMode": "hand_to_hand",
+      "environTypes": ["liquid", "air"]
+    },
+    {
+      "id": "sp_delver",
+      "name": "Subsurface Delvers",
+      "combat": 5,
+      "endurance": 5,
+      "combatMode": "firefight",
+      "environTypes": ["subterranean", "fire"]
+    }
+  ],
+  "creatures": [
+    {
+      "id": "cr_sentry_one",
+      "name": "Security Drone",
+      "attackStat": "combat",
+      "combat": 4,
+      "endurance": 2,
+      "combatMode": "hand_to_hand",
+      "breakOff": "normal"
+    },
+    {
+      "id": "cr_sentry_two",
+      "name": "Security Drone Pair",
+      "attackStat": "combat",
+      "combat": 7,
+      "endurance": 4,
+      "combatMode": "hand_to_hand",
+      "breakOff": "normal"
+    },
+    {
+      "id": "cr_stalker",
+      "name": "Apex Stalker",
+      "attackStat": "combat",
+      "combat": 6,
+      "endurance": 5,
+      "combatMode": "hand_to_hand",
+      "surpriseShift": 2,
+      "breakOff": "not_first_round",
+      "woundsReduceStrength": true
+    },
+    {
+      "id": "cr_mind_wisp",
+      "name": "Psionic Wisp",
+      "attackStat": "intelligence",
+      "combat": 5,
+      "endurance": 3,
+      "combatMode": "firefight",
+      "breakOff": "never"
+    },
+    {
+      "id": "cr_hazard_vent",
+      "name": "Thermal Vent Surge",
+      "attackStat": "combat",
+      "combat": 0,
+      "endurance": 1,
+      "combatMode": "non_combat",
+      "breakOff": "never",
+      "onEncounter": [
+        {
+          "kind": "wound_operative",
+          "target": "mission_group",
+          "wounds": 1,
+          "chooser": "random"
+        }
+      ]
+    }
+  ],
+  "sentryFallbacks": {
+    "one": "cr_sentry_one",
+    "two": "cr_sentry_two"
+  }
+}

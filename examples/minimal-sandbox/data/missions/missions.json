@@ -1,0 +1,665 @@
+{
+  "missions": [
+    {
+      "id": "mis_s_insurgent",
+      "code": "S",
+      "role": "insurgent",
+      "name": "Sabotage",
+      "allowedForCamp": true,
+      "minLetters": 1,
+      "maxLetters": 2,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        {
+          "kind": "any_of",
+          "conditions": [
+            { "kind": "base_state", "owner": "opponent", "status": "up" },
+            { "kind": "enemy_present_in_environ", "unitKind": "military" }
+          ]
+        }
+      ],
+      "bonusDrawFormula": { "terms": [] },
+      "outcomesByLetterCount": {
+        "1": [
+          {
+            "kind": "choose_one",
+            "chooser": "phasing",
+            "onNoneFeasible": "skip",
+            "options": [
+              {
+                "id": "sabotage_static_militia",
+                "feasibleWhen": { "kind": "enemy_present_in_environ", "unitKind": "military" },
+                "effects": [
+                  {
+                    "kind": "eliminate_enemy_units",
+                    "maxUnits": 1,
+                    "staticMilitiaOnly": true,
+                    "targetScope": "environ",
+                    "chooser": "phasing"
+                  }
+                ]
+              },
+              {
+                "id": "sabotage_base_down",
+                "feasibleWhen": { "kind": "base_state", "owner": "opponent", "status": "up" },
+                "effects": [
+                  { "kind": "set_pdb_status", "owner": "opponent", "status": "down" }
+                ]
+              }
+            ]
+          }
+        ],
+        "2": [
+          {
+            "kind": "choose_one",
+            "chooser": "phasing",
+            "onNoneFeasible": "skip",
+            "options": [
+              {
+                "id": "sabotage_any_unit",
+                "feasibleWhen": { "kind": "enemy_present_in_environ", "unitKind": "military" },
+                "effects": [
+                  {
+                    "kind": "eliminate_enemy_units",
+                    "maxUnits": 1,
+                    "targetScope": "environ",
+                    "chooser": "phasing"
+                  }
+                ]
+              },
+              {
+                "id": "sabotage_base_damage",
+                "feasibleWhen": { "kind": "base_state", "owner": "opponent", "status": "up" },
+                "effects": [
+                  { "kind": "set_pdb_status", "owner": "opponent", "status": "down" },
+                  { "kind": "modify_pdb_level", "owner": "opponent", "delta": -1 }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_s_hegemony",
+      "code": "S",
+      "role": "hegemony",
+      "name": "Sabotage",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 2,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        {
+          "kind": "any_of",
+          "conditions": [
+            { "kind": "base_state", "owner": "opponent", "status": "up" },
+            { "kind": "enemy_present_in_environ", "unitKind": "military" }
+          ]
+        }
+      ],
+      "bonusDrawFormula": { "terms": [] },
+      "outcomesByLetterCount": {
+        "1": [
+          {
+            "kind": "choose_one",
+            "chooser": "phasing",
+            "onNoneFeasible": "skip",
+            "options": [
+              {
+                "id": "sabotage_static_militia",
+                "feasibleWhen": { "kind": "enemy_present_in_environ", "unitKind": "military" },
+                "effects": [
+                  {
+                    "kind": "eliminate_enemy_units",
+                    "maxUnits": 1,
+                    "staticMilitiaOnly": true,
+                    "targetScope": "environ",
+                    "chooser": "phasing"
+                  }
+                ]
+              },
+              {
+                "id": "sabotage_base_down",
+                "feasibleWhen": { "kind": "base_state", "owner": "opponent", "status": "up" },
+                "effects": [
+                  { "kind": "set_pdb_status", "owner": "opponent", "status": "down" }
+                ]
+              }
+            ]
+          }
+        ],
+        "2": [
+          {
+            "kind": "choose_one",
+            "chooser": "phasing",
+            "onNoneFeasible": "skip",
+            "options": [
+              {
+                "id": "sabotage_any_unit",
+                "feasibleWhen": { "kind": "enemy_present_in_environ", "unitKind": "military" },
+                "effects": [
+                  {
+                    "kind": "eliminate_enemy_units",
+                    "maxUnits": 1,
+                    "targetScope": "environ",
+                    "chooser": "phasing"
+                  }
+                ]
+              },
+              {
+                "id": "sabotage_base_damage",
+                "feasibleWhen": { "kind": "base_state", "owner": "opponent", "status": "up" },
+                "effects": [
+                  { "kind": "set_pdb_status", "owner": "opponent", "status": "down" },
+                  { "kind": "modify_pdb_level", "owner": "opponent", "delta": -1 }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_d_insurgent",
+      "code": "D",
+      "role": "insurgent",
+      "name": "Diplomacy",
+      "allowedForCamp": true,
+      "minLetters": 1,
+      "maxLetters": 2,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        { "kind": "planet_control_state", "states": ["hegemony_controlled", "rebellion_stopped"] }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "diplomacy", "coefficient": 1 },
+          { "kind": "extra_operatives", "coefficient": 1 },
+          { "kind": "actor_relative_loyalty", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "shift_loyalty", "delta": 1, "direction": "toward_actor", "allowTriggerRebellion": false }],
+        "2": [{ "kind": "shift_loyalty", "delta": 2, "direction": "toward_actor", "allowTriggerRebellion": false }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_d_hegemony",
+      "code": "D",
+      "role": "hegemony",
+      "name": "Diplomacy",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 2,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        { "kind": "planet_control_state", "states": ["hegemony_controlled", "rebellion_stopped"] }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "diplomacy", "coefficient": 1 },
+          { "kind": "extra_operatives", "coefficient": 1 },
+          { "kind": "actor_relative_loyalty", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "shift_loyalty", "delta": 1, "direction": "toward_actor", "allowTriggerRebellion": false }],
+        "2": [{ "kind": "shift_loyalty", "delta": 2, "direction": "toward_actor", "allowTriggerRebellion": false }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_r_start_rebellion",
+      "code": "R",
+      "role": "insurgent",
+      "name": "Start Rebellion",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 1,
+      "multiLetterBehavior": "immediate_single",
+      "assignPrerequisites": [
+        {
+          "kind": "all_of",
+          "conditions": [
+            { "kind": "planet_control_state", "states": ["hegemony_controlled", "rebellion_stopped"] },
+            {
+              "kind": "any_of",
+              "conditions": [
+                { "kind": "planet_loyalty_in", "levels": [-2] },
+                { "kind": "co_assigned_mission_can_reach_loyalty", "codes": ["D", "C"], "level": -2 }
+              ]
+            }
+          ]
+        }
+      ],
+      "completionPrerequisites": [
+        { "kind": "planet_control_state", "states": ["hegemony_controlled", "rebellion_stopped"] },
+        { "kind": "planet_loyalty_in", "levels": [-2] }
+      ],
+      "bonusDrawFormula": { "terms": [] },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "start_rebellion" }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_r_stop_rebellion",
+      "code": "R",
+      "role": "hegemony",
+      "name": "Stop Rebellion",
+      "allowedForCamp": false,
+      "minLetters": 2,
+      "maxLetters": 2,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        { "kind": "planet_control_state", "states": ["rebellion", "insurgent_controlled"] }
+      ],
+      "bonusDrawFormula": { "terms": [] },
+      "outcomesByLetterCount": {
+        "2": [{ "kind": "stop_rebellion" }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_c_insurgent",
+      "code": "C",
+      "role": "insurgent",
+      "name": "Coup",
+      "allowedForCamp": true,
+      "minLetters": 1,
+      "maxLetters": 4,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        { "kind": "has_coup_rating", "expected": true },
+        { "kind": "has_coup_marker", "expected": false },
+        { "kind": "planet_control_state", "states": ["hegemony_controlled", "rebellion_stopped"] },
+        {
+          "kind": "any_of",
+          "conditions": [
+            { "kind": "actor_kind", "is": "camp" },
+            { "kind": "group_any_min_stat", "stat": "intelligence", "min": 2, "useEffective": false }
+          ]
+        }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "leadership", "coefficient": 1 },
+          { "kind": "environ_coup_rating", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "shift_loyalty", "delta": 1, "direction": "toward_actor", "allowTriggerRebellion": false, "placeCoupMarker": true }],
+        "2": [{ "kind": "shift_loyalty", "delta": 2, "direction": "toward_actor", "allowTriggerRebellion": false, "placeCoupMarker": true }],
+        "3": [{ "kind": "shift_loyalty", "delta": 3, "direction": "toward_actor", "allowTriggerRebellion": false, "placeCoupMarker": true }],
+        "4": [{ "kind": "shift_loyalty", "delta": 4, "direction": "toward_actor", "allowTriggerRebellion": false, "placeCoupMarker": true }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_c_hegemony",
+      "code": "C",
+      "role": "hegemony",
+      "name": "Coup",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 4,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        { "kind": "has_coup_rating", "expected": true },
+        { "kind": "has_coup_marker", "expected": false },
+        { "kind": "planet_control_state", "states": ["hegemony_controlled", "rebellion_stopped"] },
+        { "kind": "group_any_min_stat", "stat": "intelligence", "min": 2, "useEffective": false }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "leadership", "coefficient": 1 },
+          { "kind": "environ_coup_rating", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "shift_loyalty", "delta": 1, "direction": "toward_actor", "allowTriggerRebellion": false, "placeCoupMarker": true }],
+        "2": [{ "kind": "shift_loyalty", "delta": 2, "direction": "toward_actor", "allowTriggerRebellion": false, "placeCoupMarker": true }],
+        "3": [{ "kind": "shift_loyalty", "delta": 3, "direction": "toward_actor", "allowTriggerRebellion": false, "placeCoupMarker": true }],
+        "4": [{ "kind": "shift_loyalty", "delta": 4, "direction": "toward_actor", "allowTriggerRebellion": false, "placeCoupMarker": true }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_i_insurgent",
+      "code": "I",
+      "role": "insurgent",
+      "name": "Gather Information",
+      "allowedForCamp": true,
+      "minLetters": 1,
+      "maxLetters": 2,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        {
+          "kind": "any_of",
+          "conditions": [
+            { "kind": "not", "condition": { "kind": "planet_controlled_by", "controller": "actor" } },
+            { "kind": "enemy_present_in_environ", "unitKind": "any" }
+          ]
+        }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "intelligence", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [
+          { "kind": "reveal_enemy_military", "scope": "planet", "duration": "turn" },
+          { "kind": "detect_operatives", "scope": "enemy_on_planet" }
+        ],
+        "2": [
+          { "kind": "reveal_enemy_military", "scope": "planet", "duration": "turn" },
+          { "kind": "detect_operatives", "scope": "enemy_on_planet" },
+          { "kind": "set_intel_objective" }
+        ]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_i_hegemony",
+      "code": "I",
+      "role": "hegemony",
+      "name": "Gather Information",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 2,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        {
+          "kind": "any_of",
+          "conditions": [
+            { "kind": "not", "condition": { "kind": "planet_controlled_by", "controller": "actor" } },
+            { "kind": "enemy_present_in_environ", "unitKind": "any" }
+          ]
+        }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "intelligence", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [
+          { "kind": "reveal_enemy_military", "scope": "planet", "duration": "turn" },
+          { "kind": "detect_operatives", "scope": "enemy_on_planet" }
+        ],
+        "2": [
+          { "kind": "reveal_enemy_military", "scope": "planet", "duration": "turn" },
+          { "kind": "detect_operatives", "scope": "enemy_on_planet" },
+          { "kind": "set_intel_objective" }
+        ]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_f_insurgent",
+      "code": "F",
+      "role": "insurgent",
+      "name": "Free Prisoners",
+      "allowedForCamp": true,
+      "minLetters": 1,
+      "maxLetters": 4,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        { "kind": "friendly_prisoner_present", "scope": "environ" }
+      ],
+      "bonusDrawFormula": { "terms": [] },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "free_prisoners", "maxCount": 1, "scope": "environ" }],
+        "2": [{ "kind": "free_prisoners", "maxCount": 2, "scope": "environ" }],
+        "3": [{ "kind": "free_prisoners", "maxCount": 3, "scope": "environ" }],
+        "4": [{ "kind": "free_prisoners", "maxCount": 4, "scope": "environ" }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_f_hegemony",
+      "code": "F",
+      "role": "hegemony",
+      "name": "Free Prisoners",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 4,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        { "kind": "friendly_prisoner_present", "scope": "environ" }
+      ],
+      "bonusDrawFormula": { "terms": [] },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "free_prisoners", "maxCount": 1, "scope": "environ" }],
+        "2": [{ "kind": "free_prisoners", "maxCount": 2, "scope": "environ" }],
+        "3": [{ "kind": "free_prisoners", "maxCount": 3, "scope": "environ" }],
+        "4": [{ "kind": "free_prisoners", "maxCount": 4, "scope": "environ" }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_a_insurgent",
+      "code": "A",
+      "role": "insurgent",
+      "name": "Assassination",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 1,
+      "multiLetterBehavior": "immediate_single",
+      "assignPrerequisites": [
+        { "kind": "detected_enemy_operative_present", "scope": "environ" }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "intelligence", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [
+          { "kind": "kill_operatives", "scope": "designated_target", "count": 1, "chooser": "phasing" }
+        ]
+      },
+      "onFailureEffects": [
+        {
+          "kind": "roll_table",
+          "die": "d6",
+          "rows": [
+            { "from": 1, "to": 3, "effects": [] },
+            { "from": 4, "to": 5, "effects": [{ "kind": "capture_mission_group", "requireEnemyPresenceInEnviron": true }] },
+            { "from": 6, "to": 6, "effects": [{ "kind": "kill_operatives", "scope": "mission_group", "count": "all", "chooser": "non_phasing" }] }
+          ]
+        }
+      ],
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_a_hegemony",
+      "code": "A",
+      "role": "hegemony",
+      "name": "Assassination",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 1,
+      "multiLetterBehavior": "immediate_single",
+      "assignPrerequisites": [
+        { "kind": "detected_enemy_operative_present", "scope": "environ" }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "intelligence", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [
+          { "kind": "kill_operatives", "scope": "designated_target", "count": 1, "chooser": "phasing" }
+        ]
+      },
+      "onFailureEffects": [
+        {
+          "kind": "roll_table",
+          "die": "d6",
+          "rows": [
+            { "from": 1, "to": 3, "effects": [] },
+            { "from": 4, "to": 5, "effects": [{ "kind": "capture_mission_group", "requireEnemyPresenceInEnviron": true }] },
+            { "from": 6, "to": 6, "effects": [{ "kind": "kill_operatives", "scope": "mission_group", "count": "all", "chooser": "non_phasing" }] }
+          ]
+        }
+      ],
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_b_start_camp",
+      "code": "B",
+      "role": "insurgent",
+      "name": "Start Insurgent Camp",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 1,
+      "multiLetterBehavior": "immediate_single",
+      "assignPrerequisites": [
+        { "kind": "friendly_camp_in_environ", "expected": false },
+        { "kind": "planet_control_state", "states": ["hegemony_controlled", "rebellion_stopped"] },
+        { "kind": "planet_loyalty_in", "levels": [2, 1] }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "leadership", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "establish_camp" }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_t_subvert_troops",
+      "code": "T",
+      "role": "insurgent",
+      "name": "Subvert Troops",
+      "allowedForCamp": true,
+      "minLetters": 1,
+      "maxLetters": 2,
+      "multiLetterBehavior": "bank_or_continue",
+      "assignPrerequisites": [
+        { "kind": "enemy_present_in_environ", "unitKind": "military" }
+      ],
+      "bonusDrawFormula": {
+        "terms": [
+          { "kind": "max_group_stat", "stat": "leadership", "coefficient": 1 }
+        ]
+      },
+      "outcomesByLetterCount": {
+        "1": [
+          {
+            "kind": "subvert_enemy_units",
+            "chooser": "non_phasing",
+            "removeOptions": [
+              { "unitCategory": "militia", "count": 1 }
+            ],
+            "spawnUnitCategory": "insurgent_garrison",
+            "matchEnvironType": true,
+            "onOverStack": "withhold"
+          }
+        ],
+        "2": [
+          {
+            "kind": "subvert_enemy_units",
+            "chooser": "non_phasing",
+            "removeOptions": [
+              { "unitCategory": "militia", "count": 2 },
+              { "unitCategory": "patrol", "count": 1 },
+              { "unitCategory": "line", "count": 1 }
+            ],
+            "spawnUnitCategory": "insurgent_mobile",
+            "matchEnvironType": true,
+            "onOverStack": "withhold"
+          }
+        ]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_g_insurgent",
+      "code": "G",
+      "role": "insurgent",
+      "name": "Gain Allies",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 1,
+      "multiLetterBehavior": "immediate_single",
+      "assignPrerequisites": [
+        {
+          "kind": "all_of",
+          "conditions": [
+            { "kind": "pool_nonempty", "role": "actor" },
+            {
+              "kind": "any_of",
+              "conditions": [
+                { "kind": "actor_role", "role": "insurgent" },
+                { "kind": "active_operatives_lte_starting_count" }
+              ]
+            }
+          ]
+        }
+      ],
+      "bonusDrawFormula": { "terms": [] },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "recruit_operative", "count": 1 }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_g_hegemony",
+      "code": "G",
+      "role": "hegemony",
+      "name": "Gain Allies",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 1,
+      "multiLetterBehavior": "immediate_single",
+      "assignPrerequisites": [
+        {
+          "kind": "all_of",
+          "conditions": [
+            { "kind": "pool_nonempty", "role": "actor" },
+            {
+              "kind": "any_of",
+              "conditions": [
+                { "kind": "actor_role", "role": "insurgent" },
+                { "kind": "active_operatives_lte_starting_count" }
+              ]
+            }
+          ]
+        }
+      ],
+      "bonusDrawFormula": { "terms": [] },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "recruit_operative", "count": 1 }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    },
+    {
+      "id": "mis_p_scavenge_possessions",
+      "code": "P",
+      "role": "insurgent",
+      "name": "Scavenge Possessions",
+      "allowedForCamp": false,
+      "minLetters": 1,
+      "maxLetters": 1,
+      "multiLetterBehavior": "immediate_single",
+      "assignPrerequisites": [
+        { "kind": "possession_deck_nonempty" }
+      ],
+      "bonusDrawFormula": { "terms": [] },
+      "outcomesByLetterCount": {
+        "1": [{ "kind": "acquire_possession", "count": 1 }]
+      },
+      "availableTiers": ["star_system", "province", "galactic"]
+    }
+  ]
+}

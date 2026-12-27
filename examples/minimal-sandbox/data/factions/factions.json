@@ -1,0 +1,66 @@
+{
+  "factions": [
+    {
+      "role": "insurgent",
+      "name": "Free Cell Coalition",
+      "pdbRepairParity": "odd",
+      "unitPoolLimits": {
+        "unit_ins_garrison_urban": 4,
+        "unit_ins_garrison_wild": 4,
+        "unit_ins_garrison_liquid": 4,
+        "unit_ins_garrison_subterranean": 4,
+        "unit_ins_garrison_fire": 4,
+        "unit_ins_garrison_air": 4,
+        "unit_ins_mobile_urban": 3,
+        "unit_ins_mobile_wild": 3,
+        "unit_ins_mobile_liquid": 3,
+        "unit_ins_mobile_subterranean": 3,
+        "unit_ins_mobile_fire": 3,
+        "unit_ins_mobile_air": 3
+      },
+      "loyaltyLabels": {
+        "-2": "Unrest",
+        "-1": "Dissent",
+        "0": "Neutral",
+        "1": "Loyal",
+        "2": "Patriotic"
+      },
+      "rebellionSpawnCostTables": {
+        "standard": {
+          "hegemony_controlled": 1,
+          "rebellion_stopped": 0
+        },
+        "popular_surge": {
+          "hegemony_controlled_surged_environ": 2,
+          "hegemony_controlled_other_environ": 1,
+          "rebellion_stopped": 1
+        }
+      },
+      "theme": {
+        "primaryHex": "#F0A43A",
+        "accentHex": "#FFD08A"
+      }
+    },
+    {
+      "role": "hegemony",
+      "name": "Orbital Directorate",
+      "pdbRepairParity": "even",
+      "unitPoolLimits": {
+        "unit_heg_militia": 12,
+        "unit_heg_patrol": 8,
+        "unit_heg_line": 6
+      },
+      "loyaltyLabels": {
+        "-2": "Unrest",
+        "-1": "Dissent",
+        "0": "Neutral",
+        "1": "Loyal",
+        "2": "Patriotic"
+      },
+      "theme": {
+        "primaryHex": "#74B4FF",
+        "accentHex": "#B8DAFF"
+      }
+    }
+  ]
+}
