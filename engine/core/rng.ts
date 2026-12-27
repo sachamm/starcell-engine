@@ -43,6 +43,9 @@ export function nextInt(rng: SeededRngState, minInclusive: number, maxInclusive:
   }
 
   const span = maxInclusive - minInclusive + 1;
+  if (span > 0x100000000) {
+    throw new RangeError("Range span must not exceed 2^32 for uniform 32-bit draws.");
+  }
   const { value, next } = nextFloat(rng);
   return {
     value: minInclusive + Math.floor(value * span),

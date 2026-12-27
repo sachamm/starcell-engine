@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 /**
@@ -24,7 +24,10 @@ function collectFiles(dirPath: string): string[] {
   const out: string[] = [];
   for (const entry of readdirSync(dirPath)) {
     const full = path.join(dirPath, entry);
-    const stat = statSync(full);
+    const stat = lstatSync(full);
+    if (stat.isSymbolicLink()) {
+      continue;
+    }
     if (stat.isDirectory()) {
       out.push(...collectFiles(full));
     } else if (TEXT_EXTENSIONS.has(path.extname(entry).toLowerCase())) {
@@ -38,6 +41,10 @@ const findings: string[] = [];
 
 for (const dir of SCAN_DIRS) {
   const fullDir = path.resolve(dir);
+  if (!existsSync(fullDir)) {
+    findings.push(`${dir}: expected scan directory is missing`);
+    continue;
+  }
   for (const file of collectFiles(fullDir)) {
     const content = readFileSync(file, "utf8");
     const rel = path.relative(process.cwd(), file).replaceAll("\\", "/");

@@ -42,20 +42,25 @@ export function createInitialGameState(options: CreateInitialStateOptions): Game
 }
 
 function defaultReducer(state: GameState, envelope: ActionEnvelope): GameState {
-  const remaining = state.pendingDecisions.filter(
-    (d) =>
-      !(
-        d.role === envelope.role &&
-        (envelope.action.promptId === undefined || d.promptId === envelope.action.promptId)
-      ),
-  );
+  const targetPromptId =
+    envelope.action.promptId ??
+    state.pendingDecisions.find((d) => d.role === envelope.role)?.promptId;
+
+  let removed = false;
+  const remaining = state.pendingDecisions.filter((d) => {
+    if (!removed && d.role === envelope.role && d.promptId === targetPromptId) {
+      removed = true;
+      return false;
+    }
+    return true;
+  });
 
   const recorded: RecordedAction = {
     revision: state.revision + 1,
     turn: state.turn,
     phase: state.phase,
     role: envelope.role,
-    action: envelope.action,
+    action: structuredClone(envelope.action),
   };
 
   return {
@@ -75,7 +80,7 @@ export class LocalGameHost implements GameHost {
   readonly #reducer: StateReducer;
 
   constructor(initialState: GameState, reducer: StateReducer = defaultReducer) {
-    this.#state = initialState;
+    this.#state = structuredClone(initialState);
     this.#reducer = reducer;
   }
 
@@ -101,6 +106,14 @@ export class LocalGameHost implements GameHost {
       };
     }
 
+    if (envelope.action.promptId === undefined && matchingRoleDecisions.length > 1) {
+      return {
+        ok: false,
+        code: "UNEXPECTED_PROMPT",
+        message: `Role "${envelope.role}" has ${matchingRoleDecisions.length} pending decisions; promptId is required.`,
+      };
+    }
+
     if (
       envelope.action.promptId !== undefined &&
       !matchingRoleDecisions.some((d) => d.promptId === envelope.action.promptId)
@@ -112,7 +125,13 @@ export class LocalGameHost implements GameHost {
       };
     }
 
-    const nextState = this.#reducer(this.#state, envelope);
+    const clonedEnvelope: ActionEnvelope = {
+      expectedRevision: envelope.expectedRevision,
+      role: envelope.role,
+      action: structuredClone(envelope.action),
+    };
+
+    const nextState = this.#reducer(this.#state, clonedEnvelope);
     if (nextState.revision <= this.#state.revision) {
       return {
         ok: false,
@@ -134,6 +153,6 @@ export class LocalGameHost implements GameHost {
    * never exposed directly to opponent clients during an active hidden-info match).
    */
   getActionLog(): readonly RecordedAction[] {
-    return this.#state.actionLog;
+    return structuredClone(this.#state.actionLog);
   }
 }

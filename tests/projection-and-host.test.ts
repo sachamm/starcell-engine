@@ -108,3 +108,68 @@ test("LocalGameHost enforces expectedRevision, pendingDecisions role ownership, 
 
   assert.equal(host.getActionLog().length, 2);
 });
+
+test("LocalGameHost requires promptId when multiple prompts are pending for the same role", () => {
+  const initial = createInitialGameState({
+    campaignId: "minimal-sandbox",
+    scenarioId: "smoke",
+    seed: 202,
+    initialPendingDecisions: [
+      { role: "insurgent", kind: "mission_commit", promptId: "p1" },
+      { role: "insurgent", kind: "reaction", promptId: "p2" },
+    ],
+  });
+
+  const host = new LocalGameHost(initial);
+
+  const ambiguous = host.submitAction({
+    expectedRevision: 0,
+    role: "insurgent",
+    action: { type: "commit_missions" },
+  });
+  assert.equal(ambiguous.ok, false);
+  if (!ambiguous.ok) {
+    assert.equal(ambiguous.code, "UNEXPECTED_PROMPT");
+  }
+
+  const resolvedFirst = host.submitAction({
+    expectedRevision: 0,
+    role: "insurgent",
+    action: { type: "commit_missions", promptId: "p1" },
+  });
+  assert.equal(resolvedFirst.ok, true);
+  if (resolvedFirst.ok) {
+    assert.equal(resolvedFirst.observed.pendingDecisions.length, 1);
+    assert.equal(resolvedFirst.observed.pendingDecisions[0]?.promptId, "p2");
+  }
+});
+
+test("LocalGameHost snapshots action payloads so caller mutations cannot corrupt the actionLog", () => {
+  const initial = createInitialGameState({
+    campaignId: "minimal-sandbox",
+    scenarioId: "smoke",
+    seed: 303,
+  });
+
+  const host = new LocalGameHost(initial);
+  const mutableData: Record<string, unknown> = { target: { system: "alpha" } };
+
+  const res = host.submitAction({
+    expectedRevision: 0,
+    role: "insurgent",
+    action: { type: "deploy", promptId: "initial-setup", data: mutableData },
+  });
+  assert.equal(res.ok, true);
+
+  // Mutate caller's object after submission
+  (mutableData["target"] as Record<string, unknown>)["system"] = "corrupted";
+
+  const logSnapshot = host.getActionLog();
+  assert.equal(logSnapshot.length, 1);
+  assert.deepEqual(logSnapshot[0]?.action.data, { target: { system: "alpha" } });
+
+  // Mutating the returned log snapshot also does not affect internal host state
+  const returnedData = logSnapshot[0]?.action.data as Record<string, Record<string, unknown>>;
+  returnedData["target"]!["system"] = "mutated-log";
+  assert.deepEqual(host.getActionLog()[0]?.action.data, { target: { system: "alpha" } });
+});

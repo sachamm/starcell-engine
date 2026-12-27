@@ -32,4 +32,5 @@ test("nextInt validates bounds", () => {
   const rng = createRng(7);
   assert.throws(() => nextInt(rng, 5, 3), RangeError);
   assert.throws(() => rollDie(rng, 1), RangeError);
+  assert.throws(() => nextInt(rng, 0, 0x100000000), RangeError);
 });
