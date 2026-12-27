@@ -319,4 +319,179 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.equal(replayedOutcome.reason, "concession");
     assert.equal(replayedOutcome.winner, "hegemony");
   });
+
+  it("5068291864: invalidates undo checkpoint on concede(), rejects undoForRole(), and keeps match terminal across save/import", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+
+    const { host } = createStarSystemSession(campaign, scenarioId, "undo-concede-seed", {
+      sessionMode: "solo",
+      humanRole: "hegemony",
+    });
+
+    // Submit a reversible setup decision as hegemony (creates/updates undo state)
+    const hegSession = host.createPlayerSession("hegemony");
+    const initReq = await hegSession.getActiveDecision();
+    assert.ok(initReq !== null);
+    const submitRes = await hegSession.submitDecision({
+      decisionToken: initReq.decisionToken,
+      action: { kind: initReq.kind, payload: {} },
+    });
+    assert.equal(submitRes.ok, true);
+
+    // Concede as hegemony -> invalidates undo checkpoint
+    const concedeRes = await hegSession.concede();
+    assert.equal(concedeRes.ok, true);
+    assert.equal(host.getUndoStatusForRole("hegemony").available, false);
+
+    // Attempting undoForRole MUST be rejected
+    const undoRes = host.undoForRole("hegemony", {
+      role: "hegemony",
+      revision: host.getViewRevision("hegemony"),
+    });
+    assert.equal(undoRes.ok, false);
+    assert.equal(host.getStateSnapshot().board?.outcome?.reason, "concession");
+
+    // Save/import into a fresh host preserves terminal outcome & undo invalidation
+    const blob = host.exportSave();
+    const fresh = createStarSystemSession(campaign, scenarioId, "undo-concede-seed", {
+      sessionMode: "solo",
+      humanRole: "hegemony",
+    });
+    fresh.host.importSave(blob);
+    assert.equal(fresh.host.getUndoStatusForRole("hegemony").available, false);
+    const undoAfterImport = fresh.host.undoForRole("hegemony", {
+      role: "hegemony",
+      revision: fresh.host.getViewRevision("hegemony"),
+    });
+    assert.equal(undoAfterImport.ok, false);
+    assert.equal(fresh.host.getStateSnapshot().board?.outcome?.reason, "concession");
+  });
+
+  it("5068291868: notifies session subscribers on same-seat decision transition without leaking decisionToken or opponent prompt kind", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+    const { host } = createStarSystemSession(campaign, scenarioId, "same-seat-notify-seed");
+
+    const hegSession = host.createPlayerSession("hegemony");
+    const insSession = host.createPlayerSession("insurgent");
+
+    // Complete initial setup prompts until a same-seat transition occurs (e.g. ops.begin_movement -> ops.move)
+    const hegBatches: unknown[] = [];
+    const insBatches: unknown[] = [];
+    const unsubHeg = hegSession.subscribe((b) => hegBatches.push(b));
+    const unsubIns = insSession.subscribe((b) => insBatches.push(b));
+
+    let sawSameSeatTransition = false;
+    let lastActiveRole: "insurgent" | "hegemony" | null = null;
+    let lastKind: string | null = null;
+
+    for (let stepIdx = 0; stepIdx < 12; stepIdx += 1) {
+      const hegReq = await hegSession.getActiveDecision();
+      const insReq = await insSession.getActiveDecision();
+      const activeRole = hegReq !== null ? "hegemony" : insReq !== null ? "insurgent" : null;
+      const req = hegReq ?? insReq;
+      if (activeRole === null || req === null) break;
+
+      const activeSession = activeRole === "hegemony" ? hegSession : insSession;
+      const peerSession = activeRole === "hegemony" ? insSession : hegSession;
+      const beforeSnap = await activeSession.getSnapshot();
+      const beforeBatchesLen = activeRole === "hegemony" ? hegBatches.length : insBatches.length;
+
+      // Verify peer snapshot NEVER exposes opponent prompt kind or decisionToken
+      const peerSnap = await peerSession.getSnapshot();
+      assert.equal(peerSnap.activeDecisionKind, null);
+      assert.equal(peerSnap.activeDecisionOrdinal, null);
+      assert.equal(JSON.stringify(peerSnap).includes(req.decisionToken), false);
+
+      const payload: Record<string, unknown> =
+        req.kind === "setup.placeForces" || req.kind === "setup.assignPossessions"
+          ? {}
+          : { pass: true };
+      const res = await activeSession.submitDecision({
+        decisionToken: req.decisionToken,
+        action: { kind: req.kind, payload },
+      });
+      if (!res.ok) break;
+
+      const nextReq = await activeSession.getActiveDecision();
+      if (nextReq !== null && nextReq.kind !== req.kind) {
+        const afterSnap = await activeSession.getSnapshot();
+        const afterBatchesLen = activeRole === "hegemony" ? hegBatches.length : insBatches.length;
+        assert.ok(afterSnap.obsSeq > beforeSnap.obsSeq, "obsSeq must advance on same-seat prompt transition");
+        assert.ok(afterBatchesLen > beforeBatchesLen, "Session subscriber must be notified on same-seat transition");
+        assert.equal(afterSnap.activeDecisionKind, nextReq.kind);
+        assert.equal(afterSnap.activeDecisionOrdinal, nextReq.promptOrdinal);
+        assert.equal(JSON.stringify(afterSnap).includes(nextReq.decisionToken), false);
+        sawSameSeatTransition = true;
+        break;
+      }
+
+      lastActiveRole = activeRole;
+      lastKind = req.kind;
+    }
+
+    unsubHeg();
+    unsubIns();
+    void lastActiveRole;
+    void lastKind;
+    assert.equal(sawSameSeatTransition, true, "Expected to observe a same-seat decision transition in minimal-sandbox");
+  });
+
+  it("5068291873: persists and restores V2 obsSeq and promptOrdinal continuity across exportSave/importSave", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+    const { host } = createStarSystemSession(campaign, scenarioId, "save-v2-continuity-seed");
+
+    const hegSession = host.createPlayerSession("hegemony");
+    const insSession = host.createPlayerSession("insurgent");
+
+    // Advance several prompts to build up non-zero obsSeq and promptOrdinal
+    for (let i = 0; i < 4; i += 1) {
+      const hReq = await hegSession.getActiveDecision();
+      const iReq = await insSession.getActiveDecision();
+      const active = hReq !== null ? hegSession : insSession;
+      const req = hReq ?? iReq;
+      if (req === null) break;
+      const payload: Record<string, unknown> =
+        req.kind === "setup.placeForces" || req.kind === "setup.assignPossessions"
+          ? {}
+          : { pass: true };
+      const r = await active.submitDecision({
+        decisionToken: req.decisionToken,
+        action: { kind: req.kind, payload },
+      });
+      if (!r.ok) break;
+    }
+
+    const beforeHegSnap = await hegSession.getSnapshot();
+    const beforeInsSnap = await insSession.getSnapshot();
+    const beforeHegReq = await hegSession.getActiveDecision();
+    const beforeInsReq = await insSession.getActiveDecision();
+    assert.ok(beforeHegSnap.obsSeq > 0 || beforeInsSnap.obsSeq > 0);
+
+    const blob = host.exportSave();
+    const fresh = createStarSystemSession(campaign, scenarioId, "save-v2-continuity-seed");
+    fresh.host.importSave(blob);
+
+    const freshHeg = fresh.host.createPlayerSession("hegemony");
+    const freshIns = fresh.host.createPlayerSession("insurgent");
+
+    assert.equal((await freshHeg.getSnapshot()).obsSeq, beforeHegSnap.obsSeq);
+    assert.equal((await freshIns.getSnapshot()).obsSeq, beforeInsSnap.obsSeq);
+    assert.equal((await freshHeg.getActiveDecision())?.promptOrdinal, beforeHegReq?.promptOrdinal);
+    assert.equal((await freshIns.getActiveDecision())?.promptOrdinal, beforeInsReq?.promptOrdinal);
+  });
 });

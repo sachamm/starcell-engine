@@ -785,7 +785,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#materializeNewEvents(committed);
 
       this.#notifyRoles(changedRoles, beforeEventCursors);
-      this.#syncV2Streams(changedRoles);
+      this.#syncV2Streams(CANONICAL_ROLE_ORDER);
       return { ok: true };
     } catch {
       return { ok: false, code: "ENGINE_FAULT", message: STATIC_ERROR_MESSAGES.ENGINE_FAULT };
@@ -1060,7 +1060,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       // 11. Post-commit notifications ONLY for seats whose viewRevision changed.
       //     Listener errors are isolated and NEVER roll back the commit.
       const beatsByRole = this.#notifyRoles(changedRoles, beforeEventCursors);
-      this.#syncV2Streams(changedRoles);
+      this.#syncV2Streams(CANONICAL_ROLE_ORDER);
 
       const resultObserved = this.getObservedState(role);
       const resultBeats = beatsByRole[role];
@@ -1082,6 +1082,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
    * reissues fresh `promptId`s, and appends an explicit undo record.
    */
   undoForRole<R extends Role>(role: R, expected: ViewVersion<R>): SeatResult<R> {
+    if (this.#getAuthoritativeOutcome() !== null) {
+      return makeSeatError("INVALID_ACTION");
+    }
     if (expected.role !== role) {
       return makeSeatError("UNEXPECTED_ROLE");
     }
@@ -1261,6 +1264,37 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         },
         projectedEventCount: this.#projectedEventCount,
       },
+      v2SessionState: {
+        eventsByRole: {
+          insurgent: deepCloneJson(this.#v2EventsByRole.insurgent),
+          hegemony: deepCloneJson(this.#v2EventsByRole.hegemony),
+        },
+        latestSnapshotByRole: {
+          insurgent: deepCloneJson(this.#v2LatestSnapshotByRole.insurgent),
+          hegemony: deepCloneJson(this.#v2LatestSnapshotByRole.hegemony),
+        },
+        handleTablesByRole: {
+          insurgent: this.#v2HandleTables.insurgent.serialize(),
+          hegemony: this.#v2HandleTables.hegemony.serialize(),
+        },
+        promptOrdinalsByRole: {
+          insurgent: this.#v2PromptOrdinalsByRole.insurgent,
+          hegemony: this.#v2PromptOrdinalsByRole.hegemony,
+        },
+        activeDecisionTokensByRole: {
+          insurgent:
+            this.#v2ActiveDecisionTokensByRole.insurgent !== null
+              ? { ...this.#v2ActiveDecisionTokensByRole.insurgent }
+              : null,
+          hegemony:
+            this.#v2ActiveDecisionTokensByRole.hegemony !== null
+              ? { ...this.#v2ActiveDecisionTokensByRole.hegemony }
+              : null,
+        },
+        tokenCounter: this.#v2TokenCounter,
+        concessionOutcome:
+          this.#concessionOutcome !== null ? deepCloneJson(this.#concessionOutcome) : null,
+      },
       ...(agentContinuations !== undefined
         ? { agentContinuations: deepCloneJson(agentContinuations) }
         : {}),
@@ -1343,7 +1377,6 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     };
 
     // Atomic swap only after full validation and staging succeed.
-    this.#concessionOutcome = null;
     this.#state = candidateState;
     this.#barrierCommitments = candidateBarrier;
     this.#undoState = candidateUndo;
@@ -1352,8 +1385,41 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#stateHashesByRevision = candidateHashes;
     this.#resetAndRestoreProjectedHistory(candidateState, snapshot.projectedHistory);
 
-    this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
-    this.#syncV2Streams(CANONICAL_ROLE_ORDER);
+    if (snapshot.v2SessionState !== undefined) {
+      const v2 = snapshot.v2SessionState;
+      this.#v2EventsByRole = {
+        insurgent: deepCloneJson([...v2.eventsByRole.insurgent]),
+        hegemony: deepCloneJson([...v2.eventsByRole.hegemony]),
+      };
+      this.#v2LatestSnapshotByRole = {
+        insurgent: deepCloneJson(v2.latestSnapshotByRole.insurgent),
+        hegemony: deepCloneJson(v2.latestSnapshotByRole.hegemony),
+      };
+      this.#v2HandleTables.insurgent = EphemeralHandleTable.restore(v2.handleTablesByRole.insurgent);
+      this.#v2HandleTables.hegemony = EphemeralHandleTable.restore(v2.handleTablesByRole.hegemony);
+      this.#v2PromptOrdinalsByRole = {
+        insurgent: v2.promptOrdinalsByRole.insurgent,
+        hegemony: v2.promptOrdinalsByRole.hegemony,
+      };
+      this.#v2ActiveDecisionTokensByRole = {
+        insurgent:
+          v2.activeDecisionTokensByRole.insurgent !== null
+            ? { ...v2.activeDecisionTokensByRole.insurgent }
+            : null,
+        hegemony:
+          v2.activeDecisionTokensByRole.hegemony !== null
+            ? { ...v2.activeDecisionTokensByRole.hegemony }
+            : null,
+      };
+      this.#v2TokenCounter = v2.tokenCounter;
+      this.#concessionOutcome =
+        v2.concessionOutcome !== null ? deepCloneJson(v2.concessionOutcome) : null;
+      this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
+    } else {
+      this.#concessionOutcome = null;
+      this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
+      this.#syncV2Streams(CANONICAL_ROLE_ORDER);
+    }
   }
 
   /**
@@ -1590,7 +1656,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   #projectV2Snapshot(role: Role, obsSeq: number): ObservedStateV2 {
     const legacy = this.getObservedState(role);
     const ruleset = this.#getRulesetConfig();
-    const activeToken = this.#v2ActiveDecisionTokensByRole[role];
+    const wireReq = this.getWireDecisionRequest(role);
     const outcome = this.#getAuthoritativeOutcome();
     const baseV2 = toObservedStateV2(legacy, {
       obsSeq,
@@ -1598,13 +1664,17 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       hqMode: ruleset.hqMode ?? "disabled",
       orderMaps: this.#v2OrderMaps,
       handleTable: this.#v2HandleTables[role],
-      hasActiveDecision: activeToken !== null && outcome === null,
+      hasActiveDecision: wireReq !== null && outcome === null,
+      activeDecisionKind: wireReq !== null && outcome === null ? wireReq.kind : null,
+      activeDecisionOrdinal: wireReq !== null && outcome === null ? wireReq.promptOrdinal : null,
     });
     if (outcome !== null && baseV2.terminalOutcome === null) {
       return {
         ...baseV2,
         waitingOn: [],
         hasActiveDecision: false,
+        activeDecisionKind: null,
+        activeDecisionOrdinal: null,
         terminalOutcome: {
           winner: outcome.winner,
           reason: outcome.reason,
@@ -1826,6 +1896,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       phase: "game_over",
       pendingDecisions: [],
       activeDecisionWindow: null,
+      ...(this.#state.frameStack !== undefined ? { frameStack: [] } : {}),
       actionLog: [...this.#state.actionLog, recorded],
       viewRevisions: {
         insurgent: prevViewRevs.insurgent + 1,
@@ -1838,6 +1909,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#concessionOutcome = outcome;
     this.#state = nextState;
     this.#barrierCommitments = null;
+    this.#undoState = {
+      checkpoint: null,
+      blockedReason: "terminal_outcome",
+    };
     this.#promptTokens = this.#syncPromptTokens(this.#promptTokens, nextState, null);
     this.#stateHashesByRevision[nextState.revision] = this.#computeCurrentStateHash(
       nextState,

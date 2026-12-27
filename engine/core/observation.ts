@@ -9,6 +9,7 @@
 import { deepCloneJson } from "./canonical.js";
 import type { PublicCatalog } from "./catalog.js";
 import type { HqMode, RulesTier } from "./config.js";
+import type { DecisionKind } from "./decisions.js";
 import type { EnvironId, PlanetId, Role } from "./ids.js";
 import type {
   ObservedDeckSummary,
@@ -142,11 +143,19 @@ export interface ObservedStateV2 {
   readonly phase: string;
   readonly activeTurnRole: Role;
   readonly turnLimit: number;
+  /** Public intra-turn player slot (`1..4` in Tier 3 Galactic; optional in Tiers 1–2). */
+  readonly turnSlot?: 1 | 2 | 3 | 4;
+  /** Match-wide monotonic player turn ordinal (`1, 2, 3, ...`; optional in Tiers 1–2). */
+  readonly playerTurnOrdinal?: number;
   readonly intelObjective: Readonly<Record<Role, boolean>>;
   readonly planets: readonly ObservedPlanetV2[];
   readonly deckSummary: ObservedDeckSummary | null;
   readonly waitingOn: readonly ObservedPendingOpponentV2[];
   readonly hasActiveDecision: boolean;
+  /** Viewer's OWN active decision kind (strictly `null` when viewer does not hold the active prompt). */
+  readonly activeDecisionKind?: DecisionKind | null;
+  /** Viewer's OWN monotonic prompt ordinal (strictly `null` when viewer does not hold the active prompt). */
+  readonly activeDecisionOrdinal?: number | null;
   readonly hq: ObservedHqViewV2;
   readonly terminalOutcome: ObservedTerminalOutcome | null;
 }
@@ -328,6 +337,35 @@ export class EphemeralHandleTable {
     }
     return copy;
   }
+
+  serialize(): {
+    readonly role: Role;
+    readonly nextHandleOrdinal: number;
+    readonly activeByKey: Readonly<Record<string, ActiveHandleEntry>>;
+  } {
+    const activeByKey: Record<string, ActiveHandleEntry> = {};
+    for (const [k, v] of this.#activeByKey.entries()) {
+      activeByKey[k] = { ...v };
+    }
+    return {
+      role: this.#role,
+      nextHandleOrdinal: this.#nextHandleOrdinal,
+      activeByKey,
+    };
+  }
+
+  static restore(raw: {
+    readonly role: Role;
+    readonly nextHandleOrdinal: number;
+    readonly activeByKey: Readonly<Record<string, ActiveHandleEntry>>;
+  }): EphemeralHandleTable {
+    const table = new EphemeralHandleTable(raw.role);
+    table.#nextHandleOrdinal = raw.nextHandleOrdinal;
+    for (const [k, v] of Object.entries(raw.activeByKey)) {
+      table.#activeByKey.set(k, { ...v });
+    }
+    return table;
+  }
 }
 
 export interface ToObservedStateV2Options {
@@ -338,6 +376,10 @@ export interface ToObservedStateV2Options {
   readonly orderMaps?: ManifestOrderMaps;
   readonly handleTable?: EphemeralHandleTable;
   readonly hasActiveDecision?: boolean;
+  readonly activeDecisionKind?: DecisionKind | null;
+  readonly activeDecisionOrdinal?: number | null;
+  readonly turnSlot?: 1 | 2 | 3 | 4;
+  readonly playerTurnOrdinal?: number;
 }
 
 /**
@@ -471,6 +513,10 @@ export function toObservedStateV2(
     phase: legacy.phase,
     activeTurnRole: legacy.turnContext?.activeTurnRole ?? "insurgent",
     turnLimit: legacy.turnContext?.turnLimit ?? 6,
+    ...(options.turnSlot !== undefined ? { turnSlot: options.turnSlot } : {}),
+    ...(options.playerTurnOrdinal !== undefined
+      ? { playerTurnOrdinal: options.playerTurnOrdinal }
+      : {}),
     intelObjective: legacy.turnContext
       ? {
           insurgent: legacy.turnContext.intelObjective.insurgent,
@@ -481,6 +527,12 @@ export function toObservedStateV2(
     deckSummary: legacy.deckSummary ? { ...legacy.deckSummary } : null,
     waitingOn,
     hasActiveDecision,
+    ...(options.activeDecisionKind !== undefined
+      ? { activeDecisionKind: options.activeDecisionKind }
+      : {}),
+    ...(options.activeDecisionOrdinal !== undefined
+      ? { activeDecisionOrdinal: options.activeDecisionOrdinal }
+      : {}),
     hq,
     terminalOutcome: legacy.terminalOutcome ? deepCloneJson(legacy.terminalOutcome) : null,
   };
@@ -609,6 +661,8 @@ export function foldObservations(
           phase: evt.phase,
           waitingOn: [],
           hasActiveDecision: false,
+          ...(state.activeDecisionKind !== undefined ? { activeDecisionKind: null } : {}),
+          ...(state.activeDecisionOrdinal !== undefined ? { activeDecisionOrdinal: null } : {}),
           terminalOutcome: outcome !== undefined ? deepCloneJson(outcome) : state.terminalOutcome,
         };
         break;
@@ -623,6 +677,10 @@ export function foldObservations(
           phase: evt.phase,
           ...(patch.activeTurnRole !== undefined ? { activeTurnRole: patch.activeTurnRole } : {}),
           ...(patch.turnLimit !== undefined ? { turnLimit: patch.turnLimit } : {}),
+          ...(patch.turnSlot !== undefined ? { turnSlot: patch.turnSlot } : {}),
+          ...(patch.playerTurnOrdinal !== undefined
+            ? { playerTurnOrdinal: patch.playerTurnOrdinal }
+            : {}),
           ...(patch.intelObjective !== undefined
             ? { intelObjective: deepCloneJson(patch.intelObjective) }
             : {}),
@@ -633,6 +691,12 @@ export function foldObservations(
           ...(patch.waitingOn !== undefined ? { waitingOn: deepCloneJson(patch.waitingOn) } : {}),
           ...(patch.hasActiveDecision !== undefined
             ? { hasActiveDecision: patch.hasActiveDecision }
+            : {}),
+          ...(patch.activeDecisionKind !== undefined
+            ? { activeDecisionKind: patch.activeDecisionKind }
+            : {}),
+          ...(patch.activeDecisionOrdinal !== undefined
+            ? { activeDecisionOrdinal: patch.activeDecisionOrdinal }
             : {}),
           ...(patch.hq !== undefined ? { hq: deepCloneJson(patch.hq) } : {}),
           ...(patch.terminalOutcome !== undefined
@@ -669,6 +733,12 @@ export function createObservationDeltaEvent(
   if (prev.turnLimit !== next.turnLimit) {
     patch["turnLimit"] = next.turnLimit;
   }
+  if (prev.turnSlot !== next.turnSlot && next.turnSlot !== undefined) {
+    patch["turnSlot"] = next.turnSlot;
+  }
+  if (prev.playerTurnOrdinal !== next.playerTurnOrdinal && next.playerTurnOrdinal !== undefined) {
+    patch["playerTurnOrdinal"] = next.playerTurnOrdinal;
+  }
   if (JSON.stringify(prev.intelObjective) !== JSON.stringify(next.intelObjective)) {
     patch["intelObjective"] = deepCloneJson(next.intelObjective);
   }
@@ -683,6 +753,15 @@ export function createObservationDeltaEvent(
   }
   if (prev.hasActiveDecision !== next.hasActiveDecision) {
     patch["hasActiveDecision"] = next.hasActiveDecision;
+  }
+  if (prev.activeDecisionKind !== next.activeDecisionKind && next.activeDecisionKind !== undefined) {
+    patch["activeDecisionKind"] = next.activeDecisionKind;
+  }
+  if (
+    prev.activeDecisionOrdinal !== next.activeDecisionOrdinal &&
+    next.activeDecisionOrdinal !== undefined
+  ) {
+    patch["activeDecisionOrdinal"] = next.activeDecisionOrdinal;
   }
   if (JSON.stringify(prev.hq) !== JSON.stringify(next.hq)) {
     patch["hq"] = deepCloneJson(next.hq);

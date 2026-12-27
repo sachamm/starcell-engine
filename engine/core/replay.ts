@@ -1,8 +1,10 @@
 import { canonicalStringify, deepCloneJson } from "./canonical.js";
 import type { OpaqueSaveBlob } from "./client.js";
 import type { EventLogEntry } from "./events.js";
+import type { GameOutcome } from "./frames.js";
 import type { PromptId, Role } from "./ids.js";
 import { checkStateInvariants, type InvariantCheckOptions } from "./invariants.js";
+import type { ObservationEvent, ObservedStateV2 } from "./observation.js";
 import type { PresentationBeat } from "./presentation.js";
 import type {
   AgentContinuationState,
@@ -231,6 +233,40 @@ export interface ProjectedRoleHistorySnapshot {
   readonly projectedEventCount: number;
 }
 
+export interface PersistedV2HandleTableSnapshot {
+  readonly role: Role;
+  readonly nextHandleOrdinal: number;
+  readonly activeByKey: Readonly<
+    Record<
+      string,
+      {
+        readonly handle: string;
+        readonly firstObservedSeq: number;
+        readonly lastCount: number;
+      }
+    >
+  >;
+}
+
+export interface PersistedV2SessionState {
+  readonly eventsByRole: Readonly<Record<Role, readonly ObservationEvent[]>>;
+  readonly latestSnapshotByRole: Readonly<Record<Role, ObservedStateV2>>;
+  readonly handleTablesByRole: Readonly<Record<Role, PersistedV2HandleTableSnapshot>>;
+  readonly promptOrdinalsByRole: Readonly<Record<Role, number>>;
+  readonly activeDecisionTokensByRole: Readonly<
+    Record<
+      Role,
+      {
+        readonly internalPromptId: PromptId;
+        readonly promptOrdinal: number;
+        readonly decisionToken: string;
+      } | null
+    >
+  >;
+  readonly tokenCounter: number;
+  readonly concessionOutcome: GameOutcome | null;
+}
+
 export interface AuthoritativeSaveSnapshot {
   readonly header: ReplayHeader;
   readonly state: GameState;
@@ -242,6 +278,7 @@ export interface AuthoritativeSaveSnapshot {
   readonly stateHashesByRevision?: Readonly<Record<number, string>>;
   readonly promptTokenState?: SeatPromptTokenSnapshot;
   readonly projectedHistory?: ProjectedRoleHistorySnapshot;
+  readonly v2SessionState?: PersistedV2SessionState;
   readonly agentContinuations?: readonly AgentContinuationState[];
   readonly agentContinuation?: Readonly<Record<string, unknown>>;
 }
@@ -1040,6 +1077,17 @@ export function deserializeSaveBlob(
     };
   }
 
+  let v2SessionState: PersistedV2SessionState | undefined;
+  if (snap["v2SessionState"] !== undefined) {
+    if (!isPlainRecord(snap["v2SessionState"])) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "Save snapshot v2SessionState must be a plain JSON object.",
+      );
+    }
+    v2SessionState = deepCloneJson(snap["v2SessionState"] as unknown as PersistedV2SessionState);
+  }
+
   return {
     header,
     state: {
@@ -1054,6 +1102,7 @@ export function deserializeSaveBlob(
     ...(stateHashesByRevision !== undefined ? { stateHashesByRevision } : {}),
     ...(promptTokenState !== undefined ? { promptTokenState } : {}),
     ...(projectedHistory !== undefined ? { projectedHistory } : {}),
+    ...(v2SessionState !== undefined ? { v2SessionState } : {}),
     ...(agentContinuations !== undefined ? { agentContinuations } : {}),
     ...(agentContinuation !== undefined ? { agentContinuation } : {}),
   };

@@ -15,6 +15,7 @@
 
 import type { ActionPayload } from "../../core/actions.js";
 import type { EnvironId, PlanetId, Role, UnitId } from "../../core/ids.js";
+import { buildMilitaryCombatProfile, lookupMilitaryCrtCell } from "../tables/military-crt.js";
 import { makeBernoulliNode, makeDieRollNode } from "./chance.js";
 import type {
   ChanceSource,
@@ -324,6 +325,40 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
 }
 
 /**
+ * Whole-unit casualty fulfillment: selects whole units maximizing fulfilled strength
+ * WITHOUT exceeding `lossPoints` (0-1 knapsack for small stacks, fast greedy fallback).
+ */
+function selectWholeUnitCasualties(
+  units: readonly RulesUnitState[],
+  lossPoints: number,
+): readonly UnitId[] {
+  if (lossPoints <= 0 || units.length === 0) {
+    return [];
+  }
+  const eligible = units.filter((u) => u.environCombat > 0 && u.environCombat <= lossPoints);
+  if (eligible.length === 0) {
+    return [];
+  }
+
+  // Exact DP over integer capacity <= lossPoints (lossPoints is at most 8 on CRT!)
+  const cap = Math.min(lossPoints, 64);
+  const bestSum = new Int32Array(cap + 1);
+  const bestChoice: (readonly UnitId[])[] = Array.from({ length: cap + 1 }, () => []);
+
+  for (const unit of eligible) {
+    const w = unit.environCombat;
+    for (let c = cap; c >= w; c -= 1) {
+      const cand = bestSum[c - w]! + w;
+      if (cand > bestSum[c]!) {
+        bestSum[c] = cand;
+        bestChoice[c] = [...bestChoice[c - w]!, unit.id];
+      }
+    }
+  }
+  return bestChoice[cap]!;
+}
+
+/**
  * Pure copy-on-write forward-model step function.
  * Preserves the exact input subtype `S` (including branded `SimState`).
  */
@@ -404,9 +439,6 @@ export function step<S extends RulesState>(
         return { state, events, terminal: false, outcome: null };
       }
 
-      const attackerRoll = chance.resolve(makeDieRollNode(`combat_atk_${environId}`, 6));
-      const defenderRoll = chance.resolve(makeDieRollNode(`combat_def_${environId}`, 6));
-
       const insUnits: RulesUnitState[] = [];
       const hegUnits: RulesUnitState[] = [];
       for (const uid of env.unitIds) {
@@ -420,6 +452,44 @@ export function step<S extends RulesState>(
         return { state, events, terminal: false, outcome: null };
       }
 
+      const attackerRole: Role = state.activeTurnRole;
+      const attackerUnits = attackerRole === "insurgent" ? insUnits : hegUnits;
+      const defenderUnits = attackerRole === "insurgent" ? hegUnits : insUnits;
+
+      const attackerStrength = Math.max(
+        1,
+        attackerUnits.reduce((sum, u) => sum + Math.max(0, u.environCombat), 0),
+      );
+      const defenderStrength = Math.max(
+        1,
+        defenderUnits.reduce((sum, u) => sum + Math.max(0, u.environCombat), 0),
+      );
+
+      const profile = buildMilitaryCombatProfile({
+        attackerRole,
+        attackerStrength,
+        defenderStrength,
+        attackerLeaderRating: 0,
+        defenderLeaderRating: 0,
+        insurgentMatchesEnvironType: false,
+        environActionSection: "urban",
+        hegemonyHasLeader: false,
+        isRebellionCombat: false,
+        insurgentHasLeader: false,
+      });
+
+      const attackerRoll = chance.resolve(makeDieRollNode(`combat_atk_${environId}`, 6));
+      const defenderRoll = chance.resolve(makeDieRollNode(`combat_def_${environId}`, 6));
+
+      const defenderLossPoints = lookupMilitaryCrtCell(
+        profile.finalColumnIndex,
+        attackerRoll,
+      ).defenderLoss;
+      const attackerLossPoints = lookupMilitaryCrtCell(
+        profile.finalColumnIndex,
+        defenderRoll,
+      ).attackerLoss;
+
       const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
       const removedIds = new Set<UnitId>();
 
@@ -430,15 +500,14 @@ export function step<S extends RulesState>(
         nextUnits[u.id] = u.revealed ? u : { ...u, revealed: true };
       }
 
-      if (attackerRoll >= 5 && hegUnits.length > 0) {
-        const victim = hegUnits[hegUnits.length - 1]!;
-        removedIds.add(victim.id);
-        delete nextUnits[victim.id];
+      // Whole-unit casualty fulfillment: maximize fulfilled strength without exceeding lossPoints.
+      for (const victimId of selectWholeUnitCasualties(defenderUnits, defenderLossPoints)) {
+        removedIds.add(victimId);
+        delete nextUnits[victimId];
       }
-      if (defenderRoll >= 5 && insUnits.length > 0) {
-        const victim = insUnits[insUnits.length - 1]!;
-        removedIds.add(victim.id);
-        delete nextUnits[victim.id];
+      for (const victimId of selectWholeUnitCasualties(attackerUnits, attackerLossPoints)) {
+        removedIds.add(victimId);
+        delete nextUnits[victimId];
       }
 
       const nextEnv: RulesEnvironState = {
@@ -458,7 +527,15 @@ export function step<S extends RulesState>(
 
       events.push({
         kind: "combat.resolved",
-        data: { environId, attackerRoll, defenderRoll, removedCount: removedIds.size },
+        data: {
+          environId,
+          columnKey: profile.finalColumnKey,
+          attackerRoll,
+          defenderRoll,
+          attackerLossPoints,
+          defenderLossPoints,
+          removedCount: removedIds.size,
+        },
       });
       return { state: nextState, events, terminal: false, outcome: null };
     }
@@ -581,25 +658,42 @@ export function step<S extends RulesState>(
       const next = nextPhaseForTier(state);
       let nextHq = state.hq;
 
-      // 1. Relocation completion / arrival check strictly BEFORE victory evaluation
+      // 1. Relocation destination recheck & completion strictly BEFORE victory evaluation
       if (
         next.runCheckpoint &&
         state.hq.mode === "relocatable_extension" &&
         state.hq.inTransitDestinationEnvironId !== null
       ) {
-        const arrivalDetected = chance.resolve(
-          makeBernoulliNode(`hq_arr_${state.hq.inTransitDestinationEnvironId}`, 0.25),
-        );
-        const keepRevealed = state.hq.hqRevealed && (state.hq.departureDetected || arrivalDetected);
-        nextHq = {
-          ...state.hq,
-          locationEnvironId: state.hq.inTransitDestinationEnvironId,
-          locationPlanetId: state.hq.inTransitDestinationPlanetId,
-          inTransitDestinationEnvironId: null,
-          inTransitDestinationPlanetId: null,
-          departureDetected: false,
-          hqRevealed: keepRevealed,
-        };
+        const dstEnvId = state.hq.inTransitDestinationEnvironId;
+        const dstEnv = state.environs[dstEnvId];
+        const destinationOccupiedByHegemony =
+          dstEnv === undefined ||
+          dstEnv.unitIds.some((uid) => state.units[uid]?.role === "hegemony");
+
+        if (destinationOccupiedByHegemony) {
+          // Failed destination recheck: retain origin, clear transit, apply interruption
+          // cooldown strictly BEFORE end-of-Player-Turn decrement, and consume ZERO arrival rolls.
+          const interruptionCooldown = state.tier === "galactic" ? 4 : 2;
+          nextHq = {
+            ...state.hq,
+            inTransitDestinationEnvironId: null,
+            inTransitDestinationPlanetId: null,
+            departureDetected: false,
+            cooldownRemainingPlayerTurns: interruptionCooldown,
+          };
+        } else {
+          const arrivalDetected = chance.resolve(makeBernoulliNode(`hq_arr_${dstEnvId}`, 0.25));
+          const keepRevealed = state.hq.hqRevealed && (state.hq.departureDetected || arrivalDetected);
+          nextHq = {
+            ...state.hq,
+            locationEnvironId: dstEnvId,
+            locationPlanetId: state.hq.inTransitDestinationPlanetId,
+            inTransitDestinationEnvironId: null,
+            inTransitDestinationPlanetId: null,
+            departureDetected: false,
+            hqRevealed: keepRevealed,
+          };
+        }
       }
 
       // 2. End-of-Player-Turn cooldown decrement (strictly AFTER checkpoint completion)

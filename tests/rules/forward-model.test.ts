@@ -193,6 +193,12 @@ function makeObservedFixture(
     phase: "movement",
     activeTurnRole: viewerRole,
     turnLimit: tier === "galactic" ? 20 : 6,
+    ...(tier === "galactic"
+      ? {
+          turnSlot: (viewerRole === "insurgent" ? 1 : 2) as 1 | 2 | 3 | 4,
+          playerTurnOrdinal: viewerRole === "insurgent" ? 5 : 6,
+        }
+      : {}),
     intelObjective: { insurgent: false, hegemony: false },
     planets,
     deckSummary: {
@@ -455,6 +461,8 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const obs: ObservedStateV2 = {
       ...makeObservedFixture("galactic", "relocatable_extension", "insurgent", 3),
       turn: 1,
+      turnSlot: 1,
+      playerTurnOrdinal: 1,
       phase: "active_missions",
       activeTurnRole: "insurgent",
     };
@@ -634,5 +642,188 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const projHeg = projectSimStateForSide(sim, "hegemony", rules);
     assert.equal(projHeg.planets[0]!.environs[0]!.operatives[0]!.ownedPossessionIds, null);
     assert.equal(projHeg.planets[0]!.environs[0]!.operatives[0]!.possessionCount, null);
+  });
+
+  it("5068291879: preserves military concealment for owned units when projecting SimState to the opposing role", () => {
+    const rules = makeRules("star_system", "disabled");
+    const hegObs = makeObservedFixture("star_system", "disabled", "hegemony", 1);
+    const rng = deriveDecisionRng("conceal-own-units-seed", 1, 1);
+    const sim = determinize(hegObs, rules, {}, rng);
+
+    // Owner (Hegemony) still sees its own unit as revealed_unit (Projection Consistency)
+    const projHeg = projectSimStateForSide(sim, "hegemony", rules);
+    assert.deepEqual(projHeg, hegObs);
+
+    // Opponent (Insurgent) MUST see Hegemony's unrevealed unit as concealed_stack, NOT revealed_unit
+    const projIns = projectSimStateForSide(sim, "insurgent", rules);
+    const envMilitary = projIns.planets[0]!.environs[0]!.military;
+    assert.equal(
+      envMilitary.some((m) => m.kind === "revealed_unit" && m.role === "hegemony"),
+      false,
+      "Unrevealed Hegemony unit must not leak as revealed_unit to Insurgent",
+    );
+    assert.equal(
+      envMilitary.some((m) => m.kind === "concealed_stack" && m.role === "hegemony" && m.count === 1),
+      true,
+      "Unrevealed Hegemony unit must project as concealed_stack to Insurgent",
+    );
+  });
+
+  it("5068291882: carries actual Galactic turnSlot (PT4) into determinize() so advancing ends the Game Turn", () => {
+    const rules = makeRules("galactic", "relocatable_extension");
+    const pt4Obs: ObservedStateV2 = {
+      ...makeObservedFixture("galactic", "relocatable_extension", "hegemony", 2),
+      turn: 1,
+      turnSlot: 4,
+      playerTurnOrdinal: 4,
+      phase: "end_of_turn_checkpoint",
+      activeTurnRole: "hegemony",
+    };
+
+    const rng = deriveDecisionRng("gal-pt4-seed", 1, 1);
+    const sim = determinize(pt4Obs, rules, {}, rng);
+    assert.equal(sim.galactic?.turnSlot, 4);
+    assert.equal(sim.galactic?.playerTurnOrdinal, 4);
+
+    // Advancing past PT4 end_of_turn_checkpoint MUST advance to Turn 2, slot 1 (ordinal 5)
+    const res = step(sim, { type: "advance_phase" }, new RngChanceSource(rng.fork("pt4")));
+    assert.equal(res.state.turn, 2);
+    assert.equal(res.state.galactic?.turnSlot, 1);
+    assert.equal(res.state.galactic?.playerTurnOrdinal, 5);
+    assert.equal(res.state.activeTurnRole, "insurgent");
+  });
+
+  it("5068291886: resolves rollout combat via strength-ratio CRT (5:1 vs 1:5 strong expected casualty differentiation)", () => {
+    const rules = makeRules("star_system", "disabled");
+    const enumerator = new EnumeratingChanceSource();
+
+    const makeCombatSim = (insStrength: number, hegStrength: number): SimState => {
+      const obs: ObservedStateV2 = {
+        ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+        phase: "military_combat",
+        activeTurnRole: "insurgent",
+        planets: [
+          {
+            id: "planet_1",
+            controlState: "hegemony_controlled",
+            actualController: "hegemony",
+            loyalty: 1,
+            coupMarker: false,
+            pdbLevel: 1,
+            pdbStatus: "up",
+            popularSurgeEnvironId: null,
+            environs: [
+              {
+                id: "env_1_a",
+                planetId: "planet_1",
+                military: [
+                  ...Array.from({ length: insStrength }, (_, i) => ({
+                    kind: "revealed_unit" as const,
+                    unitId: `u_ins_${i}`,
+                    templateId: "tpl_ins_militia",
+                    role: "insurgent" as const,
+                    environCombat: 1,
+                    mobile: true,
+                  })),
+                  ...Array.from({ length: hegStrength }, (_, i) => ({
+                    kind: "revealed_unit" as const,
+                    unitId: `u_heg_${i}`,
+                    templateId: "tpl_heg_garrison",
+                    role: "hegemony" as const,
+                    environCombat: 1,
+                    mobile: false,
+                  })),
+                ],
+                operatives: [],
+                missionGroups: [],
+                hasInsurgentCamp: false,
+                reactionStatus: "available",
+              },
+            ],
+          },
+        ],
+      };
+      return determinize(obs, rules, {}, deriveDecisionRng("crt-seed", 1, 1));
+    };
+
+    const expectedDefenderLoss = (sim: SimState): number => {
+      const initHeg = Object.values(sim.units).filter((u) => u.role === "hegemony").length;
+      const branches = enumerator.enumerateBranches((ch) =>
+        step(sim, { type: "combat.declare", data: { environId: "env_1_a", attack: true } }, ch),
+      );
+      return branches.reduce((acc, b) => {
+        const remHeg = Object.values(b.result.state.units).filter((u) => u.role === "hegemony").length;
+        return acc + b.probability * (initHeg - remHeg);
+      }, 0);
+    };
+
+    const lossAt5to1 = expectedDefenderLoss(makeCombatSim(5, 1));
+    const lossAt1to5 = expectedDefenderLoss(makeCombatSim(1, 5));
+
+    // At 5:1 odds, defender (strength 1) suffers >= 3 loss points on every die roll -> expected loss = 1.0 (100% eliminated)
+    // At 1:5 odds, defender suffers 0 loss on dice 1..4 and 1 loss on dice 5..6 -> expected loss ~ 0.333
+    assert.ok(
+      lossAt5to1 > lossAt1to5 + 0.5,
+      `Expected strong CRT differentiation: 5:1 defender loss (${lossAt5to1.toFixed(3)}) vs 1:5 (${lossAt1to5.toFixed(3)})`,
+    );
+  });
+
+  it("5068291889: rechecks relocation destination at checkpoint; Hegemony occupation retains origin, applies interruption cooldown, and consumes 0 arrival rolls", () => {
+    const rules = makeRules("galactic", "relocatable_extension");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("galactic", "relocatable_extension", "insurgent", 2),
+      turn: 1,
+      turnSlot: 2,
+      playerTurnOrdinal: 2,
+      phase: "active_missions",
+      activeTurnRole: "hegemony",
+      hq: {
+        mode: "relocatable_extension",
+        role: "insurgent",
+        locationEnvironId: "env_1_b",
+        locationPlanetId: "planet_1",
+        hqRevealed: false,
+        destroyed: false,
+        inTransitDestinationPlanetId: "planet_2",
+        cooldownRemainingPlayerTurns: 7,
+        privateBalance: 6,
+      },
+    };
+
+    const rng = deriveDecisionRng("hq-recheck-seed", 1, 1);
+    // env_2_a has a Hegemony concealed/revealed military stack in makeObservedFixture!
+    const sim = determinize(
+      obs,
+      rules,
+      {
+        hqInTransitDestinationEnvironId: "env_2_a",
+        hqInTransitDestinationPlanetId: "planet_2",
+      },
+      rng,
+    );
+
+    // Track whether ANY arrival chance roll is requested
+    let chanceCalls = 0;
+    const spyChance = {
+      resolve<T>(node: import("../../engine/rules/forward-model/types.js").ChanceNode<T>): T {
+        chanceCalls += 1;
+        return node.outcomes[0]!.value;
+      },
+    };
+
+    // Advance from active_missions -> mid_turn_checkpoint (triggers destination recheck!)
+    const res = step(sim, { type: "advance_phase" }, spyChance);
+    assert.equal(chanceCalls, 0, "Failed destination recheck MUST consume ZERO arrival chance rolls");
+    assert.equal(res.state.hq.locationEnvironId, "env_1_b", "HQ must remain at origin environ");
+    assert.equal(res.state.hq.inTransitDestinationEnvironId, null, "Transit must be cleared");
+    assert.equal(
+      res.state.hq.cooldownRemainingPlayerTurns,
+      4,
+      "Galactic interruption cooldown must be set to 4 at checkpoint before end-of-Player-Turn decrement",
+    );
+
+    // Next step ends PT2 -> end-of-Player-Turn decrement reduces cooldown 4 -> 3
+    const resEndPt2 = step(res.state, { type: "advance_phase" }, spyChance);
+    assert.equal(resEndPt2.state.hq.cooldownRemainingPlayerTurns, 3);
   });
 });

@@ -145,6 +145,11 @@ export function determinize(
       for (const mil of env.military) {
         if (mil.kind === "revealed_unit") {
           unitIds.push(mil.unitId);
+          const tpl = templateMap.get(mil.templateId);
+          // Preserve military concealment for viewer's OWN units unless publicly non-hidden;
+          // opponent-visible units that are already `revealed_unit` stay revealed.
+          const isPubliclyRevealed =
+            mil.role !== obs.viewerRole || (tpl !== undefined && !tpl.hiddenStrength);
           units[mil.unitId] = {
             id: mil.unitId,
             templateId: mil.templateId,
@@ -152,7 +157,7 @@ export function determinize(
             environId: env.id,
             environCombat: mil.environCombat,
             mobile: mil.mobile,
-            revealed: true,
+            revealed: isPubliclyRevealed,
           };
         } else {
           const stackKey = `${env.id}::${mil.role}`;
@@ -226,11 +231,16 @@ export function determinize(
     };
   }
 
+  const resolvedTurnSlot: 1 | 2 | 3 | 4 =
+    obs.turnSlot ?? (obs.activeTurnRole === "insurgent" ? 1 : 2);
+  const resolvedPlayerTurnOrdinal =
+    obs.playerTurnOrdinal ?? Math.max(1, (obs.turn - 1) * 4 + resolvedTurnSlot);
+
   const galactic =
     obs.tier === "galactic"
       ? {
-          turnSlot: (obs.activeTurnRole === "insurgent" ? 1 : 2) as 1 | 2 | 3 | 4,
-          playerTurnOrdinal: Math.max(1, (obs.turn - 1) * 4 + (obs.activeTurnRole === "insurgent" ? 1 : 2)),
+          turnSlot: resolvedTurnSlot,
+          playerTurnOrdinal: resolvedPlayerTurnOrdinal,
           activeAssignmentCardId: particle.strategicAssignmentQueue?.[0] ?? null,
           assignmentQueue: particle.strategicAssignmentQueue
             ? [...particle.strategicAssignmentQueue]
@@ -532,6 +542,12 @@ export function projectSimStateForSide(
     phase: state.phase,
     activeTurnRole: state.activeTurnRole,
     turnLimit: state.turnLimit,
+    ...(state.galactic !== null
+      ? {
+          turnSlot: state.galactic.turnSlot,
+          playerTurnOrdinal: state.galactic.playerTurnOrdinal,
+        }
+      : {}),
     intelObjective: {
       insurgent: state.intelObjective.insurgent,
       hegemony: state.intelObjective.hegemony,
