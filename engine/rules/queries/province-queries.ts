@@ -740,6 +740,10 @@ export interface HqRelocationPreviewInput {
   readonly insurgentPrivateBalance: number;
   readonly destinationEligible: boolean;
   readonly hasEligibleOwnerTransport: boolean;
+  /** Optional campaign override matching `RulesetConfig.hqRelocationCooldownPlayerTurns`. */
+  readonly hqRelocationCooldownPlayerTurns?: number;
+  /** Optional campaign override matching `RulesetConfig.hqRelocationInterruptionCooldownPlayerTurns`. */
+  readonly hqRelocationInterruptionCooldownPlayerTurns?: number;
 }
 
 export interface HqRelocationPreview {
@@ -761,8 +765,10 @@ export function previewHqRelocation(
   }
   const cost = input.tier === "province" ? 2 : 4;
   const currencyLabel = input.tier === "province" ? "FP" : "RP";
-  const cooldownOnSuccessPlayerTurns = input.tier === "province" ? 4 : 8;
-  const cooldownOnInterruptPlayerTurns = input.tier === "province" ? 2 : 4;
+  const cooldownOnSuccessPlayerTurns =
+    input.hqRelocationCooldownPlayerTurns ?? (input.tier === "province" ? 4 : 8);
+  const cooldownOnInterruptPlayerTurns =
+    input.hqRelocationInterruptionCooldownPlayerTurns ?? (input.tier === "province" ? 2 : 4);
 
   const reasons: string[] = [];
   if (input.hqMode !== "relocatable_extension") reasons.push("hqMode is not relocatable_extension.");

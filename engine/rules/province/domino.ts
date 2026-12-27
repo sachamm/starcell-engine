@@ -19,6 +19,8 @@ export interface DominoTriggerEvent {
   readonly direction: DominoDirection;
   /** For Family 1 (`diplomacy_or_coup_shift_gte_2`), the loyalty shift magnitude (must be >= 2). */
   readonly shiftMagnitude?: number;
+  /** Marks a queued delayed secondary cascade trigger (bypasses the initial Family 1 magnitude guard). */
+  readonly isSecondaryCascade?: boolean;
 }
 
 export interface DominoPlanetNode {
@@ -96,6 +98,7 @@ export function evaluateDominoCascade(
 ): DominoCascadeResult {
   if (
     trigger.family === "diplomacy_or_coup_shift_gte_2" &&
+    trigger.isSecondaryCascade !== true &&
     (trigger.shiftMagnitude === undefined || trigger.shiftMagnitude < 2)
   ) {
     return Object.freeze({
@@ -192,19 +195,24 @@ export function evaluateDominoCascade(
         beforeLoyalty: candidate.loyalty,
         afterLoyalty,
         delta: sign,
-        wave: 1,
+        wave: trigger.isSecondaryCascade === true ? 2 : 1,
         sourcePlanetId: sourcePlanet.planetId,
       }),
     );
 
     // Delayed secondary cascade: if a planet with multiple populations reaches unrest (-2)
     // via a homeworld-sourced wave, queue a delayed secondary trigger for subsequent resolution.
-    if (afterLoyalty === -2 && candidate.starFaringPopulations.length > 1) {
+    if (
+      trigger.isSecondaryCascade !== true &&
+      afterLoyalty === -2 &&
+      candidate.starFaringPopulations.length > 1
+    ) {
       delayedSecondaryTriggers.push(
         Object.freeze({
           family: trigger.family,
           sourcePlanetId: candidate.planetId,
           direction: trigger.direction,
+          isSecondaryCascade: true,
         }),
       );
     }

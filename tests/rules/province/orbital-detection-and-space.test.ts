@@ -246,6 +246,16 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
     const deepUnit = makeSpaceUnit({ driftState: "deep_drift", driftedFromSystemId: "sys_alpha" });
     assert.deepEqual(getLegalDriftRecoverySystems(systems, "deep_drift", "sys_alpha"), ["sys_alpha"]);
     assert.equal(applyDriftRecovery(deepUnit, "sys_beta", null, systems).ok, false);
+    const samePhaseDrift = applyDriftRecovery(
+      makeSpaceUnit({ driftState: "minor_drift", driftedFromSystemId: "sys_alpha", movedThisPhase: true }),
+      "sys_beta",
+      null,
+      systems,
+    );
+    assert.equal(samePhaseDrift.ok, false);
+    if (!samePhaseDrift.ok) {
+      assert.equal(samePhaseDrift.code, "DRIFT_RECOVERY_NEXT_TURN_ONLY");
+    }
     const recovered = applyDriftRecovery(deepUnit, "sys_alpha", "planet_a", systems);
     assert.equal(recovered.ok, true);
     if (recovered.ok) {
@@ -347,12 +357,22 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
     assert.equal(detach.outcome, "destroyed");
     assert.equal(detach.roundsResolved, 1);
 
-    // Carrier load/unload capacity enforcement
-    const carrier = makeSpaceUnit({ transportCapacity: 1, loadedGroundUnitIds: [] });
-    assert.equal(loadGroundUnitsOntoCarrier(carrier, ["g1", "g2"]).ok, false);
+    // Carrier load/unload capacity & duplicate unit ID enforcement
+    const carrier = makeSpaceUnit({ transportCapacity: 2, loadedGroundUnitIds: [] });
+    const dupLoad = loadGroundUnitsOntoCarrier(carrier, ["g1", "g1"]);
+    assert.equal(dupLoad.ok, false);
+    if (!dupLoad.ok) {
+      assert.equal(dupLoad.code, "DUPLICATE_UNIT_ID");
+    }
+    assert.equal(loadGroundUnitsOntoCarrier(carrier, ["g1", "g2", "g3"]).ok, false);
     const loaded = loadGroundUnitsOntoCarrier(carrier, ["g1"]);
     assert.equal(loaded.ok, true);
     if (loaded.ok) {
+      const dupUnload = unloadGroundUnitsFromCarrier(loaded.carrier, ["g1", "g1"]);
+      assert.equal(dupUnload.ok, false);
+      if (!dupUnload.ok) {
+        assert.equal(dupUnload.code, "DUPLICATE_UNIT_ID");
+      }
       const unloaded = unloadGroundUnitsFromCarrier(loaded.carrier, ["g1"]);
       assert.equal(unloaded.ok, true);
     }

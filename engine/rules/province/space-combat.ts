@@ -419,6 +419,17 @@ export function loadGroundUnitsOntoCarrier(
       message: `Unit ${carrier.unitId} has zero transport capacity.`,
     };
   }
+  const seenRequested = new Set<UnitId>();
+  for (const gid of groundUnitIds) {
+    if (seenRequested.has(gid)) {
+      return {
+        ok: false,
+        code: "DUPLICATE_UNIT_ID",
+        message: `Duplicate ground unit ${gid} in carrier load request.`,
+      };
+    }
+    seenRequested.add(gid);
+  }
   const existing = new Set<UnitId>(carrier.loadedGroundUnitIds);
   const toAdd = groundUnitIds.filter((id) => !existing.has(id));
   if (carrier.loadedGroundUnitIds.length + toAdd.length > carrier.transportCapacity) {
@@ -441,8 +452,17 @@ export function unloadGroundUnitsFromCarrier(
   carrier: SpaceUnitState,
   groundUnitIds: readonly UnitId[],
 ): { readonly ok: true; readonly carrier: SpaceUnitState; readonly unloadedIds: readonly UnitId[] } | SpaceActionError {
+  const seenRequested = new Set<UnitId>();
   const loadedSet = new Set<UnitId>(carrier.loadedGroundUnitIds);
   for (const gid of groundUnitIds) {
+    if (seenRequested.has(gid)) {
+      return {
+        ok: false,
+        code: "DUPLICATE_UNIT_ID",
+        message: `Duplicate ground unit ${gid} in carrier unload request.`,
+      };
+    }
+    seenRequested.add(gid);
     if (!loadedSet.has(gid)) {
       return {
         ok: false,

@@ -238,6 +238,23 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
     assert.ok(fam1.skipped.some((s) => s.planetId === "p_homeworld" && s.reason === "population_homeworld_exception"));
     assert.ok(fam1.skipped.some((s) => s.planetId === "p_capital" && s.reason === "provincial_capital_protected"));
 
+    // Queued delayed secondary trigger executes cleanly against updated state (wave 2)
+    const secondaryContext = {
+      planets: [
+        { planetId: "p_source", loyalty: 0 as const, controlState: "hegemony_controlled" as const, isProvincialCapital: false, starFaringPopulations: ["pop_a"] },
+        { planetId: "p_colony", loyalty: -2 as const, controlState: "hegemony_controlled" as const, isProvincialCapital: false, starFaringPopulations: ["pop_a", "pop_b"] },
+        { planetId: "p_peer_b", loyalty: 0 as const, controlState: "hegemony_controlled" as const, isProvincialCapital: false, starFaringPopulations: ["pop_b"] },
+      ],
+      populationHomeworlds: { pop_a: ["p_source"] },
+    };
+    const secondaryRes = evaluateDominoCascade(fam1.delayedSecondaryTriggers[0]!, secondaryContext);
+    assert.equal(secondaryRes.triggered, true);
+    assert.ok(
+      secondaryRes.shifts.some(
+        (s) => s.targetPlanetId === "p_peer_b" && s.wave === 2 && s.afterLoyalty === -1,
+      ),
+    );
+
     // Family 2 (rebellion start/stop) & Family 3 (Insurgent control acquisition)
     const fam2 = evaluateDominoCascade(
       { family: "rebellion_start_or_stop", sourcePlanetId: "p_source", direction: "toward_hegemony" },
@@ -530,6 +547,28 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       assert.equal(q9.value.cost, 2);
       assert.equal(q9.value.cooldownOnSuccessPlayerTurns, 4);
       assert.equal(q9.value.cooldownOnInterruptPlayerTurns, 2);
+    }
+
+    const q9Override = previewHqRelocation({
+      viewerRole: "insurgent",
+      hqMode: "relocatable_extension",
+      tier: "province",
+      hqDestroyed: false,
+      alreadyInTransit: false,
+      isStartOfInsurgentCharacterMovement: true,
+      cooldownRemainingPlayerTurns: 0,
+      insurgentPrivateBalance: 4,
+      destinationEligible: true,
+      hasEligibleOwnerTransport: true,
+      hqRelocationCooldownPlayerTurns: 6,
+      hqRelocationInterruptionCooldownPlayerTurns: 3,
+    });
+    assert.equal(q9Override.kind, "exact");
+    if (q9Override.kind === "exact") {
+      assert.equal(q9Override.value.cooldownOnSuccessPlayerTurns, 6);
+      assert.equal(q9Override.value.cooldownOnInterruptPlayerTurns, 3);
+      assert.equal(q9Override.value.breakdown.terms[0]?.delta, 6);
+      assert.equal(q9Override.value.breakdown.terms[1]?.delta, 3);
     }
     // Hegemony never gets Insurgent's private HQ relocation preview
     assert.equal(

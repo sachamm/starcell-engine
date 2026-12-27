@@ -292,6 +292,13 @@ export function applyDriftRecovery(
       message: `Unit ${unit.unitId} is not in drift.`,
     };
   }
+  if (unit.movedThisPhase) {
+    return {
+      ok: false,
+      code: "DRIFT_RECOVERY_NEXT_TURN_ONLY",
+      message: `Unit ${unit.unitId} cannot recover from drift in the same movement phase it moved or entered drift.`,
+    };
+  }
   const originSystemId = unit.driftedFromSystemId ?? unit.systemId;
   const legalSystems = getLegalDriftRecoverySystems(systems, unit.driftState, originSystemId);
   if (!legalSystems.includes(targetSystemId)) {
