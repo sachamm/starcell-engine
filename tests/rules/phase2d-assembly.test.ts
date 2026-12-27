@@ -38,6 +38,7 @@ import {
   executeGalacticEventEffects,
   normalizeGalacticTargetPhase,
   resolveGalacticEventStage,
+  runHegemonyCheckpoint,
   validateGalacticAction,
   type GalacticState,
 } from "../../engine/rules/galactic/index.js";
@@ -46,6 +47,7 @@ import {
   buildEventOptionsForState,
   buildInitialGalacticStateFromCampaign,
   buildSetupDeployUnitPlacements,
+  runGalacticSingleSeed,
   runProvinceSingleSeed,
   runTierSmoke,
 } from "../../scripts/smoke-tiers.js";
@@ -2380,4 +2382,392 @@ test("Phase 2D regression: Province relocatable_extension HQ sweeps execute stri
   for (const entry of sweepEntries) {
     assert.match(entry, /:slot1:hq\.sweep:/, `Unexpected non-slot1 HQ sweep: ${entry}`);
   }
+});
+
+// ============================================================================
+// 11. Codex PR #8 Review Round 7 Regressions
+// ============================================================================
+
+test("Phase 2D regression: smoke-tiers plans and passes separate choices for mid-turn checkpoint and PT3", () => {
+  const dualCheckpointEvent: GalacticEventDef = {
+    id: "gev_cp_pt3_dual",
+    name: "Synthetic Mid-Turn Checkpoint And PT3 Event",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "any",
+    effects: [
+      {
+        kind: "conditional",
+        when: { kind: "planet_loyalty_in", levels: [1] },
+        then: [
+          {
+            kind: "choose_one",
+            chooser: "phasing",
+            onNoneFeasible: "skip",
+            options: [
+              {
+                id: "cp_a",
+                effects: [
+                  { kind: "set_loyalty", level: 0, allowTriggerRebellion: false },
+                  { kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 1 },
+                ],
+              },
+              {
+                id: "cp_b",
+                effects: [
+                  { kind: "set_loyalty", level: 0, allowTriggerRebellion: false },
+                  { kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 },
+                ],
+              },
+            ],
+          },
+        ],
+        else: [
+          {
+            kind: "choose_one",
+            chooser: "phasing",
+            onNoneFeasible: "skip",
+            options: [
+              {
+                id: "pt3_a",
+                effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 2 }],
+              },
+              {
+                id: "pt3_b",
+                effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 3 }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const checkpointOnlyEvent: GalacticEventDef = {
+    id: "gev_cp_only",
+    name: "Synthetic Checkpoint Choose One",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "checkpoint",
+    effects: [
+      {
+        kind: "choose_one",
+        chooser: "phasing",
+        onNoneFeasible: "skip",
+        options: [
+          {
+            id: "chk_a",
+            effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 3 }],
+          },
+          {
+            id: "chk_b",
+            effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 4 }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const base = createSyntheticGalacticState([dualCheckpointEvent, checkpointOnlyEvent]);
+  const state: GalacticState = {
+    ...base,
+    stage: "pt2_hegemony",
+    turnSlot: 2,
+    activeRole: "hegemony",
+    galacticEvents: {
+      catalog: {
+        [dualCheckpointEvent.id]: dualCheckpointEvent,
+        [checkpointOnlyEvent.id]: checkpointOnlyEvent,
+      },
+      drawPile: [],
+      activeEvents: [
+        {
+          eventId: dualCheckpointEvent.id,
+          name: dualCheckpointEvent.name,
+          duration: "until_game_turn_end",
+          drawnOnTurn: 2,
+          targetPhase: "any",
+        },
+        {
+          eventId: checkpointOnlyEvent.id,
+          name: checkpointOnlyEvent.name,
+          duration: "until_game_turn_end",
+          drawnOnTurn: 2,
+          targetPhase: "checkpoint",
+        },
+      ],
+      resolvedEventIds: [],
+    },
+  };
+
+  const opts = buildEventOptionsForState(state, [
+    "mid_turn_checkpoint",
+    "checkpoint",
+    "pt3_insurgent",
+    "player_turn",
+    "movement",
+  ]);
+  assert.equal(opts.byStage?.mid_turn_checkpoint?.chosenOptionIdByEventId?.["gev_cp_pt3_dual"], "cp_a");
+  assert.equal(opts.byStage?.mid_turn_checkpoint?.chosenOptionIdByEventId?.["gev_cp_only"], "chk_a");
+  assert.equal(opts.byStage?.pt3_insurgent?.chosenOptionIdByEventId?.["gev_cp_pt3_dual"], "pt3_a");
+
+  const resolved = runHegemonyCheckpoint(state, opts).state;
+  assert.equal(resolved.stage, "pt3_insurgent");
+  assert.equal(resolved.planets["planet_01"]!.loyalty, 0);
+  assert.equal(resolved.resources.hegemony, 14);
+  assert.equal(resolved.resources.insurgent, 12);
+});
+
+test("Phase 2D regression: smoke-tiers plans and passes choices for end-of-turn checkpoint", () => {
+  const eotEvent: GalacticEventDef = {
+    id: "gev_eot_cp",
+    name: "Synthetic End-Of-Turn Checkpoint Event",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "end_of_turn_checkpoint",
+    effects: [
+      {
+        kind: "choose_one",
+        chooser: "phasing",
+        onNoneFeasible: "skip",
+        options: [
+          {
+            id: "eot_a",
+            effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 }],
+          },
+          {
+            id: "eot_b",
+            effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 5 }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const genericCheckpointEvent: GalacticEventDef = {
+    id: "gev_generic_cp",
+    name: "Synthetic Generic Checkpoint Event",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "checkpoint",
+    effects: [
+      {
+        kind: "choose_one",
+        chooser: "phasing",
+        onNoneFeasible: "skip",
+        options: [
+          {
+            id: "gcp_a",
+            effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 4 }],
+          },
+          {
+            id: "gcp_b",
+            effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 6 }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const base = createSyntheticGalacticState([eotEvent, genericCheckpointEvent]);
+  const state: GalacticState = {
+    ...base,
+    stage: "pt4_hegemony",
+    turnSlot: 4,
+    activeRole: "hegemony",
+    galacticEvents: {
+      catalog: {
+        [eotEvent.id]: eotEvent,
+        [genericCheckpointEvent.id]: genericCheckpointEvent,
+      },
+      drawPile: [],
+      activeEvents: [
+        {
+          eventId: eotEvent.id,
+          name: eotEvent.name,
+          duration: "until_game_turn_end",
+          drawnOnTurn: 2,
+          targetPhase: "end_of_turn_checkpoint",
+        },
+        {
+          eventId: genericCheckpointEvent.id,
+          name: genericCheckpointEvent.name,
+          duration: "until_game_turn_end",
+          drawnOnTurn: 2,
+          targetPhase: "checkpoint",
+        },
+      ],
+      resolvedEventIds: [],
+    },
+  };
+
+  const opts = buildEventOptionsForState(state, ["end_of_turn_checkpoint", "checkpoint"]);
+  assert.equal(opts.byStage?.end_of_turn_checkpoint?.chosenOptionIdByEventId?.["gev_eot_cp"], "eot_a");
+  assert.equal(opts.byStage?.end_of_turn_checkpoint?.chosenOptionIdByEventId?.["gev_generic_cp"], "gcp_a");
+
+  const resolved = runHegemonyCheckpoint(state, opts).state;
+  assert.equal(resolved.turn, 3);
+  assert.equal(resolved.stage, "galactic_event");
+  assert.equal(resolved.resources.hegemony, 12);
+  assert.equal(resolved.resources.insurgent, 14);
+});
+
+test("Phase 2D regression: smoke-tiers runs checkpoint-targeted choose_one events with zero faults", async () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const makeChooseOneCheckpointEvent = (id: string, targetPhase: string): GalacticEventDef => ({
+    id,
+    name: `Checkpoint Event ${id}`,
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase,
+    effects: [
+      {
+        kind: "choose_one",
+        chooser: "phasing",
+        onNoneFeasible: "skip",
+        options: [
+          {
+            id: `${id}_a`,
+            effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 1 }],
+          },
+          {
+            id: `${id}_b`,
+            effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 }],
+          },
+        ],
+      },
+    ],
+  });
+
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({
+        ...s,
+        provinceId: "prov_alpha",
+        planets: s.planets.map((p) => ({ ...p, defaultPdbLevel: 0 as const })),
+      })),
+    },
+    units: base.units.map((u) => ({
+      ...u,
+      upkeepCost: 0,
+      availableTiers: ["star_system", "province", "galactic"],
+    })),
+    galacticEvents: [
+      makeChooseOneCheckpointEvent("gev_smoke_cp", "checkpoint"),
+      makeChooseOneCheckpointEvent("gev_smoke_eot_cp", "end_of_turn_checkpoint"),
+    ],
+    planetarySecrets: [],
+    strategicAssignments: [],
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_checkpoint_events",
+        turnLimit: 2,
+        activeProvinceIds: ["prov_alpha"],
+        activeStrategicAssignmentIds: [],
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "disabled" },
+      },
+    ],
+  };
+
+  const report = await runTierSmoke(campaign, "scn_checkpoint_events", { seeds: 5 });
+  assert.equal(report.faults, 0, report.errors.join("\n"));
+  assert.equal(report.infiniteLoops, 0);
+  assert.equal(report.invariantViolations, 0);
+  assert.equal(report.replayParityPercent, 100);
+});
+
+test("Phase 2D regression: smoke-tiers advances through opposing_search on Insurgent turns so both sides receive events", async () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const opposingSearchEvent: GalacticEventDef = {
+    id: "gev_opposing_search_both",
+    name: "Synthetic Opposing Search Resource Event",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "opposing_search",
+    effects: [
+      {
+        kind: "choose_one",
+        chooser: "phasing",
+        onNoneFeasible: "skip",
+        options: [
+          {
+            id: "os_a",
+            effects: [{ kind: "adjust_resource", target: "actor", currency: "resources", delta: 3 }],
+          },
+          {
+            id: "os_b",
+            effects: [{ kind: "adjust_resource", target: "actor", currency: "resources", delta: 4 }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const campaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({
+        ...s,
+        provinceId: "prov_alpha",
+        planets: s.planets.map((p) => ({ ...p, defaultPdbLevel: 0 as const })),
+      })),
+    },
+    units: base.units.map((u) => ({
+      ...u,
+      upkeepCost: 0,
+      availableTiers: ["star_system", "province", "galactic"],
+    })),
+    galacticEvents: [opposingSearchEvent],
+    planetarySecrets: [],
+    strategicAssignments: [],
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_opposing_search_both",
+        turnLimit: 1,
+        startingResources: { hegemony: 0, insurgent: 0 },
+        activeProvinceIds: ["prov_alpha"],
+        activeStrategicAssignmentIds: [],
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "disabled" },
+      },
+    ],
+  };
+
+  const single = runGalacticSingleSeed(campaign, campaign.scenarios[0]!, 1);
+  assert.equal(single.invariantViolations.length, 0, single.invariantViolations.join("\n"));
+  assert.equal(single.infiniteLoop, false);
+  assert.equal(single.resources.insurgent, 6, "Expected opposing_search event to fire on PT1 and PT3");
+  assert.equal(single.resources.hegemony, 6, "Expected opposing_search event to fire on PT2 and PT4");
+
+  const report = await runTierSmoke(campaign, "scn_opposing_search_both", { seeds: 3 });
+  assert.equal(report.faults, 0, report.errors.join("\n"));
+  assert.equal(report.infiniteLoops, 0);
+  assert.equal(report.invariantViolations, 0);
+  assert.equal(report.replayParityPercent, 100);
 });

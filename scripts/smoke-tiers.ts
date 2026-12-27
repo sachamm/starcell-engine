@@ -32,6 +32,7 @@ import {
   buildEventChoiceScope,
   buildGalacticPrompt,
   clearPhaseDisabledOperatives,
+  enforceGalacticCampRemovalForPlanets,
   executeGalacticEventEffects,
   expireGalacticOperativeStatModifiers,
   finishInsurgentPlayerTurn,
@@ -54,6 +55,7 @@ import {
   type GalacticPlanetState,
   type GalacticPossessionState,
   type GalacticProvinceState,
+  type GalacticStage,
   type GalacticState,
   type GalacticSystemState,
   type GalacticUnitTemplate,
@@ -83,6 +85,7 @@ import {
   previewHyperjump,
   type TaxRateChoice,
 } from "../engine/rules/queries/index.js";
+import { classifyMilitaryPresence, lookupPlanetControlCell } from "../engine/rules/tables/planet-control.js";
 import { createStarSystemGameState } from "../engine/rules/setup.js";
 import { buildPublicCatalog, createStarSystemKernel } from "../engine/rules/star-system.js";
 
@@ -1200,6 +1203,141 @@ function mergeSelectionMapsWithoutOverwrite(
   }
 }
 
+function simulateClearPlayerTurnTransientFlags(
+  state: GalacticState,
+  nextTurn: number,
+  nextStage: GalacticStage,
+): GalacticState {
+  const updatedOperatives: Record<EntityId, GalacticOperativeState> = {};
+  for (const [id, op] of Object.entries(state.operatives)) {
+    updatedOperatives[id] = {
+      ...op,
+      disturbedThisTurn: false,
+      ...(op.healingConsumedThisTurn === true ? { healingConsumedThisTurn: false } : {}),
+      ...(op.disabledUntilPhaseEnd === true
+        ? { disabled: false, disabledUntilPhaseEnd: false }
+        : {}),
+    };
+  }
+  let updatedEnvirons = state.environs;
+  let environsChanged = false;
+  const nextEnvirons: Record<EnvironId, GalacticEnvironState> = {};
+  for (const [eid, env] of Object.entries(state.environs)) {
+    if (env.missionPhaseFlags !== undefined) {
+      environsChanged = true;
+      const { missionPhaseFlags: _expired, ...rest } = env;
+      void _expired;
+      nextEnvirons[eid] = rest;
+    } else {
+      nextEnvirons[eid] = env;
+    }
+  }
+  if (environsChanged) {
+    updatedEnvirons = nextEnvirons;
+  }
+  return expireGalacticOperativeStatModifiers(
+    {
+      ...state,
+      environs: updatedEnvirons,
+      operatives: updatedOperatives,
+      atrocityOpportunity: {
+        active: false,
+        triggerRole: null,
+        planetId: null,
+        environId: null,
+        usedThisOpportunity: false,
+      },
+      pendingResourceTheft: null,
+      pendingQuestioningResolution: null,
+      pendingOrbitalStrike: null,
+      pendingSpecialQuest: null,
+    },
+    {
+      expirePhase: true,
+      nextTurn,
+      nextStage,
+      nextPhase: "start",
+    },
+  );
+}
+
+function simulateMidTurnControlAndCleanup(state: GalacticState): GalacticState {
+  const updatedPlanets: Record<PlanetId, GalacticPlanetState> = {};
+  for (const [pid, planet] of Object.entries(state.planets)) {
+    let nextControlState = planet.controlState;
+    let nextActualController = planet.actualController;
+
+    if (planet.politicalState !== "destroyed") {
+      let hasHegemonyMil = false;
+      let hasInsurgentMil = false;
+      for (const unit of Object.values(state.units)) {
+        if (unit.status !== "on_map" || unit.planetId !== pid) {
+          continue;
+        }
+        if (unit.role === "hegemony") hasHegemonyMil = true;
+        if (unit.role === "insurgent") hasInsurgentMil = true;
+      }
+      const presence = classifyMilitaryPresence(hasHegemonyMil, hasInsurgentMil);
+      const cell = lookupPlanetControlCell(
+        planet.controlState,
+        planet.pdbStatus,
+        presence,
+        state.ruleset,
+      );
+
+      if (cell.note1InterphaseToInsurgent) {
+        nextControlState = "insurgent_controlled";
+        nextActualController = lookupPlanetControlCell(
+          "insurgent_controlled",
+          planet.pdbStatus,
+          presence,
+          state.ruleset,
+        ).actualController;
+      } else if (
+        cell.note3InstantHegemonyControl ||
+        (planet.controlState === "rebellion_stopped" && cell.actualController === "hegemony")
+      ) {
+        nextControlState = "hegemony_controlled";
+        nextActualController = lookupPlanetControlCell(
+          "hegemony_controlled",
+          planet.pdbStatus,
+          presence,
+          state.ruleset,
+        ).actualController;
+      } else {
+        nextActualController = cell.actualController;
+      }
+    }
+
+    updatedPlanets[pid] = {
+      ...planet,
+      controlState: nextControlState,
+      actualController: nextActualController,
+    };
+  }
+
+  const cleaned = enforceGalacticCampRemovalForPlanets(
+    simulateClearPlayerTurnTransientFlags(
+      {
+        ...state,
+        planets: updatedPlanets,
+      },
+      state.turn,
+      "pt3_insurgent",
+    ),
+    Object.keys(state.planets),
+  );
+  return cleaned.hq.cooldownRemainingPlayerTurns > 0
+    ? {
+        ...cleaned,
+        hq: {
+          ...cleaned.hq,
+          cooldownRemainingPlayerTurns: cleaned.hq.cooldownRemainingPlayerTurns - 1,
+        },
+      }
+    : cleaned;
+}
+
 export function buildEventOptionsForState(
   state: GalacticState,
   targetPhases?: readonly string[],
@@ -1219,7 +1357,8 @@ export function buildEventOptionsForState(
       if (
         def === undefined ||
         def.effects.length === 0 ||
-        (def.targetPhase !== "any" && !phaseSet.has(normalizeGalacticTargetPhase(def.targetPhase)))
+        (normalizeGalacticTargetPhase(def.targetPhase) !== "any" &&
+          !phaseSet.has(normalizeGalacticTargetPhase(def.targetPhase)))
       ) {
         continue;
       }
@@ -1241,6 +1380,85 @@ export function buildEventOptionsForState(
   };
 
   if (targetPhases !== undefined) {
+    if (
+      targetPhases.includes("mid_turn_checkpoint") ||
+      ((state.stage === "pt2_hegemony" || state.stage === "mid_turn_checkpoint") &&
+        (targetPhases.includes("checkpoint") || targetPhases.includes("pt3_insurgent")))
+    ) {
+      let simState = clearPhaseDisabledOperatives({
+        ...state,
+        stage: "mid_turn_checkpoint",
+      });
+      const firedSet = new Set(simState.galacticEvents.firedEventKeysThisStage ?? []);
+      const checkpointMaps = createEmptySelectionMaps();
+      simState = runActivePhaseBatch(
+        simState,
+        ["mid_turn_checkpoint", "checkpoint"],
+        firedSet,
+        checkpointMaps,
+      );
+      mergeSelectionMapsWithoutOverwrite(outMaps, checkpointMaps);
+      if (targetPhases.includes("pt3_insurgent")) {
+        simState = simulateMidTurnControlAndCleanup(simState);
+        simState = {
+          ...simState,
+          stage: "pt3_insurgent",
+          turnSlot: 3,
+          playerTurnOrdinal: simState.playerTurnOrdinal + 1,
+          activeRole: "insurgent",
+          subPhase: "start",
+        };
+        simState = placeGalacticWithheldUnits(simState, "insurgent").state;
+        const pt3Maps = createEmptySelectionMaps();
+        runActivePhaseBatch(
+          simState,
+          ["pt3_insurgent", "player_turn", "movement"],
+          firedSet,
+          pt3Maps,
+        );
+        mergeSelectionMapsWithoutOverwrite(outMaps, pt3Maps);
+        return {
+          ...outMaps,
+          byStage: {
+            mid_turn_checkpoint: checkpointMaps,
+            pt3_insurgent: pt3Maps,
+          },
+        };
+      }
+      return {
+        ...outMaps,
+        byStage: {
+          mid_turn_checkpoint: checkpointMaps,
+        },
+      };
+    }
+
+    if (
+      targetPhases.includes("end_of_turn_checkpoint") ||
+      ((state.stage === "pt4_hegemony" || state.stage === "end_of_turn_checkpoint") &&
+        targetPhases.includes("checkpoint"))
+    ) {
+      const simState = clearPhaseDisabledOperatives({
+        ...state,
+        stage: "end_of_turn_checkpoint",
+      });
+      const firedSet = new Set(simState.galacticEvents.firedEventKeysThisStage ?? []);
+      const checkpointMaps = createEmptySelectionMaps();
+      runActivePhaseBatch(
+        simState,
+        ["end_of_turn_checkpoint", "checkpoint"],
+        firedSet,
+        checkpointMaps,
+      );
+      mergeSelectionMapsWithoutOverwrite(outMaps, checkpointMaps);
+      return {
+        ...outMaps,
+        byStage: {
+          end_of_turn_checkpoint: checkpointMaps,
+        },
+      };
+    }
+
     let simState: GalacticState;
     if (state.stage === "strategic_assignment") {
       simState = placeGalacticWithheldUnits(
@@ -1257,32 +1475,34 @@ export function buildEventOptionsForState(
       state.stage === "resource_administration" &&
       targetPhases.includes("strategic_assignment")
     ) {
-      simState = {
+      simState = clearPhaseDisabledOperatives({
         ...state,
         stage: "strategic_assignment",
         activeRole: "hegemony",
         subPhase: "start",
-      };
+      });
     } else if (targetPhases.includes("pt2_hegemony")) {
       simState = placeGalacticWithheldUnits(
-        clearPhaseDisabledOperatives({
-          ...state,
+        {
+          ...simulateClearPlayerTurnTransientFlags(state, state.turn, "pt2_hegemony"),
           stage: "pt2_hegemony",
           turnSlot: 2,
+          playerTurnOrdinal: state.playerTurnOrdinal + 1,
           activeRole: "hegemony",
           subPhase: "start",
-        }),
+        },
         "hegemony",
       ).state;
     } else if (targetPhases.includes("pt4_hegemony")) {
       simState = placeGalacticWithheldUnits(
-        clearPhaseDisabledOperatives({
-          ...state,
+        {
+          ...simulateClearPlayerTurnTransientFlags(state, state.turn, "pt4_hegemony"),
           stage: "pt4_hegemony",
           turnSlot: 4,
+          playerTurnOrdinal: state.playerTurnOrdinal + 1,
           activeRole: "hegemony",
           subPhase: "start",
-        }),
+        },
         "hegemony",
       ).state;
     } else if (targetPhases.includes("pt3_insurgent")) {
@@ -1301,16 +1521,30 @@ export function buildEventOptionsForState(
         ...state,
         subPhase: targetPhases[0] ?? state.subPhase,
       });
+      const isPlayerTurnStage =
+        simState.stage === "pt1_insurgent" ||
+        simState.stage === "pt2_hegemony" ||
+        simState.stage === "pt3_insurgent" ||
+        simState.stage === "pt4_hegemony";
+      if (isPlayerTurnStage && targetPhases.includes("movement")) {
+        simState = placeGalacticWithheldUnits(simState, simState.activeRole).state;
+      }
     }
     const firedSet = new Set(simState.galacticEvents.firedEventKeysThisStage ?? []);
     runActivePhaseBatch(simState, targetPhases, firedSet, outMaps);
   } else if (state.stage === "galactic_event") {
-    let simState: GalacticState = {
-      ...state,
-      stage: "galactic_event",
-      subPhase: "start",
-      activeRole: "hegemony",
-    };
+    let simState: GalacticState = expireGalacticOperativeStatModifiers(
+      {
+        ...state,
+        stage: "galactic_event",
+        subPhase: "start",
+        activeRole: "hegemony",
+      },
+      {
+        expirePhase: true,
+        nextPhase: "start",
+      },
+    );
     const topId = simState.galacticEvents.drawPile[0];
     if (topId !== undefined) {
       const def = simState.galacticEvents.catalog[topId];
@@ -1475,7 +1709,7 @@ export function buildSetupDeployUnitPlacements(
   return placements;
 }
 
-function runGalacticSingleSeed(
+export function runGalacticSingleSeed(
   campaign: CampaignPack,
   scenario: ScenarioDef,
   seed: number,
@@ -1487,6 +1721,8 @@ function runGalacticSingleSeed(
   readonly hash: string;
   readonly infiniteLoop: boolean;
   readonly invariantViolations: readonly string[];
+  readonly resources: GalacticState["resources"];
+  readonly actionLog: readonly string[];
 } {
   let state = buildInitialGalacticStateFromCampaign(campaign, scenario, seed);
   let decisionRng = createRng(seed * 97 + 13);
@@ -1813,10 +2049,17 @@ function runGalacticSingleSeed(
       if (state.stage === "game_over") continue;
       const m2 = advanceGalacticSubPhase(
         state,
+        "opposing_search",
+        buildEventOptionsForState(state, ["opposing_search"]),
+      );
+      state = m2.state;
+      if (state.stage === "game_over") continue;
+      const m3 = advanceGalacticSubPhase(
+        state,
         "missions",
         buildEventOptionsForState(state, ["missions"]),
       );
-      state = m2.state;
+      state = m3.state;
       if (state.stage === "game_over") continue;
       const endPt = finishInsurgentPlayerTurn(
         state,
@@ -1853,8 +2096,14 @@ function runGalacticSingleSeed(
       const cp = runHegemonyCheckpoint(
         state,
         state.turnSlot === 2
-          ? buildEventOptionsForState(state, ["pt3_insurgent", "player_turn", "movement"])
-          : undefined,
+          ? buildEventOptionsForState(state, [
+              "mid_turn_checkpoint",
+              "checkpoint",
+              "pt3_insurgent",
+              "player_turn",
+              "movement",
+            ])
+          : buildEventOptionsForState(state, ["end_of_turn_checkpoint", "checkpoint"]),
       );
       state = cp.state;
       actionLog.push(`T${state.turn}:checkpoint_${state.checkpointLog.length}`);
@@ -1905,6 +2154,8 @@ function runGalacticSingleSeed(
     hash,
     infiniteLoop,
     invariantViolations,
+    resources: state.resources,
+    actionLog,
   };
 }
 

@@ -700,14 +700,9 @@ export function finishInsurgentPlayerTurn(
  */
 export function runHegemonyCheckpoint(
   state: GalacticState,
-  options?: {
+  options?: GalacticEventChoiceOptions & {
     readonly relocationRecheckHook?: RelocationRecheckHook;
     readonly relocationArrivalDetected?: boolean;
-    readonly chosenOptionIdByEventId?: GalacticEventSelectionMaps["chosenOptionIdByEventId"];
-    readonly chosenUnitIdsByEventId?: GalacticEventSelectionMaps["chosenUnitIdsByEventId"];
-    readonly chosenOperativeIdsByEventId?: GalacticEventSelectionMaps["chosenOperativeIdsByEventId"];
-    readonly chosenPossessionIdsByEventId?: GalacticEventSelectionMaps["chosenPossessionIdsByEventId"];
-    readonly chosenStatByEventId?: GalacticEventSelectionMaps["chosenStatByEventId"];
   },
 ): GalacticStepResult {
   const isMidTurn = state.stage === "pt2_hegemony" || state.stage === "mid_turn_checkpoint";
@@ -853,12 +848,16 @@ export function runHegemonyCheckpoint(
   // Sub-step 2: `control_and_cleanup`
   executedSubSteps.push("control_and_cleanup");
   current = clearPhaseDisabledOperatives(current);
+  const checkpointStage: GalacticStage = isMidTurn
+    ? "mid_turn_checkpoint"
+    : "end_of_turn_checkpoint";
   const eventChoiceOptions: GalacticEventChoiceOptions | undefined =
     options?.chosenOptionIdByEventId !== undefined ||
     options?.chosenUnitIdsByEventId !== undefined ||
     options?.chosenOperativeIdsByEventId !== undefined ||
     options?.chosenPossessionIdsByEventId !== undefined ||
-    options?.chosenStatByEventId !== undefined
+    options?.chosenStatByEventId !== undefined ||
+    options?.byStage !== undefined
       ? {
           ...(options.chosenOptionIdByEventId !== undefined
             ? { chosenOptionIdByEventId: options.chosenOptionIdByEventId }
@@ -875,12 +874,13 @@ export function runHegemonyCheckpoint(
           ...(options.chosenStatByEventId !== undefined
             ? { chosenStatByEventId: options.chosenStatByEventId }
             : {}),
+          ...(options.byStage !== undefined ? { byStage: options.byStage } : {}),
         }
       : undefined;
   const checkpointEventRes = applyActiveGalacticEventsForPhase(
     current,
-    [isMidTurn ? "mid_turn_checkpoint" : "end_of_turn_checkpoint", "checkpoint"],
-    eventChoiceOptions,
+    [checkpointStage, "checkpoint"],
+    resolveStageEventOptions(checkpointStage, eventChoiceOptions),
   );
   current = checkpointEventRes.state;
   beats.push(...checkpointEventRes.beats);
@@ -1090,7 +1090,7 @@ export function runHegemonyCheckpoint(
     const pt3Events = applyActiveGalacticEventsForPhase(
       placedWithheld.state,
       ["pt3_insurgent", "player_turn", "movement"],
-      eventChoiceOptions,
+      resolveStageEventOptions("pt3_insurgent", eventChoiceOptions),
     );
     return finalizeImmediateVictoryIfTriggered(pt3Events.state, [
       ...beats,
