@@ -4093,4 +4093,280 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(strikeAtMissions.detail?.["total"], 5);
     assert.equal(strikeAtMissions.detail?.["outcomeBand"], "partial_suppression");
   });
+
+  it("executes abort_mission/negate_mission authoritatively and honors chosenOperativeIds on limited free_prisoners", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+    });
+
+    // 1. abort_mission(["J"]) cancels authorized Orbital Strike without storing inert activeEventModifiers
+    const strikeAuth = authorizeOrbitalStrikeAttempt(base, {
+      actorRole: "insurgent",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_05",
+      targetEnvironId: "env_p_05",
+    }).state;
+    const abortJSecret = {
+      id: "sec_abort_j",
+      name: "Counter-Telemetry",
+      secretType: "trap" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "abort_mission" as const, targetMissionCodes: ["J" as const] }],
+    };
+    const afterAbortJ = executePlanetarySecretEffects(strikeAuth, abortJSecret, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+      actorOperativeId: "op_ins_1",
+    }).state;
+    assert.equal(afterAbortJ.pendingOrbitalStrike, null);
+    assert.equal(afterAbortJ.galacticEvents.activeEventModifiers?.length ?? 0, 0);
+    assert.equal(
+      validateGalacticAction(afterAbortJ, {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+        attributeUsed: "navigation",
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      resolveOrbitalStrikeWithRoll(
+        afterAbortJ,
+        {
+          kind: "galactic.orbitalStrike",
+          actorRole: "insurgent",
+          operativeId: "op_ins_1",
+          targetPlanetId: "p_05",
+          targetEnvironId: "env_p_05",
+          attributeUsed: "navigation",
+        },
+        6,
+      ),
+    );
+
+    // 2. abort_mission(["H"]), ["Q"] (Special Quest & Hegemony questioning), and "all_in_group"
+    const allMissionsState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_other: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_other",
+          planetId: "p_06",
+          environId: "env_p_06",
+        },
+        op_heg_1: {
+          ...base.operatives["op_heg_1"]!,
+          questioningPrisonerId: "op_ins_prisoner",
+        },
+      },
+      pendingOrbitalStrike: {
+        actorRole: "insurgent" as const,
+        operativeId: "op_ins_other",
+        targetPlanetId: "p_06",
+        targetEnvironId: "env_p_06",
+      },
+      pendingResourceTheft: {
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+      },
+      pendingSpecialQuest: {
+        questId: "quest_1",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+      },
+      pendingQuestioningResolution: {
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+      },
+    };
+    const afterAbortH = executePlanetarySecretEffects(
+      allMissionsState,
+      { ...abortJSecret, id: "sec_abort_h", effects: [{ kind: "abort_mission" as const, targetMissionCodes: ["H" as const] }] },
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent", actorOperativeId: "op_ins_1" },
+    ).state;
+    assert.equal(afterAbortH.pendingResourceTheft, null);
+    assert.notEqual(afterAbortH.pendingSpecialQuest, null);
+    assert.notEqual(afterAbortH.pendingOrbitalStrike, null);
+
+    const afterAbortQIns = executePlanetarySecretEffects(
+      afterAbortH,
+      { ...abortJSecret, id: "sec_abort_q_ins", effects: [{ kind: "abort_mission" as const, targetMissionCodes: ["Q" as const] }] },
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent", actorOperativeId: "op_ins_1" },
+    ).state;
+    assert.equal(afterAbortQIns.pendingSpecialQuest, null);
+    assert.notEqual(afterAbortQIns.pendingQuestioningResolution, null);
+
+    const afterAbortQHeg = executePlanetarySecretEffects(
+      afterAbortQIns,
+      { ...abortJSecret, id: "sec_abort_q_heg", effects: [{ kind: "abort_mission" as const, targetMissionCodes: ["Q" as const] }] },
+      { planetId: "p_01", environId: "env_p_01", actorRole: "hegemony", actorOperativeId: "op_heg_1" },
+    ).state;
+    assert.equal(afterAbortQHeg.operatives["op_heg_1"]?.questioningPrisonerId, null);
+    assert.equal(afterAbortQHeg.pendingQuestioningResolution, null);
+
+    const afterAbortGroup = executePlanetarySecretEffects(
+      allMissionsState,
+      { ...abortJSecret, id: "sec_abort_all", effects: [{ kind: "abort_mission" as const, targetMissionCodes: "all_in_group" as const }] },
+      {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+        missionGroupOperativeIds: ["op_ins_1"],
+      },
+    ).state;
+    assert.equal(afterAbortGroup.pendingResourceTheft, null);
+    assert.equal(afterAbortGroup.pendingSpecialQuest, null);
+    assert.equal(afterAbortGroup.pendingOrbitalStrike?.operativeId, "op_ins_other");
+
+    // 3. negate_mission cancels active strike, blocks re-authorization in same environ, and clears at end of Player Turn
+    const negateJSecret = {
+      ...abortJSecret,
+      id: "sec_negate_j",
+      effects: [{ kind: "negate_mission" as const, codes: ["J" as const], scope: "same_environ" as const }],
+    };
+    const afterNegate = executePlanetarySecretEffects(strikeAuth, negateJSecret, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterNegate.pendingOrbitalStrike, null);
+    assert.equal(afterNegate.galacticEvents.activeEventModifiers?.length ?? 0, 0);
+    assert.deepEqual(afterNegate.environs["env_p_05"]?.missionPhaseFlags?.negatedMissionCodes, ["J"]);
+    assert.throws(() =>
+      authorizeOrbitalStrikeAttempt(afterNegate, {
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+      }),
+    );
+    const afterNegateExpired = finishInsurgentPlayerTurn(afterNegate).state;
+    assert.equal(afterNegateExpired.environs["env_p_05"]?.missionPhaseFlags, undefined);
+    assert.doesNotThrow(() =>
+      authorizeOrbitalStrikeAttempt(afterNegateExpired, {
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+      }),
+    );
+
+    // 4. free_prisoners with maxCount < eligible count requires & honors chosenOperativeIds
+    const freeOneSecret = {
+      id: "sec_free_one",
+      name: "Targeted Extraction",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "free_prisoners" as const, maxCount: 1, scope: "environ" as const }],
+    };
+    const twoPrisonersState = {
+      ...base,
+      subPhase: "opposing_search_start",
+      planetarySecretCatalog: { ...base.planetarySecretCatalog, sec_free_one: freeOneSecret },
+      planetarySecrets: {
+        p_01: {
+          planetId: "p_01",
+          secretId: "sec_free_one",
+          secretType: "native_ally" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+      operatives: {
+        ...base.operatives,
+        op_ins_p1: {
+          ...base.operatives["op_ins_prisoner"]!,
+          id: "op_ins_p1",
+          detected: false,
+          guardedByOperativeId: null,
+        },
+        op_ins_p2: {
+          ...base.operatives["op_ins_prisoner"]!,
+          id: "op_ins_p2",
+          detected: false,
+          guardedByOperativeId: null,
+        },
+        op_ins_prisoner: {
+          ...base.operatives["op_ins_prisoner"]!,
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "mission_stack" as const,
+        },
+        op_ins_det_stack: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_det_stack",
+          planetId: "p_01",
+          environId: "env_p_01",
+          lane: "mission_stack" as const,
+          detected: true,
+        },
+      },
+    };
+    // Missing selection -> rejected
+    assert.equal(
+      validateGalacticAction(twoPrisonersState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_01",
+        environId: "env_p_01",
+      }).valid,
+      false,
+    );
+    // Non-prisoner, wrong count, and duplicate selections -> rejected
+    assert.equal(
+      validateGalacticAction(twoPrisonersState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_01",
+        environId: "env_p_01",
+        chosenOperativeIds: ["op_ins_det_stack"],
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(twoPrisonersState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_01",
+        environId: "env_p_01",
+        chosenOperativeIds: ["op_ins_p1", "op_ins_p2"],
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(twoPrisonersState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_01",
+        environId: "env_p_01",
+        chosenOperativeIds: ["op_ins_p2", "op_ins_p2"],
+      }).valid,
+      false,
+    );
+    // Later-ID prisoner selected -> freed with inherited detection; earlier-ID remains captive
+    const freedSelected = applyGalacticAction(twoPrisonersState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_01",
+      environId: "env_p_01",
+      chosenOperativeIds: ["op_ins_p2"],
+    }).state;
+    assert.equal(freedSelected.operatives["op_ins_p2"]?.lane, "mission_stack");
+    assert.equal(freedSelected.operatives["op_ins_p2"]?.detected, true);
+    assert.equal(freedSelected.operatives["op_ins_p1"]?.lane, "prisoner");
+  });
 });

@@ -8,7 +8,7 @@
  */
 
 import { compareOrdinal } from "../../core/canonical.js";
-import type { EntityId, OperativeId, PlanetId, Role, UnitId } from "../../core/ids.js";
+import type { EntityId, EnvironId, MissionCode, OperativeId, PlanetId, Role, UnitId } from "../../core/ids.js";
 import { rollDie } from "../../core/rng.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { clampRoleResources } from "./economy.js";
@@ -87,9 +87,21 @@ export function isPrisonerHealingBlocked(
   return prisoner.disturbedThisTurn || Boolean(prisoner.healingConsumedThisTurn);
 }
 
+export function isMissionCodeNegatedInEnviron(
+  state: GalacticState,
+  environId: EnvironId | null | undefined,
+  code: MissionCode,
+): boolean {
+  if (environId === null || environId === undefined || !Object.hasOwn(state.environs, environId)) {
+    return false;
+  }
+  const negated = state.environs[environId]?.missionPhaseFlags?.negatedMissionCodes;
+  return negated !== undefined && negated.includes(code);
+}
+
 /**
  * Shared mission operative eligibility check (rejects eliminated, prisoner, reserve,
- * disabled, or operatives excluded by active prisoner questioning).
+ * military_stack, disabled, or operatives excluded by active prisoner questioning).
  */
 export function validateOperativeAvailableForMission(
   state: GalacticState,
@@ -152,6 +164,9 @@ export function resolveQuestionPrisonerMissionCompletion(
   if (interrogator.environId === null || interrogator.environId !== prisoner.environId) {
     throw new Error("Question Prisoner requires interrogator and prisoner in the same environ.");
   }
+  if (isMissionCodeNegatedInEnviron(state, interrogator.environId, "Q")) {
+    throw new Error(`Mission code "Q" is negated in environ "${interrogator.environId}".`);
+  }
   if (interrogator.questioningPrisonerId !== prisoner.id) {
     throw new Error(
       `No active questioning relationship between "${interrogator.id}" and prisoner "${prisoner.id}".`,
@@ -205,6 +220,15 @@ export function validateQuestionPrisoner(
     return {
       valid: false,
       reason: "Question Prisoner requires interrogator and prisoner in the same environ.",
+    };
+  }
+  if (
+    (action.mode === "start" || action.mode === "resolve") &&
+    isMissionCodeNegatedInEnviron(state, interrogator.environId, "Q")
+  ) {
+    return {
+      valid: false,
+      reason: `Mission code "Q" is negated in environ "${interrogator.environId}".`,
     };
   }
   if (action.mode === "start") {
@@ -617,6 +641,10 @@ export function resolveResourceTheftMissionCompletion(
   if (!opCheck.valid) {
     throw new Error(opCheck.reason);
   }
+  const opEnvironId = state.operatives[params.operativeId]?.environId;
+  if (isMissionCodeNegatedInEnviron(state, opEnvironId, "H")) {
+    throw new Error(`Mission code "H" is negated in environ "${opEnvironId}".`);
+  }
   const planet = Object.hasOwn(state.planets, params.targetPlanetId)
     ? state.planets[params.targetPlanetId]
     : undefined;
@@ -668,6 +696,13 @@ export function validateResourceTheft(
   const opCheck = validateOperativeAvailableForMission(state, action.operativeId, "insurgent");
   if (!opCheck.valid) {
     return opCheck;
+  }
+  const opEnvironId = state.operatives[action.operativeId]?.environId;
+  if (isMissionCodeNegatedInEnviron(state, opEnvironId, "H")) {
+    return {
+      valid: false,
+      reason: `Mission code "H" is negated in environ "${opEnvironId}".`,
+    };
   }
   const planet = Object.hasOwn(state.planets, action.targetPlanetId)
     ? state.planets[action.targetPlanetId]
@@ -794,6 +829,13 @@ export function authorizeOrbitalStrikeAttempt(
       `Target environ "${params.targetEnvironId}" does not belong to "${params.targetPlanetId}".`,
     );
   }
+  const opEnvironId = syncedState.operatives[params.operativeId]?.environId;
+  if (
+    isMissionCodeNegatedInEnviron(syncedState, params.targetEnvironId, "J") ||
+    isMissionCodeNegatedInEnviron(syncedState, opEnvironId, "J")
+  ) {
+    throw new Error(`Mission code "J" is negated in this environ.`);
+  }
   const nextState: GalacticState = {
     ...syncedState,
     pendingOrbitalStrike: Object.freeze({ ...params }),
@@ -847,6 +889,16 @@ export function validateOrbitalStrike(
   }
   if (environ === undefined || environ.planetId !== planet.id) {
     return { valid: false, reason: `Target environ "${action.targetEnvironId}" does not belong to "${action.targetPlanetId}".` };
+  }
+  const opEnvironId = state.operatives[action.operativeId]?.environId;
+  if (
+    isMissionCodeNegatedInEnviron(state, action.targetEnvironId, "J") ||
+    isMissionCodeNegatedInEnviron(state, opEnvironId, "J")
+  ) {
+    return {
+      valid: false,
+      reason: `Mission code "J" is negated in this environ.`,
+    };
   }
   return { valid: true };
 }
@@ -1033,6 +1085,10 @@ export function resolveSpecialQuestMissionCompletion(
   if (!opCheck.valid) {
     throw new Error(opCheck.reason);
   }
+  const questOpEnvId = state.operatives[params.operativeId]?.environId;
+  if (isMissionCodeNegatedInEnviron(state, questOpEnvId, "Q")) {
+    throw new Error(`Mission code "Q" is negated in environ "${questOpEnvId}".`);
+  }
   const planet = Object.hasOwn(state.planets, params.targetPlanetId)
     ? state.planets[params.targetPlanetId]
     : undefined;
@@ -1093,6 +1149,13 @@ export function validateSpecialQuest(
   const opCheck = validateOperativeAvailableForMission(state, action.operativeId, "insurgent");
   if (!opCheck.valid) {
     return opCheck;
+  }
+  const questOpEnvId = state.operatives[action.operativeId]?.environId;
+  if (isMissionCodeNegatedInEnviron(state, questOpEnvId, "Q")) {
+    return {
+      valid: false,
+      reason: `Mission code "Q" is negated in environ "${questOpEnvId}".`,
+    };
   }
   const planet = Object.hasOwn(state.planets, action.targetPlanetId)
     ? state.planets[action.targetPlanetId]

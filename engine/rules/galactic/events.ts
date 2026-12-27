@@ -45,6 +45,7 @@ export interface RequiredPlayerChoice {
     | "subvert_enemy_units"
     | "wound_operative"
     | "kill_operatives"
+    | "free_prisoners"
     | "modify_stat";
   readonly chooser: "phasing" | "non_phasing" | "owner";
   readonly chooserRole: Role;
@@ -664,6 +665,135 @@ export function clearPhaseDisabledOperatives(state: GalacticState): GalacticStat
 
 function oppositeRole(role: Role): Role {
   return role === "hegemony" ? "insurgent" : "hegemony";
+}
+
+function cancelMatchingGalacticMissions(
+  state: GalacticState,
+  codes: "all_in_group" | readonly MissionCode[],
+  options: {
+    readonly role: Role;
+    readonly matchAnyRole?: boolean;
+    readonly operativeIds?: ReadonlySet<OperativeId>;
+    readonly environId?: EnvironId;
+    readonly planetId?: PlanetId;
+  },
+): GalacticState {
+  const matchesCode = (code: MissionCode): boolean =>
+    codes === "all_in_group" || codes.includes(code);
+  const matchesRole = (role: Role): boolean =>
+    options.matchAnyRole === true || role === options.role;
+  const matchesOpOrLocation = (
+    opId: OperativeId | null,
+    targetEnvironId?: EnvironId | null,
+    targetPlanetId?: PlanetId | null,
+  ): boolean => {
+    if (options.operativeIds !== undefined) {
+      return opId !== null && options.operativeIds.has(opId);
+    }
+    const op =
+      opId !== null && Object.hasOwn(state.operatives, opId) ? state.operatives[opId] : undefined;
+    if (options.environId !== undefined) {
+      return targetEnvironId === options.environId || op?.environId === options.environId;
+    }
+    if (options.planetId !== undefined) {
+      return targetPlanetId === options.planetId || op?.planetId === options.planetId;
+    }
+    return true;
+  };
+
+  let changed = false;
+  let pendingOrbitalStrike = state.pendingOrbitalStrike;
+  if (
+    matchesCode("J") &&
+    pendingOrbitalStrike !== null &&
+    matchesRole(pendingOrbitalStrike.actorRole) &&
+    matchesOpOrLocation(
+      pendingOrbitalStrike.operativeId,
+      pendingOrbitalStrike.targetEnvironId,
+      pendingOrbitalStrike.targetPlanetId,
+    )
+  ) {
+    pendingOrbitalStrike = null;
+    changed = true;
+  }
+
+  let pendingResourceTheft = state.pendingResourceTheft;
+  if (
+    matchesCode("H") &&
+    pendingResourceTheft !== null &&
+    matchesRole("insurgent") &&
+    matchesOpOrLocation(
+      pendingResourceTheft.operativeId,
+      null,
+      pendingResourceTheft.targetPlanetId,
+    )
+  ) {
+    pendingResourceTheft = null;
+    changed = true;
+  }
+
+  let pendingSpecialQuest = state.pendingSpecialQuest;
+  if (
+    matchesCode("Q") &&
+    pendingSpecialQuest !== null &&
+    matchesRole("insurgent") &&
+    matchesOpOrLocation(
+      pendingSpecialQuest.operativeId,
+      null,
+      pendingSpecialQuest.targetPlanetId,
+    )
+  ) {
+    pendingSpecialQuest = null;
+    changed = true;
+  }
+
+  let operatives = state.operatives;
+  let pendingQuestioningResolution = state.pendingQuestioningResolution;
+  if (matchesCode("Q")) {
+    let opsChanged = false;
+    const nextOps: Record<OperativeId, GalacticOperativeState> = { ...state.operatives };
+    for (const [oid, op] of Object.entries(state.operatives)) {
+      if (
+        op.questioningPrisonerId !== null &&
+        matchesRole(op.role) &&
+        matchesOpOrLocation(oid, op.environId, op.planetId)
+      ) {
+        nextOps[oid] = { ...op, questioningPrisonerId: null };
+        opsChanged = true;
+      }
+    }
+    if (opsChanged) {
+      operatives = clearDanglingQuestioningReferences(nextOps);
+      pendingQuestioningResolution = syncPendingQuestioningResolution(state, operatives);
+      changed = true;
+    } else if (
+      pendingQuestioningResolution !== null &&
+      matchesRole("hegemony") &&
+      matchesOpOrLocation(pendingQuestioningResolution.interrogatorId, null, null)
+    ) {
+      pendingQuestioningResolution = null;
+      changed = true;
+    }
+  }
+
+  let pendingIntelRewardRole = state.pendingIntelRewardRole;
+  if (matchesCode("I") && pendingIntelRewardRole !== null && matchesRole(pendingIntelRewardRole)) {
+    pendingIntelRewardRole = null;
+    changed = true;
+  }
+
+  if (!changed) {
+    return state;
+  }
+  return {
+    ...state,
+    operatives,
+    pendingOrbitalStrike,
+    pendingResourceTheft,
+    pendingSpecialQuest,
+    pendingQuestioningResolution,
+    pendingIntelRewardRole,
+  };
 }
 
 function resolveChooserRole(
@@ -2272,6 +2402,67 @@ function applySingleGalacticEffect(
       if (scope?.environId === undefined) {
         return { ok: true, state };
       }
+      const eligiblePrisoners = Object.keys(state.operatives)
+        .sort(compareOrdinal)
+        .filter((oid) => {
+          const op = state.operatives[oid]!;
+          return op.lane === "prisoner" && op.role === actorRole && op.environId === scope.environId;
+        });
+      const requiredCount = Math.min(
+        Math.max(0, Math.floor(effect.maxCount)),
+        eligiblePrisoners.length,
+      );
+      if (requiredCount === 0) {
+        return { ok: true, state };
+      }
+
+      const eligibleSet = new Set(eligiblePrisoners);
+      const operativeGroups = resolveOperativeGroupSelections(scope);
+      let chosenPrisonerIds: readonly OperativeId[];
+      if (eligiblePrisoners.length <= requiredCount) {
+        const currentGroup = operativeGroups[cursors.operativeGroupIndex];
+        if (currentGroup !== undefined) {
+          if (isExactIdGroupMatch(currentGroup, eligibleSet)) {
+            cursors.operativeGroupIndex += 1;
+          } else if (cursors.unmatchedForcedOperativeGroup === null) {
+            cursors.unmatchedForcedOperativeGroup = {
+              kind: "free_prisoners",
+              chooser: "phasing",
+              chooserRole: actorRole,
+              choiceIndex: cursors.operativeGroupIndex,
+              requiredCount,
+              feasibleOptionIds: eligiblePrisoners,
+              reason: `free_prisoners #${cursors.operativeGroupIndex} for event "${eventId}" must select: ${eligiblePrisoners.join(", ")}.`,
+            };
+          }
+        }
+        chosenPrisonerIds = eligiblePrisoners;
+      } else {
+        const currentIdx = cursors.operativeGroupIndex;
+        const selectedGroup = operativeGroups[currentIdx];
+        if (
+          selectedGroup === undefined ||
+          selectedGroup.length !== requiredCount ||
+          new Set(selectedGroup).size !== requiredCount ||
+          !selectedGroup.every((oid) => eligibleSet.has(oid))
+        ) {
+          return {
+            ok: false,
+            missingChoice: {
+              kind: "free_prisoners",
+              chooser: "phasing",
+              chooserRole: actorRole,
+              choiceIndex: currentIdx,
+              requiredCount,
+              feasibleOptionIds: eligiblePrisoners,
+              reason: `free_prisoners #${currentIdx} for event "${eventId}" requires ${requiredCount} explicit chosenOperativeIds among: ${eligiblePrisoners.join(", ")}.`,
+            },
+          };
+        }
+        cursors.operativeGroupIndex += 1;
+        chosenPrisonerIds = [...selectedGroup];
+      }
+
       const inheritDetected = Object.values(state.operatives).some(
         (o) =>
           o.role === actorRole &&
@@ -2280,13 +2471,8 @@ function applySingleGalacticEffect(
           o.detected,
       );
       const updatedOps = { ...state.operatives };
-      let freed = 0;
-      for (const oid of Object.keys(state.operatives).sort(compareOrdinal)) {
-        if (freed >= effect.maxCount) break;
+      for (const oid of chosenPrisonerIds) {
         const op = state.operatives[oid]!;
-        if (op.lane !== "prisoner" || op.role !== actorRole || op.environId !== scope.environId) {
-          continue;
-        }
         updatedOps[oid] = {
           ...op,
           lane: "mission_stack",
@@ -2295,7 +2481,6 @@ function applySingleGalacticEffect(
           disturbedThisTurn: false,
           suspendedQuestioningHealingPending: false,
         };
-        freed += 1;
       }
       const cleanedOps = clearDanglingQuestioningReferences(updatedOps);
       return {
@@ -2926,6 +3111,70 @@ function applySingleGalacticEffect(
               ? null
               : state.pendingSpecialQuest,
         },
+      };
+    }
+
+    case "abort_mission": {
+      const operativeIds =
+        scope?.missionGroupOperativeIds !== undefined
+          ? new Set(scope.missionGroupOperativeIds)
+          : scope?.actorOperativeId !== undefined
+            ? new Set([scope.actorOperativeId])
+            : undefined;
+      return {
+        ok: true,
+        state: cancelMatchingGalacticMissions(state, effect.targetMissionCodes, {
+          role: actorRole,
+          ...(operativeIds !== undefined ? { operativeIds } : {}),
+          ...(operativeIds === undefined && scope?.environId !== undefined
+            ? { environId: scope.environId }
+            : {}),
+          ...(operativeIds === undefined &&
+          scope?.environId === undefined &&
+          scopedPlanetId !== undefined
+            ? { planetId: scopedPlanetId }
+            : {}),
+        }),
+      };
+    }
+
+    case "negate_mission": {
+      if (scope?.environId === undefined || !Object.hasOwn(state.environs, scope.environId)) {
+        return { ok: true, state };
+      }
+      const env = state.environs[scope.environId]!;
+      if (env.devastated) {
+        return { ok: true, state };
+      }
+      const currentFlags: GalacticMissionPhaseFlags = env.missionPhaseFlags ?? {
+        blockEnemySearch: false,
+        blockCreatures: false,
+        blockBonusDraws: false,
+        extraBonusDraws: 0,
+      };
+      const mergedCodes = Array.from(
+        new Set<MissionCode>([...(currentFlags.negatedMissionCodes ?? []), ...effect.codes]),
+      ).sort(compareOrdinal);
+      const flaggedState: GalacticState = {
+        ...state,
+        environs: {
+          ...state.environs,
+          [env.id]: {
+            ...env,
+            missionPhaseFlags: {
+              ...currentFlags,
+              negatedMissionCodes: mergedCodes,
+            },
+          },
+        },
+      };
+      return {
+        ok: true,
+        state: cancelMatchingGalacticMissions(flaggedState, effect.codes, {
+          role: actorRole,
+          matchAnyRole: true,
+          environId: env.id,
+        }),
       };
     }
 

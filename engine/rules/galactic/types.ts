@@ -147,6 +147,7 @@ export interface GalacticMissionPhaseFlags {
   readonly blockCreatures: boolean;
   readonly blockBonusDraws: boolean;
   readonly extraBonusDraws: number;
+  readonly negatedMissionCodes?: readonly MissionCode[];
 }
 
 export interface GalacticEnvironState {
