@@ -288,6 +288,29 @@ function listEligibleViewerItems(
   return results;
 }
 
+function validateDeclaredItemIds(
+  raw: unknown,
+  eligibleItemIds: ReadonlySet<string>,
+  label = "declaredItemIds",
+): string | null {
+  if (raw === undefined) return null;
+  if (!Array.isArray(raw)) return `${label} must be an array.`;
+  const seen = new Set<string>();
+  for (const id of raw) {
+    if (typeof id !== "string" || id.length === 0) {
+      return `Invalid item ID in ${label}.`;
+    }
+    if (seen.has(id)) {
+      return `Duplicate item ID "${id}" in ${label}.`;
+    }
+    seen.add(id);
+    if (!eligibleItemIds.has(id)) {
+      return `Item "${id}" is not eligible for this action.`;
+    }
+  }
+  return null;
+}
+
 /**
  * Unified IntentKernel covering all 39 Star System DecisionKinds (v5 §5.3).
  * Zero hotseat constructs (`PublicState`, `PublicClient`, privacy curtains).
@@ -300,17 +323,41 @@ export function createIntentKernel(): IntentKernel {
 
       switch (prompt.kind) {
         // --- Enumerated compact choices ---
-        case "base.detect":
-          return {
-            mode: "enumerated",
-            actions: [
-              { kind: "base.detect", payload: { conduct: true } },
-              ...(catalog.ruleset.corrections.detectionDeclineMode ===
-              "optional_decline_clears_on_departure"
-                ? [{ kind: "base.detect" as const, payload: { conduct: false } }]
+        case "base.detect": {
+          const allowDecline =
+            catalog.ruleset.corrections.detectionDeclineMode ===
+            "optional_decline_clears_on_departure";
+          return makeSimpleBuilder(
+            "base.detect",
+            "attempt_detection",
+            [
+              { id: "attempt", label: "Attempt Detection", enabled: true, data: { attempt: true } },
+              ...(allowDecline
+                ? [
+                    {
+                      id: "decline",
+                      label: "Decline Detection",
+                      enabled: true,
+                      data: { attempt: false },
+                    },
+                  ]
                 : []),
             ],
-          };
+            (draft) => {
+              const declined = draft["attempt"] === false || draft["conduct"] === false;
+              if (declined && !allowDecline) {
+                return "Detection decline is not allowed under current ruleset.";
+              }
+              if (
+                draft["attempt"] === undefined &&
+                draft["conduct"] === undefined
+              ) {
+                return "Specify attempt: true or false.";
+              }
+              return null;
+            },
+          );
+        }
 
         case "base.fire":
           return {
@@ -321,14 +368,31 @@ export function createIntentKernel(): IntentKernel {
             ],
           };
 
-        case "combat.declare":
-          return {
-            mode: "enumerated",
-            actions: [
-              { kind: "combat.declare", payload: { attack: true } },
-              { kind: "combat.declare", payload: { attack: false } },
+        case "combat.declare": {
+          const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+          const eligibleItems = listEligibleViewerItems(
+            view,
+            catalog,
+            prompt.role,
+            ["on_military_combat", "passive"],
+            { environId: envId },
+          );
+          const validItemIds = new Set(eligibleItems.map((i) => i.possessionId));
+          return makeSimpleBuilder(
+            "combat.declare",
+            "declare_military_combat",
+            [
+              { id: "attack", label: "Declare Attack", enabled: true, data: { attack: true } },
+              { id: "pass", label: "Do Not Attack", enabled: true, data: { attack: false } },
             ],
-          };
+            (draft) => {
+              if (typeof draft["attack"] !== "boolean") {
+                return "Specify attack: true or false.";
+              }
+              return validateDeclaredItemIds(draft["declaredItemIds"], validItemIds);
+            },
+          );
+        }
 
         case "combat.order": {
           const envIds = Array.isArray(ctx["eligibleEnvironIds"])
@@ -347,22 +411,51 @@ export function createIntentKernel(): IntentKernel {
 
         case "combat.nameLeader": {
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
-          const actions: GameAction[] = [{ kind: "combat.nameLeader", payload: { leaderId: null } }];
+          const eligibleLeaderIds = new Set<string>();
+          const options: DecisionOptionEntry[] = [
+            { id: "none", label: "No Leader", enabled: true, data: { leaderId: null } },
+          ];
           if (envId !== null) {
             for (const p of view.planets ?? []) {
               const e = p.environs.find((x) => x.id === envId);
               if (e === undefined) continue;
               for (const op of e.operatives) {
-                if (op.role === prompt.role && !op.disabledThisPhase) {
+                if (
+                  op.role === prompt.role &&
+                  (op.lane === "mission_stack" || op.lane === "military_stack") &&
+                  !op.disabledThisPhase
+                ) {
                   const c = catalog.characters.find((x) => x.id === op.id);
                   if (c !== undefined && c.leadership >= 1) {
-                    actions.push({ kind: "combat.nameLeader", payload: { leaderId: op.id } });
+                    eligibleLeaderIds.add(op.id);
+                    options.push({
+                      id: op.id,
+                      label: c.name,
+                      enabled: true,
+                      data: { leaderId: op.id },
+                    });
                   }
                 }
               }
             }
           }
-          return { mode: "enumerated", actions };
+          const eligibleItems = listEligibleViewerItems(
+            view,
+            catalog,
+            prompt.role,
+            ["on_military_combat", "passive"],
+            { environId: envId },
+          );
+          const validItemIds = new Set(eligibleItems.map((i) => i.possessionId));
+          return makeSimpleBuilder("combat.nameLeader", "name_combat_leader", options, (draft) => {
+            const lid = draft["leaderId"];
+            if (lid !== null && lid !== undefined) {
+              if (typeof lid !== "string" || !eligibleLeaderIds.has(lid)) {
+                return `Operative "${String(lid)}" is not an eligible combat leader.`;
+              }
+            }
+            return validateDeclaredItemIds(draft["declaredItemIds"], validItemIds);
+          });
         }
 
         case "opcombat.engage": {
@@ -370,15 +463,52 @@ export function createIntentKernel(): IntentKernel {
           const allowedModes = Array.isArray(ctx["allowedModes"])
             ? (ctx["allowedModes"] as readonly string[])
             : ["hand_to_hand", "firefight"];
-          const actions: GameAction[] = [];
+          const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+          const attackerIds = Array.isArray(ctx["attackerIds"])
+            ? new Set(ctx["attackerIds"] as readonly string[])
+            : null;
+          const eligibleItems = listEligibleViewerItems(
+            view,
+            catalog,
+            prompt.role,
+            ["on_character_combat", "passive"],
+            { environId: envId },
+          ).filter((i) => attackerIds === null || attackerIds.size === 0 || attackerIds.has(i.ownerOperativeId));
+          const validItemIds = new Set(eligibleItems.map((i) => i.possessionId));
+
+          const options: DecisionOptionEntry[] = [];
           if (passAllowed) {
-            actions.push({ kind: "opcombat.engage", payload: { pass: true } });
+            options.push({ id: "pass", label: "Pass (Do Not Engage)", enabled: true, data: { pass: true } });
           }
           for (const mode of allowedModes) {
-            actions.push({ kind: "opcombat.engage", payload: { mode, objective: "kill" } });
-            actions.push({ kind: "opcombat.engage", payload: { mode, objective: "capture" } });
+            options.push({
+              id: `${mode}_kill`,
+              label: `${mode} (Kill)`,
+              enabled: true,
+              data: { mode, objective: "kill" },
+            });
+            options.push({
+              id: `${mode}_capture`,
+              label: `${mode} (Capture)`,
+              enabled: true,
+              data: { mode, objective: "capture" },
+            });
           }
-          return { mode: "enumerated", actions };
+          return makeSimpleBuilder("opcombat.engage", "engage_operative_combat", options, (draft) => {
+            if (draft["pass"] === true) {
+              if (!passAllowed) return "Passing is not allowed for this engagement.";
+              return null;
+            }
+            const mode = draft["mode"];
+            const objective = draft["objective"];
+            if (typeof mode !== "string" || !allowedModes.includes(mode)) {
+              return `Combat mode "${String(mode)}" is not allowed.`;
+            }
+            if (objective !== "kill" && objective !== "capture") {
+              return `Invalid combat objective "${String(objective)}".`;
+            }
+            return validateDeclaredItemIds(draft["declaredItemIds"], validItemIds);
+          });
         }
 
         case "opcombat.resolveDisabled":
@@ -875,6 +1005,39 @@ export function createIntentKernel(): IntentKernel {
                     if (originEnvId !== null && opFound.environ.id !== originEnvId) {
                       return `Operative "${opId}" is not in origin environ "${originEnvId}".`;
                     }
+                  } else if (mode === "military_escort") {
+                    // RC2-P1-3: Reject prisoners/eliminated/reserve passengers in military_escort
+                    if (opFound.op.lane !== "mission_stack" && opFound.op.lane !== "military_stack") {
+                      return `Operative "${opId}" in lane "${opFound.op.lane}" cannot travel with military escort.`;
+                    }
+                    if (originEnvId !== null && opFound.environ.id !== originEnvId) {
+                      return `Operative "${opId}" is not in origin environ "${originEnvId}".`;
+                    }
+                  }
+                }
+              }
+
+              // RC2-P1-3: Require valid non-null originEnvironId for military_escort (never skip departure defense fire)
+              if (mode === "military_escort") {
+                if (originEnvId === null || findObservedEnviron(view, originEnvId) === null) {
+                  return "Valid originEnvironId is required for military_escort movement.";
+                }
+                if (escortUnitIds.length === 0) {
+                  return "military_escort requires at least one mobile escort unit.";
+                }
+                const trId = typeof draft["transportId"] === "string" ? draft["transportId"] : null;
+                if (trId !== null) {
+                  const origFound = findObservedEnviron(view, originEnvId);
+                  const friendlyOwnsTransport =
+                    origFound !== null &&
+                    origFound.environ.operatives.some(
+                      (o) =>
+                        o.role === prompt.role &&
+                        (o.lane === "mission_stack" || o.lane === "military_stack") &&
+                        o.transportId === trId,
+                    );
+                  if (!friendlyOwnsTransport) {
+                    return `Transport "${trId}" is not a friendly transport in origin environ "${originEnvId}".`;
                   }
                 }
               }
@@ -916,10 +1079,12 @@ export function createIntentKernel(): IntentKernel {
                 }
               }
 
-              // If transport mode, verify pilot navigation >= 1 and ownership
+              // If transport mode, verify pilot navigation >= 1, ownership, and passenger capacity (RC2-P2-5)
               if (mode === "transport") {
                 const trId = typeof draft["transportId"] === "string" ? draft["transportId"] : null;
                 if (trId === null) return "transportId is required for transport movement.";
+                const trDef = catalog.transports.find((t) => t.id === trId);
+                if (trDef === undefined) return `Unknown transport "${trId}".`;
                 const pilotId =
                   typeof draft["pilotId"] === "string" ? draft["pilotId"] : passengerIds[0] ?? null;
                 if (pilotId !== null) {
@@ -928,6 +1093,29 @@ export function createIntentKernel(): IntentKernel {
                     return `Pilot "${pilotId}" requires navigation >= 1.`;
                   }
                 }
+                const partySet = new Set<string>(passengerIds);
+                if (pilotId !== null) partySet.add(pilotId);
+                if (partySet.size > trDef.passengers) {
+                  return `Party size (${partySet.size}) exceeds transport "${trId}" capacity (${trDef.passengers}).`;
+                }
+              }
+
+              // RC2-P2-6 & RC3-P1-1: Validate declaredItemIds in ops.move (no duplicates, owner aboard/participating)
+              if (draft["declaredItemIds"] !== undefined) {
+                const aboardSet = new Set<string>(passengerIds);
+                if (typeof draft["pilotId"] === "string") aboardSet.add(draft["pilotId"]);
+                const eligibleMoveItems = listEligibleViewerItems(
+                  view,
+                  catalog,
+                  prompt.role,
+                  ["on_detection_check", "passive"],
+                  { environId: originEnvId },
+                ).filter((i) => aboardSet.size === 0 || aboardSet.has(i.ownerOperativeId));
+                const err = validateDeclaredItemIds(
+                  draft["declaredItemIds"],
+                  new Set(eligibleMoveItems.map((i) => i.possessionId)),
+                );
+                if (err !== null) return err;
               }
 
               return null;
@@ -986,6 +1174,7 @@ export function createIntentKernel(): IntentKernel {
           const eligibleUnitIds = Array.isArray(ctx["eligibleUnitIds"])
             ? (ctx["eligibleUnitIds"] as readonly string[])
             : [];
+          const eligibleSet = new Set(eligibleUnitIds);
           const contextKind =
             typeof ctx["context"] === "string"
               ? ctx["context"]
@@ -995,55 +1184,72 @@ export function createIntentKernel(): IntentKernel {
                   ? "defense_fire"
                   : "military_combat";
 
-          if (eligibleUnitIds.length > 0 && maxFeasible > 0) {
-            const weights = new Map<string, number>();
-            for (const uid of eligibleUnitIds) {
-              weights.set(uid, findUnitLossWeight(view, catalog, uid, contextKind));
-            }
-            const subsets = enumerateLossSubsets(eligibleUnitIds, weights, maxFeasible);
-            if (subsets.length > 0) {
-              return {
-                mode: "enumerated",
-                actions: subsets.map((unitIds) => ({
-                  kind: prompt.kind,
-                  payload: { unitIds },
-                })),
-              };
-            }
+          const weights = new Map<string, number>();
+          for (const uid of eligibleUnitIds) {
+            weights.set(uid, findUnitLossWeight(view, catalog, uid, contextKind));
           }
 
-          return makeSimpleBuilder(
-            prompt.kind,
-            "allocate_unit_losses",
-            [{ id: "none", label: "Allocate 0 Losses", enabled: maxFeasible === 0, data: { unitIds: [] } }],
-            (draft) => {
-              const selected = draft["unitIds"];
-              if (selected !== undefined && !Array.isArray(selected)) {
-                return "unitIds must be an array of unit IDs.";
+          const options: DecisionOptionEntry[] = [];
+          if (eligibleUnitIds.length > 0 && maxFeasible > 0) {
+            const subsets = enumerateLossSubsets(eligibleUnitIds, weights, maxFeasible, 16);
+            for (let i = 0; i < subsets.length; i += 1) {
+              const sub = subsets[i]!;
+              options.push({
+                id: `loss_opt_${i}`,
+                label: `Remove ${sub.join(", ")}`,
+                enabled: true,
+                data: { unitIds: sub },
+              });
+            }
+          } else {
+            options.push({
+              id: "none",
+              label: "Allocate 0 Losses",
+              enabled: maxFeasible === 0,
+              data: { unitIds: [] },
+            });
+          }
+
+          // RC2-P3: Validate `unitIds` order-independently without a 16-subset cap!
+          return makeSimpleBuilder(prompt.kind, "allocate_unit_losses", options, (draft) => {
+            const selected = draft["unitIds"];
+            if (!Array.isArray(selected)) {
+              return "unitIds must be an array of unit IDs.";
+            }
+            if (ceiling < 0) return "Invalid loss ceiling.";
+            const seen = new Set<string>();
+            let sumWeight = 0;
+            for (const id of selected) {
+              if (typeof id !== "string" || !eligibleSet.has(id)) {
+                return `Unit "${String(id)}" is not eligible for loss allocation.`;
               }
-              if (ceiling < 0) return "Invalid loss ceiling.";
-              if (Array.isArray(selected) && eligibleUnitIds.length > 0) {
-                for (const id of selected) {
-                  if (typeof id !== "string" || !eligibleUnitIds.includes(id)) {
-                    return `Unit "${String(id)}" is not eligible for loss allocation.`;
-                  }
-                }
+              if (seen.has(id)) {
+                return `Duplicate unit "${id}" in loss allocation.`;
               }
-              return null;
-            },
-          );
+              seen.add(id);
+              sumWeight += weights.get(id) ?? 1;
+            }
+            if (eligibleUnitIds.length > 0 && sumWeight !== maxFeasible) {
+              return `Selected unit weight (${sumWeight}) must equal required removal (${maxFeasible}).`;
+            }
+            return null;
+          });
         }
 
+        // RC2-P2-3: Structural composed builder for reaction.move (unit, unit+leader, op-on-foot, own-transport, uncapped)
         case "reaction.move": {
           const remainingDestinations = Array.isArray(ctx["eligibleDestinationIds"])
             ? (ctx["eligibleDestinationIds"] as readonly string[])
             : Array.isArray(ctx["remainingDestinations"])
               ? (ctx["remainingDestinations"] as readonly string[])
               : [];
+          const destSet = new Set(remainingDestinations);
           const usedMoverIds = new Set<string>(
             Array.isArray(ctx["usedMoverIds"]) ? (ctx["usedMoverIds"] as readonly string[]) : [],
           );
-          const actions: GameAction[] = [{ kind: "reaction.move", payload: { pass: true } }];
+          const options: DecisionOptionEntry[] = [
+            { id: "pass", label: "Pass Reaction", enabled: true, data: { pass: true } },
+          ];
 
           for (const destId of remainingDestinations) {
             const destFound = findObservedEnviron(view, destId);
@@ -1060,29 +1266,146 @@ export function createIntentKernel(): IntentKernel {
               if (env.id === destId) continue;
               if (destUnitCount < destSize) {
                 for (const m of env.military) {
-                  // R2-P2-10: Only mobile units may react!
                   if (
                     m.kind === "revealed_unit" &&
                     m.role === prompt.role &&
                     m.mobile &&
                     !usedMoverIds.has(m.unitId)
                   ) {
-                    actions.push({
-                      kind: "reaction.move",
-                      payload: { destinationEnvironId: destId, unitId: m.unitId },
+                    options.push({
+                      id: `react_unit_${m.unitId}_to_${destId}`,
+                      label: `React ${m.unitId} -> ${destId}`,
+                      enabled: true,
+                      data: { destinationEnvironId: destId, unitId: m.unitId },
                     });
-                    if (actions.length >= 24) break;
                   }
                 }
               }
-              if (actions.length >= 24) break;
+              for (const op of env.operatives) {
+                if (
+                  op.role === prompt.role &&
+                  (op.lane === "mission_stack" || op.lane === "military_stack") &&
+                  !op.disabledThisPhase &&
+                  !usedMoverIds.has(op.id)
+                ) {
+                  options.push({
+                    id: `react_op_${op.id}_to_${destId}`,
+                    label: `React ${op.id} (foot) -> ${destId}`,
+                    enabled: true,
+                    data: { destinationEnvironId: destId, operativeId: op.id, targetLane: "mission_stack" },
+                  });
+                }
+              }
             }
-            if (actions.length >= 24) break;
           }
-          return { mode: "enumerated", actions };
+
+          return makeSimpleBuilder("reaction.move", "select_reaction", options, (draft) => {
+            if (draft["pass"] === true) return null;
+            const destId = draft["destinationEnvironId"];
+            if (typeof destId !== "string" || !destSet.has(destId)) {
+              return `Destination "${String(destId)}" is not an eligible reaction destination.`;
+            }
+            const destFound = findObservedEnviron(view, destId);
+            if (destFound === null) return `Unknown destination environ "${destId}".`;
+            const destDef = getEnvironDef(catalog, destId);
+            const destSize = destDef?.size ?? 1;
+            const destUnitCount = destFound.environ.military.reduce(
+              (sum, m) =>
+                m.role === prompt.role ? sum + (m.kind === "revealed_unit" ? 1 : m.count) : sum,
+              0,
+            );
+
+            const unitId = typeof draft["unitId"] === "string" ? draft["unitId"] : null;
+            const operativeId = typeof draft["operativeId"] === "string" ? draft["operativeId"] : null;
+            const transportId = typeof draft["transportId"] === "string" ? draft["transportId"] : null;
+            const targetLane = draft["targetLane"];
+
+            if (targetLane !== undefined && targetLane !== "mission_stack" && targetLane !== "military_stack") {
+              return `Invalid targetLane "${String(targetLane)}".`;
+            }
+
+            if (unitId !== null) {
+              if (usedMoverIds.has(unitId)) return `Unit "${unitId}" already reacted.`;
+              if (destUnitCount >= destSize) return `Destination "${destId}" is at stacking limit.`;
+              let foundUnit: { readonly environId: string; readonly planetId: string; readonly mobile: boolean } | null = null;
+              for (const p of view.planets ?? []) {
+                for (const e of p.environs) {
+                  for (const m of e.military) {
+                    if (m.kind === "revealed_unit" && m.unitId === unitId && m.role === prompt.role) {
+                      foundUnit = { environId: e.id, planetId: p.id, mobile: m.mobile };
+                    }
+                  }
+                }
+              }
+              if (foundUnit === null) return `Friendly unit "${unitId}" not found.`;
+              if (!foundUnit.mobile) return `Static unit "${unitId}" cannot react.`;
+              if (foundUnit.planetId !== destFound.planet.id || foundUnit.environId === destId) {
+                return `Unit "${unitId}" must react from another environ on the same planet.`;
+              }
+              if (operativeId !== null) {
+                if (usedMoverIds.has(operativeId)) return `Leader "${operativeId}" already reacted.`;
+                const opFound = findObservedOperative(view, operativeId);
+                const charDef = catalog.characters.find((c) => c.id === operativeId);
+                if (
+                  opFound === null ||
+                  opFound.op.role !== prompt.role ||
+                  opFound.op.disabledThisPhase ||
+                  (opFound.op.lane !== "mission_stack" && opFound.op.lane !== "military_stack") ||
+                  opFound.environ.id !== foundUnit.environId ||
+                  charDef === undefined ||
+                  charDef.leadership < 1
+                ) {
+                  return `Operative "${operativeId}" is not an eligible co-located leader.`;
+                }
+              }
+              return null;
+            }
+
+            if (operativeId !== null) {
+              if (usedMoverIds.has(operativeId)) return `Operative "${operativeId}" already reacted.`;
+              const opFound = findObservedOperative(view, operativeId);
+              if (
+                opFound === null ||
+                opFound.op.role !== prompt.role ||
+                opFound.op.disabledThisPhase ||
+                (opFound.op.lane !== "mission_stack" && opFound.op.lane !== "military_stack")
+              ) {
+                return `Operative "${operativeId}" is not eligible to react.`;
+              }
+              if (opFound.planet.id !== destFound.planet.id || opFound.environ.id === destId) {
+                return `Operative "${operativeId}" must react from another environ on the same planet.`;
+              }
+              if (transportId !== null) {
+                const charDef = catalog.characters.find((c) => c.id === operativeId);
+                if (opFound.op.transportId !== transportId) {
+                  return `Operative "${operativeId}" does not own transport "${transportId}".`;
+                }
+                if (charDef === undefined || charDef.navigation < 1) {
+                  return `Operative "${operativeId}" requires navigation >= 1 to pilot transport.`;
+                }
+              }
+              if (draft["declaredItemIds"] !== undefined) {
+                const eligibleItems = listEligibleViewerItems(
+                  view,
+                  catalog,
+                  prompt.role,
+                  ["on_detection_check", "passive"],
+                  { environId: opFound.environ.id },
+                ).filter((i) => i.ownerOperativeId === operativeId);
+                const err = validateDeclaredItemIds(
+                  draft["declaredItemIds"],
+                  new Set(eligibleItems.map((i) => i.possessionId)),
+                );
+                if (err !== null) return err;
+              }
+              return null;
+            }
+
+            return "Reaction move requires pass: true, unitId, or operativeId.";
+          });
         }
 
-        // R3-P1-1: Search builder exposes clean Pass / Military (+ eligible leaderId) / Operative (excl. consumedSearcherIds)
+        // RC2-P1-2 & RC3-P1-1: Search builder validates role, same Environ, non-prisoner lane, non-disabled, and declaredItemIds
         case "search.declare": {
           const remaining = Array.isArray(ctx["remainingSearchTypes"])
             ? (ctx["remainingSearchTypes"] as readonly string[])
@@ -1114,6 +1437,15 @@ export function createIntentKernel(): IntentKernel {
               }
             }
           }
+          const searcherSet = new Set(searcherOpIds);
+          const leaderSet = new Set(eligibleLeaderIds);
+          const eligibleSearchItems = listEligibleViewerItems(
+            view,
+            catalog,
+            prompt.role,
+            ["on_search_attempt", "passive"],
+            { environId: envId },
+          );
           const options: DecisionOptionEntry[] = [
             { id: "pass", label: "Pass Search", enabled: true, data: { pass: true } },
             {
@@ -1143,29 +1475,47 @@ export function createIntentKernel(): IntentKernel {
             if (typeof st !== "string" || !remaining.includes(st)) {
               return "Select an available search type or pass.";
             }
+            const participatingOpIds = new Set<string>();
             if (st === "operative") {
-              const sIds = Array.isArray(draft["searcherIds"])
-                ? (draft["searcherIds"] as readonly string[])
-                : [];
+              const sIds = draft["searcherIds"];
+              if (!Array.isArray(sIds) || sIds.length === 0) {
+                return "Operative search requires at least one eligible searcher.";
+              }
+              const seen = new Set<string>();
               for (const id of sIds) {
-                if (consumed.has(id)) {
-                  return `Operative "${id}" was already used in a previous search in this Environ.`;
+                if (typeof id !== "string" || seen.has(id)) {
+                  return `Invalid or duplicate searcher "${String(id)}".`;
                 }
+                seen.add(id);
+                if (consumed.has(id) || !searcherSet.has(id)) {
+                  return `Operative "${id}" is not an eligible searcher in this Environ.`;
+                }
+                participatingOpIds.add(id);
               }
             }
             if (st === "military") {
               const leaderId = draft["leaderId"];
               if (leaderId !== undefined && leaderId !== null) {
-                if (typeof leaderId !== "string" || consumed.has(leaderId)) {
-                  return `Leader "${String(leaderId)}" is not eligible for Military Search.`;
+                if (typeof leaderId !== "string" || consumed.has(leaderId) || !leaderSet.has(leaderId)) {
+                  return `Leader "${String(leaderId)}" is not eligible for Military Search in this Environ.`;
                 }
+                participatingOpIds.add(leaderId);
               }
+            }
+            if (draft["declaredItemIds"] !== undefined) {
+              const validForSearchers = new Set(
+                eligibleSearchItems
+                  .filter((i) => participatingOpIds.has(i.ownerOperativeId))
+                  .map((i) => i.possessionId),
+              );
+              const err = validateDeclaredItemIds(draft["declaredItemIds"], validForSearchers);
+              if (err !== null) return err;
             }
             return null;
           });
         }
 
-        // R3-P1-1: search.respond exposes eligible declaredItemIds for the hiding role!
+        // R3-P1-1 & RC2-P2-6: search.respond exposes eligible declaredItemIds & rejects duplicates
         case "search.respond": {
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
           const eligibleItems = listEligibleViewerItems(
@@ -1176,6 +1526,7 @@ export function createIntentKernel(): IntentKernel {
             { environId: envId },
           );
           const uniqueItemIds = [...new Set(eligibleItems.map((i) => i.possessionId))];
+          const uniqueSet = new Set(uniqueItemIds);
           const options: DecisionOptionEntry[] = [
             { id: "none", label: "Declare No Items", enabled: true, data: { declaredItemIds: [] } },
             ...uniqueItemIds.map((posId) => {
@@ -1189,15 +1540,7 @@ export function createIntentKernel(): IntentKernel {
             }),
           ];
           return makeSimpleBuilder("search.respond", "declare_hiding_items", options, (draft) => {
-            const items = draft["declaredItemIds"];
-            if (items === undefined) return null;
-            if (!Array.isArray(items)) return "declaredItemIds must be an array.";
-            for (const id of items) {
-              if (typeof id !== "string" || !uniqueItemIds.includes(id)) {
-                return `Item "${String(id)}" is not an eligible search possession in this Environ.`;
-              }
-            }
-            return null;
+            return validateDeclaredItemIds(draft["declaredItemIds"], uniqueSet);
           });
         }
 
@@ -1208,6 +1551,7 @@ export function createIntentKernel(): IntentKernel {
           const defenderIds = Array.isArray(ctx["defenderIds"])
             ? (ctx["defenderIds"] as readonly string[])
             : [];
+          const defenderSet = new Set(defenderIds);
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
           const breakAllowed =
             breakPolicy === "never" ? false : breakPolicy === "not_first_round" ? round > 1 : true;
@@ -1217,7 +1561,7 @@ export function createIntentKernel(): IntentKernel {
             prompt.role,
             ["on_character_combat", "passive"],
             { environId: envId },
-          );
+          ).filter((i) => defenderSet.size === 0 || defenderSet.has(i.ownerOperativeId));
           const validItemIds = new Set(eligibleCombatItems.map((i) => i.possessionId));
 
           const options: DecisionOptionEntry[] = [
@@ -1257,27 +1601,28 @@ export function createIntentKernel(): IntentKernel {
                 }
               }
             }
-            if (draft["declaredItemIds"] !== undefined) {
-              if (!Array.isArray(draft["declaredItemIds"])) {
-                return "declaredItemIds must be an array.";
-              }
-              for (const id of draft["declaredItemIds"]) {
-                if (typeof id !== "string" || !validItemIds.has(id)) {
-                  return `Item "${String(id)}" is not an eligible combat possession.`;
-                }
-              }
-            }
-            return null;
+            return validateDeclaredItemIds(draft["declaredItemIds"], validItemIds);
           });
         }
 
-        // R2-P1-9: Wire opcombat.allocateWounds builder with real sum validation
+        // RC1-P1-4 & R2-P1-9: Safe bounded integer validation on requiredWounds (0..100) before iterating!
         case "opcombat.allocateWounds": {
           const targets = Array.isArray(ctx["targetOperativeIds"])
             ? (ctx["targetOperativeIds"] as readonly string[])
             : [];
-          const requiredWounds = typeof ctx["requiredWounds"] === "number" ? ctx["requiredWounds"] : 0;
+          const rawWounds = ctx["requiredWounds"];
+          const validRequiredWounds =
+            typeof rawWounds === "number" &&
+            Number.isSafeInteger(rawWounds) &&
+            rawWounds >= 0 &&
+            rawWounds <= 100;
+          const requiredWounds = validRequiredWounds ? rawWounds : -1;
           const options: DecisionOptionEntry[] = [];
+          if (!validRequiredWounds) {
+            return makeSimpleBuilder("opcombat.allocateWounds", "allocate_operative_wounds", [], () =>
+              "Invalid requiredWounds value in prompt context.",
+            );
+          }
           if (targets.length > 0 && requiredWounds > 0) {
             // Even spread option
             const evenMap: Record<string, number> = {};
@@ -1478,60 +1823,183 @@ export function createIntentKernel(): IntentKernel {
           const validCodes = new Set(
             catalog.missions.filter((m) => m.role === prompt.role).map((m) => m.code),
           );
+          const defaultCode =
+            prompt.role === "insurgent"
+              ? (validCodes.has("D" as never) ? "D" : [...validCodes][0] ?? "D")
+              : (validCodes.has("I" as never) ? "I" : [...validCodes][0] ?? "I");
+
+          // RC3-P2-2: Include missionCode & memberIds in missions.assign options so live previews render accurately!
+          const missionOptions: DecisionOptionEntry[] = [
+            { id: "skip", label: "Skip Missions", enabled: true, data: { assignments: [] } },
+          ];
+          for (const p of view.planets ?? []) {
+            for (const e of p.environs) {
+              const eligibleOps = e.operatives
+                .filter(
+                  (o) =>
+                    o.role === prompt.role &&
+                    o.lane === "mission_stack" &&
+                    !o.disabledThisPhase,
+                )
+                .map((o) => o.id);
+              if (eligibleOps.length > 0) {
+                missionOptions.push({
+                  id: e.id,
+                  label: `${p.id} / ${e.id} (${defaultCode}, ${eligibleOps.length} op${eligibleOps.length > 1 ? "s" : ""})`,
+                  enabled: true,
+                  data: {
+                    planetId: p.id,
+                    environId: e.id,
+                    missionCode: defaultCode,
+                    memberIds: eligibleOps,
+                  },
+                });
+              }
+            }
+          }
+
+          const validateSingleMissionAssignment = (
+            eid: string,
+            code: string,
+            isCamp: boolean,
+            memberIds: readonly string[],
+            targetOpId: unknown,
+            rawItems: unknown,
+            usedOps: Set<string>,
+          ): string | null => {
+            const envFound = findObservedEnviron(view, eid);
+            if (envFound === null) return `Unknown environ "${eid}".`;
+            if (!validCodes.has(code as never)) {
+              return `Mission code "${code}" is not valid for ${prompt.role}.`;
+            }
+            const memberSet = new Set<string>();
+            if (!isCamp) {
+              if (memberIds.length === 0) {
+                return `Mission "${code}" requires at least one operative.`;
+              }
+              for (const opId of memberIds) {
+                if (typeof opId !== "string") return "Invalid operative ID in memberIds.";
+                if (usedOps.has(opId)) {
+                  return `Operative "${opId}" cannot be assigned to multiple missions.`;
+                }
+                usedOps.add(opId);
+                memberSet.add(opId);
+                const found = findObservedOperative(view, opId);
+                if (
+                  found === null ||
+                  found.op.role !== prompt.role ||
+                  found.environ.id !== eid ||
+                  found.op.lane !== "mission_stack" ||
+                  found.op.disabledThisPhase
+                ) {
+                  return `Operative "${opId}" is not eligible for a mission in "${eid}".`;
+                }
+              }
+            }
+            // RC2-P2-7: Validate Assassination targetOperativeId (reject remote or undetected targets!)
+            if (code === "A" && targetOpId !== undefined && targetOpId !== null) {
+              if (typeof targetOpId !== "string") return "Invalid targetOperativeId.";
+              const enemyInEnv = envFound.environ.operatives.find(
+                (o) =>
+                  o.id === targetOpId &&
+                  o.role !== prompt.role &&
+                  (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected)),
+              );
+              if (enemyInEnv === undefined) {
+                return `Assassination target "${targetOpId}" is not a detected enemy in "${eid}".`;
+              }
+            }
+            // RC2-P2-6, RC2-P2-7, RC3-P1-1: Validate declaredItemIds / declaredPossessionIds (no duplicates, owned by group member)
+            if (rawItems !== undefined) {
+              if (isCamp && Array.isArray(rawItems) && rawItems.length > 0) {
+                return "Insurgent camp cannot declare operative possessions.";
+              }
+              const eligibleItems = listEligibleViewerItems(
+                view,
+                catalog,
+                prompt.role,
+                ["on_declare_mission", "passive"],
+                { environId: eid },
+              ).filter((i) => memberSet.size === 0 || memberSet.has(i.ownerOperativeId));
+              const err = validateDeclaredItemIds(
+                rawItems,
+                new Set(eligibleItems.map((i) => i.possessionId)),
+              );
+              if (err !== null) return err;
+            }
+            return null;
+          };
+
           return makeSimpleBuilder(
             "missions.assign",
             "assign_missions",
-            [
-              { id: "skip", label: "Skip Missions", enabled: true, data: { assignments: [] } },
-              ...listAllEnvironOptions(view),
-            ],
+            missionOptions,
             (draft) => {
               const assignments = draft["assignments"];
+              const usedCodePerEnv = new Set<string>();
+              const usedOps = new Set<string>();
               if (assignments !== undefined) {
                 if (!Array.isArray(assignments)) return "assignments must be an array.";
-                const usedCodePerEnv = new Set<string>();
-                const usedOps = new Set<string>();
                 for (const asgn of assignments) {
                   const rec = asgn as Record<string, unknown>;
                   const eid = typeof rec?.["environId"] === "string" ? rec["environId"] : null;
                   const code = typeof rec?.["missionCode"] === "string" ? rec["missionCode"] : null;
-                  if (eid === null || code === null) return "Each assignment requires environId and missionCode.";
-                  if (findObservedEnviron(view, eid) === null) return `Unknown environ "${eid}".`;
-                  if (!validCodes.has(code as never)) {
-                    return `Mission code "${code}" is not valid for ${prompt.role}.`;
+                  if (eid === null || code === null) {
+                    return "Each assignment requires environId and missionCode.";
                   }
                   const envCode = `${eid}:${code}`;
                   if (usedCodePerEnv.has(envCode)) {
                     return `Duplicate mission code "${code}" in environ "${eid}".`;
                   }
                   usedCodePerEnv.add(envCode);
-                  if (rec["isCamp"] !== true) {
-                    const memberIds = Array.isArray(rec["memberIds"])
-                      ? (rec["memberIds"] as readonly string[])
-                      : [];
-                    if (memberIds.length === 0) {
-                      return `Mission "${code}" requires at least one operative.`;
-                    }
-                    for (const opId of memberIds) {
-                      if (usedOps.has(opId)) {
-                        return `Operative "${opId}" cannot be assigned to multiple missions.`;
-                      }
-                      usedOps.add(opId);
-                      const found = findObservedOperative(view, opId);
-                      if (
-                        found === null ||
-                        found.op.role !== prompt.role ||
-                        found.environ.id !== eid ||
-                        found.op.lane !== "mission_stack" ||
-                        found.op.disabledThisPhase
-                      ) {
-                        return `Operative "${opId}" is not eligible for a mission in "${eid}".`;
-                      }
-                    }
-                  }
+                  const memberIds = Array.isArray(rec["memberIds"])
+                    ? (rec["memberIds"] as readonly string[])
+                    : [];
+                  const rawItems = rec["declaredItemIds"] ?? rec["declaredPossessionIds"];
+                  const err = validateSingleMissionAssignment(
+                    eid,
+                    code,
+                    rec["isCamp"] === true,
+                    memberIds,
+                    rec["targetOperativeId"],
+                    rawItems,
+                    usedOps,
+                  );
+                  if (err !== null) return err;
                 }
+                return null;
               }
-              return null;
+
+              // RC2-P2-7: Validate fallback single-environ missions.assign payload!
+              const eid = typeof draft["environId"] === "string" ? draft["environId"] : null;
+              if (eid === null) {
+                return Object.keys(draft).length === 0 ? "Select an environ or skip missions." : null;
+              }
+              const envFound = findObservedEnviron(view, eid);
+              if (envFound === null) return `Unknown environ "${eid}".`;
+              const code =
+                typeof draft["missionCode"] === "string" ? draft["missionCode"] : defaultCode;
+              const isCamp = draft["isCamp"] === true;
+              const memberIds = Array.isArray(draft["memberIds"])
+                ? (draft["memberIds"] as readonly string[])
+                : envFound.environ.operatives
+                    .filter(
+                      (o) =>
+                        o.role === prompt.role &&
+                        o.lane === "mission_stack" &&
+                        !o.disabledThisPhase,
+                    )
+                    .map((o) => o.id);
+              const rawItems = draft["declaredItemIds"] ?? draft["declaredPossessionIds"];
+              return validateSingleMissionAssignment(
+                eid,
+                code,
+                isCamp,
+                memberIds,
+                draft["targetOperativeId"],
+                rawItems,
+                usedOps,
+              );
             },
           );
         }

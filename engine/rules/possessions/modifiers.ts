@@ -16,7 +16,10 @@ function getOwnedDeclaredIds(
 ): PossessionId[] {
   const board = requireBoard(state);
   const valid: PossessionId[] = [];
+  const seen = new Set<PossessionId>();
   for (const id of declaredIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
     const pos = board.possessions[id];
     if (pos === undefined || pos.zone !== "owned" || pos.ownerOperativeId === null) continue;
     if (eligibleOwnerIds !== undefined && !eligibleOwnerIds.has(pos.ownerOperativeId)) continue;
@@ -146,13 +149,15 @@ export const operativeCombatPossessionModifier: ModifierProvider = {
             ) {
               continue;
             }
-            // R2-P2-1: Avoid double-counting if this item's modify_stat is already active on owner.activeModifiers
+            // R2-P2-1: Avoid double-counting `combat` if already active on owner.activeModifiers.
+            // RC2-P2-1: `wound_reduction` is read exclusively from this modifier evaluation (not getEffectiveOperativeStat),
+            // so always count static/declared `wound_reduction` (e.g. personal_shield).
             const alreadyAppliedOnOwner =
               owner !== undefined &&
               owner.activeModifiers.some((m) => m.sourceId === id && m.stat === eff.stat);
             if (eff.stat === "combat" && !alreadyAppliedOnOwner) {
               combatBonus += eff.delta;
-            } else if (eff.stat === "wound_reduction" && !alreadyAppliedOnOwner) {
+            } else if (eff.stat === "wound_reduction") {
               woundReductionBeforeFirefight += eff.delta;
             }
           } else if (eff.kind === "scale_stat" && eff.target === "hostile_residents_combat") {

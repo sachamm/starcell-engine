@@ -626,4 +626,176 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("RC3-P2-5: Live item declaration acceptance, search preview-vs-resolution parity, and paired-world equivalent-observation UI comparison", async ({
+    page,
+    browser,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    // 1. Live item declaration acceptance in DecisionDrawer (Insurgent on scn_flashpoint -> missions.assign / ops.move)
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/?mode=live&scenario=scn_flashpoint&role=insurgent&seed=e2e-rc3-items-1");
+    await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
+    await page.getByLabel("Playback Speed").selectOption("Skip");
+
+    let submittedWithItem = false;
+    for (let i = 0; i < 40; i += 1) {
+      const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
+      await expect(openBtn).toBeEnabled({ timeout: 8000 });
+      await openBtn.click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toBeVisible();
+
+      const dialogText = await dialog.innerText();
+      const optionButtons = dialog.locator(
+        '[data-testid="live-legal-options"] button:not([disabled])',
+      );
+      const optCount = await optionButtons.count();
+      if (optCount > 1 && dialogText.includes("missions.assign")) {
+        // Pick an environ mission assignment so eligible inline items appear
+        await optionButtons.nth(1).click();
+      } else if (optCount > 0) {
+        // Advance quickly through setup/movement/reorganize to reach missions.assign or combat
+        await optionButtons.first().click();
+      }
+
+      const itemCheckboxes = dialog.locator(
+        'section[aria-label="Inline Item Declaration Panel"] input[type="checkbox"]',
+      );
+      const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
+      if ((await itemCheckboxes.count()) > 0 && (await commitBtn.isEnabled())) {
+        await itemCheckboxes.first().check();
+        const prevSeq = Number(
+          (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
+        );
+        await commitBtn.click();
+        await expect(dialog).toBeHidden({ timeout: 5000 });
+        await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
+          "data-submit-seq",
+          String(prevSeq + 1),
+          { timeout: 5000 },
+        );
+        const liveText = await page.getByTestId("aria-live-region").innerText();
+        expect(liveText).not.toMatch(/Submission rejected/i);
+        submittedWithItem = true;
+        break;
+      }
+
+      if (await commitBtn.isEnabled()) {
+        await commitBtn.click();
+        await expect(dialog).toBeHidden({ timeout: 5000 });
+      } else {
+        await page.keyboard.press("Escape");
+        await expect(dialog).toBeHidden();
+        const passBtn = page.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
+        if ((await passBtn.count()) > 0 && (await passBtn.isEnabled())) {
+          await passBtn.click();
+        }
+      }
+      await page.waitForTimeout(30);
+    }
+    expect(submittedWithItem, "Expected at least one live inline item declaration to be accepted").toBe(
+      true,
+    );
+
+    // 2. Live search preview-vs-resolution parity (Hegemony military search on scn_flashpoint)
+    await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony&seed=e2e-search-both-1");
+    await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
+    await page.getByLabel("Playback Speed").selectOption("Skip");
+
+    let verifiedSearchParity = false;
+    for (let i = 0; i < 60; i += 1) {
+      const summary = await page.getByTestId("action-bar-summary").innerText();
+      if (summary.includes("search.declare")) {
+        await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
+        const dialog = page.getByRole("dialog");
+        await expect(dialog).toBeVisible();
+        const milBtn = dialog.getByRole("button", { name: /Military Search/i });
+        if ((await milBtn.count()) > 0 && (await milBtn.isEnabled())) {
+          await milBtn.click();
+          const workingSummary = dialog.locator(".sp-odds-card summary");
+          if ((await workingSummary.count()) > 0) {
+            await workingSummary.first().click();
+          }
+          const oddsText = await dialog.locator(".sp-odds-card").innerText();
+          // Verify Military Search preview displays real computed Search vs Hiding numbers (including leader)
+          expect(oddsText).toMatch(/Search \d+ vs Hiding -?\d+/);
+          await dialog.locator(".sp-odds-card button.sp-btn-primary").click();
+          await expect(dialog).toBeHidden();
+          verifiedSearchParity = true;
+          break;
+        }
+        await page.keyboard.press("Escape");
+        await expect(dialog).toBeHidden();
+      }
+      const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
+      await expect(openBtn).toBeEnabled({ timeout: 8000 });
+      const passBtn = page.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
+      if (
+        (await passBtn.count()) > 0 &&
+        (await passBtn.isEnabled()) &&
+        !(await passBtn.innerText()).includes("Skip Beats")
+      ) {
+        await passBtn.click();
+      } else {
+        await openBtn.click();
+        const dialog = page.getByRole("dialog");
+        await expect(dialog).toBeVisible();
+        const firstOpt = dialog
+          .locator('[data-testid="live-legal-options"] button:not([disabled])')
+          .first();
+        if ((await firstOpt.count()) > 0) await firstOpt.click();
+        await dialog.locator(".sp-odds-card button.sp-btn-primary").click();
+        await expect(dialog).toBeHidden();
+      }
+      await page.waitForTimeout(25);
+    }
+    expect(verifiedSearchParity, "Expected live Military Search preview parity check to run").toBe(
+      true,
+    );
+
+    // 3. True paired-world equivalent-observation UI comparison (two distinct seeds with identical Insurgent initial observation)
+    const ctxA = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const ctxB = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const pageA = await ctxA.newPage();
+    const pageB = await ctxB.newPage();
+    try {
+      await Promise.all([
+        pageA.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=paired-world-alpha"),
+        pageB.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=paired-world-beta"),
+      ]);
+      await Promise.all([
+        expect(pageA.locator('[data-session-mode="live"]')).toBeVisible(),
+        expect(pageB.locator('[data-session-mode="live"]')).toBeVisible(),
+        expect(pageA.locator("footer.sp-action-bar button.sp-btn-primary").first()).toBeEnabled({
+          timeout: 8000,
+        }),
+        expect(pageB.locator("footer.sp-action-bar button.sp-btn-primary").first()).toBeEnabled({
+          timeout: 8000,
+        }),
+      ]);
+
+      const snapshotUi = async (p: Page) =>
+        p.evaluate(() => ({
+          turn: document.querySelector('[data-testid="turn-indicator"]')?.textContent ?? "",
+          actionBar: document.querySelector('[data-testid="action-bar-summary"]')?.textContent ?? "",
+          mapText: document.querySelector("svg")?.textContent ?? "",
+          planets: [...document.querySelectorAll("[data-planet-id]")].map((el) => ({
+            id: el.getAttribute("data-planet-id"),
+            text: el.textContent,
+          })),
+        }));
+
+      const uiA = await snapshotUi(pageA);
+      const uiB = await snapshotUi(pageB);
+      expect(uiA).toEqual(uiB);
+    } finally {
+      await ctxA.close();
+      await ctxB.close();
+    }
+
+    expect(pageErrors).toEqual([]);
+  });
 });

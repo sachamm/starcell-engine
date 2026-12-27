@@ -13,6 +13,7 @@ import { projectDeckSummary } from "./deck.js";
 import {
   countVisibleEventsForRole,
   materializeBeatsForRole,
+  materializeSingleEventForRole,
   projectEventsForRole,
   recordLastKnownSnapshot,
   type EventProjectionOptions,
@@ -181,6 +182,7 @@ export {
   hasActiveRevealGrant,
   isUnitVisibleToViewer,
   materializeBeatsForRole,
+  materializeSingleEventForRole,
   projectDeckSummary,
   projectEnvironMilitary,
   projectEnvironMissionGroups,

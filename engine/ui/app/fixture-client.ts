@@ -619,8 +619,13 @@ function buildPromptForDecision(
     environId: "env_01",
   };
   if (kind === "item.respond") {
-    context["triggerId"] = "combat_round_gt_1";
-    context["triggerLabel"] = "Operative Combat Round 2 — Insurgent Operative Attacked";
+    const key = seq <= 1 ? "combat:round_gt_1" : "mission:hegemony_I";
+    context["triggerKey"] = key;
+    context["triggerId"] = key;
+    context["triggerLabel"] =
+      seq <= 1
+        ? "Operative Combat Round 2 — Insurgent Operative Attacked"
+        : "Hegemony Interrogation Mission Completion";
   }
   if (kind === "opcombat.engage") {
     context["source"] = "squad";
@@ -662,6 +667,9 @@ function nextDecisionInSequence(presetId: DemoPresetId, currentKind: DecisionKin
     }
     if (currentKind === "opcombat.engage") {
       return "opcombat.posture";
+    }
+    if (currentKind === "opcombat.posture") {
+      return "item.respond";
     }
     return null;
   }

@@ -733,11 +733,15 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
 
           nextState = placeWithheldRebellionUnits(nextState, services.context, activeRole);
           const b2 = requireBoard(nextState);
-          nextState = {
-            ...nextState,
-            phase: "movement",
-            board: { ...b2, activeTurnPhase: "movement" },
-          };
+          nextState = resetPhaseScopedState(
+            {
+              ...nextState,
+              phase: "movement",
+              board: { ...b2, activeTurnPhase: "movement" },
+            },
+            services.context,
+            activeRole,
+          );
           const prompted = makePrompt(nextState, activeRole, "ops.begin_movement", {
             role: activeRole,
             turn: nextState.turn,
@@ -887,7 +891,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 if (pilot !== undefined && pilot.transportId !== null) {
                   trId = pilot.transportId;
                   const tDef = findTransportDef(services.context.campaign, trId);
-                  const maxSeats = 1 + (tDef?.passengers ?? 2);
+                  // RC2-P2-5: Total party size (pilot + passengers) <= transportDef.passengers
+                  const maxSeats = tDef?.passengers ?? 2;
                   const others = inTransitOps.filter(
                     (o) =>
                       o.id !== pilot.id &&
@@ -1230,11 +1235,15 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
         // --- REACTION PHASE ---
         if (board.activeTurnPhase === "reaction") {
           const eligibleDestinations = computeEligibleReactionDestinations(state, activeRole);
-          const nextState: GameState = {
-            ...state,
-            phase: "military_combat",
-            board: { ...board, activeTurnPhase: "military_combat" },
-          };
+          const nextState: GameState = resetPhaseScopedState(
+            {
+              ...state,
+              phase: "military_combat",
+              board: { ...board, activeTurnPhase: "military_combat" },
+            },
+            services.context,
+            activeRole,
+          );
           const justFinishedReaction =
             input?.kind === "child_complete" && input.result.kind === "reaction";
           if (eligibleDestinations.length > 0 && !justFinishedReaction) {
@@ -1600,14 +1609,23 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           if (input?.kind === "action" && input.action.kind === "camp.sweep") {
             let nextState = state;
             const payload = input.action.payload;
+            let campRemoved = false;
             if (payload["pass"] !== true) {
               const sweepEnvId = payload["environId"] as EnvironId | undefined;
               const revealedUnitIds = (payload["revealedUnitIds"] as readonly UnitId[] | undefined) ?? [];
               if (sweepEnvId !== undefined && revealedUnitIds.length > 0) {
+                const hadCampBefore = requireBoard(nextState).environs[sweepEnvId]?.hasInsurgentCamp === true;
                 nextState = resolveCampSweep(nextState, sweepEnvId, revealedUnitIds, services.context).state;
+                const hasCampAfter = requireBoard(nextState).environs[sweepEnvId]?.hasInsurgentCamp === true;
+                campRemoved = hadCampBefore && !hasCampAfter;
               }
             }
-            const nextPrompt = promptCampSweepOrAssignOrFinish(nextState, true, true);
+            // RC2-P3: Allow sweeping additional camps across multiple Environs until Hegemony passes or no camps remain
+            const nextPrompt = promptCampSweepOrAssignOrFinish(
+              nextState,
+              true,
+              payload["pass"] === true || !campRemoved,
+            );
             if (nextPrompt !== null) return nextPrompt;
             state = finishMissionPhase(nextState);
             input = undefined;
@@ -1675,11 +1693,15 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   if (validMembers.length === 0) continue;
                 }
 
-                // Filter declaredPossessionIds to owned possessions of group members
+                // Filter declaredPossessionIds / declaredItemIds to unique owned possessions of group members
                 const memberSet = new Set(validMembers);
+                const rawAsgnItems =
+                  (asgn as { readonly declaredItemIds?: readonly PossessionId[] }).declaredItemIds ??
+                  asgn.declaredPossessionIds ??
+                  [];
                 const validDeclaredPoss = isCamp
                   ? []
-                  : (asgn.declaredPossessionIds ?? []).filter((pid: PossessionId) => {
+                  : [...new Set<PossessionId>(rawAsgnItems)].filter((pid: PossessionId) => {
                       const pos = board.possessions[pid];
                       return (
                         pos !== undefined &&
@@ -1764,42 +1786,80 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   requestedCode !== undefined && validMissionCodes.has(requestedCode)
                     ? requestedCode
                     : selectDefaultMissionCode(state, services.context, targetEnvId, activeRole);
-                const memberIds = isCamp ? [] : envOps.map((o) => o.id);
+                const requestedMembers = payload["memberIds"] as readonly OperativeId[] | undefined;
+                const memberIds: readonly OperativeId[] = isCamp
+                  ? []
+                  : Array.isArray(requestedMembers) && requestedMembers.length > 0
+                    ? [...new Set<OperativeId>(requestedMembers)].filter((id) => envOps.some((o) => o.id === id))
+                    : envOps.map((o) => o.id);
+                const memberSet = new Set(memberIds);
+                // RC2-P2-7 & RC3-P1-1: Harmonize declaredItemIds / declaredPossessionIds & filter to group members
+                const rawFallbackItems =
+                  (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ??
+                  (payload["declaredPossessionIds"] as readonly PossessionId[] | undefined) ??
+                  [];
                 const declaredPoss = isCamp
                   ? []
-                  : ((payload["declaredPossessionIds"] as readonly PossessionId[] | undefined) ?? []);
-                const targetOpId = (payload["targetOperativeId"] as OperativeId | null | undefined) ?? null;
+                  : [...new Set<PossessionId>(rawFallbackItems)].filter((pid) => {
+                      const pos = board.possessions[pid];
+                      return (
+                        pos !== undefined &&
+                        pos.zone === "owned" &&
+                        pos.ownerOperativeId !== null &&
+                        memberSet.has(pos.ownerOperativeId)
+                      );
+                    });
+                // RC2-P2-7: Validate Assassination targetOperativeId in fallback path (reject remote targets!)
+                let targetOpId = (payload["targetOperativeId"] as OperativeId | null | undefined) ?? null;
+                let targetValid = true;
+                if (code === "A") {
+                  const enemyRole = opponentOf(activeRole);
+                  const detectedEnemies = getOperativesInEnviron(board, targetEnvId, enemyRole).filter(
+                    (o) => o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected),
+                  );
+                  if (targetOpId !== null) {
+                    if (!detectedEnemies.some((e) => e.id === targetOpId)) {
+                      targetValid = false;
+                    }
+                  } else if (detectedEnemies.length > 0) {
+                    targetOpId = detectedEnemies[0]!.id;
+                  } else {
+                    targetValid = false;
+                  }
+                }
 
-                const profile = buildMissionProfile(
-                  state,
-                  {
-                    environId: targetEnvId,
-                    missionCode: code,
-                    role: activeRole,
-                    memberIds,
-                    isCamp,
-                    declaredItemIds: declaredPoss,
-                  },
-                  services.context,
-                );
-                if (profile.eligible) {
-                  const gid = `grp_${activeRole}_${nextEntitySeq}`;
-                  nextEntitySeq += 1;
-                  nextGroups[gid] = {
-                    id: gid,
-                    role: activeRole,
-                    environId: targetEnvId,
-                    missionCode: code,
-                    memberIds,
-                    targetOperativeId: targetOpId,
-                    isCamp,
-                    declaredPossessionIds: declaredPoss,
-                    accumulatedLetters: 0,
-                    banked: false,
-                    aborted: false,
-                    completed: false,
-                    searchedThisPhase: false,
-                  };
+                if (targetValid && (isCamp || memberIds.length > 0)) {
+                  const profile = buildMissionProfile(
+                    state,
+                    {
+                      environId: targetEnvId,
+                      missionCode: code,
+                      role: activeRole,
+                      memberIds,
+                      isCamp,
+                      declaredItemIds: declaredPoss,
+                    },
+                    services.context,
+                  );
+                  if (profile.eligible) {
+                    const gid = `grp_${activeRole}_${nextEntitySeq}`;
+                    nextEntitySeq += 1;
+                    nextGroups[gid] = {
+                      id: gid,
+                      role: activeRole,
+                      environId: targetEnvId,
+                      missionCode: code,
+                      memberIds,
+                      targetOperativeId: targetOpId,
+                      isCamp,
+                      declaredPossessionIds: declaredPoss,
+                      accumulatedLetters: 0,
+                      banked: false,
+                      aborted: false,
+                      completed: false,
+                      searchedThisPhase: false,
+                    };
+                  }
                 }
               }
             }
@@ -1876,6 +1936,11 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           }
 
           nextState = resetRoleEndOfTurnFlags(nextState, activeRole);
+          // RC2-P2-4: Expire phase-scoped modifiers at turn end too
+          nextState = expireModifiersForPhase(nextState, ["phase", "until_next_same_segment"], {
+            ruleContext: services.context,
+            actorRole: activeRole,
+          }).state;
           const b2 = requireBoard(nextState);
           if (activeRole === "insurgent") {
             state = {

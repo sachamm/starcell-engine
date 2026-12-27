@@ -1,20 +1,24 @@
 import type { UnitTemplateDef } from "../campaign.js";
 import { compareOrdinal } from "../canonical.js";
-import type { RuleTableMap, RulesetConfig } from "../config.js";
+import type { RulesetConfig } from "../config.js";
 import type { RevealGrant } from "../events.js";
 import type {
   ActualController,
-  PdbStatus,
-  PlanetControlState,
   Role,
   UnitId,
   UnitTemplateId,
 } from "../ids.js";
+import {
+  evaluatePlanetActualController,
+  type MilitaryPresenceCategory,
+} from "../planet-control.js";
 import type { PlanetState, StarSystemBoardState, UnitState } from "../state.js";
 import { projectEnvironMilitary } from "./military.js";
 import { projectEnvironMissionGroups } from "./missions.js";
 import { projectEnvironOperatives } from "./operatives.js";
 import type { ObservedEnviron, ObservedPlanet } from "./types.js";
+
+export { evaluatePlanetActualController, type MilitaryPresenceCategory };
 
 export interface BoardProjectionOptions {
   readonly ruleset?: RulesetConfig;
@@ -22,71 +26,6 @@ export interface BoardProjectionOptions {
   readonly keepMobileRevealed?: boolean;
   readonly possessionCountsVisible?: boolean;
   readonly revealGrants?: readonly RevealGrant[];
-}
-
-export type MilitaryPresenceCategory =
-  | "hegemony_only"
-  | "both"
-  | "insurgent_only"
-  | "zero";
-
-function classifyPresence(hasHegemony: boolean, hasInsurgent: boolean): MilitaryPresenceCategory {
-  if (hasHegemony && hasInsurgent) return "both";
-  if (hasHegemony) return "hegemony_only";
-  if (hasInsurgent) return "insurgent_only";
-  return "zero";
-}
-
-/**
- * Pure Planet Control Matrix evaluator respecting effective `RulesetConfig.tableOverrides["planetControl"]`
- * with zero circular dependencies on `engine/rules`.
- */
-export function evaluatePlanetActualController(
-  controlState: PlanetControlState,
-  pdbStatus: PdbStatus,
-  hasHegemony: boolean,
-  hasInsurgent: boolean,
-  config?: RulesetConfig,
-): ActualController {
-  const presence = classifyPresence(hasHegemony, hasInsurgent);
-  const tableOverrides: Partial<RuleTableMap> | undefined = config?.tableOverrides;
-  const overrides = tableOverrides?.["planetControl"];
-  const key = `${controlState}:${pdbStatus}:${presence}`;
-  if (overrides !== undefined && overrides[key] !== undefined) {
-    const raw = overrides[key];
-    if (raw === "hegemony" || raw === "insurgent" || raw === "neither") {
-      return raw;
-    }
-    if (raw !== null && typeof raw === "object") {
-      const candidate = (raw as Record<string, unknown>)["actualController"];
-      if (candidate === "hegemony" || candidate === "insurgent" || candidate === "neither") {
-        return candidate;
-      }
-    }
-  }
-
-  switch (controlState) {
-    case "hegemony_controlled":
-      if (pdbStatus === "down" && hasInsurgent && !hasHegemony) {
-        return "neither";
-      }
-      return "hegemony";
-
-    case "rebellion":
-      return "neither";
-
-    case "insurgent_controlled":
-      if (pdbStatus === "down" && hasHegemony && !hasInsurgent) {
-        return "neither";
-      }
-      return "insurgent";
-
-    case "rebellion_stopped":
-      if (hasHegemony && !hasInsurgent) {
-        return "hegemony";
-      }
-      return "neither";
-  }
 }
 
 /**

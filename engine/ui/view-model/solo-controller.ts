@@ -1,3 +1,4 @@
+import { canonicalStringify } from "../../core/canonical.js";
 import type {
   GameAction,
   ObservedState,
@@ -273,16 +274,28 @@ async function transactionalRestoreHostAndAi(
   try {
     await hostStorage.importSave(hostBlob);
     let effectiveContinuation = aiContinuation;
-    if (effectiveContinuation === undefined && agentContinuationBridge !== undefined) {
+    // RC3-P2-3: ALWAYS validate embedded continuation when bridge is present, and reject
+    // malformed or inconsistent outer + embedded combinations transactionally!
+    if (agentContinuationBridge !== undefined) {
       const parsedEmbedded = parseEmbeddedAgentContinuation(agentContinuationBridge.get());
       if (parsedEmbedded.kind === "invalid") {
         throw new Error("Invalid embedded AI continuation envelope.");
       }
       if (parsedEmbedded.kind === "valid") {
-        effectiveContinuation = parsedEmbedded.envelope;
+        if (effectiveContinuation !== undefined) {
+          if (canonicalStringify(effectiveContinuation) !== canonicalStringify(parsedEmbedded.envelope)) {
+            throw new Error("Outer and embedded AI continuation envelopes do not match.");
+          }
+        } else {
+          effectiveContinuation = parsedEmbedded.envelope;
+        }
       }
     }
     if (aiAgent !== undefined && effectiveContinuation !== undefined) {
+      const compatErr = validateAiContinuationCompatibility(aiAgent, effectiveContinuation);
+      if (compatErr !== null) {
+        throw new Error(compatErr);
+      }
       if (prevAiEnvelope === undefined) {
         throw new Error("Unable to capture AI rollback state before import.");
       }
@@ -414,7 +427,9 @@ export function createTrustedLocalPersistence(options: {
       try {
         const aiContinuation =
           aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent) : undefined;
-        if (agentContinuationBridge !== undefined) {
+        // RC3-P2-4: Only overwrite agentContinuationBridge when aiAgent is present;
+        // preserve existing bridge continuation when aiAgent is absent!
+        if (aiAgent !== undefined && agentContinuationBridge !== undefined) {
           agentContinuationBridge.set(
             aiContinuation !== undefined
               ? (aiContinuation as unknown as Readonly<Record<string, unknown>>)
@@ -510,7 +525,8 @@ export function createTrustedLocalPersistence(options: {
       try {
         const aiContinuation =
           aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent) : undefined;
-        if (agentContinuationBridge !== undefined) {
+        // RC3-P2-4: Preserve existing bridge continuation when aiAgent is absent!
+        if (aiAgent !== undefined && agentContinuationBridge !== undefined) {
           agentContinuationBridge.set(
             aiContinuation !== undefined
               ? (aiContinuation as unknown as Readonly<Record<string, unknown>>)
@@ -577,6 +593,8 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
   let disposed = false;
   let aiBusy = false;
   let consecutiveFailures = 0;
+  // RC3-P3-1: Carry consecutive stale-revision count across bursts so small maxStepsPerBurst cannot loop indefinitely.
+  let consecutiveStaleRevisions = 0;
   let pendingTimer: unknown = null;
   let currentStatus: SoloAiTurnStatus = { state: "idle", message: null, failures: 0 };
   const listeners = new Set<(status: SoloAiTurnStatus) => void>();
@@ -590,6 +608,7 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
 
   const resetRetryBudget = (): void => {
     consecutiveFailures = 0;
+    consecutiveStaleRevisions = 0;
     if (currentStatus.state !== "idle" || currentStatus.failures !== 0) {
       emitStatus({ state: "idle", message: null, failures: 0 });
     }
@@ -603,7 +622,6 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
     let shouldReschedule = false;
     let lastErrorReason: string | null = null;
     try {
-      let staleCount = 0;
       for (let step = 0; step < maxStepsPerBurst && !disposed; step += 1) {
         const aiView = await aiClient.getView();
         if (disposed || aiView.observed.phase === "game_over") {
@@ -627,14 +645,14 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
           action,
         });
         if (res.ok) {
-          staleCount = 0;
           resetRetryBudget();
           onActionCommitted?.({ promptId: prompt.promptId, action });
           continue;
         }
         if (res.code === "STALE_REVISION") {
-          staleCount += 1;
-          if (staleCount >= maxStaleRevisionsPerBurst) {
+          consecutiveStaleRevisions += 1;
+          if (consecutiveStaleRevisions >= maxStaleRevisionsPerBurst) {
+            consecutiveStaleRevisions = 0;
             consecutiveFailures += 1;
             lastErrorReason = "Opponent AI encountered repeated revision conflicts.";
             shouldReschedule = consecutiveFailures < maxConsecutiveFailures;
@@ -650,7 +668,6 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
             action: fallbackPass,
           });
           if (fallbackRes.ok) {
-            staleCount = 0;
             resetRetryBudget();
             onActionCommitted?.({ promptId: prompt.promptId, action: fallbackPass });
             continue;

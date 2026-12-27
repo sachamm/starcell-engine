@@ -161,11 +161,30 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
     const aboardIds: readonly OperativeId[] = frame.passengerIds.includes(pilotId)
       ? frame.passengerIds
       : [pilotId, ...frame.passengerIds];
+    const uniqueAboardIds = [...new Set(aboardIds)];
+    if (uniqueAboardIds.length !== aboardIds.length) {
+      return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+    }
+    // RC2-P2-5: Enforce transport passenger capacity (total party size <= transport.passengers)
+    if (uniqueAboardIds.length > transportDef.passengers) {
+      return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+    }
 
     // Enter -> place cohort in_transit and run departure (or intra-planet) check
     if (input.kind === "enter") {
+      // Re-check transport ownership and zone
+      if (transport.role !== frame.role || transport.movedThisSegment) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+      if (frame.originEnvironId === null) {
+        if (transport.zone !== "in_transit") {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+      } else if (transport.zone !== "on_map") {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
       // Re-check ownership, lane, and origin for all aboard operatives
-      for (const opId of aboardIds) {
+      for (const opId of uniqueAboardIds) {
         const op = board.operatives[opId];
         if (op === undefined || op.role !== frame.role || op.disabledThisPhase || op.movedThisSegment) {
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
@@ -178,7 +197,25 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
         }
       }
+      // RC2-P2-6: Validate declaredItemIds (no duplicates, owner must be aboard)
       const declaredItemIds = frame.declaredItemIds ?? [];
+      const seenItems = new Set<string>();
+      const aboardSet = new Set<string>(uniqueAboardIds);
+      for (const itemId of declaredItemIds) {
+        if (seenItems.has(itemId)) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        seenItems.add(itemId);
+        const pos = board.possessions[itemId];
+        if (
+          pos === undefined ||
+          pos.zone !== "owned" ||
+          pos.ownerOperativeId === null ||
+          !aboardSet.has(pos.ownerOperativeId)
+        ) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+      }
       const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
       for (const opId of aboardIds) {
         const op = nextOps[opId];
@@ -327,7 +364,12 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
   // --- MILITARY ESCORT MOVEMENT ---
   if (frame.mode === "military_escort") {
     if (input.kind === "enter") {
-      if (frame.escortUnitIds.length === 0) {
+      // RC2-P1-3: Require valid non-null originEnvironId so departure defense fire can never be skipped.
+      if (
+        frame.escortUnitIds.length === 0 ||
+        frame.originEnvironId === null ||
+        originEnv === undefined
+      ) {
         return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
       }
       const nextUnits: Record<UnitId, UnitState> = { ...board.units };
@@ -338,7 +380,7 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
           u.role !== frame.role ||
           u.status !== "on_map" ||
           u.movedThisSegment ||
-          (frame.originEnvironId !== null && u.environId !== frame.originEnvironId)
+          u.environId !== frame.originEnvironId
         ) {
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
         }
@@ -357,12 +399,14 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
       const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
       for (const opId of frame.passengerIds) {
         const op = nextOps[opId];
+        // RC2-P1-3: Reject prisoners/eliminated/reserve/in_transit passengers!
         if (
           op === undefined ||
           op.role !== frame.role ||
+          (op.lane !== "mission_stack" && op.lane !== "military_stack") ||
           op.disabledThisPhase ||
           op.movedThisSegment ||
-          (frame.originEnvironId !== null && op.environId !== frame.originEnvironId)
+          op.environId !== frame.originEnvironId
         ) {
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
         }
@@ -374,9 +418,20 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
         };
       }
       const nextTransports: Record<string, TransportState> = { ...board.transports };
-      if (frame.transportId !== null && nextTransports[frame.transportId] !== undefined) {
+      if (frame.transportId !== null) {
+        const tr = nextTransports[frame.transportId];
+        // RC2-P1-3: Validate transport ownership, zone, and origin (reject enemy transports)
+        if (
+          tr === undefined ||
+          tr.role !== frame.role ||
+          tr.zone !== "on_map" ||
+          tr.movedThisSegment ||
+          tr.environId !== frame.originEnvironId
+        ) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
         nextTransports[frame.transportId] = {
-          ...nextTransports[frame.transportId]!,
+          ...tr,
           zone: "in_transit",
           environId: null,
           movedThisSegment: true,

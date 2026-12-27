@@ -491,7 +491,38 @@ test("live-decision helpers format enumerated labels and find legal pass actions
 test("R3-P1-1: composed builder never auto-applies pass and supports Military & Operative Search with Back and Reset Draft", () => {
   const kernel = createIntentKernel();
   const catalog = createSyntheticPublicCatalog();
-  const baseObserved = DECISION_FIXTURES["search.declare"].observed;
+  const rawObserved = DECISION_FIXTURES["search.declare"].observed;
+  // Include an eligible friendly operative in env_01 so Operative Search has a valid searcher
+  const baseObserved = {
+    ...rawObserved,
+    planets: (rawObserved.planets ?? []).map((p) => ({
+      ...p,
+      environs: p.environs.map((e) =>
+        e.id === "env_01"
+          ? {
+              ...e,
+              operatives: [
+                ...e.operatives,
+                {
+                  id: "op_heg_01",
+                  role: "hegemony" as const,
+                  environId: "env_01",
+                  lane: "mission_stack" as const,
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+            }
+          : e,
+      ),
+    })),
+  };
   const prompt = baseObserved.visiblePrompts![0]!;
   const legal = kernel.legalFor(baseObserved, prompt, catalog);
   assert.equal(legal.mode, "composed");

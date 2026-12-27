@@ -1,4 +1,5 @@
 import type {
+  DecisionKind,
   GameAction,
   ObservedState,
   OpaqueSaveBlob,
@@ -418,11 +419,121 @@ export function attachDeclaredItemsToDraft(
   };
 }
 
+export function resolveItemRespondTriggerKey(prompt: VisiblePrompt): string {
+  const ctx = prompt.context;
+  if (typeof ctx["triggerKey"] === "string" && ctx["triggerKey"].length > 0) {
+    return ctx["triggerKey"];
+  }
+  if (typeof ctx["triggerId"] === "string" && ctx["triggerId"].length > 0) {
+    return ctx["triggerId"];
+  }
+  if (typeof ctx["trigger"] === "string" && ctx["trigger"].length > 0) {
+    return ctx["trigger"];
+  }
+  return "default_trigger";
+}
+
+/**
+ * RC3-P1-1: Returns ONLY possession IDs actually eligible for inline declaration on `prompt`
+ * given `observed`, `catalog`, and the current draft (preventing DecisionDrawer from offering
+ * ineligible items that would be rejected by IntentKernel).
+ */
+export function listEligibleDrawerItemIds(
+  observed: ObservedState,
+  catalog: PublicCatalog,
+  prompt: VisiblePrompt,
+  draft: Readonly<Record<string, unknown>>,
+): readonly string[] {
+  const triggerByKind: Readonly<Partial<Record<DecisionKind, readonly string[]>>> = {
+    "ops.move": ["on_detection_check", "passive"],
+    "combat.declare": ["on_military_combat", "passive"],
+    "combat.nameLeader": ["on_military_combat", "passive"],
+    "search.declare": ["on_search_attempt", "passive"],
+    "search.respond": ["on_search_attempt", "passive"],
+    "opcombat.engage": ["on_character_combat", "passive"],
+    "opcombat.posture": ["on_character_combat", "passive"],
+    "missions.assign": ["on_declare_mission", "passive"],
+  };
+  const allowedTriggers = triggerByKind[prompt.kind];
+  if (allowedTriggers === undefined) {
+    return [];
+  }
+
+  const ctx = prompt.context;
+  const scopedEnvId =
+    (typeof draft["originEnvironId"] === "string" ? draft["originEnvironId"] : null) ??
+    (typeof draft["environId"] === "string" ? draft["environId"] : null) ??
+    (typeof ctx["environId"] === "string" ? ctx["environId"] : null);
+
+  let participantIds: ReadonlySet<string> | null = null;
+  if (prompt.kind === "ops.move") {
+    const pax = Array.isArray(draft["passengerIds"])
+      ? (draft["passengerIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string")
+      : [];
+    const pilotId = typeof draft["pilotId"] === "string" ? draft["pilotId"] : null;
+    if (pax.length > 0 || pilotId !== null) {
+      participantIds = new Set([...pax, ...(pilotId !== null ? [pilotId] : [])]);
+    }
+  } else if (prompt.kind === "search.declare") {
+    const searchType = draft["searchType"];
+    if (searchType === "operative" && Array.isArray(draft["searcherIds"])) {
+      participantIds = new Set(
+        (draft["searcherIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
+      );
+    } else if (searchType === "military") {
+      const lid = typeof draft["leaderId"] === "string" ? draft["leaderId"] : null;
+      participantIds = lid !== null ? new Set([lid]) : new Set();
+    }
+  } else if (prompt.kind === "opcombat.engage" && Array.isArray(ctx["attackerIds"])) {
+    participantIds = new Set(
+      (ctx["attackerIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
+    );
+  } else if (prompt.kind === "opcombat.posture" && Array.isArray(ctx["defenderIds"])) {
+    participantIds = new Set(
+      (ctx["defenderIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
+    );
+  } else if (prompt.kind === "missions.assign" && Array.isArray(draft["memberIds"])) {
+    participantIds = new Set(
+      (draft["memberIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
+    );
+  }
+
+  const eligible = new Set<string>();
+  for (const planet of observed.planets ?? []) {
+    for (const env of planet.environs) {
+      if (scopedEnvId !== null && env.id !== scopedEnvId) {
+        continue;
+      }
+      for (const op of env.operatives) {
+        if (
+          op.role !== observed.viewerRole ||
+          op.disabledThisPhase ||
+          (op.lane !== "mission_stack" && op.lane !== "military_stack") ||
+          op.ownedPossessionIds === null
+        ) {
+          continue;
+        }
+        if (participantIds !== null && !participantIds.has(op.id)) {
+          continue;
+        }
+        for (const posId of op.ownedPossessionIds) {
+          const def = catalog.possessions.find((p) => p.id === posId);
+          if (def === undefined) continue;
+          if (def.modes.some((m) => allowedTriggers.includes(m.trigger))) {
+            eligible.add(posId);
+          }
+        }
+      }
+    }
+  }
+  return [...eligible];
+}
+
 export function attachDeclaredItemsToAction(
   action: GameAction,
   declaredItemIds: readonly string[],
   includeItems: boolean,
-  optOutTriggerId?: string | null,
+  optOutTriggerKey?: string | null,
 ): GameAction {
   const nextPayload: Record<string, unknown> = { ...action.payload };
   if (includeItems && declaredItemIds.length > 0) {
@@ -438,12 +549,14 @@ export function attachDeclaredItemsToAction(
   }
   if (
     action.kind === "item.respond" &&
-    optOutTriggerId !== undefined &&
-    optOutTriggerId !== null &&
+    optOutTriggerKey !== undefined &&
+    optOutTriggerKey !== null &&
     nextPayload["pass"] === true
   ) {
     nextPayload["optOut"] = true;
-    nextPayload["triggerId"] = optOutTriggerId;
+    nextPayload["optOutTriggerKey"] = optOutTriggerKey;
+    nextPayload["triggerKey"] = optOutTriggerKey;
+    nextPayload["triggerId"] = optOutTriggerKey;
   }
   return {
     kind: action.kind,
@@ -874,10 +987,23 @@ export function buildLiveOddsCard(
     const searcherIds = asStringArray(
       draft["searcherIds"] ?? payload?.["searcherIds"] ?? ctx["searcherIds"],
     );
+    const leaderId = asNonEmptyString(
+      draft["leaderId"] ?? payload?.["leaderId"] ?? ctx["leaderId"],
+    );
+    if (rawSearchType === "operative" && searcherIds.length === 0) {
+      return buildUnavailablePreviewCard(
+        "Search Odds",
+        "Preview unavailable: participating searchers are not yet disclosed.",
+        commitLabel,
+        enabled,
+        disabledReason,
+      );
+    }
     const preview = queries.previewSearchOdds(observed, catalog, {
       environId: draftEnvId,
       searchType: rawSearchType,
       searcherIds,
+      ...(leaderId !== null ? { leaderId } : {}),
       ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
     });
     return buildOddsCardFromSearch(preview, commitLabel, enabled, disabledReason);

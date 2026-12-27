@@ -1,11 +1,23 @@
 import { compareOrdinal } from "./canonical.js";
 import { ALL_DECISION_KINDS, type DecisionWindow } from "./decisions.js";
-import type { ResolutionFrame, ResolutionFrameKind } from "./frames.js";
+import { ALL_FRAME_KINDS, type ResolutionFrame, type ResolutionFrameKind } from "./frames.js";
 import type { CardId, EntityId, Role } from "./ids.js";
 import type { DeckZonesState, GameState } from "./state.js";
 
 const VALID_DECISION_KINDS: ReadonlySet<string> = new Set(ALL_DECISION_KINDS);
+const VALID_FRAME_KINDS: ReadonlySet<string> = new Set(ALL_FRAME_KINDS);
 const VALID_ROLES: ReadonlySet<string> = new Set(["insurgent", "hegemony"]);
+const REQUIRED_ALLOCATOR_KEYS = [
+  "nextPromptSeq",
+  "nextEventSeq",
+  "nextFrameSeq",
+  "nextGrantSeq",
+  "nextEntitySeq",
+] as const;
+
+function isBoundedWoundCount(value: unknown): boolean {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -160,6 +172,25 @@ function checkDecisionWindow(
         code: "PROMPT_INVALID_CONTEXT",
         message: "Active single decision prompt context must be a plain object.",
       });
+    } else {
+      if (
+        window.prompt.context["requiredWounds"] !== undefined &&
+        !isBoundedWoundCount(window.prompt.context["requiredWounds"])
+      ) {
+        violations.push({
+          code: "PROMPT_INVALID_BOUNDED_INT",
+          message: "Prompt requiredWounds must be a safe integer in [0, 100].",
+        });
+      }
+      if (
+        window.prompt.context["woundsToAllocate"] !== undefined &&
+        !isBoundedWoundCount(window.prompt.context["woundsToAllocate"])
+      ) {
+        violations.push({
+          code: "PROMPT_INVALID_BOUNDED_INT",
+          message: "Prompt woundsToAllocate must be a safe integer in [0, 100].",
+        });
+      }
     }
     return;
   }
@@ -214,6 +245,25 @@ function checkDecisionWindow(
         code: "PROMPT_INVALID_CONTEXT",
         message: "Simultaneous decision window prompt context must be a plain object.",
       });
+    } else {
+      if (
+        context["requiredWounds"] !== undefined &&
+        !isBoundedWoundCount(context["requiredWounds"])
+      ) {
+        violations.push({
+          code: "PROMPT_INVALID_BOUNDED_INT",
+          message: "Simultaneous prompt requiredWounds must be a safe integer in [0, 100].",
+        });
+      }
+      if (
+        context["woundsToAllocate"] !== undefined &&
+        !isBoundedWoundCount(context["woundsToAllocate"])
+      ) {
+        violations.push({
+          code: "PROMPT_INVALID_BOUNDED_INT",
+          message: "Simultaneous prompt woundsToAllocate must be a safe integer in [0, 100].",
+        });
+      }
     }
     if (typeof role === "string" && VALID_ROLES.has(role)) {
       if (seenRoles.has(role as Role)) {
@@ -318,11 +368,40 @@ export function checkStateInvariants(
     } else {
       let prevSeq = 0;
       for (const rawEvt of state.events) {
-        const seq = isPlainRecord(rawEvt) ? rawEvt["seq"] : undefined;
+        if (!isPlainRecord(rawEvt)) {
+          violations.push({
+            code: "EVENT_INVALID_SHAPE",
+            message: "Each GameState.events entry must be a plain object.",
+          });
+          break;
+        }
+        const seq = rawEvt["seq"];
         if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= prevSeq) {
           violations.push({
             code: "EVENT_SEQ_NOT_MONOTONIC",
             message: `Event sequence numbers must be strictly monotonically increasing positive safe integers (got ${String(seq)} after ${prevSeq}).`,
+          });
+          break;
+        }
+        if (
+          typeof rawEvt["id"] !== "string" ||
+          rawEvt["id"].length === 0 ||
+          typeof rawEvt["kind"] !== "string" ||
+          rawEvt["kind"].length === 0 ||
+          typeof rawEvt["phase"] !== "string" ||
+          rawEvt["phase"].length === 0 ||
+          typeof rawEvt["turn"] !== "number" ||
+          !Number.isSafeInteger(rawEvt["turn"]) ||
+          rawEvt["turn"] < 1 ||
+          (rawEvt["actorRole"] !== null &&
+            (typeof rawEvt["actorRole"] !== "string" || !VALID_ROLES.has(rawEvt["actorRole"]))) ||
+          (rawEvt["visibility"] !== "public" &&
+            (typeof rawEvt["visibility"] !== "string" || !VALID_ROLES.has(rawEvt["visibility"]))) ||
+          !isPlainRecord(rawEvt["payload"])
+        ) {
+          violations.push({
+            code: "EVENT_INVALID_SHAPE",
+            message: `Event at seq ${seq} has invalid metadata or non-object payload.`,
           });
           break;
         }
@@ -350,9 +429,29 @@ export function checkStateInvariants(
     }
   }
 
-  const frameStack = state.frameStack ?? [];
+  if (state.frameStack !== undefined && !Array.isArray(state.frameStack)) {
+    violations.push({
+      code: "FRAME_INVALID_STACK",
+      message: "GameState.frameStack must be an array when present.",
+    });
+  }
+  const frameStack = Array.isArray(state.frameStack) ? state.frameStack : [];
   const seenFrameIds = new Set<string>();
   for (const frame of frameStack) {
+    const rawFrame: unknown = frame;
+    if (!isPlainRecord(rawFrame)) {
+      violations.push({
+        code: "FRAME_INVALID_SHAPE",
+        message: "ResolutionFrame entry must be a plain object.",
+      });
+      continue;
+    }
+    if (typeof frame.kind !== "string" || !VALID_FRAME_KINDS.has(frame.kind)) {
+      violations.push({
+        code: "FRAME_UNKNOWN_KIND",
+        message: `ResolutionFrame has unknown kind "${String(frame.kind)}".`,
+      });
+    }
     if (typeof frame.frameId !== "string" || frame.frameId.length === 0) {
       violations.push({
         code: "FRAME_INVALID_ID",
@@ -366,6 +465,17 @@ export function checkStateInvariants(
       });
     } else {
       seenFrameIds.add(frame.frameId);
+    }
+    if (frame.kind === "operative_combat" && isPlainRecord(frame.pendingWoundAllocations)) {
+      for (const [k, v] of Object.entries(frame.pendingWoundAllocations)) {
+        if (!isBoundedWoundCount(v)) {
+          violations.push({
+            code: "FRAME_INVALID_BOUNDED_INT",
+            message: `OperativeCombatFrame.pendingWoundAllocations["${k}"] must be a safe integer in [0, 100].`,
+            entityIds: [frame.frameId],
+          });
+        }
+      }
     }
   }
 
@@ -393,6 +503,43 @@ export function checkStateInvariants(
     }
   } else if (state.activeDecisionWindow !== undefined && state.activeDecisionWindow !== null) {
     checkDecisionWindow(state.activeDecisionWindow, frameStack, violations);
+    if (state.pendingDecisions.length > 0) {
+      const windowPrompts =
+        state.activeDecisionWindow.mode === "single"
+          ? isPlainRecord(state.activeDecisionWindow.prompt)
+            ? [state.activeDecisionWindow.prompt]
+            : []
+          : Array.isArray(state.activeDecisionWindow.prompts)
+            ? state.activeDecisionWindow.prompts
+            : [];
+      if (state.pendingDecisions.length !== windowPrompts.length) {
+        violations.push({
+          code: "DECISION_WINDOW_PENDING_MISMATCH",
+          message: "pendingDecisions count does not match activeDecisionWindow prompts.",
+        });
+      } else {
+        for (const pd of state.pendingDecisions) {
+          const matched = windowPrompts.some(
+            (p) =>
+              isPlainRecord(p) &&
+              p["role"] === pd.role &&
+              p["kind"] === pd.kind &&
+              p["promptId"] === pd.promptId,
+          );
+          if (!matched) {
+            violations.push({
+              code: "DECISION_WINDOW_PENDING_MISMATCH",
+              message: `pendingDecision (${pd.role}:${pd.kind}:${pd.promptId}) does not match activeDecisionWindow.`,
+            });
+          }
+        }
+      }
+    }
+  } else if (state.board !== undefined && state.pendingDecisions.length > 0) {
+    violations.push({
+      code: "PHASE1_MISSING_DECISION_WINDOW",
+      message: "Phase 1 state has pendingDecisions without an activeDecisionWindow.",
+    });
   }
 
   if (state.actionDeck !== undefined) {
@@ -433,14 +580,84 @@ export function checkStateInvariants(
       return { ok: false, violations };
     }
 
-    // Allocators check
-    for (const [key, val] of Object.entries(board.allocators)) {
-      if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+    // Allocators check (all 5 required sequence allocators must exist and be non-negative safe integers)
+    for (const key of REQUIRED_ALLOCATOR_KEYS) {
+      const val = (board.allocators as unknown as Record<string, unknown>)[key];
+      if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 0) {
         violations.push({
           code: "INVALID_ALLOCATOR",
-          message: `Sequence allocator "${key}" must be a non-negative integer.`,
+          message: `Required sequence allocator "${key}" must be a non-negative safe integer.`,
         });
       }
+    }
+    for (const [key, val] of Object.entries(board.allocators)) {
+      if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 0) {
+        violations.push({
+          code: "INVALID_ALLOCATOR",
+          message: `Sequence allocator "${key}" must be a non-negative safe integer.`,
+        });
+      }
+    }
+
+    // Reinforcement queue & auxiliary Phase 1 board collections check
+    if (!Array.isArray(board.queuedReinforcements)) {
+      violations.push({
+        code: "INVALID_REINFORCEMENT_QUEUE",
+        message: "board.queuedReinforcements must be an array.",
+      });
+    } else {
+      for (const qr of board.queuedReinforcements) {
+        if (
+          !isPlainRecord(qr) ||
+          typeof qr["id"] !== "string" ||
+          qr["id"].length === 0 ||
+          typeof qr["role"] !== "string" ||
+          !VALID_ROLES.has(qr["role"]) ||
+          typeof qr["unitTemplateId"] !== "string" ||
+          qr["unitTemplateId"].length === 0 ||
+          typeof qr["count"] !== "number" ||
+          !Number.isSafeInteger(qr["count"]) ||
+          qr["count"] < 1 ||
+          (qr["source"] !== "turn" && qr["source"] !== "rebellion")
+        ) {
+          violations.push({
+            code: "INVALID_REINFORCEMENT_QUEUE",
+            message: "board.queuedReinforcements contains a malformed entry.",
+          });
+          break;
+        }
+      }
+    }
+
+    if (!Array.isArray(board.oncePerGameCreaturesUsed)) {
+      violations.push({
+        code: "BOARD_MALFORMED",
+        message: "board.oncePerGameCreaturesUsed must be an array.",
+      });
+    }
+    if (
+      !isPlainRecord(board.itemRespondOptOutsByRole) ||
+      !Array.isArray(board.itemRespondOptOutsByRole["insurgent"]) ||
+      !Array.isArray(board.itemRespondOptOutsByRole["hegemony"])
+    ) {
+      violations.push({
+        code: "BOARD_MALFORMED",
+        message: "board.itemRespondOptOutsByRole must map both roles to string arrays.",
+      });
+    }
+    if (
+      !isPlainRecord(board.startingOperativeCountByRole) ||
+      typeof board.startingOperativeCountByRole["insurgent"] !== "number" ||
+      !Number.isSafeInteger(board.startingOperativeCountByRole["insurgent"]) ||
+      board.startingOperativeCountByRole["insurgent"] < 0 ||
+      typeof board.startingOperativeCountByRole["hegemony"] !== "number" ||
+      !Number.isSafeInteger(board.startingOperativeCountByRole["hegemony"]) ||
+      board.startingOperativeCountByRole["hegemony"] < 0
+    ) {
+      violations.push({
+        code: "BOARD_MALFORMED",
+        message: "board.startingOperativeCountByRole must map both roles to non-negative safe integers.",
+      });
     }
 
     // Planets & Environs referential integrity

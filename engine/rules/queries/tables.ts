@@ -1,4 +1,5 @@
 import type { BonusDrawFormula, StatKey } from "../../core/campaign.js";
+import type { RulesetConfig } from "../../core/config.js";
 import type {
   ActualController,
   CombatMode,
@@ -8,6 +9,7 @@ import type {
   PlanetControlState,
   Role,
 } from "../../core/ids.js";
+import { evaluatePlanetActualController } from "../../core/planet-control.js";
 import type { Fraction } from "./types.js";
 
 // --- Fraction Helpers ---
@@ -93,42 +95,22 @@ export function shiftLoyaltyValue(
 }
 
 /**
- * Official 32-state Planet Control Matrix (SS-TBL-CTL).
+ * Official 32-state Planet Control Matrix (SS-TBL-CTL), delegating to the single shared evaluator.
  */
 export function computeActualController(
   controlState: PlanetControlState,
   pdbStatus: PdbStatus,
   hegemonyMilCount: number,
   insurgentMilCount: number,
+  config?: RulesetConfig,
 ): ActualController {
-  const hasHeg = hegemonyMilCount > 0;
-  const hasIns = insurgentMilCount > 0;
-
-  switch (controlState) {
-    case "hegemony_controlled":
-      if (pdbStatus === "up") {
-        return "hegemony";
-      }
-      if (!hasHeg && hasIns) {
-        return "neither";
-      }
-      return "hegemony";
-    case "rebellion":
-      return "neither";
-    case "insurgent_controlled":
-      if (pdbStatus === "up") {
-        return "insurgent";
-      }
-      if (hasHeg && !hasIns) {
-        return "neither";
-      }
-      return "insurgent";
-    case "rebellion_stopped":
-      if (hasHeg && !hasIns) {
-        return "hegemony";
-      }
-      return "neither";
-  }
+  return evaluatePlanetActualController(
+    controlState,
+    pdbStatus,
+    hegemonyMilCount > 0,
+    insurgentMilCount > 0,
+    config,
+  );
 }
 
 // --- BonusDrawFormula Evaluator (Appendix A.1) ---

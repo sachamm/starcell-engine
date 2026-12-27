@@ -64,6 +64,24 @@ test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bo
     await expect(
       engageDialog.getByText("Table 3 → shield −1 = 2 → firefight ×2 = 4").first(),
     ).toBeVisible();
+
+    // RC3-P2-5: Independent multi-trigger suppression test:
+    // Advance through opcombat.engage -> opcombat.posture -> second item.respond with distinct triggerKey ("mission:hegemony_I").
+    // Suppressing triggerKey A ("combat:round_gt_1") MUST NOT auto-pass or suppress triggerKey B!
+    await engageDialog.locator(".sp-odds-card button.sp-btn-primary").click();
+    await expect(engageDialog).toBeHidden();
+    await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
+    const postureDialog = page.getByRole("dialog");
+    await expect(postureDialog).toBeVisible();
+    await postureDialog.locator(".sp-odds-card button.sp-btn-primary").click();
+    await expect(postureDialog).toBeHidden();
+
+    const secondItemBtn = page.getByRole("button", { name: /Open Item Response Window/i });
+    await expect(secondItemBtn).toBeVisible();
+    await secondItemBtn.click();
+    const secondItemDialog = page.getByRole("dialog", { name: "Item Response Window" });
+    await expect(secondItemDialog).toBeVisible();
+    await expect(secondItemDialog.getByLabel("Don't ask again this turn")).not.toBeChecked();
   });
 
   test("U4: Start Rebellion conditional copy branches, popular_surge yield, RUL-13 log, and bonus reorder warning", async ({

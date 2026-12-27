@@ -53,6 +53,11 @@ const ARRAY_UNIT_ID_KEYS = new Set([
   "withheldUnitIds",
   "removedUnitIds",
   "cohortIds",
+  "survivingUnitIds",
+  "participatingUnitIds",
+  "defenderUnitIds",
+  "attackerUnitIds",
+  "selectedUnitIds",
 ]);
 
 const UNIT_TEMPLATE_KEYS = new Set([
@@ -84,8 +89,12 @@ function isConcealedSensitiveEnemyEvent(event: DomainEvent, viewerRole: Role): b
 function buildConcealedUnitSets(
   viewerRole: Role,
   options?: EventProjectionOptions,
-): ReadonlySet<EntityId> {
+): {
+  readonly concealedUnitIds: ReadonlySet<EntityId>;
+  readonly concealedTemplateIds: ReadonlySet<string>;
+} {
   const concealedUnitIds = new Set<EntityId>();
+  const concealedTemplateIds = new Set<string>();
 
   if (options?.concealedEnemyUnitIds !== undefined) {
     for (const id of options.concealedEnemyUnitIds) {
@@ -102,9 +111,27 @@ function buildConcealedUnitSets(
     for (const id of fromBoard) {
       concealedUnitIds.add(id);
     }
+    for (const id of concealedUnitIds) {
+      const unit = options.board.units[id];
+      if (unit !== undefined && unit.templateId.length > 0) {
+        concealedTemplateIds.add(unit.templateId);
+      }
+    }
   }
 
-  return concealedUnitIds;
+  return { concealedUnitIds, concealedTemplateIds };
+}
+
+function containsAnyToken(text: string, tokens: ReadonlySet<string>): boolean {
+  if (tokens.size === 0 || text.length === 0) {
+    return false;
+  }
+  for (const token of tokens) {
+    if (token.length > 0 && text.includes(token)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function redactStringSecrets(
@@ -133,20 +160,30 @@ function collectSummaryConcealedTemplates(
   event: DomainEvent,
   viewerRole: Role,
   concealedUnitIds: ReadonlySet<EntityId>,
+  concealedTemplateIds: ReadonlySet<string>,
   board?: StarSystemBoardState,
 ): ReadonlySet<string> {
   const out = new Set<string>();
-  if (board === undefined || concealedUnitIds.size === 0) {
+  if (concealedUnitIds.size === 0 && concealedTemplateIds.size === 0) {
     return out;
   }
   const sensitiveEnemyEvent = isConcealedSensitiveEnemyEvent(event, viewerRole);
-  for (const unitId of concealedUnitIds) {
-    const unit = board.units[unitId];
-    if (unit === undefined) continue;
-    // Redact template in free-text summary ONLY if this unitId is embedded in the summary
-    // or the event itself is a concealed-sensitive enemy movement/reinforcement/reaction event.
-    if (sensitiveEnemyEvent || text.includes(unitId)) {
-      out.add(unit.templateId);
+  const isUnrevealedEnemyEvent =
+    event.actorRole !== null &&
+    event.actorRole !== viewerRole &&
+    event.payload["revealed"] !== true;
+  if (sensitiveEnemyEvent || isUnrevealedEnemyEvent || containsAnyToken(text, concealedUnitIds)) {
+    for (const tplId of concealedTemplateIds) {
+      out.add(tplId);
+    }
+  }
+  if (board !== undefined) {
+    for (const unitId of concealedUnitIds) {
+      const unit = board.units[unitId];
+      if (unit === undefined) continue;
+      if (sensitiveEnemyEvent || isUnrevealedEnemyEvent || text.includes(unitId)) {
+        out.add(unit.templateId);
+      }
     }
   }
   return out;
@@ -164,7 +201,9 @@ function isInternalKey(key: string): boolean {
 function sanitizeValueRecursive(
   value: unknown,
   concealedUnitIds: ReadonlySet<EntityId>,
+  concealedTemplateIds: ReadonlySet<string>,
   stripEnemyUnitFields: boolean,
+  redactTemplates: boolean,
   depth: number,
 ): unknown {
   if (depth > 8) {
@@ -177,7 +216,13 @@ function sanitizeValueRecursive(
     if (concealedUnitIds.has(value)) {
       return undefined;
     }
-    return redactStringSecrets(value, concealedUnitIds);
+    const shouldRedactTpls =
+      redactTemplates || stripEnemyUnitFields || containsAnyToken(value, concealedUnitIds);
+    return redactStringSecrets(
+      value,
+      concealedUnitIds,
+      shouldRedactTpls ? concealedTemplateIds : undefined,
+    );
   }
   if (Array.isArray(value)) {
     const out: unknown[] = [];
@@ -188,7 +233,9 @@ function sanitizeValueRecursive(
       const sanitized = sanitizeValueRecursive(
         item,
         concealedUnitIds,
+        concealedTemplateIds,
         stripEnemyUnitFields,
+        redactTemplates,
         depth + 1,
       );
       if (sanitized !== undefined) {
@@ -203,27 +250,42 @@ function sanitizeValueRecursive(
     let hadConcealedUnitRef = stripEnemyUnitFields;
 
     // First pass: check if THIS object specifically references a concealed enemy unit
-    for (const key of SINGLE_UNIT_ID_KEYS) {
-      const v = rec[key];
-      if (typeof v === "string" && concealedUnitIds.has(v)) {
+    for (const [k, v] of Object.entries(rec)) {
+      if (concealedUnitIds.has(k) || containsAnyToken(k, concealedUnitIds)) {
         hadConcealedUnitRef = true;
       }
-    }
-    for (const key of ARRAY_UNIT_ID_KEYS) {
-      const v = rec[key];
-      if (Array.isArray(v) && v.some((x) => typeof x === "string" && concealedUnitIds.has(x))) {
+      if (typeof v === "string" && (concealedUnitIds.has(v) || containsAnyToken(v, concealedUnitIds))) {
+        hadConcealedUnitRef = true;
+      }
+      if (
+        Array.isArray(v) &&
+        v.some(
+          (x) =>
+            typeof x === "string" &&
+            (concealedUnitIds.has(x) || containsAnyToken(x, concealedUnitIds)),
+        )
+      ) {
         hadConcealedUnitRef = true;
       }
     }
 
+    const childRedactTemplates = redactTemplates || hadConcealedUnitRef;
+
     for (const [key, child] of Object.entries(rec)) {
-      if (isInternalKey(key) || concealedUnitIds.has(key) || child === undefined) {
+      if (
+        isInternalKey(key) ||
+        concealedUnitIds.has(key) ||
+        containsAnyToken(key, concealedUnitIds) ||
+        (childRedactTemplates && containsAnyToken(key, concealedTemplateIds)) ||
+        child === undefined
+      ) {
         continue;
       }
       if (SINGLE_UNIT_ID_KEYS.has(key)) {
         if (
           stripEnemyUnitFields ||
-          (typeof child === "string" && concealedUnitIds.has(child))
+          (typeof child === "string" &&
+            (concealedUnitIds.has(child) || containsAnyToken(child, concealedUnitIds)))
         ) {
           continue;
         }
@@ -240,7 +302,10 @@ function sanitizeValueRecursive(
         }
         // Only retain valid, non-concealed string IDs (reject malformed/nested object entries in ID arrays).
         const visibleIds = child.filter(
-          (id): id is string => typeof id === "string" && !concealedUnitIds.has(id),
+          (id): id is string =>
+            typeof id === "string" &&
+            !concealedUnitIds.has(id) &&
+            !containsAnyToken(id, concealedUnitIds),
         );
         if (!stripEnemyUnitFields || visibleIds.length > 0) {
           clean[key] = visibleIds;
@@ -251,7 +316,9 @@ function sanitizeValueRecursive(
       const sanitized = sanitizeValueRecursive(
         child,
         concealedUnitIds,
+        concealedTemplateIds,
         stripEnemyUnitFields,
+        childRedactTemplates,
         depth + 1,
       );
       if (sanitized !== undefined) {
@@ -281,12 +348,15 @@ function sanitizeEventData(
   event: DomainEvent,
   viewerRole: Role,
   concealedUnitIds: ReadonlySet<EntityId>,
+  concealedTemplateIds: ReadonlySet<string>,
 ): Readonly<Record<string, unknown>> {
   const source = selectRolePayloadSource(event, viewerRole);
   const stripEnemyUnitFields = isConcealedSensitiveEnemyEvent(event, viewerRole);
   const sanitized = sanitizeValueRecursive(
     source,
     concealedUnitIds,
+    concealedTemplateIds,
+    stripEnemyUnitFields,
     stripEnemyUnitFields,
     0,
   );
@@ -300,6 +370,7 @@ function extractSummary(
   event: DomainEvent,
   viewerRole: Role,
   concealedUnitIds: ReadonlySet<EntityId>,
+  concealedTemplateIds: ReadonlySet<string>,
   board?: StarSystemBoardState,
 ): string {
   const roleSummaries = event.payload["roleSummaries"];
@@ -311,6 +382,7 @@ function extractSummary(
         event,
         viewerRole,
         concealedUnitIds,
+        concealedTemplateIds,
         board,
       );
       return redactStringSecrets(specific, concealedUnitIds, tplSet);
@@ -320,7 +392,15 @@ function extractSummary(
   if (event.actorRole === viewerRole) {
     const actorSummary = event.payload["actorSummary"];
     if (typeof actorSummary === "string" && actorSummary.length > 0) {
-      return actorSummary;
+      const tplSet = collectSummaryConcealedTemplates(
+        actorSummary,
+        event,
+        viewerRole,
+        concealedUnitIds,
+        concealedTemplateIds,
+        board,
+      );
+      return redactStringSecrets(actorSummary, concealedUnitIds, tplSet);
     }
   } else {
     const publicSummary = event.payload["publicSummary"];
@@ -330,6 +410,7 @@ function extractSummary(
         event,
         viewerRole,
         concealedUnitIds,
+        concealedTemplateIds,
         board,
       );
       return redactStringSecrets(publicSummary, concealedUnitIds, tplSet);
@@ -343,6 +424,7 @@ function extractSummary(
       event,
       viewerRole,
       concealedUnitIds,
+      concealedTemplateIds,
       board,
     );
     return redactStringSecrets(raw, concealedUnitIds, tplSet);
@@ -359,6 +441,7 @@ function extractPatches(
   event: DomainEvent,
   viewerRole: Role,
   concealedUnitIds: ReadonlySet<EntityId>,
+  concealedTemplateIds: ReadonlySet<string>,
 ): readonly BoardPatch[] {
   let raw: unknown = event.payload["patches"];
   const rolePatches = event.payload["rolePatches"];
@@ -372,6 +455,11 @@ function extractPatches(
     return [];
   }
   const stripEnemyUnitFields = isConcealedSensitiveEnemyEvent(event, viewerRole);
+  const redactTemplates =
+    stripEnemyUnitFields ||
+    (event.actorRole !== null &&
+      event.actorRole !== viewerRole &&
+      event.payload["revealed"] !== true);
   const out: BoardPatch[] = [];
   for (const item of raw) {
     if (item !== null && typeof item === "object") {
@@ -388,12 +476,14 @@ function extractPatches(
         !Array.isArray(detail)
       ) {
         const filteredEntityIds = (entityIds as EntityId[]).filter(
-          (id) => !concealedUnitIds.has(id),
+          (id) => !concealedUnitIds.has(id) && !containsAnyToken(id, concealedUnitIds),
         );
         const sanitizedDetail = sanitizeValueRecursive(
           detail,
           concealedUnitIds,
+          concealedTemplateIds,
           stripEnemyUnitFields,
+          redactTemplates,
           0,
         );
         out.push({
@@ -413,6 +503,55 @@ function extractPatches(
 }
 
 /**
+ * Materializes a single viewer-local `EventLogEntry` + `PresentationBeat` at event occurrence.
+ */
+export function materializeSingleEventForRole(
+  event: DomainEvent,
+  viewerRole: Role,
+  localSeq: number,
+  globalToLocalSeq: ReadonlyMap<number, number>,
+  options?: EventProjectionOptions,
+): { readonly entry: EventLogEntry; readonly beat: PresentationBeat } {
+  const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(viewerRole, options);
+  const parentGlobal = event.payload["causalParentGlobalSeq"];
+  const causalParentSeq =
+    typeof parentGlobal === "number" ? (globalToLocalSeq.get(parentGlobal) ?? null) : null;
+  const summary = extractSummary(
+    event,
+    viewerRole,
+    concealedUnitIds,
+    concealedTemplateIds,
+    options?.board,
+  );
+  const data = sanitizeEventData(event, viewerRole, concealedUnitIds, concealedTemplateIds);
+  const patches = extractPatches(event, viewerRole, concealedUnitIds, concealedTemplateIds);
+
+  return {
+    entry: {
+      seq: localSeq,
+      turn: event.turn,
+      phase: event.phase,
+      kind: event.kind,
+      actorRole: event.actorRole,
+      causalParentSeq,
+      summary,
+      data,
+    },
+    beat: {
+      beatId: `beat_${localSeq}`,
+      seq: localSeq,
+      kind: event.kind,
+      actorRole: event.actorRole,
+      causalParentSeq,
+      procedureRoot: extractProcedureRoot(event),
+      summary,
+      detail: deepCloneJson(data),
+      patches,
+    },
+  };
+}
+
+/**
  * Materializes viewer-local `EventLogEntry[]` from authoritative `DomainEvent[]`.
  */
 export function projectEventsForRole(
@@ -425,7 +564,7 @@ export function projectEventsForRole(
     return [];
   }
 
-  const concealedUnitIds = buildConcealedUnitSets(viewerRole, options);
+  const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(viewerRole, options);
   const globalToLocalSeq = new Map<number, number>();
   const entries: EventLogEntry[] = [];
   let localSeq = 0;
@@ -449,8 +588,14 @@ export function projectEventsForRole(
         kind: event.kind,
         actorRole: event.actorRole,
         causalParentSeq,
-        summary: extractSummary(event, viewerRole, concealedUnitIds, options?.board),
-        data: sanitizeEventData(event, viewerRole, concealedUnitIds),
+        summary: extractSummary(
+          event,
+          viewerRole,
+          concealedUnitIds,
+          concealedTemplateIds,
+          options?.board,
+        ),
+        data: sanitizeEventData(event, viewerRole, concealedUnitIds, concealedTemplateIds),
       });
     }
   }
@@ -490,7 +635,7 @@ export function materializeBeatsForRole(
     return [];
   }
 
-  const concealedUnitIds = buildConcealedUnitSets(viewerRole, options);
+  const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(viewerRole, options);
   const globalToLocalSeq = new Map<number, number>();
   const beats: PresentationBeat[] = [];
   let localSeq = 0;
@@ -517,9 +662,15 @@ export function materializeBeatsForRole(
       actorRole: event.actorRole,
       causalParentSeq,
       procedureRoot: extractProcedureRoot(event),
-      summary: extractSummary(event, viewerRole, concealedUnitIds, options?.board),
-      detail: sanitizeEventData(event, viewerRole, concealedUnitIds),
-      patches: extractPatches(event, viewerRole, concealedUnitIds),
+      summary: extractSummary(
+        event,
+        viewerRole,
+        concealedUnitIds,
+        concealedTemplateIds,
+        options?.board,
+      ),
+      detail: sanitizeEventData(event, viewerRole, concealedUnitIds, concealedTemplateIds),
+      patches: extractPatches(event, viewerRole, concealedUnitIds, concealedTemplateIds),
     });
   }
 

@@ -425,6 +425,7 @@ export function createRulesQuerySet(
       let hasConcealedMilitary = false;
       let searchValue = 0;
 
+      let leaderBonus = 0;
       if (params.searchType === "military") {
         for (const entry of environ.military) {
           if (entry.role !== searchingRole) continue;
@@ -435,7 +436,31 @@ export function createRulesQuerySet(
             searchValue += entry.count; // lower bound 1 per concealed unit
           }
         }
+        // RC3-P2-1: Include military search leader's leadership rating to match search.ts resolution
+        if (params.leaderId !== undefined && params.leaderId !== null) {
+          const leaderOp = environ.operatives.find(
+            (o) =>
+              o.id === params.leaderId &&
+              o.role === searchingRole &&
+              (o.lane === "mission_stack" || o.lane === "military_stack") &&
+              !o.disabledThisPhase,
+          );
+          const leaderChar = findChar(catalog, params.leaderId);
+          if (leaderOp !== undefined && leaderChar !== undefined && leaderChar.leadership >= 1) {
+            leaderBonus = leaderChar.leadership;
+            searchValue += leaderBonus;
+            terms.push({
+              label: `Leader: ${leaderChar.name}`,
+              delta: `+${leaderBonus}`,
+              sourceId: leaderChar.id,
+            });
+          }
+        }
       } else {
+        // RC3-P2-1: Never return fabricated 0% exact odds when operative searcher inputs are missing
+        if (params.searcherIds.length === 0) {
+          return { kind: "unknown", reason: "not_applicable" };
+        }
         for (const id of params.searcherIds) {
           const c = findChar(catalog, id);
           if (c !== undefined) searchValue += c.intelligence;
@@ -499,8 +524,8 @@ export function createRulesQuerySet(
       };
 
       if (hasConcealedMilitary) {
-        // Compute upper bound assuming max 3 combat per concealed unit
-        let maxSearchVal = 0;
+        // Compute upper bound assuming max 3 combat per concealed unit (+ military leader bonus)
+        let maxSearchVal = leaderBonus;
         for (const entry of environ.military) {
           if (entry.role !== searchingRole) continue;
           maxSearchVal += entry.kind === "revealed_unit" ? entry.environCombat : entry.count * 3;

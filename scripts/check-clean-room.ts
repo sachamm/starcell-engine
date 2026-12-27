@@ -361,10 +361,16 @@ const BINARY_MEDIA_EXTENSIONS = new Set([
   ".vmod",
 ]);
 
-const IGNORED_SCAN_DIRS = new Set(["node_modules", "dist", ".git"]);
+const IGNORED_SCAN_DIRS = new Set([
+  "node_modules",
+  "dist",
+  ".git",
+  "test-results",
+  "playwright-report",
+]);
 
 function collectFilesInDir(rootDir: string, dirRel: string, out: string[]): void {
-  const absDir = path.resolve(rootDir, dirRel);
+  const absDir = dirRel === "." ? path.resolve(rootDir) : path.resolve(rootDir, dirRel);
   if (!existsSync(absDir)) {
     return;
   }
@@ -376,7 +382,7 @@ function collectFilesInDir(rootDir: string, dirRel: string, out: string[]): void
     if (IGNORED_SCAN_DIRS.has(entry)) {
       continue;
     }
-    const childRel = `${dirRel}/${entry}`;
+    const childRel = dirRel === "." ? entry : `${dirRel}/${entry}`;
     const childAbs = path.resolve(rootDir, childRel);
     const childStat = lstatSync(childAbs);
     if (childStat.isSymbolicLink()) {
@@ -428,24 +434,25 @@ export function runCleanRoomCheck(rootDir: string): { readonly scannedCount: num
     findings.push(...scanContentForCleanRoomViolations(rel, content, denylist));
   }
 
-  // Also scan untracked binary/media assets under assets/ and examples/ (R1-P3-15).
-  const assetScanFiles: string[] = [];
-  collectFilesInDir(rootDir, "assets", assetScanFiles);
-  collectFilesInDir(rootDir, "examples", assetScanFiles);
-  for (const rel of assetScanFiles) {
+  // Also scan untracked binary/media assets across the entire repo (excluding ignored build/report dirs).
+  const repoScanFiles: string[] = [];
+  collectFilesInDir(rootDir, ".", repoScanFiles);
+  let untrackedScanned = 0;
+  for (const rel of repoScanFiles) {
     const normalized = rel.replaceAll("\\", "/");
     if (trackedSet.has(normalized)) {
       continue;
     }
+    untrackedScanned += 1;
     const abs = path.resolve(rootDir, normalized);
     const ext = path.extname(normalized).toLowerCase();
     const buf = readFileSync(abs);
     if (buf.includes(0) || BINARY_MEDIA_EXTENSIONS.has(ext)) {
-      findings.push(`${normalized}: unexpected untracked binary/media asset under assets/ or examples/`);
+      findings.push(`${normalized}: unexpected untracked binary/media asset`);
     }
   }
 
-  return { scannedCount: trackedFiles.length + assetScanFiles.filter((f) => !trackedSet.has(f.replaceAll("\\", "/"))).length, findings };
+  return { scannedCount: trackedFiles.length + untrackedScanned, findings };
 }
 
 const isMain =

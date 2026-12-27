@@ -467,6 +467,10 @@ test("R1-P1-4: malformed save imports are rejected cleanly without mutating live
               { promptId: "p_h", role: "hegemony", kind: "loss.allocate", context: {} },
             ],
           };
+          st["pendingDecisions"] = [
+            { promptId: "p_i", role: "insurgent", kind: "loss.allocate" },
+            { promptId: "p_h", role: "hegemony", kind: "loss.allocate" },
+          ];
           s["barrierCommitments"] = {
             barrierId: "bar_full",
             actions: {

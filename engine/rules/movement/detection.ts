@@ -169,7 +169,9 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
   }
 
   if (input.kind === "action") {
-    const attempt = input.action.payload["attempt"] !== false;
+    const attempt =
+      input.action.payload["attempt"] !== false &&
+      input.action.payload["conduct"] !== false;
     if (!attempt) {
       // RUL-11: declined departure clears `detected = false` identically to ERR-01
       let nextState = state;

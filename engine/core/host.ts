@@ -27,13 +27,13 @@ import { LocalSeatClient, LocalSessionStorageClient } from "./local-client.js";
 import {
   computeCanonicalViewSignature,
   countVisibleEventsForRole,
-  materializeBeatsForRole,
-  projectEventsForRole,
+  materializeSingleEventForRole,
   projectPromptContext,
   projectStateForSide,
   type EventProjectionOptions,
   type ProjectionOptions,
 } from "./projection/index.js";
+import type { PresentationBeat } from "./presentation.js";
 import type { ObservedState } from "./projection/types.js";
 import type {
   AgentContinuationState,
@@ -46,6 +46,7 @@ import {
   deserializeSaveBlob,
   serializeSaveBlob,
   type AuthoritativeSaveSnapshot,
+  type ProjectedRoleHistorySnapshot,
   type ReplayHostDriver,
   type SaveValidationExpectations,
   type SeatPromptTokenSnapshot,
@@ -312,6 +313,19 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     activeTokenByRole: { insurgent: null, hegemony: null },
   };
   #agentContinuation: Readonly<Record<string, unknown>> | undefined = undefined;
+  #projectedEventsByRole: Record<Role, EventLogEntry[]> = {
+    insurgent: [],
+    hegemony: [],
+  };
+  #projectedBeatsByRole: Record<Role, PresentationBeat[]> = {
+    insurgent: [],
+    hegemony: [],
+  };
+  #globalToLocalSeqByRole: Record<Role, Map<number, number>> = {
+    insurgent: new Map(),
+    hegemony: new Map(),
+  };
+  #projectedEventCount = 0;
   readonly #listenersByRole: Record<Role, Set<(update: ViewUpdate<Role>) => void>> = {
     insurgent: new Set(),
     hegemony: new Set(),
@@ -375,6 +389,70 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#state,
       this.#barrierCommitments,
     );
+    this.#materializeNewEvents(this.#state);
+  }
+
+  #materializeNewEvents(state: GameState): void {
+    const events = state.events;
+    if (events === undefined || events.length <= this.#projectedEventCount) {
+      return;
+    }
+    const eventOpts = this.#buildEventProjectionOptions(state);
+    for (let i = this.#projectedEventCount; i < events.length; i += 1) {
+      const evt = events[i]!;
+      for (const role of CANONICAL_ROLE_ORDER) {
+        if (evt.visibility !== "public" && evt.visibility !== role) {
+          continue;
+        }
+        const localSeq = this.#projectedEventsByRole[role].length + 1;
+        this.#globalToLocalSeqByRole[role].set(evt.seq, localSeq);
+        const { entry, beat } = materializeSingleEventForRole(
+          evt,
+          role,
+          localSeq,
+          this.#globalToLocalSeqByRole[role],
+          eventOpts,
+        );
+        this.#projectedEventsByRole[role].push(entry);
+        this.#projectedBeatsByRole[role].push(beat);
+      }
+    }
+    this.#projectedEventCount = events.length;
+  }
+
+  #resetAndRestoreProjectedHistory(
+    state: GameState,
+    persisted?: ProjectedRoleHistorySnapshot,
+  ): void {
+    this.#projectedEventsByRole = { insurgent: [], hegemony: [] };
+    this.#projectedBeatsByRole = { insurgent: [], hegemony: [] };
+    this.#globalToLocalSeqByRole = { insurgent: new Map(), hegemony: new Map() };
+    this.#projectedEventCount = 0;
+
+    if (persisted !== undefined) {
+      this.#projectedEventsByRole = {
+        insurgent: deepCloneJson([...persisted.eventsByRole.insurgent]),
+        hegemony: deepCloneJson([...persisted.eventsByRole.hegemony]),
+      };
+      this.#projectedBeatsByRole = {
+        insurgent: deepCloneJson([...persisted.beatsByRole.insurgent]),
+        hegemony: deepCloneJson([...persisted.beatsByRole.hegemony]),
+      };
+      this.#projectedEventCount = persisted.projectedEventCount;
+      // Rebuild global-to-local seq map for the already-projected prefix so future causalParentSeq links resolve.
+      const events = state.events ?? [];
+      for (const role of CANONICAL_ROLE_ORDER) {
+        let localSeq = 0;
+        for (let i = 0; i < this.#projectedEventCount && i < events.length; i += 1) {
+          const evt = events[i]!;
+          if (evt.visibility === "public" || evt.visibility === role) {
+            localSeq += 1;
+            this.#globalToLocalSeqByRole[role].set(evt.seq, localSeq);
+          }
+        }
+      }
+    }
+    this.#materializeNewEvents(state);
   }
 
   #computeCurrentStateHash(
@@ -524,11 +602,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   }
 
   getEventsForRole(role: Role, afterSeq: number): readonly EventLogEntry[] {
-    return projectEventsForRole(
-      this.#state.events,
-      role,
-      afterSeq,
-      this.#buildEventProjectionOptions(this.#state),
+    return deepCloneJson(
+      this.#projectedEventsByRole[role].filter((entry) => entry.seq > afterSeq),
     );
   }
 
@@ -634,6 +709,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         committed,
         null,
       );
+      this.#materializeNewEvents(committed);
 
       this.#notifyRoles(changedRoles, beforeEventCursors);
       return { ok: true };
@@ -905,6 +981,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#undoState = nextUndoState;
       this.#promptTokens = nextPromptTokens;
       this.#stateHashesByRevision[committedState.revision] = committedHash;
+      this.#materializeNewEvents(committedState);
 
       // 11. Post-commit notifications ONLY for seats whose viewRevision changed.
       //     Listener errors are isolated and NEVER roll back the commit.
@@ -976,6 +1053,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#undoState = nextUndoState;
       this.#promptTokens = nextPromptTokens;
       this.#stateHashesByRevision[undoneState.revision] = committedHash;
+      this.#materializeNewEvents(undoneState);
 
       // Only the undoing seat's viewRevision changed.
       const beatsByRole = this.#notifyRoles([role], beforeEventCursors);
@@ -995,19 +1073,12 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     changedRoles: readonly Role[],
     beforeEventCursors: Readonly<Record<Role, number>>,
   ): Record<Role, readonly ViewUpdate<Role>["beats"][number][]> {
-    const eventOpts = this.#buildEventProjectionOptions(this.#state);
     const beatsByRole: Record<Role, readonly ViewUpdate<Role>["beats"][number][]> = {
-      insurgent: materializeBeatsForRole(
-        this.#state.events,
-        "insurgent",
-        beforeEventCursors.insurgent,
-        eventOpts,
+      insurgent: deepCloneJson(
+        this.#projectedBeatsByRole.insurgent.filter((b) => b.seq > beforeEventCursors.insurgent),
       ),
-      hegemony: materializeBeatsForRole(
-        this.#state.events,
-        "hegemony",
-        beforeEventCursors.hegemony,
-        eventOpts,
+      hegemony: deepCloneJson(
+        this.#projectedBeatsByRole.hegemony.filter((b) => b.seq > beforeEventCursors.hegemony),
       ),
     };
 
@@ -1102,6 +1173,17 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       replayPosition: stateClone.actionLog.length,
       stateHashesByRevision,
       promptTokenState: deepCloneJson(this.#promptTokens),
+      projectedHistory: {
+        eventsByRole: {
+          insurgent: deepCloneJson(this.#projectedEventsByRole.insurgent),
+          hegemony: deepCloneJson(this.#projectedEventsByRole.hegemony),
+        },
+        beatsByRole: {
+          insurgent: deepCloneJson(this.#projectedBeatsByRole.insurgent),
+          hegemony: deepCloneJson(this.#projectedBeatsByRole.hegemony),
+        },
+        projectedEventCount: this.#projectedEventCount,
+      },
       ...(agentContinuations !== undefined
         ? { agentContinuations: deepCloneJson(agentContinuations) }
         : {}),
@@ -1181,6 +1263,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#promptTokens = candidatePromptTokens;
     this.#agentContinuation = candidateAgentContinuation;
     this.#stateHashesByRevision = candidateHashes;
+    this.#resetAndRestoreProjectedHistory(candidateState, snapshot.projectedHistory);
 
     this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
   }
@@ -1294,6 +1377,18 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
           error: "INVALID_ACTION: Incomplete or malformed Phase 1 replay command record.",
         };
       }
+      if (record.action.type !== record.gameAction.kind) {
+        return {
+          ok: false,
+          error: "INVALID_ACTION: Recorded action.type does not match gameAction.kind.",
+        };
+      }
+      if (record.turn !== this.#state.turn || record.phase !== this.#state.phase) {
+        return {
+          ok: false,
+          error: "INVALID_ACTION: Recorded turn/phase does not match live state.",
+        };
+      }
       const activeToken = this.#promptTokens.activeTokenByRole[record.role];
       if (
         activeToken === null ||
@@ -1312,6 +1407,13 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         action: record.gameAction,
       });
       return res.ok ? { ok: true } : { ok: false, error: `${res.code}: ${res.message}` };
+    }
+
+    if (record.turn !== this.#state.turn || record.phase !== this.#state.phase) {
+      return {
+        ok: false,
+        error: "INVALID_ACTION: Recorded turn/phase does not match live state.",
+      };
     }
 
     const res = this.submitAction({

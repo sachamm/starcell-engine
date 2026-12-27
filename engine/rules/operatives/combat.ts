@@ -669,8 +669,11 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           frameId: frame.frameId,
           environId: frame.environId,
           source: frame.source,
+          round: frame.round,
           passAllowed: frame.posture?.["passAllowed"] === true,
           allowedModes: frame.source === "squad" ? ["firefight"] : ["hand_to_hand", "firefight"],
+          defenderIds: frame.defenderIds,
+          attackerIds: frame.attackerIds,
         },
       };
       return {
@@ -690,7 +693,31 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           : ((payload["mode"] as CombatMode | undefined) ?? "hand_to_hand");
       const objective: CombatObjective =
         (payload["objective"] as CombatObjective | undefined) ?? "kill";
-      const attDeclared = (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
+      const rawAttDeclared = (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
+      const attModes =
+        (payload["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
+      const existingModes =
+        (frame.modifiers["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
+      // RC2-P2-6: Reject duplicate item IDs and verify owner is a participating attacker operative
+      const seenAttItems = new Set<PossessionId>();
+      const attSet = new Set<string>(frame.attackerIds);
+      const attDeclared: PossessionId[] = [];
+      for (const pid of rawAttDeclared) {
+        if (seenAttItems.has(pid)) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        seenAttItems.add(pid);
+        const pos = board.possessions[pid];
+        if (
+          pos === undefined ||
+          pos.zone !== "owned" ||
+          pos.ownerOperativeId === null ||
+          (frame.source === "operatives" && !attSet.has(pos.ownerOperativeId))
+        ) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        attDeclared.push(pid);
+      }
 
       const lockedFrame: OperativeCombatFrame = {
         ...frame,
@@ -698,7 +725,8 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         objective,
         modifiers: {
           ...frame.modifiers,
-          declaredAttackerItemIds: [...declaredAttackerItems, ...attDeclared],
+          declaredAttackerItemIds: [...new Set([...declaredAttackerItems, ...attDeclared])],
+          declaredItemModes: { ...existingModes, ...attModes },
         },
         returnStage: "posture",
       };
@@ -726,17 +754,68 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         kind: "opcombat.resolveDisabled",
         context: {
           frameId: frame.frameId,
-          targetOperativeId: livingDefenders[0]!,
+          environId: frame.environId,
+          targetOperativeIds: [livingDefenders[0]!],
+          disabledOperativeIds: [livingDefenders[0]!],
+          round: frame.round,
         },
       };
       return {
         state: promptAlloc.state,
         step: {
           kind: "await",
-          frame: { ...frame, returnStage: "resolve_disabled" },
+          frame: {
+            ...frame,
+            modifiers: {
+              ...frame.modifiers,
+              disabledResolveTargetId: livingDefenders[0]!,
+              disabledResolveVictorRole: victorRole,
+            },
+            returnStage: "resolve_disabled",
+          },
           decision: { mode: "single", prompt },
         },
       };
+    }
+
+    // RC2-P3 ERR-17: Also cover sole surviving disabled attacker in operative-vs-operative combat
+    if (frame.source === "operatives") {
+      const livingAttackers = frame.attackerIds.filter((id) => {
+        const op = board.operatives[id];
+        return op !== undefined && op.lane !== "eliminated" && op.lane !== "prisoner";
+      });
+      if (livingAttackers.length === 1 && board.operatives[livingAttackers[0]!]?.disabledThisPhase) {
+        const victorRole = frame.defenderRole;
+        const promptAlloc = allocateId(state, "prompt", "prm_opcombat_disabled");
+        const prompt: DecisionPrompt = {
+          promptId: promptAlloc.id,
+          role: victorRole,
+          kind: "opcombat.resolveDisabled",
+          context: {
+            frameId: frame.frameId,
+            environId: frame.environId,
+            targetOperativeIds: [livingAttackers[0]!],
+            disabledOperativeIds: [livingAttackers[0]!],
+            round: frame.round,
+          },
+        };
+        return {
+          state: promptAlloc.state,
+          step: {
+            kind: "await",
+            frame: {
+              ...frame,
+              modifiers: {
+                ...frame.modifiers,
+                disabledResolveTargetId: livingAttackers[0]!,
+                disabledResolveVictorRole: victorRole,
+              },
+              returnStage: "resolve_disabled",
+            },
+            decision: { mode: "single", prompt },
+          },
+        };
+      }
     }
 
     // R2-P1-6: Public-predicate item.respond trigger family #1: Insurgent-attacked combat round > 1
@@ -874,7 +953,32 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       const payload = input.action.payload;
       const requestedActive = (payload["activeDefenderIds"] as readonly OperativeId[] | undefined) ?? livingDefenders;
       const breakOffAttempt = (payload["breakOff"] as "none" | "inactive_only" | "all" | undefined) ?? "none";
-      const defDeclared = (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
+      const rawDefDeclared = (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
+      const defModes =
+        (payload["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
+      const existingModes =
+        (frame.modifiers["declaredItemModes"] as Readonly<Record<string, string>> | undefined) ?? {};
+
+      // RC2-P2-6: Reject duplicate item IDs and verify owner is a living defender
+      const seenDefItems = new Set<PossessionId>();
+      const livingDefSet = new Set<string>(livingDefenders);
+      const defDeclared: PossessionId[] = [];
+      for (const pid of rawDefDeclared) {
+        if (seenDefItems.has(pid)) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        seenDefItems.add(pid);
+        const pos = board.possessions[pid];
+        if (
+          pos === undefined ||
+          pos.zone !== "owned" ||
+          pos.ownerOperativeId === null ||
+          !livingDefSet.has(pos.ownerOperativeId)
+        ) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        defDeclared.push(pid);
+      }
 
       // Enforce disabled operatives are forced inactive; RUL-02 allows any 1 surviving defender Active even at Combat 0
       const activeSet = new Set(
@@ -894,7 +998,8 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         posture: { ...frame.posture, breakOffAttempt },
         modifiers: {
           ...frame.modifiers,
-          declaredDefenderItemIds: [...declaredDefenderItems, ...defDeclared],
+          declaredDefenderItemIds: [...new Set([...declaredDefenderItems, ...defDeclared])],
+          declaredItemModes: { ...existingModes, ...defModes },
         },
         returnStage: "resolve_round",
       };
@@ -902,9 +1007,17 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     }
   }
 
-  // Stage 2b: ERR-17 Resolve disabled sole combatant
+  // Stage 2b: ERR-17 Resolve disabled sole combatant (defender OR attacker)
   if (frame.returnStage === "resolve_disabled" && input.kind === "action" && input.action.kind === "opcombat.resolveDisabled") {
-    const targetId = frame.defenderIds.find((id) => board.operatives[id]?.disabledThisPhase);
+    const explicitTarget = frame.modifiers["disabledResolveTargetId"] as OperativeId | undefined;
+    const targetId =
+      explicitTarget ??
+      frame.defenderIds.find((id) => board.operatives[id]?.disabledThisPhase) ??
+      frame.attackerIds.find((id) => board.operatives[id]?.disabledThisPhase);
+    const victorRole =
+      (frame.modifiers["disabledResolveVictorRole"] as Role | undefined) ??
+      frame.attackerRole ??
+      oppositeRole(frame.defenderRole);
     const choice = (input.action.payload["choice"] as "capture" | "kill" | undefined) ?? "capture";
     let nextState = state;
     if (targetId !== undefined) {
@@ -923,10 +1036,11 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           },
         };
       } else {
-        const captor = frame.attackerRole ?? oppositeRole(frame.defenderRole);
+        const captor = victorRole;
         const disposed = disposeOperativeEquipment(nextState, targetId, "captured", context, { captorRole: captor });
         nextState = disposed.state;
-        const guardId = findCaptorGuardId(nextState, frame.environId, captor, frame.attackerIds);
+        const preferredGuards = captor === frame.defenderRole ? frame.defenderIds : frame.attackerIds;
+        const guardId = findCaptorGuardId(nextState, frame.environId, captor, preferredGuards);
         const b2 = requireBoard(nextState);
         nextState = {
           ...nextState,
@@ -967,10 +1081,19 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       const def = context.campaign.possessions.possessions.find((p) => p.id === posId);
       if (def === undefined) continue;
       const requestedModeId = declaredModeByItem[posId];
-      const modesToTry =
+      // RC2-P2-2: Never auto-fire BOTH modes or sacrifice a single_use mode (e.g. bodyguard_bot absorb_wounds)
+      // unless explicitly chosen via `declaredItemModes[posId]`.
+      const candidateModes =
         requestedModeId !== undefined
           ? def.modes.filter((m) => m.id === requestedModeId)
           : def.modes.filter((m) => m.trigger === "on_character_combat");
+      const nonSacrificeModes = candidateModes.filter((m) => m.durability.kind !== "single_use");
+      const modesToTry =
+        requestedModeId !== undefined
+          ? candidateModes
+          : nonSacrificeModes.length > 0
+            ? [nonSacrificeModes[0]!]
+            : candidateModes.slice(0, 1);
       const ownerRole = requireBoard(nextState).operatives[pos.ownerOperativeId]?.role ?? frame.defenderRole;
       for (const combatModeDef of modesToTry) {
         const checkCtx = {
@@ -1000,10 +1123,8 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
             }
           }
         }
-        // Only activate first matching mode when no explicit modeId was requested (unless item was not expended)
-        if (requestedModeId !== undefined || requireBoard(nextState).possessions[posId]?.zone !== "owned") {
-          break;
-        }
+        // Always stop after activating one mode per item per round
+        break;
       }
     }
 

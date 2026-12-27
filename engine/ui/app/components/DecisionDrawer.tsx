@@ -18,8 +18,10 @@ import {
   createEmptyComposedDraftState,
   formatLegalActionLabel,
   isTriggerSuppressedForTurn,
+  listEligibleDrawerItemIds,
   resetComposedDraft,
   resolveComposedBuilder,
+  resolveItemRespondTriggerKey,
   selectComposedOption,
   stepBackComposedDraft,
   type ComposedDraftState,
@@ -251,22 +253,24 @@ export function DecisionDrawer({
 
   const presentation = getDecisionPresentation(prompt.kind);
   const copy = getDecisionCopy(prompt.kind);
-  const triggerId =
-    typeof prompt.context["triggerId"] === "string"
-      ? prompt.context["triggerId"]
-      : "default_trigger";
+  const triggerId = resolveItemRespondTriggerKey(prompt);
   const isSuppressed = isTriggerSuppressedForTurn(
     suppressedItemTriggers,
     triggerId,
     observed.turn,
   );
 
-  const ownedItems = (observed.planets ?? [])
-    .flatMap((p) => p.environs.flatMap((e) => e.operatives))
-    .filter((op) => op.role === observed.viewerRole && op.ownedPossessionIds !== null)
-    .flatMap((op) => op.ownedPossessionIds ?? []);
-
-  const uniqueOwnedItems = [...new Set(ownedItems)];
+  // RC3-P1-1: In live mode, restrict inline item checkboxes strictly to items eligible for this prompt!
+  const uniqueOwnedItems = isLiveMode
+    ? listEligibleDrawerItemIds(observed, catalog, prompt, liveResolution?.draft ?? {})
+    : [
+        ...new Set(
+          (observed.planets ?? [])
+            .flatMap((p) => p.environs.flatMap((e) => e.operatives))
+            .filter((op) => op.role === observed.viewerRole && op.ownedPossessionIds !== null)
+            .flatMap((op) => op.ownedPossessionIds ?? []),
+        ),
+      ];
   const itemNameById = new Map(catalog.possessions.map((p) => [p.id, p.name]));
 
   const toggleItem = (id: string) => {
@@ -309,9 +313,10 @@ export function DecisionDrawer({
       if (baseAction === null || baseAction === undefined) {
         return;
       }
+      const eligibleSelectedItems = selectedItems.filter((id) => uniqueOwnedItems.includes(id));
       const finalAction = attachDeclaredItemsToAction(
         baseAction,
-        selectedItems,
+        eligibleSelectedItems,
         includeInlineItems,
         isSuppressed ? triggerId : null,
       );
@@ -327,7 +332,7 @@ export function DecisionDrawer({
         mode: selectedMode,
         bonusOrder,
         ...(prompt.kind === "item.respond" && isSuppressed
-          ? { optOut: true, triggerId }
+          ? { optOut: true, optOutTriggerKey: triggerId, triggerKey: triggerId, triggerId }
           : {}),
         summary: `${copy.commitLabel} (${prompt.kind})`,
       },
@@ -534,7 +539,7 @@ export function DecisionDrawer({
         )}
 
         {/* Inline Item Declaration Panel */}
-        {presentation.inlineItemPanel && (
+        {presentation.inlineItemPanel && (!isLiveMode || uniqueOwnedItems.length > 0) && (
           <section class="sp-section" aria-label="Inline Item Declaration Panel">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <h4>Declare Personal Items</h4>

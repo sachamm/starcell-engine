@@ -1,7 +1,9 @@
 import { canonicalStringify, deepCloneJson } from "./canonical.js";
 import type { OpaqueSaveBlob } from "./client.js";
+import type { EventLogEntry } from "./events.js";
 import type { PromptId, Role } from "./ids.js";
 import { checkStateInvariants, type InvariantCheckOptions } from "./invariants.js";
+import type { PresentationBeat } from "./presentation.js";
 import type {
   AgentContinuationState,
   ReplayHeader,
@@ -220,6 +222,12 @@ export class ReplayValidationError extends Error {
   }
 }
 
+export interface ProjectedRoleHistorySnapshot {
+  readonly eventsByRole: Readonly<Record<Role, readonly EventLogEntry[]>>;
+  readonly beatsByRole: Readonly<Record<Role, readonly PresentationBeat[]>>;
+  readonly projectedEventCount: number;
+}
+
 export interface AuthoritativeSaveSnapshot {
   readonly header: ReplayHeader;
   readonly state: GameState;
@@ -230,6 +238,7 @@ export interface AuthoritativeSaveSnapshot {
   readonly replayPosition: number;
   readonly stateHashesByRevision?: Readonly<Record<number, string>>;
   readonly promptTokenState?: SeatPromptTokenSnapshot;
+  readonly projectedHistory?: ProjectedRoleHistorySnapshot;
   readonly agentContinuations?: readonly AgentContinuationState[];
   readonly agentContinuation?: Readonly<Record<string, unknown>>;
 }
@@ -297,6 +306,9 @@ function validateHeader(
   }
   if (typeof h["scenarioId"] !== "string" || h["scenarioId"].length === 0) {
     throw new ReplayValidationError("INVALID_HEADER", "Missing scenarioId.");
+  }
+  if (!isPlainRecord(h["setup"])) {
+    throw new ReplayValidationError("INVALID_HEADER", "Missing or invalid ReplayHeader.setup.");
   }
   const rng = h["rng"];
   if (rng === null || typeof rng !== "object") {
@@ -631,8 +643,35 @@ export function deserializeSaveBlob(
     );
   }
 
-  // Validate replayPosition consistency (R1-P1-4).
-  if (snap["replayPosition"] !== undefined) {
+  // Validate replayPosition & actionLog completeness (R1-P1-4, RC1-P2-7).
+  const isCurrentVersionSave = hashVersion === 2;
+  if (isCurrentVersionSave) {
+    if (
+      typeof snap["replayPosition"] !== "number" ||
+      !Number.isSafeInteger(snap["replayPosition"]) ||
+      snap["replayPosition"] !== state.actionLog.length
+    ) {
+      throw new ReplayValidationError(
+        "REPLAY_POSITION_MISMATCH",
+        `Save snapshot replayPosition (${String(snap["replayPosition"])}) does not match actionLog length (${state.actionLog.length}).`,
+      );
+    }
+    if (state.actionLog.length !== state.revision) {
+      throw new ReplayValidationError(
+        "REPLAY_POSITION_MISMATCH",
+        `Current-version save actionLog length (${state.actionLog.length}) must match state.revision (${state.revision}).`,
+      );
+    }
+    for (let i = 0; i < state.actionLog.length; i += 1) {
+      const rec = state.actionLog[i];
+      if (!isPlainRecord(rec) || rec["revision"] !== i + 1) {
+        throw new ReplayValidationError(
+          "REPLAY_POSITION_MISMATCH",
+          `Current-version save actionLog has non-contiguous revision at index ${i}.`,
+        );
+      }
+    }
+  } else if (snap["replayPosition"] !== undefined) {
     if (
       typeof snap["replayPosition"] !== "number" ||
       !Number.isSafeInteger(snap["replayPosition"]) ||
@@ -646,7 +685,7 @@ export function deserializeSaveBlob(
   }
   const replayPosition = state.actionLog.length;
 
-  // Validate optional persisted stateHashesByRevision history BEFORE undo checkpoint lineage check.
+  // Validate persisted stateHashesByRevision history BEFORE undo checkpoint lineage check.
   let stateHashesByRevision: Readonly<Record<number, string>> | undefined;
   if (snap["stateHashesByRevision"] !== undefined) {
     if (!isPlainRecord(snap["stateHashesByRevision"])) {
@@ -690,6 +729,24 @@ export function deserializeSaveBlob(
       }
     }
     stateHashesByRevision = validatedHistory;
+  }
+
+  // On current-version saves, require complete contiguous stateHashesByRevision for 0..state.revision (RC1-P2-7).
+  if (isCurrentVersionSave) {
+    if (stateHashesByRevision === undefined) {
+      throw new ReplayValidationError(
+        "INVALID_STATE_HASH_HISTORY",
+        "Current-version save snapshot must include stateHashesByRevision.",
+      );
+    }
+    for (let rev = 0; rev <= state.revision; rev += 1) {
+      if (stateHashesByRevision[rev] === undefined) {
+        throw new ReplayValidationError(
+          "INVALID_STATE_HASH_HISTORY",
+          `Current-version save stateHashesByRevision is missing required revision ${rev}.`,
+        );
+      }
+    }
   }
 
   // Validate undoState checkpoint lineage, viewRevision, action history, and historical hash (R1-P1-4, P2-6).
@@ -785,15 +842,22 @@ export function deserializeSaveBlob(
           );
         }
       }
-      // Verify historical state hash if present in stateHashesByRevision
-      if (stateHashesByRevision !== undefined) {
-        const expectedCpHash = stateHashesByRevision[cpAuthRev];
-        if (expectedCpHash !== undefined && computeStateHash(cpState) !== expectedCpHash) {
-          throw new ReplayValidationError(
-            "UNDO_LINEAGE_MISMATCH",
-            "Undo checkpoint state hash does not match recorded historical stateHash.",
-          );
-        }
+      // Require mandatory historical state hash entries for revision 0 and every undo checkpoint (RC1-P1-3).
+      if (
+        stateHashesByRevision === undefined ||
+        stateHashesByRevision[0] === undefined ||
+        stateHashesByRevision[cpAuthRev] === undefined
+      ) {
+        throw new ReplayValidationError(
+          "UNDO_LINEAGE_MISMATCH",
+          `Undo checkpoint at revision ${cpAuthRev} requires recorded historical stateHashesByRevision for both revision 0 and revision ${cpAuthRev}.`,
+        );
+      }
+      if (computeStateHash(cpState) !== stateHashesByRevision[cpAuthRev]) {
+        throw new ReplayValidationError(
+          "UNDO_LINEAGE_MISMATCH",
+          "Undo checkpoint state hash does not match recorded historical stateHash.",
+        );
       }
     }
     undoState = deepCloneJson(rawUndo as unknown as SerializedUndoState);
@@ -848,6 +912,31 @@ export function deserializeSaveBlob(
     promptTokenState = deepCloneJson(rawPts as unknown as SeatPromptTokenSnapshot);
   }
 
+  // Validate optional persisted projectedHistory (immutable per-role events & beats materialized at occurrence).
+  let projectedHistory: ProjectedRoleHistorySnapshot | undefined;
+  if (snap["projectedHistory"] !== undefined) {
+    const rawPh = snap["projectedHistory"];
+    if (
+      !isPlainRecord(rawPh) ||
+      !isPlainRecord(rawPh["eventsByRole"]) ||
+      !isPlainRecord(rawPh["beatsByRole"]) ||
+      !Array.isArray(rawPh["eventsByRole"]["insurgent"]) ||
+      !Array.isArray(rawPh["eventsByRole"]["hegemony"]) ||
+      !Array.isArray(rawPh["beatsByRole"]["insurgent"]) ||
+      !Array.isArray(rawPh["beatsByRole"]["hegemony"]) ||
+      typeof rawPh["projectedEventCount"] !== "number" ||
+      !Number.isSafeInteger(rawPh["projectedEventCount"]) ||
+      rawPh["projectedEventCount"] < 0 ||
+      rawPh["projectedEventCount"] > (state.events?.length ?? 0)
+    ) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "Malformed projectedHistory in save snapshot.",
+      );
+    }
+    projectedHistory = deepCloneJson(rawPh as unknown as ProjectedRoleHistorySnapshot);
+  }
+
   return {
     header,
     state: {
@@ -861,6 +950,7 @@ export function deserializeSaveBlob(
     replayPosition,
     ...(stateHashesByRevision !== undefined ? { stateHashesByRevision } : {}),
     ...(promptTokenState !== undefined ? { promptTokenState } : {}),
+    ...(projectedHistory !== undefined ? { projectedHistory } : {}),
     ...(agentContinuations !== undefined ? { agentContinuations } : {}),
     ...(agentContinuation !== undefined ? { agentContinuation } : {}),
   };
@@ -901,6 +991,15 @@ export function verifyReplay(
   hostDriver: ReplayHostDriver,
   expected?: SaveValidationExpectations,
 ): ReplayVerificationResult {
+  if (!isPlainRecord(replay) || !Array.isArray(replay.actions)) {
+    return {
+      ok: false,
+      code: "INVALID_REPLAY",
+      message: "Replay record must be an object with an actions array.",
+      failedAtRevision: 0,
+    };
+  }
+
   try {
     validateHeader(replay.header, expected);
   } catch (err) {
@@ -923,7 +1022,7 @@ export function verifyReplay(
     };
   }
 
-  // Bind replay header (campaign, scenario, seed, rules/config) to the replay driver (R1-P2-10).
+  // Bind replay header (campaign, scenario, seed, fingerprints, rules/config) to the replay driver (R1-P2-10, RC1-P2-6).
   if (initialState.campaignId !== replay.header.campaignId) {
     return {
       ok: false,
@@ -940,16 +1039,56 @@ export function verifyReplay(
       failedAtRevision: initialState.revision,
     };
   }
-  if (initialState.rng.seed !== replay.header.rng.seed) {
+  if (
+    initialState.rng.seed !== replay.header.rng.seed ||
+    initialState.rng.algorithm !== replay.header.rng.algorithm ||
+    initialState.rng.initializationVersion !== replay.header.rng.initializationVersion
+  ) {
     return {
       ok: false,
       code: "RNG_SEED_MISMATCH",
-      message: "Replay header RNG seed does not match driver initial RNG seed.",
+      message: "Replay header RNG protocol or seed does not match driver initial RNG state.",
+      failedAtRevision: initialState.revision,
+    };
+  }
+  if (
+    initialState.rulesFingerprint !== undefined &&
+    initialState.rulesFingerprint !== replay.header.rulesFingerprint
+  ) {
+    return {
+      ok: false,
+      code: "RULES_FINGERPRINT_MISMATCH",
+      message: "Replay header rulesFingerprint does not match driver initial state.",
+      failedAtRevision: initialState.revision,
+    };
+  }
+  if (
+    initialState.campaignFingerprint !== undefined &&
+    initialState.campaignFingerprint !== replay.header.campaignFingerprint
+  ) {
+    return {
+      ok: false,
+      code: "CAMPAIGN_FINGERPRINT_MISMATCH",
+      message: "Replay header campaignFingerprint does not match driver initial state.",
       failedAtRevision: initialState.revision,
     };
   }
   if (hostDriver.getReplayHeader !== undefined) {
-    const driverHeader = hostDriver.getReplayHeader();
+    let driverHeader: ReplayHeader;
+    try {
+      driverHeader = hostDriver.getReplayHeader();
+      validateHeader(driverHeader);
+    } catch (err) {
+      return {
+        ok: false,
+        code: "REPLAY_HEADER_DRIVER_MISMATCH",
+        message:
+          err instanceof Error
+            ? `Replay driver header is invalid: ${err.message}`
+            : "Replay driver header is invalid.",
+        failedAtRevision: initialState.revision,
+      };
+    }
     if (
       driverHeader.rulesVersion !== replay.header.rulesVersion ||
       driverHeader.rulesFingerprint !== replay.header.rulesFingerprint ||
@@ -984,6 +1123,20 @@ export function verifyReplay(
 
   let expectedRevision = initialState.revision;
   for (const record of replay.actions) {
+    const rawRecord: unknown = record;
+    if (
+      !isPlainRecord(rawRecord) ||
+      !isPlainRecord(rawRecord["action"]) ||
+      typeof rawRecord["action"]["type"] !== "string" ||
+      rawRecord["action"]["type"].length === 0
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Malformed replay command record at revision ${expectedRevision + 1}.`,
+        failedAtRevision: expectedRevision + 1,
+      };
+    }
     if (
       !Number.isInteger(record.revision) ||
       record.revision !== expectedRevision + 1
@@ -994,6 +1147,32 @@ export function verifyReplay(
         message: `Expected contiguous revision ${expectedRevision + 1}, got ${String(record.revision)}.`,
         failedAtRevision: expectedRevision + 1,
       };
+    }
+
+    const preState = hostDriver.getStateSnapshot();
+    const isUndoRecord = record.action.type === "system.undo";
+    if (!isUndoRecord) {
+      if (record.turn !== preState.turn || record.phase !== preState.phase) {
+        return {
+          ok: false,
+          code: "REPLAY_METADATA_MISMATCH",
+          message: `Recorded turn/phase (${String(record.turn)}/${String(record.phase)}) does not match live state (${preState.turn}/${preState.phase}) at revision ${record.revision}.`,
+          failedAtRevision: record.revision,
+        };
+      }
+      if (
+        record.gameAction !== undefined &&
+        record.gameAction !== null &&
+        typeof record.gameAction === "object" &&
+        record.action.type !== record.gameAction.kind
+      ) {
+        return {
+          ok: false,
+          code: "REPLAY_ACTION_TYPE_MISMATCH",
+          message: `Recorded action.type "${record.action.type}" does not match gameAction.kind "${String(record.gameAction.kind)}" at revision ${record.revision}.`,
+          failedAtRevision: record.revision,
+        };
+      }
     }
 
     const step = hostDriver.replayRecordedAction(record);
@@ -1012,6 +1191,14 @@ export function verifyReplay(
         ok: false,
         code: "REPLAY_REVISION_MISMATCH",
         message: `Driver advanced to revision ${currentState.revision}, expected ${record.revision}.`,
+        failedAtRevision: record.revision,
+      };
+    }
+    if (isUndoRecord && (record.turn !== currentState.turn || record.phase !== currentState.phase)) {
+      return {
+        ok: false,
+        code: "REPLAY_METADATA_MISMATCH",
+        message: `Recorded undo turn/phase (${String(record.turn)}/${String(record.phase)}) does not match restored state (${currentState.turn}/${currentState.phase}) at revision ${record.revision}.`,
         failedAtRevision: record.revision,
       };
     }

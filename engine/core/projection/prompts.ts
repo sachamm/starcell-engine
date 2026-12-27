@@ -57,9 +57,29 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "consumedSearcherIds",
     "targetGroupId",
   ]),
-  "search.respond": new Set(["environId", "planetId", "searchType", "targetGroupId"]),
-  "opcombat.engage": new Set(["environId", "planetId", "passAllowed", "allowedModes", "source", "round"]),
-  "opcombat.posture": new Set(["environId", "planetId", "breakOffPolicy", "round", "source"]),
+  "search.respond": new Set(["environId", "planetId", "searchType", "targetGroupId", "searcherIds", "leaderId"]),
+  "opcombat.engage": new Set([
+    "environId",
+    "planetId",
+    "passAllowed",
+    "allowedModes",
+    "source",
+    "round",
+    "mode",
+    "objective",
+    "defenderIds",
+    "attackerIds",
+  ]),
+  "opcombat.posture": new Set([
+    "environId",
+    "planetId",
+    "breakOffPolicy",
+    "round",
+    "source",
+    "defenderIds",
+    "mode",
+    "objective",
+  ]),
   "opcombat.allocateWounds": new Set([
     "environId",
     "planetId",
@@ -136,6 +156,9 @@ function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unk
     return value;
   }
   if (typeof value === "number") {
+    if (key === "requiredWounds" || key === "woundsToAllocate") {
+      return Number.isSafeInteger(value) && value >= 0 && value <= 100 ? value : undefined;
+    }
     return Number.isFinite(value) ? value : undefined;
   }
   if (Array.isArray(value)) {
@@ -163,11 +186,11 @@ function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unk
       }
       return out;
     }
-    const out: unknown[] = [];
+    // All non-options allowlisted arrays are strict primitive string arrays (IDs, modes, tags, types).
+    const out: string[] = [];
     for (const item of value) {
-      const sanitized = sanitizePromptContextValue(key, item, depth + 1);
-      if (sanitized !== undefined) {
-        out.push(sanitized);
+      if (typeof item === "string" && item.length > 0) {
+        out.push(item);
       }
     }
     return out;
@@ -313,7 +336,15 @@ export function projectPrompts(
     return { pendingDecisions, visiblePrompts };
   }
 
-  // Legacy Phase 0 fallback (no activeDecisionWindow)
+  // Phase 1 states must NEVER fall back to exposing raw internal pendingDecisions promptIds.
+  if (state.board !== undefined) {
+    return {
+      pendingDecisions: [],
+      visiblePrompts: [],
+    };
+  }
+
+  // Legacy Phase 0 fallback (no activeDecisionWindow, no Phase 1 board)
   const pendingDecisions: PendingDecision[] = state.pendingDecisions.map((decision) => {
     if (decision.role === viewerRole) {
       return { ...decision };

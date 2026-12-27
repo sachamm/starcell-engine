@@ -17,6 +17,7 @@ import {
   isTriggerSuppressedForTurn,
   mapPhaseToRailStep,
   pruneSuppressedTriggersForTurn,
+  resolveItemRespondTriggerKey,
   resolveTerminalOutcome,
   setTriggerSuppressedForTurn,
   type SuppressedTriggerMap,
@@ -291,7 +292,11 @@ export function App({ clientFactory }: AppProps) {
     ) {
       return null;
     }
-    return session.legalFor(observed, activePrompt, catalog);
+    try {
+      return session.legalFor(observed, activePrompt, catalog);
+    } catch {
+      return null;
+    }
   }, [activePrompt, observed, catalog, session]);
 
   const legalPassAction = useMemo(
@@ -351,12 +356,9 @@ export function App({ clientFactory }: AppProps) {
     ) {
       return;
     }
-    const triggerId =
-      typeof activePrompt.context["triggerId"] === "string"
-        ? activePrompt.context["triggerId"]
-        : "default_trigger";
+    const triggerKey = resolveItemRespondTriggerKey(activePrompt);
     if (
-      !isTriggerSuppressedForTurn(suppressedItemTriggers, triggerId, observed.turn) ||
+      !isTriggerSuppressedForTurn(suppressedItemTriggers, triggerKey, observed.turn) ||
       lastAutoSuppressedPromptIdRef.current === activePrompt.promptId ||
       suppressedEditedPromptIdRef.current === activePrompt.promptId
     ) {
@@ -368,7 +370,9 @@ export function App({ clientFactory }: AppProps) {
       payload: {
         pass: true,
         optOut: true,
-        triggerId,
+        optOutTriggerKey: triggerKey,
+        triggerKey,
+        triggerId: triggerKey,
         summary: "Auto-passed suppressed item response for this turn.",
       },
     });

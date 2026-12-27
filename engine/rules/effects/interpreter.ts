@@ -1995,6 +1995,9 @@ export function expireModifiersForPhase(
     const remaining = op.activeModifiers.filter((mod) => {
       if (durationsToExpire.includes(mod.duration)) {
         if (mod.duration === "until_next_same_segment") {
+          if (mod.expiresAtTurn !== undefined && state.turn > mod.expiresAtTurn) {
+            return false;
+          }
           return !(mod.expiresAtTurn === state.turn && mod.expiresAtPhase === state.phase);
         }
         return false;

@@ -70,15 +70,33 @@ export function buildSearchProfile(
     if (leaderId !== null) {
       const leaderOp = board.operatives[leaderId];
       const charDef = findCharacterDef(context.campaign, leaderId);
-      if (leaderOp !== undefined && charDef !== undefined && !leaderOp.disabledThisPhase) {
+      if (
+        leaderOp !== undefined &&
+        charDef !== undefined &&
+        leaderOp.role === searchingRole &&
+        leaderOp.environId === environId &&
+        (leaderOp.lane === "mission_stack" || leaderOp.lane === "military_stack") &&
+        !leaderOp.disabledThisPhase &&
+        charDef.leadership >= 1
+      ) {
         searchValue += getEffectiveOperativeStat(leaderOp, charDef, "leadership");
       }
     }
   } else {
+    const seenSearchers = new Set<string>();
     for (const opId of searcherIds) {
+      if (seenSearchers.has(opId)) continue;
+      seenSearchers.add(opId);
       const op = board.operatives[opId];
       const charDef = findCharacterDef(context.campaign, opId);
-      if (op !== undefined && charDef !== undefined && !op.disabledThisPhase) {
+      if (
+        op !== undefined &&
+        charDef !== undefined &&
+        op.role === searchingRole &&
+        op.environId === environId &&
+        (op.lane === "mission_stack" || op.lane === "military_stack") &&
+        !op.disabledThisPhase
+      ) {
         searchValue += getEffectiveOperativeStat(op, charDef, "intelligence");
       }
     }
@@ -269,6 +287,44 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
       const rawSearcherIds = (payload["searcherIds"] as readonly EntityId[] | undefined) ?? [];
       const leaderId = (payload["leaderId"] as OperativeId | null | undefined) ?? null;
 
+      // RC2-P1-2: Validate role, same Environ, non-prisoner lane, and non-disabled status on every searcher AND leader!
+      if (searchType === "military") {
+        if (leaderId !== null) {
+          const leaderOp = board.operatives[leaderId];
+          const leaderDef = findCharacterDef(services.context.campaign, leaderId);
+          if (
+            leaderOp === undefined ||
+            leaderDef === undefined ||
+            leaderOp.role !== frame.searchingRole ||
+            leaderOp.environId !== frame.targetEnvironId ||
+            (leaderOp.lane !== "mission_stack" && leaderOp.lane !== "military_stack") ||
+            leaderOp.disabledThisPhase ||
+            leaderDef.leadership < 1 ||
+            frame.consumedSearcherIds.includes(leaderId)
+          ) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+        }
+      } else {
+        const seenSearchers = new Set<string>();
+        for (const opId of rawSearcherIds) {
+          if (seenSearchers.has(opId) || frame.consumedSearcherIds.includes(opId)) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+          seenSearchers.add(opId);
+          const op = board.operatives[opId];
+          if (
+            op === undefined ||
+            op.role !== frame.searchingRole ||
+            op.environId !== frame.targetEnvironId ||
+            (op.lane !== "mission_stack" && op.lane !== "military_stack") ||
+            op.disabledThisPhase
+          ) {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+        }
+      }
+
       // R2-P2-3: Enforce leader exclusion from subsequent Operative Search (filter out consumedSearcherIds)
       const searcherIds =
         searchType === "operative"
@@ -367,7 +423,27 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
   // Stage 2: Receive `search.respond`, roll Search Table, and if found push OperativeCombatFrame
   if (frame.returnStage === "run_search" && input.kind === "action" && input.action.kind === "search.respond") {
     const searchType = frame.remainingSearchTypes[0] ?? "military";
-    const declaredItemIds = (input.action.payload["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
+    const rawDeclaredItemIds = (input.action.payload["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
+    // RC2-P2-6: Deduplicate and verify item owner is a hiding operative in this Environ
+    const hidingOpIds = new Set(hidingOps.map((o) => o.id));
+    const seenItems = new Set<PossessionId>();
+    const declaredItemIds: PossessionId[] = [];
+    for (const pid of rawDeclaredItemIds) {
+      if (seenItems.has(pid)) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+      seenItems.add(pid);
+      const pos = board.possessions[pid];
+      if (
+        pos === undefined ||
+        pos.zone !== "owned" ||
+        pos.ownerOperativeId === null ||
+        !hidingOpIds.has(pos.ownerOperativeId)
+      ) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+      declaredItemIds.push(pid);
+    }
     // R2-P2-3: Read searchers & leader from SearchFrame (stored during search.declare), never from hider's search.respond!
     const searcherIds = frame.activeSearcherIds ?? frame.consumedSearcherIds;
     const leaderId = frame.activeLeaderId ?? null;

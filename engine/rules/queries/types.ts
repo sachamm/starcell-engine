@@ -224,6 +224,7 @@ export interface RulesQuerySet {
       readonly environId: EnvironId;
       readonly searchType: "military" | "operative";
       readonly searcherIds: readonly EntityId[];
+      readonly leaderId?: OperativeId | null;
       readonly declaredItemIds?: readonly PossessionId[];
     },
   ): Preview<SearchOddsPreview>;
