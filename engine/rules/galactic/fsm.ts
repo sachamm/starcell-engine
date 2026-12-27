@@ -17,6 +17,7 @@ import type { EntityId, EnvironId, PlanetId, UnitId, UnitTemplateId } from "../.
 import type { PresentationBeat } from "../../core/presentation.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { getScheduledTaxSlotForTurn, isProvincialCapitalLost } from "./economy.js";
+import { applyActiveGalacticEventsForPhase, executeGalacticEventEffects } from "./events.js";
 import { isPlanetHqEligible } from "./hq-fixed.js";
 import type {
   ActiveGalacticEventRecord,
@@ -205,14 +206,21 @@ export function resolveGalacticEventStage(state: GalacticState): GalacticStepRes
   if (topId !== undefined) {
     const def = state.galacticEvents.catalog[topId];
     if (def !== undefined) {
+      let appliedEffectKinds: readonly string[] = [];
       if (def.duration === "immediate") {
-        resolvedEventIds = [...resolvedEventIds, def.id];
+        // Execute immediate declarative effects BEFORE marking the event resolved.
+        const exec = executeGalacticEventEffects(nextState, def);
+        nextState = exec.state;
+        appliedEffectKinds = exec.appliedEffectKinds;
+        resolvedEventIds = [...nextState.galacticEvents.resolvedEventIds, def.id];
+        activeEvents = nextState.galacticEvents.activeEvents;
       } else {
         const record: ActiveGalacticEventRecord = Object.freeze({
           eventId: def.id,
           name: def.name,
           duration: def.duration,
           drawnOnTurn: state.turn,
+          targetPhase: def.targetPhase,
         });
         activeEvents = [...activeEvents, record];
       }
@@ -220,7 +228,7 @@ export function resolveGalacticEventStage(state: GalacticState): GalacticStepRes
       nextState = {
         ...nextState,
         galacticEvents: {
-          ...state.galacticEvents,
+          ...nextState.galacticEvents,
           drawPile: restPile,
           activeEvents,
           resolvedEventIds,
@@ -240,6 +248,7 @@ export function resolveGalacticEventStage(state: GalacticState): GalacticStepRes
           visibility: "public",
           blockingDecision: false,
           remainingDeckCount: restPile.length,
+          appliedEffectKinds,
         },
         patches: [makePatch("galactic_event_active", [def.id])],
       });
@@ -257,6 +266,11 @@ export function resolveGalacticEventStage(state: GalacticState): GalacticStepRes
     nextState = beatRes.state;
     beats.push(beatRes.beat);
   }
+
+  // Trigger any active duration-based Galactic Events targeting `resource_administration`.
+  const adminEventRes = applyActiveGalacticEventsForPhase(nextState, "resource_administration");
+  nextState = adminEventRes.state;
+  beats.push(...adminEventRes.beats);
 
   return { state: nextState, beats };
 }
@@ -320,7 +334,8 @@ export function finishResourceAdministrationStage(state: GalacticState): Galacti
     summary: `Turn ${state.turn}: Entered Strategic Assignment Stage.`,
     detail: { from: "resource_administration", to: "strategic_assignment" },
   });
-  return { state: withBeat, beats: [beat] };
+  const phaseEvents = applyActiveGalacticEventsForPhase(withBeat, "strategic_assignment");
+  return { state: phaseEvents.state, beats: [beat, ...phaseEvents.beats] };
 }
 
 // ============================================================================
@@ -394,7 +409,12 @@ export function finishInsurgentPlayerTurn(state: GalacticState): GalacticStepRes
     },
   });
 
-  return { state: withBeat, beats: [beat] };
+  const phaseEvents = applyActiveGalacticEventsForPhase(withBeat, [
+    nextStage,
+    "player_turn",
+    "movement",
+  ]);
+  return { state: phaseEvents.state, beats: [beat, ...phaseEvents.beats] };
 }
 
 /**
@@ -437,36 +457,51 @@ export function runHegemonyCheckpoint(
     current.hq.inTransitDestinationEnvironId !== null &&
     current.hq.inTransitDestinationPlanetId !== null
   ) {
-    // Default hook completion revalidates destination planet, environ membership, devastation, and HQ eligibility
-    const destPlanet = current.planets[current.hq.inTransitDestinationPlanetId];
-    const destEnviron = current.environs[current.hq.inTransitDestinationEnvironId];
+    // Default hook completion revalidates destination planet, environ membership, devastation,
+    // HQ eligibility, and absence of occupying Hegemony military units.
+    const destPlanetId = current.hq.inTransitDestinationPlanetId;
+    const destEnvironId = current.hq.inTransitDestinationEnvironId;
+    const destPlanet = current.planets[destPlanetId];
+    const destEnviron = current.environs[destEnvironId];
+    const destinationOccupiedByHegemony = Object.values(current.units).some(
+      (unit) =>
+        unit.status === "on_map" &&
+        unit.role === "hegemony" &&
+        unit.environId === destEnvironId,
+    );
     const destinationValid =
       destPlanet !== undefined &&
       destEnviron !== undefined &&
       destEnviron.planetId === destPlanet.id &&
       !destEnviron.devastated &&
       destEnviron.isHqEligible &&
-      isPlanetHqEligible(current, destPlanet.id);
+      isPlanetHqEligible(current, destPlanet.id) &&
+      !destinationOccupiedByHegemony;
 
     if (destinationValid) {
       current = {
         ...current,
         hq: {
           ...current.hq,
-          locationEnvironId: current.hq.inTransitDestinationEnvironId,
-          locationPlanetId: current.hq.inTransitDestinationPlanetId,
+          locationEnvironId: destEnvironId,
+          locationPlanetId: destPlanetId,
           inTransitDestinationEnvironId: null,
           inTransitDestinationPlanetId: null,
         },
       };
     } else {
-      // Failed destination recheck retains origin and cancels transit.
+      // Failed destination recheck retains origin, cancels transit, and replaces remaining
+      // cooldown with the Tier 3 interruption cooldown (4 Player Turns or override) strictly
+      // BEFORE Sub-step 4's -1 decrement (leaving 3 remaining for default 4).
+      const interruptionCooldown =
+        current.ruleset.hqRelocationInterruptionCooldownPlayerTurns ?? 4;
       current = {
         ...current,
         hq: {
           ...current.hq,
           inTransitDestinationEnvironId: null,
           inTransitDestinationPlanetId: null,
+          cooldownRemainingPlayerTurns: interruptionCooldown,
         },
       };
     }
@@ -474,6 +509,13 @@ export function runHegemonyCheckpoint(
 
   // Sub-step 2: `control_and_cleanup`
   executedSubSteps.push("control_and_cleanup");
+  const checkpointEventRes = applyActiveGalacticEventsForPhase(current, [
+    isMidTurn ? "mid_turn_checkpoint" : "end_of_turn_checkpoint",
+    "checkpoint",
+  ]);
+  current = checkpointEventRes.state;
+  beats.push(...checkpointEventRes.beats);
+
   const updatedPlanets: Record<PlanetId, GalacticPlanetState> = {};
   for (const [pid, planet] of Object.entries(current.planets)) {
     const suppressionExpired =
@@ -502,10 +544,14 @@ export function runHegemonyCheckpoint(
         remainingActive.push(ev);
       }
     }
+    const expiredSet = new Set(newlyExpiredIds);
+    const remainingModifiers =
+      current.galacticEvents.activeEventModifiers?.filter((m) => !expiredSet.has(m.eventId));
     nextGalacticEvents = {
       ...current.galacticEvents,
       activeEvents: remainingActive,
       resolvedEventIds: [...current.galacticEvents.resolvedEventIds, ...newlyExpiredIds],
+      ...(remainingModifiers !== undefined ? { activeEventModifiers: remainingModifiers } : {}),
     };
   }
 
@@ -590,7 +636,12 @@ export function runHegemonyCheckpoint(
         subSteps: executedSubSteps,
       },
     });
-    return { state: beatRes.state, beats: [...beats, beatRes.beat] };
+    const pt3Events = applyActiveGalacticEventsForPhase(beatRes.state, [
+      "pt3_insurgent",
+      "player_turn",
+      "movement",
+    ]);
+    return { state: pt3Events.state, beats: [...beats, beatRes.beat, ...pt3Events.beats] };
   }
 
   // End-of-Turn Checkpoint -> Advance Game Turn

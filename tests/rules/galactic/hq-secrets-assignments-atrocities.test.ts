@@ -204,12 +204,28 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       false,
     );
 
-    // Valid at start of Opposing Search during Insurgent Player Turn
+    // Normal Opposing Search reveal (even via orbital intel) does NOT queue mandatory archive trap removal
     state = { ...state, subPhase: "opposing_search_start" };
-    state = applyGalacticAction(state, {
+    const normalRevealState = applyGalacticAction(state, {
       kind: "galactic.revealSecret",
       planetId: "p_18",
       viaOrbitalIntel: true,
+    }).state;
+    assert.equal(normalRevealState.planetarySecrets["p_18"]?.revealed, true);
+    assert.equal(normalRevealState.pendingArchiveTrapPlanetId, null);
+    assert.equal(
+      validateGalacticAction(normalRevealState, {
+        kind: "galactic.archiveRemoveTrap",
+        planetId: "p_18",
+      }).valid,
+      false,
+    );
+
+    // Archive discovery (`discoverySource: "archive"`) DOES queue mandatory archive trap removal
+    state = applyGalacticAction(state, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      discoverySource: "archive",
     }).state;
     assert.equal(state.planetarySecrets["p_18"]?.revealed, true);
     assert.equal(state.pendingArchiveTrapPlanetId, "p_18");

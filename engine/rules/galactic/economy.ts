@@ -232,6 +232,25 @@ export function validatePayUpkeep(
   state: GalacticState,
   action: PayUpkeepAction,
 ): GalacticValidationResult {
+  if (state.stage !== "resource_administration") {
+    return {
+      valid: false,
+      reason: `Compulsory upkeep may only be paid during the resource_administration stage (current stage: "${state.stage}").`,
+    };
+  }
+  if (state.upkeepCompletedThisTurn) {
+    return {
+      valid: false,
+      reason: `Compulsory upkeep has already been completed on Turn ${state.turn}.`,
+    };
+  }
+  if (state.resourceAdminSubStage !== "upkeep") {
+    return {
+      valid: false,
+      reason: `Compulsory upkeep is only valid during the upkeep sub-stage (current sub-stage: "${state.resourceAdminSubStage}").`,
+    };
+  }
+
   const available = state.resources.hegemony;
   let totalCost = 0;
 

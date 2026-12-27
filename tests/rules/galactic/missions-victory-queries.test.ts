@@ -554,4 +554,283 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     // Under relocatable_extension for Hegemony viewer, live HQ status is hidden (null)
     assert.equal(victoryExp.value.exposedHqZeroPlanetsEligible, null);
   });
+
+  it("evaluates custom VictoryConditionAST rule IDs dynamically in explainGalacticVictory with parity to evaluateGalacticVictory", () => {
+    const customAst = {
+      instantPredicates: [
+        {
+          id: "custom_instant_hq_exposed",
+          winner: "hegemony" as const,
+          evaluationWindow: "immediate" as const,
+          condition: {
+            kind: "all_of" as const,
+            predicates: [
+              { kind: "hq_revealed" as const },
+              { kind: "controlled_planet_count" as const, role: "insurgent" as const, op: "eq" as const, count: 0 },
+            ],
+          },
+        },
+      ],
+      runningTerritorialSchedule: {
+        id: "custom_territorial_win",
+        role: "insurgent" as const,
+        evaluationWindow: "end_of_hegemony_player_turn" as const,
+        threshold: 5,
+        weights: {
+          centralSeat: 5,
+          firstProvinceCapital: 5,
+          otherCapital: 4,
+          starFaringHomeworld: 3,
+          standardPlanet: 1,
+        },
+      },
+      endOfGameScoring: {
+        id: "custom_deadline_eval",
+        turnDeadline: 12,
+        evaluationWindow: "end_of_game_turn" as const,
+        deadlineScoreThreshold: { role: "insurgent" as const, minScore: 10 },
+        tieBreaker: "hegemony" as const,
+        schedules: [
+          {
+            scoringRole: "insurgent" as const,
+            metric: "controlled_planets_weighted" as const,
+            subject: { kind: "all_planets" as const },
+            weight: 1,
+          },
+        ],
+      },
+      terminalPrecedence: [
+        "custom_instant_hq_exposed",
+        "custom_territorial_win",
+        "custom_deadline_eval",
+      ],
+    };
+
+    // 1. Custom instant predicate matches
+    const instantRes = explainGalacticVictory({
+      viewerRole: "insurgent",
+      turn: 4,
+      turnLimit: 12,
+      turnSlot: 2,
+      evaluationWindow: "immediate",
+      hqMode: "fixed_baseline",
+      knownHqRevealed: true,
+      planets: [],
+      operatives: [{ id: "op_ins_1", role: "insurgent", lane: "mission_stack" }],
+      victoryConditionAst: customAst,
+    });
+    assert.equal(instantRes.kind, "exact");
+    assert.equal(instantRes.value.projectedWinnerNow, "hegemony");
+    assert.equal(instantRes.value.projectedReasonNow, "custom_instant_hq_exposed");
+
+    // 2. Custom running territorial schedule matches at end_of_hegemony_player_turn (and NOT at immediate)
+    const planetsWithSeat = [
+      {
+        planetId: "p_01",
+        isDestroyed: false,
+        controlState: "insurgent_controlled" as const,
+        actualController: "insurgent" as const,
+        loyalty: -2 as const,
+        isCentralGovernmentSeat: true,
+        isFirstProvinceCapital: true,
+        isProvincialCapital: true,
+        isStarFaringHomeworld: false,
+      },
+    ];
+    const territorialImmediate = explainGalacticVictory({
+      viewerRole: "insurgent",
+      turn: 4,
+      turnLimit: 12,
+      turnSlot: 2,
+      evaluationWindow: "immediate",
+      hqMode: "fixed_baseline",
+      knownHqRevealed: false,
+      planets: planetsWithSeat,
+      operatives: [{ id: "op_ins_1", role: "insurgent", lane: "mission_stack" }],
+      victoryConditionAst: customAst,
+    });
+    assert.equal(territorialImmediate.kind, "exact");
+    assert.equal(territorialImmediate.value.projectedWinnerNow, null);
+
+    const territorialCheckpoint = explainGalacticVictory({
+      viewerRole: "insurgent",
+      turn: 4,
+      turnLimit: 12,
+      turnSlot: 2,
+      evaluationWindow: "end_of_hegemony_player_turn",
+      hqMode: "fixed_baseline",
+      knownHqRevealed: false,
+      planets: planetsWithSeat,
+      operatives: [{ id: "op_ins_1", role: "insurgent", lane: "mission_stack" }],
+      victoryConditionAst: customAst,
+    });
+    assert.equal(territorialCheckpoint.kind, "exact");
+    assert.equal(territorialCheckpoint.value.projectedWinnerNow, "insurgent");
+    assert.equal(territorialCheckpoint.value.projectedReasonNow, "custom_territorial_win");
+
+    // 3. Custom end-of-game deadline rule matches at turn >= 12 & end_of_game_turn
+    const deadlineRes = explainGalacticVictory({
+      viewerRole: "hegemony",
+      turn: 12,
+      turnLimit: 12,
+      turnSlot: 4,
+      evaluationWindow: "end_of_game_turn",
+      hqMode: "fixed_baseline",
+      knownHqRevealed: false,
+      planets: [],
+      operatives: [{ id: "op_ins_1", role: "insurgent", lane: "mission_stack" }],
+      victoryConditionAst: customAst,
+    });
+    assert.equal(deadlineRes.kind, "exact");
+    assert.equal(deadlineRes.value.projectedWinnerNow, "hegemony");
+    assert.equal(deadlineRes.value.projectedReasonNow, "custom_deadline_eval");
+  });
+
+  it("matches previewAtrocityBacklash military loss ranges to applyDeclareAtrocity acting-unit exemption and enemy-only devastation filter", () => {
+    // 1. destroy_planet: acting unit is exempt from elimination
+    let destroyState = createGalacticTestState({
+      turn: 4,
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+    });
+    destroyState = {
+      ...destroyState,
+      atrocityOpportunity: {
+        active: true,
+        triggerRole: "insurgent",
+        planetId: "p_05",
+        environId: "env_p_05",
+        usedThisOpportunity: false,
+      },
+      units: {
+        u_dread: {
+          id: "u_dread",
+          templateId: "heg_dreadnought",
+          role: "hegemony",
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map",
+          revealed: true,
+        },
+        u_ins_1: {
+          id: "u_ins_1",
+          templateId: "ins_urban_cell",
+          role: "insurgent",
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map",
+          revealed: true,
+        },
+      },
+    };
+    const destroyPreview = previewAtrocityBacklash({
+      atrocityKind: "destroy_planet",
+      planetId: "p_05",
+      environId: null,
+      planetIsDestroyed: false,
+      planetCurrentLoyalty: 0,
+      planetWasInsurgentControlled: false,
+      planetCurrentVpValue: 1,
+      actingUnitCapabilities: ["destroy_planet"],
+      opportunityAlreadyUsed: false,
+      targetHasRevealedHq: false,
+      affectedProvincePlanetIds: ["p_06"],
+      militaryUnitsInTarget: 2, // acting unit + 1 other unit
+      operativesInTarget: 0,
+    });
+    const destroyApplied = applyGalacticAction(destroyState, {
+      kind: "galactic.declareAtrocity",
+      actorRole: "hegemony",
+      unitId: "u_dread",
+      atrocityKind: "destroy_planet",
+      planetId: "p_05",
+      environId: null,
+    });
+    const destroyEliminatedCount = Object.values(destroyApplied.state.units).filter(
+      (u) => u.status === "eliminated",
+    ).length;
+    assert.equal(destroyEliminatedCount, 1);
+    assert.equal(destroyPreview.kind, "exact");
+    assert.deepEqual(destroyPreview.value.estimatedMilitaryLossRange, [1, 1]);
+
+    // 2. devastate_environ: friendly-only environ suffers 0 losses; enemy-occupied environ suffers up to 2 enemy losses
+    const devastateFriendlyOnlyState = {
+      ...destroyState,
+      units: {
+        u_elite: {
+          id: "u_elite",
+          templateId: "heg_elite",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_vet_friendly: {
+          id: "u_vet_friendly",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const friendlyOnlyPreview = previewAtrocityBacklash({
+      atrocityKind: "devastate_environ",
+      planetId: "p_05",
+      environId: "env_p_05",
+      planetIsDestroyed: false,
+      planetCurrentLoyalty: 0,
+      planetWasInsurgentControlled: false,
+      planetCurrentVpValue: 1,
+      actingUnitCapabilities: ["devastate_environ"],
+      opportunityAlreadyUsed: false,
+      targetHasRevealedHq: false,
+      affectedProvincePlanetIds: ["p_06"],
+      militaryUnitsInTarget: 2,
+      friendlyMilitaryUnitsInTarget: 2,
+      enemyMilitaryUnitsInTarget: 0,
+      operativesInTarget: 0,
+    });
+    const friendlyOnlyUnknownCompPreview = previewAtrocityBacklash({
+      atrocityKind: "devastate_environ",
+      planetId: "p_05",
+      environId: "env_p_05",
+      planetIsDestroyed: false,
+      planetCurrentLoyalty: 0,
+      planetWasInsurgentControlled: false,
+      planetCurrentVpValue: 1,
+      actingUnitCapabilities: ["devastate_environ"],
+      opportunityAlreadyUsed: false,
+      targetHasRevealedHq: false,
+      affectedProvincePlanetIds: ["p_06"],
+      militaryUnitsInTarget: 2,
+      operativesInTarget: 0,
+    });
+    const friendlyOnlyApplied = applyGalacticAction(devastateFriendlyOnlyState, {
+      kind: "galactic.declareAtrocity",
+      actorRole: "hegemony",
+      unitId: "u_elite",
+      atrocityKind: "devastate_environ",
+      planetId: "p_05",
+      environId: "env_p_05",
+    });
+    const friendlyOnlyEliminated = Object.values(friendlyOnlyApplied.state.units).filter(
+      (u) => u.status === "eliminated",
+    ).length;
+    assert.equal(friendlyOnlyEliminated, 0);
+    assert.equal(friendlyOnlyPreview.kind, "exact");
+    assert.equal(friendlyOnlyUnknownCompPreview.kind, "exact");
+    assert.deepEqual(friendlyOnlyPreview.value.estimatedMilitaryLossRange, [0, 0]);
+    assert.ok(
+      friendlyOnlyUnknownCompPreview.value.estimatedMilitaryLossRange[0] <= friendlyOnlyEliminated &&
+        friendlyOnlyEliminated <= friendlyOnlyUnknownCompPreview.value.estimatedMilitaryLossRange[1],
+    );
+  });
 });

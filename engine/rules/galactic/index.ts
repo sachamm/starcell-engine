@@ -6,6 +6,7 @@
 
 export * from "./types.js";
 export * from "./beats.js";
+export * from "./events.js";
 export * from "./hq-fixed.js";
 export * from "./economy.js";
 export * from "./secrets-assignments-atrocities.js";

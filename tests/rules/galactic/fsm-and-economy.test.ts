@@ -485,4 +485,272 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     }).state;
     assert.equal(afterExemptUprising.resources.insurgent, 10);
   });
+
+  it("rejects galactic.payUpkeep outside the resource_administration upkeep sub-stage and after upkeep is already completed", () => {
+    // 1. Rejected during setup stage
+    const setupState = createGalacticTestState({ stage: "setup", setupStage: "setup_place_secrets" });
+    assert.equal(
+      validateGalacticAction(setupState, {
+        kind: "galactic.payUpkeep",
+        paidUnitIds: [],
+        paidPdbPlanetIds: [],
+      }).valid,
+      false,
+    );
+
+    // 2. Rejected during player turns (PT1 / PT2)
+    const pt1State = createGalacticTestState({ stage: "pt1_insurgent", setupStage: "complete" });
+    assert.equal(
+      validateGalacticAction(pt1State, {
+        kind: "galactic.payUpkeep",
+        paidUnitIds: [],
+        paidPdbPlanetIds: [],
+      }).valid,
+      false,
+    );
+
+    // 3. Accepted once during resource_administration upkeep sub-stage, then rejected in purchase sub-stage
+    let adminState = createGalacticTestState({
+      turn: 1,
+      stage: "resource_administration",
+      setupStage: "complete",
+    });
+    adminState = { ...adminState, resourceAdminSubStage: "upkeep", upkeepCompletedThisTurn: false };
+    adminState = applyGalacticAction(adminState, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: ["p_01"],
+    }).state;
+    assert.equal(adminState.upkeepCompletedThisTurn, true);
+    assert.equal(adminState.resourceAdminSubStage, "purchase");
+
+    const duplicateUpkeep = validateGalacticAction(adminState, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: [],
+    });
+    assert.equal(duplicateUpkeep.valid, false);
+    assert.throws(() =>
+      applyGalacticAction(adminState, {
+        kind: "galactic.payUpkeep",
+        paidUnitIds: [],
+        paidPdbPlanetIds: [],
+      }),
+    );
+  });
+
+  it("executes immediate Galactic Event effects before resolution and wires until_game_turn_end / permanent effects to target phases", () => {
+    let state = createGalacticTestState({ stage: "galactic_event", setupStage: "complete", turn: 1 });
+    state = {
+      ...state,
+      galacticEvents: {
+        catalog: {
+          ge_imm_loyalty: {
+            id: "ge_imm_loyalty",
+            name: "Galactic Unrest Wave",
+            targetPhase: "galactic_event",
+            visibility: "public",
+            duration: "immediate",
+            effects: [
+              {
+                kind: "shift_loyalty",
+                delta: 1,
+                direction: "toward_insurgent",
+                allowTriggerRebellion: false,
+              },
+            ],
+          },
+          ge_turn_reveal: {
+            id: "ge_turn_reveal",
+            name: "Sensor Sweep",
+            targetPhase: "movement",
+            visibility: "public",
+            duration: "until_game_turn_end",
+            effects: [{ kind: "reveal_enemy_military", scope: "planet", duration: "turn" }],
+          },
+          ge_perm_loyalty: {
+            id: "ge_perm_loyalty",
+            name: "Chronic Discontent",
+            targetPhase: "resource_administration",
+            visibility: "public",
+            duration: "permanent",
+            effects: [
+              {
+                kind: "shift_loyalty",
+                delta: 1,
+                direction: "toward_hegemony",
+                allowTriggerRebellion: false,
+              },
+            ],
+          },
+        },
+        drawPile: ["ge_imm_loyalty", "ge_turn_reveal", "ge_perm_loyalty"],
+        activeEvents: [],
+        resolvedEventIds: [],
+      },
+      units: {
+        u_heg_hidden: {
+          id: "u_heg_hidden",
+          templateId: "heg_vet",
+          role: "hegemony",
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map",
+          revealed: false,
+        },
+      },
+    };
+
+    // Turn 1: Immediate event executes shift_loyalty (-1) before being marked resolved
+    const t1Ev = resolveGalacticEventStage(state);
+    state = t1Ev.state;
+    assert.equal(state.galacticEvents.resolvedEventIds.includes("ge_imm_loyalty"), true);
+    assert.equal(state.planets["p_05"]?.loyalty, -1);
+    assert.deepEqual(t1Ev.beats[0]?.detail["appliedEffectKinds"], ["shift_loyalty"]);
+
+    // Advance Turn 1 -> Turn 2 (pay upkeep for u_heg_hidden so it remains on_map)
+    state = applyGalacticAction(state, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: ["u_heg_hidden"],
+      paidPdbPlanetIds: [],
+    }).state;
+    state = finishResourceAdministrationStage(state).state;
+    state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    assert.equal(state.turn, 2);
+
+    // Turn 2: Draw `until_game_turn_end` event targeting `movement` — does NOT fire yet during resource_administration
+    state = resolveGalacticEventStage(state).state;
+    assert.equal(state.units["u_heg_hidden"]?.revealed, false);
+
+    // Entering PT1 (`movement`) triggers the active event and reveals enemy military
+    state = applyGalacticAction(state, {
+      kind: "galactic.declareTaxation",
+      provinceId: "prov_1",
+      ratesByPlanetId: {},
+    }).state;
+    state = applyGalacticAction(state, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: ["u_heg_hidden"],
+      paidPdbPlanetIds: [],
+    }).state;
+    state = finishResourceAdministrationStage(state).state;
+    state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
+    assert.equal(state.units["u_heg_hidden"]?.revealed, true);
+
+    // Advance through PT2..PT4 so `ge_turn_reveal` expires at PT4
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    assert.equal(state.turn, 3);
+    assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_turn_reveal"), false);
+
+    // Re-hide unit and verify expired `ge_turn_reveal` no longer fires on Turn 3
+    state = {
+      ...state,
+      units: {
+        ...state.units,
+        u_heg_hidden: { ...state.units["u_heg_hidden"]!, revealed: false },
+      },
+    };
+
+    // Turn 3 draws `permanent` event targeting `resource_administration` -> fires immediately on entering resource_administration
+    const loyaltyBeforeTurn3 = state.planets["p_10"]!.loyalty;
+    state = resolveGalacticEventStage(state).state;
+    assert.equal(state.galacticEvents.activeEvents.some((e) => e.eventId === "ge_perm_loyalty"), true);
+    assert.equal(state.planets["p_10"]?.loyalty, loyaltyBeforeTurn3 + 1);
+
+    // Advance through Turn 3 -> Turn 4 and verify `permanent` event fires again on Turn 4's resource_administration
+    state = applyGalacticAction(state, {
+      kind: "galactic.declareTaxation",
+      provinceId: "prov_2",
+      ratesByPlanetId: {},
+    }).state;
+    state = applyGalacticAction(state, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: ["u_heg_hidden"],
+      paidPdbPlanetIds: [],
+    }).state;
+    state = finishResourceAdministrationStage(state).state;
+    state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
+    // Expired `ge_turn_reveal` did NOT re-reveal `u_heg_hidden`
+    assert.equal(state.units["u_heg_hidden"]?.revealed, false);
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    assert.equal(state.turn, 4);
+
+    const loyaltyBeforeTurn4 = state.planets["p_10"]!.loyalty;
+    state = resolveGalacticEventStage(state).state;
+    assert.equal(state.planets["p_10"]?.loyalty, loyaltyBeforeTurn4 + 1);
+  });
+
+  it("rejects Hegemony-occupied HQ relocation destinations at checkpoint and sets Tier 3 interruption cooldown before decrement", () => {
+    const base = createGalacticTestState({
+      hqMode: "relocatable_extension",
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+    });
+
+    // Occupied destination environ (Hegemony military unit present) -> rejected, origin retained,
+    // cooldown reset to default Tier 3 interruption cooldown (4) before checkpoint's -1 decrement (= 3).
+    const occupiedState = {
+      ...base,
+      hq: {
+        ...base.hq,
+        locationPlanetId: "p_05",
+        locationEnvironId: "env_p_05",
+        inTransitDestinationPlanetId: "p_06",
+        inTransitDestinationEnvironId: "env_p_06",
+        cooldownRemainingPlayerTurns: 8,
+      },
+      units: {
+        u_heg_occ: {
+          id: "u_heg_occ",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_06",
+          environId: "env_p_06",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const afterOccupied = runHegemonyCheckpoint(occupiedState).state;
+    assert.equal(afterOccupied.hq.locationPlanetId, "p_05");
+    assert.equal(afterOccupied.hq.locationEnvironId, "env_p_05");
+    assert.equal(afterOccupied.hq.inTransitDestinationPlanetId, null);
+    assert.equal(afterOccupied.hq.inTransitDestinationEnvironId, null);
+    assert.equal(afterOccupied.hq.cooldownRemainingPlayerTurns, 3);
+
+    // Custom `hqRelocationInterruptionCooldownPlayerTurns` override (6 -> 5 after checkpoint decrement)
+    const customOverrideState = {
+      ...occupiedState,
+      ruleset: {
+        ...occupiedState.ruleset,
+        hqRelocationInterruptionCooldownPlayerTurns: 6,
+      },
+    };
+    const afterCustomOverride = runHegemonyCheckpoint(customOverrideState).state;
+    assert.equal(afterCustomOverride.hq.locationPlanetId, "p_05");
+    assert.equal(afterCustomOverride.hq.cooldownRemainingPlayerTurns, 5);
+
+    // Unoccupied eligible destination completes relocation cleanly
+    const unoccupiedState = {
+      ...occupiedState,
+      units: {},
+    };
+    const afterUnoccupied = runHegemonyCheckpoint(unoccupiedState).state;
+    assert.equal(afterUnoccupied.hq.locationPlanetId, "p_06");
+    assert.equal(afterUnoccupied.hq.locationEnvironId, "env_p_06");
+    assert.equal(afterUnoccupied.hq.inTransitDestinationPlanetId, null);
+    assert.equal(afterUnoccupied.hq.cooldownRemainingPlayerTurns, 7);
+  });
 });

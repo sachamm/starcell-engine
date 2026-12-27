@@ -6,6 +6,7 @@
 import type { EntityId, EnvironId, PlanetId, Role, UnitId } from "../../core/ids.js";
 import { clampLoyalty } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
+import { applyActiveGalacticEventsForPhase } from "./events.js";
 import { applyTier3HqDestruction } from "./hq-fixed.js";
 import type {
   ArchiveRemoveTrapAction,
@@ -164,10 +165,14 @@ export function applyRevealSecret(
     consumed: placed.oneShot,
   });
 
-  // If an archive_intel secret discovers an archive-removable trap elsewhere or on this planet,
-  // or if a trap is discovered via archive_intel, queue mandatory archive trap removal when applicable.
+  // Mandatory archive trap removal is queued ONLY when an archive-removable trap
+  // is discovered via an archive discovery (`discoverySource === "archive"`),
+  // never on an ordinary Opposing Search reveal.
+  const discoverySource = action.discoverySource ?? "opposing_search";
   const archiveTrapTarget =
-    placed.secretType === "trap" && placed.removableByArchive ? action.planetId : state.pendingArchiveTrapPlanetId;
+    discoverySource === "archive" && placed.secretType === "trap" && placed.removableByArchive
+      ? action.planetId
+      : state.pendingArchiveTrapPlanetId;
 
   const nextState: GalacticState = {
     ...state,
@@ -188,6 +193,7 @@ export function applyRevealSecret(
       secretId: placed.secretId,
       secretType: placed.secretType,
       viaOrbitalIntel: Boolean(action.viaOrbitalIntel),
+      discoverySource,
     },
     patches: [makePatch("secret_revealed", [action.planetId])],
   });
@@ -428,7 +434,12 @@ export function applyRevealAssignment(
         liftedOnTurn: state.turn,
       },
     });
-    return { state: withBeat, beats: [beat] };
+    const pt1Events = applyActiveGalacticEventsForPhase(withBeat, [
+      "pt1_insurgent",
+      "player_turn",
+      "movement",
+    ]);
+    return { state: pt1Events.state, beats: [beat, ...pt1Events.beats] };
   }
 
   const cardId = state.strategicAssignments.queueOrder[state.strategicAssignments.nextIndex]!;
@@ -465,7 +476,12 @@ export function applyRevealAssignment(
     },
   });
 
-  return { state: withBeat, beats: [beat] };
+  const pt1Events = applyActiveGalacticEventsForPhase(withBeat, [
+    "pt1_insurgent",
+    "player_turn",
+    "movement",
+  ]);
+  return { state: pt1Events.state, beats: [beat, ...pt1Events.beats] };
 }
 
 export function validateReconstructAssignments(

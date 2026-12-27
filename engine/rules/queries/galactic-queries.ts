@@ -6,8 +6,11 @@
  */
 
 import type {
+  InstantVictoryPredicate,
   PlanetClassWeightsDef,
+  ScoringMetric,
   StrategicAssignmentDef,
+  SubjectSelector,
   VictoryConditionAstDef,
 } from "../../core/campaign.js";
 import type { RulesetConfig } from "../../core/config.js";
@@ -199,6 +202,9 @@ export interface PreviewAtrocityBacklashInput {
   readonly targetHasRevealedHq: boolean;
   readonly affectedProvincePlanetIds: readonly PlanetId[];
   readonly militaryUnitsInTarget: number;
+  readonly enemyMilitaryUnitsInTarget?: number;
+  readonly friendlyMilitaryUnitsInTarget?: number;
+  readonly actingUnitIncludedInTargetCount?: boolean;
   readonly operativesInTarget: number;
 }
 
@@ -700,9 +706,57 @@ export function previewAtrocityBacklash(
   const eligible = ineligibilityReason === null;
   const isDestroy = input.atrocityKind === "destroy_planet";
 
-  const estimatedMilitaryLossRange: readonly [number, number] = isDestroy
-    ? [input.militaryUnitsInTarget, input.militaryUnitsInTarget]
-    : [Math.min(1, input.militaryUnitsInTarget), Math.min(3, input.militaryUnitsInTarget)];
+  let estimatedMilitaryLossRange: readonly [number, number];
+  if (isDestroy) {
+    // Authoritative `destroy_planet` eliminates all on-map units on the target planet
+    // EXCEPT the acting unit (which is always located at the target planet).
+    if (
+      input.enemyMilitaryUnitsInTarget !== undefined ||
+      input.friendlyMilitaryUnitsInTarget !== undefined
+    ) {
+      const enemyCount = Math.max(
+        0,
+        input.enemyMilitaryUnitsInTarget ??
+          Math.max(0, input.militaryUnitsInTarget - (input.friendlyMilitaryUnitsInTarget ?? 0)),
+      );
+      const friendlyCount = Math.max(
+        0,
+        input.friendlyMilitaryUnitsInTarget ?? Math.max(0, input.militaryUnitsInTarget - enemyCount),
+      );
+      const nonActingFriendly =
+        input.actingUnitIncludedInTargetCount === false
+          ? friendlyCount
+          : Math.max(0, friendlyCount - 1);
+      const nonActingTotal = enemyCount + nonActingFriendly;
+      estimatedMilitaryLossRange = [nonActingTotal, nonActingTotal];
+    } else {
+      const nonActingTotal =
+        input.actingUnitIncludedInTargetCount === false
+          ? Math.max(0, input.militaryUnitsInTarget)
+          : Math.max(0, input.militaryUnitsInTarget - 1);
+      estimatedMilitaryLossRange = [nonActingTotal, nonActingTotal];
+    }
+  } else {
+    // Authoritative `devastate_environ` eliminates up to 2 ENEMY military units in the environ
+    // (never friendly units).
+    if (input.enemyMilitaryUnitsInTarget !== undefined) {
+      const enemyLosses = Math.min(2, Math.max(0, input.enemyMilitaryUnitsInTarget));
+      estimatedMilitaryLossRange = [enemyLosses, enemyLosses];
+    } else if (input.friendlyMilitaryUnitsInTarget !== undefined) {
+      const derivedEnemy = Math.max(
+        0,
+        input.militaryUnitsInTarget - Math.max(0, input.friendlyMilitaryUnitsInTarget),
+      );
+      const enemyLosses = Math.min(2, derivedEnemy);
+      estimatedMilitaryLossRange = [enemyLosses, enemyLosses];
+    } else {
+      const maxPossibleEnemy =
+        input.actingUnitIncludedInTargetCount === true
+          ? Math.max(0, input.militaryUnitsInTarget - 1)
+          : Math.max(0, input.militaryUnitsInTarget);
+      estimatedMilitaryLossRange = [0, Math.min(2, maxPossibleEnemy)];
+    }
+  }
 
   const estimatedOperativeWoundRange: readonly [number, number] = isDestroy
     ? [input.operativesInTarget > 0 ? 99 : 0, input.operativesInTarget > 0 ? 99 : 0]
@@ -744,26 +798,283 @@ export function previewAtrocityBacklash(
   };
 }
 
+function isQueryEvaluationWindowMatching(
+  ruleWindow: ExplainGalacticVictoryInput["evaluationWindow"],
+  currentWindow: ExplainGalacticVictoryInput["evaluationWindow"],
+): boolean {
+  if (ruleWindow === "immediate") {
+    return true;
+  }
+  if (ruleWindow === "end_of_hegemony_player_turn") {
+    return (
+      currentWindow === "end_of_hegemony_player_turn" ||
+      currentWindow === "end_of_game_turn"
+    );
+  }
+  return currentWindow === "end_of_game_turn";
+}
+
+function queryPredicateUsesHqRevealed(pred: InstantVictoryPredicate): boolean {
+  if (pred.kind === "hq_revealed") return true;
+  if (pred.kind === "all_of" || pred.kind === "any_of") {
+    return pred.predicates.some(queryPredicateUsesHqRevealed);
+  }
+  return false;
+}
+
+function evaluateQueryInstantPredicate(
+  input: ExplainGalacticVictoryInput,
+  predicate: InstantVictoryPredicate,
+  hideLiveHq: boolean,
+): boolean | null {
+  const activePlanets = input.planets.filter((p) => !p.isDestroyed);
+  const controlledBy = (role: Role): readonly GalacticVictoryPlanetInput[] =>
+    activePlanets.filter((p) => p.actualController === role);
+
+  switch (predicate.kind) {
+    case "all_of": {
+      let hasUnknown = false;
+      for (const child of predicate.predicates) {
+        const res = evaluateQueryInstantPredicate(input, child, hideLiveHq);
+        if (res === false) return false;
+        if (res === null) hasUnknown = true;
+      }
+      return hasUnknown ? null : true;
+    }
+    case "any_of": {
+      let hasUnknown = false;
+      for (const child of predicate.predicates) {
+        const res = evaluateQueryInstantPredicate(input, child, hideLiveHq);
+        if (res === true) return true;
+        if (res === null) hasUnknown = true;
+      }
+      return hasUnknown ? null : false;
+    }
+    case "any_planet_controlled":
+      return controlledBy(predicate.role).length > 0;
+    case "all_planets_controlled":
+      return (
+        activePlanets.length > 0 &&
+        activePlanets.every((p) => p.actualController === predicate.role)
+      );
+    case "specific_planet_plus_others_controlled": {
+      const controlledIds = controlledBy(predicate.role).map((p) => p.planetId);
+      if (!controlledIds.includes(predicate.planetId)) {
+        return false;
+      }
+      return controlledIds.length - 1 >= predicate.otherCount;
+    }
+    case "min_operatives_neutralized": {
+      const targetOps = input.operatives.filter(
+        (op) => op.role === predicate.targetRole && op.lane !== "reserve",
+      );
+      const neutralized = targetOps.filter(
+        (op) => op.lane === "eliminated" || op.lane === "prisoner",
+      ).length;
+      if (predicate.count === "all") {
+        return targetOps.length > 0 && neutralized === targetOps.length;
+      }
+      return neutralized >= predicate.count;
+    }
+    case "hq_revealed":
+      if (input.hqMode === "disabled") return false;
+      if (hideLiveHq || input.knownHqRevealed === null) return null;
+      return input.knownHqRevealed === true;
+    case "controlled_planet_count": {
+      const count = controlledBy(predicate.role).length;
+      if (predicate.op === "eq") return count === predicate.count;
+      if (predicate.op === "gte") return count >= predicate.count;
+      return count <= predicate.count;
+    }
+  }
+}
+
+function selectQueryPlanetsForSubject(
+  planets: readonly GalacticVictoryPlanetInput[],
+  subject: SubjectSelector,
+): readonly GalacticVictoryPlanetInput[] {
+  if (subject.kind === "named_planet_ids") {
+    const idSet = new Set(subject.planetIds);
+    return planets.filter((p) => idSet.has(p.planetId));
+  }
+  return planets;
+}
+
+function evaluateQueryScoringScheduleEntry(
+  input: ExplainGalacticVictoryInput,
+  entry: {
+    readonly scoringRole: Role;
+    readonly metric: ScoringMetric;
+    readonly subject: SubjectSelector;
+    readonly weight: number;
+    readonly planetClassWeights?: PlanetClassWeightsDef;
+    readonly cap?: number;
+  },
+  hideLiveHq: boolean,
+): number {
+  let raw = 0;
+  const weights = entry.planetClassWeights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
+
+  switch (entry.metric) {
+    case "controlled_planets_weighted": {
+      const planets = selectQueryPlanetsForSubject(input.planets, entry.subject);
+      for (const p of planets) {
+        if (!p.isDestroyed && p.actualController === entry.scoringRole) {
+          raw += classifyGalacticPlanet(p, weights).vpValue * entry.weight;
+        }
+      }
+      break;
+    }
+    case "political_loyalty_delta": {
+      const planets = selectQueryPlanetsForSubject(input.planets, entry.subject);
+      for (const p of planets) {
+        if (!p.isDestroyed) {
+          const init = p.initialLoyalty ?? 0;
+          const delta = entry.scoringRole === "hegemony" ? p.loyalty - init : init - p.loyalty;
+          raw += delta * entry.weight;
+        }
+      }
+      break;
+    }
+    case "operatives_eliminated": {
+      const targetRole =
+        entry.subject.kind === "all_role_operatives" || entry.subject.kind === "role"
+          ? entry.subject.role
+          : entry.scoringRole === "insurgent"
+            ? "hegemony"
+            : "insurgent";
+      const count = input.operatives.filter(
+        (op) => op.role === targetRole && op.lane === "eliminated",
+      ).length;
+      raw = count * entry.weight;
+      break;
+    }
+    case "operatives_captured": {
+      const targetRole =
+        entry.subject.kind === "all_role_operatives" || entry.subject.kind === "role"
+          ? entry.subject.role
+          : entry.scoringRole === "insurgent"
+            ? "hegemony"
+            : "insurgent";
+      const count = input.operatives.filter(
+        (op) => op.role === targetRole && op.lane === "prisoner",
+      ).length;
+      raw = count * entry.weight;
+      break;
+    }
+    case "intel_mission_vp_capped": {
+      const targetRole = entry.subject.kind === "role" ? entry.subject.role : entry.scoringRole;
+      raw = (input.intelMissionVpByRole?.[targetRole] ?? 0) * entry.weight;
+      break;
+    }
+    case "named_planet_subset_controlled": {
+      const planets = selectQueryPlanetsForSubject(input.planets, entry.subject);
+      const count = planets.filter(
+        (p) => !p.isDestroyed && p.actualController === entry.scoringRole,
+      ).length;
+      raw = count * entry.weight;
+      break;
+    }
+    case "hq_revealed_status": {
+      raw = !hideLiveHq && input.knownHqRevealed === true ? entry.weight : 0;
+      break;
+    }
+    case "rebellions_active": {
+      const planets = selectQueryPlanetsForSubject(input.planets, entry.subject);
+      const count = planets.filter(
+        (p) => !p.isDestroyed && p.controlState === "rebellion",
+      ).length;
+      raw = count * entry.weight;
+      break;
+    }
+  }
+
+  return entry.cap !== undefined ? Math.min(entry.cap, raw) : raw;
+}
+
+function buildDefaultQueryVictoryAst(turnLimit: number): VictoryConditionAstDef {
+  return {
+    instantPredicates: [
+      {
+        id: "instant_all_operatives_neutralized",
+        winner: "hegemony",
+        evaluationWindow: "immediate",
+        condition: {
+          kind: "min_operatives_neutralized",
+          targetRole: "insurgent",
+          count: "all",
+        },
+      },
+      {
+        id: "instant_exposed_hq_zero_planets",
+        winner: "hegemony",
+        evaluationWindow: "immediate",
+        condition: {
+          kind: "all_of",
+          predicates: [
+            { kind: "hq_revealed" },
+            { kind: "controlled_planet_count", role: "insurgent", op: "eq", count: 0 },
+          ],
+        },
+      },
+    ],
+    runningTerritorialSchedule: {
+      id: "insurgent_territorial_threshold",
+      role: "insurgent",
+      evaluationWindow: "end_of_hegemony_player_turn",
+      threshold: DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD,
+      weights: DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
+    },
+    endOfGameScoring: {
+      id: "turn_deadline_hegemony",
+      turnDeadline: turnLimit,
+      evaluationWindow: "end_of_game_turn",
+      deadlineScoreThreshold: {
+        role: "insurgent",
+        minScore: DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD,
+      },
+      tieBreaker: "hegemony",
+      schedules: [
+        {
+          scoringRole: "insurgent",
+          metric: "controlled_planets_weighted",
+          subject: { kind: "all_planets" },
+          weight: 1,
+          planetClassWeights: DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
+        },
+      ],
+    },
+    terminalPrecedence: [
+      "instant_all_operatives_neutralized",
+      "instant_exposed_hq_zero_planets",
+      "insurgent_territorial_threshold",
+      "turn_deadline_hegemony",
+    ],
+  };
+}
+
 /**
  * Pure Query 5: `explainGalacticVictory`
  */
 export function explainGalacticVictory(
   input: ExplainGalacticVictoryInput,
 ): Preview<GalacticVictoryExplanation> {
-  const ast = input.victoryConditionAst;
-  const weights = ast?.runningTerritorialSchedule?.weights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
+  const ast = input.victoryConditionAst ?? buildDefaultQueryVictoryAst(input.turnLimit);
+  const weights = ast.runningTerritorialSchedule?.weights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
   const scoringRole: Role =
-    ast?.runningTerritorialSchedule?.role ??
-    ast?.endOfGameScoring?.deadlineScoreThreshold?.role ??
-    ast?.endOfGameScoring?.schedules[0]?.scoringRole ??
+    ast.runningTerritorialSchedule?.role ??
+    ast.endOfGameScoring?.deadlineScoreThreshold?.role ??
+    ast.endOfGameScoring?.schedules[0]?.scoringRole ??
     "insurgent";
   const territorialThreshold =
-    ast?.runningTerritorialSchedule?.threshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
-  const turnDeadline = ast?.endOfGameScoring?.turnDeadline ?? input.turnLimit;
+    ast.runningTerritorialSchedule?.threshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
+  const turnDeadline = ast.endOfGameScoring?.turnDeadline ?? input.turnLimit;
 
+  const allInstantDisabled = Boolean(
+    input.ruleset?.variantFlags.graduatedEndgameWithoutInstantVictory,
+  );
   const exposedHqDisabledByVariant =
-    Boolean(input.ruleset?.variantFlags.disableExposedHqInstantDefeat) ||
-    Boolean(input.ruleset?.variantFlags.graduatedEndgameWithoutInstantVictory);
+    Boolean(input.ruleset?.variantFlags.disableExposedHqInstantDefeat) || allInstantDisabled;
   const exposedHqPredicateEnabled = !exposedHqDisabledByVariant;
 
   const planetBreakdown: PlanetVpEntry[] = [];
@@ -805,60 +1116,82 @@ export function explainGalacticVictory(
         ? null
         : input.knownHqRevealed === true && insurgentControlledPlanetCount === 0;
 
-  const terminalPrecedence: readonly EntityId[] =
-    ast?.terminalPrecedence ?? [
-      "instant_all_operatives_neutralized",
-      "instant_exposed_hq_zero_planets",
-      "insurgent_territorial_threshold",
-      "turn_deadline_hegemony",
-    ];
+  const terminalPrecedence: readonly EntityId[] = ast.terminalPrecedence;
+  const instantById = new Map(ast.instantPredicates.map((p) => [p.id, p]));
 
   let projectedWinnerNow: Role | null = null;
   let projectedReasonNow: string | null = null;
 
   for (const ruleId of terminalPrecedence) {
-    if (ruleId === "instant_all_operatives_neutralized" && allInsurgentOperativesNeutralized) {
-      projectedWinnerNow = "hegemony";
-      projectedReasonNow = "instant_all_operatives_neutralized";
-      break;
-    }
-    if (
-      ruleId === "instant_exposed_hq_zero_planets" &&
-      exposedHqPredicateEnabled &&
-      exposedHqZeroPlanetsEligible === true
-    ) {
-      projectedWinnerNow = "hegemony";
-      projectedReasonNow = "instant_exposed_hq_zero_planets";
-      break;
-    }
-    if (
-      ruleId === "insurgent_territorial_threshold" &&
-      (input.evaluationWindow === "end_of_hegemony_player_turn" ||
-        input.evaluationWindow === "end_of_game_turn") &&
-      insurgentTerritorialVp >= territorialThreshold
-    ) {
-      projectedWinnerNow = scoringRole;
-      projectedReasonNow = "insurgent_territorial_threshold";
-      break;
-    }
-    if (
-      ruleId === "turn_deadline_hegemony" &&
-      input.evaluationWindow === "end_of_game_turn" &&
-      input.turn >= turnDeadline
-    ) {
-      const deadlineThreshold = ast?.endOfGameScoring?.deadlineScoreThreshold;
-      const tieBreaker = ast?.endOfGameScoring?.tieBreaker ?? "hegemony";
-      if (deadlineThreshold !== undefined) {
-        projectedWinnerNow =
-          insurgentTerritorialVp >= deadlineThreshold.minScore
-            ? deadlineThreshold.role
-            : tieBreaker;
-      } else {
-        projectedWinnerNow =
-          insurgentTerritorialVp >= territorialThreshold ? scoringRole : tieBreaker;
+    // 1. Dynamic instant predicates from AST
+    const instant = instantById.get(ruleId);
+    if (instant !== undefined) {
+      if (allInstantDisabled) {
+        continue;
       }
-      projectedReasonNow = "turn_deadline_hegemony";
-      break;
+      if (exposedHqDisabledByVariant && queryPredicateUsesHqRevealed(instant.condition)) {
+        continue;
+      }
+      if (
+        isQueryEvaluationWindowMatching(instant.evaluationWindow, input.evaluationWindow) &&
+        evaluateQueryInstantPredicate(input, instant.condition, hideLiveHq) === true
+      ) {
+        projectedWinnerNow = instant.winner;
+        projectedReasonNow = instant.id;
+        break;
+      }
+      continue;
+    }
+
+    // 2. Dynamic running territorial schedule from AST
+    if (
+      ast.runningTerritorialSchedule !== undefined &&
+      ast.runningTerritorialSchedule.id === ruleId
+    ) {
+      const sched = ast.runningTerritorialSchedule;
+      if (
+        isQueryEvaluationWindowMatching(sched.evaluationWindow, input.evaluationWindow) &&
+        insurgentTerritorialVp >= sched.threshold
+      ) {
+        projectedWinnerNow = sched.role;
+        projectedReasonNow = sched.id;
+        break;
+      }
+      continue;
+    }
+
+    // 3. Dynamic end-of-game scoring from AST
+    if (ast.endOfGameScoring !== undefined && ast.endOfGameScoring.id === ruleId) {
+      const eog = ast.endOfGameScoring;
+      if (
+        isQueryEvaluationWindowMatching(eog.evaluationWindow, input.evaluationWindow) &&
+        input.turn >= eog.turnDeadline
+      ) {
+        const scoresByRole: Record<Role, number> = { insurgent: 0, hegemony: 0 };
+        for (const entry of eog.schedules) {
+          scoresByRole[entry.scoringRole] += evaluateQueryScoringScheduleEntry(
+            input,
+            entry,
+            hideLiveHq,
+          );
+        }
+
+        if (eog.deadlineScoreThreshold !== undefined) {
+          const thresholdRole = eog.deadlineScoreThreshold.role;
+          projectedWinnerNow =
+            scoresByRole[thresholdRole] >= eog.deadlineScoreThreshold.minScore
+              ? thresholdRole
+              : eog.tieBreaker;
+        } else if (scoresByRole.insurgent > scoresByRole.hegemony) {
+          projectedWinnerNow = "insurgent";
+        } else if (scoresByRole.hegemony > scoresByRole.insurgent) {
+          projectedWinnerNow = "hegemony";
+        } else {
+          projectedWinnerNow = eog.tieBreaker;
+        }
+        projectedReasonNow = eog.id;
+        break;
+      }
     }
   }
 

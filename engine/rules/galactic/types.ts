@@ -4,6 +4,7 @@
  */
 
 import type {
+  Effect,
   GalacticEventDef,
   PlanetarySecretDef,
   StrategicAssignmentDef,
@@ -202,6 +203,14 @@ export interface ActiveGalacticEventRecord {
   readonly name: string;
   readonly duration: GalacticEventDef["duration"];
   readonly drawnOnTurn: number;
+  readonly targetPhase?: string;
+}
+
+export interface ActiveGalacticEventModifier {
+  readonly eventId: EntityId;
+  readonly targetPhase: string;
+  readonly effect: Effect;
+  readonly appliedOnTurn: number;
 }
 
 export interface GalacticEventDeckState {
@@ -209,6 +218,7 @@ export interface GalacticEventDeckState {
   readonly drawPile: readonly EntityId[];
   readonly activeEvents: readonly ActiveGalacticEventRecord[];
   readonly resolvedEventIds: readonly EntityId[];
+  readonly activeEventModifiers?: readonly ActiveGalacticEventModifier[];
 }
 
 export interface StrategicAssignmentState {
@@ -431,6 +441,7 @@ export interface RevealSecretAction {
   readonly kind: "galactic.revealSecret";
   readonly planetId: PlanetId;
   readonly viaOrbitalIntel?: boolean;
+  readonly discoverySource?: "opposing_search" | "archive";
 }
 
 export interface ArchiveRemoveTrapAction {
