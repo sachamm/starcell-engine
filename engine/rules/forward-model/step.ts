@@ -20,6 +20,8 @@ import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../../core/planet-control.js";
 import {
   computePlanetTaxation,
+  DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
+  DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD,
   HEGEMONY_DEFAULT_RESOURCE_CAP,
   type TaxRateChoice,
 } from "../queries/galactic-queries.js";
@@ -28,6 +30,10 @@ import {
   lookupMilitaryCrtCell,
   resolveDefenseFireRoll,
 } from "../tables/military-crt.js";
+import {
+  differentialToOperativeColumnIndex,
+  lookupOperativeCrtCell,
+} from "../tables/operative-crt.js";
 import { lookupSearchCell, resolveSearchCheck } from "../tables/search.js";
 import { makeBernoulliNode, makeDieRollNode } from "./chance.js";
 import type {
@@ -145,6 +151,45 @@ export function evaluateForwardModelVictory(
   state: RulesState,
   reason: "turn_limit_vp" | "instant_victory" = "turn_limit_vp",
 ): ObservedTerminalOutcome {
+  // Tier 3 Galactic uses Galactic territorial VP (5/5/4/3/1) against threshold 26 (5068650978).
+  if (state.tier === "galactic") {
+    const weights = state.galacticPlanetClassWeights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
+    const threshold = state.galacticVpThreshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
+    let territorialVp = 0;
+
+    for (const planetId of state.planetOrder) {
+      const planet = state.planets[planetId];
+      if (planet === undefined || planet.controlState === "destroyed") continue;
+      const isInsControlled =
+        planet.actualController === "insurgent" ||
+        planet.controlState === "insurgent_controlled" ||
+        planet.controlState === "insurgent_state";
+      if (!isInsControlled) continue;
+
+      if (planet.isCentralGovernmentSeat) {
+        territorialVp += weights.centralSeat;
+      } else if (planet.isFirstProvinceCapital) {
+        territorialVp += weights.firstProvinceCapital;
+      } else if (planet.isProvincialCapital) {
+        territorialVp += weights.otherCapital;
+      } else if (planet.isStarFaringHomeworld) {
+        territorialVp += weights.starFaringHomeworld;
+      } else {
+        territorialVp += weights.standardPlanet;
+      }
+    }
+
+    const winner: Role = territorialVp >= threshold ? "insurgent" : "hegemony";
+    return {
+      winner,
+      reason,
+      finalVp: {
+        insurgent: territorialVp,
+        hegemony: territorialVp === 0 ? 0 : -territorialVp,
+      },
+    };
+  }
+
   const schedule = state.victorySchedule;
   let insurgentVp = 0;
 
@@ -1355,44 +1400,99 @@ export function step<S extends RulesState>(
         if (opsChanged) nextOps = detectedOps;
       }
 
-      // On successful search, resolve operative combat against first eligible detected enemy op
+      // On successful search, resolve operative combat via shared Operative CRT (5068650970)
+      // using real operative combat/endurance profiles for BOTH defender and searching operatives.
       if (found) {
         const targetIdx = nextOps.findIndex(
           (op) => op.role !== searchingRole && op.detected && op.lane === "mission_stack",
         );
         if (targetIdx >= 0) {
           const target = nextOps[targetIdx]!;
-          const combatRoll = chance.resolve(makeDieRollNode(`opcombat_${environId}`, 6));
-          if (combatRoll === 6) {
-            nextOps = nextOps.filter((_, i) => i !== targetIdx);
-            const curElim = nextEliminated ?? { insurgent: 0, hegemony: 0 };
-            nextEliminated = {
-              ...curElim,
-              [target.role]: curElim[target.role] + 1,
-            };
-            combatOutcome = "eliminated";
-          } else if (combatRoll === 5) {
-            nextOps = nextOps.map((op, i) =>
-              i === targetIdx ? { ...op, lane: "prisoner" as const } : op,
-            );
-            combatOutcome = "captured";
+          const targetStats = state.operativeStatsById?.[target.id];
+          const targetEndurance = targetStats?.endurance ?? 3;
+          const defenderRating = Math.max(0, (targetStats?.combat ?? 2) - target.wounds);
+
+          const searcherIndices: number[] = [];
+          let attackerRating = 0;
+          if (isMilitarySearch) {
+            for (const uid of env.unitIds) {
+              const u = state.units[uid];
+              if (u !== undefined && u.role === searchingRole) {
+                attackerRating += Math.max(0, u.environCombat);
+              }
+            }
+            if (attackerRating === 0) attackerRating = 2;
           } else {
-            const addedWounds = combatRoll <= 2 ? 1 : 2;
-            const totalWounds = target.wounds + addedWounds;
-            if (totalWounds >= 3) {
-              nextOps = nextOps.filter((_, i) => i !== targetIdx);
-              const curElim = nextEliminated ?? { insurgent: 0, hegemony: 0 };
-              nextEliminated = {
-                ...curElim,
-                [target.role]: curElim[target.role] + 1,
-              };
+            for (let i = 0; i < nextOps.length; i += 1) {
+              const op = nextOps[i]!;
+              if (
+                op.role === searchingRole &&
+                (op.lane === "mission_stack" || op.lane === "military_stack") &&
+                !op.disabledThisPhase
+              ) {
+                searcherIndices.push(i);
+                const sStats = state.operativeStatsById?.[op.id];
+                attackerRating += Math.max(0, (sStats?.combat ?? 2) - op.wounds);
+              }
+            }
+          }
+
+          const diff = attackerRating - defenderRating;
+          const colIdx = differentialToOperativeColumnIndex(diff);
+          const combatDie = chance.resolve(makeDieRollNode(`opcombat_${environId}`, 6));
+          const crtCell = lookupOperativeCrtCell(colIdx, combatDie);
+
+          const removedOpIds = new Set<string>();
+          const updatedOps = [...nextOps];
+          const curElim = nextEliminated ?? { insurgent: 0, hegemony: 0 };
+          let elimIns = curElim.insurgent;
+          let elimHeg = curElim.hegemony;
+
+          // Apply defender losses (target)
+          if (crtCell.defenderWounds > 0 || crtCell.defenderCapture) {
+            const nextWounds = target.wounds + crtCell.defenderWounds;
+            if (nextWounds >= targetEndurance) {
+              removedOpIds.add(target.id);
+              if (target.role === "insurgent") elimIns += 1;
+              else elimHeg += 1;
               combatOutcome = "eliminated";
+            } else if (crtCell.defenderCapture) {
+              updatedOps[targetIdx] = { ...target, wounds: nextWounds, lane: "prisoner" as const };
+              combatOutcome = "captured";
             } else {
-              nextOps = nextOps.map((op, i) =>
-                i === targetIdx ? { ...op, wounds: totalWounds } : op,
-              );
+              updatedOps[targetIdx] = { ...target, wounds: nextWounds };
               combatOutcome = "wounded";
             }
+          }
+
+          // Apply attacker losses to lead searching operative (when operative search)
+          if (
+            !isMilitarySearch &&
+            searcherIndices.length > 0 &&
+            (crtCell.attackerWounds > 0 || crtCell.attackerCapture)
+          ) {
+            const leadIdx = searcherIndices[0]!;
+            const leadOp = updatedOps[leadIdx]!;
+            const leadStats = state.operativeStatsById?.[leadOp.id];
+            const leadEndurance = leadStats?.endurance ?? 3;
+            const nextLeadWounds = leadOp.wounds + crtCell.attackerWounds;
+            if (nextLeadWounds >= leadEndurance) {
+              removedOpIds.add(leadOp.id);
+              if (leadOp.role === "insurgent") elimIns += 1;
+              else elimHeg += 1;
+            } else if (crtCell.attackerCapture) {
+              updatedOps[leadIdx] = { ...leadOp, wounds: nextLeadWounds, lane: "prisoner" as const };
+            } else {
+              updatedOps[leadIdx] = { ...leadOp, wounds: nextLeadWounds };
+            }
+          }
+
+          nextOps =
+            removedOpIds.size > 0
+              ? updatedOps.filter((op) => !removedOpIds.has(op.id))
+              : updatedOps;
+          if (elimIns !== curElim.insurgent || elimHeg !== curElim.hegemony) {
+            nextEliminated = { insurgent: elimIns, hegemony: elimHeg };
           }
         }
       }

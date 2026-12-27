@@ -9,7 +9,7 @@
  */
 
 import type { ActionPayload } from "../../core/actions.js";
-import type { ScenarioDef, VictoryScheduleDef } from "../../core/campaign.js";
+import type { PlanetClassWeightsDef, ScenarioDef, VictoryScheduleDef } from "../../core/campaign.js";
 import type { PublicCatalog } from "../../core/catalog.js";
 import type { HqMode, RulesetConfig, RulesTier } from "../../core/config.js";
 import type { DecisionKind } from "../../core/decisions.js";
@@ -85,7 +85,9 @@ export interface RulesPlanetState {
   readonly provinceId?: string;
   readonly taxValue?: number;
   readonly isProvincialCapital?: boolean;
+  readonly isFirstProvinceCapital?: boolean;
   readonly isCentralGovernmentSeat?: boolean;
+  readonly isStarFaringHomeworld?: boolean;
   readonly taxScheduleSlot?: number;
 }
 
@@ -149,6 +151,11 @@ export interface RulesState {
   readonly resolvedSearchKeys?: readonly string[];
   readonly taxationResolvedThisTurn?: boolean;
   readonly operativeIntelligenceById?: Readonly<Record<string, number>>;
+  readonly operativeStatsById?: Readonly<
+    Record<string, { readonly combat: number; readonly endurance: number; readonly intelligence: number }>
+  >;
+  readonly galacticVpThreshold?: number;
+  readonly galacticPlanetClassWeights?: PlanetClassWeightsDef;
   readonly planetOrder: readonly PlanetId[];
   readonly planets: Readonly<Record<PlanetId, RulesPlanetState>>;
   readonly environs: Readonly<Record<EnvironId, RulesEnvironState>>;

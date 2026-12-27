@@ -141,7 +141,9 @@ export function determinize(
       readonly provinceId?: string;
       readonly taxValue?: number;
       readonly isProvincialCapital?: boolean;
+      readonly isFirstProvinceCapital?: boolean;
       readonly isCentralGovernmentSeat?: boolean;
+      readonly isStarFaringHomeworld?: boolean;
       readonly taxScheduleSlot?: number;
     }
   >();
@@ -158,8 +160,14 @@ export function determinize(
         ...(typeof pRec["isProvincialCapital"] === "boolean"
           ? { isProvincialCapital: pRec["isProvincialCapital"] }
           : {}),
+        ...(typeof pRec["isFirstProvinceCapital"] === "boolean"
+          ? { isFirstProvinceCapital: pRec["isFirstProvinceCapital"] }
+          : {}),
         ...(typeof pRec["isCentralGovernmentSeat"] === "boolean"
           ? { isCentralGovernmentSeat: pRec["isCentralGovernmentSeat"] }
+          : {}),
+        ...(typeof pRec["isStarFaringHomeworld"] === "boolean"
+          ? { isStarFaringHomeworld: pRec["isStarFaringHomeworld"] }
           : {}),
         ...(typeof pRec["taxScheduleSlot"] === "number"
           ? { taxScheduleSlot: pRec["taxScheduleSlot"] }
@@ -183,9 +191,20 @@ export function determinize(
     }
   }
   const operativeIntelligenceById: Record<string, number> = {};
+  const operativeStatsById: Record<
+    string,
+    { readonly combat: number; readonly endurance: number; readonly intelligence: number }
+  > = {};
   for (const ch of rules.catalog.characters) {
     if (typeof ch.intelligence === "number") {
       operativeIntelligenceById[ch.id] = ch.intelligence;
+    }
+    if (typeof ch.combat === "number" && typeof ch.endurance === "number") {
+      operativeStatsById[ch.id] = {
+        combat: ch.combat,
+        endurance: ch.endurance,
+        intelligence: typeof ch.intelligence === "number" ? ch.intelligence : 1,
+      };
     }
   }
 
@@ -290,8 +309,14 @@ export function determinize(
       ...(pMeta?.isProvincialCapital !== undefined
         ? { isProvincialCapital: pMeta.isProvincialCapital }
         : {}),
+      ...(pMeta?.isFirstProvinceCapital !== undefined
+        ? { isFirstProvinceCapital: pMeta.isFirstProvinceCapital }
+        : {}),
       ...(pMeta?.isCentralGovernmentSeat !== undefined
         ? { isCentralGovernmentSeat: pMeta.isCentralGovernmentSeat }
+        : {}),
+      ...(pMeta?.isStarFaringHomeworld !== undefined
+        ? { isStarFaringHomeworld: pMeta.isStarFaringHomeworld }
         : {}),
       ...(pMeta?.taxScheduleSlot !== undefined ? { taxScheduleSlot: pMeta.taxScheduleSlot } : {}),
     };
@@ -367,6 +392,7 @@ export function determinize(
     ...(Object.keys(operativeIntelligenceById).length > 0
       ? { operativeIntelligenceById }
       : {}),
+    ...(Object.keys(operativeStatsById).length > 0 ? { operativeStatsById } : {}),
     planetOrder,
     planets,
     environs,

@@ -11,6 +11,7 @@ import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
 import { validateDeclareTaxation } from "../../engine/rules/galactic/economy.js";
 import type { GalacticState } from "../../engine/rules/galactic/types.js";
+import { evaluateGalacticVictory } from "../../engine/rules/galactic/victory.js";
 import { computePlanetTaxation } from "../../engine/rules/queries/galactic-queries.js";
 import { lookupSearchCell } from "../../engine/rules/tables/search.js";
 import { computeInsurgentVp, evaluateInstantVictory, evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
@@ -1235,8 +1236,8 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     };
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("search-conseq-seed", 1, 1));
-    // Force search die = 1 (index 0 => found on Search Table) and operative combat die = 5 (index 4 => captured)
-    const forcedChance = EnumeratingChanceSource.withFixedChoices([0, 4]);
+    // Force search die = 1 (index 0 => found on Search Table) and operative CRT die = 3 (index 2 => "1/0*" capture at diff 0)
+    const forcedChance = EnumeratingChanceSource.withFixedChoices([0, 2]);
     const res = step(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "operative" } },
@@ -2126,5 +2127,282 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     );
     assert.equal(samePlanetCalls, 0, "Same-planet movement must incur zero PDB defense fire");
     assert.equal(samePlanetRes.state.units["u_ins_raider"]!.environId, "env_1_b");
+  });
+
+  it("5068650965: enumerates valid payloads for mandatory loss.allocate, loss.allocateTransit, and stack.overflow passing IntentKernel.validateIntent()", () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const { host } = createStarSystemSession(campaign, "scn_flashpoint", "mandatory-loss-seed");
+
+    // Place Hegemony forces first so Hegemony units are deployed on the board
+    const initView = host.getRoleView("hegemony");
+    const initObsV2 = host.getObservedStateV2("hegemony");
+    const rules: PublicRules = {
+      rulesHash: "mandatory_loss_test",
+      ruleset: initView.catalog.ruleset,
+      catalog: initView.catalog,
+    };
+    const initReq = host.getWireDecisionRequest("hegemony");
+    if (initReq) {
+      const initSpace = buildLegalActionSpace(initObsV2, rules, {
+        kind: initReq.kind,
+        context: initReq.context,
+      });
+      const firstAction = initSpace.enumerate()[0];
+      assert.ok(firstAction !== undefined);
+      const submitRes = host.submitSessionDecision("hegemony", {
+        decisionToken: initReq.decisionToken,
+        action: {
+          kind: firstAction.type as typeof initReq.kind,
+          payload: firstAction.data ?? {},
+        },
+      });
+      assert.equal(submitRes.ok, true);
+    }
+
+    const roleView = host.getRoleView("hegemony");
+    const obsV2 = host.getObservedStateV2("hegemony");
+
+    // Collect two Hegemony revealed units from obsV2
+    const hegUnits: { id: string; combat: number }[] = [];
+    for (const p of obsV2.planets) {
+      for (const e of p.environs) {
+        for (const m of e.military) {
+          if (m.kind === "revealed_unit" && m.role === "hegemony") {
+            hegUnits.push({ id: m.unitId, combat: m.environCombat });
+          }
+        }
+      }
+    }
+    assert.ok(hegUnits.length >= 2, "Expected at least 2 Hegemony units in minimal-sandbox");
+    const eligibleUnitIds = [hegUnits[0]!.id, hegUnits[1]!.id];
+
+    const intentKernel = createIntentKernel();
+    const mandatoryCases = [
+      {
+        kind: "loss.allocate" as const,
+        context: {
+          context: "military_combat",
+          lossCeiling: hegUnits[0]!.combat,
+          maxFeasibleRemoval: hegUnits[0]!.combat,
+          eligibleUnitIds,
+        },
+      },
+      {
+        kind: "loss.allocateTransit" as const,
+        context: {
+          context: "defense_fire",
+          lossCeiling: hegUnits[0]!.combat,
+          maxFeasibleRemoval: hegUnits[0]!.combat,
+          eligibleUnitIds,
+        },
+      },
+      {
+        kind: "stack.overflow" as const,
+        context: {
+          context: "stack_overflow",
+          lossCeiling: 1,
+          maxFeasibleRemoval: 1,
+          eligibleUnitIds,
+        },
+      },
+    ];
+
+    for (const mc of mandatoryCases) {
+      const space = buildLegalActionSpace(obsV2, rules, { kind: mc.kind, context: mc.context });
+      const actions = space.enumerate();
+      assert.ok(actions.length > 0, `Expected non-empty enumeration for ${mc.kind}`);
+      for (const action of actions) {
+        assert.equal(action.type, mc.kind);
+        const validation = intentKernel.validateIntent(
+          roleView.observed,
+          { promptId: "p_test", role: "hegemony", kind: mc.kind, context: mc.context },
+          { kind: mc.kind, payload: action.data ?? {} },
+          roleView.catalog,
+        );
+        assert.equal(
+          validation.valid,
+          true,
+          `Enumerated ${mc.kind} action rejected by IntentKernel: ${validation.valid ? "ok" : validation.reason}`,
+        );
+      }
+    }
+  });
+
+  it("5068650970: resolves search combat using operative combat/endurance profiles (superior defender wounds/eliminates searching operative)", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        characters: [
+          { id: "op_weak_searcher", name: "Weak Searcher", role: "hegemony", combat: 1, endurance: 2, intelligence: 2 },
+          { id: "op_superior_def", name: "Superior Defender", role: "insurgent", combat: 9, endurance: 5, intelligence: 2 },
+          { id: "op_inferior_def", name: "Inferior Defender", role: "insurgent", combat: 1, endurance: 2, intelligence: 1 },
+        ] as never,
+      },
+    };
+
+    const makeSearchSim = (defenderId: string): SimState =>
+      determinize(
+        {
+          ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
+          phase: "search",
+          activeTurnRole: "insurgent",
+          eliminatedOperativesByRole: { insurgent: 0, hegemony: 0 },
+          planets: [
+            {
+              id: "planet_1",
+              controlState: "hegemony_controlled",
+              actualController: "hegemony",
+              loyalty: 1,
+              coupMarker: false,
+              pdbLevel: 1,
+              pdbStatus: "up",
+              popularSurgeEnvironId: null,
+              environs: [
+                {
+                  id: "env_1_a",
+                  planetId: "planet_1",
+                  military: [],
+                  operatives: [
+                    {
+                      id: "op_weak_searcher",
+                      role: "hegemony",
+                      environId: "env_1_a",
+                      lane: "mission_stack",
+                      wounds: 0,
+                      detected: false,
+                      actedThisTurn: false,
+                      disabledThisPhase: false,
+                      ownedPossessionIds: [],
+                      possessionCount: 0,
+                      transportId: null,
+                      guardedById: null,
+                    },
+                    {
+                      id: defenderId,
+                      role: "insurgent",
+                      environId: "env_1_a",
+                      lane: "mission_stack",
+                      wounds: 0,
+                      detected: true,
+                      actedThisTurn: false,
+                      disabledThisPhase: false,
+                      ownedPossessionIds: null,
+                      possessionCount: null,
+                      transportId: null,
+                      guardedById: null,
+                    },
+                  ],
+                  missionGroups: [],
+                  hasInsurgentCamp: false,
+                  reactionStatus: "available",
+                },
+              ],
+            },
+          ],
+        },
+        rules,
+        {},
+        deriveDecisionRng("op-crt-search-seed", 1, 1),
+      );
+
+    // Against superior defender (diff = 1 - 9 = -8 => col <=-7): on combat die 1 (4/0), searcher (endurance 2) is ELIMINATED!
+    const superiorRes = step(
+      makeSearchSim("op_superior_def"),
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 23, hidingValue: 1 } },
+      EnumeratingChanceSource.withFixedChoices([0]),
+    );
+    assert.equal(
+      superiorRes.state.environs["env_1_a"]!.operatives.some((o) => o.id === "op_weak_searcher"),
+      false,
+      "Superior defender must eliminate weak searcher on die 1",
+    );
+    assert.equal(superiorRes.state.eliminatedOperativesByRole?.hegemony, 1);
+    assert.equal(
+      superiorRes.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_superior_def")!.wounds,
+      0,
+    );
+
+    // Against inferior defender (diff = 0 => col 0): on combat die 6 (0/2), defender (endurance 2) is ELIMINATED while searcher takes 0 wounds!
+    const inferiorRes = step(
+      makeSearchSim("op_inferior_def"),
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 23, hidingValue: 1 } },
+      EnumeratingChanceSource.withFixedChoices([5]),
+    );
+    assert.equal(
+      inferiorRes.state.environs["env_1_a"]!.operatives.some((o) => o.id === "op_weak_searcher"),
+      true,
+    );
+    assert.equal(
+      inferiorRes.state.environs["env_1_a"]!.operatives.some((o) => o.id === "op_inferior_def"),
+      false,
+      "Inferior defender must be eliminated on die 6",
+    );
+    assert.equal(inferiorRes.state.eliminatedOperativesByRole?.insurgent, 1);
+  });
+
+  it("5068650978: applies Galactic territorial VP (3 VP < 26 threshold => Hegemony deadline victory) on Turn 20 PT4 matching evaluateGalacticVictory()", () => {
+    const rules = makeRules("galactic", "relocatable_extension");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("galactic", "relocatable_extension", "hegemony", 3),
+      turn: 20,
+      turnLimit: 20,
+      turnSlot: 4,
+      playerTurnOrdinal: 80,
+      phase: "end_of_turn_checkpoint",
+      activeTurnRole: "hegemony",
+      planets: makeObservedFixture("galactic", "relocatable_extension", "hegemony", 3).planets.map((p) => ({
+        ...p,
+        controlState: "insurgent_controlled",
+        actualController: "insurgent",
+      })),
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("gal-deadline-vp-seed", 1, 1));
+    const res = step(
+      sim,
+      { type: "advance_phase" },
+      new RngChanceSource(deriveDecisionRng("gal-deadline-vp-seed", 2, 1)),
+    );
+
+    // Build matching authoritative GalacticState for evaluateGalacticVictory() parity check
+    const authGalactic = {
+      turn: 20,
+      turnLimit: 20,
+      turnSlot: 4,
+      playerTurnOrdinal: 80,
+      stage: "end_of_turn_checkpoint",
+      territorialVpThreshold: 26,
+      ruleset: {
+        variantFlags: {
+          disableExposedHqInstantDefeat: false,
+          graduatedEndgameWithoutInstantVictory: false,
+        },
+      },
+      hq: { mode: "relocatable_extension", revealed: false, destroyed: false },
+      operatives: {
+        op_ins_1: { id: "op_ins_1", role: "insurgent", lane: "mission_stack" },
+      },
+      planets: {
+        planet_1: { id: "planet_1", actualController: "insurgent", politicalState: "active", isCentralGovernmentSeat: false, isFirstProvinceCapital: false, isProvincialCapital: false, isStarFaringHomeworld: false },
+        planet_2: { id: "planet_2", actualController: "insurgent", politicalState: "active", isCentralGovernmentSeat: false, isFirstProvinceCapital: false, isProvincialCapital: false, isStarFaringHomeworld: false },
+        planet_3: { id: "planet_3", actualController: "insurgent", politicalState: "active", isCentralGovernmentSeat: false, isFirstProvinceCapital: false, isProvincialCapital: false, isStarFaringHomeworld: false },
+      },
+    } as unknown as GalacticState;
+
+    const authOutcome = evaluateGalacticVictory(authGalactic, "end_of_game_turn");
+    assert.ok(authOutcome !== null);
+    assert.equal(authOutcome.winner, "hegemony");
+    assert.equal(authOutcome.insurgentTerritorialVp, 3);
+
+    assert.equal(res.terminal, true);
+    assert.ok(res.outcome !== null);
+    assert.equal(res.outcome.winner, authOutcome.winner);
+    assert.equal(res.outcome.finalVp.insurgent, 3);
   });
 });

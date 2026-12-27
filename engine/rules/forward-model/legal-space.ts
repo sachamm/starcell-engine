@@ -383,6 +383,116 @@ export function buildLegalActionSpace(
         return createLegalActionSpace(actions);
       }
 
+      case "stack.overflow":
+      case "loss.allocateTransit":
+      case "loss.allocate": {
+        const maxFeasible =
+          typeof ctx["maxFeasibleRemoval"] === "number" ? ctx["maxFeasibleRemoval"] : 0;
+        const eligibleUnitIds = Array.isArray(ctx["eligibleUnitIds"])
+          ? (ctx["eligibleUnitIds"] as readonly string[])
+          : [];
+        const contextKind =
+          typeof ctx["context"] === "string"
+            ? ctx["context"]
+            : activePrompt.kind === "stack.overflow"
+              ? "stack_overflow"
+              : activePrompt.kind === "loss.allocateTransit"
+                ? "defense_fire"
+                : "military_combat";
+
+        if (eligibleUnitIds.length === 0 || maxFeasible <= 0) {
+          actions.push({ type: activePrompt.kind, data: { unitIds: [] } });
+          return createLegalActionSpace(actions);
+        }
+
+        const weights = new Map<string, number>();
+        for (const uid of eligibleUnitIds) {
+          if (contextKind === "stack_overflow") {
+            weights.set(uid, 1);
+          } else {
+            let weight = 1;
+            for (const env of allEnvirons) {
+              const found = env.military.find(
+                (m) => m.kind === "revealed_unit" && m.unitId === uid,
+              );
+              if (found !== undefined && found.kind === "revealed_unit") {
+                weight = found.environCombat;
+                break;
+              }
+            }
+            weights.set(uid, weight);
+          }
+        }
+
+        const subsets: (readonly string[])[] = [];
+        const chosen: string[] = [];
+        const dfs = (idx: number, sum: number): void => {
+          if (subsets.length >= 16) return;
+          if (sum === maxFeasible) {
+            subsets.push([...chosen]);
+            return;
+          }
+          if (sum > maxFeasible || idx >= eligibleUnitIds.length) return;
+          const uid = eligibleUnitIds[idx]!;
+          const w = weights.get(uid) ?? 1;
+          chosen.push(uid);
+          dfs(idx + 1, sum + w);
+          chosen.pop();
+          dfs(idx + 1, sum);
+        };
+        dfs(0, 0);
+
+        for (const sub of subsets) {
+          actions.push({ type: activePrompt.kind, data: { unitIds: sub } });
+        }
+        if (actions.length === 0) {
+          actions.push({ type: activePrompt.kind, data: { unitIds: [] } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "base.detect": {
+        actions.push({ type: "base.detect", data: { attempt: true } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "base.fire": {
+        actions.push({ type: "base.fire", data: { fire: true } });
+        actions.push({ type: "base.fire", data: { fire: false } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "search.respond": {
+        actions.push({ type: "search.respond", data: { engage: true } });
+        actions.push({ type: "search.respond", data: { engage: false } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "opcombat.engage": {
+        actions.push({
+          type: "opcombat.engage",
+          data: { engage: true, mode: "firefight", objective: "capture" },
+        });
+        actions.push({
+          type: "opcombat.engage",
+          data: { engage: true, mode: "firefight", objective: "kill" },
+        });
+        actions.push({ type: "opcombat.engage", data: { engage: false } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "opcombat.posture": {
+        actions.push({ type: "opcombat.posture", data: { withdraw: false } });
+        actions.push({ type: "opcombat.posture", data: { withdraw: true } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "opcombat.resolveDisabled": {
+        actions.push({ type: "opcombat.resolveDisabled", data: { outcome: "capture" } });
+        actions.push({ type: "opcombat.resolveDisabled", data: { outcome: "kill" } });
+        return createLegalActionSpace(actions);
+      }
+
       case "galactic.declareTaxation": {
         actions.push(...enumerateTaxationActions(obs, rules, ctx));
         return createLegalActionSpace(actions);
