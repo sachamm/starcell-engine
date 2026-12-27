@@ -1391,6 +1391,85 @@ describe("Galactic audit — per-seat Galactic Event choices & multi-stat", () =
     if (!s2.ok) return;
     assert.equal(s2.session.result?.state.resources.hegemony, base.resources.hegemony + 2);
     assert.equal(s2.session.result?.state.resources.insurgent, base.resources.insurgent + 3);
+
+    // Resuming a session with pre-existing selections in baseScope preserves them in replay and extracted maps
+    const resumed = beginGalacticEventChoiceSession(base, overlappingEvent, {
+      chosenOptionIds: ["shared_a"],
+    });
+    assert.equal(buildSeatGalacticEventPrompt(base, resumed)?.chooserRole, "insurgent");
+    const resumedDone = submitGalacticEventSeatChoice(base, overlappingEvent, resumed, {
+      chooserRole: "insurgent",
+      selectedIds: ["shared_b"],
+    });
+    assert.equal(resumedDone.ok, true);
+    if (!resumedDone.ok) return;
+    assert.deepEqual(
+      extractGalacticEventSelectionMaps(resumedDone.session).chosenOptionIdByEventId?.[
+        overlappingEvent.id
+      ],
+      ["shared_a", "shared_b"],
+    );
+    assert.equal(resumedDone.session.result?.state.resources.hegemony, base.resources.hegemony + 1);
+    assert.equal(
+      resumedDone.session.result?.state.resources.insurgent,
+      base.resources.insurgent + 3,
+    );
+  });
+
+  it("supports multi-count subversion alternatives in per-seat event sessions", () => {
+    const base = createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" });
+    const state: GalacticState = {
+      ...base,
+      activeRole: "insurgent",
+      unitTemplates: {
+        ...base.unitTemplates,
+        heg_elite: { ...base.unitTemplates["heg_elite"]!, category: "line" },
+        heg_vet: { ...base.unitTemplates["heg_vet"]!, category: "militia" },
+      },
+      units: {
+        u_e1: unit("u_e1", "heg_elite", "hegemony", "p_18", true),
+        u_r1: unit("u_r1", "heg_vet", "hegemony", "p_18", true),
+        u_r2: unit("u_r2", "heg_vet", "hegemony", "p_18", true),
+      },
+    };
+    const subvertEvent: GalacticEventDef = {
+      id: "ge_subvert_alt",
+      name: "Defection Choice",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "galactic_event",
+      effects: [
+        {
+          kind: "subvert_enemy_units",
+          chooser: "non_phasing",
+          removeOptions: [
+            { unitCategory: "line", count: 1 },
+            { unitCategory: "militia", count: 2 },
+          ],
+          spawnUnitCategory: "insurgent_garrison",
+          matchEnvironType: true,
+          onOverStack: "withhold",
+        },
+      ],
+    };
+    const s0 = beginGalacticEventChoiceSession(state, subvertEvent, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    });
+    const p0 = buildSeatGalacticEventPrompt(state, s0)!;
+    assert.equal(p0.chooserRole, "hegemony");
+    assert.deepEqual(p0.allowedCounts, [1, 2]);
+    // Selecting the 2-unit alternative succeeds
+    const s1 = submitGalacticEventSeatChoice(state, subvertEvent, s0, {
+      chooserRole: "hegemony",
+      selectedIds: ["u_r1", "u_r2"],
+    });
+    assert.equal(s1.ok, true);
+    if (!s1.ok) return;
+    assert.equal(s1.session.result?.state.units["u_r1"]?.status, "eliminated");
+    assert.equal(s1.session.result?.state.units["u_r2"]?.status, "eliminated");
+    assert.equal(s1.session.result?.state.units["u_e1"]?.status, "on_map");
   });
 
   it("collects multiple modify_stat choices via chosenStats array through smoke-tiers and resolveGalacticEventStage", () => {
@@ -1476,6 +1555,19 @@ describe("Galactic audit — declarative open_atrocity_opportunity & checkpoint 
       { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent" },
     ).state;
     assert.equal(outOfWindow.atrocityOpportunity.active, false);
+
+    // Explicit scope: "environ" with missing or mismatched environ is a safe no-op (never broadens to planet)
+    const missingEnv = executeGalacticEventEffects(missionState, eventDef, {
+      planetId: "p_05",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(missingEnv.atrocityOpportunity.active, false);
+    const mismatchedEnv = executeGalacticEventEffects(missionState, eventDef, {
+      planetId: "p_05",
+      environId: "env_p_06",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(mismatchedEnv.atrocityOpportunity.active, false);
 
     // In-window execution automatically opens opportunity and prompts deciderRole
     const opened = executeGalacticEventEffects(missionState, eventDef, {

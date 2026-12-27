@@ -57,6 +57,8 @@ export interface RequiredPlayerChoice {
   readonly chooserRole: Role;
   readonly choiceIndex: number;
   readonly requiredCount: number;
+  /** Distinct legal selection counts when a choice supports multiple alternatives (e.g. subversion). */
+  readonly allowedCounts?: readonly number[];
   /**
    * Authoritative candidates. HOST-ONLY: may name concealed units, so it must never reach a
    * client except through `buildGalacticPrompt`, which redacts it per seat.
@@ -2824,6 +2826,9 @@ function applySingleGalacticEffect(
             }
           }
           const feasibleOptionIds = [...unionIds].sort(compareOrdinal);
+          const allowedCounts = Array.from(
+            new Set(feasibleOptions.map((fo) => fo.opt.count)),
+          ).sort((a, b) => a - b);
           return {
             ok: false,
             missingChoice: {
@@ -2831,7 +2836,8 @@ function applySingleGalacticEffect(
               chooser: effect.chooser,
               chooserRole,
               choiceIndex: currentIdx,
-              requiredCount: feasibleOptions[0]!.opt.count,
+              requiredCount: allowedCounts[0]!,
+              ...(allowedCounts.length > 1 ? { allowedCounts: Object.freeze(allowedCounts) } : {}),
               feasibleOptionIds,
               reason: `subvert_enemy_units (${effect.chooser}) #${currentIdx} for event "${eventId}" requires an explicit legal chosenUnitIds selection from the ${chooserRole} seat.`,
             },
@@ -4176,14 +4182,16 @@ function applySingleGalacticEffect(
           : effect.decider === "opponent"
             ? enemyRole
             : effect.decider;
-      const environId =
-        effect.scope === "planet"
-          ? null
-          : scope?.environId !== undefined &&
-              Object.hasOwn(state.environs, scope.environId) &&
-              state.environs[scope.environId]!.planetId === scopedPlanetId
-            ? scope.environId
-            : null;
+      const resolvedEnvironId =
+        scope?.environId !== undefined &&
+        Object.hasOwn(state.environs, scope.environId) &&
+        state.environs[scope.environId]!.planetId === scopedPlanetId
+          ? scope.environId
+          : null;
+      if (effect.scope === "environ" && resolvedEnvironId === null) {
+        return { ok: true, state };
+      }
+      const environId = effect.scope === "planet" ? null : resolvedEnvironId;
       const opened = openAtrocityOpportunity(state, {
         triggerRole: actorRole,
         deciderRole,
@@ -4644,6 +4652,7 @@ export interface SeatRedactedGalacticEventPrompt {
   readonly choiceKind: RequiredPlayerChoice["kind"];
   readonly choiceIndex: number;
   readonly requiredCount: number;
+  readonly allowedCounts?: readonly number[];
   /** Execution-point seat-visible options only; concealed opponent IDs are never exposed. */
   readonly options: readonly string[];
 }
@@ -4721,6 +4730,56 @@ function appendEventChoiceSelection(
   }
 }
 
+function stripSelectionFieldsFromScope(
+  baseScope: EffectExecutionScope | undefined,
+): EffectExecutionScope | undefined {
+  if (baseScope === undefined) {
+    return undefined;
+  }
+  const {
+    chosenOptionId: _o1,
+    chosenOptionIds: _o2,
+    chosenUnitIds: _u1,
+    chosenUnitIdGroups: _u2,
+    chosenOperativeIds: _op1,
+    chosenOperativeIdGroups: _op2,
+    chosenPossessionIds: _p1,
+    chosenStat: _s1,
+    chosenStats: _s2,
+    ...rest
+  } = baseScope;
+  return Object.keys(rest).length > 0 ? Object.freeze(rest) : undefined;
+}
+
+function extractInitialSelectionsFromScope(
+  baseScope: EffectExecutionScope | undefined,
+): GalacticEventChoiceSelections {
+  if (baseScope === undefined) {
+    return EMPTY_EVENT_CHOICE_SELECTIONS;
+  }
+  const optionIds = resolveChoiceSelections(baseScope);
+  const unitIdGroups = resolveUnitGroupSelections(baseScope);
+  const operativeIdGroups = resolveOperativeGroupSelections(baseScope);
+  const possessionIds = baseScope.chosenPossessionIds ?? [];
+  const stats = resolveStatSelections(baseScope);
+  if (
+    optionIds.length === 0 &&
+    unitIdGroups.length === 0 &&
+    operativeIdGroups.length === 0 &&
+    possessionIds.length === 0 &&
+    stats.length === 0
+  ) {
+    return EMPTY_EVENT_CHOICE_SELECTIONS;
+  }
+  return Object.freeze({
+    optionIds: Object.freeze([...optionIds]),
+    unitIdGroups: Object.freeze(unitIdGroups.map((g) => Object.freeze([...g]))),
+    operativeIdGroups: Object.freeze(operativeIdGroups.map((g) => Object.freeze([...g]))),
+    possessionIds: Object.freeze([...possessionIds]),
+    stats: Object.freeze([...stats]),
+  });
+}
+
 /**
  * Starts a per-seat choice-collection session for a Galactic Event, pausing at the first choice
  * with execution-point visibility already attached.
@@ -4730,19 +4789,19 @@ export function beginGalacticEventChoiceSession(
   def: GalacticEventDef,
   baseScope?: EffectExecutionScope,
 ): GalacticEventChoiceSession {
-  const frozenBaseScope =
-    baseScope !== undefined ? Object.freeze({ ...baseScope }) : undefined;
+  const initialSelections = extractInitialSelectionsFromScope(baseScope);
+  const frozenBaseScope = stripSelectionFieldsFromScope(baseScope);
   const exec = executeGalacticEventEffects(
     state,
     def,
-    eventSelectionsToScope(EMPTY_EVENT_CHOICE_SELECTIONS, frozenBaseScope),
+    eventSelectionsToScope(initialSelections, frozenBaseScope),
   );
   if (exec.pendingChoice !== undefined) {
     return Object.freeze({
       eventId: def.id,
       ...(frozenBaseScope !== undefined ? { baseScope: frozenBaseScope } : {}),
       rng: state.rng,
-      selections: EMPTY_EVENT_CHOICE_SELECTIONS,
+      selections: initialSelections,
       pendingChoice: exec.pendingChoice,
       result: null,
     });
@@ -4751,7 +4810,7 @@ export function beginGalacticEventChoiceSession(
     eventId: def.id,
     ...(frozenBaseScope !== undefined ? { baseScope: frozenBaseScope } : {}),
     rng: exec.state.rng,
-    selections: EMPTY_EVENT_CHOICE_SELECTIONS,
+    selections: initialSelections,
     pendingChoice: null,
     result: exec,
   });
@@ -4775,6 +4834,7 @@ export function buildSeatGalacticEventPrompt(
     choiceKind: choice.kind,
     choiceIndex: choice.choiceIndex,
     requiredCount: choice.requiredCount,
+    ...(choice.allowedCounts !== undefined ? { allowedCounts: choice.allowedCounts } : {}),
     options: Object.freeze(getSeatVisibleChoiceOptions(state, choice)),
   });
 }
@@ -4808,7 +4868,8 @@ export function submitGalacticEventSeatChoice(
     };
   }
   const answer = submission.selectedIds;
-  if (answer.length !== choice.requiredCount) {
+  const allowedCounts = choice.allowedCounts ?? [choice.requiredCount];
+  if (!allowedCounts.includes(answer.length)) {
     return {
       ok: false,
       reason: "The submitted selection does not satisfy the pending Galactic Event choice.",

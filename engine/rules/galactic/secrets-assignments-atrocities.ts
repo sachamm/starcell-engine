@@ -358,8 +358,9 @@ function advanceSecretResolution(
     }
     let ids = named;
     if (named.length < answer.length) {
-      // Any `requiredCount` distinct candidates are legal for a chooser who does not own them.
-      if (answer.length !== choice.requiredCount) {
+      // Any `requiredCount` (or legal alternative count) distinct candidates are legal.
+      const allowedCounts = choice.allowedCounts ?? [choice.requiredCount];
+      if (!allowedCounts.includes(answer.length)) {
         return stop;
       }
       // The dedicated `setup` stream keeps this draw from changing dice the effects already used.
