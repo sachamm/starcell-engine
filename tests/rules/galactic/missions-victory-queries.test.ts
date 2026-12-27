@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   applyGalacticAction,
+  authorizeOrbitalStrikeAttempt,
   computeGalacticTerritorialVp,
   evaluateGalacticVictory,
   GALACTIC_DECISION_KINDS,
@@ -260,10 +261,27 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       false,
     );
 
-    // 4. Orbital Strike: partial suppression (expires at PT4) vs zero-success counterfire/exposure
+    // 4. Orbital Strike requires and consumes an authorized attempt; supports partial suppression vs zero-success counterfire
     // p_06 has pdbLevel 1 up -> authoritative difficulty = 7; op_ins_1 navigation = 3
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_06",
+        targetEnvironId: "env_p_06",
+        attributeUsed: "navigation",
+      }).valid,
+      false,
+    );
+    const strikeAuthState = authorizeOrbitalStrikeAttempt(state, {
+      actorRole: "insurgent",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_06",
+      targetEnvironId: "env_p_06",
+    }).state;
     const partial = resolveOrbitalStrikeWithRoll(
-      state,
+      strikeAuthState,
       {
         kind: "galactic.orbitalStrike",
         actorRole: "insurgent",
@@ -277,13 +295,26 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(partial.detail?.["outcomeBand"], "partial_suppression");
     assert.equal(partial.state.environs["env_p_06"]?.suppressed, true);
     assert.equal(partial.state.operatives["op_ins_1"]?.detected, false);
+    assert.equal(partial.state.pendingOrbitalStrike, null);
+    // Repeated submission without a fresh authorized attempt is rejected
+    assert.equal(
+      validateGalacticAction(partial.state, {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_06",
+        targetEnvironId: "env_p_06",
+        attributeUsed: "navigation",
+      }).valid,
+      false,
+    );
 
     // Environ suppression expires cleanly at PT4 end-of-turn checkpoint
     const afterPt4 = runHegemonyCheckpoint({ ...partial.state, stage: "pt4_hegemony" }).state;
     assert.equal(afterPt4.environs["env_p_06"]?.suppressed, false);
 
     const zeroSuccess = resolveOrbitalStrikeWithRoll(
-      state,
+      strikeAuthState,
       {
         kind: "galactic.orbitalStrike",
         actorRole: "insurgent",

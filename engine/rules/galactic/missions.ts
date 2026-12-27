@@ -19,6 +19,7 @@ import type {
   GalacticUnitState,
   GalacticValidationResult,
   OrbitalStrikeAction,
+  PendingOrbitalStrikeState,
   QuestionPrisonerAction,
   ResourceTheftAction,
   SpecialQuestAction,
@@ -712,10 +713,66 @@ export function computeOrbitalStrikeDifficulty(state: GalacticState, targetPlane
   return 6 + pdbDefense;
 }
 
+/**
+ * Authorizes a single Orbital Strike mission attempt to be resolved by `galactic.orbitalStrike`.
+ */
+export function authorizeOrbitalStrikeAttempt(
+  state: GalacticState,
+  params: PendingOrbitalStrikeState,
+): GalacticStepResult {
+  const opCheck = validateOperativeAvailableForMission(state, params.operativeId, params.actorRole);
+  if (!opCheck.valid) {
+    throw new Error(opCheck.reason);
+  }
+  const planet = Object.hasOwn(state.planets, params.targetPlanetId)
+    ? state.planets[params.targetPlanetId]
+    : undefined;
+  const environ = Object.hasOwn(state.environs, params.targetEnvironId)
+    ? state.environs[params.targetEnvironId]
+    : undefined;
+  if (planet === undefined || planet.politicalState === "destroyed") {
+    throw new Error(`Target planet "${params.targetPlanetId}" is invalid or destroyed.`);
+  }
+  if (environ === undefined || environ.planetId !== planet.id) {
+    throw new Error(
+      `Target environ "${params.targetEnvironId}" does not belong to "${params.targetPlanetId}".`,
+    );
+  }
+  const nextState: GalacticState = {
+    ...state,
+    pendingOrbitalStrike: Object.freeze({ ...params }),
+  };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.orbital_strike_authorized",
+    actorRole: params.actorRole,
+    procedureRoot: "galactic.missions",
+    summary: `Authorized Orbital Strike attempt by "${params.operativeId}" on "${params.targetEnvironId}".`,
+    detail: {
+      actorRole: params.actorRole,
+      operativeId: params.operativeId,
+      targetPlanetId: params.targetPlanetId,
+      targetEnvironId: params.targetEnvironId,
+    },
+  });
+  return { state: withBeat, beats: [beat] };
+}
+
 export function validateOrbitalStrike(
   state: GalacticState,
   action: OrbitalStrikeAction,
 ): GalacticValidationResult {
+  if (
+    state.pendingOrbitalStrike === null ||
+    state.pendingOrbitalStrike.actorRole !== action.actorRole ||
+    state.pendingOrbitalStrike.operativeId !== action.operativeId ||
+    state.pendingOrbitalStrike.targetPlanetId !== action.targetPlanetId ||
+    state.pendingOrbitalStrike.targetEnvironId !== action.targetEnvironId
+  ) {
+    return {
+      valid: false,
+      reason: "galactic.orbitalStrike requires an authorized Orbital Strike mission attempt.",
+    };
+  }
   const opCheck = validateOperativeAvailableForMission(state, action.operativeId, action.actorRole);
   if (!opCheck.valid) {
     return opCheck;
@@ -808,6 +865,7 @@ export function resolveOrbitalStrikeWithRoll(
 
   const nextState: GalacticState = {
     ...state,
+    pendingOrbitalStrike: null,
     rng: nextRng,
     units: updatedUnits,
     environs: {

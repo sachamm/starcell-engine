@@ -22,6 +22,7 @@ import {
   clearPhaseDisabledOperatives,
   executeGalacticEventEffects,
 } from "./events.js";
+import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/planet-control.js";
 import { isPlanetHqEligible } from "./hq-fixed.js";
 import type {
   ActiveGalacticEventRecord,
@@ -217,6 +218,8 @@ export function resolveGalacticEventStage(state: GalacticState): GalacticStepRes
     // Taxation is strictly excluded on Turn 1; start directly at upkeep on Turn 1.
     resourceAdminSubStage: state.turn === 1 ? "upkeep" : "taxation",
     upkeepCompletedThisTurn: false,
+    purchaseCompletedByRole: { hegemony: false, insurgent: false },
+    pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
   };
 
   if (topId !== undefined) {
@@ -396,6 +399,7 @@ function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
     operatives: updatedOperatives,
     pendingResourceTheft: null,
     pendingQuestioningResolution: null,
+    pendingOrbitalStrike: null,
   };
 }
 
@@ -548,13 +552,56 @@ export function runHegemonyCheckpoint(
   for (const [pid, planet] of Object.entries(current.planets)) {
     const suppressionExpired =
       isEndOfTurn && planet.suppressedUntilTurn !== null && current.turn >= planet.suppressedUntilTurn;
-    const nextControlState =
-      planet.controlState === "rebellion_stopped" && planet.actualController === "hegemony"
-        ? "hegemony_controlled"
-        : planet.controlState;
+
+    let nextControlState = planet.controlState;
+    let nextActualController = planet.actualController;
+
+    if (planet.politicalState !== "destroyed") {
+      let hasHegemonyMil = false;
+      let hasInsurgentMil = false;
+      for (const unit of Object.values(current.units)) {
+        if (unit.status !== "on_map" || unit.planetId !== pid) {
+          continue;
+        }
+        if (unit.role === "hegemony") hasHegemonyMil = true;
+        if (unit.role === "insurgent") hasInsurgentMil = true;
+      }
+      const presence = classifyMilitaryPresence(hasHegemonyMil, hasInsurgentMil);
+      const cell = lookupPlanetControlCell(
+        planet.controlState,
+        planet.pdbStatus,
+        presence,
+        current.ruleset,
+      );
+
+      if (cell.note1InterphaseToInsurgent) {
+        nextControlState = "insurgent_controlled";
+        nextActualController = lookupPlanetControlCell(
+          "insurgent_controlled",
+          planet.pdbStatus,
+          presence,
+          current.ruleset,
+        ).actualController;
+      } else if (
+        cell.note3InstantHegemonyControl ||
+        (planet.controlState === "rebellion_stopped" && cell.actualController === "hegemony")
+      ) {
+        nextControlState = "hegemony_controlled";
+        nextActualController = lookupPlanetControlCell(
+          "hegemony_controlled",
+          planet.pdbStatus,
+          presence,
+          current.ruleset,
+        ).actualController;
+      } else {
+        nextActualController = cell.actualController;
+      }
+    }
+
     updatedPlanets[pid] = {
       ...planet,
       controlState: nextControlState,
+      actualController: nextActualController,
       suppressedUntilTurn: suppressionExpired ? null : planet.suppressedUntilTurn,
     };
   }
@@ -704,6 +751,8 @@ export function runHegemonyCheckpoint(
     activeRole: "hegemony",
     subPhase: "start",
     upkeepCompletedThisTurn: false,
+    purchaseCompletedByRole: { hegemony: false, insurgent: false },
+    pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
     resourceAdminSubStage: "taxation",
     checkpointLog: [...current.checkpointLog, checkpointEntry],
   };

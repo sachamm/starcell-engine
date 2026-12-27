@@ -407,6 +407,9 @@ export function applyPayUpkeep(
       hegemony: nextResources,
     },
     upkeepCompletedThisTurn: true,
+    purchaseCompletedByRole: { hegemony: false, insurgent: false },
+    pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
+    activeRole: "hegemony",
     resourceAdminSubStage: "purchase",
   };
 
@@ -449,6 +452,12 @@ export function validatePurchaseUnits(
     return {
       valid: false,
       reason: `Unit purchases are only valid during the purchase sub-stage (current sub-stage: "${state.resourceAdminSubStage}").`,
+    };
+  }
+  if (state.purchaseCompletedByRole[action.role]) {
+    return {
+      valid: false,
+      reason: `${action.role} has already completed unit purchases on Turn ${state.turn}.`,
     };
   }
 
@@ -617,6 +626,12 @@ export function applyPurchaseUnits(
     }
   }
 
+  const nextPurchaseCompleted: Readonly<Record<Role, boolean>> = {
+    ...state.purchaseCompletedByRole,
+    [action.role]: true,
+  };
+  const bothRolesPurchased = nextPurchaseCompleted.hegemony && nextPurchaseCompleted.insurgent;
+
   let nextState: GalacticState = {
     ...state,
     units: updatedUnits,
@@ -626,7 +641,13 @@ export function applyPurchaseUnits(
       ...state.resources,
       [action.role]: clampRoleResources(state, action.role, state.resources[action.role] - totalCost),
     },
-    resourceAdminSubStage: "pdb_posture",
+    purchaseCompletedByRole: nextPurchaseCompleted,
+    resourceAdminSubStage: bothRolesPurchased ? "pdb_posture" : "purchase",
+    activeRole: bothRolesPurchased
+      ? "hegemony"
+      : nextPurchaseCompleted.hegemony
+        ? "insurgent"
+        : "hegemony",
   };
 
   const beats = [];
@@ -791,6 +812,12 @@ export function validateAdjustPdbPosture(
       reason: `PDB posture adjustments are only valid during the pdb_posture sub-stage (current sub-stage: "${state.resourceAdminSubStage}").`,
     };
   }
+  if (state.pdbPostureCompletedByRole[action.role]) {
+    return {
+      valid: false,
+      reason: `${action.role} has already completed PDB posture adjustments on Turn ${state.turn}.`,
+    };
+  }
 
   let totalCost = 0;
   const seenPlanets = new Set<PlanetId>();
@@ -899,6 +926,12 @@ export function applyAdjustPdbPosture(
     }
   }
 
+  const nextPdbCompleted: Readonly<Record<Role, boolean>> = {
+    ...state.pdbPostureCompletedByRole,
+    [action.role]: true,
+  };
+  const bothRolesAdjusted = nextPdbCompleted.hegemony && nextPdbCompleted.insurgent;
+
   let nextState: GalacticState = {
     ...state,
     planets: updatedPlanets,
@@ -906,7 +939,13 @@ export function applyAdjustPdbPosture(
       ...state.resources,
       [action.role]: clampRoleResources(state, action.role, state.resources[action.role] - totalCost),
     },
-    resourceAdminSubStage: "done",
+    pdbPostureCompletedByRole: nextPdbCompleted,
+    resourceAdminSubStage: bothRolesAdjusted ? "done" : "pdb_posture",
+    activeRole: bothRolesAdjusted
+      ? "hegemony"
+      : nextPdbCompleted.hegemony
+        ? "insurgent"
+        : "hegemony",
   };
 
   const beats = [];

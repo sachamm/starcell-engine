@@ -387,6 +387,20 @@ export function buildGalacticPrompt(
     });
   }
 
+  if (state.pendingOrbitalStrike !== null) {
+    return Object.freeze({
+      promptId,
+      role: state.pendingOrbitalStrike.actorRole,
+      kind: "galactic.orbitalStrike",
+      passLabel: "Abort Strike",
+      context: Object.freeze({
+        operativeId: state.pendingOrbitalStrike.operativeId,
+        targetPlanetId: state.pendingOrbitalStrike.targetPlanetId,
+        targetEnvironId: state.pendingOrbitalStrike.targetEnvironId,
+      }),
+    });
+  }
+
   if (state.stage === "setup") {
     if (state.setupStage === "setup_place_secrets") {
       return Object.freeze({
@@ -445,21 +459,23 @@ export function buildGalacticPrompt(
       });
     }
     if (state.resourceAdminSubStage === "purchase") {
+      const nextRole: Role = !state.purchaseCompletedByRole.hegemony ? "hegemony" : "insurgent";
       return Object.freeze({
         promptId,
-        role: state.activeRole,
+        role: nextRole,
         kind: "galactic.purchaseUnits",
         passLabel: "Skip Purchases",
-        context: Object.freeze({ turn: state.turn, role: state.activeRole }),
+        context: Object.freeze({ turn: state.turn, role: nextRole }),
       });
     }
     if (state.resourceAdminSubStage === "pdb_posture") {
+      const nextRole: Role = !state.pdbPostureCompletedByRole.hegemony ? "hegemony" : "insurgent";
       return Object.freeze({
         promptId,
-        role: state.activeRole,
+        role: nextRole,
         kind: "galactic.adjustPdbPosture",
         passLabel: "Keep Current PDB Posture",
-        context: Object.freeze({ turn: state.turn, role: state.activeRole }),
+        context: Object.freeze({ turn: state.turn, role: nextRole }),
       });
     }
   }

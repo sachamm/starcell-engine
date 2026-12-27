@@ -403,6 +403,8 @@ export function createGalacticTestState(options?: {
     subPhase: "start",
     resourceAdminSubStage: "taxation",
     upkeepCompletedThisTurn: false,
+    purchaseCompletedByRole: { hegemony: false, insurgent: false },
+    pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
     ruleset,
     resourceCaps: {
       hegemony: HEGEMONY_RESOURCE_CAP,
@@ -494,6 +496,7 @@ export function createGalacticTestState(options?: {
     pendingIntelRewardRole: null,
     pendingResourceTheft: null,
     pendingQuestioningResolution: null,
+    pendingOrbitalStrike: null,
     populationHomeworldPlanetIds: ["p_04"],
     rng: createRng(options?.seed ?? 42),
     outcome: null,

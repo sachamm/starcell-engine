@@ -4,6 +4,8 @@ import {
   applyGalacticAction,
   applyLocalUprisingMilitia,
   buildGalacticPrompt,
+  computeGalacticTerritorialVp,
+  executeGalacticEventEffects,
   finishInsurgentPlayerTurn,
   finishResourceAdministrationStage,
   isOperativeExcludedByQuestioning,
@@ -999,5 +1001,162 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     const afterPt4Cleanup = runHegemonyCheckpoint(indepRevealState).state;
     assert.equal(afterPt4Cleanup.units["u_indep"]?.revealed, true);
     assert.equal(afterPt4Cleanup.units["u_turn"]?.revealed, false);
+  });
+
+  it("requires both roles to finish purchases and PDB posture before advancing Resource Administration sub-stages", () => {
+    let state = createGalacticTestState({ stage: "galactic_event", setupStage: "complete", turn: 1 });
+    state = resolveGalacticEventStage(state).state;
+    state = applyGalacticAction(state, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
+    }).state;
+
+    // Purchase sub-stage prompts Hegemony first; completing Hegemony stays in `purchase` and prompts Insurgent
+    assert.equal(buildGalacticPrompt(state, "p-buy-1")?.role, "hegemony");
+    state = applyGalacticAction(state, {
+      kind: "galactic.purchaseUnits",
+      role: "hegemony",
+      purchases: [],
+    }).state;
+    assert.equal(state.resourceAdminSubStage, "purchase");
+    assert.equal(buildGalacticPrompt(state, "p-buy-2")?.role, "insurgent");
+    // Duplicate Hegemony purchase is rejected
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.purchaseUnits",
+        role: "hegemony",
+        purchases: [],
+      }).valid,
+      false,
+    );
+
+    // Completing Insurgent advances sub-stage to `pdb_posture` and prompts Hegemony
+    state = applyGalacticAction(state, {
+      kind: "galactic.purchaseUnits",
+      role: "insurgent",
+      purchases: [],
+    }).state;
+    assert.equal(state.resourceAdminSubStage, "pdb_posture");
+    assert.equal(buildGalacticPrompt(state, "p-pdb-1")?.role, "hegemony");
+
+    // Completing Hegemony PDB stays in `pdb_posture` and prompts Insurgent; duplicate Hegemony rejected
+    state = applyGalacticAction(state, {
+      kind: "galactic.adjustPdbPosture",
+      role: "hegemony",
+      adjustments: [],
+    }).state;
+    assert.equal(state.resourceAdminSubStage, "pdb_posture");
+    assert.equal(buildGalacticPrompt(state, "p-pdb-2")?.role, "insurgent");
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.adjustPdbPosture",
+        role: "hegemony",
+        adjustments: [],
+      }).valid,
+      false,
+    );
+
+    // Completing Insurgent advances sub-stage to `done`
+    state = applyGalacticAction(state, {
+      kind: "galactic.adjustPdbPosture",
+      role: "insurgent",
+      adjustments: [],
+    }).state;
+    assert.equal(state.resourceAdminSubStage, "done");
+  });
+
+  it("converts eligible rebellion planets via Control Matrix Note 1 before evaluating checkpoint victory", () => {
+    let state = createGalacticTestState({
+      turn: 5,
+      turnLimit: 20,
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+    });
+
+    // Build 25 VP of insurgent_controlled planets:
+    // p_01 (5) + p_02 (4) + p_03 (4) + p_04 (3) + p_05..p_13 (9 * 1 = 9) = 25 VP
+    // Plus p_14 (1 VP standard planet) in `rebellion` with PDB up & zero Hegemony military (actualController: "neither")
+    const planets = { ...state.planets };
+    for (let i = 1; i <= 13; i += 1) {
+      const pid = `p_${String(i).padStart(2, "0")}`;
+      planets[pid] = {
+        ...planets[pid]!,
+        controlState: "insurgent_controlled",
+        actualController: "insurgent",
+      };
+    }
+    planets["p_14"] = {
+      ...planets["p_14"]!,
+      controlState: "rebellion",
+      pdbStatus: "up",
+      actualController: "neither",
+    };
+    state = { ...state, planets };
+    assert.equal(computeGalacticTerritorialVp(state, "insurgent"), 25);
+
+    // Checkpoint converts p_14 -> insurgent_controlled / insurgent (Note 1) BEFORE victory check -> 26 VP Insurgent win
+    const checked = runHegemonyCheckpoint(state).state;
+    assert.equal(checked.planets["p_14"]?.controlState, "insurgent_controlled");
+    assert.equal(checked.planets["p_14"]?.actualController, "insurgent");
+    assert.equal(checked.stage, "game_over");
+    assert.equal(checked.outcome?.winner, "insurgent");
+    assert.equal(checked.outcome?.reason, "insurgent_territorial_threshold");
+    assert.equal(checked.outcome?.insurgentTerritorialVp, 26);
+  });
+
+  it("samples choose_one with chooser: random across all feasible options and advances RNG state", () => {
+    const randomEvent = {
+      id: "ge_random_branch",
+      name: "Volatile Signal",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "choose_one" as const,
+          chooser: "random" as const,
+          onNoneFeasible: "skip" as const,
+          options: [
+            {
+              id: "opt_up",
+              effects: [
+                {
+                  kind: "shift_loyalty" as const,
+                  delta: 1,
+                  direction: "toward_hegemony" as const,
+                  allowTriggerRebellion: false,
+                },
+              ],
+            },
+            {
+              id: "opt_down",
+              effects: [
+                {
+                  kind: "shift_loyalty" as const,
+                  delta: 1,
+                  direction: "toward_insurgent" as const,
+                  allowTriggerRebellion: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const observedDeltas = new Set<number>();
+    let rngAdvanced = false;
+    for (let seed = 1; seed <= 40; seed += 1) {
+      const s = createGalacticTestState({ seed, stage: "galactic_event", setupStage: "complete" });
+      const res = executeGalacticEventEffects(s, randomEvent);
+      observedDeltas.add(res.state.planets["p_05"]!.loyalty - s.planets["p_05"]!.loyalty);
+      if (JSON.stringify(res.state.rng) !== JSON.stringify(s.rng)) {
+        rngAdvanced = true;
+      }
+    }
+    assert.equal(rngAdvanced, true);
+    assert.equal(observedDeltas.has(1), true);
+    assert.equal(observedDeltas.has(-1), true);
   });
 });

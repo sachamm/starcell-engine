@@ -89,7 +89,11 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
 
     // Upgrading HQ PDB level using resource-track points reveals HQ
     pdbState = applyGalacticAction(
-      { ...pdbState, resourceAdminSubStage: "pdb_posture" },
+      {
+        ...pdbState,
+        resourceAdminSubStage: "pdb_posture",
+        pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
+      },
       {
         kind: "galactic.adjustPdbPosture",
         role: "insurgent",
@@ -601,5 +605,120 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     }).state;
     assert.equal(onUrban.planets["p_19"]?.loyalty, loyalty19);
     assert.equal(onUrban.units["u_heg_mil"]?.status, "eliminated");
+  });
+
+  it("restricts Planetary Secret heal_operatives (same_stack) to the discoverer's exact role/environ/lane stack", () => {
+    const base = createGalacticTestState({ stage: "pt1_insurgent", setupStage: "complete" });
+    const healSecret = {
+      id: "sec_beacon_heal",
+      name: "Beacon Sanctuary",
+      secretType: "special_site" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: false,
+      rebellionResourceExempt: true,
+      effects: [{ kind: "heal_operatives" as const, scope: "same_stack" as const, amount: "all" as const }],
+    };
+
+    const state = {
+      ...base,
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+      environs: {
+        ...base.environs,
+        env_p_18_b: {
+          id: "env_p_18_b",
+          planetId: "p_18",
+          environType: "urban" as const,
+          isHqEligible: false,
+          devastated: false,
+          suppressed: false,
+        },
+      },
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_beacon_heal: healSecret,
+      },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_beacon_heal",
+          secretType: "special_site" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: true,
+          oneShot: false,
+          consumed: false,
+        },
+      },
+      operatives: {
+        op_ins_disc: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_disc",
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "mission_stack" as const,
+          wounds: 2,
+        },
+        op_ins_stackmate: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_stackmate",
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "mission_stack" as const,
+          wounds: 1,
+        },
+        op_ins_other_lane: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_other_lane",
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "military_stack" as const,
+          wounds: 2,
+        },
+        op_ins_other_env: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_other_env",
+          planetId: "p_18",
+          environId: "env_p_18_b",
+          lane: "mission_stack" as const,
+          wounds: 2,
+        },
+        op_ins_prisoner: {
+          ...base.operatives["op_ins_prisoner"]!,
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "prisoner" as const,
+          wounds: 2,
+        },
+        op_heg_enemy: {
+          ...base.operatives["op_heg_1"]!,
+          id: "op_heg_enemy",
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "mission_stack" as const,
+          wounds: 2,
+        },
+      },
+    };
+
+    const res = applyGalacticAction(state, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      environId: "env_p_18",
+      discovererOperativeId: "op_ins_disc",
+    }).state;
+
+    // Only discovering operative and stackmate in (insurgent, env_p_18, mission_stack) are healed
+    assert.equal(res.operatives["op_ins_disc"]?.wounds, 0);
+    assert.equal(res.operatives["op_ins_stackmate"]?.wounds, 0);
+    // Other lane, other environ, prisoner, and enemy operative remain untouched
+    assert.equal(res.operatives["op_ins_other_lane"]?.wounds, 2);
+    assert.equal(res.operatives["op_ins_other_env"]?.wounds, 2);
+    assert.equal(res.operatives["op_ins_prisoner"]?.wounds, 2);
+    assert.equal(res.operatives["op_heg_enemy"]?.wounds, 2);
   });
 });

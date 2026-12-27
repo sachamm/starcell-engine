@@ -323,6 +323,13 @@ export interface PendingQuestioningResolutionState {
   readonly prisonerId: OperativeId;
 }
 
+export interface PendingOrbitalStrikeState {
+  readonly actorRole: Role;
+  readonly operativeId: OperativeId;
+  readonly targetPlanetId: PlanetId;
+  readonly targetEnvironId: EnvironId;
+}
+
 export interface GalacticVictoryOutcome {
   readonly winner: Role;
   readonly reason: string;
@@ -344,6 +351,8 @@ export interface GalacticState {
   readonly subPhase: string;
   readonly resourceAdminSubStage: GalacticResourceAdminSubStage;
   readonly upkeepCompletedThisTurn: boolean;
+  readonly purchaseCompletedByRole: Readonly<Record<Role, boolean>>;
+  readonly pdbPostureCompletedByRole: Readonly<Record<Role, boolean>>;
   readonly ruleset: RulesetConfig;
   readonly resourceCaps: Readonly<Record<Role, number>>;
   readonly resources: Readonly<Record<Role, number>>;
@@ -369,6 +378,7 @@ export interface GalacticState {
   readonly pendingIntelRewardRole: Role | null;
   readonly pendingResourceTheft: PendingResourceTheftState | null;
   readonly pendingQuestioningResolution: PendingQuestioningResolutionState | null;
+  readonly pendingOrbitalStrike: PendingOrbitalStrikeState | null;
   readonly victoryConditionAst?: VictoryConditionAstDef;
   readonly populationHomeworldPlanetIds: readonly PlanetId[];
   readonly rng: SeededRngState;
@@ -465,6 +475,8 @@ export interface EmergencyMoveAction {
 export interface RevealSecretAction {
   readonly kind: "galactic.revealSecret";
   readonly planetId: PlanetId;
+  readonly environId?: EnvironId;
+  readonly discovererOperativeId?: OperativeId;
   readonly viaOrbitalIntel?: boolean;
   readonly discoverySource?: "opposing_search" | "archive";
 }

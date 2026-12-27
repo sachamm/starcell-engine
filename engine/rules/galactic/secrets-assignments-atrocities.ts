@@ -151,6 +151,34 @@ export function validateRevealSecret(
   if (placed.revealed) {
     return { valid: false, reason: `Planetary Secret on planet "${action.planetId}" is already revealed.` };
   }
+  if (action.environId !== undefined) {
+    const env = Object.hasOwn(state.environs, action.environId)
+      ? state.environs[action.environId]
+      : undefined;
+    if (env === undefined || env.planetId !== action.planetId) {
+      return {
+        valid: false,
+        reason: `Environ "${action.environId}" does not belong to planet "${action.planetId}".`,
+      };
+    }
+  }
+  if (action.discovererOperativeId !== undefined) {
+    const op = Object.hasOwn(state.operatives, action.discovererOperativeId)
+      ? state.operatives[action.discovererOperativeId]
+      : undefined;
+    if (
+      op === undefined ||
+      op.role !== "insurgent" ||
+      (op.lane !== "military_stack" && op.lane !== "mission_stack") ||
+      op.planetId !== action.planetId ||
+      (action.environId !== undefined && op.environId !== action.environId)
+    ) {
+      return {
+        valid: false,
+        reason: `Discoverer operative "${action.discovererOperativeId}" must be an active Insurgent operative on planet "${action.planetId}".`,
+      };
+    }
+  }
   return { valid: true };
 }
 
@@ -175,9 +203,19 @@ export function applyRevealSecret(
   let appliedEffectKinds: readonly string[] = [];
   const secretDef = state.planetarySecretCatalog[placed.secretId];
   if (secretDef !== undefined && secretDef.effects.length > 0 && !isArchiveTrapDiscovery) {
+    const discoverer =
+      action.discovererOperativeId !== undefined &&
+      Object.hasOwn(state.operatives, action.discovererOperativeId)
+        ? state.operatives[action.discovererOperativeId]
+        : undefined;
+    const resolvedEnvironId = action.environId ?? discoverer?.environId ?? undefined;
     const exec = executePlanetarySecretEffects(workingState, secretDef, {
       planetId: action.planetId,
       actorRole: "insurgent",
+      ...(resolvedEnvironId !== undefined ? { environId: resolvedEnvironId } : {}),
+      ...(action.discovererOperativeId !== undefined
+        ? { actorOperativeId: action.discovererOperativeId }
+        : {}),
     });
     workingState = exec.state;
     appliedEffectKinds = exec.appliedEffectKinds;
