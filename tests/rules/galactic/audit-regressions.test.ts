@@ -3,8 +3,10 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { Effect, PlanetarySecretDef, VictoryConditionAstDef } from "../../../engine/core/campaign.js";
+import type { Effect, GalacticEventDef, PlanetarySecretDef, VictoryConditionAstDef } from "../../../engine/core/campaign.js";
 import type { PlanetId, Role } from "../../../engine/core/ids.js";
+import { createInitialGameState } from "../../../engine/core/host.js";
+import { projectPromptContext, projectPrompts } from "../../../engine/core/projection/prompts.js";
 import {
   advanceGalacticSubPhase,
   applyGalacticAction,
@@ -12,7 +14,10 @@ import {
   applyTier3HqDestruction,
   authorizeOrbitalIntelReveal,
   authorizeOrbitalStrikeAttempt,
+  beginGalacticEventChoiceSession,
   buildGalacticPrompt,
+  buildSeatGalacticEventPrompt,
+  collectGalacticEventChoicesPerSeat,
   computeGalacticTerritorialVp,
   CONCEALED_CHOICE_ID,
   evaluateGalacticVictory,
@@ -30,8 +35,13 @@ import {
   resolveSpecialQuestMissionCompletion,
   type RevealSecretAction,
   runHegemonyCheckpoint,
+  submitGalacticEventSeatChoice,
   validateGalacticAction,
 } from "../../../engine/rules/galactic/index.js";
+import {
+  buildCheckpointRelocationTransport,
+  buildEventOptionsForState,
+} from "../../../scripts/smoke-tiers.js";
 import {
   classifyGalacticEndgameLadder,
   explainGalacticVictory,
@@ -341,6 +351,174 @@ describe("Galactic audit — Planetary Secret choices stay with the entitled sea
       done.operatives["op_ins_1"]?.activeStatModifiers?.map((m) => m.stat),
       ["intelligence", "navigation"],
     );
+  });
+
+  it("keeps a newly recruited undetected operative concealed from a subsequent non-phasing wound choice", () => {
+    const start = searchState([
+      { kind: "recruit_operative", count: 1 },
+      {
+        kind: "wound_operative",
+        target: "any_mission_operative_in_environ",
+        wounds: 1,
+        chooser: "non_phasing",
+      },
+    ]);
+    const op1 = start.operatives["op_ins_1"]!;
+    const withReserve: GalacticState = {
+      ...start,
+      operatives: {
+        ...start.operatives,
+        op_ins_1: { ...op1, detected: false },
+        op_ins_reserve: {
+          ...op1,
+          id: "op_ins_reserve",
+          lane: "reserve",
+          planetId: null,
+          environId: null,
+          detected: false,
+          wounds: 0,
+        },
+      },
+    };
+    const pending = revealExpectingChoice(
+      withReserve,
+      { ...REVEAL, discovererOperativeId: "op_ins_1" },
+      { role: "hegemony", choiceKind: "wound_operative" },
+    );
+    const options = buildGalacticPrompt(pending, "p")?.context["options"] as string[];
+    assert.deepEqual(options, [CONCEALED_CHOICE_ID]);
+    assert.equal(options.includes("op_ins_reserve"), false);
+
+    // Guessing the newly recruited concealed operative's ID matches an unknown ID rejection.
+    const guess = validateGalacticAction(
+      pending,
+      { ...REVEAL, chooserRole: "hegemony", chosenOperativeIds: ["op_ins_reserve"] },
+      "hegemony",
+    );
+    const bogus = validateGalacticAction(
+      pending,
+      { ...REVEAL, chooserRole: "hegemony", chosenOperativeIds: ["op_unknown"] },
+      "hegemony",
+    );
+    assert.equal(guess.valid, false);
+    assert.deepEqual(guess, bogus);
+
+    const done = applyGalacticAction(
+      pending,
+      { ...REVEAL, chosenOperativeIds: [CONCEALED_CHOICE_ID] },
+      "hegemony",
+    ).state;
+    assert.equal(done.operatives["op_ins_reserve"]?.lane, "mission_stack");
+    assert.equal(done.operatives["op_ins_reserve"]?.detected, false);
+    assert.equal(
+      (done.operatives["op_ins_reserve"]?.wounds ?? 0) + (done.operatives["op_ins_1"]?.wounds ?? 0),
+      1,
+    );
+  });
+
+  it("exposes a unit revealed by an earlier secret effect by explicit ID and accepts it in validation", () => {
+    const start = {
+      ...searchState([
+        { kind: "reveal_enemy_military", scope: "planet", duration: "turn" },
+        eliminateOne("phasing"),
+      ]),
+      units,
+    };
+    const pending = revealExpectingChoice(start, REVEAL, {
+      role: "insurgent",
+      choiceKind: "eliminate_enemy_units",
+    });
+    const options = buildGalacticPrompt(pending, "p")?.context["options"] as string[];
+    assert.deepEqual([...options].sort(), ["u_yota", "u_zeta"]);
+    assert.equal(options.includes(CONCEALED_CHOICE_ID), false);
+
+    const check = validateGalacticAction(
+      pending,
+      { ...REVEAL, chosenUnitIds: ["u_zeta"] },
+      "insurgent",
+    );
+    assert.equal(check.valid, true);
+    const done = applyGalacticAction(
+      pending,
+      { ...REVEAL, chosenUnitIds: ["u_zeta"] },
+      "insurgent",
+    ).state;
+    assert.equal(done.units["u_zeta"]?.status, "eliminated");
+    assert.equal(done.units["u_yota"]?.status, "on_map");
+  });
+
+  it("preserves choiceKind, requiredCount, and seat-redacted options in projectPrompts and enforces host-bound submittingRole", () => {
+    const start = { ...searchState([eliminateOne("phasing")]), units };
+    const pending = revealExpectingChoice(start, REVEAL, {
+      role: "insurgent",
+      choiceKind: "eliminate_enemy_units",
+    });
+    const galacticPrompt = buildGalacticPrompt(pending, "prompt_sec_1")!;
+    const gameState = {
+      ...createInitialGameState({
+        campaignId: "test",
+        scenarioId: "scn",
+        seed: 1,
+      }),
+      activeDecisionWindow: {
+        mode: "single" as const,
+        prompt: {
+          promptId: galacticPrompt.promptId,
+          role: galacticPrompt.role,
+          kind: galacticPrompt.kind,
+          context: {
+            ...galacticPrompt.context,
+            feasibleOptionIds: ["u_zeta", "u_yota"],
+          },
+        },
+      },
+    };
+
+    const insurgentProjected = projectPrompts(gameState, "insurgent");
+    assert.equal(insurgentProjected.visiblePrompts.length, 1);
+    const ctx = insurgentProjected.visiblePrompts[0]!.context;
+    assert.equal(ctx["planetId"], "p_18");
+    assert.equal(ctx["choiceKind"], "eliminate_enemy_units");
+    assert.equal(ctx["requiredCount"], 1);
+    assert.deepEqual(ctx["options"], [CONCEALED_CHOICE_ID]);
+    assert.equal("feasibleOptionIds" in ctx, false);
+    assert.equal(JSON.stringify(insurgentProjected).includes("u_zeta"), false);
+
+    const hegemonyProjected = projectPrompts(gameState, "hegemony");
+    assert.equal(hegemonyProjected.visiblePrompts.length, 0);
+    assert.equal(hegemonyProjected.pendingDecisions[0]?.kind, "hidden");
+
+    // Non-positive requiredCount is rejected by prompt projection sanitization.
+    const invalidCountCtx = projectPromptContext("galactic.revealSecret", {
+      planetId: "p_18",
+      choiceKind: "eliminate_enemy_units",
+      requiredCount: 0,
+      options: [CONCEALED_CHOICE_ID],
+    });
+    assert.equal("requiredCount" in invalidCountCtx, false);
+
+    // Host-bound submittingRole rejects wrong seat even if payload forges chooserRole.
+    const forgedWrongSeat = validateGalacticAction(
+      pending,
+      { ...REVEAL, chooserRole: "insurgent", chosenUnitIds: [CONCEALED_CHOICE_ID] },
+      "hegemony",
+    );
+    assert.equal(forgedWrongSeat.valid, false);
+    assert.throws(() =>
+      applyGalacticAction(
+        pending,
+        { ...REVEAL, chooserRole: "insurgent", chosenUnitIds: [CONCEALED_CHOICE_ID] },
+        "hegemony",
+      ),
+    );
+
+    // Entitled host-bound seat succeeds even if client payload omits or mismatches chooserRole.
+    const resolved = applyGalacticAction(
+      pending,
+      { ...REVEAL, chooserRole: "hegemony", chosenUnitIds: [CONCEALED_CHOICE_ID] },
+      "insurgent",
+    ).state;
+    assert.equal(resolved.pendingSecretResolution, null);
   });
 });
 
@@ -1017,5 +1195,293 @@ describe("Galactic audit — Strategic Assignment query", () => {
     assert.equal(active(ask(6, false)), true);
     assert.equal(active(ask(6, true)), false);
     assert.equal(active(ask(7)), false);
+  });
+});
+
+describe("Galactic audit — per-seat Galactic Event choices & multi-stat", () => {
+  it("redacts concealed opponent IDs per seat and enforces seat binding across multi-seat events", () => {
+    const base = createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" });
+    const state: GalacticState = {
+      ...base,
+      activeRole: "insurgent",
+      units: {
+        u_heg_a: unit("u_heg_a", "heg_vet", "hegemony", "p_18", false),
+        u_heg_b: unit("u_heg_b", "heg_elite", "hegemony", "p_18", false),
+      },
+    };
+    const eventDef: GalacticEventDef = {
+      id: "ge_multiseat",
+      name: "Cross-Seat Crisis",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "galactic_event",
+      effects: [
+        { kind: "eliminate_enemy_units", maxUnits: 1, targetScope: "planet", chooser: "phasing" },
+        {
+          kind: "choose_one",
+          chooser: "non_phasing",
+          onNoneFeasible: "skip",
+          options: [
+            {
+              id: "opt_tax",
+              effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 }],
+            },
+            {
+              id: "opt_aid",
+              effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 1 }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const scope = { planetId: "p_18" as PlanetId, actorRole: "insurgent" as Role };
+    const s0 = beginGalacticEventChoiceSession(state, eventDef, scope);
+    const p0 = buildSeatGalacticEventPrompt(state, s0)!;
+    assert.equal(p0.chooserRole, "insurgent");
+    assert.equal(p0.choiceKind, "eliminate_enemy_units");
+    assert.deepEqual(p0.options, [CONCEALED_CHOICE_ID]);
+
+    // Wrong seat rejected
+    const wrongSeat = submitGalacticEventSeatChoice(
+      state,
+      eventDef,
+      s0,
+      { chooserRole: "hegemony", selectedIds: [CONCEALED_CHOICE_ID] },
+      scope,
+    );
+    assert.equal(wrongSeat.ok, false);
+
+    // Concealed unit ID guess rejected identically to unknown ID
+    const guess = submitGalacticEventSeatChoice(
+      state,
+      eventDef,
+      s0,
+      { chooserRole: "insurgent", selectedIds: ["u_heg_a"] },
+      scope,
+    );
+    const bogus = submitGalacticEventSeatChoice(
+      state,
+      eventDef,
+      s0,
+      { chooserRole: "insurgent", selectedIds: ["u_nope"] },
+      scope,
+    );
+    assert.equal(guess.ok, false);
+    assert.deepEqual(guess, bogus);
+
+    // Insurgent picks opaque concealed entry -> advances to Hegemony's choose_one
+    const s1Res = submitGalacticEventSeatChoice(
+      state,
+      eventDef,
+      s0,
+      { chooserRole: "insurgent", selectedIds: [CONCEALED_CHOICE_ID] },
+      scope,
+    );
+    assert.equal(s1Res.ok, true);
+    if (!s1Res.ok) return;
+    const p1 = buildSeatGalacticEventPrompt(state, s1Res.session)!;
+    assert.equal(p1.chooserRole, "hegemony");
+    assert.equal(p1.choiceKind, "choose_one");
+    assert.deepEqual(p1.options, ["opt_tax", "opt_aid"]);
+
+    const s2Res = submitGalacticEventSeatChoice(
+      state,
+      eventDef,
+      s1Res.session,
+      { chooserRole: "hegemony", selectedIds: ["opt_tax"] },
+      scope,
+    );
+    assert.equal(s2Res.ok, true);
+    if (!s2Res.ok) return;
+    assert.equal(s2Res.session.pendingChoice, null);
+    assert.ok(s2Res.session.result !== null);
+    const finalState = s2Res.session.result.state;
+    assert.equal(
+      Object.values(finalState.units).filter((u) => u.status === "eliminated").length,
+      1,
+    );
+    assert.equal(finalState.resources.hegemony, state.resources.hegemony + 2);
+  });
+
+  it("collects multiple modify_stat choices via chosenStats array through smoke-tiers and resolveGalacticEventStage", () => {
+    const boost: Effect = {
+      kind: "modify_stat",
+      stat: "owner_choice",
+      delta: 1,
+      requireBasePositive: true,
+      appliesTo: "owner",
+      duration: "passive",
+    };
+    const multiStatEvent: GalacticEventDef = {
+      id: "ge_multi_stat",
+      name: "Dual Training Directive",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "galactic_event",
+      effects: [boost, boost],
+    };
+    const base = createGalacticTestState({ turn: 2, stage: "galactic_event", setupStage: "complete" });
+    const state: GalacticState = {
+      ...base,
+      activeRole: "hegemony",
+      galacticEvents: {
+        catalog: { [multiStatEvent.id]: multiStatEvent },
+        drawPile: [multiStatEvent.id],
+        activeEvents: [],
+        resolvedEventIds: [],
+      },
+    };
+
+    // Direct per-seat collection with two distinct stat picks
+    const statQueue = ["intelligence", "navigation"];
+    const collected = collectGalacticEventChoicesPerSeat(state, multiStatEvent, {
+      insurgent: () => [statQueue.shift()!],
+      hegemony: () => [statQueue.shift()!],
+    });
+    assert.equal(collected.prompts.length, 2);
+    assert.deepEqual(collected.selections.chosenStatByEventId?.[multiStatEvent.id], [
+      "intelligence",
+      "navigation",
+    ]);
+    const resolvedDirect = resolveGalacticEventStage(state, collected.selections).state;
+    assert.deepEqual(
+      resolvedDirect.operatives["op_heg_1"]?.activeStatModifiers?.map((m) => m.stat),
+      ["intelligence", "navigation"],
+    );
+
+    // smoke-tiers buildEventOptionsForState produces a multi-stat array and resolves cleanly
+    const smokeOpts = buildEventOptionsForState(state);
+    assert.ok(Array.isArray(smokeOpts.chosenStatByEventId?.[multiStatEvent.id]));
+    assert.equal((smokeOpts.chosenStatByEventId?.[multiStatEvent.id] as readonly string[]).length, 2);
+    const resolvedSmoke = resolveGalacticEventStage(state, smokeOpts).state;
+    assert.equal(resolvedSmoke.operatives["op_heg_1"]?.activeStatModifiers?.length, 2);
+  });
+});
+
+describe("Galactic audit — declarative open_atrocity_opportunity & checkpoint transport", () => {
+  it("automatically opens an atrocity opportunity from a Galactic Event, prompts deciderRole, and expires on window close", () => {
+    const base = createGalacticTestState({ turn: 3, stage: "pt2_hegemony", setupStage: "complete" });
+    const missionState: GalacticState = {
+      ...base,
+      activeRole: "hegemony",
+      subPhase: "missions",
+      units: { u_elite: unit("u_elite", "heg_elite", "hegemony", "p_05", true) },
+    };
+    const eventDef: GalacticEventDef = {
+      id: "ge_open_atrocity",
+      name: "Escalation Directive",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "missions",
+      effects: [{ kind: "open_atrocity_opportunity", decider: "hegemony", scope: "environ" }],
+    };
+
+    // Out-of-window execution is a safe no-op
+    const outOfWindow = executeGalacticEventEffects(
+      { ...missionState, subPhase: "movement" },
+      eventDef,
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent" },
+    ).state;
+    assert.equal(outOfWindow.atrocityOpportunity.active, false);
+
+    // In-window execution automatically opens opportunity and prompts deciderRole
+    const opened = executeGalacticEventEffects(missionState, eventDef, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(opened.atrocityOpportunity.active, true);
+    assert.equal(opened.atrocityOpportunity.triggerRole, "insurgent");
+    assert.equal(opened.atrocityOpportunity.deciderRole, "hegemony");
+    assert.equal(opened.atrocityOpportunity.planetId, "p_05");
+    assert.equal(opened.atrocityOpportunity.environId, "env_p_05");
+
+    const prompt = buildGalacticPrompt(opened, "p_atr");
+    assert.equal(prompt?.kind, "galactic.declareAtrocity");
+    assert.equal(prompt?.role, "hegemony");
+
+    // Host-bound wrong seat rejected
+    assert.equal(
+      validateGalacticAction(
+        opened,
+        { kind: "galactic.declareAtrocity", actorRole: "hegemony", decline: true },
+        "insurgent",
+      ).valid,
+      false,
+    );
+
+    // Declaring succeeds
+    const declared = applyGalacticAction(
+      opened,
+      {
+        kind: "galactic.declareAtrocity",
+        actorRole: "hegemony",
+        unitId: "u_elite",
+        atrocityKind: "devastate_environ",
+        planetId: "p_05",
+        environId: "env_p_05",
+      },
+      "hegemony",
+    ).state;
+    assert.equal(declared.environs["env_p_05"]?.devastated, true);
+    assert.equal(buildGalacticPrompt(declared, "p_atr"), null);
+
+    // Declining succeeds
+    const declined = applyGalacticAction(
+      opened,
+      { kind: "galactic.declareAtrocity", actorRole: "hegemony", decline: true },
+      "hegemony",
+    ).state;
+    assert.equal(declined.environs["env_p_05"]?.devastated, false);
+    assert.equal(buildGalacticPrompt(declined, "p_atr"), null);
+
+    // Window expiry closes the opportunity
+    const expired = advanceGalacticSubPhase(opened, "end").state;
+    assert.equal(expired.atrocityOpportunity.active, false);
+    assert.equal(buildGalacticPrompt(expired, "p_atr"), null);
+  });
+
+  it("wires relocationTransport via buildCheckpointRelocationTransport so detectable relocatable HQ arrival never throws", () => {
+    const base = createGalacticTestState({
+      hqMode: "relocatable_extension",
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+    });
+    const inTransit: GalacticState = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_06: {
+          ...base.planets["p_06"]!,
+          actualController: "hegemony",
+          pdbLevel: 1,
+          pdbStatus: "up",
+        },
+      },
+      hq: {
+        ...base.hq,
+        locationPlanetId: "p_05",
+        locationEnvironId: "env_p_05",
+        inTransitDestinationPlanetId: "p_06",
+        inTransitDestinationEnvironId: "env_p_06",
+        revealed: false,
+      },
+    };
+
+    const transport = buildCheckpointRelocationTransport(inTransit);
+    assert.ok(transport !== undefined);
+    assert.ok(transport.maneuver >= 1);
+    assert.ok(transport.pilotNavigation >= 1);
+
+    // Without transport ratings, detectable arrival throws
+    assert.throws(() => runHegemonyCheckpoint(inTransit), /relocationTransport/);
+
+    // With buildCheckpointRelocationTransport, checkpoint completes cleanly and moves HQ to p_06
+    const after = runHegemonyCheckpoint(inTransit, { relocationTransport: transport }).state;
+    assert.equal(after.hq.locationPlanetId, "p_06");
+    assert.equal(after.hq.locationEnvironId, "env_p_06");
+    assert.equal(after.hq.inTransitDestinationPlanetId, null);
+    assert.equal(after.hq.inTransitDestinationEnvironId, null);
   });
 });

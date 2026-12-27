@@ -14,6 +14,7 @@ import {
   buildEventChoiceScope,
   clearDanglingQuestioningReferences,
   clearPhaseDisabledOperatives,
+  CONCEALED_CHOICE_ID,
   eliminateGalacticUnitWithReveal,
   type EliminatedUnitDisclosure,
   enforceGalacticCampRemovalForPlanets,
@@ -22,9 +23,13 @@ import {
   type GalacticEffectExecutionResult,
   type GalacticEventSelectionMaps,
   getEffectiveGalacticOperativeStat,
+  getSeatVisibleChoiceOptions,
+  isAtrocityWindow,
+  isChoiceCandidateConcealedAtPause,
   isPlanetarySecretExecutable,
   makeGalacticStageEventKey,
   normalizeGalacticTargetPhase,
+  openAtrocityOpportunity,
   placeGalacticWithheldUnits,
   recomputeGalacticPlanetsControl,
   type RequiredPlayerChoice,
@@ -141,8 +146,7 @@ export function applyPlaceSecrets(
   return { state: withBeat, beats: [beat] };
 }
 
-/** Selects one concealed candidate the chooser cannot identify; the host samples which. */
-export const CONCEALED_CHOICE_ID = "concealed";
+export { CONCEALED_CHOICE_ID, openAtrocityOpportunity };
 
 const UNRESOLVED_CHOICE_REASON =
   "A pending Planetary Secret decision must be resolved first.";
@@ -235,41 +239,12 @@ function runSecretEffects(
   });
 }
 
-/** Whether `candidateId` is something the choosing seat is not allowed to identify. */
-function isConcealedFromChooser(
-  state: GalacticState,
-  choice: RequiredPlayerChoice,
-  candidateId: string,
-): boolean {
-  if (choice.kind === "eliminate_enemy_units" || choice.kind === "subvert_enemy_units") {
-    const unit = Object.hasOwn(state.units, candidateId) ? state.units[candidateId] : undefined;
-    return unit === undefined || (unit.role !== choice.chooserRole && !unit.revealed);
-  }
-  if (choice.kind === "wound_operative" || choice.kind === "kill_operatives") {
-    const op = Object.hasOwn(state.operatives, candidateId)
-      ? state.operatives[candidateId]
-      : undefined;
-    // Only a mission stack can be undetected; every other lane is known to both seats.
-    return (
-      op === undefined ||
-      (op.role !== choice.chooserRole && op.lane === "mission_stack" && !op.detected)
-    );
-  }
-  // Secrets act for the Insurgent, so `lose_possession` always names Insurgent possessions.
-  return choice.kind === "lose_possession" && choice.chooserRole !== "insurgent";
-}
-
 /** Choice options the choosing seat may see: identifiable candidates plus one opaque entry. */
 export function getSeatVisibleSecretChoiceOptions(
   state: GalacticState,
   choice: RequiredPlayerChoice,
 ): readonly string[] {
-  const visible = choice.feasibleOptionIds.filter(
-    (id) => !isConcealedFromChooser(state, choice, id),
-  );
-  return visible.length < choice.feasibleOptionIds.length
-    ? [...visible, CONCEALED_CHOICE_ID]
-    : visible;
+  return getSeatVisibleChoiceOptions(state, choice);
 }
 
 
@@ -378,7 +353,7 @@ function advanceSecretResolution(
     }
     const named = answer.filter((id) => id !== CONCEALED_CHOICE_ID);
     // Naming a concealed candidate is as invalid as naming a nonexistent one.
-    if (named.some((id) => isConcealedFromChooser(working, choice, id))) {
+    if (named.some((id) => isChoiceCandidateConcealedAtPause(working, choice, id))) {
       return stop;
     }
     let ids = named;
@@ -389,16 +364,23 @@ function advanceSecretResolution(
       }
       // The dedicated `setup` stream keeps this draw from changing dice the effects already used.
       let rng = working.rng;
-      const pool = choice.feasibleOptionIds.filter((id) =>
-        isConcealedFromChooser(working, choice, id),
-      );
+      const pool =
+        choice.concealedOptionIds !== undefined
+          ? [...choice.concealedOptionIds]
+          : choice.feasibleOptionIds.filter((id) =>
+              isChoiceCandidateConcealedAtPause(working, choice, id),
+            );
+      const neededConcealed = answer.length - named.length;
+      if (pool.length < neededConcealed) {
+        return stop;
+      }
       for (let i = pool.length - 1; i > 0; i -= 1) {
         const draw = nextInt(rng, 0, i, "setup");
         rng = draw.next;
         [pool[i], pool[draw.value]] = [pool[draw.value]!, pool[i]!];
       }
       working = { ...working, rng };
-      ids = [...named, ...pool.slice(0, answer.length - named.length)];
+      ids = [...named, ...pool.slice(0, neededConcealed)];
     }
 
     const nextSelections = appendSecretSelection(selections, choice.kind, ids);
@@ -1555,71 +1537,6 @@ export function applyEmergencyMove(
 // ============================================================================
 // 3. Atrocities (`galactic.declareAtrocity`)
 // ============================================================================
-
-function isAtrocityWindow(state: GalacticState): boolean {
-  const isPlayerTurn =
-    state.stage === "pt1_insurgent" ||
-    state.stage === "pt2_hegemony" ||
-    state.stage === "pt3_insurgent" ||
-    state.stage === "pt4_hegemony";
-  return isPlayerTurn && (state.subPhase === "missions" || state.subPhase === "mission");
-}
-
-/**
- * Opens the single atrocity opportunity a mission event triggered. `deciderRole` is then prompted
- * to declare or decline; the opportunity closes when the mission window ends.
- */
-export function openAtrocityOpportunity(
-  state: GalacticState,
-  params: {
-    readonly triggerRole: Role;
-    readonly deciderRole: Role;
-    readonly planetId: PlanetId;
-    readonly environId?: EnvironId | null;
-  },
-): GalacticStepResult {
-  if (!isAtrocityWindow(state)) {
-    throw new Error("Atrocity opportunities may only open during a Player Turn mission phase.");
-  }
-  if (state.atrocityOpportunity.active && !state.atrocityOpportunity.usedThisOpportunity) {
-    throw new Error("The current Atrocity opportunity must be declared or declined first.");
-  }
-  const planet = Object.hasOwn(state.planets, params.planetId)
-    ? state.planets[params.planetId]
-    : undefined;
-  if (planet === undefined || planet.politicalState === "destroyed") {
-    throw new Error(`Planet "${params.planetId}" is invalid or already destroyed.`);
-  }
-  const environId = params.environId ?? null;
-  if (
-    environId !== null &&
-    (!Object.hasOwn(state.environs, environId) ||
-      state.environs[environId]!.planetId !== params.planetId)
-  ) {
-    throw new Error(`Environ "${environId}" does not belong to planet "${params.planetId}".`);
-  }
-  const { state: withBeat, beat } = appendPresentationBeat(
-    {
-      ...state,
-      atrocityOpportunity: Object.freeze({
-        active: true,
-        triggerRole: params.triggerRole,
-        deciderRole: params.deciderRole,
-        planetId: params.planetId,
-        environId,
-        usedThisOpportunity: false,
-      }),
-    },
-    {
-      kind: "galactic.atrocity_opportunity_opened",
-      actorRole: params.triggerRole,
-      procedureRoot: "galactic.atrocities",
-      summary: `An Atrocity opportunity opened on planet "${params.planetId}".`,
-      detail: { planetId: params.planetId, environId },
-    },
-  );
-  return { state: withBeat, beats: [beat] };
-}
 
 export function validateDeclareAtrocity(
   state: GalacticState,

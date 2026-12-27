@@ -164,7 +164,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "galactic.revealAssignment": new Set(["turn", "exhausted", "willLiftRestrictions"]),
   "galactic.reconstructAssignments": new Set(["turn", "exhausted", "willLiftRestrictions"]),
   "galactic.emergencyMove": new Set(["turn", "provinceId", "eligibleUnitIds"]),
-  "galactic.revealSecret": new Set(["planetId", "environId"]),
+  "galactic.revealSecret": new Set(["planetId", "environId", "choiceKind", "requiredCount", "options"]),
   "galactic.archiveRemoveTrap": new Set(["planetId"]),
   "galactic.declareAtrocity": new Set(["planetId", "environId", "turn"]),
   "galactic.questionPrisoner": new Set(["interrogatorId", "prisonerId", "mode"]),
@@ -184,9 +184,12 @@ const ALLOWED_OPTION_ITEM_KEYS = new Set([
 
 const BOUNDED_WOUND_NUMBER_KEYS = new Set(["requiredWounds", "woundsToAllocate"]);
 
+const BOUNDED_POSITIVE_INTEGER_PROMPT_KEYS = new Set(["requiredCount"]);
+
 const NUMBER_PROMPT_KEYS = new Set([
   "requiredWounds",
   "woundsToAllocate",
+  "requiredCount",
   "remainingUnits",
   "queuedReinforcementCount",
   "turn",
@@ -261,6 +264,9 @@ function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unk
     }
     if (BOUNDED_WOUND_NUMBER_KEYS.has(key)) {
       return Number.isSafeInteger(value) && value >= 0 && value <= 100 ? value : undefined;
+    }
+    if (BOUNDED_POSITIVE_INTEGER_PROMPT_KEYS.has(key)) {
+      return Number.isSafeInteger(value) && value >= 1 && value <= 100 ? value : undefined;
     }
     return Number.isFinite(value) ? value : undefined;
   }

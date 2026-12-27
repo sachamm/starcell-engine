@@ -245,9 +245,59 @@ export const GALACTIC_DECISION_REGISTRY: GalacticDecisionRegistry = Object.freez
   },
 });
 
+function bindAuthoritativeSeatAction(
+  state: GalacticState,
+  action: GalacticAction,
+  submittingRole?: Role,
+):
+  | { readonly ok: true; readonly action: GalacticAction }
+  | { readonly ok: false; readonly reason: string } {
+  if (submittingRole === undefined) {
+    return { ok: true, action };
+  }
+  const pendingSecret = state.pendingSecretResolution ?? null;
+  if (pendingSecret !== null) {
+    if (
+      action.kind !== "galactic.revealSecret" ||
+      submittingRole !== pendingSecret.choice.chooserRole
+    ) {
+      return {
+        ok: false,
+        reason: "A pending Planetary Secret decision must be resolved first.",
+      };
+    }
+    return { ok: true, action: { ...action, chooserRole: submittingRole } };
+  }
+  if (action.kind === "galactic.revealSecret") {
+    if (submittingRole !== "insurgent") {
+      return { ok: false, reason: "Only the Insurgent may reveal a Planetary Secret." };
+    }
+    return { ok: true, action: { ...action, chooserRole: submittingRole } };
+  }
+  if (action.kind === "galactic.declareAtrocity") {
+    const deciderRole = state.atrocityOpportunity.deciderRole;
+    if (deciderRole !== undefined && submittingRole !== deciderRole) {
+      return {
+        ok: false,
+        reason: `Only ${deciderRole} may declare or decline this Atrocity opportunity.`,
+      };
+    }
+    return { ok: true, action: { ...action, actorRole: submittingRole } };
+  }
+  const activePrompt = buildGalacticPrompt(state, "auth");
+  if (activePrompt !== null && activePrompt.kind === action.kind && activePrompt.role !== submittingRole) {
+    return {
+      ok: false,
+      reason: `Action "${action.kind}" is bound to the ${activePrompt.role} seat, not ${submittingRole}.`,
+    };
+  }
+  return { ok: true, action };
+}
+
 export function validateGalacticAction(
   state: GalacticState,
   action: GalacticAction,
+  submittingRole?: Role,
 ): GalacticValidationResult {
   const syncedState = expireGalacticOperativeStatModifiers(state);
   // Terminal-state guard: reject all actions after game over.
@@ -255,17 +305,23 @@ export function validateGalacticAction(
     return { valid: false, reason: "Match has already ended; no further actions are permitted." };
   }
 
+  const bound = bindAuthoritativeSeatAction(syncedState, action, submittingRole);
+  if (!bound.ok) {
+    return { valid: false, reason: bound.reason };
+  }
+  const boundAction = bound.action;
+
   // Mandatory pending-decision guards with deterministic precedence: an open secret first, then
   // archive trap removal, then intel reward selection, so they never deadlock.
   if ((syncedState.pendingSecretResolution ?? null) !== null) {
-    if (action.kind !== "galactic.revealSecret") {
+    if (boundAction.kind !== "galactic.revealSecret") {
       return {
         valid: false,
         reason: "A pending Planetary Secret decision must be resolved first.",
       };
     }
   } else if (syncedState.pendingArchiveTrapPlanetId !== null) {
-    if (action.kind !== "galactic.archiveRemoveTrap") {
+    if (boundAction.kind !== "galactic.archiveRemoveTrap") {
       return {
         valid: false,
         reason: `Mandatory archive trap removal on "${syncedState.pendingArchiveTrapPlanetId}" must be resolved first.`,
@@ -273,7 +329,7 @@ export function validateGalacticAction(
     }
   } else if (
     syncedState.pendingIntelRewardRole !== null &&
-    action.kind !== "galactic.chooseIntelReward"
+    boundAction.kind !== "galactic.chooseIntelReward"
   ) {
     return {
       valid: false,
@@ -286,7 +342,7 @@ export function validateGalacticAction(
     if (
       syncedState.resourceAdminSubStage === "taxation" &&
       syncedState.turn > 1 &&
-      action.kind === "galactic.payUpkeep"
+      boundAction.kind === "galactic.payUpkeep"
     ) {
       return {
         valid: false,
@@ -295,21 +351,31 @@ export function validateGalacticAction(
     }
   }
 
-  const spec = GALACTIC_DECISION_REGISTRY[action.kind] as GalacticDecisionSpec<typeof action.kind>;
-  return spec.validate(syncedState, action as never);
+  const spec = GALACTIC_DECISION_REGISTRY[boundAction.kind] as GalacticDecisionSpec<
+    typeof boundAction.kind
+  >;
+  return spec.validate(syncedState, boundAction as never);
 }
 
 export function applyGalacticAction(
   state: GalacticState,
   action: GalacticAction,
+  submittingRole?: Role,
 ): GalacticStepResult {
   const syncedState = expireGalacticOperativeStatModifiers(state);
-  const preCheck = validateGalacticAction(syncedState, action);
+  const bound = bindAuthoritativeSeatAction(syncedState, action, submittingRole);
+  if (!bound.ok) {
+    throw new Error(bound.reason);
+  }
+  const boundAction = bound.action;
+  const preCheck = validateGalacticAction(syncedState, boundAction, submittingRole);
   if (!preCheck.valid) {
     throw new Error(preCheck.reason);
   }
-  const spec = GALACTIC_DECISION_REGISTRY[action.kind] as GalacticDecisionSpec<typeof action.kind>;
-  const result = spec.handle(syncedState, action as never);
+  const spec = GALACTIC_DECISION_REGISTRY[boundAction.kind] as GalacticDecisionSpec<
+    typeof boundAction.kind
+  >;
+  const result = spec.handle(syncedState, boundAction as never);
 
   // Evaluate immediate victory predicates right after authoritative state transitions.
   if (result.state.outcome === null && result.state.stage !== "game_over") {
