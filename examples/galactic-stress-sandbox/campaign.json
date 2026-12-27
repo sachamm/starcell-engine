@@ -1,0 +1,22 @@
+{
+  "schemaVersion": "0.2.0",
+  "id": "galactic-stress-sandbox",
+  "name": "Galactic Stress Sandbox",
+  "subtitle": "Synthetic 4-province, 44-planet Tier 2/3 stress-test campaign fixture",
+  "version": "0.2.0",
+  "engineVersion": "^0.2.0",
+  "license": "MIT",
+  "description": "Purely abstract, lore-free 4-province campaign pack exercising Province and Galactic tiers, relocatable and fixed HQ modes, sovereigns, galactic events, planetary secrets, strategic assignments, and full 3-tier rosters.",
+  "defaultPlayerRole": "insurgent",
+  "playableRoles": ["insurgent", "hegemony"],
+  "paths": {
+    "galaxy": "data/galaxy",
+    "factions": "data/factions",
+    "characters": "data/characters",
+    "missions": "data/missions",
+    "events": "data/events",
+    "units": "data/units",
+    "possessions": "data/possessions",
+    "scenarios": "data/scenarios"
+  }
+}
