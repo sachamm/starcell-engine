@@ -1219,4 +1219,64 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(queryOutcome.value.projectedWinnerNow, "hegemony");
     assert.equal(queryOutcome.value.projectedReasonNow, "custom_hegemony_domination_or_hq");
   });
+
+  it("consumes prisoner healing opportunity on suspension so start/suspend loops cannot heal repeatedly within the same Player Turn", () => {
+    let state = createGalacticTestState({
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+    });
+
+    // Cycle 1: start -> suspend with allowPrisonerHealing: true reduces wounds 2 -> 1
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "start",
+    }).state;
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "suspend_and_heal_choice",
+      allowPrisonerHealing: true,
+    }).state;
+    assert.equal(state.operatives["op_ins_prisoner"]?.wounds, 1);
+    assert.equal(state.operatives["op_ins_prisoner"]?.healingConsumedThisTurn, true);
+    assert.equal(isPrisonerHealingBlocked(state, "op_ins_prisoner"), true);
+
+    // Cycle 2 in the SAME Player Turn: start -> suspend with allowPrisonerHealing: true does NOT heal again
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "start",
+    }).state;
+    const secondSuspend = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "suspend_and_heal_choice",
+      allowPrisonerHealing: true,
+    });
+    assert.equal(secondSuspend.state.operatives["op_ins_prisoner"]?.wounds, 1);
+    assert.equal(secondSuspend.beats[0]?.detail?.["healed"], false);
+
+    // Advancing past the Player Turn resets healingConsumedThisTurn so healing works on the next turn
+    const nextTurnState = runHegemonyCheckpoint(secondSuspend.state).state;
+    assert.equal(nextTurnState.operatives["op_ins_prisoner"]?.healingConsumedThisTurn, false);
+    const nextStart = applyGalacticAction(nextTurnState, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "start",
+    }).state;
+    const nextHeal = applyGalacticAction(nextStart, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "suspend_and_heal_choice",
+      allowPrisonerHealing: true,
+    }).state;
+    assert.equal(nextHeal.operatives["op_ins_prisoner"]?.wounds, 0);
+  });
 });

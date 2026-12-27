@@ -220,6 +220,7 @@ export interface GalacticOperativeState {
   readonly guardedByOperativeId: OperativeId | null;
   readonly questioningPrisonerId: OperativeId | null;
   readonly disturbedThisTurn: boolean;
+  readonly healingConsumedThisTurn?: boolean;
   readonly suspendedQuestioningHealingPending: boolean;
 }
 

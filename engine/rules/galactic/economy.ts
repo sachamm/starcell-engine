@@ -20,7 +20,7 @@ import {
   INSURGENT_DEFAULT_RESOURCE_CAP,
 } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
-import { recomputeGalacticPlanetsControl } from "./events.js";
+import { enforceGalacticCampRemovalForPlanets, recomputeGalacticPlanetsControl } from "./events.js";
 import { recordHqSelfDisclosure } from "./hq-fixed.js";
 import type {
   AdjustPdbPostureAction,
@@ -206,7 +206,7 @@ export function applyDeclareTaxation(
   );
 
   const province = state.provinces[action.provinceId]!;
-  const nextState: GalacticState = {
+  const baseNextState: GalacticState = {
     ...state,
     planets: updatedPlanets,
     provinces: {
@@ -222,6 +222,10 @@ export function applyDeclareTaxation(
     },
     resourceAdminSubStage: "upkeep",
   };
+  const nextState =
+    touchedPlanetIds.length > 0
+      ? enforceGalacticCampRemovalForPlanets(baseNextState, touchedPlanetIds)
+      : baseNextState;
 
   const { state: withBeat, beat } = appendPresentationBeat(nextState, {
     kind: "galactic.taxation_resolved",

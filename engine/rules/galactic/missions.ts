@@ -73,7 +73,7 @@ export function isPrisonerHealingBlocked(
   if (prisoner === undefined) {
     return false;
   }
-  return prisoner.disturbedThisTurn;
+  return prisoner.disturbedThisTurn || Boolean(prisoner.healingConsumedThisTurn);
 }
 
 /**
@@ -292,7 +292,8 @@ export function applyQuestionPrisoner(
 
   if (action.mode === "suspend_and_heal_choice") {
     const allowHeal = Boolean(action.allowPrisonerHealing);
-    const healedWounds = allowHeal ? Math.max(0, prisoner.wounds - 1) : prisoner.wounds;
+    const canHealThisTurn = allowHeal && !prisoner.healingConsumedThisTurn;
+    const healedWounds = canHealThisTurn ? Math.max(0, prisoner.wounds - 1) : prisoner.wounds;
     const pendingMatches =
       state.pendingQuestioningResolution !== null &&
       state.pendingQuestioningResolution.interrogatorId === interrogator.id &&
@@ -309,7 +310,8 @@ export function applyQuestionPrisoner(
         [prisoner.id]: {
           ...prisoner,
           wounds: healedWounds,
-          disturbedThisTurn: !allowHeal,
+          disturbedThisTurn: !canHealThisTurn,
+          healingConsumedThisTurn: true,
           suspendedQuestioningHealingPending: false,
         },
       },
@@ -318,13 +320,16 @@ export function applyQuestionPrisoner(
       kind: "galactic.question_prisoner_suspended",
       actorRole: "hegemony",
       procedureRoot: "galactic.missions",
-      summary: allowHeal
+      summary: canHealThisTurn
         ? `Questioning suspended: owner permitted prisoner "${prisoner.id}" to heal.`
-        : `Questioning suspended: owner withheld healing for prisoner "${prisoner.id}".`,
+        : allowHeal
+          ? `Questioning suspended: prisoner "${prisoner.id}" already consumed this turn's healing opportunity.`
+          : `Questioning suspended: owner withheld healing for prisoner "${prisoner.id}".`,
       detail: {
         interrogatorId: interrogator.id,
         prisonerId: prisoner.id,
         allowPrisonerHealing: allowHeal,
+        healed: canHealThisTurn,
         resultingWounds: healedWounds,
       },
     });

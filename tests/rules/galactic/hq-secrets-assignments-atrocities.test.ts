@@ -1530,4 +1530,169 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     }).state;
     assert.equal(afterPlanetDisable.operatives["op_heg_remote"]?.disabled, true);
   });
+
+  it("removes invalidated Insurgent camps, evaluates pool_nonempty on reserve operatives, and cancels atrocity-interrupted pending missions", () => {
+    const base = createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" });
+    const mkSecret = (id: string, effects: readonly Record<string, unknown>[]) =>
+      ({
+        id,
+        name: id,
+        secretType: "special_site" as const,
+        revealTiming: "insurgent_opposing_search_start" as const,
+        privateToDiscoverer: false,
+        removableByArchive: false,
+        oneShot: true,
+        rebellionResourceExempt: false,
+        effects,
+      }) as Parameters<typeof executePlanetarySecretEffects>[1];
+
+    // 1. establish_camp followed by set_loyalty(-1), shift_loyalty to -1, or start_rebellion removes Insurgent camps
+    const withCamp = executePlanetarySecretEffects(
+      base,
+      mkSecret("sec_camp", [{ kind: "establish_camp" }]),
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent" },
+    ).state;
+    assert.deepEqual(withCamp.environs["env_p_05"]?.friendlyCampRoles, ["insurgent"]);
+
+    const afterSetUnrest = executePlanetarySecretEffects(
+      withCamp,
+      mkSecret("sec_set_neg1", [{ kind: "set_loyalty", level: -1, allowTriggerRebellion: false }]),
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent" },
+    ).state;
+    assert.equal(afterSetUnrest.environs["env_p_05"]?.friendlyCampRoles, undefined);
+    const afterCampCond = executePlanetarySecretEffects(
+      afterSetUnrest,
+      mkSecret("sec_camp_cond", [
+        {
+          kind: "conditional",
+          when: { kind: "friendly_camp_in_environ", expected: true },
+          then: [{ kind: "record_popular_surge" }],
+        },
+      ]),
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent" },
+    ).state;
+    assert.equal(afterCampCond.planets["p_05"]?.popularSurgeEnvironId, undefined);
+
+    const afterShiftNeg1 = executePlanetarySecretEffects(
+      withCamp,
+      mkSecret("sec_shift_neg1", [
+        { kind: "shift_loyalty", delta: 1, direction: "toward_insurgent", allowTriggerRebellion: false },
+      ]),
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent" },
+    ).state;
+    assert.equal(afterShiftNeg1.planets["p_05"]?.loyalty, -1);
+    assert.equal(afterShiftNeg1.environs["env_p_05"]?.friendlyCampRoles, undefined);
+
+    const afterRebellion = executePlanetarySecretEffects(
+      withCamp,
+      mkSecret("sec_start_reb", [{ kind: "start_rebellion" }]),
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent" },
+    ).state;
+    assert.equal(afterRebellion.environs["env_p_05"]?.friendlyCampRoles, undefined);
+
+    // 2. pool_nonempty evaluates reserve operatives, NOT military unitPool
+    const recruitIfPool = mkSecret("sec_recruit_pool", [
+      {
+        kind: "conditional",
+        when: { kind: "pool_nonempty", role: "insurgent" },
+        then: [{ kind: "recruit_operative", count: 1 }],
+      },
+    ]);
+    const zeroMilitaryWithReserve = {
+      ...base,
+      unitPool: Object.fromEntries(Object.keys(base.unitPool).map((k) => [k, 0])),
+      operatives: {
+        ...base.operatives,
+        op_ins_res: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_res",
+          lane: "reserve" as const,
+          planetId: null,
+          environId: null,
+        },
+      },
+    };
+    const recruited = executePlanetarySecretEffects(zeroMilitaryWithReserve, recruitIfPool, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(recruited.operatives["op_ins_res"]?.lane, "mission_stack");
+
+    const fullMilitaryNoReserve = executePlanetarySecretEffects(
+      base,
+      mkSecret("sec_pool_check", [
+        {
+          kind: "conditional",
+          when: { kind: "pool_nonempty", role: "insurgent" },
+          then: [{ kind: "record_popular_surge" }],
+        },
+      ]),
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent" },
+    ).state;
+    assert.equal(fullMilitaryNoReserve.planets["p_05"]?.popularSurgeEnvironId, undefined);
+
+    // 3. Atrocity devastating the environ cancels pendingOrbitalStrike, pendingResourceTheft, and pendingSpecialQuest
+    const atrocityPendingState = {
+      ...base,
+      stage: "pt2_hegemony" as const,
+      atrocityOpportunity: {
+        active: true,
+        triggerRole: "hegemony" as const,
+        planetId: "p_05",
+        environId: "env_p_05",
+        usedThisOpportunity: false,
+      },
+      pendingOrbitalStrike: {
+        actorRole: "insurgent" as const,
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+      },
+      pendingResourceTheft: {
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+      },
+      pendingSpecialQuest: {
+        questId: "q_test",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+      },
+      units: {
+        u_elite: {
+          id: "u_elite",
+          templateId: "heg_dreadnought",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const afterAtrocity = applyGalacticAction(atrocityPendingState, {
+      kind: "galactic.declareAtrocity",
+      actorRole: "hegemony",
+      unitId: "u_elite",
+      atrocityKind: "devastate_environ",
+      planetId: "p_05",
+      environId: "env_p_05",
+    }).state;
+    assert.equal(afterAtrocity.operatives["op_ins_1"]?.lane, "mission_stack");
+    assert.equal(afterAtrocity.pendingOrbitalStrike, null);
+    assert.equal(afterAtrocity.pendingResourceTheft, null);
+    assert.equal(afterAtrocity.pendingSpecialQuest, null);
+    assert.equal(
+      validateGalacticAction(afterAtrocity, {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+        attributeUsed: "spaceLeadership",
+      }).valid,
+      false,
+    );
+  });
 });

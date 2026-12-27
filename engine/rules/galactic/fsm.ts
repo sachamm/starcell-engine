@@ -20,6 +20,7 @@ import { getScheduledTaxSlotForTurn, isProvincialCapitalLost } from "./economy.j
 import {
   applyActiveGalacticEventsForPhase,
   clearPhaseDisabledOperatives,
+  enforceGalacticCampRemovalForPlanets,
   executeGalacticEventEffects,
   recomputeGalacticPlanetsControl,
 } from "./events.js";
@@ -435,6 +436,7 @@ function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
     updatedOperatives[id] = {
       ...op,
       disturbedThisTurn: false,
+      ...(op.healingConsumedThisTurn === true ? { healingConsumedThisTurn: false } : {}),
       ...(op.disabledUntilPhaseEnd === true
         ? { disabled: false, disabledUntilPhaseEnd: false }
         : {}),
@@ -732,13 +734,16 @@ export function runHegemonyCheckpoint(
     }
   }
 
-  current = clearPlayerTurnTransientFlags({
-    ...current,
-    planets: updatedPlanets,
-    environs: updatedEnvirons,
-    units: updatedUnits,
-    galacticEvents: nextGalacticEvents,
-  });
+  current = enforceGalacticCampRemovalForPlanets(
+    clearPlayerTurnTransientFlags({
+      ...current,
+      planets: updatedPlanets,
+      environs: updatedEnvirons,
+      units: updatedUnits,
+      galacticEvents: nextGalacticEvents,
+    }),
+    Object.keys(current.planets),
+  );
 
   // Sub-step 3: `victory_evaluation`
   executedSubSteps.push("victory_evaluation");

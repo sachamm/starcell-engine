@@ -55,6 +55,54 @@ function isGalacticPlanetLoyaltyLocked(planet: GalacticPlanetState): boolean {
   );
 }
 
+function isGalacticPlanetCampInvalid(planet: GalacticPlanetState): boolean {
+  return (
+    planet.politicalState === "destroyed" ||
+    planet.controlState === "rebellion" ||
+    planet.controlState === "insurgent_controlled" ||
+    planet.loyalty <= -1
+  );
+}
+
+/**
+ * Removes Insurgent camps from planets whose political state, control state, or loyalty
+ * invalidates Insurgent camps (matching `enforceCampRemovalForPlanet`).
+ */
+export function enforceGalacticCampRemovalForPlanets(
+  state: GalacticState,
+  planetIds: Iterable<PlanetId>,
+): GalacticState {
+  let changed = false;
+  const nextEnvirons: Record<EnvironId, GalacticEnvironState> = { ...state.environs };
+  for (const pid of planetIds) {
+    if (!Object.hasOwn(state.planets, pid)) {
+      continue;
+    }
+    const planet = state.planets[pid]!;
+    if (!isGalacticPlanetCampInvalid(planet)) {
+      continue;
+    }
+    for (const eid of planet.environIds) {
+      if (!Object.hasOwn(nextEnvirons, eid)) {
+        continue;
+      }
+      const env = nextEnvirons[eid]!;
+      if (env.friendlyCampRoles === undefined || !env.friendlyCampRoles.includes("insurgent")) {
+        continue;
+      }
+      const remaining = env.friendlyCampRoles.filter((role) => role !== "insurgent");
+      if (remaining.length > 0) {
+        nextEnvirons[eid] = { ...env, friendlyCampRoles: remaining };
+      } else {
+        const { friendlyCampRoles: _removed, ...rest } = env;
+        nextEnvirons[eid] = rest;
+      }
+      changed = true;
+    }
+  }
+  return changed ? { ...state, environs: nextEnvirons } : state;
+}
+
 /**
  * Recomputes a single active planet's `actualController` (and instant Note 3 `rebellion_stopped`
  * conversion) from the shared Control Matrix without applying interphase-only Note 1.
@@ -373,12 +421,9 @@ function evaluateGalacticCondition(
       );
     case "pool_nonempty": {
       const role = condition.role === "actor" ? actorRole : condition.role;
-      return Object.entries(state.unitPool).some(([tplId, count]) => {
-        const tpl = Object.hasOwn(state.unitTemplates, tplId)
-          ? state.unitTemplates[tplId]
-          : undefined;
-        return tpl !== undefined && tpl.role === role && count > 0;
-      });
+      return Object.values(state.operatives).some(
+        (op) => op.role === role && op.lane === "reserve",
+      );
     }
     case "base_state": {
       const ownerRole = resolveEffectOwnerRole(state, condition.owner, scope);
@@ -711,15 +756,20 @@ function applySingleGalacticEffect(
             }
           }
         }
-        return environsChanged
+        const nextState = environsChanged
           ? { ...state, planets: updatedPlanets, environs: updatedEnvirons }
           : { ...state, planets: updatedPlanets };
+        return enforceGalacticCampRemovalForPlanets(nextState, shiftedPlanetIds);
       }
-      return { ...state, planets: updatedPlanets };
+      return enforceGalacticCampRemovalForPlanets(
+        { ...state, planets: updatedPlanets },
+        shiftedPlanetIds,
+      );
     }
 
     case "set_loyalty": {
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
+      const touchedPlanetIds: PlanetId[] = [];
       for (const pid of Object.keys(state.planets).sort(compareOrdinal)) {
         if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
@@ -727,12 +777,17 @@ function applySingleGalacticEffect(
           continue;
         }
         updatedPlanets[pid] = { ...planet, loyalty: effect.level };
+        touchedPlanetIds.push(pid);
       }
-      return { ...state, planets: updatedPlanets };
+      return enforceGalacticCampRemovalForPlanets(
+        { ...state, planets: updatedPlanets },
+        touchedPlanetIds,
+      );
     }
 
     case "start_rebellion": {
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
+      const rebelledPlanetIds: PlanetId[] = [];
       for (const pid of Object.keys(state.planets).sort(compareOrdinal)) {
         if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
@@ -761,12 +816,17 @@ function applySingleGalacticEffect(
           controlState: "rebellion",
           actualController: cell.actualController,
         };
+        rebelledPlanetIds.push(pid);
       }
-      return { ...state, planets: updatedPlanets };
+      return enforceGalacticCampRemovalForPlanets(
+        { ...state, planets: updatedPlanets },
+        rebelledPlanetIds,
+      );
     }
 
     case "stop_rebellion": {
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
+      const stoppedPlanetIds: PlanetId[] = [];
       for (const pid of Object.keys(state.planets).sort(compareOrdinal)) {
         if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
@@ -786,8 +846,12 @@ function applySingleGalacticEffect(
           state.units,
           state.ruleset,
         );
+        stoppedPlanetIds.push(pid);
       }
-      return { ...state, planets: updatedPlanets };
+      return enforceGalacticCampRemovalForPlanets(
+        { ...state, planets: updatedPlanets },
+        stoppedPlanetIds,
+      );
     }
 
     case "set_pdb_status": {
@@ -837,6 +901,15 @@ function applySingleGalacticEffect(
       }
       const env = state.environs[targetEnvironId]!;
       if (env.devastated) {
+        return state;
+      }
+      const envPlanet = Object.hasOwn(state.planets, env.planetId)
+        ? state.planets[env.planetId]
+        : undefined;
+      if (
+        actorRole === "insurgent" &&
+        (envPlanet === undefined || isGalacticPlanetCampInvalid(envPlanet))
+      ) {
         return state;
       }
       const nextRoles = Array.from(

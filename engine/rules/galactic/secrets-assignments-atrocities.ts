@@ -11,6 +11,7 @@ import {
   applyActiveGalacticEventsForPhase,
   clearDanglingQuestioningReferences,
   clearPhaseDisabledOperatives,
+  enforceGalacticCampRemovalForPlanets,
   executePlanetarySecretEffects,
   recomputeGalacticPlanetsControl,
   syncPendingQuestioningResolution,
@@ -1003,37 +1004,113 @@ export function applyDeclareAtrocity(
     }
   }
 
+  const isLocationInterrupted = (
+    planetId: PlanetId | null,
+    environId: EnvironId | null,
+  ): boolean =>
+    action.atrocityKind === "destroy_planet"
+      ? planetId === action.planetId
+      : environId === action.environId;
+
+  for (const oid of Object.keys(state.operatives).sort(compareOrdinal)) {
+    const op = updatedOperatives[oid];
+    if (op === undefined || op.questioningPrisonerId === null) {
+      continue;
+    }
+    const preOp = state.operatives[oid];
+    const prePrisoner = Object.hasOwn(state.operatives, op.questioningPrisonerId)
+      ? state.operatives[op.questioningPrisonerId]
+      : undefined;
+    if (
+      (preOp !== undefined && isLocationInterrupted(preOp.planetId, preOp.environId)) ||
+      (prePrisoner !== undefined &&
+        isLocationInterrupted(prePrisoner.planetId, prePrisoner.environId))
+    ) {
+      updatedOperatives[oid] = {
+        ...op,
+        questioningPrisonerId: null,
+      };
+    }
+  }
+
   const cleanedOperatives = clearDanglingQuestioningReferences(updatedOperatives);
+  const isOpInterrupted = (oid: EntityId): boolean => {
+    const pre = Object.hasOwn(state.operatives, oid) ? state.operatives[oid] : undefined;
+    const post = Object.hasOwn(cleanedOperatives, oid) ? cleanedOperatives[oid] : undefined;
+    return (
+      pre === undefined ||
+      post === undefined ||
+      post.lane === "eliminated" ||
+      isLocationInterrupted(pre.planetId, pre.environId)
+    );
+  };
+  const nextPendingOrbitalStrike =
+    state.pendingOrbitalStrike === null ||
+    isLocationInterrupted(
+      state.pendingOrbitalStrike.targetPlanetId,
+      state.pendingOrbitalStrike.targetEnvironId,
+    ) ||
+    isOpInterrupted(state.pendingOrbitalStrike.operativeId)
+      ? null
+      : state.pendingOrbitalStrike;
+  const nextPendingResourceTheft =
+    state.pendingResourceTheft === null ||
+    (action.atrocityKind === "destroy_planet" &&
+      state.pendingResourceTheft.targetPlanetId === action.planetId) ||
+    isOpInterrupted(state.pendingResourceTheft.operativeId)
+      ? null
+      : state.pendingResourceTheft;
+  const nextPendingSpecialQuest =
+    state.pendingSpecialQuest === null ||
+    (action.atrocityKind === "destroy_planet" &&
+      state.pendingSpecialQuest.targetPlanetId === action.planetId) ||
+    isOpInterrupted(state.pendingSpecialQuest.operativeId)
+      ? null
+      : state.pendingSpecialQuest;
+  const syncedQuestioning = syncPendingQuestioningResolution(state, cleanedOperatives);
+  const nextPendingQuestioning =
+    syncedQuestioning === null ||
+    isOpInterrupted(syncedQuestioning.interrogatorId) ||
+    isOpInterrupted(syncedQuestioning.prisonerId)
+      ? null
+      : syncedQuestioning;
+
   const nextPlanets =
     action.atrocityKind === "devastate_environ" && eliminatedUnitIds.length > 0
       ? recomputeGalacticPlanetsControl(updatedPlanets, updatedUnits, state.ruleset, [
           action.planetId,
         ])
       : updatedPlanets;
-  let nextState: GalacticState = {
-    ...state,
-    planets: nextPlanets,
-    environs: updatedEnvirons,
-    units: updatedUnits,
-    operatives: cleanedOperatives,
-    pendingQuestioningResolution: syncPendingQuestioningResolution(state, cleanedOperatives),
-    atrocityOpportunity: {
-      ...state.atrocityOpportunity,
-      usedThisOpportunity: true,
+  let nextState: GalacticState = enforceGalacticCampRemovalForPlanets(
+    {
+      ...state,
+      planets: nextPlanets,
+      environs: updatedEnvirons,
+      units: updatedUnits,
+      operatives: cleanedOperatives,
+      pendingOrbitalStrike: nextPendingOrbitalStrike,
+      pendingResourceTheft: nextPendingResourceTheft,
+      pendingSpecialQuest: nextPendingSpecialQuest,
+      pendingQuestioningResolution: nextPendingQuestioning,
+      atrocityOpportunity: {
+        ...state.atrocityOpportunity,
+        usedThisOpportunity: true,
+      },
+      atrocityHistory: [
+        ...state.atrocityHistory,
+        Object.freeze({
+          turn: state.turn,
+          playerTurnOrdinal: state.playerTurnOrdinal,
+          actorRole: action.actorRole,
+          atrocityKind: action.atrocityKind,
+          planetId: action.planetId,
+          environId: action.environId,
+          unitId: action.unitId,
+        }),
+      ],
     },
-    atrocityHistory: [
-      ...state.atrocityHistory,
-      Object.freeze({
-        turn: state.turn,
-        playerTurnOrdinal: state.playerTurnOrdinal,
-        actorRole: action.actorRole,
-        atrocityKind: action.atrocityKind,
-        planetId: action.planetId,
-        environId: action.environId,
-        unitId: action.unitId,
-      }),
-    ],
-  };
+    [action.planetId, ...backlashPlanetIds],
+  );
 
   const beats = [];
   const beatRes = appendPresentationBeat(nextState, {
