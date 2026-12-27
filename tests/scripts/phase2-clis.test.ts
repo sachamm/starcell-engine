@@ -342,6 +342,99 @@ test("check-deck-balance handles null events, rejects malformed deck collections
   assert.ok(malformedRes.errors.some((e) => e.includes('"galacticEvents" must be an array')));
 });
 
+test("sanitize-svg decodes CSS escapes on presentation attributes before checking urls", () => {
+  const escapedExternal =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" preserveAspectRatio="xMidYMid meet"><rect width="32" height="32" fill="u\\72l(other.svg#paint)"/></svg>';
+  const badRes = sanitizeSvgContent("assets/icons/escaped.svg", escapedExternal);
+  assert.ok(
+    badRes.some((v) => v.includes("forbidden external or non-fragment CSS url")),
+    `Expected forbidden external CSS url violation, got: ${badRes.join("; ")}`,
+  );
+
+  const escapedLocal =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" preserveAspectRatio="xMidYMid meet"><rect width="32" height="32" fill="u\\72l(#valid-grad)"/></svg>';
+  const okRes = sanitizeSvgContent("assets/icons/escaped-ok.svg", escapedLocal);
+  assert.deepEqual(okRes, []);
+});
+
+test("check-provenance --check-orphans discovers JSON through manifest domain paths", (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "starcell-prov-manifest-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  mkdirSync(path.join(tmpDir, "assets", "icons"), { recursive: true });
+  mkdirSync(path.join(tmpDir, "catalog"), { recursive: true });
+  mkdirSync(path.join(tmpDir, "data"), { recursive: true });
+
+  writeFileSync(path.join(tmpDir, "assets", "icons", "live.svg"), "<svg/>", "utf8");
+  writeFileSync(path.join(tmpDir, "assets", "icons", "orphan.svg"), "<svg/>", "utf8");
+  writeFileSync(
+    path.join(tmpDir, "assets", "SOURCES.md"),
+    [
+      "| File Path | Author / Tool | License | Notes / Provenance |",
+      "|---|---|---|---|",
+      "| `assets/icons/live.svg` | Contributors | MIT | Live icon |",
+      "| `assets/icons/orphan.svg` | Contributors | MIT | Orphan icon |",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const emptyJson = "{}";
+  writeFileSync(path.join(tmpDir, "catalog", "galaxy.json"), emptyJson, "utf8");
+  writeFileSync(
+    path.join(tmpDir, "catalog", "factions.json"),
+    JSON.stringify({ crest: "assets/icons/live.svg" }),
+    "utf8",
+  );
+  writeFileSync(path.join(tmpDir, "catalog", "characters.json"), emptyJson, "utf8");
+  writeFileSync(path.join(tmpDir, "catalog", "missions.json"), emptyJson, "utf8");
+  writeFileSync(path.join(tmpDir, "catalog", "events.json"), emptyJson, "utf8");
+  writeFileSync(path.join(tmpDir, "catalog", "units.json"), emptyJson, "utf8");
+  writeFileSync(path.join(tmpDir, "catalog", "possessions.json"), emptyJson, "utf8");
+  writeFileSync(path.join(tmpDir, "catalog", "scenarios.json"), emptyJson, "utf8");
+  // Stray unused file under data/ must NOT keep orphan.svg alive when campaign.json is present
+  writeFileSync(
+    path.join(tmpDir, "data", "unused.json"),
+    JSON.stringify({ icon: "assets/icons/orphan.svg" }),
+    "utf8",
+  );
+  writeFileSync(
+    path.join(tmpDir, "campaign.json"),
+    JSON.stringify({
+      schemaVersion: "0.2.0",
+      id: "manifest-orphan-test",
+      name: "Manifest Orphan Test",
+      version: "0.2.0",
+      engineVersion: ">=0.2.0-alpha.1 <1.0.0",
+      license: "MIT",
+      defaultPlayerRole: "insurgent",
+      playableRoles: ["insurgent", "hegemony"],
+      paths: {
+        galaxy: "catalog/galaxy.json",
+        factions: "catalog/factions.json",
+        characters: "catalog/characters.json",
+        missions: "catalog/missions.json",
+        events: "catalog/events.json",
+        units: "catalog/units.json",
+        possessions: "catalog/possessions.json",
+        scenarios: "catalog/scenarios.json",
+      },
+    }),
+    "utf8",
+  );
+
+  const res = runProvenanceCheck(tmpDir, { checkOrphans: true });
+  assert.equal(res.ok, false);
+  assert.equal(
+    res.errors.some((e) => e.includes("assets/icons/live.svg")),
+    false,
+    `Expected live.svg referenced in catalog/factions.json to pass, got: ${res.errors.join("; ")}`,
+  );
+  assert.ok(
+    res.errors.some((e) => e.includes("Orphan asset") && e.includes("assets/icons/orphan.svg")),
+    `Expected orphan.svg referenced only in unused data/unused.json to fail, got: ${res.errors.join("; ")}`,
+  );
+});
+
 test("Phase 2 CLI entrypoints reject unknown flags and missing option values with nonzero exit", () => {
   const cliCases: readonly [string, readonly string[]][] = [
     ["dist/scripts/sanitize-svg.js", ["--target"]],

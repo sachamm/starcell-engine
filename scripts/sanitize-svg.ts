@@ -465,8 +465,11 @@ export function sanitizeSvgContent(relPath: string, content: string): readonly s
 
       if (attr.localName === "style") {
         checkCssContent(normalizedPath, val, `<${el.name} style="...">`, violations);
-      } else if (/url\s*\(/i.test(val)) {
-        checkCssContent(normalizedPath, val, `<${el.name} ${attr.name}="...">`, violations);
+      } else {
+        const decodedCssVal = decodeCssEscapes(val).replace(/\/\*[\s\S]*?\*\//g, "");
+        if (/url\s*\(|expression\s*\(|@import\b|@font-face\b/i.test(decodedCssVal)) {
+          checkCssContent(normalizedPath, val, `<${el.name} ${attr.name}="...">`, violations);
+        }
       }
 
       if (attr.localName === "href") {

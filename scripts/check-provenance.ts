@@ -1,6 +1,8 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { discoverJsonFilesDeterministic, readJsonFileSafe } from "../engine/loader/fs-utils.js";
+import { loadManifestFromDirNode } from "../engine/loader/node.js";
 
 /**
  * Machine-verified asset provenance CLI (`--target <dir>`, optional `--check-orphans`).
@@ -8,7 +10,7 @@ import { fileURLToPath } from "node:url";
  * - 1:1 bijection between `assets/` files (excluding `assets/SOURCES.md`, `README.md`, `.gitkeep` —
  *   explicitly INCLUDING `assets/ui/theme-tokens.json`) and markdown table rows in `assets/SOURCES.md`
  * - Strict SPDX license allowlist: `Original (MIT)`, `MIT`, `CC0-1.0`, `CC-BY-4.0`
- * - Optional `--check-orphans`: verifies every asset is referenced somewhere in campaign JSON (`data/` or `campaign.json`)
+ * - Optional `--check-orphans`: verifies every asset is referenced in campaign JSON discovered via `campaign.json` manifest paths (or `data/` when no `campaign.json` is present)
  */
 
 export const ALLOWED_PROVENANCE_LICENSES = new Set([
@@ -213,13 +215,33 @@ export function runProvenanceCheck(
     const referencedPaths = new Set<string>();
     const manifestPath = path.join(absTarget, "campaign.json");
     if (existsSync(manifestPath)) {
-      try {
-        collectJsonStringRefs(JSON.parse(readFileSync(manifestPath, "utf8")), referencedPaths);
-      } catch {
-        errors.push(`Failed to parse campaign.json while checking orphans: ${manifestPath}`);
+      const manifestRes = loadManifestFromDirNode(absTarget);
+      if (!manifestRes.ok) {
+        errors.push(...manifestRes.errors);
+      } else {
+        collectJsonStringRefs(manifestRes.value, referencedPaths);
+        for (const [domainKey, relPath] of Object.entries(manifestRes.value.paths)) {
+          if (domainKey === "assets" || typeof relPath !== "string") {
+            continue;
+          }
+          const discovered = discoverJsonFilesDeterministic(absTarget, relPath);
+          if (!discovered.ok) {
+            errors.push(`Orphan check (${domainKey}: ${relPath}): ${discovered.error}`);
+            continue;
+          }
+          for (const file of discovered.files) {
+            const parsed = readJsonFileSafe(file);
+            if (!parsed.ok) {
+              errors.push(parsed.error);
+              continue;
+            }
+            collectJsonStringRefs(parsed.data, referencedPaths);
+          }
+        }
       }
+    } else {
+      collectJsonRefsFromDir(path.join(absTarget, "data"), referencedPaths, errors);
     }
-    collectJsonRefsFromDir(path.join(absTarget, "data"), referencedPaths, errors);
     for (const asset of assetFiles) {
       if (!referencedPaths.has(asset)) {
         errors.push(`Orphan asset not referenced by campaign JSON: "${asset}".`);
