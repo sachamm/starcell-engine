@@ -82,6 +82,8 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "defenderIds",
     "mode",
     "objective",
+    "creatureId",
+    "creatureWounds",
   ]),
   "opcombat.allocateWounds": new Set([
     "environId",
@@ -197,11 +199,12 @@ const ALLOWED_OPTION_ITEM_KEYS = new Set([
   "description",
 ]);
 
-const BOUNDED_WOUND_NUMBER_KEYS = new Set(["requiredWounds", "woundsToAllocate"]);
+const BOUNDED_WOUND_NUMBER_KEYS = new Set(["requiredWounds", "woundsToAllocate", "creatureWounds"]);
 
 const NUMBER_PROMPT_KEYS = new Set([
   "requiredWounds",
   "woundsToAllocate",
+  "creatureWounds",
   "remainingUnits",
   "queuedReinforcementCount",
   "turn",

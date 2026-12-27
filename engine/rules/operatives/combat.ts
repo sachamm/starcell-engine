@@ -958,6 +958,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           objective: frame.objective,
           defenderIds: livingDefenders,
           breakOffPolicy: creatureDef?.breakOff ?? "normal",
+          ...(creatureId !== undefined ? { creatureId, creatureWounds } : {}),
         },
       };
       return {

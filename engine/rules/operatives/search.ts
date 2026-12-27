@@ -157,7 +157,7 @@ export function buildSearchProfile(
       ? null
       : tableCell.kind === "auto_found"
         ? "found"
-        : (tableCell.threshold as 1 | 2 | 3 | 4 | 5);
+        : (tableCell.threshold as 1 | 2 | 3 | 4 | 5 | 6);
   const foundProbability: Fraction =
     tableCell.kind === "impossible"
       ? { numerator: 0, denominator: 1 }

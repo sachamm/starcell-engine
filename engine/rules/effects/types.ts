@@ -49,6 +49,7 @@ export interface EffectEvalContext {
   readonly eventTags?: readonly string[];
   readonly choices?: EffectChoices;
   readonly deferPlayerChoices?: boolean;
+  readonly deferInterrupts?: boolean;
 }
 
 export type EffectSideEffect =

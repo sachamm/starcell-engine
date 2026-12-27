@@ -2426,7 +2426,7 @@ function executeEffectsInternal(
         se.kind === "reward_assign_prompt",
     );
     const pausedForInterrupt =
-      ctx.deferPlayerChoices === true &&
+      ctx.deferInterrupts === true &&
       res.sideEffects.some((se) => INTERRUPT_SIDE_EFFECT_KINDS.has(se.kind));
     if (pausedForPrompt || pausedForInterrupt) {
       const tail = effects.slice(idx + 1);

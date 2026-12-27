@@ -918,6 +918,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           : {}),
         eventTags: eventDef.tags,
         deferPlayerChoices: true,
+        deferInterrupts: true,
       });
       return dispatchEventEffectResult(
         tailRes,
@@ -1096,6 +1097,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           : {}),
         eventTags: eventDef.tags,
         deferPlayerChoices: true,
+        deferInterrupts: true,
       });
       return dispatchEventEffectResult(res, res.state, targetGroup, extFrame);
     }
@@ -1170,6 +1172,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         : {}),
       eventTags: eventDef.tags,
       deferPlayerChoices: true,
+      deferInterrupts: true,
       ...(chosenOptionId !== undefined ? { choices: { chosenOptionId } } : {}),
     });
     return dispatchEventEffectResult(res, res.state, targetGroup, extFrame);
@@ -1219,6 +1222,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
             : {}),
           eventTags: eventDef.tags,
           deferPlayerChoices: true,
+          deferInterrupts: true,
         });
         return dispatchEventEffectResult(res, res.state, targetGroup, extFrame);
       }
@@ -1313,6 +1317,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           : {}),
         eventTags: eventDef.tags,
         deferPlayerChoices: true,
+        deferInterrupts: true,
         choices,
       });
       const afterExpire = expireTemporaryTargetReveal(
@@ -1500,6 +1505,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         ...(targetGroup !== undefined ? { groupId: targetGroup.id, missionCode: targetGroup.missionCode } : {}),
         eventTags: eventDef.tags,
         deferPlayerChoices: true,
+        deferInterrupts: true,
       };
 
       const condPassed =

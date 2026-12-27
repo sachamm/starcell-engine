@@ -158,7 +158,7 @@ export function evaluateBonusDrawFormula(
 
 // --- Search Table (SS-TBL-SRC, 40 cells) ---
 
-export type SearchTableCell = null | 1 | 2 | 3 | 4 | 5 | "found";
+export type SearchTableCell = null | 1 | 2 | 3 | 4 | 5 | 6 | "found";
 
 export const SEARCH_VALUE_LABELS = [
   "1",
@@ -218,8 +218,8 @@ function parseOverrideSearchCell(token: string | number): SearchTableCell | unde
   if (token === "-") return null;
   if (token === "Found" || token === "found") return "found";
   const num = typeof token === "number" ? token : Number(token);
-  if (Number.isInteger(num) && num >= 1 && num <= 5) {
-    return num as 1 | 2 | 3 | 4 | 5;
+  if (Number.isInteger(num) && num >= 1 && num <= 6) {
+    return num as 1 | 2 | 3 | 4 | 5 | 6;
   }
   return undefined;
 }

@@ -11,6 +11,7 @@ import type {
 import type { ObservedState, Preview, PublicCatalog } from "../../core/client.js";
 import type {
   ActualController,
+  CreatureId,
   EnvironId,
   LoyaltyLevel,
   MissionCode,
@@ -1034,14 +1035,70 @@ export function createRulesQuerySet(
           attackerCombat = sum;
         } else if (source === "creature" || source === "security_drones") {
           const envDef = findEnvironDef(catalog, params.environId);
+          const resolvedCreatureId =
+            params.creatureId ??
+            (typeof promptCtx?.["creatureId"] === "string"
+              ? (promptCtx["creatureId"] as CreatureId)
+              : envDef?.creatureId !== null && envDef?.creatureId !== undefined
+                ? envDef.creatureId
+                : undefined);
           const creature =
-            envDef?.creatureId !== null && envDef?.creatureId !== undefined
-              ? catalog.creatures.find((cr) => cr.id === envDef.creatureId)
+            resolvedCreatureId !== undefined
+              ? catalog.creatures.find((cr) => cr.id === resolvedCreatureId)
               : undefined;
           if (creature === undefined) {
             return { kind: "unknown", reason: "incomplete_draft" };
           }
-          attackerCombat = creature.combat;
+          const round =
+            params.round ??
+            (typeof promptCtx?.["round"] === "number" && Number.isFinite(promptCtx["round"])
+              ? promptCtx["round"]
+              : undefined);
+          const creatureWounds =
+            params.creatureWounds ??
+            (typeof promptCtx?.["creatureWounds"] === "number" &&
+            Number.isFinite(promptCtx["creatureWounds"])
+              ? promptCtx["creatureWounds"]
+              : undefined);
+          if (creature.growth !== undefined && round === undefined) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          if (creature.woundsReduceStrength === true && creatureWounds === undefined) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          let effCombat = creature.combat;
+          if (
+            creature.growth !== undefined &&
+            round !== undefined &&
+            round >= creature.growth.fromRound
+          ) {
+            const steps =
+              Math.floor(
+                (round - creature.growth.fromRound) / Math.max(1, creature.growth.everyRounds),
+              ) + 1;
+            effCombat += steps * creature.growth.strength;
+          }
+          if (creature.woundsReduceStrength === true && creatureWounds !== undefined) {
+            const ignored = creature.woundsIgnoredForStrength ?? 0;
+            const effectiveWounds = Math.max(0, creatureWounds - ignored);
+            const delta = creature.strengthDeltaPerWound ?? -1;
+            effCombat = Math.max(0, effCombat + effectiveWounds * delta);
+          }
+          if (creature.strengthReducedByGroupStat !== undefined) {
+            let maxStat = 0;
+            for (const id of defenderIds) {
+              const op = loc.environ.operatives.find((o) => o.id === id);
+              const c = findChar(catalog, id);
+              if (op !== undefined && c !== undefined) {
+                const statKey = creature.strengthReducedByGroupStat;
+                const rawVal = getBaseStat(c, statKey);
+                const effVal = statKey === "combat" ? Math.max(0, rawVal - op.wounds) : rawVal;
+                if (effVal > maxStat) maxStat = effVal;
+              }
+            }
+            effCombat = Math.max(0, effCombat - maxStat);
+          }
+          attackerCombat = effCombat;
           fixedCol = creature.fixedColumn;
         } else if (source === "hostile_residents") {
           const envDef = findEnvironDef(catalog, params.environId);

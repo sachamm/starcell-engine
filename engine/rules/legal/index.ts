@@ -2956,7 +2956,7 @@ export function createIntentKernel(): IntentKernel {
 
                 for (const mDef of tierMissions) {
                   const alreadyUsed = assignedCodesHere.has(mDef.code);
-                  const evalOp = alreadyUsed
+                  let evalOp = alreadyUsed
                     ? {
                         eligible: false,
                         reasons: [`Mission "${mDef.code}" is already assigned in this Environ.`],
@@ -2970,6 +2970,39 @@ export function createIntentKernel(): IntentKernel {
                         coAssignedCodesInEnviron: coAssignedCodesHere,
                         ...hostPrereqFlags,
                       });
+                  if (!alreadyUsed && !evalOp.eligible && remainingOpIds.length > 0) {
+                    for (const opId of remainingOpIds) {
+                      const soloEval = evaluateObservedMissionPrerequisites(view, catalog, {
+                        environId: curEnvId,
+                        missionCode: mDef.code,
+                        role: prompt.role,
+                        memberIds: [opId],
+                        isCamp: false,
+                        coAssignedCodesInEnviron: coAssignedCodesHere,
+                        ...hostPrereqFlags,
+                      });
+                      if (soloEval.eligible) {
+                        evalOp = soloEval;
+                        break;
+                      }
+                      if (remainingOpIds.length > 1) {
+                        const reordered = [opId, ...remainingOpIds.filter((id) => id !== opId)];
+                        const reorderedEval = evaluateObservedMissionPrerequisites(view, catalog, {
+                          environId: curEnvId,
+                          missionCode: mDef.code,
+                          role: prompt.role,
+                          memberIds: reordered,
+                          isCamp: false,
+                          coAssignedCodesInEnviron: coAssignedCodesHere,
+                          ...hostPrereqFlags,
+                        });
+                        if (reorderedEval.eligible) {
+                          evalOp = reorderedEval;
+                          break;
+                        }
+                      }
+                    }
+                  }
 
                   options.push({
                     id: `mission_${mDef.code}`,
@@ -3061,15 +3094,36 @@ export function createIntentKernel(): IntentKernel {
                 }
 
                 const options: DecisionOptionEntry[] = memberCandidates.map((cand) => {
-                  const evalCand = evaluateObservedMissionPrerequisites(view, catalog, {
+                  let candIds = cand.ids;
+                  let evalCand = evaluateObservedMissionPrerequisites(view, catalog, {
                     environId: curEnvId,
                     missionCode: chosenCode,
                     role: prompt.role,
-                    memberIds: cand.ids,
+                    memberIds: candIds,
                     isCamp: false,
                     coAssignedCodesInEnviron: coAssignedCodesHere,
                     ...hostPrereqFlags,
                   });
+                  if (cand.id === "all_remaining" && !evalCand.eligible && remainingOpIds.length > 1) {
+                    for (const leadId of remainingOpIds) {
+                      if (leadId === remainingOpIds[0]) continue;
+                      const reordered = [leadId, ...remainingOpIds.filter((id) => id !== leadId)];
+                      const reorderedEval = evaluateObservedMissionPrerequisites(view, catalog, {
+                        environId: curEnvId,
+                        missionCode: chosenCode,
+                        role: prompt.role,
+                        memberIds: reordered,
+                        isCamp: false,
+                        coAssignedCodesInEnviron: coAssignedCodesHere,
+                        ...hostPrereqFlags,
+                      });
+                      if (reorderedEval.eligible) {
+                        candIds = reordered;
+                        evalCand = reorderedEval;
+                        break;
+                      }
+                    }
+                  }
                   if (chosenCode === "A") {
                     return {
                       id: cand.id,
@@ -3078,7 +3132,7 @@ export function createIntentKernel(): IntentKernel {
                       data: {
                         _envId: curEnvId,
                         _code: chosenCode,
-                        _memberIds: cand.ids,
+                        _memberIds: candIds,
                         _stage: "select_target",
                       },
                       ...(!evalCand.eligible ? { disabledReason: evalCand.reasons.join(" ") } : {}),
@@ -3087,7 +3141,7 @@ export function createIntentKernel(): IntentKernel {
                   const nextAsgn: MissionAssignmentDraft = {
                     environId: curEnvId,
                     missionCode: chosenCode,
-                    memberIds: cand.ids,
+                    memberIds: candIds,
                   };
                   return {
                     id: cand.id,

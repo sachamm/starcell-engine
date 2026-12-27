@@ -350,12 +350,14 @@ export function App({ clientFactory }: AppProps) {
       setSubmitSeq((n) => n + 1);
       if (!result.ok) {
         const msg = `Submission rejected (${result.code}): ${result.message}`;
+        setLastSubmittedKind("");
         setDrawerRejectionMessage(msg);
         notifyUserStatus(msg, "error", true);
         return false;
       }
       setDrawerOpen(false);
       setDrawerRejectionMessage(null);
+      setLastSubmittedKind(action.kind);
       setStatusMessage(`Submitted ${action.kind}.`);
       setStatusToast((prev) => (prev?.tone === "error" ? null : prev));
       return true;
