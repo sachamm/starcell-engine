@@ -41,7 +41,7 @@ function makeSimpleBuilder(
         step,
         canCommit: err === null,
         ...(err !== null ? { commitDisabledReason: err } : {}),
-        options,
+        options: draft[step] !== undefined ? [] : options,
       };
     },
     (draft) => {
@@ -350,6 +350,64 @@ export function createIntentKernel(): IntentKernel {
             }
           }
 
+          const interPlanetTransportOpts: DecisionOptionEntry[] = [];
+          for (const origPlanet of view.planets ?? []) {
+            for (const orig of origPlanet.environs) {
+              for (const op of orig.operatives) {
+                if (
+                  op.role !== prompt.role ||
+                  op.lane !== "mission_stack" ||
+                  op.transportId === null ||
+                  op.disabledThisPhase ||
+                  op.actedThisTurn
+                ) {
+                  continue;
+                }
+                const charDef = catalog.characters.find((c) => c.id === op.id);
+                if (charDef === undefined || charDef.navigation < 1) {
+                  continue;
+                }
+                const trDef = catalog.transports.find((t) => t.id === op.transportId);
+                const maxPassengers = trDef?.passengers ?? 4;
+                // Board co-located unacted friendly mission_stack operatives without their own transport
+                const coLocatedPassengers = orig.operatives
+                  .filter(
+                    (other) =>
+                      other.id !== op.id &&
+                      other.role === prompt.role &&
+                      other.lane === "mission_stack" &&
+                      !other.disabledThisPhase &&
+                      !other.actedThisTurn &&
+                      other.transportId === null,
+                  )
+                  .slice(0, Math.max(0, maxPassengers - 1))
+                  .map((other) => other.id);
+                const fullParty = [op.id, ...coLocatedPassengers];
+                for (const destPlanet of view.planets ?? []) {
+                  if (destPlanet.id === origPlanet.id) continue;
+                  for (const dest of destPlanet.environs) {
+                    interPlanetTransportOpts.push({
+                      id: `transport_${op.id}_to_${dest.id}`,
+                      label: `Fly ${op.id} (${fullParty.length} ops) to ${destPlanet.id} / ${dest.id}`,
+                      enabled: true,
+                      data: {
+                        planetId: destPlanet.id,
+                        environId: dest.id,
+                        originEnvironId: orig.id,
+                        destinationEnvironId: dest.id,
+                        transportId: op.transportId,
+                        pilotId: op.id,
+                        passengerIds: fullParty,
+                        cohortIds: fullParty,
+                        mode: "transport",
+                      },
+                    });
+                  }
+                }
+              }
+            }
+          }
+
           return makeSimpleBuilder("ops.move", "select_move", [
             { id: "end_movement", label: "End Movement", enabled: true, data: { done: true } },
             ...allEnvOpts
@@ -358,6 +416,7 @@ export function createIntentKernel(): IntentKernel {
                 ...opt,
                 data: { ...(opt.data ?? {}), destinationEnvironId: opt.id },
               })),
+            ...interPlanetTransportOpts.slice(0, 12),
           ]);
         }
 
@@ -645,8 +704,71 @@ export function createIntentKernel(): IntentKernel {
         case "missions.chooseTarget":
           return makeSimpleBuilder("missions.chooseTarget", "choose_mission_target", []);
 
-        case "rebellion.purchase":
+        case "rebellion.purchase": {
+          const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+          const availableFp = typeof ctx["availableFp"] === "number" ? ctx["availableFp"] : 0;
+          if (envId !== null && availableFp > 0) {
+            let envType: string | null = null;
+            for (const sys of catalog.systems) {
+              for (const pd of sys.planets) {
+                const ed = pd.environs.find((e) => e.id === envId);
+                if (ed !== undefined) envType = ed.environType;
+              }
+            }
+            const legalTpls = catalog.units
+              .filter(
+                (u) =>
+                  u.role === "insurgent" &&
+                  u.availableTiers.includes(catalog.ruleset.tier) &&
+                  (u.environAffinity === undefined || u.environAffinity === envType) &&
+                  u.forcePointCost > 0 &&
+                  u.forcePointCost <= availableFp,
+              )
+              .sort((a, b) => b.environCombat - a.environCombat || a.forcePointCost - b.forcePointCost);
+
+            const bundles: { readonly id: string; readonly label: string; readonly unitTemplateIds: readonly string[] }[] = [];
+            if (legalTpls.length > 0) {
+              // Greedy max-strength bundle
+              let rem = availableFp;
+              const strongIds: string[] = [];
+              for (const tpl of legalTpls) {
+                while (rem >= tpl.forcePointCost) {
+                  strongIds.push(tpl.id);
+                  rem -= tpl.forcePointCost;
+                }
+              }
+              if (strongIds.length > 0) {
+                bundles.push({
+                  id: "max_strength",
+                  label: `Spawn ${strongIds.length} unit(s)`,
+                  unitTemplateIds: strongIds,
+                });
+              }
+              // Cheapest-unit spam bundle (if different)
+              const cheapest = [...legalTpls].sort((a, b) => a.forcePointCost - b.forcePointCost)[0]!;
+              const cheapCount = Math.floor(availableFp / cheapest.forcePointCost);
+              const cheapIds = Array.from({ length: cheapCount }, () => cheapest.id);
+              if (cheapIds.length > 0 && cheapIds.join(",") !== strongIds.join(",")) {
+                bundles.push({
+                  id: "max_count",
+                  label: `Spawn ${cheapIds.length} garrison(s)`,
+                  unitTemplateIds: cheapIds,
+                });
+              }
+            }
+            return {
+              mode: "enumerated",
+              actions: [
+                ...bundles.map((b) => ({
+                  kind: "rebellion.purchase" as const,
+                  payload: { environId: envId, availableFp, unitTemplateIds: b.unitTemplateIds },
+                })),
+                { kind: "rebellion.purchase" as const, payload: { environId: envId, availableFp, unitTemplateIds: [] } },
+              ],
+            };
+          }
           return makeSimpleBuilder("rebellion.purchase", "purchase_rebellion_units", listAllEnvironOptions(view));
+        }
       }
     },
 

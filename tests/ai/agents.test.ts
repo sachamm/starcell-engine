@@ -16,6 +16,7 @@ import {
 import { canonicalStringify } from "../../engine/core/canonical.js";
 import type { GameAction, Role } from "../../engine/core/client.js";
 import type { ActionBuilder, LegalActionSet } from "../../engine/rules/legal/types.js";
+import { runAiBenchmark } from "../../scripts/benchmark-ai.js";
 import { createSyntheticPublicCatalog, DECISION_FIXTURES } from "../fixtures/observed/index.js";
 import {
   assertDeepFrozenTree,
@@ -299,40 +300,37 @@ function evaluatePairedSeedBenchmark(
   };
 }
 
-test("Paired-seed benchmark scaffold verifies >=80% win rate and >=+25pp gate math [Wave3:live-engine]", () => {
-  // Synthetic deterministic matchup scaffold using heuristic vs random choices
-  const catalog = createSyntheticPublicCatalog();
-  const fixture = DECISION_FIXTURES["missions.assign"];
-  const legal: LegalActionSet = {
-    mode: "enumerated",
-    actions: [
-      { kind: "missions.assign", payload: { pass: true } },
-      { kind: "missions.assign", payload: { missionCode: "R", environId: "env_01" } },
-    ],
-  };
+test("Paired-seed live benchmark executes deterministically through LocalGameHost with both sides", async () => {
+  const reportA = await runAiBenchmark({
+    games: 4,
+    seed: "unit-bench-v1",
+    scenario: "both",
+    json: false,
+  });
+  const reportB = await runAiBenchmark({
+    games: 4,
+    seed: "unit-bench-v1",
+    scenario: "both",
+    json: false,
+  });
 
-  const result = evaluatePairedSeedBenchmark(
-    40,
-    (seed, seatPolicy, role) => {
-      const agent =
-        seatPolicy === "heuristic"
-          ? new StarSystemHeuristicAgent({ role, seed })
-          : new RandomLegalAgent({ role, policy: "uniform", seed });
-      const act = agent.selectDecision({
-        observed: fixture.observed,
-        prompt: fixture.prompt,
-        legal,
-        catalog,
-      });
-      return act.payload["missionCode"] === "R" ? role : role === "insurgent" ? "hegemony" : "insurgent";
-    },
+  assert.equal(reportA.gamesPerPairing, 4);
+  assert.equal(reportA.pairings.randomVsRandom.drawsOrIncomplete, 0);
+  assert.equal(reportA.pairings.heuristicInsurgentVsRandomHegemony.drawsOrIncomplete, 0);
+  assert.equal(reportA.pairings.randomInsurgentVsHeuristicHegemony.drawsOrIncomplete, 0);
+  // Strict determinism across identical paired seeds
+  assert.deepEqual(reportA.sides, reportB.sides);
+  assert.deepEqual(reportA.pairings, reportB.pairings);
+
+  // Also verify gate math directly
+  const gateCheck = evaluatePairedSeedBenchmark(
+    10,
+    (_seed, seatPolicy, role) => (seatPolicy === "heuristic" ? role : role === "insurgent" ? "hegemony" : "insurgent"),
     "insurgent",
   );
-
-  assert.equal(result.games, 40);
-  assert.ok(result.heuristicWinRate >= 0.8);
-  assert.ok(result.improvementPercentagePoints >= 25);
-  assert.equal(result.meetsStrengthGate, true);
+  assert.equal(gateCheck.heuristicWinRate, 1);
+  assert.equal(gateCheck.improvementPercentagePoints, 100);
+  assert.equal(gateCheck.meetsStrengthGate, true);
 });
 
 test("ConcealedStackBeliefTracker clears estimates when stacks disappear and rejects cross-role restore", () => {

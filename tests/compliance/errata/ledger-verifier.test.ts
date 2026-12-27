@@ -15,9 +15,10 @@ test("checkComplianceLedgers passes on repository errata-faq.json and rulings.js
     result.entriesChecked,
   );
 
-  // Strict engine gate flags scaffold entries awaiting Wave 3 live-engine execution
+  // Strict engine gate passes with zero scaffold entries
   const strictResult = checkComplianceLedgers(process.cwd(), { strictEngineCoverage: true });
-  assert.ok(strictResult.errors.some((e) => e.includes('coverage "scaffold"')));
+  assert.deepEqual(strictResult.errors, []);
+  assert.equal(strictResult.coverageCounts.scaffold, 0);
 });
 
 test("checkComplianceLedgers rejects source_missing, unapproved ruling, non-official verified, absolute paths, and missing test files", () => {
@@ -85,6 +86,12 @@ test("checkComplianceLedgers rejects source_missing, unapproved ruling, non-offi
     assert.ok(res.errors.some((e) => e.includes("BAD-03") && e.includes("official")));
     assert.ok(res.errors.some((e) => e.includes("BAD-04") && e.includes("does not exist")));
     assert.ok(res.errors.some((e) => e.includes("BAD-05") && e.includes("repo-relative")));
+
+    const strictBad = checkComplianceLedgers(process.cwd(), {
+      ledgerDirRel: path.relative(process.cwd(), tmpDir).replaceAll("\\", "/"),
+      strictEngineCoverage: true,
+    });
+    assert.ok(strictBad.errors.some((e) => e.includes("BAD-01") && e.includes('coverage "scaffold"')));
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

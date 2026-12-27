@@ -8,6 +8,9 @@ import type {
   Role,
   VisiblePrompt,
 } from "../core/client.js";
+
+type ObservedPlanet = NonNullable<ObservedState["planets"]>[number];
+type ObservedEnviron = ObservedPlanet["environs"][number];
 import type { EnvironId, MissionCode, OperativeId, PlanetId, PossessionId, TransportId } from "../core/ids.js";
 import type { Fraction, RulesQuerySet } from "../rules/queries/types.js";
 import {
@@ -43,53 +46,53 @@ export interface HeuristicWeightProfile {
 
 export const INSURGENT_WEIGHT_PROFILE: HeuristicWeightProfile = {
   missionValue: {
-    R: 30,
-    D: 18,
-    C: 16,
+    R: 34,
+    D: 22,
+    C: 18,
     S: 14,
     T: 12,
-    I: 10,
+    I: 11,
     F: 12,
     A: 11,
     B: 9,
     G: 10,
     P: 8,
   },
-  rebellionBonus: 26,
+  rebellionBonus: 32,
   stopRebellionBonus: 0,
-  baseControlWeight: 12,
+  baseControlWeight: 14,
   militaryAdvantageWeight: 10,
   operativePreservationWeight: 14,
-  detectionRiskPenalty: 16,
+  detectionRiskPenalty: 14,
   searchSuccessWeight: 6,
   captureBonus: 5,
   healWeight: 15,
   campSweepWeight: 0,
-  bankSafetyBias: 8,
+  bankSafetyBias: 10,
 };
 
 export const HEGEMONY_WEIGHT_PROFILE: HeuristicWeightProfile = {
   missionValue: {
-    R: 28,
-    D: 16,
-    C: 14,
-    A: 15,
-    I: 11,
+    R: 32,
+    D: 20,
+    C: 16,
+    A: 16,
+    I: 12,
     F: 10,
     S: 12,
     G: 9,
   },
   rebellionBonus: 0,
-  stopRebellionBonus: 28,
-  baseControlWeight: 18,
-  militaryAdvantageWeight: 14,
+  stopRebellionBonus: 32,
+  baseControlWeight: 20,
+  militaryAdvantageWeight: 15,
   operativePreservationWeight: 10,
   detectionRiskPenalty: 8,
-  searchSuccessWeight: 16,
-  captureBonus: 12,
+  searchSuccessWeight: 18,
+  captureBonus: 14,
   healWeight: 11,
   campSweepWeight: 18,
-  bankSafetyBias: 6,
+  bankSafetyBias: 8,
 };
 
 export interface StarSystemHeuristicAgentOptions {
@@ -133,12 +136,50 @@ function isPassAction(action: GameAction): boolean {
   const p = action.payload;
   return (
     p["pass"] === true ||
+    p["done"] === true ||
     p["declare"] === false ||
     p["engage"] === false ||
     p["attack"] === false ||
+    p["fire"] === false ||
     p["choice"] === "pass" ||
-    p["action"] === "pass"
+    p["action"] === "pass" ||
+    p["decision"] === "stop" ||
+    (Array.isArray(p["assignments"]) && p["assignments"].length === 0)
   );
+}
+
+function findObservedEnviron(
+  observed: ObservedState,
+  environId: EnvironId,
+): { readonly planet: ObservedPlanet; readonly environ: ObservedEnviron } | null {
+  for (const planet of observed.planets ?? []) {
+    for (const environ of planet.environs) {
+      if (environ.id === environId) {
+        return { planet, environ };
+      }
+    }
+  }
+  return null;
+}
+
+function findEnvironDefSize(catalog: PublicCatalog, environId: EnvironId): {
+  readonly size: number;
+  readonly resourceRating: number;
+  readonly coupRating: number;
+} {
+  for (const sys of catalog.systems) {
+    for (const p of sys.planets) {
+      const e = p.environs.find((x) => x.id === environId);
+      if (e !== undefined) {
+        return {
+          size: e.size,
+          resourceRating: e.resourceRating,
+          coupRating: e.coupRating ?? 0,
+        };
+      }
+    }
+  }
+  return { size: 1, resourceRating: 1, coupRating: 0 };
 }
 
 /**
@@ -192,7 +233,6 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
     if (legalActions.length === 0) {
       throw new RangeError("StarSystemHeuristicAgent received empty legalActions.");
     }
-    // Simple deterministic score for Phase 0 ActionPayload compatibility
     let best = legalActions[0]!;
     let bestScore = Number.NEGATIVE_INFINITY;
     for (const action of legalActions) {
@@ -272,6 +312,44 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
     return 0;
   }
 
+  #scoreMissionEnvironUtility(
+    planet: ObservedPlanet,
+    environ: ObservedEnviron,
+    catalog: PublicCatalog,
+  ): number {
+    const stats = findEnvironDefSize(catalog, environ.id);
+    const opponentRole: Role = this.role === "insurgent" ? "hegemony" : "insurgent";
+    const enemyMil = this.#estimateEnvironStrength(
+      { viewerRole: this.role, planets: [planet] } as unknown as ObservedState,
+      environ.id,
+      opponentRole,
+    );
+
+    if (this.role === "insurgent") {
+      if (planet.controlState === "hegemony_controlled" || planet.controlState === "rebellion_stopped") {
+        // Huge priority for unrest (-2 => Start Rebellion!) or closest to unrest
+        const loyalty = planet.loyalty ?? 0;
+        const loyaltyUrgency = loyalty === -2 ? 50 : (2 - loyalty) * 12;
+        const baseSafety = planet.pdbStatus === "down" ? 10 : (2 - planet.pdbLevel) * 5;
+        return 30 + loyaltyUrgency + stats.size * 4 + stats.coupRating * 3 + baseSafety - enemyMil * 1.5;
+      }
+      // Already rebellion or insurgent_controlled: Diplomacy/Rebellion won't advance VP
+      return 2 + stats.size;
+    }
+
+    // Hegemony
+    const enemyOpsHere = environ.operatives.filter(
+      (o) => o.role === opponentRole && o.lane === "mission_stack",
+    ).length;
+    if (planet.controlState === "rebellion" || planet.controlState === "insurgent_controlled") {
+      // Top priority: Stop Rebellion on insurgent-held/rebellious planets!
+      return 55 + stats.size * 5 + stats.resourceRating * 2 + enemyOpsHere * 4;
+    }
+    // On hegemony_controlled / rebellion_stopped: push loyalty toward +2 patriotic & contest enemy ops
+    const loyaltyNeed = (2 - (planet.loyalty ?? 0)) * 10;
+    return 20 + loyaltyNeed + stats.size * 4 + enemyOpsHere * 5;
+  }
+
   #scoreCandidate(
     action: GameAction,
     observed: ObservedState,
@@ -286,6 +364,24 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
     const planetId = asString(p["planetId"]) ?? asString(prompt.context["planetId"]);
 
     switch (action.kind) {
+      case "setup.placeForces": {
+        if (environId === null) return 0;
+        const found = findObservedEnviron(observed, environId);
+        if (found === null) return 0;
+        const stats = findEnvironDefSize(catalog, environId);
+        let score = stats.size * 5 + stats.resourceRating * 2;
+        if (found.planet.actualController === this.role) {
+          score += 25;
+        }
+        if (this.role === "hegemony") {
+          // Hegemony prefers anchoring on vulnerable low-loyalty controlled planet with high size
+          score += (2 - (found.planet.loyalty ?? 0)) * 4;
+        } else {
+          score += stats.coupRating * 3;
+        }
+        return score;
+      }
+
       case "turn.heal": {
         return isPassAction(action) ? 0 : w.healWeight;
       }
@@ -296,48 +392,89 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
           score += w.baseControlWeight;
         }
         const placements = Array.isArray(p["placements"]) ? p["placements"].length : 0;
-        score += placements * 4;
+        score += placements * 6;
         const reductions = Array.isArray(p["voluntaryReductions"]) ? p["voluntaryReductions"].length : 0;
-        score -= reductions * 5;
+        score -= reductions * 8;
         return score;
       }
 
-      case "ops.move":
+      case "ops.move": {
+        // Check if we have any on-map mission_stack operatives yet (Turn 1 from-space entry)
+        const hasOnMapOps = (observed.planets ?? []).some((pl) =>
+          pl.environs.some((e) =>
+            e.operatives.some((o) => o.role === this.role && o.lane === "mission_stack"),
+          ),
+        );
+        const needsSpaceLanding = !hasOnMapOps && observed.turn === 1;
+
+        if (isPassAction(action)) {
+          return needsSpaceLanding ? -50 : 20;
+        }
+
+        const destEnvId = asString(p["destinationEnvironId"]) ?? environId;
+        if (destEnvId === null) return 0;
+        const dest = findObservedEnviron(observed, destEnvId);
+        if (dest === null) return 0;
+
+        const destUtility = this.#scoreMissionEnvironUtility(dest.planet, dest.environ, catalog);
+
+        if (needsSpaceLanding) {
+          // Turn 1 from-space landing: pick the highest-utility landing Environ!
+          return destUtility;
+        }
+
+        const isInterPlanetTransport = p["mode"] === "transport" && asString(p["originEnvironId"]) !== null;
+        if (isInterPlanetTransport) {
+          const origEnvId = asString(p["originEnvironId"])!;
+          const orig = findObservedEnviron(observed, origEnvId);
+          const origUtility =
+            orig !== null ? this.#scoreMissionEnvironUtility(orig.planet, orig.environ, catalog) : 0;
+          // Fly inter-planet if destination is meaningfully better than origin (beats end_movement=20)
+          let score = (destUtility - origUtility) + 18;
+          const destPlanetId = asString(p["destinationPlanetId"]) ?? dest.planet.id;
+          const transportId = asString(p["transportId"]);
+          const pilotId = asString(p["pilotId"]);
+          if (queries !== undefined && transportId !== null && pilotId !== null) {
+            const declaredItemIds = asStringArray(p["declaredItemIds"]) as readonly PossessionId[];
+            const detPreview = queries.previewDetectionOdds(observed, catalog, {
+              planetId: destPlanetId as PlanetId,
+              transportId: transportId as TransportId,
+              pilotId: pilotId as OperativeId,
+              ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
+            });
+            const danger = extractExactOrMidpoint(detPreview, (v) => {
+              const pD = fractionToNumber(v.outcomes.D);
+              const pDd = fractionToNumber(v.outcomes.Dd);
+              const pE = fractionToNumber(v.outcomes.E);
+              return pD * 0.1 + pDd * 0.4 + pE * 1.5;
+            });
+            if (danger !== null) {
+              score -= danger * w.detectionRiskPenalty;
+            }
+          }
+          return score;
+        }
+
+        // Same-planet moves: keep below end_movement (20) so we never loop when units are exhausted
+        return Math.min(15, destUtility * 0.15);
+      }
+
       case "reaction.move": {
         if (isPassAction(action)) {
-          return 0.5;
-        }
-        let score = 3;
-        const destPlanetId = asString(p["destinationPlanetId"]) ?? planetId;
-        const transportId = asString(p["transportId"]);
-        const pilotId = asString(p["pilotId"]);
-        if (queries !== undefined && destPlanetId !== null && transportId !== null && pilotId !== null) {
-          const declaredItemIds = asStringArray(p["declaredItemIds"]) as readonly PossessionId[];
-          const detPreview = queries.previewDetectionOdds(observed, catalog, {
-            planetId: destPlanetId as PlanetId,
-            transportId: transportId as TransportId,
-            pilotId: pilotId as OperativeId,
-            ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
-          });
-          const danger = extractExactOrMidpoint(detPreview, (v) => {
-            const pD = fractionToNumber(v.outcomes.D);
-            const pDd = fractionToNumber(v.outcomes.Dd);
-            const pE = fractionToNumber(v.outcomes.E);
-            return pD * 0.25 + pDd * 0.7 + pE * 2.0;
-          });
-          if (danger !== null) {
-            score -= danger * w.detectionRiskPenalty;
-          }
+          return 1;
         }
         const destEnvironId = asString(p["destinationEnvironId"]) ?? environId;
         if (destEnvironId !== null) {
           const ownStr = this.#estimateEnvironStrength(observed, destEnvironId, this.role);
           const oppStr = this.#estimateEnvironStrength(observed, destEnvironId, opponentRole);
-          if (action.kind === "reaction.move") {
-            score += ownStr >= oppStr ? 5 : 2;
-          }
+          const dest = findObservedEnviron(observed, destEnvironId);
+          const enemyDetectedOps =
+            dest?.environ.operatives.filter(
+              (o) => o.role === opponentRole && o.lane === "mission_stack" && o.detected,
+            ).length ?? 0;
+          return 6 + (ownStr >= oppStr ? 6 : 2) + enemyDetectedOps * 5;
         }
-        return score;
+        return 4;
       }
 
       case "base.fire": {
@@ -387,9 +524,18 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
           advantage = (ownStr - oppStr) * (w.militaryAdvantageWeight * 0.5);
         }
         if (action.kind === "rebellion.attack") {
-          advantage += 4; // +1 column right bonus when no leader
+          advantage += 8;
         }
         return wantsAttack ? advantage : -advantage * 0.25;
+      }
+
+      case "combat.nameLeader": {
+        const leaderId = asString(p["leaderId"]);
+        if (leaderId === null) {
+          return 0;
+        }
+        const charDef = catalog.characters.find((c) => c.id === leaderId);
+        return (charDef?.leadership ?? 1) * 10 + 2;
       }
 
       case "search.declare": {
@@ -406,17 +552,22 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
           });
           const pFound = extractExactOrMidpoint(sp, (v) => fractionToNumber(v.foundProbability));
           if (pFound !== null) {
-            return pFound * w.searchSuccessWeight;
+            return pFound * w.searchSuccessWeight + (pFound > 0 ? 4 : -2);
           }
         }
-        return w.searchSuccessWeight * 0.5;
+        // Military search commits all friendly military in Environ
+        if (searchType === "military" && environId !== null) {
+          const milStr = this.#estimateEnvironStrength(observed, environId, this.role);
+          return milStr > 0 ? w.searchSuccessWeight * 0.75 + milStr : -1;
+        }
+        return w.searchSuccessWeight * 0.55;
       }
 
       case "opcombat.engage": {
         if (isPassAction(action)) {
           return 0;
         }
-        let score = 6;
+        let score = 8;
         if (p["objective"] === "capture") {
           score += w.captureBonus * 0.4;
         }
@@ -433,7 +584,7 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
             const attAvg = (v.attackerWoundRange[0] + v.attackerWoundRange[1]) / 2;
             const defAvg = (v.defenderWoundRange[0] + v.defenderWoundRange[1]) / 2;
             const capProb = fractionToNumber(v.captureProbability);
-            return (defAvg - attAvg) * 3 + capProb * w.captureBonus;
+            return (defAvg - attAvg) * 4 + capProb * w.captureBonus;
           });
           if (val !== null) {
             return val;
@@ -449,18 +600,41 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
             : p["breakOff"] === "inactive_only"
               ? "inactive_only"
               : "none";
+        // Count our healthy mission_stack operatives in this Environ: stand & fight if strong, break off if weak
+        let ownCount = 0;
+        let woundedCount = 0;
+        if (environId !== null) {
+          const found = findObservedEnviron(observed, environId);
+          if (found !== null) {
+            for (const o of found.environ.operatives) {
+              if (o.role === this.role && o.lane === "mission_stack") {
+                ownCount += 1;
+                if (o.wounds >= 2) woundedCount += 1;
+              }
+            }
+          }
+        }
+        if (ownCount >= 2 && woundedCount < ownCount) {
+          // Strong multi-operative team: stand & fight to win quickly instead of eating +1 col failed break-off penalties
+          return attempt === "none" ? 10 : attempt === "inactive_only" ? 6 : 2;
+        }
         if (queries !== undefined && environId !== null) {
           const bo = queries.previewBreakOff(observed, catalog, { environId, attempt });
           const val = extractExactOrMidpoint(bo, (v) => {
             const pAct = fractionToNumber(v.activeProbability ?? undefined);
             const pInact = fractionToNumber(v.inactiveProbability ?? undefined);
-            return (pAct + pInact * 0.7) * w.operativePreservationWeight - v.failedActivePenaltyShift * 2;
+            return (pAct + pInact * 0.7) * w.operativePreservationWeight - v.failedActivePenaltyShift * 4;
           });
           if (val !== null) {
             return val;
           }
         }
-        return attempt === "inactive_only" ? 4 : attempt === "all" ? 3 : 2;
+        return attempt === "none" ? 6 : attempt === "inactive_only" ? 5 : 2;
+      }
+
+      case "opcombat.resolveDisabled": {
+        // Capturing an enemy operative is worth +2 VP vs +1 VP for killing
+        return p["choice"] === "capture" ? 12 : 8;
       }
 
       case "camp.sweep": {
@@ -477,48 +651,100 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
           if (missionCode === "R") {
             score += this.role === "insurgent" ? w.rebellionBonus : w.stopRebellionBonus;
           }
-          return score;
-        }
-        const assignments = Array.isArray(p["assignments"]) ? p["assignments"] : [];
-        let total = 0;
-        for (const item of assignments) {
-          if (item !== null && typeof item === "object") {
-            const code = asString((item as Record<string, unknown>)["missionCode"]) as MissionCode | null;
-            if (code !== null) {
-              total += w.missionValue[code] ?? 6;
+          if (environId !== null) {
+            const found = findObservedEnviron(observed, environId);
+            if (found !== null) {
+              const ownOps = found.environ.operatives.filter(
+                (o) => o.role === this.role && o.lane === "mission_stack" && !o.disabledThisPhase,
+              ).length;
+              score += ownOps * 3;
             }
           }
+          return score;
         }
-        return total;
+
+        const assignments = Array.isArray(p["assignments"]) ? p["assignments"] : null;
+        if (assignments !== null) {
+          let total = 0;
+          for (const item of assignments) {
+            if (item !== null && typeof item === "object") {
+              const code = asString((item as Record<string, unknown>)["missionCode"]) as MissionCode | null;
+              if (code !== null) {
+                total += w.missionValue[code] ?? 6;
+              }
+            }
+          }
+          return total;
+        }
+
+        // Composed Environ-selection form from IntentKernel (`{ environId, planetId }`)
+        if (environId !== null) {
+          const found = findObservedEnviron(observed, environId);
+          if (found === null) return -100;
+          const ownOps = found.environ.operatives.filter(
+            (o) => o.role === this.role && o.lane === "mission_stack" && !o.disabledThisPhase,
+          );
+          if (ownOps.length === 0) {
+            return -100; // Never assign missions to an Environ with 0 eligible operatives!
+          }
+          let dipSum = 0;
+          for (const op of ownOps) {
+            const c = catalog.characters.find((x) => x.id === op.id);
+            if (c !== undefined) dipSum = Math.max(dipSum, c.diplomacy);
+          }
+          return this.#scoreMissionEnvironUtility(found.planet, found.environ, catalog) + ownOps.length * 4 + dipSum * 2;
+        }
+        return 0;
       }
 
       case "missions.bankOrContinue": {
-        const choice = asString(p["choice"]) ?? asString(p["action"]);
+        const choice = asString(p["decision"]) ?? asString(p["choice"]) ?? asString(p["action"]);
         const isBank = choice === "bank" || p["bank"] === true;
         const groupId = asString(p["groupId"]) ?? asString(prompt.context["groupId"]);
+        if (environId !== null) {
+          const found = findObservedEnviron(observed, environId);
+          if (found !== null && this.role === "insurgent") {
+            const loyalty = found.planet.loyalty ?? 0;
+            // If 1 shift already hits unrest (-2), bank immediately! If 2+ steps away, push for 2nd letter.
+            if (loyalty <= -1) {
+              return isBank ? 24 : 2;
+            }
+            return isBank ? 4 : 14;
+          }
+        }
         if (queries !== undefined && environId !== null && groupId !== null) {
           const cont = queries.previewContinueMission(observed, catalog, { environId, groupId });
           const bankAdvantage = extractExactOrMidpoint(cont, (v) => {
             if (v.stepsToUnrest <= v.bankedShift && v.drawsRemainingForRebellion > 0) {
-              return 20; // Bank immediately to unlock Start Rebellion
+              return 24;
             }
             return w.bankSafetyBias;
           });
           if (bankAdvantage !== null) {
-            return isBank ? bankAdvantage : 2;
+            return isBank ? bankAdvantage : 3;
           }
         }
         return isBank ? w.bankSafetyBias : 3;
       }
 
       case "missions.drawOrStop": {
-        const isStop = p["choice"] === "stop" || p["stop"] === true;
-        return isStop ? 1 : 6;
+        const isStop =
+          p["decision"] === "stop" || p["choice"] === "stop" || p["stop"] === true;
+        return isStop ? 0 : 12;
       }
 
       case "rebellion.purchase": {
-        const purchases = Array.isArray(p["units"]) ? p["units"].length : 1;
-        return purchases * 5;
+        const unitTemplates = Array.isArray(p["unitTemplateIds"])
+          ? (p["unitTemplateIds"] as readonly string[])
+          : Array.isArray(p["units"])
+            ? (p["units"] as readonly string[])
+            : [];
+        let combatSum = 0;
+        for (const tid of unitTemplates) {
+          const tpl = catalog.units.find((u) => u.id === tid);
+          combatSum += tpl?.environCombat ?? 1;
+        }
+        return combatSum * 8 + unitTemplates.length * 3;
       }
 
       case "item.respond":

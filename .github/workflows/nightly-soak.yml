@@ -9,6 +9,10 @@ on:
         description: "Number of headless games to run per shard"
         required: false
         default: "1000"
+      seed:
+        description: "Base deterministic seed for the sharded soak run"
+        required: false
+        default: "nightly-soak-v1"
 
 permissions:
   contents: read
@@ -41,9 +45,6 @@ jobs:
           GAMES_PER_SHARD: ${{ inputs.games_per_shard || '1000' }}
           SHARD_INDEX: ${{ matrix.shard }}
           SHARD_TOTAL: "10"
+          SOAK_SEED: ${{ inputs.seed || 'nightly-soak-v1' }}
         run: |
-          if [ -f "dist/scripts/soak-star-system.js" ]; then
-            node dist/scripts/soak-star-system.js --shard "$SHARD_INDEX" --shards "$SHARD_TOTAL" --games "$GAMES_PER_SHARD"
-          else
-            echo "Soak runner dist/scripts/soak-star-system.js not yet implemented (scheduled for WS-4)."
-          fi
+          node dist/scripts/soak-star-system.js --live-mode --games "$GAMES_PER_SHARD" --shard "$SHARD_INDEX" --shards "$SHARD_TOTAL" --seed "$SOAK_SEED"
