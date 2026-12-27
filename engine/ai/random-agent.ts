@@ -200,4 +200,12 @@ export class RandomLegalAgent implements StarSystemAgent {
     }
     this.#rng = restoreAgentRng(snapshot.rng);
   }
+
+  exportState(): AgentMemorySnapshot {
+    return this.snapshotMemory();
+  }
+
+  importState(snapshot: AgentMemorySnapshot): void {
+    this.restoreMemory(snapshot);
+  }
 }

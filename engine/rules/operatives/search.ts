@@ -144,12 +144,18 @@ function clearSearchRevealGrants(state: GameState, searchFrameId: string): GameS
   return { ...state, revealGrants: filtered };
 }
 
+export type ExtendedSearchFrame = SearchFrame & {
+  readonly activeSearcherIds?: readonly EntityId[];
+  readonly activeLeaderId?: OperativeId | null;
+};
+
 /**
  * Resumable `SearchFrame` handler (SS-SRC-01..08, ERR-09, ERR-12, ERR-15, RUL-04, RUL-14).
  * Supports up to 2 sequential searches per Environ with immediate optional `opcombat.engage`
  * after Search #1 before Search #2.
  */
 export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services, input) => {
+  const extFrame = frame as ExtendedSearchFrame;
   const board = requireBoard(state);
   const hidingRole = oppositeRole(frame.searchingRole);
 
@@ -263,8 +269,14 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
 
       const searchType = (payload["searchType"] as "military" | "operative") ?? frame.remainingSearchTypes[0]!;
       const detachIds = (payload["detachOperativeIds"] as readonly OperativeId[] | undefined) ?? [];
-      const searcherIds = (payload["searcherIds"] as readonly EntityId[] | undefined) ?? [];
+      const rawSearcherIds = (payload["searcherIds"] as readonly EntityId[] | undefined) ?? [];
       const leaderId = (payload["leaderId"] as OperativeId | null | undefined) ?? null;
+
+      // R2-P2-3: Enforce leader exclusion from subsequent Operative Search (filter out consumedSearcherIds)
+      const searcherIds =
+        searchType === "operative"
+          ? rawSearcherIds.filter((id) => !frame.consumedSearcherIds.includes(id))
+          : [];
 
       let nextState = state;
       const nextGrantIds: GrantId[] = [...frame.revealedMilitaryGrantIds];
@@ -282,7 +294,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
           nextState = granted.state;
           nextGrantIds.push(granted.grant.id);
         }
-        if (leaderId !== null) {
+        if (leaderId !== null && !nextConsumed.includes(leaderId)) {
           nextConsumed.push(leaderId);
         }
       } else {
@@ -290,6 +302,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
         const curBoard = requireBoard(nextState);
         const nextOps = { ...curBoard.operatives };
         for (const opId of detachIds) {
+          if (frame.consumedSearcherIds.includes(opId)) continue;
           const op = nextOps[opId];
           if (op !== undefined && op.role === frame.searchingRole && op.environId === frame.targetEnvironId && op.lane === "military_stack") {
             nextOps[opId] = { ...op, lane: "mission_stack", detected: true };
@@ -300,7 +313,9 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
           const op = nextOps[opId];
           if (op !== undefined && op.role === frame.searchingRole && op.environId === frame.targetEnvironId) {
             nextOps[opId] = { ...op, detected: true };
-            nextConsumed.push(opId);
+            if (!nextConsumed.includes(opId)) {
+              nextConsumed.push(opId);
+            }
           }
         }
         nextState = {
@@ -314,13 +329,16 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
         searchType,
         ...frame.remainingSearchTypes.filter((t) => t !== searchType),
       ];
-      const updatedFrame: SearchFrame = {
+      // R2-P2-3: Store activeSearcherIds & activeLeaderId in frame so search.respond cannot overwrite them
+      const updatedFrame: ExtendedSearchFrame = {
         ...frame,
         remainingSearchTypes: ordered,
         chosenOrder: [...frame.chosenOrder, searchType],
         detachedOperativeIds: nextDetached,
         revealedMilitaryGrantIds: nextGrantIds,
         consumedSearcherIds: nextConsumed,
+        activeSearcherIds: searcherIds,
+        activeLeaderId: searchType === "military" ? leaderId : null,
         returnStage: "run_search",
       };
 
@@ -353,8 +371,24 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
   if (frame.returnStage === "run_search" && input.kind === "action" && input.action.kind === "search.respond") {
     const searchType = frame.remainingSearchTypes[0] ?? "military";
     const declaredItemIds = (input.action.payload["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
-    const searcherIds = (input.action.payload["searcherIds"] as readonly EntityId[] | undefined) ?? frame.consumedSearcherIds;
-    const leaderId = (input.action.payload["leaderId"] as OperativeId | null | undefined) ?? null;
+    // R2-P2-3: Read searchers & leader from SearchFrame (stored during search.declare), never from hider's search.respond!
+    const searcherIds = extFrame.activeSearcherIds ?? frame.consumedSearcherIds;
+    const leaderId = extFrame.activeLeaderId ?? null;
+
+    // R2-P2-2: Compute search profile (including declared item modifiers) BEFORE breakdown disposal (effectStillApplies: true)!
+    const profile = buildSearchProfile(
+      state,
+      {
+        environId: frame.targetEnvironId,
+        searchType,
+        searchingRole: frame.searchingRole,
+        searcherIds,
+        leaderId,
+        declaredItemIds,
+        targetGroupId: frame.targetGroupId,
+      },
+      services.context,
+    );
 
     let nextState = state;
     // Activate breakdown/per_use modes for declared search items (e.g. ecm_scrambler)
@@ -376,20 +410,6 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
         nextState = act.state;
       }
     }
-
-    const profile = buildSearchProfile(
-      nextState,
-      {
-        environId: frame.targetEnvironId,
-        searchType,
-        searchingRole: frame.searchingRole,
-        searcherIds,
-        leaderId,
-        declaredItemIds,
-        targetGroupId: frame.targetGroupId,
-      },
-      services.context,
-    );
 
     let found = false;
     let rolledDie: number | null = null;

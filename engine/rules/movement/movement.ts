@@ -3,7 +3,7 @@ import type {
   DetectionFrame,
   MovementFrame,
 } from "../../core/frames.js";
-import type { OperativeId, UnitId } from "../../core/ids.js";
+import type { OperativeId, PossessionId, UnitId } from "../../core/ids.js";
 import type { GameState, OperativeState, TransportState, UnitState } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
 import {
@@ -12,11 +12,16 @@ import {
   applyMissionStackContagion,
   findCharacterDef,
   findTransportDef,
+  findUnitTemplate,
   getActualController,
   opponentOf,
   requireBoard,
 } from "../politics/state-helpers.js";
 import { getDefenseFireColumnIndex } from "../tables/military-crt.js";
+
+export type ExtendedMovementFrame = MovementFrame & {
+  readonly declaredItemIds?: readonly PossessionId[];
+};
 
 /**
  * Handles `MovementFrame` across all 3 movement modes:
@@ -49,10 +54,32 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
 
   // --- FOOT MOVEMENT ---
   if (frame.mode === "foot") {
+    // Re-check same-planet adjacency (except Turn-1 from-space entry where originEnvironId === null)
+    if (frame.originEnvironId !== null && !isIntraPlanet) {
+      return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+    }
+    if (frame.passengerIds.length === 0) {
+      return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+    }
     const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
     for (const opId of frame.passengerIds) {
       const op = nextOps[opId];
-      if (op === undefined) continue;
+      if (op === undefined) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+      // Re-check ownership, lane, disabled/moved status, and origin
+      const validLane =
+        frame.originEnvironId === null
+          ? op.lane === "in_transit"
+          : op.lane === "mission_stack" && op.environId === frame.originEnvironId;
+      if (
+        op.role !== frame.role ||
+        !validLane ||
+        op.disabledThisPhase ||
+        op.movedThisSegment
+      ) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
       nextOps[opId] = {
         ...op,
         environId: frame.destinationEnvironId,
@@ -141,6 +168,21 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
 
     // Enter -> place cohort in_transit and run departure (or intra-planet) check
     if (input.kind === "enter") {
+      // Re-check ownership, lane, and origin for all aboard operatives
+      for (const opId of aboardIds) {
+        const op = board.operatives[opId];
+        if (op === undefined || op.role !== frame.role || op.disabledThisPhase || op.movedThisSegment) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        if (frame.originEnvironId === null) {
+          if (op.lane !== "in_transit") {
+            return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+          }
+        } else if (op.lane !== "mission_stack" || op.environId !== frame.originEnvironId) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+      }
+      const declaredItemIds = (frame as ExtendedMovementFrame).declaredItemIds ?? [];
       const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
       for (const opId of aboardIds) {
         const op = nextOps[opId];
@@ -185,12 +227,12 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
             baseLevel: planet.pdbLevel,
             transportId: transport.id,
             pilotId,
-            declaredItemIds: [],
+            declaredItemIds,
             outcome: null,
             accumulatedDamage: transport.damaged ? 1 : 0,
             survivorIds: aboardIds,
           };
-          const parentFrame: MovementFrame = { ...frame, stage: "landing" };
+          const parentFrame: ExtendedMovementFrame = { ...frame, stage: "landing" };
           return {
             state: { ...nextState, board: { ...b2, allocators } },
             step: { kind: "push", parent: parentFrame, child: detectFrame },
@@ -217,12 +259,12 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
             baseLevel: originPlanet.pdbLevel,
             transportId: transport.id,
             pilotId,
-            declaredItemIds: [],
+            declaredItemIds,
             outcome: null,
             accumulatedDamage: transport.damaged ? 1 : 0,
             survivorIds: aboardIds,
           };
-          const parentFrame: MovementFrame = { ...frame, stage: "arrival_check" };
+          const parentFrame: ExtendedMovementFrame = { ...frame, stage: "arrival_check" };
           return {
             state: { ...nextState, board: { ...b2, allocators } },
             step: { kind: "push", parent: parentFrame, child: detectFrame },
@@ -289,29 +331,51 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
   // --- MILITARY ESCORT MOVEMENT ---
   if (frame.mode === "military_escort") {
     if (input.kind === "enter") {
+      if (frame.escortUnitIds.length === 0) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
       const nextUnits: Record<UnitId, UnitState> = { ...board.units };
       for (const uId of frame.escortUnitIds) {
         const u = nextUnits[uId];
-        if (u !== undefined) {
-          nextUnits[uId] = {
-            ...u,
-            status: "in_transit",
-            environId: null,
-            movedThisSegment: true,
-          };
+        if (
+          u === undefined ||
+          u.role !== frame.role ||
+          u.status !== "on_map" ||
+          u.movedThisSegment ||
+          (frame.originEnvironId !== null && u.environId !== frame.originEnvironId)
+        ) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
         }
+        // R2-P2-10: Enforce template mobile flag in movement
+        const tpl = findUnitTemplate(services.context.campaign, u.templateId);
+        if (tpl === undefined || !tpl.mobile) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        nextUnits[uId] = {
+          ...u,
+          status: "in_transit",
+          environId: null,
+          movedThisSegment: true,
+        };
       }
       const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
       for (const opId of frame.passengerIds) {
         const op = nextOps[opId];
-        if (op !== undefined) {
-          nextOps[opId] = {
-            ...op,
-            lane: "in_transit",
-            environId: null,
-            movedThisSegment: true,
-          };
+        if (
+          op === undefined ||
+          op.role !== frame.role ||
+          op.disabledThisPhase ||
+          op.movedThisSegment ||
+          (frame.originEnvironId !== null && op.environId !== frame.originEnvironId)
+        ) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
         }
+        nextOps[opId] = {
+          ...op,
+          lane: "in_transit",
+          environId: null,
+          movedThisSegment: true,
+        };
       }
       const nextTransports: Record<string, TransportState> = { ...board.transports };
       if (frame.transportId !== null && nextTransports[frame.transportId] !== undefined) {
@@ -432,6 +496,7 @@ function runTransportArrivalCheck(
 
   if (enemyControlsDestUpBase) {
     const { frameId: childId, allocators } = allocateFrameId(board, "detect_arr");
+    const declaredItemIds = (frame as ExtendedMovementFrame).declaredItemIds ?? [];
     const detectFrame: DetectionFrame = {
       kind: "detection",
       frameId: childId,
@@ -441,12 +506,12 @@ function runTransportArrivalCheck(
       baseLevel: destPlanet.pdbLevel,
       transportId,
       pilotId,
-      declaredItemIds: [],
+      declaredItemIds,
       outcome: null,
       accumulatedDamage,
       survivorIds,
     };
-    const parentFrame: MovementFrame = { ...frame, stage: "landing" };
+    const parentFrame: ExtendedMovementFrame = { ...frame, stage: "landing" };
     return {
       state: { ...state, board: { ...board, allocators } },
       step: { kind: "push", parent: parentFrame, child: detectFrame },

@@ -339,7 +339,7 @@ export function applyBeginMovementDecision(
       actorRole: role,
       visibility: "public",
       payload: {
-        unitId: newUnit.id,
+        unitId: revealed ? newUnit.id : null,
         templateId: revealed ? templateId : null,
         environId: placement.environId,
         downgradedByPdbRepair:

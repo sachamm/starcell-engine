@@ -11,7 +11,7 @@ import type {
   ResolutionFrame,
   SearchFrame,
 } from "../../core/frames.js";
-import type { CreatureId, EntityId, EnvironId, MissionCode, OperativeId, Role } from "../../core/ids.js";
+import type { CreatureId, EntityId, EnvironId, MissionCode, OperativeId, PossessionId, Role, UnitId } from "../../core/ids.js";
 import { nextInt } from "../../core/rng.js";
 import type { GameState, MissionGroupState } from "../../core/state.js";
 import type { FrameHandler, RuleContext } from "../contracts.js";
@@ -29,6 +29,7 @@ import {
 } from "../effects/helpers.js";
 import { executeEffects } from "../effects/interpreter.js";
 import type { EffectSideEffect } from "../effects/types.js";
+import { activatePossessionMode, canActivatePossessionMode } from "../possessions/activation.js";
 import { oppositeRole } from "../queries/tables.js";
 import {
   discardResolvingCard,
@@ -38,6 +39,19 @@ import {
   restoreAndReshuffleEnvironDeck,
 } from "./deck.js";
 import { buildMissionProfile } from "./profiles.js";
+
+type ExtendedMissionCardFrame = MissionCardFrame & {
+  readonly parentSeenEventIds?: readonly EntityId[];
+  readonly parentResolvedConflictGroups?: readonly string[];
+  readonly eventFired?: boolean;
+  readonly frozenMatchingGroupIds?: readonly EntityId[];
+  readonly pendingEventTargetGroupId?: EntityId | null;
+  readonly pendingRewardPossessionId?: PossessionId;
+  readonly pendingRewardGroupId?: EntityId;
+  readonly pendingTargetStage?: "event" | "letter";
+  readonly pendingTargetGroupId?: EntityId;
+  readonly pendingTargetLetters?: number;
+};
 
 function findActionCardDef(context: RuleContext, cardId: string): ActionCardDef | undefined {
   return context.campaign.events.find((c) => c.id === cardId);
@@ -201,7 +215,7 @@ export const handleMissionEnvironFrame: FrameHandler<"mission_environ"> = (
       };
     }
     const cardAlloc = allocateId(drawn.state, "frame", "mission_card");
-    const cardFrame: MissionCardFrame = {
+    const cardFrame: ExtendedMissionCardFrame = {
       kind: "mission_card",
       frameId: cardAlloc.id,
       environId: frame.environId,
@@ -210,6 +224,8 @@ export const handleMissionEnvironFrame: FrameHandler<"mission_environ"> = (
       letterCursor: 0,
       processedTargetIds: [],
       pendingMultiGroupCompletionIds: [],
+      parentSeenEventIds: frame.seenEventIds,
+      parentResolvedConflictGroups: frame.resolvedConflictGroups,
     };
     return {
       state: cardAlloc.state,
@@ -242,7 +258,10 @@ export const handleMissionEnvironFrame: FrameHandler<"mission_environ"> = (
       };
     }
 
-    const group = board.missionGroups[nextGroupId]!;
+    const group = board.missionGroups[nextGroupId];
+    if (group === undefined) {
+      return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+    }
     const profile = buildMissionProfile(
       state,
       {
@@ -255,7 +274,29 @@ export const handleMissionEnvironFrame: FrameHandler<"mission_environ"> = (
       },
       services.context,
     );
-    const batchAlloc = allocateId(state, "frame", "bonus_batch");
+    let nextState = state;
+    for (const posId of group.declaredPossessionIds) {
+      const pos = requireBoard(nextState).possessions[posId];
+      if (pos === undefined || pos.zone !== "owned") continue;
+      const def = services.context.campaign.possessions.possessions.find((p) => p.id === posId);
+      const declMode = def?.modes.find((m) => m.trigger === "on_declare_mission");
+      if (declMode !== undefined) {
+        const act = activatePossessionMode(nextState, posId, declMode.id, {
+          trigger: "on_declare_mission",
+          activeTurnRole: frame.phasingRole,
+          currentPhase: "mission",
+          evalContext: {
+            ruleContext: services.context,
+            actorRole: group.role,
+            environId: frame.environId,
+            groupId: group.id,
+            missionCode: group.missionCode,
+          },
+        });
+        nextState = act.state;
+      }
+    }
+    const batchAlloc = allocateId(nextState, "frame", "bonus_batch");
     const reserved = reserveBonusDrawBatch(batchAlloc.state, batchAlloc.id, profile.bonusDraws);
     const batchFrame: BonusDrawBatchFrame = {
       kind: "bonus_draw_batch",
@@ -362,6 +403,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
   services,
   input,
 ) => {
+  const extFrame = frame as ExtendedMissionCardFrame;
   const board = requireBoard(state);
   const env = board.environs[frame.environId];
   const envDef = findEnvironDef(services.context.campaign, frame.environId);
@@ -383,11 +425,20 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
   const section = cardDef[envDef.actionSection];
   const eventDef = section.event;
 
-  // Handle `item.respond` for tagged events or Hegemony `I` negation
+  // Handle `item.respond` for tagged events or Hegemony `I` negation (R2-P1-6: requires real possessionId + activatePossessionMode!)
   if (input.kind === "action" && input.action.kind === "item.respond") {
-    const optOutKey = input.action.payload["optOutTriggerKey"] as string | undefined;
+    const payload = input.action.payload;
+    const optOut = payload["optOut"] === true || typeof payload["optOutTriggerKey"] === "string";
     let nextState = state;
-    if (optOutKey !== undefined) {
+    if (optOut) {
+      const defaultTriggerKey =
+        frame.eventCursor === 0
+          ? `event:${eventDef.tags[0] ?? eventDef.id}`
+          : "mission:hegemony_I";
+      const optOutKey =
+        typeof payload["optOutTriggerKey"] === "string"
+          ? payload["optOutTriggerKey"]
+          : defaultTriggerKey;
       const existing = board.itemRespondOptOutsByRole[input.role] ?? [];
       if (!existing.includes(optOutKey)) {
         nextState = {
@@ -402,31 +453,222 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         };
       }
     }
-    const negated = input.action.payload["negate"] === true;
-    if (frame.eventCursor === 0 && negated) {
-      // Event ignored by declared item (e.g., bodyguard_bot Mode 2 / diplomatic_droid)
-      return {
-        state: nextState,
-        step: { kind: "continue", frame: { ...frame, eventCursor: 1 } },
+
+    const isPass =
+      payload["pass"] === true ||
+      (payload["negate"] === false && payload["possessionId"] === undefined);
+    if (!isPass) {
+      const posId = payload["possessionId"] as PossessionId | undefined;
+      if (posId === undefined) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+      const pos = requireBoard(nextState).possessions[posId];
+      if (pos === undefined || pos.zone !== "owned" || pos.ownerOperativeId === null) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+      const owner = requireBoard(nextState).operatives[pos.ownerOperativeId];
+      if (
+        owner === undefined ||
+        owner.role !== input.role ||
+        owner.environId !== frame.environId ||
+        (owner.lane !== "mission_stack" && owner.lane !== "military_stack") ||
+        owner.disabledThisPhase
+      ) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+
+      const expectedTrigger =
+        frame.eventCursor === 0 ? ("on_action_card_drawn" as const) : ("on_opponent_mission_success" as const);
+      const posDef = services.context.campaign.possessions.possessions.find((p) => p.id === posId);
+      const requestedModeId = payload["modeId"] as string | undefined;
+      const modeDef =
+        requestedModeId !== undefined
+          ? posDef?.modes.find((m) => m.id === requestedModeId)
+          : posDef?.modes.find((m) => m.trigger === expectedTrigger || m.trigger === "passive");
+      if (modeDef === undefined) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+
+      const checkCtx = {
+        trigger: expectedTrigger,
+        activeTurnRole: phasingRole,
+        currentPhase: "mission" as const,
+        evalContext: {
+          ruleContext: services.context,
+          actorRole: input.role,
+          actorOperativeId: owner.id,
+          environId: frame.environId,
+          planetId: env.planetId,
+          eventTags: eventDef.tags,
+        },
       };
+      const elig = canActivatePossessionMode(nextState, posId, modeDef.id, checkCtx);
+      if (!elig.ok) {
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+
+      const act = activatePossessionMode(nextState, posId, modeDef.id, checkCtx, {
+        contextTag: `${frame.frameId}_${frame.eventCursor}_${frame.letterCursor}`,
+      });
+      nextState = act.state;
+
+      if (frame.eventCursor === 0) {
+        const ignored = act.sideEffects.some(
+          (se) =>
+            se.kind === "ignore_event" &&
+            se.consumed &&
+            se.eventTags.some((t) => eventDef.tags.includes(t)),
+        );
+        if (ignored) {
+          return {
+            state: nextState,
+            step: { kind: "continue", frame: { ...extFrame, eventCursor: 1, eventFired: true } },
+          };
+        }
+      } else if (frame.eventCursor === 1) {
+        const negatedI = act.sideEffects.some(
+          (se) => se.kind === "negate_mission" && se.codes.includes("I"),
+        );
+        if (negatedI) {
+          return {
+            state: nextState,
+            step: { kind: "continue", frame: { ...extFrame, letterCursor: frame.letterCursor + 1 } },
+          };
+        }
+      }
     }
-    if (frame.eventCursor === 1 && negated) {
-      // Hegemony `I` negated by `valuables_cache` Mode 2 -> advance letterCursor
-      return {
-        state: nextState,
-        step: { kind: "continue", frame: { ...frame, letterCursor: frame.letterCursor + 1 } },
-      };
-    }
+
     // Proceed past item.respond
     return {
       state: nextState,
       step: {
         kind: "continue",
         frame: {
-          ...frame,
+          ...extFrame,
           processedTargetIds: [...frame.processedTargetIds, `item_resp_${frame.eventCursor}_${frame.letterCursor}`],
         },
       },
+    };
+  }
+
+  // Handle `event.chooseOption` (R2-P1-9: e.g. locals_raid_enemy)
+  if (input.kind === "action" && input.action.kind === "event.chooseOption") {
+    const chosenOptionId = input.action.payload["optionId"] as string | undefined;
+    const targetGroupId = extFrame.pendingEventTargetGroupId ?? undefined;
+    const targetGroup = targetGroupId !== undefined ? board.missionGroups[targetGroupId] : undefined;
+    const evalCtx = {
+      ruleContext: services.context,
+      actorRole: phasingRole,
+      environId: frame.environId,
+      planetId: env.planetId,
+      ...(targetGroup !== undefined ? { groupId: targetGroup.id, missionCode: targetGroup.missionCode } : {}),
+      eventTags: eventDef.tags,
+      ...(chosenOptionId !== undefined ? { choices: { chosenOptionId } } : {}),
+    };
+    const res = executeEffects(eventDef.effects, state, evalCtx);
+    return {
+      state: res.state,
+      step: { kind: "continue", frame: { ...extFrame, eventCursor: 1, eventFired: true } },
+    };
+  }
+
+  // Handle `reward.assign` (R2-P1-9: multi-operative Mission P possession recipient choice)
+  if (input.kind === "action" && input.action.kind === "reward.assign") {
+    const recipientId = input.action.payload["recipientOperativeId"] as OperativeId | undefined;
+    const posId = extFrame.pendingRewardPossessionId;
+    let nextState = state;
+    if (recipientId !== undefined && posId !== undefined) {
+      const curBoard = requireBoard(nextState);
+      const pos = curBoard.possessions[posId];
+      if (pos !== undefined && pos.zone === "deck") {
+        nextState = {
+          ...nextState,
+          board: {
+            ...curBoard,
+            possessions: {
+              ...curBoard.possessions,
+              [posId]: { ...pos, zone: "owned", ownerOperativeId: recipientId },
+            },
+          },
+        };
+        nextState = appendDomainEvent(nextState, "possession.acquired", phasingRole, phasingRole, {
+          possessionId: posId,
+          ownerOperativeId: recipientId,
+        }).state;
+      }
+    }
+    return {
+      state: nextState,
+      step: {
+        kind: "continue",
+        frame: {
+          ...extFrame,
+          letterCursor: frame.letterCursor + 1,
+        },
+      },
+    };
+  }
+
+  // Handle `missions.chooseTarget` (R2-P1-9: non-random target selection for mission outcomes/events)
+  if (input.kind === "action" && input.action.kind === "missions.chooseTarget") {
+    const targetId = input.action.payload["targetId"] as string | undefined;
+    const unitIds =
+      (input.action.payload["unitIds"] as readonly UnitId[] | undefined) ??
+      (targetId !== undefined ? [targetId as UnitId] : undefined);
+    const operativeIds =
+      (input.action.payload["operativeIds"] as readonly OperativeId[] | undefined) ??
+      (targetId !== undefined ? [targetId as OperativeId] : undefined);
+    const choices = {
+      ...(unitIds !== undefined ? { chosenUnitIds: unitIds } : {}),
+      ...(operativeIds !== undefined ? { chosenOperativeIds: operativeIds } : {}),
+    };
+
+    if (extFrame.pendingTargetStage === "event") {
+      const targetGroup =
+        extFrame.pendingEventTargetGroupId !== undefined && extFrame.pendingEventTargetGroupId !== null
+          ? board.missionGroups[extFrame.pendingEventTargetGroupId]
+          : undefined;
+      const res = executeEffects(eventDef.effects, state, {
+        ruleContext: services.context,
+        actorRole: phasingRole,
+        environId: frame.environId,
+        planetId: env.planetId,
+        ...(targetGroup !== undefined ? { groupId: targetGroup.id, missionCode: targetGroup.missionCode } : {}),
+        eventTags: eventDef.tags,
+        choices,
+      });
+      return {
+        state: res.state,
+        step: { kind: "continue", frame: { ...extFrame, eventCursor: 1, eventFired: true } },
+      };
+    }
+
+    const groupId = extFrame.pendingTargetGroupId;
+    const group = groupId !== undefined ? board.missionGroups[groupId] : undefined;
+    const letters = extFrame.pendingTargetLetters ?? 1;
+    let nextState = state;
+    if (group !== undefined) {
+      const missionDef = findMissionDef(services.context.campaign, group.missionCode, group.role);
+      if (missionDef !== undefined) {
+        const outcomeEffects = missionDef.outcomesByLetterCount[String(letters)] ?? [];
+        const exec = executeEffects(outcomeEffects, nextState, {
+          ruleContext: services.context,
+          actorRole: group.role,
+          actorKind: group.isCamp ? "camp" : "operative_group",
+          environId: frame.environId,
+          planetId: env.planetId,
+          groupId: group.id,
+          missionCode: group.missionCode,
+          ...(group.targetOperativeId !== null ? { designatedTargetId: group.targetOperativeId } : {}),
+          ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+          choices,
+        });
+        nextState = exec.state;
+      }
+    }
+    return {
+      state: nextState,
+      step: { kind: "continue", frame: { ...extFrame, letterCursor: frame.letterCursor + 1 } },
     };
   }
 
@@ -444,10 +686,13 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       environId: frame.environId,
       attackerRole: enemyRole,
       defenderRole: phasingRole,
+      // R2-P2-7: Filter out prisoners/eliminated/disabled from combat attackerIds!
       attackerIds:
         chosenForce === "squad"
           ? getUnitsInEnviron(board, frame.environId, enemyRole).map((u) => u.id)
-          : getOperativesInEnviron(board, frame.environId, enemyRole).map((o) => o.id),
+          : getOperativesInEnviron(board, frame.environId, enemyRole)
+              .filter((o) => (o.lane === "military_stack" || o.lane === "mission_stack") && !o.disabledThisPhase)
+              .map((o) => o.id),
       defenderIds,
       activeDefenderIds: defenderIds,
       inactiveDefenderIds: [],
@@ -465,7 +710,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       state: combatAlloc.state,
       step: {
         kind: "push",
-        parent: { ...frame, eventCursor: 1 },
+        parent: { ...extFrame, eventCursor: 1, eventFired: true },
         child: combatFrame,
       },
     };
@@ -478,10 +723,20 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       eventDef.availableTiers.includes(services.context.ruleset.config.tier);
     const operativeGroups = getSurvivingOperativeGroups(state, frame.environId, phasingRole);
 
-    // Camps are 100% immune to all Action Events; skip if no operative groups or out of tier
+    // R2-P2-5: Enforce seenEventIds (when not repeatableForDistinctGroups) and resolvedConflictGroups!
+    const parentSeen = extFrame.parentSeenEventIds ?? [];
+    const parentConflicts = extFrame.parentResolvedConflictGroups ?? [];
+    const alreadySeen =
+      eventDef.repeatableForDistinctGroups !== true && parentSeen.includes(eventDef.id);
+    const conflictResolved =
+      eventDef.conflictGroup !== undefined && parentConflicts.includes(eventDef.conflictGroup);
+
+    // Camps are 100% immune to all Action Events; skip if no operative groups, out of tier, deduped, or conflicted
     const eventBlocked =
       !tierAllowed ||
       operativeGroups.length === 0 ||
+      alreadySeen ||
+      conflictResolved ||
       (eventDef.tags.includes("creature") && env.missionPhaseFlags.blockCreatures) ||
       (eventDef.id === "detected_enemy_search" && env.missionPhaseFlags.blockEnemySearch);
 
@@ -505,6 +760,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
             environId: frame.environId,
             eventId: eventDef.id,
             eventTags: eventDef.tags,
+            trigger: "on_action_card_drawn",
             triggerKey: `event:${eventDef.tags[0] ?? eventDef.id}`,
           },
         };
@@ -534,6 +790,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         planetId: env.planetId,
         ...(targetGroup !== undefined ? { groupId: targetGroup.id, missionCode: targetGroup.missionCode } : {}),
         eventTags: eventDef.tags,
+        deferPlayerChoices: true,
       };
 
       const condPassed =
@@ -542,6 +799,59 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       if (condPassed) {
         const res = executeEffects(eventDef.effects, nextState, evalCtx);
         nextState = res.state;
+
+        // R2-P1-9: Check for event.chooseOption or missions.chooseTarget side effects
+        const chooseOpt = res.sideEffects.find((se) => se.kind === "choose_option_prompt");
+        if (chooseOpt !== undefined && chooseOpt.kind === "choose_option_prompt") {
+          const promptAlloc = allocateId(nextState, "prompt", "prm_event_opt");
+          const prompt: DecisionPrompt = {
+            promptId: promptAlloc.id,
+            role: chooseOpt.chooserRole,
+            kind: "event.chooseOption",
+            context: {
+              frameId: frame.frameId,
+              environId: frame.environId,
+              eventId: eventDef.id,
+              options: chooseOpt.options,
+            },
+          };
+          return {
+            state: promptAlloc.state,
+            step: {
+              kind: "await",
+              frame: { ...extFrame, pendingEventTargetGroupId: targetGroup?.id ?? null },
+              decision: { mode: "single", prompt },
+            },
+          };
+        }
+
+        const chooseTarget = res.sideEffects.find((se) => se.kind === "choose_target_prompt");
+        if (chooseTarget !== undefined && chooseTarget.kind === "choose_target_prompt") {
+          const promptAlloc = allocateId(nextState, "prompt", "prm_evt_target");
+          const prompt: DecisionPrompt = {
+            promptId: promptAlloc.id,
+            role: chooseTarget.chooserRole,
+            kind: "missions.chooseTarget",
+            context: {
+              frameId: frame.frameId,
+              environId: frame.environId,
+              targetKind: chooseTarget.targetKind,
+              eligibleTargetIds: chooseTarget.eligibleTargetIds,
+            },
+          };
+          return {
+            state: promptAlloc.state,
+            step: {
+              kind: "await",
+              frame: {
+                ...extFrame,
+                pendingEventTargetGroupId: targetGroup?.id ?? null,
+                pendingTargetStage: "event",
+              },
+              decision: { mode: "single", prompt },
+            },
+          };
+        }
 
         // Check for interrupt side effects (search, found_attack, creature, residents)
         const interruptFrame = buildInterruptFrameFromSideEffects(
@@ -559,7 +869,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
               step: {
                 kind: "await",
                 frame: {
-                  ...frame,
+                  ...extFrame,
                   processedTargetIds:
                     targetGroup !== undefined
                       ? [...frame.processedTargetIds, targetGroup.id]
@@ -573,37 +883,57 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
             state: interruptFrame.state,
             step: {
               kind: "push",
-              parent: { ...frame, eventCursor: 1 },
+              parent: { ...extFrame, eventCursor: 1, eventFired: true },
               child: interruptFrame.frame,
             },
           };
         }
+        return {
+          state: nextState,
+          step: { kind: "continue", frame: { ...extFrame, eventCursor: 1, eventFired: true } },
+        };
       }
       return {
         state: nextState,
-        step: { kind: "continue", frame: { ...frame, eventCursor: 1 } },
+        step: { kind: "continue", frame: { ...extFrame, eventCursor: 1 } },
       };
     }
 
     return {
       state,
-      step: { kind: "continue", frame: { ...frame, eventCursor: 1 } },
+      step: { kind: "continue", frame: { ...extFrame, eventCursor: 1 } },
     };
   }
 
   // Stage 1: Process Mission Letters for surviving, non-aborted groups
-  const activeGroups = getActiveGroupsInEnviron(state, frame.environId, phasingRole);
-  const matchingGroups = activeGroups.filter((g) => section.letters.includes(g.missionCode));
+  // R2-P1-5: Freeze matching mission group IDs once before the letter-processing loop so
+  // completing Mission A on card `AP` never shifts indices and skips Mission P!
+  let frozenIds = extFrame.frozenMatchingGroupIds;
+  let workingFrame: ExtendedMissionCardFrame = extFrame;
+  if (frozenIds === undefined) {
+    const activeGroups = getActiveGroupsInEnviron(state, frame.environId, phasingRole);
+    frozenIds = activeGroups
+      .filter((g) => section.letters.includes(g.missionCode))
+      .map((g) => g.id);
+    workingFrame = { ...extFrame, frozenMatchingGroupIds: frozenIds };
+  }
 
-  if (frame.letterCursor < matchingGroups.length) {
-    const group = matchingGroups[frame.letterCursor]!;
+  if (workingFrame.letterCursor < frozenIds.length) {
+    const groupId = frozenIds[workingFrame.letterCursor]!;
+    const group = board.missionGroups[groupId];
+    if (group === undefined || group.aborted || group.completed) {
+      return {
+        state,
+        step: { kind: "continue", frame: { ...workingFrame, letterCursor: workingFrame.letterCursor + 1 } },
+      };
+    }
     const missionDef = findMissionDef(services.context.campaign, group.missionCode, group.role);
     const planet = board.planets[env.planetId];
 
     if (missionDef === undefined) {
       return {
         state,
-        step: { kind: "continue", frame: { ...frame, letterCursor: frame.letterCursor + 1 } },
+        step: { kind: "continue", frame: { ...workingFrame, letterCursor: workingFrame.letterCursor + 1 } },
       };
     }
 
@@ -621,18 +951,18 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       });
       return {
         state: ev.state,
-        step: { kind: "continue", frame: { ...frame, letterCursor: frame.letterCursor + 1 } },
+        step: { kind: "continue", frame: { ...workingFrame, letterCursor: workingFrame.letterCursor + 1 } },
       };
     }
 
     // Hegemony `I` completion with Insurgent operative in Environ -> open public-predicate `item.respond`
-    const negMarker = `item_resp_1_${frame.letterCursor}`;
+    const negMarker = `item_resp_1_${workingFrame.letterCursor}`;
     if (
       group.missionCode === "I" &&
       group.role === "hegemony" &&
-      !frame.processedTargetIds.includes(negMarker) &&
+      !workingFrame.processedTargetIds.includes(negMarker) &&
       getOperativesInEnviron(board, frame.environId, "insurgent").some(
-        (o) => o.lane === "military_stack" || o.lane === "mission_stack",
+        (o) => (o.lane === "military_stack" || o.lane === "mission_stack") && !o.disabledThisPhase,
       ) &&
       !(board.itemRespondOptOutsByRole["insurgent"] ?? []).includes("mission:hegemony_I")
     ) {
@@ -646,12 +976,13 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           environId: frame.environId,
           groupId: group.id,
           missionCode: "I",
+          trigger: "on_opponent_mission_success",
           triggerKey: "mission:hegemony_I",
         },
       };
       return {
         state: promptAlloc.state,
-        step: { kind: "await", frame, decision: { mode: "single", prompt } },
+        step: { kind: "await", frame: workingFrame, decision: { mode: "single", prompt } },
       };
     }
 
@@ -700,8 +1031,68 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         missionCode: group.missionCode,
         ...(group.targetOperativeId !== null ? { designatedTargetId: group.targetOperativeId } : {}),
         ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+        deferPlayerChoices: true,
       });
       nextState = exec.state;
+
+      // R2-P1-9: Handle reward.assign or missions.chooseTarget from mission outcome
+      const rewardPrompt = exec.sideEffects.find((se) => se.kind === "reward_assign_prompt");
+      if (rewardPrompt !== undefined && rewardPrompt.kind === "reward_assign_prompt") {
+        const promptAlloc = allocateId(nextState, "prompt", "prm_reward_assign");
+        const prompt: DecisionPrompt = {
+          promptId: promptAlloc.id,
+          role: rewardPrompt.chooserRole,
+          kind: "reward.assign",
+          context: {
+            frameId: frame.frameId,
+            environId: frame.environId,
+            possessionId: rewardPrompt.possessionId,
+            eligibleOperativeIds: rewardPrompt.eligibleOperativeIds,
+          },
+        };
+        return {
+          state: promptAlloc.state,
+          step: {
+            kind: "await",
+            frame: {
+              ...workingFrame,
+              pendingRewardPossessionId: rewardPrompt.possessionId,
+              pendingRewardGroupId: group.id,
+            },
+            decision: { mode: "single", prompt },
+          },
+        };
+      }
+
+      const targetPrompt = exec.sideEffects.find((se) => se.kind === "choose_target_prompt");
+      if (targetPrompt !== undefined && targetPrompt.kind === "choose_target_prompt") {
+        const promptAlloc = allocateId(nextState, "prompt", "prm_mis_target");
+        const prompt: DecisionPrompt = {
+          promptId: promptAlloc.id,
+          role: targetPrompt.chooserRole,
+          kind: "missions.chooseTarget",
+          context: {
+            frameId: frame.frameId,
+            environId: frame.environId,
+            groupId: group.id,
+            targetKind: targetPrompt.targetKind,
+            eligibleTargetIds: targetPrompt.eligibleTargetIds,
+          },
+        };
+        return {
+          state: promptAlloc.state,
+          step: {
+            kind: "await",
+            frame: {
+              ...workingFrame,
+              pendingTargetStage: "letter",
+              pendingTargetGroupId: group.id,
+              pendingTargetLetters: nextLetters,
+            },
+            decision: { mode: "single", prompt },
+          },
+        };
+      }
 
       // If `start_rebellion` emitted RebellionSpawnFrame, push it and resume exact letterCursor + 1!
       const spawnFrame = exec.pendingFrames.find((f) => f.kind === "rebellion_spawn");
@@ -710,7 +1101,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           state: nextState,
           step: {
             kind: "push",
-            parent: { ...frame, letterCursor: frame.letterCursor + 1 },
+            parent: { ...workingFrame, letterCursor: workingFrame.letterCursor + 1 },
             child: spawnFrame,
           },
         };
@@ -718,7 +1109,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
 
       return {
         state: nextState,
-        step: { kind: "continue", frame: { ...frame, letterCursor: frame.letterCursor + 1 } },
+        step: { kind: "continue", frame: { ...workingFrame, letterCursor: workingFrame.letterCursor + 1 } },
       };
     }
 
@@ -740,7 +1131,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         state: resAlloc.state,
         step: {
           kind: "push",
-          parent: { ...frame, letterCursor: frame.letterCursor + 1 },
+          parent: { ...workingFrame, letterCursor: workingFrame.letterCursor + 1 },
           child: resFrame,
         },
       };
@@ -749,11 +1140,11 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
     // Multi-letter below minLetters (e.g. Stop Rebellion at 1 R): keep going without banking option
     return {
       state: nextState,
-      step: { kind: "continue", frame: { ...frame, letterCursor: frame.letterCursor + 1 } },
+      step: { kind: "continue", frame: { ...workingFrame, letterCursor: workingFrame.letterCursor + 1 } },
     };
   }
 
-  // Done with this card -> discard resolving card and complete
+  // Done with this card -> discard resolving card and complete (only record seenEventId/conflictGroup if event fired!)
   const finishedState = discardResolvingCard(state, frame.cardId);
   return {
     state: finishedState,
@@ -765,8 +1156,10 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         status: "completed",
         payload: {
           cardId: frame.cardId,
-          seenEventId: eventDef.id,
-          ...(eventDef.conflictGroup !== undefined ? { conflictGroup: eventDef.conflictGroup } : {}),
+          ...(extFrame.eventFired === true ? { seenEventId: eventDef.id } : {}),
+          ...(extFrame.eventFired === true && eventDef.conflictGroup !== undefined
+            ? { conflictGroup: eventDef.conflictGroup }
+            : {}),
         },
       },
     },
@@ -869,10 +1262,13 @@ function buildInterruptFrameFromSideEffects(
         environId,
         attackerRole: enemyRole,
         defenderRole: phasingRole,
+        // R2-P2-7: Filter out prisoners/eliminated/disabled from combat attackerIds!
         attackerIds:
           source === "squad"
             ? getUnitsInEnviron(board, environId, enemyRole).map((u) => u.id)
-            : getOperativesInEnviron(board, environId, enemyRole).map((o) => o.id),
+            : getOperativesInEnviron(board, environId, enemyRole)
+                .filter((o) => (o.lane === "military_stack" || o.lane === "mission_stack") && !o.disabledThisPhase)
+                .map((o) => o.id),
         defenderIds: [...targetGroup.memberIds],
         activeDefenderIds: [...targetGroup.memberIds],
         inactiveDefenderIds: [],
