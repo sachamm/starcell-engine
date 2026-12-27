@@ -68,23 +68,33 @@ function localNameOf(qname: string): string {
   return (idx >= 0 ? qname.slice(idx + 1) : qname).toLowerCase();
 }
 
-function decodeXmlEntities(input: string): string {
-  return input.replace(/&(?:#x([0-9a-fA-F]+)|#([0-9]+)|(amp|lt|gt|quot|apos));/g, (full, hex, dec, named) => {
-    if (hex !== undefined) {
-      const cp = Number.parseInt(hex, 16);
-      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+function decodeXmlEntities(input: string, relPath: string, errors: string[]): string {
+  return input.replace(/&([^;\s&]+);/g, (full, body: string) => {
+    if (/^#x[0-9a-fA-F]+$/.test(body)) {
+      const cp = Number.parseInt(body.slice(2), 16);
+      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
+        return String.fromCodePoint(cp);
+      }
+      errors.push(`${relPath}: invalid hexadecimal XML character reference "${full}"`);
+      return full;
     }
-    if (dec !== undefined) {
-      const cp = Number.parseInt(dec, 10);
-      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    if (/^#[0-9]+$/.test(body)) {
+      const cp = Number.parseInt(body.slice(1), 10);
+      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
+        return String.fromCodePoint(cp);
+      }
+      errors.push(`${relPath}: invalid decimal XML character reference "${full}"`);
+      return full;
     }
-    switch (named) {
+    switch (body) {
       case "amp": return "&";
       case "lt": return "<";
       case "gt": return ">";
       case "quot": return '"';
       case "apos": return "'";
-      default: return full;
+      default:
+        errors.push(`${relPath}: unresolved or forbidden XML entity reference "${full}"`);
+        return full;
     }
   });
 }
@@ -105,6 +115,7 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
   const textNodes: string[] = [];
   const errors: string[] = [];
   const stack: string[] = [];
+  const styleAccumulators: string[] = [];
   let rootCount = 0;
 
   let i = 0;
@@ -115,16 +126,24 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
     if (lt === -1) {
       const tail = xml.slice(i);
       if (tail.trim().length > 0) {
-        textNodes.push(decodeXmlEntities(tail));
+        if (stack.length === 0) {
+          errors.push(`${relPath}: malformed XML (non-whitespace text outside root element)`);
+        } else {
+          textNodes.push(decodeXmlEntities(tail, relPath, errors));
+        }
       }
       break;
     }
     if (lt > i) {
       const text = xml.slice(i, lt);
-      if (stack.length > 0 && localNameOf(stack[stack.length - 1]!) === "style") {
-        styleBlocks.push(decodeXmlEntities(text));
+      if (stack.length === 0) {
+        if (text.trim().length > 0) {
+          errors.push(`${relPath}: malformed XML (non-whitespace text outside root element)`);
+        }
+      } else if (localNameOf(stack[stack.length - 1]!) === "style") {
+        styleAccumulators[styleAccumulators.length - 1] += decodeXmlEntities(text, relPath, errors);
       } else if (text.trim().length > 0) {
-        textNodes.push(decodeXmlEntities(text));
+        textNodes.push(decodeXmlEntities(text, relPath, errors));
       }
     }
 
@@ -147,8 +166,10 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
         break;
       }
       const cdata = xml.slice(lt + 9, end);
-      if (stack.length > 0 && localNameOf(stack[stack.length - 1]!) === "style") {
-        styleBlocks.push(cdata);
+      if (stack.length === 0) {
+        errors.push(`${relPath}: malformed XML (CDATA section outside root element)`);
+      } else if (localNameOf(stack[stack.length - 1]!) === "style") {
+        styleAccumulators[styleAccumulators.length - 1] += cdata;
       } else if (cdata.trim().length > 0) {
         textNodes.push(cdata);
       }
@@ -197,6 +218,11 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
       const expected = stack.pop();
       if (expected !== closeName) {
         errors.push(`${relPath}: malformed XML (mismatched closing tag </${closeName}>, expected </${expected ?? "none"}>)`);
+      } else if (localNameOf(closeName) === "style") {
+        const accumulated = styleAccumulators.pop() ?? "";
+        if (accumulated.trim().length > 0) {
+          styleBlocks.push(accumulated);
+        }
       }
       i = gt + 1;
       continue;
@@ -272,10 +298,13 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
         break;
       }
       const rawValue = xml.slice(valStart, quoteEnd);
+      if (attrs.some((existing) => existing.name === attrName)) {
+        errors.push(`${relPath}: malformed XML (duplicate attribute "${attrName}" on <${tagName}>)`);
+      }
       attrs.push({
         name: attrName,
         localName: localNameOf(attrName),
-        value: decodeXmlEntities(rawValue),
+        value: decodeXmlEntities(rawValue, relPath, errors),
       });
       pos = quoteEnd + 1;
     }
@@ -291,6 +320,9 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
     elements.push({ name: tagName, localName: localNameOf(tagName), attrs });
     if (!selfClosing) {
       stack.push(tagName);
+      if (localNameOf(tagName) === "style") {
+        styleAccumulators.push("");
+      }
     }
     i = pos;
   }
@@ -370,8 +402,8 @@ export function sanitizeSvgContent(relPath: string, content: string): readonly s
   }
 
   const root = parsed.elements[0]!;
-  if (root.localName !== "svg") {
-    violations.push(`${normalizedPath}: root element must be <svg>, found <${root.name}>`);
+  if (root.name !== "svg") {
+    violations.push(`${normalizedPath}: root element must be unprefixed <svg>, found <${root.name}>`);
   } else {
     const rootAttrMap = new Map<string, string>();
     for (const attr of root.attrs) {

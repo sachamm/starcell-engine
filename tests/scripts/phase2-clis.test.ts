@@ -215,6 +215,11 @@ test("sanitize-svg allows clean SVGs with url(#id), catches XML/namespace/entity
     ["ENTITY", '<!ENTITY x "y"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"/>'],
     ["CSS external url", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect style="fill:url(https://evil.example/a.svg)"/></svg>'],
     ["CSS @import", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>@import url("x.css");</style></svg>'],
+    ["split <style> across text+CDATA", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>@im<![CDATA[port url("x.css");]]></style></svg>'],
+    ["duplicate attribute", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" viewBox="0 0 10 10"/>'],
+    ["prefixed root element", '<foo:svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"/>'],
+    ["text outside root", 'junk<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"/>'],
+    ["unresolved entity", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><title>&unknownEntity;</title></svg>'],
     ["external http", '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><a href="https://evil.example/x"/></svg>'],
   ];
 
@@ -335,4 +340,19 @@ test("check-deck-balance handles null events, rejects malformed deck collections
   const malformedRes = runDeckBalanceCheck(tmpDir);
   assert.equal(malformedRes.ok, false);
   assert.ok(malformedRes.errors.some((e) => e.includes('"galacticEvents" must be an array')));
+});
+
+test("Phase 2 CLI entrypoints reject unknown flags and missing option values with nonzero exit", () => {
+  const cliCases: readonly [string, readonly string[]][] = [
+    ["dist/scripts/sanitize-svg.js", ["--target"]],
+    ["dist/scripts/sanitize-svg.js", ["--unknown-flag"]],
+    ["dist/scripts/check-provenance.js", ["--target"]],
+    ["dist/scripts/check-deck-balance.js", ["--unknown"]],
+    ["dist/scripts/check-clean-room.js", ["--mode", "invalid"]],
+  ];
+  for (const [scriptRel, args] of cliCases) {
+    assert.throws(() => {
+      execFileSync(process.execPath, [path.resolve(scriptRel), ...args], { stdio: "pipe" });
+    });
+  }
 });
