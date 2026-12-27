@@ -13,6 +13,7 @@ import type {
   MissionCode,
   OperativeId,
   PdbLevel,
+  PlanetControlState,
   PlanetId,
   Role,
   UnitId,
@@ -1336,6 +1337,7 @@ export function buildEventChoiceScope(
 function applyRebellionUprisingRecruitment(
   state: GalacticState,
   planetId: PlanetId,
+  priorControlState: PlanetControlState,
   preferredEnvironId?: EnvironId,
 ): GalacticState {
   const planet = Object.hasOwn(state.planets, planetId) ? state.planets[planetId] : undefined;
@@ -1343,18 +1345,7 @@ function applyRebellionUprisingRecruitment(
     return state;
   }
 
-  const militiaTplId = Object.keys(state.unitTemplates)
-    .sort(compareOrdinal)
-    .find((tplId) => {
-      const tpl = state.unitTemplates[tplId]!;
-      const available = Object.hasOwn(state.unitPool, tplId) ? state.unitPool[tplId]! : 0;
-      return (
-        tpl.role === "insurgent" &&
-        tpl.recruitmentSources.includes("uprising") &&
-        available > 0
-      );
-    });
-
+  const surgeEnvironId = planet.popularSurgeEnvironId ?? null;
   const preferredEnv =
     preferredEnvironId !== undefined && Object.hasOwn(state.environs, preferredEnvironId)
       ? state.environs[preferredEnvironId]
@@ -1374,47 +1365,73 @@ function applyRebellionUprisingRecruitment(
           !state.environs[eid]!.devastated,
       ),
   ];
+
+  const spawnPlan = candidateEnvironIds.map((eid) => ({
+    eid,
+    count:
+      priorControlState === "rebellion_stopped"
+        ? surgeEnvironId !== null
+          ? 1
+          : 0
+        : eid === surgeEnvironId
+          ? 2
+          : 1,
+  }));
+  const totalRequested = spawnPlan.reduce((sum, entry) => sum + entry.count, 0);
+  const baseCount = candidateEnvironIds.length;
+
+  const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
+  const updatedPool = { ...state.unitPool };
+  let nextUnitSeq = state.nextUnitSeq;
+  let unitsChanged = false;
+
   const hasCapacity = (eid: EnvironId): boolean => {
     const env = state.environs[eid]!;
     if (env.size === undefined) {
       return true;
     }
     let onMapFriendlyCount = 0;
-    for (const unit of Object.values(state.units)) {
+    for (const unit of Object.values(updatedUnits)) {
       if (unit.status === "on_map" && unit.role === "insurgent" && unit.environId === eid) {
         onMapFriendlyCount += 1;
       }
     }
     return onMapFriendlyCount < env.size;
   };
-  const openEnvironId = candidateEnvironIds.find(hasCapacity) ?? null;
-  const fallbackEnvironId = candidateEnvironIds[0] ?? null;
 
-  let updatedUnits = state.units;
-  let updatedPool = state.unitPool;
-  let nextUnitSeq = state.nextUnitSeq;
-  if (militiaTplId !== undefined && fallbackEnvironId !== null) {
-    const unitId = `gal-unit-${nextUnitSeq}`;
-    nextUnitSeq += 1;
-    const isWithheld = openEnvironId === null;
-    updatedUnits = {
-      ...state.units,
-      [unitId]: {
+  for (const entry of spawnPlan) {
+    for (let i = 0; i < entry.count; i += 1) {
+      const militiaTplId = Object.keys(state.unitTemplates)
+        .sort(compareOrdinal)
+        .find((tplId) => {
+          const tpl = state.unitTemplates[tplId]!;
+          const available = Object.hasOwn(updatedPool, tplId) ? updatedPool[tplId]! : 0;
+          return (
+            tpl.role === "insurgent" &&
+            tpl.recruitmentSources.includes("uprising") &&
+            available > 0
+          );
+        });
+      if (militiaTplId === undefined) {
+        break;
+      }
+      const unitId = `gal-unit-${nextUnitSeq}`;
+      nextUnitSeq += 1;
+      const isWithheld = !hasCapacity(entry.eid);
+      updatedUnits[unitId] = {
         id: unitId,
         templateId: militiaTplId,
         role: "insurgent",
         provinceId: isWithheld ? null : planet.provinceId,
         planetId: isWithheld ? null : planet.id,
-        environId: isWithheld ? null : openEnvironId,
-        originEnvironId: isWithheld ? fallbackEnvironId : openEnvironId,
+        environId: isWithheld ? null : entry.eid,
+        originEnvironId: entry.eid,
         status: isWithheld ? "withheld" : "on_map",
         revealed: true,
-      },
-    };
-    updatedPool = {
-      ...state.unitPool,
-      [militiaTplId]: state.unitPool[militiaTplId]! - 1,
-    };
+      };
+      updatedPool[militiaTplId] = updatedPool[militiaTplId]! - 1;
+      unitsChanged = true;
+    }
   }
 
   const secret = Object.hasOwn(state.planetarySecrets, planetId)
@@ -1422,21 +1439,44 @@ function applyRebellionUprisingRecruitment(
     : undefined;
   const secretExemptsCredit =
     secret !== undefined && !secret.permanentlyRemoved && secret.rebellionResourceExempt;
-  const credit = secretExemptsCredit ? 0 : Math.max(0, Math.floor(planet.taxValue));
+  const baseTax = Math.max(0, Math.floor(planet.taxValue));
+  const credit = secretExemptsCredit
+    ? 0
+    : priorControlState === "rebellion_stopped"
+      ? surgeEnvironId !== null
+        ? baseTax
+        : 0
+      : baseCount > 0
+        ? Math.ceil((baseTax * totalRequested) / baseCount)
+        : baseTax;
   const nextInsurgentResources = Math.min(
     Math.max(0, state.resourceCaps.insurgent),
     Math.max(0, state.resources.insurgent + credit),
   );
-  const nextPlanets =
-    updatedUnits !== state.units
-      ? recomputeGalacticPlanetsControl(state.planets, updatedUnits, state.ruleset, [planetId])
+  const planetsWithSurgeConsumed =
+    surgeEnvironId !== null
+      ? {
+          ...state.planets,
+          [planetId]: {
+            ...planet,
+            popularSurgeEnvironId: null,
+          },
+        }
       : state.planets;
+  const nextPlanets = unitsChanged
+    ? recomputeGalacticPlanetsControl(
+        planetsWithSurgeConsumed,
+        updatedUnits,
+        state.ruleset,
+        [planetId],
+      )
+      : planetsWithSurgeConsumed;
 
   return {
     ...state,
     planets: nextPlanets,
-    units: updatedUnits,
-    unitPool: updatedPool,
+    units: unitsChanged ? updatedUnits : state.units,
+    unitPool: unitsChanged ? updatedPool : state.unitPool,
     nextUnitSeq,
     resources: {
       ...state.resources,
@@ -1604,7 +1644,7 @@ function applySingleGalacticEffect(
 
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
       const shiftedPlanetIds: PlanetId[] = [];
-      const newlyRebelledPlanetIds: PlanetId[] = [];
+      const newlyRebelled: { readonly planetId: PlanetId; readonly priorControlState: PlanetControlState }[] = [];
       for (const pid of Object.keys(state.planets).sort(compareOrdinal)) {
         if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
@@ -1633,13 +1673,13 @@ function applySingleGalacticEffect(
             classifyMilitaryPresence(hasHeg, hasIns),
             state.ruleset,
           );
+          newlyRebelled.push({ planetId: pid, priorControlState: planet.controlState });
           updatedPlanets[pid] = {
             ...planet,
             loyalty: nextLoyalty,
             controlState: "rebellion",
             actualController: cell.actualController,
           };
-          newlyRebelledPlanetIds.push(pid);
         } else {
           updatedPlanets[pid] = {
             ...planet,
@@ -1682,8 +1722,13 @@ function applySingleGalacticEffect(
           nextState = { ...nextState, environs: updatedEnvirons };
         }
       }
-      for (const pid of newlyRebelledPlanetIds) {
-        nextState = applyRebellionUprisingRecruitment(nextState, pid, scope?.environId);
+      for (const entry of newlyRebelled) {
+        nextState = applyRebellionUprisingRecruitment(
+          nextState,
+          entry.planetId,
+          entry.priorControlState,
+          scope?.environId,
+        );
       }
       return { ok: true, state: enforceGalacticCampRemovalForPlanets(nextState, shiftedPlanetIds) };
     }
@@ -1711,7 +1756,7 @@ function applySingleGalacticEffect(
 
     case "start_rebellion": {
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
-      const rebelledPlanetIds: PlanetId[] = [];
+      const rebelled: { readonly planetId: PlanetId; readonly priorControlState: PlanetControlState }[] = [];
       for (const pid of Object.keys(state.planets).sort(compareOrdinal)) {
         if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
@@ -1735,18 +1780,29 @@ function applySingleGalacticEffect(
           classifyMilitaryPresence(hasHeg, hasIns),
           state.ruleset,
         );
+        rebelled.push({ planetId: pid, priorControlState: planet.controlState });
         updatedPlanets[pid] = {
           ...planet,
           controlState: "rebellion",
           actualController: cell.actualController,
         };
-        rebelledPlanetIds.push(pid);
       }
       let nextState: GalacticState = { ...state, planets: updatedPlanets };
-      for (const pid of rebelledPlanetIds) {
-        nextState = applyRebellionUprisingRecruitment(nextState, pid, scope?.environId);
+      for (const entry of rebelled) {
+        nextState = applyRebellionUprisingRecruitment(
+          nextState,
+          entry.planetId,
+          entry.priorControlState,
+          scope?.environId,
+        );
       }
-      return { ok: true, state: enforceGalacticCampRemovalForPlanets(nextState, rebelledPlanetIds) };
+      return {
+        ok: true,
+        state: enforceGalacticCampRemovalForPlanets(
+          nextState,
+          rebelled.map((e) => e.planetId),
+        ),
+      };
     }
 
     case "stop_rebellion": {

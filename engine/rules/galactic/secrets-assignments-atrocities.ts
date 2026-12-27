@@ -917,6 +917,7 @@ export function validateEmergencyMove(
   }
 
   const seenUnits = new Set<UnitId>();
+  let arrivalsCount = 0;
   for (const unitId of action.unitIds) {
     if (seenUnits.has(unitId)) {
       return { valid: false, reason: `Duplicate unit "${unitId}" in emergency move.` };
@@ -930,6 +931,37 @@ export function validateEmergencyMove(
       return {
         valid: false,
         reason: `Unit "${unitId}" is not located in origin province "${action.fromProvinceId}".`,
+      };
+    }
+    const tpl = Object.hasOwn(state.unitTemplates, unit.templateId)
+      ? state.unitTemplates[unit.templateId]
+      : undefined;
+    if (tpl === undefined || tpl.mobile === false) {
+      return {
+        valid: false,
+        reason: `Unit "${unitId}" (template "${unit.templateId}") is immobile and cannot execute emergency movement.`,
+      };
+    }
+    if (unit.environId !== destEnviron.id) {
+      arrivalsCount += 1;
+    }
+  }
+
+  if (destEnviron.size !== undefined) {
+    let existingFriendlyCount = 0;
+    for (const unit of Object.values(state.units)) {
+      if (
+        unit.status === "on_map" &&
+        unit.role === "hegemony" &&
+        unit.environId === destEnviron.id
+      ) {
+        existingFriendlyCount += 1;
+      }
+    }
+    if (existingFriendlyCount + arrivalsCount > destEnviron.size) {
+      return {
+        valid: false,
+        reason: `Destination environ "${destEnviron.id}" cannot hold ${existingFriendlyCount + arrivalsCount} Hegemony units (stacking limit: ${destEnviron.size}).`,
       };
     }
   }

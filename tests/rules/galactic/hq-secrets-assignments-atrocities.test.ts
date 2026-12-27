@@ -4496,4 +4496,264 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(afterMilTarget.operatives["op_heg_1"]?.disabled, true);
     assert.equal(afterMilTarget.operatives["op_heg_1"]?.disabledUntilPhaseEnd, true);
   });
+
+  it("rejects immobile units and over-stacking in emergencyMove and applies popular_surge bonuses during uprising recruitment", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+    });
+
+    // 1. emergencyMove rejects immobile heg_militia and accepts mobile heg_vet
+    const moveBase = {
+      ...base,
+      activeRole: "hegemony" as const,
+      subPhase: "movement",
+      strategicAssignments: {
+        ...base.strategicAssignments,
+        activeCardId: "sa_01", // prov_1, prov_2
+      },
+      units: {
+        u_militia: {
+          id: "u_militia",
+          templateId: "heg_militia",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_vet_1: {
+          id: "u_vet_1",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_vet_2: {
+          id: "u_vet_2",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_vet_3: {
+          id: "u_vet_3",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(moveBase, {
+        kind: "galactic.emergencyMove",
+        unitIds: ["u_militia"],
+        fromProvinceId: "prov_1",
+        toProvinceId: "prov_2",
+        destinationPlanetId: "p_09",
+        destinationEnvironId: "env_p_09",
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      applyGalacticAction(moveBase, {
+        kind: "galactic.emergencyMove",
+        unitIds: ["u_militia"],
+        fromProvinceId: "prov_1",
+        toProvinceId: "prov_2",
+        destinationPlanetId: "p_09",
+        destinationEnvironId: "env_p_09",
+      }),
+    );
+
+    // Empty size-2 destination rejects batch of 3 arriving units
+    assert.equal(
+      validateGalacticAction(moveBase, {
+        kind: "galactic.emergencyMove",
+        unitIds: ["u_vet_1", "u_vet_2", "u_vet_3"],
+        fromProvinceId: "prov_1",
+        toProvinceId: "prov_2",
+        destinationPlanetId: "p_09",
+        destinationEnvironId: "env_p_09",
+      }).valid,
+      false,
+    );
+
+    // Full size-2 destination rejects 1 additional arriving unit
+    const fullDestState = {
+      ...moveBase,
+      units: {
+        ...moveBase.units,
+        u_dest_1: {
+          ...moveBase.units.u_vet_1,
+          id: "u_dest_1",
+          provinceId: "prov_2",
+          planetId: "p_09",
+          environId: "env_p_09",
+        },
+        u_dest_2: {
+          ...moveBase.units.u_vet_1,
+          id: "u_dest_2",
+          provinceId: "prov_2",
+          planetId: "p_09",
+          environId: "env_p_09",
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(fullDestState, {
+        kind: "galactic.emergencyMove",
+        unitIds: ["u_vet_1"],
+        fromProvinceId: "prov_1",
+        toProvinceId: "prov_2",
+        destinationPlanetId: "p_09",
+        destinationEnvironId: "env_p_09",
+      }).valid,
+      false,
+    );
+
+    // Size-2 destination with 1 occupant accepts 1 arrival
+    const oneOccState = {
+      ...moveBase,
+      units: {
+        ...moveBase.units,
+        u_dest_1: {
+          ...moveBase.units.u_vet_1,
+          id: "u_dest_1",
+          provinceId: "prov_2",
+          planetId: "p_09",
+          environId: "env_p_09",
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(oneOccState, {
+        kind: "galactic.emergencyMove",
+        unitIds: ["u_vet_1"],
+        fromProvinceId: "prov_1",
+        toProvinceId: "prov_2",
+        destinationPlanetId: "p_09",
+        destinationEnvironId: "env_p_09",
+      }).valid,
+      true,
+    );
+    const moved = applyGalacticAction(oneOccState, {
+      kind: "galactic.emergencyMove",
+      unitIds: ["u_vet_1"],
+      fromProvinceId: "prov_1",
+      toProvinceId: "prov_2",
+      destinationPlanetId: "p_09",
+      destinationEnvironId: "env_p_09",
+    }).state;
+    assert.equal(moved.units["u_vet_1"]?.environId, "env_p_09");
+
+    // 2. popular_surge bonus and consumption during uprising recruitment
+    const rebBase = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+      insurgentResources: 10,
+    });
+    const surgeAndRebSecret = {
+      id: "sec_surge_and_reb",
+      name: "Flashpoint Uprising",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "record_popular_surge" as const }, { kind: "start_rebellion" as const }],
+    };
+    const onlyRebSecret = {
+      ...surgeAndRebSecret,
+      id: "sec_only_reb",
+      effects: [{ kind: "start_rebellion" as const }],
+    };
+
+    // hegemony_controlled p_18 (taxValue 4, size 2): surged -> 2 militia & +8 resources, marker consumed
+    const afterSurgeHeg = executePlanetarySecretEffects(rebBase, surgeAndRebSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterSurgeHeg.planets["p_18"]?.popularSurgeEnvironId, null);
+    assert.equal(afterSurgeHeg.unitPool["ins_militia"], rebBase.unitPool["ins_militia"]! - 2);
+    assert.equal(afterSurgeHeg.resources.insurgent, 10 + 8);
+    assert.equal(
+      Object.values(afterSurgeHeg.units).filter(
+        (u) => u.templateId === "ins_militia" && u.status === "on_map" && u.environId === "env_p_18",
+      ).length,
+      2,
+    );
+
+    // Partial capacity (1 existing Insurgent unit in size-2 environ): 1 on_map + 1 withheld
+    const partialCapState = {
+      ...rebBase,
+      units: {
+        u_existing_ins: {
+          id: "u_existing_ins",
+          templateId: "ins_urban_cell",
+          role: "insurgent" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const afterPartialSurge = executePlanetarySecretEffects(partialCapState, surgeAndRebSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    const spawnedPartial = Object.values(afterPartialSurge.units).filter(
+      (u) => u.templateId === "ins_militia",
+    );
+    assert.equal(spawnedPartial.length, 2);
+    assert.equal(spawnedPartial.filter((u) => u.status === "on_map").length, 1);
+    assert.equal(
+      spawnedPartial.filter((u) => u.status === "withheld" && u.originEnvironId === "env_p_18")
+        .length,
+      1,
+    );
+
+    // rebellion_stopped p_18: without surge -> 0 militia & 0 resources; with surge -> 1 militia & +4 resources, marker consumed
+    const stoppedBase = {
+      ...rebBase,
+      planets: {
+        ...rebBase.planets,
+        p_18: { ...rebBase.planets["p_18"]!, controlState: "rebellion_stopped" as const },
+      },
+    };
+    const afterStoppedNoSurge = executePlanetarySecretEffects(stoppedBase, onlyRebSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterStoppedNoSurge.unitPool["ins_militia"], rebBase.unitPool["ins_militia"]);
+    assert.equal(afterStoppedNoSurge.resources.insurgent, 10);
+
+    const afterStoppedWithSurge = executePlanetarySecretEffects(stoppedBase, surgeAndRebSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterStoppedWithSurge.planets["p_18"]?.popularSurgeEnvironId, null);
+    assert.equal(afterStoppedWithSurge.unitPool["ins_militia"], rebBase.unitPool["ins_militia"]! - 1);
+    assert.equal(afterStoppedWithSurge.resources.insurgent, 10 + 4);
+  });
 });
