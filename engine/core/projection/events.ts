@@ -304,27 +304,19 @@ function sanitizeValueRecursive(
       }
     }
 
-    // Only exempt templates explicitly anchored by a verified visible unit on the board (and never on enemy-sensitive/concealed objects).
-    let effectiveConcealedTemplates = concealedTemplateIds;
-    if (!stripEnemyUnitFields && !hadConcealedUnitRef && anchoredVisibleTemplates.size > 0) {
-      const filtered = new Set<string>();
-      for (const tpl of concealedTemplateIds) {
-        if (!anchoredVisibleTemplates.has(tpl)) {
-          filtered.add(tpl);
-        }
-      }
-      effectiveConcealedTemplates = filtered;
-    }
-
+    // Only exempt templates explicitly anchored by a verified visible unit on the board
+    // strictly for structured UNIT_TEMPLATE_KEYS fields (never for sibling labels, composite keys, or nested records).
+    const allowAnchoredTemplateField =
+      !stripEnemyUnitFields && !hadConcealedUnitRef && anchoredVisibleTemplates.size > 0;
     const childRedactTemplates =
-      redactTemplates || hadConcealedUnitRef || effectiveConcealedTemplates.size > 0;
+      redactTemplates || hadConcealedUnitRef || concealedTemplateIds.size > 0;
 
     for (const [key, child] of Object.entries(rec)) {
       if (
         isInternalKey(key) ||
         concealedUnitIds.has(key) ||
         containsAnyToken(key, concealedUnitIds) ||
-        (childRedactTemplates && containsAnyToken(key, effectiveConcealedTemplates)) ||
+        (childRedactTemplates && containsAnyToken(key, concealedTemplateIds)) ||
         child === undefined
       ) {
         continue;
@@ -340,12 +332,19 @@ function sanitizeValueRecursive(
       }
       if (UNIT_TEMPLATE_KEYS.has(key)) {
         if (
+          allowAnchoredTemplateField &&
+          typeof child === "string" &&
+          anchoredVisibleTemplates.has(child)
+        ) {
+          clean[key] = child;
+          continue;
+        }
+        if (
           hadConcealedUnitRef ||
           stripEnemyUnitFields ||
           (childRedactTemplates &&
             typeof child === "string" &&
-            (effectiveConcealedTemplates.has(child) ||
-              containsAnyToken(child, effectiveConcealedTemplates)))
+            (concealedTemplateIds.has(child) || containsAnyToken(child, concealedTemplateIds)))
         ) {
           continue;
         }
@@ -368,14 +367,10 @@ function sanitizeValueRecursive(
         continue;
       }
 
-      // Scope visible-anchor template exemptions strictly to THIS object's own direct fields;
-      // pass the original concealedTemplateIds into nested objects/arrays so each nested record is evaluated independently.
-      const nextTemplateSet =
-        typeof child === "string" ? effectiveConcealedTemplates : concealedTemplateIds;
       const sanitized = sanitizeValueRecursive(
         child,
         concealedUnitIds,
-        nextTemplateSet,
+        concealedTemplateIds,
         stripEnemyUnitFields,
         childRedactTemplates,
         depth + 1,

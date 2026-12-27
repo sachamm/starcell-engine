@@ -788,6 +788,13 @@ export function createRulesQuerySet(
           : view.viewerRole;
       const attackerRole = oppositeRole(defenderRole);
       let attackerCombat = 0;
+      if (
+        params.source === "creature" ||
+        params.source === "hostile_residents" ||
+        params.source === "security_drones"
+      ) {
+        return { kind: "unknown", reason: "unrevealed_target_state" };
+      }
       if (params.source === "squad") {
         let milStr = 0;
         for (const m of loc.environ.military) {

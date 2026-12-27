@@ -474,6 +474,15 @@ test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat pr
       opPreview.value.breakdown.baseLabel,
     );
   }
+  // Pre-review P2: non-operative encounter sources without profile return unknown (never unrelated operatives)
+  const creaturePreview = queries.previewOperativeCombatRound(hegObs, hegCatalog, {
+    environId: "env_01",
+    mode: "firefight",
+    objective: "capture",
+    activeDefenderIds: ["op_ins_02"],
+    source: "creature",
+  });
+  assert.deepEqual(creaturePreview, { kind: "unknown", reason: "unrevealed_target_state" });
 
   // FS3-P2-3: solo_v1: continuation wrapper without `state` is rejected BEFORE importState is called
   let importStateCalled = false;

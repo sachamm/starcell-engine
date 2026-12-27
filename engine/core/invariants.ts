@@ -523,6 +523,7 @@ export function checkStateInvariants(
           message: "pendingDecisions count does not match activeDecisionWindow prompts.",
         });
       } else {
+        const consumedWindowIndices = new Set<number>();
         for (let i = 0; i < state.pendingDecisions.length; i += 1) {
           const pd: unknown = state.pendingDecisions[i];
           if (
@@ -537,18 +538,21 @@ export function checkStateInvariants(
             });
             continue;
           }
-          const matched = windowPrompts.some(
-            (p) =>
+          const matchIdx = windowPrompts.findIndex(
+            (p, idx) =>
+              !consumedWindowIndices.has(idx) &&
               isPlainRecord(p) &&
               p["role"] === pd["role"] &&
               p["kind"] === pd["kind"] &&
               p["promptId"] === pd["promptId"],
           );
-          if (!matched) {
+          if (matchIdx === -1) {
             violations.push({
               code: "DECISION_WINDOW_PENDING_MISMATCH",
-              message: `pendingDecision (${String(pd["role"])}:${String(pd["kind"])}:${String(pd["promptId"])}) does not match activeDecisionWindow.`,
+              message: `pendingDecision (${String(pd["role"])}:${String(pd["kind"])}:${String(pd["promptId"])}) does not match an unmatched prompt in activeDecisionWindow.`,
             });
+          } else {
+            consumedWindowIndices.add(matchIdx);
           }
         }
       }

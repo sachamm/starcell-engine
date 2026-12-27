@@ -723,6 +723,7 @@ test("FS2-Tests: Sabotage option-then-target across bank/bonus/cleanup, Hegemony
         assert.equal(s3.state.board!.units[hegUnitId]!.status, "eliminated");
       } else {
         assert.equal(s2.step.kind, "complete");
+        assert.equal(s2.state.board!.units[hegUnitId]!.status, "eliminated");
       }
     }
   }
@@ -763,6 +764,7 @@ test("FS2-Tests: Sabotage option-then-target across bank/bonus/cleanup, Hegemony
         assert.equal(s3.state.board!.units[hegUnitId]!.status, "eliminated");
       } else {
         assert.equal(s2.step.kind, "complete");
+        assert.equal(s2.state.board!.units[hegUnitId]!.status, "eliminated");
       }
     }
   }
@@ -803,6 +805,7 @@ test("FS2-Tests: Sabotage option-then-target across bank/bonus/cleanup, Hegemony
         assert.equal(s3.state.board!.units[hegUnitId]!.status, "eliminated");
       } else {
         assert.equal(s2.step.kind, "continue");
+        assert.equal(s2.state.board!.units[hegUnitId]!.status, "eliminated");
       }
     }
   }

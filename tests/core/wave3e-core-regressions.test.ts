@@ -772,6 +772,7 @@ test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only r
       payload: {
         unitId: "u_heg_vis",
         templateId: "heg_patrol",
+        label: "Concealed reinforcement: heg_patrol",
         actorSummary: "u_heg_vis_extra spotted heg_patrol",
         nestedConcealed: { unitId: "u_heg_1", label: "Concealed heg_patrol" },
       },
@@ -782,8 +783,33 @@ test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only r
     unitTemplatesById: templates,
   });
   assert.equal(nestedProj[0]?.data["templateId"], "heg_patrol");
+  assert.equal(String(nestedProj[0]?.data["label"] ?? "").includes("heg_patrol"), false);
   assert.equal(nestedProj[0]?.summary.includes("heg_patrol"), false);
   assert.equal(JSON.stringify(nestedProj[0]?.data["nestedConcealed"]).includes("heg_patrol"), false);
+
+  // Pre-review P2: duplicate pendingDecision cannot satisfy a 2-prompt simultaneous barrier window
+  const dupBarrierState = makeState({
+    activeDecisionWindow: {
+      mode: "simultaneous",
+      barrierId: "bar_dup",
+      prompts: [
+        { promptId: "p_ins", role: "insurgent", kind: "loss.allocate", context: {} },
+        { promptId: "p_heg", role: "hegemony", kind: "loss.allocate", context: {} },
+      ],
+    },
+    pendingDecisions: [
+      { promptId: "p_ins", role: "insurgent", kind: "loss.allocate" },
+      { promptId: "p_ins", role: "insurgent", kind: "loss.allocate" },
+    ],
+  });
+  const dupBarrierRes = checkStateInvariants(dupBarrierState);
+  assert.equal(dupBarrierRes.ok, false);
+  if (!dupBarrierRes.ok) {
+    assert.equal(
+      dupBarrierRes.violations.some((v) => v.code === "DECISION_WINDOW_PENDING_MISMATCH"),
+      true,
+    );
+  }
 
   // FS1-P2-1: null/non-object pendingDecisions and empty pendingDecisions with active window return violations (never throw)
   const nullPdState = makeState({
