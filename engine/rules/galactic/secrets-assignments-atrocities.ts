@@ -883,6 +883,7 @@ function extractEventSelectionMaps(
     action.chosenOptionIdByEventId === undefined &&
     action.chosenUnitIdsByEventId === undefined &&
     action.chosenOperativeIdsByEventId === undefined &&
+    action.chosenPossessionIdsByEventId === undefined &&
     action.chosenStatByEventId === undefined
   ) {
     return undefined;
@@ -896,6 +897,9 @@ function extractEventSelectionMaps(
       : {}),
     ...(action.chosenOperativeIdsByEventId !== undefined
       ? { chosenOperativeIdsByEventId: action.chosenOperativeIdsByEventId }
+      : {}),
+    ...(action.chosenPossessionIdsByEventId !== undefined
+      ? { chosenPossessionIdsByEventId: action.chosenPossessionIdsByEventId }
       : {}),
     ...(action.chosenStatByEventId !== undefined
       ? { chosenStatByEventId: action.chosenStatByEventId }
@@ -1369,6 +1373,18 @@ export function validateDeclareAtrocity(
   state: GalacticState,
   action: DeclareAtrocityAction,
 ): GalacticValidationResult {
+  const isPlayerTurn =
+    state.stage === "pt1_insurgent" ||
+    state.stage === "pt2_hegemony" ||
+    state.stage === "pt3_insurgent" ||
+    state.stage === "pt4_hegemony";
+  const isMissionWindow = state.subPhase === "missions" || state.subPhase === "mission";
+  if (!isPlayerTurn || !isMissionWindow) {
+    return {
+      valid: false,
+      reason: "Atrocities may only be declared during an active Player Turn mission phase.",
+    };
+  }
   if (!state.atrocityOpportunity.active) {
     return { valid: false, reason: "No active event-triggered Atrocity opportunity is open." };
   }

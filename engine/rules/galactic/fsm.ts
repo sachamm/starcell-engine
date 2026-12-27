@@ -569,6 +569,13 @@ function clearPlayerTurnTransientFlags(
       ...state,
       environs: updatedEnvirons,
       operatives: updatedOperatives,
+      atrocityOpportunity: {
+        active: false,
+        triggerRole: null,
+        planetId: null,
+        environId: null,
+        usedThisOpportunity: false,
+      },
       pendingResourceTheft: null,
       pendingQuestioningResolution: null,
       pendingOrbitalStrike: null,
@@ -658,6 +665,7 @@ export function runHegemonyCheckpoint(
     readonly chosenOptionIdByEventId?: GalacticEventSelectionMaps["chosenOptionIdByEventId"];
     readonly chosenUnitIdsByEventId?: GalacticEventSelectionMaps["chosenUnitIdsByEventId"];
     readonly chosenOperativeIdsByEventId?: GalacticEventSelectionMaps["chosenOperativeIdsByEventId"];
+    readonly chosenPossessionIdsByEventId?: GalacticEventSelectionMaps["chosenPossessionIdsByEventId"];
     readonly chosenStatByEventId?: GalacticEventSelectionMaps["chosenStatByEventId"];
   },
 ): GalacticStepResult {
@@ -808,6 +816,7 @@ export function runHegemonyCheckpoint(
     options?.chosenOptionIdByEventId !== undefined ||
     options?.chosenUnitIdsByEventId !== undefined ||
     options?.chosenOperativeIdsByEventId !== undefined ||
+    options?.chosenPossessionIdsByEventId !== undefined ||
     options?.chosenStatByEventId !== undefined
       ? {
           ...(options.chosenOptionIdByEventId !== undefined
@@ -818,6 +827,9 @@ export function runHegemonyCheckpoint(
             : {}),
           ...(options.chosenOperativeIdsByEventId !== undefined
             ? { chosenOperativeIdsByEventId: options.chosenOperativeIdsByEventId }
+            : {}),
+          ...(options.chosenPossessionIdsByEventId !== undefined
+            ? { chosenPossessionIdsByEventId: options.chosenPossessionIdsByEventId }
             : {}),
           ...(options.chosenStatByEventId !== undefined
             ? { chosenStatByEventId: options.chosenStatByEventId }
@@ -1089,9 +1101,22 @@ export function advanceGalacticSubPhase(
   options?: GalacticEventChoiceOptions,
 ): GalacticStepResult {
   const phaseChanged = nextSubPhase !== state.subPhase;
+  const leavingMissionWindow =
+    phaseChanged && nextSubPhase !== "missions" && nextSubPhase !== "mission";
   const transitioned: GalacticState = {
     ...state,
     subPhase: nextSubPhase,
+    ...(leavingMissionWindow && state.atrocityOpportunity.active
+      ? {
+          atrocityOpportunity: {
+            active: false,
+            triggerRole: null,
+            planetId: null,
+            environId: null,
+            usedThisOpportunity: false,
+          },
+        }
+      : {}),
   };
   let nextState = phaseChanged
     ? clearPhaseDisabledOperatives(transitioned)

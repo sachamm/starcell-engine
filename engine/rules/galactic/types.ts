@@ -522,6 +522,7 @@ export interface RevealAssignmentAction {
   readonly chosenOperativeIdsByEventId?: Readonly<
     Record<EntityId, readonly OperativeId[] | readonly (readonly OperativeId[])[]>
   >;
+  readonly chosenPossessionIdsByEventId?: Readonly<Record<EntityId, readonly EntityId[]>>;
   readonly chosenStatByEventId?: Readonly<Record<EntityId, StatKey>>;
 }
 

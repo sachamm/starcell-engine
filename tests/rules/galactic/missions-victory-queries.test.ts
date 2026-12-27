@@ -936,6 +936,7 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     });
     destroyState = {
       ...destroyState,
+      subPhase: "missions",
       atrocityOpportunity: {
         active: true,
         triggerRole: "insurgent",

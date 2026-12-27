@@ -21,6 +21,7 @@ import {
   INSURGENT_DEFAULT_RESOURCE_CAP,
   resolveLevel2PdbUpkeepCost,
 } from "../queries/galactic-queries.js";
+import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/planet-control.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import {
   eliminateGalacticUnitWithReveal,
@@ -945,10 +946,29 @@ export function validateAdjustPdbPosture(
       return { valid: false, reason: `Planet "${adj.planetId}" is invalid or destroyed.` };
     }
 
-    // Enforce acting role authority over the target planet (with Insurgent HQ exception).
+    // Enforce acting role authority over the target planet (with Insurgent HQ and Note 2 odd-turn repair exceptions).
     const isInsurgentHqPlanet =
       action.role === "insurgent" && state.hq.locationPlanetId === adj.planetId;
-    if (planet.actualController !== action.role && !isInsurgentHqPlanet) {
+    let isNote2RepairEligible = false;
+    if (action.role === "insurgent" && adj.action === "restore_down" && state.turn % 2 === 1) {
+      let hasHegemonyMil = false;
+      let hasInsurgentMil = false;
+      for (const unit of Object.values(state.units)) {
+        if (unit.status !== "on_map" || unit.planetId !== adj.planetId) {
+          continue;
+        }
+        if (unit.role === "hegemony") hasHegemonyMil = true;
+        if (unit.role === "insurgent") hasInsurgentMil = true;
+      }
+      const presence = classifyMilitaryPresence(hasHegemonyMil, hasInsurgentMil);
+      isNote2RepairEligible = lookupPlanetControlCell(
+        planet.controlState,
+        planet.pdbStatus,
+        presence,
+        state.ruleset,
+      ).note2InsurgentOddRepair;
+    }
+    if (planet.actualController !== action.role && !isInsurgentHqPlanet && !isNote2RepairEligible) {
       return {
         valid: false,
         reason: `${action.role} does not control planet "${adj.planetId}" and cannot adjust its PDB posture.`,

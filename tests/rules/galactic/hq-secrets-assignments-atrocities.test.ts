@@ -361,6 +361,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     });
     state = {
       ...state,
+      subPhase: "missions",
       atrocityOpportunity: {
         active: true,
         triggerRole: "insurgent",
@@ -1371,6 +1372,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       };
       return {
         ...s,
+        subPhase: "missions",
         atrocityOpportunity: {
           active: true,
           triggerRole: "hegemony" as const,
@@ -1666,6 +1668,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     const atrocityPendingState = {
       ...base,
       stage: "pt2_hegemony" as const,
+      subPhase: "missions",
       atrocityOpportunity: {
         active: true,
         triggerRole: "hegemony" as const,
@@ -3134,6 +3137,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       ...base,
       stage: "pt2_hegemony" as const,
       activeRole: "hegemony" as const,
+      subPhase: "missions",
       atrocityOpportunity: {
         active: true,
         triggerRole: "hegemony" as const,
@@ -3988,6 +3992,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       ...boosted,
       stage: "pt2_hegemony" as const,
       activeRole: "hegemony" as const,
+      subPhase: "missions",
       operatives: {
         ...boosted.operatives,
         op_ins_1: { ...boosted.operatives["op_ins_1"]!, wounds: 3 },
@@ -5543,5 +5548,68 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(unsupportedState.planetarySecrets["p_18"]?.revealed, false);
     assert.equal(unsupportedState.planetarySecrets["p_18"]?.consumed, false);
     assert.equal(unsupportedState.galacticEvents.activeEventModifiers?.length ?? 0, 0);
+  });
+
+  it("restricts atrocity declarations to active Player Turn mission windows and clears stale opportunities on transitions", () => {
+    const base = {
+      ...createGalacticTestState({ turn: 4, stage: "pt4_hegemony", setupStage: "complete" }),
+      activeRole: "hegemony" as const,
+      subPhase: "missions",
+      atrocityOpportunity: {
+        active: true,
+        triggerRole: "hegemony" as const,
+        planetId: "p_05",
+        environId: "env_p_05",
+        usedThisOpportunity: false,
+      },
+      units: {
+        u_elite: {
+          id: "u_elite",
+          templateId: "heg_elite",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const atrocityAction = {
+      kind: "galactic.declareAtrocity" as const,
+      actorRole: "hegemony" as const,
+      unitId: "u_elite",
+      atrocityKind: "devastate_environ" as const,
+      planetId: "p_05",
+      environId: "env_p_05",
+    };
+
+    // Valid during active Player Turn mission windows ("missions" and "mission")
+    assert.equal(validateGalacticAction(base, atrocityAction).valid, true);
+    assert.equal(validateGalacticAction({ ...base, subPhase: "mission" }, atrocityAction).valid, true);
+
+    // Rejected outside mission sub-phase or outside a Player Turn even if opportunity is active
+    assert.equal(validateGalacticAction({ ...base, subPhase: "movement" }, atrocityAction).valid, false);
+    assert.equal(validateGalacticAction({ ...base, subPhase: "start" }, atrocityAction).valid, false);
+    assert.equal(
+      validateGalacticAction(
+        { ...base, stage: "resource_administration" as const, subPhase: "missions" },
+        atrocityAction,
+      ).valid,
+      false,
+    );
+
+    // Exact Codex repro (5067598271): carrying an unused opportunity across checkpoint & event stage clears it
+    const afterCheckpoint = runHegemonyCheckpoint(base).state;
+    assert.equal(afterCheckpoint.atrocityOpportunity.active, false);
+    const nextAdmin = resolveGalacticEventStage(afterCheckpoint).state;
+    assert.equal(nextAdmin.stage, "resource_administration");
+    assert.equal(nextAdmin.atrocityOpportunity.active, false);
+    assert.equal(validateGalacticAction(nextAdmin, atrocityAction).valid, false);
+
+    // Advancing out of "missions" to another sub-phase clears an unused opportunity
+    const afterLeavingMissions = advanceGalacticSubPhase(base, "combat").state;
+    assert.equal(afterLeavingMissions.atrocityOpportunity.active, false);
+    assert.equal(validateGalacticAction(afterLeavingMissions, atrocityAction).valid, false);
   });
 });

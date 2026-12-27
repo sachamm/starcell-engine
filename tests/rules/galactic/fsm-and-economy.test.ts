@@ -2223,4 +2223,215 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(afterCustomUpgrade.planets["p_06"]?.pdbLevel, 2);
     assert.equal(afterCustomUpgrade.planets["p_06"]?.pdbUpkeepCost, 3);
   });
+
+  it("forwards chosenPossessionIdsByEventId through Galactic Event FSM entry points", () => {
+    const loseOneEvent = (id: string, targetPhase: string, duration: "immediate" | "until_game_turn_end") => ({
+      id,
+      name: "Asset Seizure",
+      targetPhase,
+      visibility: "public" as const,
+      duration,
+      effects: [
+        {
+          kind: "lose_possession" as const,
+          target: "mission_group" as const,
+          count: 1,
+          chooser: "phasing" as const,
+          disposal: "return_to_deck" as const,
+        },
+      ],
+    });
+    const base = createGalacticTestState({
+      turn: 2,
+      stage: "galactic_event",
+      setupStage: "complete",
+    });
+    const withPossessions = {
+      ...base,
+      activeRole: "hegemony" as const,
+      possessions: {
+        pos_01: { id: "pos_01", zone: "owned" as const, ownerOperativeId: "op_heg_1" },
+        pos_02: { id: "pos_02", zone: "owned" as const, ownerOperativeId: "op_heg_1" },
+        pos_03: { id: "pos_03", zone: "deck" as const, ownerOperativeId: null },
+      },
+      galacticEvents: {
+        ...base.galacticEvents,
+        catalog: {
+          ...base.galacticEvents.catalog,
+          ge_lose_imm: loseOneEvent("ge_lose_imm", "galactic_event", "immediate"),
+          ge_lose_pt1: loseOneEvent("ge_lose_pt1", "pt1_insurgent", "until_game_turn_end"),
+          ge_lose_chk: loseOneEvent("ge_lose_chk", "mid_turn_checkpoint", "until_game_turn_end"),
+        },
+        drawPile: ["ge_lose_imm"],
+      },
+    };
+
+    // Exact Codex repro (5067598268): missing possession selection throws; supplying it resolves cleanly
+    assert.throws(() => resolveGalacticEventStage(withPossessions));
+    const afterEvent = resolveGalacticEventStage(withPossessions, {
+      chosenPossessionIdsByEventId: { ge_lose_imm: ["pos_02"] },
+    }).state;
+    assert.equal(afterEvent.possessions!["pos_02"]?.zone, "deck");
+    assert.equal(afterEvent.possessions!["pos_01"]?.zone, "owned");
+
+    // revealAssignment validates & forwards chosenPossessionIdsByEventId for active PT1 events
+    const assignState = {
+      ...withPossessions,
+      stage: "strategic_assignment" as const,
+      activeRole: "hegemony" as const,
+      possessions: {
+        pos_01: { id: "pos_01", zone: "owned" as const, ownerOperativeId: "op_ins_1" },
+        pos_02: { id: "pos_02", zone: "owned" as const, ownerOperativeId: "op_ins_1" },
+      },
+      galacticEvents: {
+        ...withPossessions.galacticEvents,
+        drawPile: [],
+        activeEvents: [
+          {
+            eventId: "ge_lose_pt1",
+            name: "Asset Seizure",
+            duration: "until_game_turn_end" as const,
+            drawnOnTurn: 2,
+            targetPhase: "pt1_insurgent",
+          },
+        ],
+      },
+    };
+    assert.equal(
+      validateGalacticAction(assignState, { kind: "galactic.revealAssignment" }).valid,
+      false,
+    );
+    const afterReveal = applyGalacticAction(assignState, {
+      kind: "galactic.revealAssignment",
+      chosenPossessionIdsByEventId: { ge_lose_pt1: ["pos_01"] },
+    }).state;
+    assert.equal(afterReveal.possessions!["pos_01"]?.zone, "deck");
+    assert.equal(afterReveal.possessions!["pos_02"]?.zone, "owned");
+
+    // runHegemonyCheckpoint forwards chosenPossessionIdsByEventId
+    const chkState = {
+      ...withPossessions,
+      stage: "pt2_hegemony" as const,
+      activeRole: "hegemony" as const,
+      galacticEvents: {
+        ...withPossessions.galacticEvents,
+        drawPile: [],
+        activeEvents: [
+          {
+            eventId: "ge_lose_chk",
+            name: "Asset Seizure",
+            duration: "until_game_turn_end" as const,
+            drawnOnTurn: 2,
+            targetPhase: "mid_turn_checkpoint",
+          },
+        ],
+      },
+    };
+    assert.throws(() => runHegemonyCheckpoint(chkState));
+    const afterChk = runHegemonyCheckpoint(chkState, {
+      chosenPossessionIdsByEventId: { ge_lose_chk: ["pos_02"] },
+    }).state;
+    assert.equal(afterChk.possessions!["pos_02"]?.zone, "deck");
+    assert.equal(afterChk.possessions!["pos_01"]?.zone, "owned");
+  });
+
+  it("allows Note 2 odd-turn PDB restore_down on rebellious planets without Hegemony military", () => {
+    const base = {
+      ...createGalacticTestState({
+        turn: 3,
+        stage: "resource_administration",
+        setupStage: "complete",
+      }),
+      activeRole: "insurgent" as const,
+      upkeepCompletedThisTurn: true,
+      resourceAdminSubStage: "pdb_posture" as const,
+      pdbPostureCompletedByRole: { hegemony: true, insurgent: false },
+    };
+    const rebState = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_18: {
+          ...base.planets["p_18"]!,
+          controlState: "rebellion" as const,
+          pdbStatus: "down" as const,
+          actualController: "neither" as const,
+        },
+      },
+    };
+
+    // Exact Codex repro (5067598276): odd turn + rebellion + down + zero Hegemony military allows restore_down
+    assert.equal(
+      validateGalacticAction(rebState, {
+        kind: "galactic.adjustPdbPosture",
+        role: "insurgent",
+        adjustments: [{ planetId: "p_18", action: "restore_down" }],
+      }).valid,
+      true,
+    );
+    const restored = applyGalacticAction(rebState, {
+      kind: "galactic.adjustPdbPosture",
+      role: "insurgent",
+      adjustments: [{ planetId: "p_18", action: "restore_down" }],
+    }).state;
+    assert.equal(restored.planets["p_18"]?.pdbStatus, "up");
+    const afterCheckpoint = runHegemonyCheckpoint({ ...restored, stage: "pt2_hegemony" }).state;
+    assert.equal(afterCheckpoint.planets["p_18"]?.controlState, "insurgent_controlled");
+
+    // Rejected on even turn
+    assert.equal(
+      validateGalacticAction(
+        { ...rebState, turn: 2 },
+        {
+          kind: "galactic.adjustPdbPosture",
+          role: "insurgent",
+          adjustments: [{ planetId: "p_18", action: "restore_down" }],
+        },
+      ).valid,
+      false,
+    );
+
+    // Rejected when Hegemony military is present on p_18
+    const occupiedState = {
+      ...rebState,
+      units: {
+        u_heg_occ: {
+          id: "u_heg_occ",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(occupiedState, {
+        kind: "galactic.adjustPdbPosture",
+        role: "insurgent",
+        adjustments: [{ planetId: "p_18", action: "restore_down" }],
+      }).valid,
+      false,
+    );
+
+    // Rejected for upgrade_level or set_down on the rebellious planet (Note 2 applies strictly to restore_down)
+    assert.equal(
+      validateGalacticAction(rebState, {
+        kind: "galactic.adjustPdbPosture",
+        role: "insurgent",
+        adjustments: [{ planetId: "p_18", action: "upgrade_level" }],
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(rebState, {
+        kind: "galactic.adjustPdbPosture",
+        role: "insurgent",
+        adjustments: [{ planetId: "p_18", action: "set_down" }],
+      }).valid,
+      false,
+    );
+  });
 });

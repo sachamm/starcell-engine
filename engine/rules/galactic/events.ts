@@ -71,6 +71,7 @@ export interface GalacticEventSelectionMaps {
   readonly chosenOperativeIdsByEventId?: Readonly<
     Record<EntityId, readonly OperativeId[] | readonly (readonly OperativeId[])[]>
   >;
+  readonly chosenPossessionIdsByEventId?: Readonly<Record<EntityId, readonly EntityId[]>>;
   readonly chosenStatByEventId?: Readonly<Record<EntityId, StatKey>>;
 }
 
@@ -1492,11 +1493,14 @@ export function buildEventChoiceScope(
   const hasOps =
     options.chosenOperativeIdsByEventId !== undefined &&
     Object.hasOwn(options.chosenOperativeIdsByEventId, eventId);
+  const hasPossessions =
+    options.chosenPossessionIdsByEventId !== undefined &&
+    Object.hasOwn(options.chosenPossessionIdsByEventId, eventId);
   const hasStat =
     options.chosenStatByEventId !== undefined &&
     Object.hasOwn(options.chosenStatByEventId, eventId);
 
-  if (!hasOption && !hasUnits && !hasOps && !hasStat) {
+  if (!hasOption && !hasUnits && !hasOps && !hasPossessions && !hasStat) {
     return undefined;
   }
 
@@ -1532,6 +1536,9 @@ export function buildEventChoiceScope(
     ...optionFields,
     ...unitFields,
     ...operativeFields,
+    ...(hasPossessions
+      ? { chosenPossessionIds: options.chosenPossessionIdsByEventId![eventId]! }
+      : {}),
     ...(hasStat ? { chosenStat: options.chosenStatByEventId![eventId]! } : {}),
   };
 }
