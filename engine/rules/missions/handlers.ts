@@ -1281,7 +1281,22 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
 
   for (const group of envGroups) {
     const missionDef = findMissionDef(services.context.campaign, group.missionCode, group.role);
-    if (missionDef === undefined || env === undefined) continue;
+    if (missionDef === undefined || env === undefined) {
+      const curGroup = requireBoard(nextState).missionGroups[group.id];
+      if (curGroup !== undefined) {
+        nextState = {
+          ...nextState,
+          board: {
+            ...requireBoard(nextState),
+            missionGroups: {
+              ...requireBoard(nextState).missionGroups,
+              [group.id]: { ...curGroup, completed: true },
+            },
+          },
+        };
+      }
+      continue;
+    }
 
     if (group.accumulatedLetters >= missionDef.minLetters) {
       const capped = Math.min(missionDef.maxLetters, group.accumulatedLetters);
@@ -1291,7 +1306,7 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
           ...requireBoard(nextState),
           missionGroups: {
             ...requireBoard(nextState).missionGroups,
-            [group.id]: { ...group, banked: true, completed: true },
+            [group.id]: { ...requireBoard(nextState).missionGroups[group.id]!, banked: true, completed: true },
           },
         },
       };
@@ -1307,29 +1322,35 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
       });
       nextState = exec.state;
-    } else if (missionDef.onFailureEffects !== undefined && missionDef.onFailureEffects.length > 0) {
-      // Unaborted failure roll (e.g. Assassination 0-A failure table)
-      const exec = executeEffects(missionDef.onFailureEffects, nextState, {
-        ruleContext: services.context,
-        actorRole: group.role,
-        actorKind: group.isCamp ? "camp" : "operative_group",
-        environId: frame.environId,
-        planetId: env.planetId,
-        groupId: group.id,
-        missionCode: group.missionCode,
-        ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
-      });
-      nextState = exec.state;
-      nextState = {
-        ...nextState,
-        board: {
-          ...requireBoard(nextState),
-          missionGroups: {
-            ...requireBoard(nextState).missionGroups,
-            [group.id]: { ...requireBoard(nextState).missionGroups[group.id]!, completed: true },
+    } else {
+      if (missionDef.onFailureEffects !== undefined && missionDef.onFailureEffects.length > 0) {
+        // Unaborted failure roll (e.g. Assassination 0-A failure table)
+        const exec = executeEffects(missionDef.onFailureEffects, nextState, {
+          ruleContext: services.context,
+          actorRole: group.role,
+          actorKind: group.isCamp ? "camp" : "operative_group",
+          environId: frame.environId,
+          planetId: env.planetId,
+          groupId: group.id,
+          missionCode: group.missionCode,
+          ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+        });
+        nextState = exec.state;
+      }
+      // Mark unresolved group completed in cleanup so the phase driver advances past this environ
+      const curGroup = requireBoard(nextState).missionGroups[group.id];
+      if (curGroup !== undefined) {
+        nextState = {
+          ...nextState,
+          board: {
+            ...requireBoard(nextState),
+            missionGroups: {
+              ...requireBoard(nextState).missionGroups,
+              [group.id]: { ...curGroup, completed: true },
+            },
           },
-        },
-      };
+        };
+      }
     }
   }
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import test from "node:test";
 import {
   ConcealedStackBeliefTracker,
@@ -14,8 +15,10 @@ import {
   StarSystemHeuristicAgent,
 } from "../../engine/ai/index.js";
 import { canonicalStringify } from "../../engine/core/canonical.js";
-import type { GameAction, Role } from "../../engine/core/client.js";
+import type { GameAction, Role, SeatClient } from "../../engine/core/client.js";
+import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import type { ActionBuilder, LegalActionSet } from "../../engine/rules/legal/types.js";
+import { createStarSystemSession } from "../../engine/rules/star-system.js";
 import { computeSideBenchmarkSummary, runAiBenchmark, type PairingStats } from "../../scripts/benchmark-ai.js";
 import { createSyntheticPublicCatalog, DECISION_FIXTURES } from "../fixtures/observed/index.js";
 import {
@@ -368,4 +371,127 @@ test("ConcealedStackBeliefTracker clears estimates when stacks disappear and rej
 
   const hegTracker = new ConcealedStackBeliefTracker("hegemony");
   assert.throws(() => hegTracker.restore(tracker.snapshot()), RangeError);
+});
+
+test("Regression: benchmark seed bench:1:pair:181:scn_flashpoint completes cleanly without mission loop", async () => {
+  const loaded = loadCampaignPackFromDir(path.resolve(process.cwd(), "examples/minimal-sandbox"));
+  assert.equal(loaded.ok, true);
+  if (!loaded.ok) return;
+
+  const gameSeed = "bench:1:pair:181:scn_flashpoint";
+  const session = createStarSystemSession(loaded.value, "scn_flashpoint", gameSeed);
+  const clients: Record<Role, SeatClient<Role>> = {
+    insurgent: session.insurgentClient as SeatClient<Role>,
+    hegemony: session.hegemonyClient as SeatClient<Role>,
+  };
+  const agents = {
+    insurgent: new RandomLegalAgent({
+      role: "insurgent",
+      policy: "uniform",
+      seed: `${gameSeed}:ins`,
+      freezeInputs: false,
+    }),
+    hegemony: new StarSystemHeuristicAgent({
+      role: "hegemony",
+      seed: `${gameSeed}:heg`,
+      freezeInputs: false,
+    }),
+  };
+
+  let decisions = 0;
+  while (decisions < 1200) {
+    const snap = session.host.getStateSnapshot();
+    if (snap.board?.outcome !== null && snap.board?.outcome !== undefined) {
+      assert.ok(snap.board.outcome.winner === "insurgent" || snap.board.outcome.winner === "hegemony");
+      return;
+    }
+    const win = snap.activeDecisionWindow;
+    assert.ok(win !== null && win !== undefined, "Session stalled without DecisionWindow");
+    const activeRoles: Role[] =
+      win.mode === "single" ? [win.prompt.role] : win.prompts.map((p) => p.role);
+    for (const role of activeRoles) {
+      const rv = await clients[role].getView();
+      const prompt = rv.observed.visiblePrompts?.[0];
+      if (prompt === undefined) continue;
+      const legal = session.kernel.intents.legalFor(rv.observed, prompt, rv.catalog);
+      const action = agents[role].selectDecision({
+        observed: rv.observed,
+        prompt,
+        legal,
+        catalog: rv.catalog,
+        queries: session.queries,
+      });
+      const res = await clients[role].submit({
+        expectedView: rv.view,
+        promptId: prompt.promptId,
+        action,
+      });
+      assert.equal(res.ok, true, res.ok ? "" : `${res.code}: ${res.message}`);
+      decisions += 1;
+    }
+  }
+
+  assert.fail("Expected bench:1:pair:181:scn_flashpoint to finish within 1200 decisions");
+});
+
+test("Regression: benchmark seed bench:1:pair:136:scn_spark completes cleanly after Detection E", async () => {
+  const loaded = loadCampaignPackFromDir(path.resolve(process.cwd(), "examples/minimal-sandbox"));
+  assert.equal(loaded.ok, true);
+  if (!loaded.ok) return;
+
+  const gameSeed = "bench:1:pair:136:scn_spark";
+  const session = createStarSystemSession(loaded.value, "scn_spark", gameSeed);
+  const clients: Record<Role, SeatClient<Role>> = {
+    insurgent: session.insurgentClient as SeatClient<Role>,
+    hegemony: session.hegemonyClient as SeatClient<Role>,
+  };
+  const agents = {
+    insurgent: new RandomLegalAgent({
+      role: "insurgent",
+      policy: "uniform",
+      seed: `${gameSeed}:ins`,
+      freezeInputs: false,
+    }),
+    hegemony: new RandomLegalAgent({
+      role: "hegemony",
+      policy: "uniform",
+      seed: `${gameSeed}:heg`,
+      freezeInputs: false,
+    }),
+  };
+
+  let decisions = 0;
+  while (decisions < 1200) {
+    const snap = session.host.getStateSnapshot();
+    if (snap.board?.outcome !== null && snap.board?.outcome !== undefined) {
+      assert.ok(snap.board.outcome.winner === "insurgent" || snap.board.outcome.winner === "hegemony");
+      return;
+    }
+    const win = snap.activeDecisionWindow;
+    assert.ok(win !== null && win !== undefined, "Session stalled without DecisionWindow");
+    const activeRoles: Role[] =
+      win.mode === "single" ? [win.prompt.role] : win.prompts.map((p) => p.role);
+    for (const role of activeRoles) {
+      const rv = await clients[role].getView();
+      const prompt = rv.observed.visiblePrompts?.[0];
+      if (prompt === undefined) continue;
+      const legal = session.kernel.intents.legalFor(rv.observed, prompt, rv.catalog);
+      const action = agents[role].selectDecision({
+        observed: rv.observed,
+        prompt,
+        legal,
+        catalog: rv.catalog,
+        queries: session.queries,
+      });
+      const res = await clients[role].submit({
+        expectedView: rv.view,
+        promptId: prompt.promptId,
+        action,
+      });
+      assert.equal(res.ok, true, res.ok ? "" : `${res.code}: ${res.message}`);
+      decisions += 1;
+    }
+  }
+
+  assert.fail("Expected bench:1:pair:136:scn_spark to finish within 1200 decisions");
 });

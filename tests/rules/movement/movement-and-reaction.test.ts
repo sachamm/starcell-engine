@@ -357,3 +357,60 @@ test("RUL-05 escort destruction in transit + Reaction segment (reactionAllowed:f
   assert.equal(rMove.state.board!.operatives["op_heg_cmd"]!.environId, "env_01_urban");
   assert.equal(rMove.state.board!.operatives["op_heg_cmd"]!.detected, false);
 });
+
+test("Detection outcome E completes MovementFrame cleanly even after ownerOperativeId is cleared", () => {
+  const { state, services } = createWs3aTestHarness("scn_test_early", 136);
+  const board = state.board!;
+  const destroyedState = {
+    ...state,
+    board: {
+      ...board,
+      transports: {
+        ...board.transports,
+        tr_ins_sloop: {
+          ...board.transports["tr_ins_sloop"]!,
+          zone: "removed" as const,
+          environId: null,
+          ownerOperativeId: null,
+          damaged: false,
+        },
+      },
+      operatives: {
+        ...board.operatives,
+        op_ins_pilot: {
+          ...board.operatives["op_ins_pilot"]!,
+          lane: "eliminated" as const,
+          environId: null,
+          transportId: null,
+        },
+      },
+    },
+  };
+
+  const moveFrame: MovementFrame = {
+    kind: "movement",
+    frameId: "mv_det_e",
+    role: "insurgent",
+    originEnvironId: "env_01_urban",
+    destinationEnvironId: "env_02_urban",
+    cohortIds: ["op_ins_pilot"],
+    passengerIds: ["op_ins_pilot"],
+    escortUnitIds: [],
+    transportId: "tr_ins_sloop",
+    mode: "transport",
+    stage: "arrival_check",
+    consumedMovementEntityIds: [],
+  };
+
+  const res = movementFrameHandler(destroyedState, moveFrame, services, {
+    kind: "child_complete",
+    result: {
+      frameId: "det_dep",
+      kind: "detection",
+      status: "completed",
+      payload: { outcome: "E", accumulatedDamage: 0, survivorIds: [] },
+    },
+  });
+  assert.equal(res.step.kind, "complete");
+  assert.equal(res.step.result.payload["destroyed"], true);
+});

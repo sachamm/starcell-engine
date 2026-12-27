@@ -95,6 +95,28 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
 
   // --- TRANSPORT MOVEMENT ---
   if (frame.mode === "transport") {
+    // Handle Detection "E" (or zero survivors) before validating ownerOperativeId,
+    // since Detection "E" removes the transport and clears ownerOperativeId = null.
+    if (input.kind === "child_complete") {
+      const outcome = input.result.payload["outcome"] as "U" | "D" | "Dd" | "E" | undefined;
+      const survivorIds =
+        (input.result.payload["survivorIds"] as readonly OperativeId[] | undefined) ?? [];
+      if (outcome === "E" || survivorIds.length === 0) {
+        return {
+          state,
+          step: {
+            kind: "complete",
+            result: {
+              frameId: frame.frameId,
+              kind: "movement",
+              status: "completed",
+              payload: { mode: "transport", destroyed: true },
+            },
+          },
+        };
+      }
+    }
+
     if (frame.transportId === null) {
       return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
     }

@@ -209,3 +209,43 @@ test("Public-predicate item.respond opens on tagged abort_diplomacy event and ho
     true,
   );
 });
+
+test("MissionCleanupFrame marks failed mission groups without onFailureEffects as completed so phase driver advances", () => {
+  const ctx = createTestRuleContext();
+  const services = createTestServices(ctx);
+  const state = createTestGameState({
+    missionGroups: {
+      grp_failed_r: {
+        id: "grp_failed_r",
+        role: "insurgent",
+        environId: "env_urban",
+        missionCode: "R",
+        memberIds: ["op_ins_1"],
+        isCamp: false,
+        targetOperativeId: null,
+        declaredPossessionIds: [],
+        accumulatedLetters: 0,
+        banked: false,
+        aborted: false,
+        searchedThisPhase: false,
+        completed: false,
+      },
+    },
+  });
+
+  const cleanupFrame: MissionCleanupFrame = {
+    kind: "mission_cleanup",
+    frameId: "clean_failed",
+    environId: "env_urban",
+    deferredCompletionGroupIds: ["grp_failed_r"],
+    outstandingFailureRollGroupIds: [],
+    cardsRestored: false,
+    finalReshuffleDone: false,
+  };
+
+  const cleaned = handleMissionCleanupFrame(state, cleanupFrame, services, { kind: "enter" });
+  assert.equal(cleaned.step.kind, "complete");
+  const grp = cleaned.state.board!.missionGroups["grp_failed_r"]!;
+  assert.equal(grp.completed, true);
+  assert.equal(grp.banked, false);
+});
