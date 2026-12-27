@@ -10,6 +10,7 @@ import {
   isPrisonerHealingBlocked,
   resolveGalacticIntelligenceCompletion,
   resolveOrbitalStrikeWithRoll,
+  resolveResourceTheftMissionCompletion,
   runHegemonyCheckpoint,
   skipUnavailableTaxation,
   validateGalacticAction,
@@ -173,7 +174,31 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(noRewardRes.state.pendingIntelRewardRole, null);
     assert.equal(noRewardRes.detail?.["rewardAvailable"], false);
 
-    // 3. Resource Theft derives authoritative yield from planet taxValue and respects 199 cap
+    // 3. Resource Theft requires a pending successful mission resolution, consumes it,
+    // derives authoritative yield from planet taxValue, and respects 199 cap
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.resourceTheft",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+        deductFromHegemony: true,
+      }).valid,
+      false,
+    );
+    state = resolveResourceTheftMissionCompletion(state, {
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_01",
+    }).state;
+    // Mismatched target planet is rejected while pending resolution targets p_01
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.resourceTheft",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_02",
+        deductFromHegemony: true,
+      }).valid,
+      false,
+    );
     state = applyGalacticAction(state, {
       kind: "galactic.resourceTheft",
       operativeId: "op_ins_1",
@@ -181,6 +206,17 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       deductFromHegemony: true,
     }).state;
     assert.equal(state.resources.insurgent, 199);
+    assert.equal(state.pendingResourceTheft, null);
+    // Repeated submission without a new pending resolution is rejected
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.resourceTheft",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+        deductFromHegemony: true,
+      }).valid,
+      false,
+    );
 
     // 4. Orbital Strike: partial suppression (expires at PT4) vs zero-success counterfire/exposure
     // p_06 has pdbLevel 1 up -> authoritative difficulty = 7; op_ins_1 navigation = 3
@@ -248,6 +284,12 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     );
 
     // Inherited Object.prototype planetId ("constructor") is rejected without corrupting resources
+    assert.throws(() =>
+      resolveResourceTheftMissionCompletion(state, {
+        operativeId: "op_ins_1",
+        targetPlanetId: "constructor",
+      }),
+    );
     assert.equal(
       validateGalacticAction(state, {
         kind: "galactic.resourceTheft",

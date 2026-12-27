@@ -17,7 +17,11 @@ import type { EntityId, EnvironId, PlanetId, UnitId, UnitTemplateId } from "../.
 import type { PresentationBeat } from "../../core/presentation.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { getScheduledTaxSlotForTurn, isProvincialCapitalLost } from "./economy.js";
-import { applyActiveGalacticEventsForPhase, executeGalacticEventEffects } from "./events.js";
+import {
+  applyActiveGalacticEventsForPhase,
+  clearPhaseDisabledOperatives,
+  executeGalacticEventEffects,
+} from "./events.js";
 import { isPlanetHqEligible } from "./hq-fixed.js";
 import type {
   ActiveGalacticEventRecord,
@@ -334,7 +338,10 @@ export function finishResourceAdministrationStage(state: GalacticState): Galacti
     summary: `Turn ${state.turn}: Entered Strategic Assignment Stage.`,
     detail: { from: "resource_administration", to: "strategic_assignment" },
   });
-  const phaseEvents = applyActiveGalacticEventsForPhase(withBeat, "strategic_assignment");
+  const phaseEvents = applyActiveGalacticEventsForPhase(
+    clearPhaseDisabledOperatives(withBeat),
+    "strategic_assignment",
+  );
   return { state: phaseEvents.state, beats: [beat, ...phaseEvents.beats] };
 }
 
@@ -359,7 +366,7 @@ function decrementHqCooldown(state: GalacticState): GalacticState {
 }
 
 /**
- * Clears per-Player-Turn transient disturbance flags on operatives.
+ * Clears per-Player-Turn transient disturbance flags, phase-duration disables, and pending resource thefts.
  */
 function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
   const updatedOperatives: Record<EntityId, GalacticOperativeState> = {};
@@ -367,9 +374,12 @@ function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
     updatedOperatives[id] = {
       ...op,
       disturbedThisTurn: false,
+      ...(op.disabledUntilPhaseEnd === true
+        ? { disabled: false, disabledUntilPhaseEnd: false }
+        : {}),
     };
   }
-  return { ...state, operatives: updatedOperatives };
+  return { ...state, operatives: updatedOperatives, pendingResourceTheft: null };
 }
 
 /**
@@ -509,6 +519,7 @@ export function runHegemonyCheckpoint(
 
   // Sub-step 2: `control_and_cleanup`
   executedSubSteps.push("control_and_cleanup");
+  current = clearPhaseDisabledOperatives(current);
   const checkpointEventRes = applyActiveGalacticEventsForPhase(current, [
     isMidTurn ? "mid_turn_checkpoint" : "end_of_turn_checkpoint",
     "checkpoint",

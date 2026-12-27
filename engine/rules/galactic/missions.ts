@@ -7,7 +7,7 @@
  * 5. `galactic.specialQuest` (Q quest, insurgent, environ_size, progression flags & rewards)
  */
 
-import type { EntityId, OperativeId, Role, UnitId } from "../../core/ids.js";
+import type { EntityId, OperativeId, PlanetId, Role, UnitId } from "../../core/ids.js";
 import { rollDie } from "../../core/rng.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { clampRoleResources } from "./economy.js";
@@ -498,10 +498,62 @@ export function applyChooseIntelReward(
 // 3. Resource Theft (`galactic.resourceTheft`, 199 cap)
 // ============================================================================
 
+/**
+ * Marks a successful Insurgent Resource Theft mission as pending reward resolution.
+ */
+export function resolveResourceTheftMissionCompletion(
+  state: GalacticState,
+  params: { readonly operativeId: OperativeId; readonly targetPlanetId: PlanetId },
+): GalacticStepResult {
+  const opCheck = validateOperativeAvailableForMission(state, params.operativeId, "insurgent");
+  if (!opCheck.valid) {
+    throw new Error(opCheck.reason);
+  }
+  const planet = Object.hasOwn(state.planets, params.targetPlanetId)
+    ? state.planets[params.targetPlanetId]
+    : undefined;
+  if (planet === undefined || planet.politicalState === "destroyed") {
+    throw new Error(`Target planet "${params.targetPlanetId}" is invalid or destroyed.`);
+  }
+  const nextState: GalacticState = {
+    ...state,
+    pendingResourceTheft: Object.freeze({
+      operativeId: params.operativeId,
+      targetPlanetId: params.targetPlanetId,
+    }),
+  };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.resource_theft_pending",
+    actorRole: "insurgent",
+    procedureRoot: "galactic.missions",
+    summary: `Insurgent Resource Theft ready to resolve on "${params.targetPlanetId}".`,
+    detail: {
+      operativeId: params.operativeId,
+      targetPlanetId: params.targetPlanetId,
+    },
+  });
+  return { state: withBeat, beats: [beat] };
+}
+
 export function validateResourceTheft(
   state: GalacticState,
   action: ResourceTheftAction,
 ): GalacticValidationResult {
+  if (state.pendingResourceTheft === null) {
+    return {
+      valid: false,
+      reason: "galactic.resourceTheft requires a pending successful Resource Theft mission resolution.",
+    };
+  }
+  if (
+    state.pendingResourceTheft.operativeId !== action.operativeId ||
+    state.pendingResourceTheft.targetPlanetId !== action.targetPlanetId
+  ) {
+    return {
+      valid: false,
+      reason: `Resource Theft action must match pending resolution (${state.pendingResourceTheft.operativeId} on "${state.pendingResourceTheft.targetPlanetId}").`,
+    };
+  }
   const opCheck = validateOperativeAvailableForMission(state, action.operativeId, "insurgent");
   if (!opCheck.valid) {
     return opCheck;
@@ -543,6 +595,7 @@ export function applyResourceTheft(
 
   const nextState: GalacticState = {
     ...state,
+    pendingResourceTheft: null,
     resources: {
       hegemony: nextHegemony,
       insurgent: nextInsurgent,

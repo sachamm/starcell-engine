@@ -192,6 +192,7 @@ export interface GalacticOperativeState {
   readonly spaceLeadership: number;
   readonly detected: boolean;
   readonly disabled: boolean;
+  readonly disabledUntilPhaseEnd?: boolean;
   readonly guardedByOperativeId: OperativeId | null;
   readonly questioningPrisonerId: OperativeId | null;
   readonly disturbedThisTurn: boolean;
@@ -300,6 +301,11 @@ export interface GalacticQuestProgressState {
   readonly flags: Readonly<Record<string, boolean>>;
 }
 
+export interface PendingResourceTheftState {
+  readonly operativeId: OperativeId;
+  readonly targetPlanetId: PlanetId;
+}
+
 export interface GalacticVictoryOutcome {
   readonly winner: Role;
   readonly reason: string;
@@ -344,6 +350,7 @@ export interface GalacticState {
   readonly intelMissionVpByRole: Readonly<Record<Role, number>>;
   readonly pendingArchiveTrapPlanetId: PlanetId | null;
   readonly pendingIntelRewardRole: Role | null;
+  readonly pendingResourceTheft: PendingResourceTheftState | null;
   readonly victoryConditionAst?: VictoryConditionAstDef;
   readonly populationHomeworldPlanetIds: readonly PlanetId[];
   readonly rng: SeededRngState;

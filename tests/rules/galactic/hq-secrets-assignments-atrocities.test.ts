@@ -388,4 +388,61 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       false,
     );
   });
+
+  it("executes Planetary Secret declarative effects scoped to the discovery planet before consuming one-shot secrets", () => {
+    const base = createGalacticTestState({ stage: "pt1_insurgent", setupStage: "complete" });
+    const loyaltyBefore18 = base.planets["p_18"]!.loyalty;
+    const loyaltyBefore19 = base.planets["p_19"]!.loyalty;
+
+    const state = {
+      ...base,
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_black_file: {
+          id: "sec_black_file",
+          name: "Directorate Black File",
+          secretType: "archive_intel" as const,
+          revealTiming: "insurgent_opposing_search_start" as const,
+          privateToDiscoverer: false,
+          removableByArchive: false,
+          oneShot: true,
+          rebellionResourceExempt: false,
+          effects: [
+            {
+              kind: "shift_loyalty" as const,
+              delta: 1,
+              direction: "toward_insurgent" as const,
+              allowTriggerRebellion: false,
+            },
+          ],
+        },
+      },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_black_file",
+          secretType: "archive_intel" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+
+    const res = applyGalacticAction(state, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+    });
+    assert.equal(res.state.planets["p_18"]?.loyalty, loyaltyBefore18 - 1);
+    assert.equal(res.state.planets["p_19"]?.loyalty, loyaltyBefore19);
+    assert.equal(res.state.planetarySecrets["p_18"]?.revealed, true);
+    assert.equal(res.state.planetarySecrets["p_18"]?.consumed, true);
+    assert.deepEqual(res.beats[0]?.detail["appliedEffectKinds"], ["shift_loyalty"]);
+  });
 });

@@ -6,10 +6,12 @@ import {
   buildGalacticPrompt,
   finishInsurgentPlayerTurn,
   finishResourceAdministrationStage,
+  isOperativeExcludedByQuestioning,
   resolveGalacticEventStage,
   runHegemonyCheckpoint,
   selectFixedBaselineHq,
   validateGalacticAction,
+  validateOperativeAvailableForMission,
 } from "../../../engine/rules/galactic/index.js";
 import { createGalacticTestState } from "./test-fixture.js";
 
@@ -752,5 +754,128 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(afterUnoccupied.hq.locationEnvironId, "env_p_06");
     assert.equal(afterUnoccupied.hq.inTransitDestinationPlanetId, null);
     assert.equal(afterUnoccupied.hq.cooldownRemainingPlayerTurns, 7);
+  });
+
+  it("expires phase-duration operative disabling from Galactic Events while preserving permanent disables", () => {
+    let state = createGalacticTestState({ stage: "galactic_event", setupStage: "complete", turn: 1 });
+    state = {
+      ...state,
+      operatives: {
+        ...state.operatives,
+        op_ins_perm: {
+          id: "op_ins_perm",
+          role: "insurgent",
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "mission_stack",
+          wounds: 0,
+          maxEndurance: 3,
+          intelligence: 2,
+          navigation: 2,
+          spaceLeadership: 1,
+          detected: false,
+          disabled: true,
+          guardedByOperativeId: null,
+          questioningPrisonerId: null,
+          disturbedThisTurn: false,
+          suspendedQuestioningHealingPending: false,
+        },
+      },
+      galacticEvents: {
+        ...state.galacticEvents,
+        catalog: {
+          ...state.galacticEvents.catalog,
+          ge_disable_phase: {
+            id: "ge_disable_phase",
+            name: "Counter-Intelligence Jam",
+            targetPhase: "resource_administration",
+            visibility: "public",
+            duration: "until_game_turn_end",
+            effects: [
+              {
+                kind: "disable_enemy_operative",
+                targetFilter: { detected: false, samePlanet: false },
+                duration: "phase",
+                soleCombatantRule: "victor_choice_capture_or_kill",
+              },
+            ],
+          },
+        },
+        drawPile: ["ge_disable_phase"],
+      },
+    };
+
+    // Entering Turn 1 resource_administration fires `disable_enemy_operative` on op_ins_1
+    state = resolveGalacticEventStage(state).state;
+    assert.equal(state.operatives["op_ins_1"]?.disabled, true);
+    assert.equal(state.operatives["op_ins_1"]?.disabledUntilPhaseEnd, true);
+    assert.equal(validateOperativeAvailableForMission(state, "op_ins_1", "insurgent").valid, false);
+    assert.equal(state.operatives["op_ins_perm"]?.disabled, true);
+
+    // Exiting resource_administration expires phase-duration disable on op_ins_1; permanent disable stays
+    state = applyGalacticAction(state, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
+    }).state;
+    state = finishResourceAdministrationStage(state).state;
+    assert.equal(state.operatives["op_ins_1"]?.disabled, false);
+    assert.equal(state.operatives["op_ins_1"]?.disabledUntilPhaseEnd, false);
+    assert.equal(validateOperativeAvailableForMission(state, "op_ins_1", "insurgent").valid, true);
+    assert.equal(state.operatives["op_ins_perm"]?.disabled, true);
+
+    // Advance through Turn 1 -> Turn 2 after event expires; op_ins_1 remains enabled and op_ins_perm remains disabled
+    state = applyGalacticAction(state, { kind: "galactic.revealAssignment" }).state;
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    state = finishInsurgentPlayerTurn(state).state;
+    state = runHegemonyCheckpoint(state).state;
+    assert.equal(state.turn, 2);
+    assert.equal(state.galacticEvents.activeEvents.length, 0);
+    assert.equal(state.operatives["op_ins_1"]?.disabled, false);
+    assert.equal(validateOperativeAvailableForMission(state, "op_ins_1", "insurgent").valid, true);
+    assert.equal(state.operatives["op_ins_perm"]?.disabled, true);
+  });
+
+  it("clears interrogator questioning references when free_prisoners releases an actively questioned prisoner", () => {
+    let state = createGalacticTestState({ stage: "pt2_hegemony", setupStage: "complete", turn: 1 });
+    state = applyGalacticAction(state, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "start",
+    }).state;
+    assert.equal(state.operatives["op_heg_1"]?.questioningPrisonerId, "op_ins_prisoner");
+    assert.equal(isOperativeExcludedByQuestioning(state, "op_heg_1"), true);
+    assert.equal(isOperativeExcludedByQuestioning(state, "op_ins_prisoner"), true);
+
+    state = {
+      ...state,
+      stage: "galactic_event",
+      galacticEvents: {
+        ...state.galacticEvents,
+        catalog: {
+          ...state.galacticEvents.catalog,
+          ge_free: {
+            id: "ge_free",
+            name: "Detention Breakout",
+            targetPhase: "galactic_event",
+            visibility: "public",
+            duration: "immediate",
+            effects: [{ kind: "free_prisoners", maxCount: 1, scope: "environ" }],
+          },
+        },
+        drawPile: ["ge_free"],
+      },
+    };
+
+    state = resolveGalacticEventStage(state).state;
+    assert.equal(state.operatives["op_ins_prisoner"]?.lane, "mission_stack");
+    assert.equal(state.operatives["op_ins_prisoner"]?.guardedByOperativeId, null);
+    assert.equal(state.operatives["op_heg_1"]?.questioningPrisonerId, null);
+    assert.equal(isOperativeExcludedByQuestioning(state, "op_heg_1"), false);
+    assert.equal(isOperativeExcludedByQuestioning(state, "op_ins_prisoner"), false);
+    assert.equal(validateOperativeAvailableForMission(state, "op_heg_1", "hegemony").valid, true);
+    assert.equal(validateOperativeAvailableForMission(state, "op_ins_prisoner", "insurgent").valid, true);
   });
 });

@@ -471,6 +471,7 @@ export function createGalacticTestState(options?: {
     },
     pendingArchiveTrapPlanetId: null,
     pendingIntelRewardRole: null,
+    pendingResourceTheft: null,
     populationHomeworldPlanetIds: ["p_04"],
     rng: createRng(options?.seed ?? 42),
     outcome: null,

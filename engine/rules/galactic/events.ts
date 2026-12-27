@@ -4,7 +4,7 @@
  * Strictly browser-safe (zero `node:*` imports) and deterministic (uses host `state.rng`).
  */
 
-import type { Condition, Effect, GalacticEventDef } from "../../core/campaign.js";
+import type { Condition, Effect, GalacticEventDef, PlanetarySecretDef } from "../../core/campaign.js";
 import type { EntityId, OperativeId, PdbLevel, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { PresentationBeat } from "../../core/presentation.js";
 import { rollDie } from "../../core/rng.js";
@@ -12,40 +12,115 @@ import { clampLoyalty } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import type {
   ActiveGalacticEventModifier,
+  GalacticOperativeState,
   GalacticPlanetState,
   GalacticState,
   GalacticStepResult,
   GalacticUnitState,
 } from "./types.js";
 
+export interface EffectExecutionScope {
+  readonly planetId?: PlanetId;
+  readonly actorRole?: Role;
+}
+
+/**
+ * Clears dangling questioning and guard references after prisoners are freed or operatives eliminated.
+ */
+export function clearDanglingQuestioningReferences(
+  operatives: Readonly<Record<OperativeId, GalacticOperativeState>>,
+): Record<OperativeId, GalacticOperativeState> {
+  const next: Record<OperativeId, GalacticOperativeState> = {};
+  for (const [oid, op] of Object.entries(operatives)) {
+    let questioningPrisonerId = op.questioningPrisonerId;
+    if (questioningPrisonerId !== null) {
+      const target = operatives[questioningPrisonerId];
+      if (op.lane === "eliminated" || target === undefined || target.lane !== "prisoner") {
+        questioningPrisonerId = null;
+      }
+    }
+
+    let guardedByOperativeId = op.guardedByOperativeId;
+    if (guardedByOperativeId !== null) {
+      const guard = operatives[guardedByOperativeId];
+      if (op.lane !== "prisoner" || guard === undefined || guard.lane === "eliminated") {
+        guardedByOperativeId = null;
+      }
+    }
+
+    next[oid] =
+      questioningPrisonerId !== op.questioningPrisonerId ||
+      guardedByOperativeId !== op.guardedByOperativeId
+        ? { ...op, questioningPrisonerId, guardedByOperativeId }
+        : op;
+  }
+  return next;
+}
+
+/**
+ * Clears phase-duration operative disabling applied by Galactic Events while leaving
+ * manually set permanent `disabled: true` flags untouched.
+ */
+export function clearPhaseDisabledOperatives(state: GalacticState): GalacticState {
+  let changed = false;
+  const updatedOperatives: Record<OperativeId, GalacticOperativeState> = {};
+  for (const [oid, op] of Object.entries(state.operatives)) {
+    if (op.disabledUntilPhaseEnd === true) {
+      changed = true;
+      updatedOperatives[oid] = {
+        ...op,
+        disabled: false,
+        disabledUntilPhaseEnd: false,
+      };
+    } else {
+      updatedOperatives[oid] = op;
+    }
+  }
+  return changed ? { ...state, operatives: updatedOperatives } : state;
+}
+
 function oppositeRole(role: Role): Role {
   return role === "hegemony" ? "insurgent" : "hegemony";
 }
 
-function resolveEffectOwnerRole(state: GalacticState, owner: "actor" | "opponent"): Role {
-  return owner === "actor" ? state.activeRole : oppositeRole(state.activeRole);
+function resolveEffectOwnerRole(
+  state: GalacticState,
+  owner: "actor" | "opponent",
+  scope?: EffectExecutionScope,
+): Role {
+  const actorRole = scope?.actorRole ?? state.activeRole;
+  return owner === "actor" ? actorRole : oppositeRole(actorRole);
 }
 
-function evaluateGalacticCondition(state: GalacticState, condition: Condition): boolean {
-  const activePlanets = Object.values(state.planets).filter((p) => p.politicalState === "active");
+function evaluateGalacticCondition(
+  state: GalacticState,
+  condition: Condition,
+  scope?: EffectExecutionScope,
+): boolean {
+  const actorRole = scope?.actorRole ?? state.activeRole;
+  const activePlanets = Object.values(state.planets).filter(
+    (p) =>
+      p.politicalState === "active" &&
+      (scope?.planetId === undefined || p.id === scope.planetId),
+  );
 
   switch (condition.kind) {
     case "all_of":
-      return condition.conditions.every((c) => evaluateGalacticCondition(state, c));
+      return condition.conditions.every((c) => evaluateGalacticCondition(state, c, scope));
     case "any_of":
-      return condition.conditions.some((c) => evaluateGalacticCondition(state, c));
+      return condition.conditions.some((c) => evaluateGalacticCondition(state, c, scope));
     case "not":
-      return !evaluateGalacticCondition(state, condition.condition);
+      return !evaluateGalacticCondition(state, condition.condition, scope);
     case "actor_role":
-      return state.activeRole === condition.role;
+      return actorRole === condition.role;
     case "planet_control_state":
       return activePlanets.some((p) => condition.states.includes(p.controlState));
     case "planet_controlled_by": {
       const targetController =
         condition.controller === "actor"
-          ? state.activeRole
+          ? actorRole
           : condition.controller === "opponent"
-            ? oppositeRole(state.activeRole)
+            ? oppositeRole(actorRole)
             : condition.controller === "none"
               ? "neither"
               : condition.controller;
@@ -56,21 +131,21 @@ function evaluateGalacticCondition(state: GalacticState, condition: Condition): 
     case "loyalty_favors": {
       const side =
         condition.side === "phasing"
-          ? state.activeRole
+          ? actorRole
           : condition.side === "non_phasing"
-            ? oppositeRole(state.activeRole)
+            ? oppositeRole(actorRole)
             : condition.side;
       return activePlanets.some((p) => (side === "hegemony" ? p.loyalty > 0 : p.loyalty < 0));
     }
     case "pool_nonempty": {
-      const role = condition.role === "actor" ? state.activeRole : condition.role;
+      const role = condition.role === "actor" ? actorRole : condition.role;
       return Object.entries(state.unitPool).some(([tplId, count]) => {
         const tpl = state.unitTemplates[tplId];
         return tpl !== undefined && tpl.role === role && count > 0;
       });
     }
     case "base_state": {
-      const ownerRole = resolveEffectOwnerRole(state, condition.owner);
+      const ownerRole = resolveEffectOwnerRole(state, condition.owner, scope);
       return activePlanets.some(
         (p) =>
           p.actualController === ownerRole &&
@@ -79,10 +154,15 @@ function evaluateGalacticCondition(state: GalacticState, condition: Condition): 
       );
     }
     case "enemy_present_in_environ": {
-      const enemyRole = oppositeRole(state.activeRole);
+      const enemyRole = oppositeRole(actorRole);
       if (condition.unitKind === "military" || condition.unitKind === "any") {
         if (
-          Object.values(state.units).some((u) => u.status === "on_map" && u.role === enemyRole)
+          Object.values(state.units).some(
+            (u) =>
+              u.status === "on_map" &&
+              u.role === enemyRole &&
+              (scope?.planetId === undefined || u.planetId === scope.planetId),
+          )
         ) {
           return true;
         }
@@ -94,7 +174,8 @@ function evaluateGalacticCondition(state: GalacticState, condition: Condition): 
               op.role === enemyRole &&
               op.lane !== "eliminated" &&
               op.lane !== "prisoner" &&
-              op.lane !== "reserve",
+              op.lane !== "reserve" &&
+              (scope?.planetId === undefined || op.planetId === scope.planetId),
           )
         ) {
           return true;
@@ -104,7 +185,10 @@ function evaluateGalacticCondition(state: GalacticState, condition: Condition): 
     }
     case "friendly_prisoner_present":
       return Object.values(state.operatives).some(
-        (op) => op.role === state.activeRole && op.lane === "prisoner",
+        (op) =>
+          op.role === actorRole &&
+          op.lane === "prisoner" &&
+          (scope?.planetId === undefined || op.planetId === scope.planetId),
       );
     default:
       return true;
@@ -139,25 +223,36 @@ function applySingleGalacticEffect(
   eventId: EntityId,
   targetPhase: string,
   appliedKinds: Effect["kind"][],
+  scope?: EffectExecutionScope,
 ): GalacticState {
   appliedKinds.push(effect.kind);
+  const actorRole = scope?.actorRole ?? state.activeRole;
+  const scopedPlanetId = scope?.planetId;
 
   switch (effect.kind) {
     case "conditional": {
-      const branch = evaluateGalacticCondition(state, effect.when)
+      const branch = evaluateGalacticCondition(state, effect.when, scope)
         ? effect.then
         : (effect.else ?? []);
-      return applyGalacticEffectList(state, branch, eventId, targetPhase, appliedKinds);
+      return applyGalacticEffectList(state, branch, eventId, targetPhase, appliedKinds, scope);
     }
 
     case "choose_one": {
       const chosen = effect.options.find(
-        (opt) => opt.feasibleWhen === undefined || evaluateGalacticCondition(state, opt.feasibleWhen),
+        (opt) =>
+          opt.feasibleWhen === undefined || evaluateGalacticCondition(state, opt.feasibleWhen, scope),
       );
       if (chosen === undefined) {
         return state;
       }
-      return applyGalacticEffectList(state, chosen.effects, eventId, targetPhase, appliedKinds);
+      return applyGalacticEffectList(
+        state,
+        chosen.effects,
+        eventId,
+        targetPhase,
+        appliedKinds,
+        scope,
+      );
     }
 
     case "roll_table": {
@@ -167,7 +262,14 @@ function applySingleGalacticEffect(
       if (row === undefined) {
         return nextState;
       }
-      return applyGalacticEffectList(nextState, row.effects, eventId, targetPhase, appliedKinds);
+      return applyGalacticEffectList(
+        nextState,
+        row.effects,
+        eventId,
+        targetPhase,
+        appliedKinds,
+        scope,
+      );
     }
 
     case "shift_loyalty": {
@@ -177,15 +279,16 @@ function applySingleGalacticEffect(
           : effect.direction === "toward_insurgent"
             ? -effect.delta
             : effect.direction === "toward_actor"
-              ? state.activeRole === "hegemony"
+              ? actorRole === "hegemony"
                 ? effect.delta
                 : -effect.delta
-              : state.activeRole === "hegemony"
+              : actorRole === "hegemony"
                 ? -effect.delta
                 : effect.delta;
 
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
       for (const pid of Object.keys(state.planets).sort()) {
+        if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
         if (planet.politicalState !== "active") continue;
         const nextLoyalty = clampLoyalty(planet.loyalty + signedDelta);
@@ -208,6 +311,7 @@ function applySingleGalacticEffect(
     case "set_loyalty": {
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
       for (const pid of Object.keys(state.planets).sort()) {
+        if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
         if (planet.politicalState !== "active") continue;
         updatedPlanets[pid] = { ...planet, loyalty: effect.level };
@@ -218,6 +322,7 @@ function applySingleGalacticEffect(
     case "start_rebellion": {
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
       for (const pid of Object.keys(state.planets).sort()) {
+        if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
         if (planet.politicalState !== "active") continue;
         updatedPlanets[pid] = {
@@ -232,6 +337,7 @@ function applySingleGalacticEffect(
     case "stop_rebellion": {
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
       for (const pid of Object.keys(state.planets).sort()) {
+        if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
         if (planet.politicalState !== "active" || planet.controlState !== "rebellion") continue;
         updatedPlanets[pid] = {
@@ -243,9 +349,10 @@ function applySingleGalacticEffect(
     }
 
     case "set_pdb_status": {
-      const ownerRole = resolveEffectOwnerRole(state, effect.owner);
+      const ownerRole = resolveEffectOwnerRole(state, effect.owner, scope);
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
       for (const pid of Object.keys(state.planets).sort()) {
+        if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
         if (planet.politicalState !== "active" || planet.actualController !== ownerRole) continue;
         updatedPlanets[pid] = { ...planet, pdbStatus: effect.status };
@@ -254,9 +361,10 @@ function applySingleGalacticEffect(
     }
 
     case "modify_pdb_level": {
-      const ownerRole = resolveEffectOwnerRole(state, effect.owner);
+      const ownerRole = resolveEffectOwnerRole(state, effect.owner, scope);
       const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
       for (const pid of Object.keys(state.planets).sort()) {
+        if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
         if (planet.politicalState !== "active" || planet.actualController !== ownerRole) continue;
         const clamped = Math.max(0, Math.min(2, planet.pdbLevel + effect.delta)) as PdbLevel;
@@ -266,13 +374,19 @@ function applySingleGalacticEffect(
     }
 
     case "eliminate_enemy_units": {
-      const enemyRole = oppositeRole(state.activeRole);
+      const enemyRole = oppositeRole(actorRole);
       const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
       let eliminated = 0;
       for (const uid of Object.keys(state.units).sort()) {
         if (eliminated >= effect.maxUnits) break;
         const unit = state.units[uid]!;
-        if (unit.status !== "on_map" || unit.role !== enemyRole) continue;
+        if (
+          unit.status !== "on_map" ||
+          unit.role !== enemyRole ||
+          (scopedPlanetId !== undefined && unit.planetId !== scopedPlanetId)
+        ) {
+          continue;
+        }
         updatedUnits[uid] = {
           ...unit,
           status: "eliminated",
@@ -286,11 +400,16 @@ function applySingleGalacticEffect(
     }
 
     case "reveal_enemy_military": {
-      const enemyRole = oppositeRole(state.activeRole);
+      const enemyRole = oppositeRole(actorRole);
       const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
       for (const uid of Object.keys(state.units).sort()) {
         const unit = state.units[uid]!;
-        if (unit.status === "on_map" && unit.role === enemyRole && !unit.revealed) {
+        if (
+          unit.status === "on_map" &&
+          unit.role === enemyRole &&
+          !unit.revealed &&
+          (scopedPlanetId === undefined || unit.planetId === scopedPlanetId)
+        ) {
           updatedUnits[uid] = { ...unit, revealed: true };
         }
       }
@@ -303,23 +422,35 @@ function applySingleGalacticEffect(
       for (const oid of Object.keys(state.operatives).sort()) {
         if (freed >= effect.maxCount) break;
         const op = state.operatives[oid]!;
-        if (op.lane !== "prisoner") continue;
+        if (
+          op.lane !== "prisoner" ||
+          (scopedPlanetId !== undefined && op.planetId !== scopedPlanetId)
+        ) {
+          continue;
+        }
         updatedOps[oid] = {
           ...op,
           lane: "mission_stack",
           guardedByOperativeId: null,
           disturbedThisTurn: false,
+          suspendedQuestioningHealingPending: false,
         };
         freed += 1;
       }
-      return { ...state, operatives: updatedOps };
+      return { ...state, operatives: clearDanglingQuestioningReferences(updatedOps) };
     }
 
     case "heal_operatives": {
       const updatedOps = { ...state.operatives };
       for (const oid of Object.keys(state.operatives).sort()) {
         const op = state.operatives[oid]!;
-        if (op.lane === "eliminated" || op.wounds <= 0) continue;
+        if (
+          op.lane === "eliminated" ||
+          op.wounds <= 0 ||
+          (scopedPlanetId !== undefined && op.planetId !== scopedPlanetId)
+        ) {
+          continue;
+        }
         const nextWounds =
           effect.amount === "all" ? 0 : Math.max(0, op.wounds - Math.max(0, effect.amount));
         updatedOps[oid] = { ...op, wounds: nextWounds };
@@ -329,12 +460,20 @@ function applySingleGalacticEffect(
 
     case "wound_operative": {
       const updatedOps = { ...state.operatives };
-      const targetId = Object.keys(state.operatives)
+      const activeIds = Object.keys(state.operatives)
         .sort()
-        .find((oid) => {
+        .filter((oid) => {
           const op = state.operatives[oid]!;
-          return op.lane !== "eliminated" && op.lane !== "reserve";
+          return (
+            op.lane !== "eliminated" &&
+            op.lane !== "reserve" &&
+            (scopedPlanetId === undefined || op.planetId === scopedPlanetId)
+          );
         });
+      const targetId =
+        effect.target === "active_actor"
+          ? (activeIds.find((oid) => state.operatives[oid]!.role === actorRole) ?? activeIds[0])
+          : activeIds[0];
       if (targetId !== undefined) {
         const op = state.operatives[targetId]!;
         const nextWounds = op.wounds + Math.max(0, effect.wounds);
@@ -347,7 +486,7 @@ function applySingleGalacticEffect(
           environId: eliminated ? null : op.environId,
         };
       }
-      return { ...state, operatives: updatedOps };
+      return { ...state, operatives: clearDanglingQuestioningReferences(updatedOps) };
     }
 
     case "kill_operatives": {
@@ -357,7 +496,13 @@ function applySingleGalacticEffect(
       for (const oid of Object.keys(state.operatives).sort()) {
         if (killed >= maxKills) break;
         const op = state.operatives[oid]!;
-        if (op.lane === "eliminated" || op.lane === "reserve") continue;
+        if (
+          op.lane === "eliminated" ||
+          op.lane === "reserve" ||
+          (scopedPlanetId !== undefined && op.planetId !== scopedPlanetId)
+        ) {
+          continue;
+        }
         updatedOps[oid] = {
           ...op,
           lane: "eliminated",
@@ -367,19 +512,27 @@ function applySingleGalacticEffect(
         };
         killed += 1;
       }
-      return { ...state, operatives: updatedOps };
+      return { ...state, operatives: clearDanglingQuestioningReferences(updatedOps) };
     }
 
     case "detect_operatives": {
-      const enemyRole = oppositeRole(state.activeRole);
+      const enemyRole = oppositeRole(actorRole);
       const updatedOps = { ...state.operatives };
       for (const oid of Object.keys(state.operatives).sort()) {
         const op = state.operatives[oid]!;
-        if (op.lane === "eliminated" || op.lane === "reserve") continue;
+        if (
+          op.lane === "eliminated" ||
+          op.lane === "reserve" ||
+          (scopedPlanetId !== undefined && op.planetId !== scopedPlanetId)
+        ) {
+          continue;
+        }
         const matchesRole =
           effect.scope === "enemy_in_environ" || effect.scope === "enemy_on_planet"
             ? op.role === enemyRole
-            : true;
+            : effect.scope === "phasing_in_environ"
+              ? op.role === actorRole
+              : true;
         if (matchesRole && !op.detected) {
           updatedOps[oid] = { ...op, detected: true };
         }
@@ -388,7 +541,7 @@ function applySingleGalacticEffect(
     }
 
     case "disable_enemy_operative": {
-      const enemyRole = oppositeRole(state.activeRole);
+      const enemyRole = oppositeRole(actorRole);
       const updatedOps = { ...state.operatives };
       const targetId: OperativeId | undefined = Object.keys(state.operatives)
         .sort()
@@ -399,11 +552,17 @@ function applySingleGalacticEffect(
             op.lane !== "eliminated" &&
             op.lane !== "prisoner" &&
             op.lane !== "reserve" &&
+            !op.disabled &&
+            (scopedPlanetId === undefined || op.planetId === scopedPlanetId) &&
             (!effect.targetFilter.detected || op.detected)
           );
         });
       if (targetId !== undefined) {
-        updatedOps[targetId] = { ...state.operatives[targetId]!, disabled: true };
+        updatedOps[targetId] = {
+          ...state.operatives[targetId]!,
+          disabled: true,
+          disabledUntilPhaseEnd: true,
+        };
       }
       return { ...state, operatives: updatedOps };
     }
@@ -419,10 +578,11 @@ function applyGalacticEffectList(
   eventId: EntityId,
   targetPhase: string,
   appliedKinds: Effect["kind"][],
+  scope?: EffectExecutionScope,
 ): GalacticState {
   let current = state;
   for (const effect of effects) {
-    current = applySingleGalacticEffect(current, effect, eventId, targetPhase, appliedKinds);
+    current = applySingleGalacticEffect(current, effect, eventId, targetPhase, appliedKinds, scope);
   }
   return current;
 }
@@ -439,6 +599,32 @@ export function executeGalacticEventEffects(
   }
   const appliedKinds: Effect["kind"][] = [];
   const nextState = applyGalacticEffectList(state, def.effects, def.id, def.targetPhase, appliedKinds);
+  return { state: nextState, appliedEffectKinds: appliedKinds };
+}
+
+/**
+ * Executes a Planetary Secret's declarative `Effect[]` list scoped to its discovery planet.
+ */
+export function executePlanetarySecretEffects(
+  state: GalacticState,
+  def: PlanetarySecretDef,
+  context: { readonly planetId: PlanetId; readonly actorRole?: Role },
+): { readonly state: GalacticState; readonly appliedEffectKinds: readonly Effect["kind"][] } {
+  if (def.effects.length === 0) {
+    return { state, appliedEffectKinds: [] };
+  }
+  const appliedKinds: Effect["kind"][] = [];
+  const nextState = applyGalacticEffectList(
+    state,
+    def.effects,
+    def.id,
+    def.revealTiming,
+    appliedKinds,
+    {
+      planetId: context.planetId,
+      actorRole: context.actorRole ?? "insurgent",
+    },
+  );
   return { state: nextState, appliedEffectKinds: appliedKinds };
 }
 

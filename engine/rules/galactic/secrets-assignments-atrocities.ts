@@ -6,7 +6,12 @@
 import type { EntityId, EnvironId, PlanetId, Role, UnitId } from "../../core/ids.js";
 import { clampLoyalty } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
-import { applyActiveGalacticEventsForPhase } from "./events.js";
+import {
+  applyActiveGalacticEventsForPhase,
+  clearDanglingQuestioningReferences,
+  clearPhaseDisabledOperatives,
+  executePlanetarySecretEffects,
+} from "./events.js";
 import { applyTier3HqDestruction } from "./hq-fixed.js";
 import type {
   ArchiveRemoveTrapAction,
@@ -158,6 +163,25 @@ export function applyRevealSecret(
   }
 
   const placed = state.planetarySecrets[action.planetId]!;
+  // Mandatory archive trap removal is queued ONLY when an archive-removable trap
+  // is discovered via an archive discovery (`discoverySource === "archive"`),
+  // never on an ordinary Opposing Search reveal.
+  const discoverySource = action.discoverySource ?? "opposing_search";
+  const isArchiveTrapDiscovery =
+    discoverySource === "archive" && placed.secretType === "trap" && placed.removableByArchive;
+
+  let workingState = state;
+  let appliedEffectKinds: readonly string[] = [];
+  const secretDef = state.planetarySecretCatalog[placed.secretId];
+  if (secretDef !== undefined && secretDef.effects.length > 0 && !isArchiveTrapDiscovery) {
+    const exec = executePlanetarySecretEffects(workingState, secretDef, {
+      planetId: action.planetId,
+      actorRole: "insurgent",
+    });
+    workingState = exec.state;
+    appliedEffectKinds = exec.appliedEffectKinds;
+  }
+
   const updatedSecret: PlacedPlanetarySecretState = Object.freeze({
     ...placed,
     revealed: true,
@@ -165,19 +189,14 @@ export function applyRevealSecret(
     consumed: placed.oneShot,
   });
 
-  // Mandatory archive trap removal is queued ONLY when an archive-removable trap
-  // is discovered via an archive discovery (`discoverySource === "archive"`),
-  // never on an ordinary Opposing Search reveal.
-  const discoverySource = action.discoverySource ?? "opposing_search";
-  const archiveTrapTarget =
-    discoverySource === "archive" && placed.secretType === "trap" && placed.removableByArchive
-      ? action.planetId
-      : state.pendingArchiveTrapPlanetId;
+  const archiveTrapTarget = isArchiveTrapDiscovery
+    ? action.planetId
+    : workingState.pendingArchiveTrapPlanetId;
 
   const nextState: GalacticState = {
-    ...state,
+    ...workingState,
     planetarySecrets: {
-      ...state.planetarySecrets,
+      ...workingState.planetarySecrets,
       [action.planetId]: updatedSecret,
     },
     pendingArchiveTrapPlanetId: archiveTrapTarget,
@@ -194,6 +213,7 @@ export function applyRevealSecret(
       secretType: placed.secretType,
       viaOrbitalIntel: Boolean(action.viaOrbitalIntel),
       discoverySource,
+      appliedEffectKinds,
     },
     patches: [makePatch("secret_revealed", [action.planetId])],
   });
@@ -434,7 +454,7 @@ export function applyRevealAssignment(
         liftedOnTurn: state.turn,
       },
     });
-    const pt1Events = applyActiveGalacticEventsForPhase(withBeat, [
+    const pt1Events = applyActiveGalacticEventsForPhase(clearPhaseDisabledOperatives(withBeat), [
       "pt1_insurgent",
       "player_turn",
       "movement",
@@ -476,7 +496,7 @@ export function applyRevealAssignment(
     },
   });
 
-  const pt1Events = applyActiveGalacticEventsForPhase(withBeat, [
+  const pt1Events = applyActiveGalacticEventsForPhase(clearPhaseDisabledOperatives(withBeat), [
     "pt1_insurgent",
     "player_turn",
     "movement",
@@ -612,7 +632,12 @@ export function validateEmergencyMove(
     return { valid: false, reason: `Invalid or devastated destination environ "${action.destinationEnvironId}".` };
   }
 
+  const seenUnits = new Set<UnitId>();
   for (const unitId of action.unitIds) {
+    if (seenUnits.has(unitId)) {
+      return { valid: false, reason: `Duplicate unit "${unitId}" in emergency move.` };
+    }
+    seenUnits.add(unitId);
     const unit = state.units[unitId];
     if (unit === undefined || unit.role !== "hegemony" || unit.status !== "on_map") {
       return { valid: false, reason: `Unit "${unitId}" is not an active Hegemony unit on map.` };
@@ -898,7 +923,7 @@ export function applyDeclareAtrocity(
     planets: updatedPlanets,
     environs: updatedEnvirons,
     units: updatedUnits,
-    operatives: updatedOperatives,
+    operatives: clearDanglingQuestioningReferences(updatedOperatives),
     atrocityOpportunity: {
       ...state.atrocityOpportunity,
       usedThisOpportunity: true,

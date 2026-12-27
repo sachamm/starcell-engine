@@ -360,6 +360,19 @@ export function buildGalacticPrompt(
     });
   }
 
+  if (state.pendingResourceTheft !== null) {
+    return Object.freeze({
+      promptId,
+      role: "insurgent",
+      kind: "galactic.resourceTheft",
+      passLabel: "Skip Resource Theft",
+      context: Object.freeze({
+        operativeId: state.pendingResourceTheft.operativeId,
+        targetPlanetId: state.pendingResourceTheft.targetPlanetId,
+      }),
+    });
+  }
+
   if (state.stage === "setup") {
     if (state.setupStage === "setup_place_secrets") {
       return Object.freeze({
