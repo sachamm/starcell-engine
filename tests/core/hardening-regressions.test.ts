@@ -157,11 +157,11 @@ function makeBoard(overrides?: {
     itemRespondOptOutsByRole: { insurgent: [], hegemony: [] },
     outcome: overrides?.outcome ?? null,
     allocators: {
-      nextPromptSeq: 1,
-      nextEventSeq: 1,
-      nextFrameSeq: 1,
-      nextGrantSeq: 1,
-      nextEntitySeq: 1,
+      nextPromptSeq: 10,
+      nextEventSeq: 10,
+      nextFrameSeq: 10,
+      nextGrantSeq: 10,
+      nextEntitySeq: 10,
     },
   };
 }
@@ -614,7 +614,7 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
 
   const authEvents = host.getStateSnapshot().events ?? [];
   const seqs = authEvents.map((e) => e.seq);
-  assert.deepEqual(seqs, [1, 2, 3]);
+  assert.deepEqual(seqs, [10, 11, 12]);
   assert.equal(checkStateInvariants(host.getStateSnapshot()).ok, true);
 
   // Verify projected system.undo event strips authoritative checkpoint revision
@@ -983,7 +983,24 @@ test("Pre-review regressions: keyed maps, shared-template twin-world, nested pro
   const templates = makeTemplates();
 
   // 1. Keyed maps and malformed ID arrays in event projection
-  const boardKeyed = makeBoard({ hegUnitId: "u_heg_alpha", hegTemplateId: "heg_patrol" });
+  const baseKeyedBoard = makeBoard({ hegUnitId: "u_heg_alpha", hegTemplateId: "heg_patrol" });
+  const boardKeyed: StarSystemBoardState = {
+    ...baseKeyedBoard,
+    units: {
+      ...baseKeyedBoard.units,
+      u_public: {
+        id: "u_public",
+        templateId: "ins_militia",
+        role: "insurgent",
+        environId: "env_01",
+        status: "on_map",
+        originEnvironId: null,
+        movedThisSegment: false,
+        reactedThisSegment: false,
+        revealed: true,
+      },
+    },
+  };
   const keyedEvents: DomainEvent[] = [
     {
       id: "e_keyed",

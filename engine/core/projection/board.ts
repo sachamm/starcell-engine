@@ -102,6 +102,10 @@ export function projectPlanets(
           ...(options.possessionCountsVisible !== undefined
             ? { possessionCountsVisible: options.possessionCountsVisible }
             : {}),
+          ...(options.unitTemplatesById !== undefined
+            ? { unitTemplatesById: options.unitTemplatesById }
+            : {}),
+          ...(options.revealGrants !== undefined ? { revealGrants: options.revealGrants } : {}),
         }),
         missionGroups: projectEnvironMissionGroups(board, env.id, viewerRole),
         hasInsurgentCamp: env.hasInsurgentCamp,

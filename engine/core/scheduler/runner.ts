@@ -6,6 +6,7 @@ import type {
 } from "../../rules/contracts.js";
 import { canonicalStringify } from "../canonical.js";
 import type { DecisionWindow, PendingDecision } from "../decisions.js";
+import type { DomainEvent } from "../events.js";
 import type { GameOutcome, ResolutionFrame, ResolutionFrameKind, StepResult } from "../frames.js";
 import { getTotalDraws } from "../rng.js";
 import type { GameState } from "../state.js";
@@ -102,6 +103,10 @@ export const DEFAULT_MAX_SCHEDULER_STEPS = 2048;
 
 export interface RunSchedulerOptions {
   readonly maxSteps?: number;
+  readonly onEventsEmitted?: (
+    newEvents: readonly DomainEvent[],
+    occurrenceState: GameState,
+  ) => void;
 }
 
 /**
@@ -211,6 +216,13 @@ export function runScheduler(
 
     currentState = stepOut.state;
     const step = stepOut.step;
+    if (step.kind !== "fault" && options.onEventsEmitted !== undefined) {
+      const prevEventCount = prevStepState.events?.length ?? 0;
+      const nextEvents = currentState.events;
+      if (nextEvents !== undefined && nextEvents.length > prevEventCount) {
+        options.onEventsEmitted(nextEvents.slice(prevEventCount), currentState);
+      }
+    }
     const stepFlags = detectStepUndoFlags(prevStepState, currentState, step, activeFrameKind);
     if (stepFlags.cardAccessed) cardAccessed = true;
     if (stepFlags.hiddenInspected) hiddenInspected = true;

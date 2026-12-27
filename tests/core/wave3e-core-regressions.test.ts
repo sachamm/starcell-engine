@@ -134,11 +134,11 @@ function makeBoard(): StarSystemBoardState {
     itemRespondOptOutsByRole: { insurgent: [], hegemony: [] },
     outcome: null,
     allocators: {
-      nextPromptSeq: 2,
-      nextEventSeq: 1,
-      nextFrameSeq: 1,
-      nextGrantSeq: 1,
-      nextEntitySeq: 1,
+      nextPromptSeq: 10,
+      nextEventSeq: 10,
+      nextFrameSeq: 10,
+      nextGrantSeq: 10,
+      nextEntitySeq: 10,
     },
   };
 }
@@ -603,7 +603,9 @@ test("RC1-P2-6: verifyReplay checks action.type/turn/phase, binds fingerprints w
         turn: 99,
         phase: "wrong_phase",
         role: "insurgent" as const,
-        action: { type: "ops.reorganize", promptId: "prompt_1" },
+        promptId: "prompt_1",
+        gameAction: { kind: "ops.reorganize" as const, payload: {} },
+        action: { type: "ops.reorganize", promptId: "prompt_1", data: {} },
       },
     ],
   };

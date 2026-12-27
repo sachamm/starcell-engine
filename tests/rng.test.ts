@@ -144,3 +144,34 @@ test("nextInt and rollDie validate bounds", () => {
   assert.throws(() => rollDie(rng, 1), RangeError);
   assert.throws(() => nextInt(rng, 0, 0x100000000), RangeError);
 });
+
+test("C-P2-8: restoreRng and nextUint32 enforce safe-integer draw counts and prevent counter/total overflow", () => {
+  const base = createRng(42);
+  const unsafeSingle = {
+    ...base,
+    streams: {
+      ...base.streams,
+      dice: { ...base.streams.dice, draws: Number.MAX_SAFE_INTEGER + 2 },
+    },
+  };
+  assert.throws(() => restoreRng(unsafeSingle), RangeError);
+
+  const unsafeTotal = {
+    ...base,
+    streams: {
+      setup: { ...base.streams.setup, draws: Number.MAX_SAFE_INTEGER },
+      dice: { ...base.streams.dice, draws: 1 },
+      deck: { ...base.streams.deck, draws: 0 },
+    },
+  };
+  assert.throws(() => restoreRng(unsafeTotal), RangeError);
+
+  const atLimit = {
+    ...base,
+    streams: {
+      ...base.streams,
+      dice: { ...base.streams.dice, draws: Number.MAX_SAFE_INTEGER },
+    },
+  };
+  assert.throws(() => nextUint32(atLimit, "dice"), RangeError);
+});

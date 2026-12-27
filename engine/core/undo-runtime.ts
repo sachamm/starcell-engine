@@ -247,8 +247,9 @@ function reissueDecisionWindowPrompts(
   }
   let seq = startPromptSeq;
   if (window.mode === "single") {
+    const allocatedSeq = seq;
     seq += 1;
-    const freshPromptId = `prompt_undo_${seq}`;
+    const freshPromptId = `prompt_undo_${allocatedSeq}`;
     return {
       window: {
         mode: "single",
@@ -262,17 +263,18 @@ function reissueDecisionWindowPrompts(
     };
   }
   const freshPrompts = window.prompts.map((prompt) => {
+    const allocatedSeq = seq;
     seq += 1;
     return {
       ...prompt,
-      promptId: `prompt_undo_${seq}`,
+      promptId: `prompt_undo_${allocatedSeq}`,
       context: deepCloneJson(prompt.context),
     };
   });
   return {
     window: {
       mode: "simultaneous",
-      barrierId: `${window.barrierId}_u${seq}`,
+      barrierId: `${window.barrierId}_u${seq - 1}`,
       prompts: freshPrompts,
     },
     nextPromptSeq: seq,

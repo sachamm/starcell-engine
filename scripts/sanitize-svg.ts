@@ -68,45 +68,136 @@ function localNameOf(qname: string): string {
   return (idx >= 0 ? qname.slice(idx + 1) : qname).toLowerCase();
 }
 
+function isValidXmlCharCodePoint(cp: number): boolean {
+  if (!Number.isFinite(cp)) {
+    return false;
+  }
+  if (cp === 0x09 || cp === 0x0a || cp === 0x0d) {
+    return true;
+  }
+  if (cp >= 0x20 && cp <= 0xd7ff) {
+    return true;
+  }
+  if (cp >= 0xe000 && cp <= 0xfffd) {
+    return true;
+  }
+  if (cp >= 0x10000 && cp <= 0x10ffff) {
+    return true;
+  }
+  return false;
+}
+
 function decodeXmlEntities(input: string, relPath: string, errors: string[]): string {
-  return input.replace(/&([^;\s&]+);/g, (full, body: string) => {
+  let out = "";
+  let i = 0;
+  const len = input.length;
+
+  while (i < len) {
+    const amp = input.indexOf("&", i);
+    if (amp === -1) {
+      out += input.slice(i);
+      break;
+    }
+    out += input.slice(i, amp);
+    const semi = input.indexOf(";", amp + 1);
+    if (semi === -1) {
+      errors.push(`${relPath}: malformed XML (unescaped "&" without terminating ";")`);
+      out += "&";
+      i = amp + 1;
+      continue;
+    }
+    const body = input.slice(amp + 1, semi);
+    if (body.length === 0 || /[\s&<]/.test(body)) {
+      errors.push(`${relPath}: malformed XML (unescaped "&" or invalid entity reference)`);
+      out += "&";
+      i = amp + 1;
+      continue;
+    }
+    const full = input.slice(amp, semi + 1);
     if (/^#x[0-9a-fA-F]+$/.test(body)) {
       const cp = Number.parseInt(body.slice(2), 16);
-      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
-        return String.fromCodePoint(cp);
+      if (isValidXmlCharCodePoint(cp)) {
+        out += String.fromCodePoint(cp);
+      } else {
+        errors.push(`${relPath}: invalid hexadecimal XML character reference "${full}"`);
+        out += full;
       }
-      errors.push(`${relPath}: invalid hexadecimal XML character reference "${full}"`);
-      return full;
-    }
-    if (/^#[0-9]+$/.test(body)) {
+    } else if (/^#[0-9]+$/.test(body)) {
       const cp = Number.parseInt(body.slice(1), 10);
-      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
-        return String.fromCodePoint(cp);
+      if (isValidXmlCharCodePoint(cp)) {
+        out += String.fromCodePoint(cp);
+      } else {
+        errors.push(`${relPath}: invalid decimal XML character reference "${full}"`);
+        out += full;
       }
-      errors.push(`${relPath}: invalid decimal XML character reference "${full}"`);
-      return full;
+    } else {
+      switch (body) {
+        case "amp":
+          out += "&";
+          break;
+        case "lt":
+          out += "<";
+          break;
+        case "gt":
+          out += ">";
+          break;
+        case "quot":
+          out += '"';
+          break;
+        case "apos":
+          out += "'";
+          break;
+        default:
+          errors.push(`${relPath}: unresolved or forbidden XML entity reference "${full}"`);
+          out += full;
+          break;
+      }
     }
-    switch (body) {
-      case "amp": return "&";
-      case "lt": return "<";
-      case "gt": return ">";
-      case "quot": return '"';
-      case "apos": return "'";
-      default:
-        errors.push(`${relPath}: unresolved or forbidden XML entity reference "${full}"`);
-        return full;
-    }
-  });
+    i = semi + 1;
+  }
+
+  return out;
 }
 
 function decodeCssEscapes(css: string): string {
-  return css.replace(/\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n\f])/g, (full, hex, ch) => {
-    if (hex !== undefined) {
-      const cp = Number.parseInt(hex, 16);
-      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
-    }
-    return ch ?? full;
-  });
+  return css
+    .replace(/\\(?:\r\n|[\r\n\f])/g, "")
+    .replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|\\([^\r\n\f])/g, (full, hex, ch) => {
+      if (hex !== undefined) {
+        const cp = Number.parseInt(hex, 16);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+      }
+      return ch ?? full;
+    });
+}
+
+function validateQNamePrefix(
+  qname: string,
+  nsScope: ReadonlySet<string>,
+  relPath: string,
+  context: string,
+  isAttribute: boolean,
+  errors: string[],
+): void {
+  const firstColon = qname.indexOf(":");
+  if (firstColon === -1) {
+    return;
+  }
+  const lastColon = qname.lastIndexOf(":");
+  if (firstColon !== lastColon || firstColon === 0 || firstColon === qname.length - 1) {
+    errors.push(`${relPath}: malformed XML QName "${qname}" in ${context}`);
+    return;
+  }
+  const prefix = qname.slice(0, firstColon);
+  if (isAttribute && prefix === "xmlns") {
+    return;
+  }
+  if (prefix === "xml") {
+    return;
+  }
+  if (!nsScope.has(prefix)) {
+    errors.push(`${relPath}: malformed XML (undeclared namespace prefix "${prefix}" in ${context})`);
+  }
 }
 
 function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
@@ -115,6 +206,7 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
   const textNodes: string[] = [];
   const errors: string[] = [];
   const stack: string[] = [];
+  const nsStack: Set<string>[] = [new Set(["xml"])];
   const styleAccumulators: string[] = [];
   let rootCount = 0;
 
@@ -144,6 +236,8 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
         styleAccumulators[styleAccumulators.length - 1] += decodeXmlEntities(text, relPath, errors);
       } else if (text.trim().length > 0) {
         textNodes.push(decodeXmlEntities(text, relPath, errors));
+      } else if (text.includes("&")) {
+        decodeXmlEntities(text, relPath, errors);
       }
     }
 
@@ -153,6 +247,10 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
       if (end === -1) {
         errors.push(`${relPath}: malformed XML (unclosed comment)`);
         break;
+      }
+      const commentBody = xml.slice(lt + 4, end);
+      if (commentBody.includes("--") || commentBody.endsWith("-")) {
+        errors.push(`${relPath}: malformed XML (invalid "--" sequence inside comment)`);
       }
       i = end + 3;
       continue;
@@ -219,8 +317,15 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
         errors.push(`${relPath}: malformed XML (unclosed closing tag)`);
         break;
       }
-      const closeName = xml.slice(lt + 2, gt).trim();
+      const rawClose = xml.slice(lt + 2, gt);
+      if (/^\s/.test(rawClose)) {
+        errors.push(`${relPath}: malformed XML (unexpected whitespace after "</")`);
+      }
+      const closeName = rawClose.trim();
       const expected = stack.pop();
+      if (nsStack.length > 1) {
+        nsStack.pop();
+      }
       if (expected !== closeName) {
         errors.push(`${relPath}: malformed XML (mismatched closing tag </${closeName}>, expected </${expected ?? "none"}>)`);
       } else if (localNameOf(closeName) === "style") {
@@ -236,12 +341,15 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
     // Opening or self-closing tag — scan respecting quoted attribute values containing '>'
     let pos = lt + 1;
     const nameStart = pos;
-    while (pos < len && /[A-Za-z0-9_:.-]/.test(xml[pos]!)) {
+    if (pos < len && /[A-Za-z_:]/.test(xml[pos]!)) {
       pos += 1;
+      while (pos < len && /[A-Za-z0-9_:.-]/.test(xml[pos]!)) {
+        pos += 1;
+      }
     }
     const tagName = xml.slice(nameStart, pos);
     if (tagName.length === 0) {
-      errors.push(`${relPath}: malformed XML (empty tag name at offset ${lt})`);
+      errors.push(`${relPath}: malformed XML (empty or invalid tag name at offset ${lt})`);
       break;
     }
 
@@ -250,9 +358,11 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
     let closed = false;
 
     while (pos < len) {
+      const wsStart = pos;
       while (pos < len && /\s/.test(xml[pos]!)) {
         pos += 1;
       }
+      const hadWhitespace = pos > wsStart;
       if (pos >= len) {
         break;
       }
@@ -268,9 +378,16 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
         break;
       }
 
+      if (!hadWhitespace) {
+        errors.push(`${relPath}: malformed XML (missing required whitespace before attribute in <${tagName}>)`);
+      }
+
       const attrStart = pos;
-      while (pos < len && /[A-Za-z0-9_:.-]/.test(xml[pos]!)) {
+      if (pos < len && /[A-Za-z_:]/.test(xml[pos]!)) {
         pos += 1;
+        while (pos < len && /[A-Za-z0-9_:.-]/.test(xml[pos]!)) {
+          pos += 1;
+        }
       }
       const attrName = xml.slice(attrStart, pos);
       if (attrName.length === 0) {
@@ -303,6 +420,9 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
         break;
       }
       const rawValue = xml.slice(valStart, quoteEnd);
+      if (rawValue.includes("<")) {
+        errors.push(`${relPath}: malformed XML (unescaped "<" inside attribute "${attrName}" on <${tagName}>)`);
+      }
       if (attrs.some((existing) => existing.name === attrName)) {
         errors.push(`${relPath}: malformed XML (duplicate attribute "${attrName}" on <${tagName}>)`);
       }
@@ -319,12 +439,39 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
       break;
     }
 
+    // Build namespace scope for this element and validate QName prefixes on element + attributes.
+    const currentNs = new Set(nsStack[nsStack.length - 1]!);
+    for (const attr of attrs) {
+      if (attr.name.startsWith("xmlns:")) {
+        const nsPrefix = attr.name.slice("xmlns:".length);
+        if (nsPrefix.length === 0 || nsPrefix.includes(":") || nsPrefix === "xml" || nsPrefix === "xmlns") {
+          errors.push(`${relPath}: malformed XML (invalid namespace declaration "${attr.name}" on <${tagName}>)`);
+        } else if (attr.value.trim().length === 0) {
+          errors.push(`${relPath}: malformed XML (empty namespace URI for "${attr.name}" on <${tagName}>)`);
+        } else {
+          currentNs.add(nsPrefix);
+        }
+      }
+    }
+    validateQNamePrefix(tagName, currentNs, relPath, `<${tagName}>`, false, errors);
+    for (const attr of attrs) {
+      validateQNamePrefix(
+        attr.name,
+        currentNs,
+        relPath,
+        `attribute "${attr.name}" on <${tagName}>`,
+        true,
+        errors,
+      );
+    }
+
     if (stack.length === 0) {
       rootCount += 1;
     }
     elements.push({ name: tagName, localName: localNameOf(tagName), attrs });
     if (!selfClosing) {
       stack.push(tagName);
+      nsStack.push(currentNs);
       if (localNameOf(tagName) === "style") {
         styleAccumulators.push("");
       }
@@ -343,7 +490,26 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
 }
 
 function checkCssContent(relPath: string, rawCss: string, contextLabel: string, violations: string[]): void {
-  const css = decodeCssEscapes(rawCss).replace(/\/\*[\s\S]*?\*\//g, "");
+  const decoded = decodeCssEscapes(rawCss);
+  // Check for unclosed CSS comments before stripping.
+  let commentScan = 0;
+  let stripped = "";
+  while (commentScan < decoded.length) {
+    const start = decoded.indexOf("/*", commentScan);
+    if (start === -1) {
+      stripped += decoded.slice(commentScan);
+      break;
+    }
+    stripped += decoded.slice(commentScan, start);
+    const end = decoded.indexOf("*/", start + 2);
+    if (end === -1) {
+      violations.push(`${relPath} (${contextLabel}): malformed CSS (unclosed comment)`);
+      break;
+    }
+    commentScan = end + 2;
+  }
+
+  const css = stripped;
   if (/@import\b/i.test(css)) {
     violations.push(`${relPath} (${contextLabel}): forbidden CSS @import`);
   }
@@ -356,16 +522,69 @@ function checkCssContent(relPath: string, rawCss: string, contextLabel: string, 
   if (/expression\s*\(/i.test(css)) {
     violations.push(`${relPath} (${contextLabel}): forbidden CSS expression()`);
   }
+  if (/\b(?:image-set|src)\s*\(/i.test(css)) {
+    violations.push(`${relPath} (${contextLabel}): forbidden CSS image-set()/src()`);
+  }
 
-  const urlRe = /url\s*\(\s*([^)]*?)\s*\)/gi;
+  // Quote-aware parser for every CSS url(...) function call (only same-document url(#id) allowed).
+  const urlStartRe = /\burl\s*\(/gi;
   let match: RegExpExecArray | null;
-  while ((match = urlRe.exec(css)) !== null) {
-    const rawTarget = (match[1] ?? "").trim().replace(/^['"]|['"]$/g, "").trim();
-    if (!/^#[A-Za-z_][\w:.-]*$/.test(rawTarget)) {
+  while ((match = urlStartRe.exec(css)) !== null) {
+    let pos = match.index + match[0].length;
+    while (pos < css.length && /\s/.test(css[pos]!)) {
+      pos += 1;
+    }
+    if (pos >= css.length) {
+      violations.push(`${relPath} (${contextLabel}): malformed unclosed CSS url(`);
+      break;
+    }
+    let rawTarget = "";
+    const ch = css[pos]!;
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      pos += 1;
+      const startVal = pos;
+      const closeQuote = css.indexOf(quote, startVal);
+      if (closeQuote === -1) {
+        violations.push(`${relPath} (${contextLabel}): malformed unclosed quoted CSS url(`);
+        break;
+      }
+      rawTarget = css.slice(startVal, closeQuote).trim();
+      pos = closeQuote + 1;
+      while (pos < css.length && /\s/.test(css[pos]!)) {
+        pos += 1;
+      }
+      if (css[pos] !== ")") {
+        violations.push(
+          `${relPath} (${contextLabel}): malformed CSS url() with unexpected trailing content`,
+        );
+        continue;
+      }
+      pos += 1;
+    } else {
+      const startVal = pos;
+      const closeParen = css.indexOf(")", startVal);
+      if (closeParen === -1) {
+        violations.push(`${relPath} (${contextLabel}): malformed unclosed CSS url(`);
+        break;
+      }
+      rawTarget = css.slice(startVal, closeParen).trim();
+      if (/['"(\s]/.test(rawTarget)) {
+        violations.push(
+          `${relPath} (${contextLabel}): malformed unquoted CSS url("${rawTarget}")`,
+        );
+        urlStartRe.lastIndex = closeParen + 1;
+        continue;
+      }
+      pos = closeParen + 1;
+    }
+
+    if (!/^#[A-Za-z_][A-Za-z0-9_.-]*$/.test(rawTarget)) {
       violations.push(
         `${relPath} (${contextLabel}): forbidden external or non-fragment CSS url("${rawTarget}") (only same-document url(#id) is allowed)`,
       );
     }
+    urlStartRe.lastIndex = pos;
   }
 }
 
@@ -512,19 +731,31 @@ export function sanitizeSvgContent(relPath: string, content: string): readonly s
   return violations;
 }
 
-function collectSvgFiles(dirPath: string, rootDir: string, out: string[]): void {
+function collectSvgFiles(
+  dirPath: string,
+  rootDir: string,
+  out: string[],
+  violations: string[],
+): void {
   const stat = lstatSync(dirPath);
-  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+  if (stat.isSymbolicLink()) {
+    const rel = path.relative(rootDir, dirPath).replaceAll("\\", "/") || ".";
+    violations.push(`${rel}: symbolic links are forbidden in SVG asset directories`);
+    return;
+  }
+  if (!stat.isDirectory()) {
     return;
   }
   for (const entry of readdirSync(dirPath)) {
     const abs = path.join(dirPath, entry);
     const childStat = lstatSync(abs);
     if (childStat.isSymbolicLink()) {
+      const rel = path.relative(rootDir, abs).replaceAll("\\", "/");
+      violations.push(`${rel}: symbolic links are forbidden in SVG asset directories`);
       continue;
     }
     if (childStat.isDirectory()) {
-      collectSvgFiles(abs, rootDir, out);
+      collectSvgFiles(abs, rootDir, out, violations);
     } else if (childStat.isFile() && entry.toLowerCase().endsWith(".svg")) {
       out.push(path.relative(rootDir, abs).replaceAll("\\", "/"));
     }
@@ -537,17 +768,34 @@ export function runSvgSanitizer(targetDir: string): SvgSanitizeResult {
     return { scannedCount: 0, violations: [`Target directory does not exist: ${absTarget}`] };
   }
   const targetStat = lstatSync(absTarget);
-  if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+  if (targetStat.isSymbolicLink()) {
+    return {
+      scannedCount: 0,
+      violations: [`Target path must not be a symbolic link: ${absTarget}`],
+    };
+  }
+  if (!targetStat.isDirectory()) {
     return { scannedCount: 0, violations: [`Target path is not a directory: ${absTarget}`] };
   }
 
+  const violations: string[] = [];
   const assetsDir = path.join(absTarget, "assets");
-  const scanRoot = existsSync(assetsDir) && lstatSync(assetsDir).isDirectory() ? assetsDir : absTarget;
+  let scanRoot = absTarget;
+  if (existsSync(assetsDir)) {
+    const assetsStat = lstatSync(assetsDir);
+    if (assetsStat.isSymbolicLink()) {
+      violations.push("assets: symbolic links are forbidden in SVG asset directories");
+      return { scannedCount: 0, violations };
+    }
+    if (assetsStat.isDirectory()) {
+      scanRoot = assetsDir;
+    }
+  }
+
   const svgRelPaths: string[] = [];
-  collectSvgFiles(scanRoot, absTarget, svgRelPaths);
+  collectSvgFiles(scanRoot, absTarget, svgRelPaths, violations);
   svgRelPaths.sort();
 
-  const violations: string[] = [];
   for (const rel of svgRelPaths) {
     const content = readFileSync(path.resolve(absTarget, rel), "utf8");
     violations.push(...sanitizeSvgContent(rel, content));

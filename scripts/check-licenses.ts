@@ -27,84 +27,155 @@ export interface LicenseViolation {
   readonly reason: string;
 }
 
+type SpdxToken =
+  | { readonly kind: "lparen" }
+  | { readonly kind: "rparen" }
+  | { readonly kind: "or" }
+  | { readonly kind: "and" }
+  | { readonly kind: "id"; readonly value: string };
+
+type SpdxAst =
+  | { readonly kind: "id"; readonly value: string }
+  | { readonly kind: "or"; readonly left: SpdxAst; readonly right: SpdxAst }
+  | { readonly kind: "and"; readonly left: SpdxAst; readonly right: SpdxAst };
+
+const SPDX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9.+-]*$/;
+
+function tokenizeSpdxExpression(expression: string): SpdxToken[] | null {
+  const tokens: SpdxToken[] = [];
+  let i = 0;
+  const len = expression.length;
+
+  while (i < len) {
+    const ch = expression[i]!;
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      tokens.push({ kind: "lparen" });
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      tokens.push({ kind: "rparen" });
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < len && !/\s/.test(expression[i]!) && expression[i] !== "(" && expression[i] !== ")") {
+      i += 1;
+    }
+    const word = expression.slice(start, i);
+    if (word === "OR") {
+      tokens.push({ kind: "or" });
+    } else if (word === "AND") {
+      tokens.push({ kind: "and" });
+    } else if (word === "WITH" || word.toUpperCase() === "OR" || word.toUpperCase() === "AND" || word.toUpperCase() === "WITH") {
+      // Lowercase/mixed-case operators and unsupported WITH clauses are rejected strictly.
+      return null;
+    } else if (SPDX_ID_RE.test(word)) {
+      tokens.push({ kind: "id", value: word });
+    } else {
+      return null;
+    }
+  }
+
+  return tokens;
+}
+
+function parseSpdxExpression(expression: string): SpdxAst | null {
+  const tokens = tokenizeSpdxExpression(expression);
+  if (tokens === null || tokens.length === 0) {
+    return null;
+  }
+  let pos = 0;
+
+  const parsePrimary = (): SpdxAst | null => {
+    const tok = tokens[pos];
+    if (tok === undefined) {
+      return null;
+    }
+    if (tok.kind === "lparen") {
+      pos += 1;
+      const inner = parseOr();
+      if (inner === null) {
+        return null;
+      }
+      const close = tokens[pos];
+      if (close === undefined || close.kind !== "rparen") {
+        return null;
+      }
+      pos += 1;
+      return inner;
+    }
+    if (tok.kind === "id") {
+      pos += 1;
+      return { kind: "id", value: tok.value };
+    }
+    return null;
+  };
+
+  const parseAnd = (): SpdxAst | null => {
+    let left = parsePrimary();
+    if (left === null) {
+      return null;
+    }
+    while (tokens[pos]?.kind === "and") {
+      pos += 1;
+      const right = parsePrimary();
+      if (right === null) {
+        return null;
+      }
+      left = { kind: "and", left, right };
+    }
+    return left;
+  };
+
+  const parseOr = (): SpdxAst | null => {
+    let left = parseAnd();
+    if (left === null) {
+      return null;
+    }
+    while (tokens[pos]?.kind === "or") {
+      pos += 1;
+      const right = parseAnd();
+      if (right === null) {
+        return null;
+      }
+      left = { kind: "or", left, right };
+    }
+    return left;
+  };
+
+  const ast = parseOr();
+  if (ast === null || pos !== tokens.length) {
+    return null;
+  }
+  return ast;
+}
+
+function evaluateSpdxAst(ast: SpdxAst): boolean {
+  switch (ast.kind) {
+    case "id":
+      return ALLOWED_LICENSES.has(ast.value);
+    case "or":
+      return evaluateSpdxAst(ast.left) || evaluateSpdxAst(ast.right);
+    case "and":
+      return evaluateSpdxAst(ast.left) && evaluateSpdxAst(ast.right);
+  }
+}
+
 /**
- * Evaluates a simple or compound SPDX license expression (supporting `OR`, `AND`, and parentheses)
- * against `ALLOWED_LICENSES`.
+ * Strictly parses and validates a complete SPDX license expression (supporting `OR`, `AND`,
+ * and balanced parentheses with full syntax validation across all branches) against `ALLOWED_LICENSES`.
  */
 export function isLicenseExpressionAllowed(expression: string): boolean {
-  const trimmed = expression.trim();
-  if (trimmed.length === 0) {
+  const ast = parseSpdxExpression(expression);
+  if (ast === null) {
     return false;
   }
-
-  // Strip matching outer parentheses
-  const stripParens = (expr: string): string => {
-    let s = expr.trim();
-    while (s.startsWith("(") && s.endsWith(")")) {
-      let depth = 0;
-      let wrapsAll = true;
-      for (let i = 0; i < s.length; i += 1) {
-        if (s[i] === "(") depth += 1;
-        else if (s[i] === ")") depth -= 1;
-        if (depth === 0 && i < s.length - 1) {
-          wrapsAll = false;
-          break;
-        }
-      }
-      if (!wrapsAll) break;
-      s = s.slice(1, -1).trim();
-    }
-    return s;
-  };
-
-  const splitTopLevel = (expr: string, op: "OR" | "AND"): string[] => {
-    const parts: string[] = [];
-    let depth = 0;
-    let start = 0;
-    const token = ` ${op} `;
-    for (let i = 0; i < expr.length; i += 1) {
-      if (expr[i] === "(") depth += 1;
-      else if (expr[i] === ")") depth -= 1;
-      else if (depth === 0 && expr.slice(i, i + token.length) === token) {
-        parts.push(expr.slice(start, i));
-        i += token.length - 1;
-        start = i + 1;
-      }
-    }
-    parts.push(expr.slice(start));
-    return parts;
-  };
-
-  // First verify balanced parentheses across the entire expression before evaluating branches.
-  let parenDepth = 0;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    if (trimmed[i] === "(") parenDepth += 1;
-    else if (trimmed[i] === ")") {
-      parenDepth -= 1;
-      if (parenDepth < 0) return false;
-    }
-  }
-  if (parenDepth !== 0) {
-    return false;
-  }
-
-  const evalExpr = (raw: string): boolean => {
-    const s = stripParens(raw);
-    if (s.length === 0) return false;
-    const orParts = splitTopLevel(s, "OR");
-    if (orParts.length > 1) {
-      if (orParts.some((p) => p.trim().length === 0)) return false;
-      return orParts.some((part) => evalExpr(part));
-    }
-    const andParts = splitTopLevel(s, "AND");
-    if (andParts.length > 1) {
-      if (andParts.some((p) => p.trim().length === 0)) return false;
-      return andParts.every((part) => evalExpr(part));
-    }
-    return ALLOWED_LICENSES.has(s);
-  };
-
-  return evalExpr(trimmed);
+  return evaluateSpdxAst(ast);
 }
 
 function extractPackageName(pkgPath: string, entry: Record<string, unknown>): string {

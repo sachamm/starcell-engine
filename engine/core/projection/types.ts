@@ -130,6 +130,7 @@ export interface ObservedState {
   readonly actionCount: number;
   readonly turnContext?: ObservedTurnContext;
   readonly planets?: readonly ObservedPlanet[];
+  readonly eliminatedOperativeCountsByRole?: Readonly<Record<Role, number>>;
   readonly deckSummary?: ObservedDeckSummary;
   readonly lastKnown?: readonly LastKnownSnapshot[];
   readonly undoStatus?: UndoStatus;

@@ -1,21 +1,32 @@
+import type { RecordedAction } from "./actions.js";
+import type { UnitTemplateDef } from "./campaign.js";
 import { canonicalStringify, deepCloneJson } from "./canonical.js";
 import type { OpaqueSaveBlob } from "./client.js";
+import { ALL_DECISION_KINDS, type DecisionKind } from "./decisions.js";
 import type { EventLogEntry } from "./events.js";
-import type { PromptId, Role } from "./ids.js";
+import type { EntityId, PromptId, Role, UnitTemplateId } from "./ids.js";
 import { checkStateInvariants, type InvariantCheckOptions } from "./invariants.js";
 import type { PresentationBeat } from "./presentation.js";
+import {
+  ALLOWED_BOARD_PATCH_KINDS,
+  collectConcealedEnemyUnitIds,
+  countVisibleEventsForRole,
+  extractProcedureRoot,
+  materializeSingleEventForRole,
+} from "./projection/index.js";
 import type {
   AgentContinuationState,
   ReplayHeader,
   ReplayRecord,
 } from "./replay-types.js";
-import { restoreRng, RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "./rng.js";
+import { getTotalDraws, restoreRng, RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "./rng.js";
 import type { BarrierCommitments } from "./scheduler/types.js";
 import type { GameState } from "./state.js";
 import type { UndoBarrierReason } from "./undo.js";
-import type { SerializedUndoState } from "./undo-runtime.js";
+import { DEFAULT_UNDO_ALLOWLIST, type SerializedUndoState } from "./undo-runtime.js";
 
 const VALID_ROLES: ReadonlySet<string> = new Set(["insurgent", "hegemony"]);
+const VALID_DECISION_KINDS: ReadonlySet<string> = new Set(ALL_DECISION_KINDS);
 const VALID_UNDO_REASONS: ReadonlySet<UndoBarrierReason> = new Set([
   "no_reversible_checkpoint",
   "rng_consumed",
@@ -31,6 +42,238 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export interface RecordedActionValidationOptions {
+  readonly expectedRevision?: number;
+  readonly requirePhase1?: boolean;
+}
+
+/**
+ * Shared strict command-record validator used across save import, replay verification,
+ * and host replay dispatch. Enforces canonical equality of redundant fields (`action.type`,
+ * `action.promptId`, `action.data` vs `gameAction` & `promptId`) and strict undo record shape.
+ */
+export function validateRecordedAction(
+  rawRecord: unknown,
+  options: RecordedActionValidationOptions = {},
+): { readonly ok: true; readonly record: RecordedAction } | { readonly ok: false; readonly code: string; readonly message: string } {
+  if (!isPlainRecord(rawRecord)) {
+    return {
+      ok: false,
+      code: "INVALID_ACTION",
+      message: "Command record must be a plain object.",
+    };
+  }
+  const revision = rawRecord["revision"];
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) {
+    return {
+      ok: false,
+      code: "REPLAY_REVISION_GAP",
+      message: `Command record has invalid revision "${String(revision)}".`,
+    };
+  }
+  if (options.expectedRevision !== undefined && revision !== options.expectedRevision) {
+    return {
+      ok: false,
+      code: "REPLAY_REVISION_GAP",
+      message: `Expected contiguous revision ${options.expectedRevision}, got ${revision}.`,
+    };
+  }
+  const turn = rawRecord["turn"];
+  if (typeof turn !== "number" || !Number.isSafeInteger(turn) || turn < 1) {
+    return {
+      ok: false,
+      code: "INVALID_ACTION",
+      message: `Command record at revision ${revision} has invalid turn.`,
+    };
+  }
+  const phase = rawRecord["phase"];
+  if (typeof phase !== "string" || phase.length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_ACTION",
+      message: `Command record at revision ${revision} has invalid phase.`,
+    };
+  }
+  const role = rawRecord["role"];
+  if (typeof role !== "string" || !VALID_ROLES.has(role)) {
+    return {
+      ok: false,
+      code: "INVALID_ACTION",
+      message: `Command record at revision ${revision} has invalid role.`,
+    };
+  }
+  const action = rawRecord["action"];
+  if (!isPlainRecord(action) || typeof action["type"] !== "string" || action["type"].length === 0) {
+    return {
+      ok: false,
+      code: "INVALID_ACTION",
+      message: `Command record at revision ${revision} has malformed action.`,
+    };
+  }
+
+  const isUndo = action["type"] === "system.undo";
+  if (isUndo) {
+    if (
+      rawRecord["gameAction"] !== undefined ||
+      rawRecord["promptId"] !== undefined ||
+      action["promptId"] !== undefined
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Undo command record at revision ${revision} must not include gameAction or promptId.`,
+      };
+    }
+    const data = action["data"];
+    if (!isPlainRecord(data)) {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Undo command record at revision ${revision} must include action.data object.`,
+      };
+    }
+    const restoredRev = data["restoredCheckpointRevision"];
+    if (
+      typeof restoredRev !== "number" ||
+      !Number.isSafeInteger(restoredRev) ||
+      restoredRev < 0 ||
+      restoredRev >= revision
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Undo command record at revision ${revision} has invalid restoredCheckpointRevision.`,
+      };
+    }
+    return { ok: true, record: rawRecord as unknown as RecordedAction };
+  }
+
+  const hasGameAction = rawRecord["gameAction"] !== undefined;
+  if (hasGameAction || options.requirePhase1 === true) {
+    const gameAction = rawRecord["gameAction"];
+    if (
+      !isPlainRecord(gameAction) ||
+      typeof gameAction["kind"] !== "string" ||
+      !VALID_DECISION_KINDS.has(gameAction["kind"]) ||
+      !isPlainRecord(gameAction["payload"])
+    ) {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Phase 1 command record at revision ${revision} has invalid or missing gameAction.`,
+      };
+    }
+    const promptId = rawRecord["promptId"];
+    if (typeof promptId !== "string" || promptId.length === 0) {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Phase 1 command record at revision ${revision} is missing promptId.`,
+      };
+    }
+    if (action["type"] !== gameAction["kind"]) {
+      return {
+        ok: false,
+        code: "REPLAY_ACTION_TYPE_MISMATCH",
+        message: `Recorded action.type "${action["type"]}" does not match gameAction.kind "${gameAction["kind"]}" at revision ${revision}.`,
+      };
+    }
+    if (action["promptId"] !== promptId) {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Recorded action.promptId does not match record.promptId at revision ${revision}.`,
+      };
+    }
+    let payloadJson: string;
+    let actionDataJson: string;
+    try {
+      payloadJson = canonicalStringify(gameAction["payload"]);
+      actionDataJson =
+        action["data"] === undefined ? "" : canonicalStringify(action["data"]);
+    } catch {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Command record at revision ${revision} contains non-canonical JSON values.`,
+      };
+    }
+    if (action["data"] === undefined || actionDataJson !== payloadJson) {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Recorded action.data does not canonically match gameAction.payload at revision ${revision}.`,
+      };
+    }
+    return { ok: true, record: rawRecord as unknown as RecordedAction };
+  }
+
+  // Phase 0 compatibility command record
+  if (
+    action["promptId"] !== undefined &&
+    (typeof action["promptId"] !== "string" || action["promptId"].length === 0)
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_ACTION",
+      message: `Command record at revision ${revision} has invalid action.promptId.`,
+    };
+  }
+  if (
+    rawRecord["promptId"] !== undefined &&
+    rawRecord["promptId"] !== action["promptId"]
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_ACTION",
+      message: `Command record at revision ${revision} has mismatched promptId.`,
+    };
+  }
+  if (action["data"] !== undefined) {
+    try {
+      canonicalStringify(action["data"]);
+    } catch {
+      return {
+        ok: false,
+        code: "INVALID_ACTION",
+        message: `Command record at revision ${revision} has non-JSON action.data.`,
+      };
+    }
+  }
+  return { ok: true, record: rawRecord as unknown as RecordedAction };
+}
+
+function isIdentCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 45
+  );
+}
+
+function hasTokenMatch(text: string, token: string): boolean {
+  if (token.length === 0 || text.length < token.length) {
+    return false;
+  }
+  let from = 0;
+  while (from <= text.length - token.length) {
+    const idx = text.indexOf(token, from);
+    if (idx === -1) {
+      return false;
+    }
+    const end = idx + token.length;
+    const leftOk = idx === 0 || !isIdentCharCode(text.charCodeAt(idx - 1));
+    const rightOk = end === text.length || !isIdentCharCode(text.charCodeAt(end));
+    if (leftOk && rightOk) {
+      return true;
+    }
+    from = idx + 1;
+  }
+  return false;
 }
 
 /**
@@ -257,6 +500,8 @@ export interface SaveValidationExpectations {
   readonly scenarioId?: string;
   readonly requireBoard?: boolean;
   readonly invariants?: InvariantCheckOptions;
+  readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
+  readonly undoAllowlist?: ReadonlySet<DecisionKind>;
 }
 
 /**
@@ -437,7 +682,7 @@ export function deserializeSaveBlob(
     );
   }
 
-  // Validate RNG protocol and seed parity with header.
+  // Validate RNG protocol and seed parity with header, and normalize RNG BEFORE hashing (C-P2-8).
   let restoredRng;
   try {
     restoredRng = restoreRng(state.rng);
@@ -450,6 +695,10 @@ export function deserializeSaveBlob(
   if (restoredRng.seed !== header.rng.seed) {
     throw new ReplayValidationError("RNG_SEED_MISMATCH", "State RNG seed does not match header.");
   }
+  const normalizedState: GameState = {
+    ...state,
+    rng: restoredRng,
+  };
 
   // Validate state fingerprints match header if populated on state.
   if (state.rulesFingerprint !== undefined && state.rulesFingerprint !== header.rulesFingerprint) {
@@ -503,7 +752,7 @@ export function deserializeSaveBlob(
 
   // Validate committed-boundary conservation and frame/prompt structural invariants BEFORE
   // inspecting activeDecisionWindow.prompts or barrierCommitments (prevents native TypeErrors).
-  const inv = checkStateInvariants(state, expected?.invariants);
+  const inv = checkStateInvariants(normalizedState, expected?.invariants);
   if (!inv.ok) {
     throw new ReplayValidationError(
       "INVARIANT_VIOLATION",
@@ -616,12 +865,12 @@ export function deserializeSaveBlob(
     );
   }
 
-  // Verify semantic state hash (including pending simultaneous commitments, with legacy v1 fallback).
+  // Verify semantic state hash on normalized RNG state (including pending simultaneous commitments, with legacy v1 fallback).
   const declaredHash = snap["stateHash"];
   if (typeof declaredHash !== "string" || !SHA256_HEX_RE.test(declaredHash)) {
     throw new ReplayValidationError("INVALID_STATE_HASH", "Save snapshot missing valid stateHash.");
   }
-  const actualHash = computeStateHash(state, { barrierCommitments });
+  const actualHash = computeStateHash(normalizedState, { barrierCommitments });
   const hashVersion = snap["stateHashVersion"];
   if (hashVersion !== undefined && hashVersion !== 1 && hashVersion !== 2) {
     throw new ReplayValidationError(
@@ -631,10 +880,10 @@ export function deserializeSaveBlob(
   }
   let legacyHashMatches = false;
   if ((hashVersion === undefined || hashVersion === 1) && actualHash !== declaredHash) {
-    if (barrierCommitments !== null && computeStateHash(state) === declaredHash) {
+    if (barrierCommitments !== null && computeStateHash(normalizedState) === declaredHash) {
       legacyHashMatches = true;
     } else if (agentContinuation !== undefined) {
-      const { actionLog: _a, ...withoutLog } = state;
+      const { actionLog: _a, ...withoutLog } = normalizedState;
       const legacyContHash = computeCanonicalHash({
         state: withoutLog,
         ...(barrierCommitments !== null ? { barrierCommitments } : {}),
@@ -652,50 +901,58 @@ export function deserializeSaveBlob(
     );
   }
 
-  // Validate replayPosition & actionLog completeness (R1-P1-4, RC1-P2-7).
+  // Validate replayPosition & actionLog completeness using shared strict command-record validator (C-P2-6).
   const isCurrentVersionSave = hashVersion === 2;
+  const requirePhase1Records = normalizedState.board !== undefined;
   if (isCurrentVersionSave) {
     if (
       typeof snap["replayPosition"] !== "number" ||
       !Number.isSafeInteger(snap["replayPosition"]) ||
-      snap["replayPosition"] !== state.actionLog.length
+      snap["replayPosition"] !== normalizedState.actionLog.length
     ) {
       throw new ReplayValidationError(
         "REPLAY_POSITION_MISMATCH",
-        `Save snapshot replayPosition (${String(snap["replayPosition"])}) does not match actionLog length (${state.actionLog.length}).`,
+        `Save snapshot replayPosition (${String(snap["replayPosition"])}) does not match actionLog length (${normalizedState.actionLog.length}).`,
       );
     }
-    if (state.actionLog.length !== state.revision) {
+    if (normalizedState.actionLog.length !== normalizedState.revision) {
       throw new ReplayValidationError(
         "REPLAY_POSITION_MISMATCH",
-        `Current-version save actionLog length (${state.actionLog.length}) must match state.revision (${state.revision}).`,
+        `Current-version save actionLog length (${normalizedState.actionLog.length}) must match state.revision (${normalizedState.revision}).`,
       );
-    }
-    for (let i = 0; i < state.actionLog.length; i += 1) {
-      const rec = state.actionLog[i];
-      if (!isPlainRecord(rec) || rec["revision"] !== i + 1) {
-        throw new ReplayValidationError(
-          "REPLAY_POSITION_MISMATCH",
-          `Current-version save actionLog has non-contiguous revision at index ${i}.`,
-        );
-      }
     }
   } else if (snap["replayPosition"] !== undefined) {
     if (
       typeof snap["replayPosition"] !== "number" ||
       !Number.isSafeInteger(snap["replayPosition"]) ||
-      snap["replayPosition"] !== state.actionLog.length
+      snap["replayPosition"] !== normalizedState.actionLog.length
     ) {
       throw new ReplayValidationError(
         "REPLAY_POSITION_MISMATCH",
-        `Save snapshot replayPosition (${String(snap["replayPosition"])}) does not match actionLog length (${state.actionLog.length}).`,
+        `Save snapshot replayPosition (${String(snap["replayPosition"])}) does not match actionLog length (${normalizedState.actionLog.length}).`,
       );
     }
   }
-  const replayPosition = state.actionLog.length;
+
+  if (normalizedState.actionLog.length !== normalizedState.revision) {
+    throw new ReplayValidationError(
+      "REPLAY_POSITION_MISMATCH",
+      `Save snapshot actionLog length (${normalizedState.actionLog.length}) must match state.revision (${normalizedState.revision}).`,
+    );
+  }
+  for (let i = 0; i < normalizedState.actionLog.length; i += 1) {
+    const recCheck = validateRecordedAction(normalizedState.actionLog[i], {
+      expectedRevision: i + 1,
+      requirePhase1: requirePhase1Records,
+    });
+    if (!recCheck.ok) {
+      throw new ReplayValidationError(recCheck.code, recCheck.message);
+    }
+  }
+  const replayPosition = normalizedState.actionLog.length;
 
   // Validate persisted stateHashesByRevision history BEFORE undo checkpoint lineage check.
-  let stateHashesByRevision: Readonly<Record<number, string>> | undefined;
+  let stateHashesByRevision: Record<number, string> | undefined;
   if (snap["stateHashesByRevision"] !== undefined) {
     if (!isPlainRecord(snap["stateHashesByRevision"])) {
       throw new ReplayValidationError(
@@ -709,7 +966,7 @@ export function deserializeSaveBlob(
       if (
         !/^(?:0|[1-9][0-9]*)$/.test(revKey) ||
         !Number.isSafeInteger(revNum) ||
-        revNum > state.revision
+        revNum > normalizedState.revision
       ) {
         throw new ReplayValidationError(
           "INVALID_STATE_HASH_HISTORY",
@@ -724,12 +981,12 @@ export function deserializeSaveBlob(
       }
       validatedHistory[revNum] = hashVal;
     }
-    if (validatedHistory[state.revision] !== undefined) {
-      if (validatedHistory[state.revision] === actualHash) {
+    if (validatedHistory[normalizedState.revision] !== undefined) {
+      if (validatedHistory[normalizedState.revision] === actualHash) {
         // Already current v2 hash
-      } else if (legacyHashMatches && validatedHistory[state.revision] === declaredHash) {
+      } else if (legacyHashMatches && validatedHistory[normalizedState.revision] === declaredHash) {
         // Normalize migrated legacy current-revision hash so re-serialization stays consistent.
-        validatedHistory[state.revision] = actualHash;
+        validatedHistory[normalizedState.revision] = actualHash;
       } else {
         throw new ReplayValidationError(
           "STATE_HASH_MISMATCH",
@@ -740,7 +997,8 @@ export function deserializeSaveBlob(
     stateHashesByRevision = validatedHistory;
   }
 
-  // On current-version saves, require complete contiguous stateHashesByRevision for 0..state.revision (RC1-P2-7).
+  // Enforce complete contiguous stateHashesByRevision for 0..state.revision so legacy saves migrate cleanly to v2
+  // (reconstructing current revision hash when revision === 0 or prior revisions 0..rev-1 are present; rejecting safely otherwise).
   if (isCurrentVersionSave) {
     if (stateHashesByRevision === undefined) {
       throw new ReplayValidationError(
@@ -748,7 +1006,7 @@ export function deserializeSaveBlob(
         "Current-version save snapshot must include stateHashesByRevision.",
       );
     }
-    for (let rev = 0; rev <= state.revision; rev += 1) {
+    for (let rev = 0; rev <= normalizedState.revision; rev += 1) {
       if (stateHashesByRevision[rev] === undefined) {
         throw new ReplayValidationError(
           "INVALID_STATE_HASH_HISTORY",
@@ -756,9 +1014,23 @@ export function deserializeSaveBlob(
         );
       }
     }
+  } else {
+    const migratedHistory: Record<number, string> = {
+      ...(stateHashesByRevision ?? {}),
+      [normalizedState.revision]: actualHash,
+    };
+    for (let rev = 0; rev <= normalizedState.revision; rev += 1) {
+      if (migratedHistory[rev] === undefined) {
+        throw new ReplayValidationError(
+          "INVALID_STATE_HASH_HISTORY",
+          `Legacy save snapshot at revision ${normalizedState.revision} cannot be migrated because historical state hash for revision ${rev} is missing.`,
+        );
+      }
+    }
+    stateHashesByRevision = migratedHistory;
   }
 
-  // Validate undoState checkpoint lineage, viewRevision, action history, and historical hash (R1-P1-4, P2-6).
+  // Validate undoState checkpoint lineage, immediate predecessor, reversibility, and historical hash (C-P1-5).
   let undoState: SerializedUndoState | null = null;
   if (snap["undoState"] !== undefined && snap["undoState"] !== null) {
     const rawUndo = snap["undoState"];
@@ -775,6 +1047,12 @@ export function deserializeSaveBlob(
     }
     const rawCp = rawUndo["checkpoint"];
     if (rawCp !== null && rawCp !== undefined) {
+      if (rawReason !== null && rawReason !== undefined) {
+        throw new ReplayValidationError(
+          "INVALID_UNDO_STATE",
+          "Undo state with active checkpoint must have blockedReason === null.",
+        );
+      }
       if (
         !isPlainRecord(rawCp) ||
         typeof rawCp["role"] !== "string" ||
@@ -790,17 +1068,20 @@ export function deserializeSaveBlob(
         throw new ReplayValidationError("INVALID_UNDO_STATE", "Malformed undoState.checkpoint.");
       }
       const cpRole = rawCp["role"] as Role;
+      const opponentRole: Role = cpRole === "insurgent" ? "hegemony" : "insurgent";
       const cpAuthRev = rawCp["checkpointAuthoritativeRevision"] as number;
       const cpViewRev = rawCp["checkpointViewRevision"] as number;
-      const cpState = deepCloneJson(rawCp["state"] as unknown as GameState);
-      if (cpAuthRev >= state.revision || cpState.revision !== cpAuthRev) {
+      const cpStateRaw = deepCloneJson(rawCp["state"] as unknown as GameState);
+
+      // Must be the immediately preceding authoritative revision (single-step local undo).
+      if (cpAuthRev !== normalizedState.revision - 1 || cpStateRaw.revision !== cpAuthRev) {
         throw new ReplayValidationError(
           "UNDO_LINEAGE_MISMATCH",
-          "Undo checkpoint authoritative revision is inconsistent with snapshot revision.",
+          "Undo checkpoint must reference the immediately preceding authoritative revision.",
         );
       }
-      const cpOwnViewRev = cpState.viewRevisions?.[cpRole] ?? cpState.revision;
-      const currentSeatViewRev = state.viewRevisions?.[cpRole] ?? state.revision;
+      const cpOwnViewRev = cpStateRaw.viewRevisions?.[cpRole] ?? cpStateRaw.revision;
+      const currentSeatViewRev = normalizedState.viewRevisions?.[cpRole] ?? normalizedState.revision;
       if (cpViewRev !== cpOwnViewRev || cpViewRev > currentSeatViewRev) {
         throw new ReplayValidationError(
           "UNDO_LINEAGE_MISMATCH",
@@ -808,9 +1089,9 @@ export function deserializeSaveBlob(
         );
       }
       if (
-        cpState.campaignId !== header.campaignId ||
-        cpState.scenarioId !== header.scenarioId ||
-        cpState.turn > state.turn
+        cpStateRaw.campaignId !== header.campaignId ||
+        cpStateRaw.scenarioId !== header.scenarioId ||
+        cpStateRaw.turn > normalizedState.turn
       ) {
         throw new ReplayValidationError(
           "UNDO_LINEAGE_MISMATCH",
@@ -819,7 +1100,7 @@ export function deserializeSaveBlob(
       }
       let cpRng;
       try {
-        cpRng = restoreRng(cpState.rng);
+        cpRng = restoreRng(cpStateRaw.rng);
       } catch {
         throw new ReplayValidationError("UNDO_LINEAGE_MISMATCH", "Undo checkpoint has invalid RNG state.");
       }
@@ -829,6 +1110,10 @@ export function deserializeSaveBlob(
           "Undo checkpoint RNG seed does not match header.",
         );
       }
+      const cpState: GameState = {
+        ...cpStateRaw,
+        rng: cpRng,
+      };
       const cpInv = checkStateInvariants(cpState, expected?.invariants);
       if (!cpInv.ok) {
         throw new ReplayValidationError(
@@ -836,22 +1121,25 @@ export function deserializeSaveBlob(
           `Undo checkpoint failed invariants: ${cpInv.violations.map((v) => v.code).join(", ")}.`,
         );
       }
-      // Verify action-history prefix lineage
-      if (cpState.actionLog.length > state.actionLog.length) {
+      // Verify exact immediately-preceding actionLog prefix and same-seat allowlisted command
+      if (
+        normalizedState.actionLog.length < 1 ||
+        cpState.actionLog.length !== normalizedState.actionLog.length - 1
+      ) {
         throw new ReplayValidationError(
           "UNDO_LINEAGE_MISMATCH",
-          "Undo checkpoint actionLog is longer than current snapshot actionLog.",
+          "Undo checkpoint actionLog must precede snapshot actionLog by exactly one command.",
         );
       }
       for (let i = 0; i < cpState.actionLog.length; i += 1) {
-        if (canonicalStringify(cpState.actionLog[i]) !== canonicalStringify(state.actionLog[i])) {
+        if (canonicalStringify(cpState.actionLog[i]) !== canonicalStringify(normalizedState.actionLog[i])) {
           throw new ReplayValidationError(
             "UNDO_LINEAGE_MISMATCH",
             "Undo checkpoint actionLog diverges from snapshot action history.",
           );
         }
       }
-      // Require mandatory historical state hash entries for revision 0 and every undo checkpoint (RC1-P1-3).
+      // Require mandatory historical state hash entries for revision 0 and every undo checkpoint BEFORE barrier checks.
       if (
         stateHashesByRevision === undefined ||
         stateHashesByRevision[0] === undefined ||
@@ -867,6 +1155,147 @@ export function deserializeSaveBlob(
           "UNDO_LINEAGE_MISMATCH",
           "Undo checkpoint state hash does not match recorded historical stateHash.",
         );
+      }
+
+      const intervening = normalizedState.actionLog[normalizedState.actionLog.length - 1]!;
+      if (intervening.role !== cpRole || intervening.action.type === "system.undo") {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid because the intervening command was not a reversible same-seat command.",
+        );
+      }
+      const allowlist = expected?.undoAllowlist ?? DEFAULT_UNDO_ALLOWLIST;
+      const interveningKind = intervening.gameAction?.kind ?? intervening.action.type;
+      if (!allowlist.has(interveningKind as DecisionKind)) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          `Intervening action "${interveningKind}" is not reversible.`,
+        );
+      }
+
+      // Validate all reversibility barriers between checkpoint and current state:
+      // 1. Terminal outcome
+      if (
+        normalizedState.phase === "game_over" ||
+        (normalizedState.board !== undefined && normalizedState.board.outcome !== null)
+      ) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid on a terminal state.",
+        );
+      }
+      // 2. Simultaneous commitment barrier
+      if (
+        barrierCommitments !== null ||
+        cpState.activeDecisionWindow?.mode === "simultaneous" ||
+        normalizedState.activeDecisionWindow?.mode === "simultaneous"
+      ) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid across a simultaneous commitment barrier.",
+        );
+      }
+      // 3. RNG consumption
+      if (
+        getTotalDraws(restoredRng) !== getTotalDraws(cpRng) ||
+        canonicalStringify(restoredRng) !== canonicalStringify(cpRng)
+      ) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid because RNG draws occurred in the intervening transaction.",
+        );
+      }
+      // 4. Card access / deck mutation
+      if (
+        canonicalStringify(cpState.actionDeck ?? null) !==
+        canonicalStringify(normalizedState.actionDeck ?? null)
+      ) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid because Action Deck state changed in the intervening transaction.",
+        );
+      }
+      // 5. Event prefix & card/disclosure checks
+      const cpEvents = cpState.events ?? [];
+      const curEvents = normalizedState.events ?? [];
+      if (curEvents.length < cpEvents.length) {
+        throw new ReplayValidationError(
+          "UNDO_LINEAGE_MISMATCH",
+          "Snapshot event stream is shorter than undo checkpoint event stream.",
+        );
+      }
+      for (let i = 0; i < cpEvents.length; i += 1) {
+        if (canonicalStringify(cpEvents[i]) !== canonicalStringify(curEvents[i])) {
+          throw new ReplayValidationError(
+            "UNDO_LINEAGE_MISMATCH",
+            "Undo checkpoint events diverge from snapshot event stream.",
+          );
+        }
+      }
+      const interveningEvents = curEvents.slice(cpEvents.length);
+      if (
+        interveningEvents.some(
+          (e) =>
+            e.kind.startsWith("deck.") ||
+            e.kind.startsWith("card.") ||
+            e.kind.startsWith("mission.card"),
+        )
+      ) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid because a card/deck event occurred.",
+        );
+      }
+      if (
+        countVisibleEventsForRole(curEvents, opponentRole) >
+        countVisibleEventsForRole(cpEvents, opponentRole)
+      ) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid because an opponent-visible event occurred.",
+        );
+      }
+      const cpOppViewRev = cpState.viewRevisions?.[opponentRole] ?? cpState.revision;
+      const curOppViewRev = normalizedState.viewRevisions?.[opponentRole] ?? normalizedState.revision;
+      if (curOppViewRev !== cpOppViewRev) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid because opponent viewRevision changed.",
+        );
+      }
+      if (
+        canonicalStringify(cpState.revealGrants ?? []) !==
+        canonicalStringify(normalizedState.revealGrants ?? [])
+      ) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid because revealGrants changed in the intervening transaction.",
+        );
+      }
+      if (!cpState.secretBase.revealed && normalizedState.secretBase.revealed) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid because secretBase was revealed.",
+        );
+      }
+      if (
+        canonicalStringify(cpState.lastKnownByRole ?? null) !==
+        canonicalStringify(normalizedState.lastKnownByRole ?? null)
+      ) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint is invalid because lastKnown snapshots changed.",
+        );
+      }
+      if (cpState.board !== undefined && normalizedState.board !== undefined) {
+        for (const [uid, curUnit] of Object.entries(normalizedState.board.units)) {
+          if (curUnit.revealed && cpState.board.units[uid]?.revealed === false) {
+            throw new ReplayValidationError(
+              "UNDO_BARRIER_VIOLATION",
+              `Undo checkpoint is invalid because unit "${uid}" was revealed.`,
+            );
+          }
+        }
       }
     }
     undoState = deepCloneJson(rawUndo as unknown as SerializedUndoState);
@@ -968,6 +1397,32 @@ export function deserializeSaveBlob(
           `projectedHistory for role "${r}" length does not match authoritative visible events.`,
         );
       }
+
+      const board = normalizedState.board;
+      const unitTemplatesById = expected?.unitTemplatesById;
+      const allEnemyUnitIds = new Set<EntityId>();
+      if (board !== undefined) {
+        for (const u of Object.values(board.units)) {
+          if (u.role !== r) {
+            allEnemyUnitIds.add(u.id);
+          }
+        }
+      }
+      const currentlyConcealed =
+        board !== undefined
+          ? collectConcealedEnemyUnitIds(board, r, {
+              ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
+              ...(normalizedState.revealGrants !== undefined
+                ? { revealGrants: normalizedState.revealGrants }
+                : {}),
+            })
+          : new Set<EntityId>();
+
+      const lastKnownByEntity = new Map<EntityId, number>();
+      for (const snapLk of normalizedState.lastKnownByRole?.[r] ?? []) {
+        lastKnownByEntity.set(snapLk.entityId, snapLk.observedSeq);
+      }
+
       const globalToLocal = new Map<number, number>();
       for (let i = 0; i < expectedVisible.length; i += 1) {
         const authEvt = expectedVisible[i]!;
@@ -998,12 +1453,12 @@ export function deserializeSaveBlob(
         const beat = persistedBeats[i];
         if (
           !isPlainRecord(beat) ||
-          typeof beat["beatId"] !== "string" ||
+          beat["beatId"] !== `beat_${localSeq}` ||
           beat["seq"] !== localSeq ||
           beat["kind"] !== authEvt.kind ||
           beat["actorRole"] !== authEvt.actorRole ||
-          typeof beat["summary"] !== "string" ||
-          (beat["procedureRoot"] !== null && typeof beat["procedureRoot"] !== "string") ||
+          beat["summary"] !== entry["summary"] ||
+          beat["procedureRoot"] !== extractProcedureRoot(authEvt) ||
           beat["causalParentSeq"] !== expectedCausalParent ||
           !isPlainRecord(beat["detail"]) ||
           !Array.isArray(beat["patches"])
@@ -1017,15 +1472,114 @@ export function deserializeSaveBlob(
           if (
             !isPlainRecord(patch) ||
             typeof patch["kind"] !== "string" ||
+            !ALLOWED_BOARD_PATCH_KINDS.has(patch["kind"]) ||
             !Array.isArray(patch["entityIds"]) ||
             !(patch["entityIds"] as unknown[]).every((id) => typeof id === "string") ||
             !isPlainRecord(patch["detail"])
           ) {
             throw new ReplayValidationError(
               "INVALID_CONTINUATION",
-              `projectedHistory.beatsByRole.${r}[${i}] contains malformed patch.`,
+              `projectedHistory.beatsByRole.${r}[${i}] contains malformed or unauthorized patch.`,
             );
           }
+        }
+
+        // Regenerate & verify projected entry + beat against authoritative event (C-P1-6).
+        const persistedEntryCanon = canonicalStringify(entry);
+        const persistedBeatCanon = canonicalStringify(beat);
+        const baseProjOpts = {
+          ...(board !== undefined ? { board } : {}),
+          ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
+          ...(normalizedState.revealGrants !== undefined
+            ? { revealGrants: normalizedState.revealGrants }
+            : {}),
+        };
+
+        const currentProj = materializeSingleEventForRole(
+          authEvt,
+          r,
+          localSeq,
+          globalToLocal,
+          baseProjOpts,
+        );
+        let matchedProjection =
+          persistedEntryCanon === canonicalStringify(currentProj.entry) &&
+          persistedBeatCanon === canonicalStringify(currentProj.beat);
+
+        if (!matchedProjection && board !== undefined) {
+          // Check strict all-enemy-concealed occurrence-time visibility (reveal-after-event)
+          const allConcealedProj = materializeSingleEventForRole(
+            authEvt,
+            r,
+            localSeq,
+            globalToLocal,
+            {
+              ...baseProjOpts,
+              overrideConcealedEnemyUnitIds: allEnemyUnitIds,
+            },
+          );
+          if (
+            persistedEntryCanon === canonicalStringify(allConcealedProj.entry) &&
+            persistedBeatCanon === canonicalStringify(allConcealedProj.beat)
+          ) {
+            matchedProjection = true;
+          } else {
+            // Check inferred occurrence-time visibility subset (e.g. temporary reveal-then-hide)
+            const combinedPersisted = `${persistedEntryCanon}\n${persistedBeatCanon}`;
+            const inferredConcealed = new Set<EntityId>();
+            const claimedVisibleWhileNowConcealed: EntityId[] = [];
+            for (const enemyId of allEnemyUnitIds) {
+              if (!hasTokenMatch(combinedPersisted, enemyId)) {
+                inferredConcealed.add(enemyId);
+              } else if (currentlyConcealed.has(enemyId)) {
+                claimedVisibleWhileNowConcealed.push(enemyId);
+              }
+            }
+            const inferredProj = materializeSingleEventForRole(
+              authEvt,
+              r,
+              localSeq,
+              globalToLocal,
+              {
+                ...baseProjOpts,
+                overrideConcealedEnemyUnitIds: inferredConcealed,
+              },
+            );
+            if (
+              persistedEntryCanon === canonicalStringify(inferredProj.entry) &&
+              persistedBeatCanon === canonicalStringify(inferredProj.beat)
+            ) {
+              // Every enemy unit shown in persisted history despite currently being concealed
+              // must have an authorized historical disclosure basis.
+              const allAuthorized = claimedVisibleWhileNowConcealed.every((uid) => {
+                if (authEvt.payload["revealed"] === true) {
+                  return true;
+                }
+                const lkSeq = lastKnownByEntity.get(uid);
+                if (lkSeq !== undefined && lkSeq <= localSeq) {
+                  return true;
+                }
+                if (
+                  authEvt.kind.startsWith("combat.") ||
+                  authEvt.kind.startsWith("search.") ||
+                  authEvt.kind.endsWith(".revealed")
+                ) {
+                  return true;
+                }
+                return false;
+              });
+              if (allAuthorized) {
+                matchedProjection = true;
+              }
+            }
+          }
+        }
+
+        if (!matchedProjection) {
+          throw new ReplayValidationError(
+            "INVALID_CONTINUATION",
+            `projectedHistory for role "${r}" at seq ${localSeq} does not match authorized event projection.`,
+          );
         }
       }
     }
@@ -1042,10 +1596,7 @@ export function deserializeSaveBlob(
 
   return {
     header,
-    state: {
-      ...state,
-      rng: restoredRng,
-    },
+    state: normalizedState,
     stateHash: actualHash,
     stateHashVersion: 2,
     barrierCommitments,
@@ -1230,6 +1781,37 @@ export function verifyReplay(
     }
   }
 
+  // Validate replay.stateHashesByRevision shape up-front so non-plain/null values return typed errors (C-P2-6).
+  if (replay.stateHashesByRevision !== undefined) {
+    if (!isPlainRecord(replay.stateHashesByRevision)) {
+      return {
+        ok: false,
+        code: "INVALID_STATE_HASH_HISTORY",
+        message: "replay.stateHashesByRevision must be a plain object.",
+        failedAtRevision: initialState.revision,
+      };
+    }
+    for (const [revKey, hashVal] of Object.entries(replay.stateHashesByRevision)) {
+      const revNum = Number(revKey);
+      if (!/^(?:0|[1-9][0-9]*)$/.test(revKey) || !Number.isSafeInteger(revNum)) {
+        return {
+          ok: false,
+          code: "INVALID_STATE_HASH_HISTORY",
+          message: `stateHashesByRevision contains invalid or unsafe revision key "${revKey}".`,
+          failedAtRevision: initialState.revision,
+        };
+      }
+      if (typeof hashVal !== "string" || !SHA256_HEX_RE.test(hashVal)) {
+        return {
+          ok: false,
+          code: "INVALID_STATE_HASH_HISTORY",
+          message: `stateHashesByRevision contains invalid hash for revision "${revKey}".`,
+          failedAtRevision: revNum,
+        };
+      }
+    }
+  }
+
   const hashes: Record<number, string> = {};
   const initialHash = hostDriver.getStateHash?.() ?? computeStateHash(initialState);
   hashes[initialState.revision] = initialHash;
@@ -1244,30 +1826,18 @@ export function verifyReplay(
     };
   }
 
+  const requirePhase1Records = initialState.board !== undefined;
   let expectedRevision = initialState.revision;
   for (const record of replay.actions) {
-    const rawRecord: unknown = record;
-    if (
-      !isPlainRecord(rawRecord) ||
-      !isPlainRecord(rawRecord["action"]) ||
-      typeof rawRecord["action"]["type"] !== "string" ||
-      rawRecord["action"]["type"].length === 0
-    ) {
+    const recCheck = validateRecordedAction(record, {
+      expectedRevision: expectedRevision + 1,
+      requirePhase1: requirePhase1Records,
+    });
+    if (!recCheck.ok) {
       return {
         ok: false,
-        code: "INVALID_ACTION",
-        message: `Malformed replay command record at revision ${expectedRevision + 1}.`,
-        failedAtRevision: expectedRevision + 1,
-      };
-    }
-    if (
-      !Number.isInteger(record.revision) ||
-      record.revision !== expectedRevision + 1
-    ) {
-      return {
-        ok: false,
-        code: "REPLAY_REVISION_GAP",
-        message: `Expected contiguous revision ${expectedRevision + 1}, got ${String(record.revision)}.`,
+        code: recCheck.code,
+        message: recCheck.message,
         failedAtRevision: expectedRevision + 1,
       };
     }
@@ -1280,19 +1850,6 @@ export function verifyReplay(
           ok: false,
           code: "REPLAY_METADATA_MISMATCH",
           message: `Recorded turn/phase (${String(record.turn)}/${String(record.phase)}) does not match live state (${preState.turn}/${preState.phase}) at revision ${record.revision}.`,
-          failedAtRevision: record.revision,
-        };
-      }
-      if (
-        record.gameAction !== undefined &&
-        record.gameAction !== null &&
-        typeof record.gameAction === "object" &&
-        record.action.type !== record.gameAction.kind
-      ) {
-        return {
-          ok: false,
-          code: "REPLAY_ACTION_TYPE_MISMATCH",
-          message: `Recorded action.type "${record.action.type}" does not match gameAction.kind "${String(record.gameAction.kind)}" at revision ${record.revision}.`,
           failedAtRevision: record.revision,
         };
       }

@@ -21,6 +21,7 @@ export interface OpaqueSaveBlob {
 export interface ViewVersion<R extends Role = Role> {
   readonly role: R;
   readonly revision: number;
+  readonly sessionGeneration?: number;
 }
 
 export interface DecisionSubmission<R extends Role = Role> {
