@@ -21,7 +21,7 @@ import {
 } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { enforceGalacticCampRemovalForPlanets, recomputeGalacticPlanetsControl } from "./events.js";
-import { recordHqSelfDisclosure } from "./hq-fixed.js";
+import { interruptHqRelocationOnHegemonyEntry, recordHqSelfDisclosure } from "./hq-fixed.js";
 import type {
   AdjustPdbPostureAction,
   DeclareTaxationAction,
@@ -659,7 +659,7 @@ export function applyPurchaseUnits(
       ? recomputeGalacticPlanetsControl(state.planets, updatedUnits, state.ruleset, deployedPlanetIds)
       : state.planets;
 
-  let nextState: GalacticState = {
+  const baseNextState: GalacticState = {
     ...state,
     planets: nextPlanets,
     units: updatedUnits,
@@ -677,6 +677,13 @@ export function applyPurchaseUnits(
         ? "insurgent"
         : "hegemony",
   };
+  let nextState: GalacticState =
+    action.role === "hegemony" && action.purchases.length > 0
+      ? interruptHqRelocationOnHegemonyEntry(
+          baseNextState,
+          action.purchases.map((p) => p.environId),
+        )
+      : baseNextState;
 
   const beats = [];
   const purchaseBeatResult = appendPresentationBeat(nextState, {

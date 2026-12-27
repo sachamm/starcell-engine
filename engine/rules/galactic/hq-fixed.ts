@@ -354,3 +354,42 @@ export function applyTier3HqDestruction(state: GalacticState): GalacticStepResul
 
   return { state: withBeat, beats: [beat] };
 }
+
+/**
+ * Interrupts an in-transit `relocatable_extension` HQ relocation when Hegemony military
+ * enters the HQ's origin environ prior to completion (`docs/RULES_SPEC_T2.md` §4.1–4.2).
+ */
+export function interruptHqRelocationOnHegemonyEntry(
+  state: GalacticState,
+  enteredEnvironIds: Iterable<EnvironId>,
+): GalacticState {
+  if (
+    state.hq.mode !== "relocatable_extension" ||
+    state.hq.destroyed ||
+    state.hq.locationEnvironId === null ||
+    state.hq.inTransitDestinationEnvironId === null
+  ) {
+    return state;
+  }
+  let enteredOrigin = false;
+  for (const eid of enteredEnvironIds) {
+    if (eid === state.hq.locationEnvironId) {
+      enteredOrigin = true;
+      break;
+    }
+  }
+  if (!enteredOrigin) {
+    return state;
+  }
+  const interruptionCooldown =
+    state.ruleset.hqRelocationInterruptionCooldownPlayerTurns ?? 4;
+  return {
+    ...state,
+    hq: {
+      ...state.hq,
+      inTransitDestinationEnvironId: null,
+      inTransitDestinationPlanetId: null,
+      cooldownRemainingPlayerTurns: interruptionCooldown,
+    },
+  };
+}

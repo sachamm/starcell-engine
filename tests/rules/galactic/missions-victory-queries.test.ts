@@ -1279,4 +1279,46 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     }).state;
     assert.equal(nextHeal.operatives["op_ins_prisoner"]?.wounds, 0);
   });
+
+  it("matches explainStrategicAssignment emergencyMovePermitted to VAR-OB-04 destination eligibility", () => {
+    const activeCard = { id: "sa_01", name: "Directive 1", provinceIds: ["prov_1", "prov_2"] };
+    const capOutside = explainStrategicAssignment({
+      turn: 3,
+      activeCard,
+      hqDisclosedOnTurn: null,
+      deckExhausted: false,
+      remainingCardsInQueue: 13,
+      candidateProvinceId: "prov_3",
+      candidateSystemHasCapitalOrSeatOrHomeworld: true,
+      restrictEmergencyCrossProvinceMove: true,
+    });
+    assert.equal(capOutside.kind, "exact");
+    assert.equal(capOutside.value.emergencyMovePermitted, true);
+
+    const nonCapOutside = explainStrategicAssignment({
+      turn: 3,
+      activeCard,
+      hqDisclosedOnTurn: null,
+      deckExhausted: false,
+      remainingCardsInQueue: 13,
+      candidateProvinceId: "prov_3",
+      candidateSystemHasCapitalOrSeatOrHomeworld: false,
+      restrictEmergencyCrossProvinceMove: true,
+    });
+    assert.equal(nonCapOutside.kind, "exact");
+    assert.equal(nonCapOutside.value.emergencyMovePermitted, false);
+
+    const namedProv = explainStrategicAssignment({
+      turn: 3,
+      activeCard,
+      hqDisclosedOnTurn: null,
+      deckExhausted: false,
+      remainingCardsInQueue: 13,
+      candidateProvinceId: "prov_1",
+      candidateSystemHasCapitalOrSeatOrHomeworld: false,
+      restrictEmergencyCrossProvinceMove: true,
+    });
+    assert.equal(namedProv.kind, "exact");
+    assert.equal(namedProv.value.emergencyMovePermitted, true);
+  });
 });

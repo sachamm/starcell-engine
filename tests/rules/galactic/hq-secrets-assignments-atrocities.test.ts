@@ -1695,4 +1695,240 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       false,
     );
   });
+
+  it("requires player choice on multi-option choose_one secrets, treats coupRating 0 as present, restricts enemy_leader_with_military to military_stack, and interrupts HQ relocation on origin entry", () => {
+    const base = {
+      ...createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" }),
+      subPhase: "opposing_search_start",
+    };
+
+    // 1. choose_one with chooser: "phasing" and 2 feasible options requires explicit chosenOptionId
+    const choiceSecret = {
+      id: "sec_player_choice",
+      name: "Branching Cache",
+      secretType: "cache" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [
+            {
+              id: "opt_first",
+              effects: [{ kind: "set_loyalty" as const, level: 2 as const, allowTriggerRebellion: false as const }],
+            },
+            {
+              id: "opt_second",
+              effects: [{ kind: "set_loyalty" as const, level: -1 as const, allowTriggerRebellion: false as const }],
+            },
+          ],
+        },
+      ],
+    };
+    const choiceState = {
+      ...base,
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_player_choice: choiceSecret,
+      },
+      planetarySecrets: {
+        p_05: {
+          planetId: "p_05",
+          secretId: "sec_player_choice",
+          secretType: "cache" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(choiceState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_05",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(choiceState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_05",
+        chosenOptionId: "opt_nonexistent",
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      executePlanetarySecretEffects(choiceState, choiceSecret, {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+      }),
+    );
+    const chosenReveal = applyGalacticAction(choiceState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_05",
+      chosenOptionId: "opt_second",
+    }).state;
+    assert.equal(chosenReveal.planets["p_05"]?.loyalty, -1);
+    assert.equal(chosenReveal.planetarySecrets["p_05"]?.consumed, true);
+
+    // 2. has_coup_rating treats coupRating: 0 as present (distinct from undefined/null)
+    const coupCheckSecret = {
+      ...choiceSecret,
+      id: "sec_coup_check",
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: { kind: "has_coup_rating" as const, expected: true },
+          then: [{ kind: "record_popular_surge" as const }],
+        },
+      ],
+    };
+    const withZeroCoup = {
+      ...base,
+      environs: {
+        ...base.environs,
+        env_p_05: { ...base.environs["env_p_05"]!, coupRating: 0 },
+      },
+    };
+    const withNullCoup = {
+      ...base,
+      environs: {
+        ...base.environs,
+        env_p_05: { ...base.environs["env_p_05"]!, coupRating: null },
+      },
+    };
+    assert.equal(
+      executePlanetarySecretEffects(withZeroCoup, coupCheckSecret, {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      "env_p_05",
+    );
+    assert.equal(
+      executePlanetarySecretEffects(withNullCoup, coupCheckSecret, {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      undefined,
+    );
+
+    // 3. enemy_leader_with_military requires lane === "military_stack"
+    const leaderCheckSecret = {
+      ...choiceSecret,
+      id: "sec_leader_check",
+      effects: [
+        {
+          kind: "conditional" as const,
+          when: { kind: "enemy_leader_with_military" as const, scope: "environ" as const },
+          then: [{ kind: "record_popular_surge" as const }],
+        },
+      ],
+    };
+    const leaderBase = {
+      ...base,
+      units: {
+        u_heg_mil: {
+          id: "u_heg_mil",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+      operatives: {
+        ...base.operatives,
+        op_heg_1: {
+          ...base.operatives["op_heg_1"]!,
+          planetId: "p_05",
+          environId: "env_p_05",
+          lane: "mission_stack" as const,
+        },
+      },
+    };
+    assert.equal(
+      executePlanetarySecretEffects(leaderBase, leaderCheckSecret, {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      undefined,
+    );
+    const leaderInMilStack = {
+      ...leaderBase,
+      operatives: {
+        ...leaderBase.operatives,
+        op_heg_1: { ...leaderBase.operatives["op_heg_1"]!, lane: "military_stack" as const },
+      },
+    };
+    assert.equal(
+      executePlanetarySecretEffects(leaderInMilStack, leaderCheckSecret, {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+      }).state.planets["p_05"]?.popularSurgeEnvironId,
+      "env_p_05",
+    );
+
+    // 4. Emergency move entering in-transit relocatable_extension HQ origin cancels transit and applies interruption cooldown
+    const relocState = createGalacticTestState({
+      turn: 3,
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+      hqMode: "relocatable_extension",
+    });
+    const inTransitState = {
+      ...relocState,
+      hq: {
+        ...relocState.hq,
+        locationPlanetId: "p_05",
+        locationEnvironId: "env_p_05",
+        inTransitDestinationPlanetId: "p_06",
+        inTransitDestinationEnvironId: "env_p_06",
+        cooldownRemainingPlayerTurns: 7,
+      },
+      units: {
+        u_heg_src: {
+          id: "u_heg_src",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_2",
+          planetId: "p_09",
+          environId: "env_p_09",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const afterEmergencyEnterOrigin = applyGalacticAction(inTransitState, {
+      kind: "galactic.emergencyMove",
+      unitIds: ["u_heg_src"],
+      fromProvinceId: "prov_2",
+      toProvinceId: "prov_1",
+      destinationPlanetId: "p_05",
+      destinationEnvironId: "env_p_05",
+    }).state;
+    assert.equal(afterEmergencyEnterOrigin.hq.inTransitDestinationEnvironId, null);
+    assert.equal(afterEmergencyEnterOrigin.hq.inTransitDestinationPlanetId, null);
+    assert.equal(afterEmergencyEnterOrigin.hq.cooldownRemainingPlayerTurns, 4);
+
+    const afterCheckpoint = runHegemonyCheckpoint(afterEmergencyEnterOrigin).state;
+    assert.equal(afterCheckpoint.hq.locationEnvironId, "env_p_05");
+    assert.equal(afterCheckpoint.hq.locationPlanetId, "p_05");
+    assert.equal(afterCheckpoint.hq.cooldownRemainingPlayerTurns, 3);
+  });
 });

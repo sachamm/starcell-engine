@@ -13,10 +13,11 @@ import {
   clearPhaseDisabledOperatives,
   enforceGalacticCampRemovalForPlanets,
   executePlanetarySecretEffects,
+  findRequiredPlayerChoiceOptions,
   recomputeGalacticPlanetsControl,
   syncPendingQuestioningResolution,
 } from "./events.js";
-import { applyTier3HqDestruction } from "./hq-fixed.js";
+import { applyTier3HqDestruction, interruptHqRelocationOnHegemonyEntry } from "./hq-fixed.js";
 import type {
   ArchiveRemoveTrapAction,
   DeclareAtrocityAction,
@@ -201,6 +202,36 @@ export function validateRevealSecret(
       }
     }
   }
+  const discoverySource = action.discoverySource ?? "opposing_search";
+  const isArchiveTrapDiscovery =
+    discoverySource === "archive" && placed.secretType === "trap" && placed.removableByArchive;
+  const secretDef = state.planetarySecretCatalog[placed.secretId];
+  if (secretDef !== undefined && secretDef.effects.length > 0 && !isArchiveTrapDiscovery) {
+    const discoverer =
+      action.discovererOperativeId !== undefined &&
+      Object.hasOwn(state.operatives, action.discovererOperativeId)
+        ? state.operatives[action.discovererOperativeId]
+        : undefined;
+    const resolvedEnvironId = action.environId ?? discoverer?.environId ?? undefined;
+    const missingChoice = findRequiredPlayerChoiceOptions(state, secretDef.effects, {
+      planetId: action.planetId,
+      actorRole: "insurgent",
+      ...(resolvedEnvironId !== undefined ? { environId: resolvedEnvironId } : {}),
+      ...(action.discovererOperativeId !== undefined
+        ? { actorOperativeId: action.discovererOperativeId }
+        : {}),
+      ...(action.missionGroupOperativeIds !== undefined
+        ? { missionGroupOperativeIds: action.missionGroupOperativeIds }
+        : {}),
+      ...(action.chosenOptionId !== undefined ? { chosenOptionId: action.chosenOptionId } : {}),
+    });
+    if (missingChoice !== null) {
+      return {
+        valid: false,
+        reason: `Planetary Secret "${placed.secretId}" requires an explicit chosenOptionId (${missingChoice.chooser}) among: ${missingChoice.feasibleOptionIds.join(", ")}.`,
+      };
+    }
+  }
   return { valid: true };
 }
 
@@ -241,6 +272,7 @@ export function applyRevealSecret(
       ...(action.missionGroupOperativeIds !== undefined
         ? { missionGroupOperativeIds: action.missionGroupOperativeIds }
         : {}),
+      ...(action.chosenOptionId !== undefined ? { chosenOptionId: action.chosenOptionId } : {}),
     });
     workingState = exec.state;
     appliedEffectKinds = exec.appliedEffectKinds;
@@ -747,7 +779,7 @@ export function applyEmergencyMove(
     };
   }
 
-  const nextState: GalacticState = {
+  const baseNextState: GalacticState = {
     ...state,
     planets: recomputeGalacticPlanetsControl(
       state.planets,
@@ -761,6 +793,9 @@ export function applyEmergencyMove(
       emergencyMoveUsedThisTurn: true,
     },
   };
+  const nextState = interruptHqRelocationOnHegemonyEntry(baseNextState, [
+    action.destinationEnvironId,
+  ]);
 
   const { state: withBeat, beat } = appendPresentationBeat(nextState, {
     kind: "galactic.emergency_move",

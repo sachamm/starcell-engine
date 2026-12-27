@@ -652,10 +652,18 @@ export function explainStrategicAssignment(
       Boolean(input.candidateSystemHasCapitalOrSeatOrHomeworld);
   }
 
+  const emergencyDestinationEligible =
+    !Boolean(input.restrictEmergencyCrossProvinceMove) ||
+    (candidateProvinceId !== undefined
+      ? restrictedMovementAllowedInCandidateSystem === true
+      : input.candidateSystemHasCapitalOrSeatOrHomeworld !== undefined
+        ? Boolean(input.candidateSystemHasCapitalOrSeatOrHomeworld)
+        : true);
+
   const emergencyMovePermitted =
     restrictionsActive &&
     Boolean(input.emergencyMoveAvailable ?? true) &&
-    !Boolean(input.restrictEmergencyCrossProvinceMove);
+    emergencyDestinationEligible;
 
   const notes: string[] = [];
   if (restrictionsLifted) {

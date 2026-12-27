@@ -41,6 +41,7 @@ export interface EffectExecutionScope {
   readonly actorOperativeId?: OperativeId;
   readonly missionGroupOperativeIds?: readonly OperativeId[];
   readonly designatedTargetOperativeId?: OperativeId;
+  readonly chosenOptionId?: string;
   readonly actorKind?: "operative_group" | "camp";
   readonly missionCode?: MissionCode;
   readonly possessionDeckNonempty?: boolean;
@@ -411,7 +412,10 @@ function evaluateGalacticCondition(
     case "environ_type_in":
       return scopedEnvirons.some((env) => condition.types.includes(env.environType));
     case "has_coup_rating":
-      return scopedEnvirons.some((env) => (env.coupRating ?? 0) > 0) === condition.expected;
+      return (
+        scopedEnvirons.some((env) => env.coupRating !== undefined && env.coupRating !== null) ===
+        condition.expected
+      );
     case "has_coup_marker":
       return scopedEnvirons.some((env) => Boolean(env.hasCoupMarker)) === condition.expected;
     case "friendly_camp_in_environ":
@@ -490,7 +494,7 @@ function evaluateGalacticCondition(
       return Object.values(state.operatives).some(
         (op) =>
           op.role === enemyRole &&
-          isOperativeActiveDeployed(op) &&
+          op.lane === "military_stack" &&
           op.environId !== null &&
           enemyMilitaryEnvirons.has(op.environId) &&
           (op.leadership ?? op.spaceLeadership) > 0,
@@ -637,15 +641,49 @@ function applySingleGalacticEffect(
       if (feasible.length === 0) {
         return state;
       }
-      let nextState = state;
-      let chosen = feasible[0]!;
-      if (effect.chooser === "random" && feasible.length > 1) {
-        const draw = nextInt(state.rng, 0, feasible.length - 1, "dice");
-        nextState = { ...state, rng: draw.next };
-        chosen = feasible[draw.value]!;
+      if (effect.chooser === "random") {
+        let nextState = state;
+        let chosen = feasible[0]!;
+        if (feasible.length > 1) {
+          const draw = nextInt(state.rng, 0, feasible.length - 1, "dice");
+          nextState = { ...state, rng: draw.next };
+          chosen = feasible[draw.value]!;
+        }
+        return applyGalacticEffectList(
+          nextState,
+          chosen.effects,
+          eventId,
+          targetPhase,
+          appliedKinds,
+          scope,
+        );
+      }
+      if (feasible.length === 1) {
+        if (scope?.chosenOptionId !== undefined && feasible[0]!.id !== scope.chosenOptionId) {
+          throw new Error(
+            `Invalid choose_one option "${scope.chosenOptionId}" for event "${eventId}" (feasible: ${feasible[0]!.id}).`,
+          );
+        }
+        return applyGalacticEffectList(
+          state,
+          feasible[0]!.effects,
+          eventId,
+          targetPhase,
+          appliedKinds,
+          scope,
+        );
+      }
+      const chosen =
+        scope?.chosenOptionId !== undefined
+          ? feasible.find((opt) => opt.id === scope.chosenOptionId)
+          : undefined;
+      if (chosen === undefined) {
+        throw new Error(
+          `choose_one (${effect.chooser}) for event "${eventId}" requires an explicit chosenOptionId among: ${feasible.map((o) => o.id).join(", ")}.`,
+        );
       }
       return applyGalacticEffectList(
-        nextState,
+        state,
         chosen.effects,
         eventId,
         targetPhase,
@@ -747,7 +785,9 @@ function applySingleGalacticEffect(
             .sort(compareOrdinal)
             .map((eid) => (Object.hasOwn(state.environs, eid) ? state.environs[eid] : undefined))
             .filter((env): env is GalacticEnvironState => env !== undefined && !env.devastated);
-          const coupRated = nonDevastated.filter((env) => (env.coupRating ?? 0) > 0);
+          const coupRated = nonDevastated.filter(
+            (env) => env.coupRating !== undefined && env.coupRating !== null,
+          );
           const targets = coupRated.length > 0 ? coupRated : nonDevastated;
           for (const env of targets) {
             if (!env.hasCoupMarker) {
@@ -1685,6 +1725,60 @@ export function executeGalacticEventEffects(
 }
 
 /**
+ * Checks whether an effect list requires an explicit player `chosenOptionId`
+ * for any reachable non-random `choose_one` node under the supplied discovery context.
+ */
+export function findRequiredPlayerChoiceOptions(
+  state: GalacticState,
+  effects: readonly Effect[],
+  scope?: EffectExecutionScope,
+): { readonly chooser: "phasing" | "non_phasing" | "owner"; readonly feasibleOptionIds: readonly string[] } | null {
+  for (const effect of effects) {
+    if (effect.kind === "conditional") {
+      const branch = evaluateGalacticCondition(state, effect.when, scope)
+        ? effect.then
+        : (effect.else ?? []);
+      const nested = findRequiredPlayerChoiceOptions(state, branch, scope);
+      if (nested !== null) {
+        return nested;
+      }
+      continue;
+    }
+    if (effect.kind === "choose_one" && effect.chooser !== "random") {
+      const feasible = effect.options.filter(
+        (opt) =>
+          opt.feasibleWhen === undefined || evaluateGalacticCondition(state, opt.feasibleWhen, scope),
+      );
+      if (feasible.length === 0) {
+        continue;
+      }
+      if (feasible.length === 1) {
+        if (scope?.chosenOptionId !== undefined && feasible[0]!.id !== scope.chosenOptionId) {
+          return { chooser: effect.chooser, feasibleOptionIds: [feasible[0]!.id] };
+        }
+        const nested = findRequiredPlayerChoiceOptions(state, feasible[0]!.effects, scope);
+        if (nested !== null) {
+          return nested;
+        }
+        continue;
+      }
+      const chosen =
+        scope?.chosenOptionId !== undefined
+          ? feasible.find((opt) => opt.id === scope.chosenOptionId)
+          : undefined;
+      if (chosen === undefined) {
+        return { chooser: effect.chooser, feasibleOptionIds: feasible.map((opt) => opt.id) };
+      }
+      const nested = findRequiredPlayerChoiceOptions(state, chosen.effects, scope);
+      if (nested !== null) {
+        return nested;
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Executes a Planetary Secret's declarative `Effect[]` list scoped to its discovery planet.
  */
 export function executePlanetarySecretEffects(
@@ -1697,6 +1791,7 @@ export function executePlanetarySecretEffects(
     readonly actorOperativeId?: OperativeId;
     readonly missionGroupOperativeIds?: readonly OperativeId[];
     readonly designatedTargetOperativeId?: OperativeId;
+    readonly chosenOptionId?: string;
   },
 ): { readonly state: GalacticState; readonly appliedEffectKinds: readonly Effect["kind"][] } {
   if (def.effects.length === 0) {
@@ -1722,6 +1817,7 @@ export function executePlanetarySecretEffects(
       ...(context.designatedTargetOperativeId !== undefined
         ? { designatedTargetOperativeId: context.designatedTargetOperativeId }
         : {}),
+      ...(context.chosenOptionId !== undefined ? { chosenOptionId: context.chosenOptionId } : {}),
     },
   );
   return { state: nextState, appliedEffectKinds: appliedKinds };

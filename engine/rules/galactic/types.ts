@@ -154,7 +154,7 @@ export interface GalacticEnvironState {
   readonly devastated: boolean;
   readonly suppressed: boolean;
   readonly suppressedUntilTurn?: number | null;
-  readonly coupRating?: number;
+  readonly coupRating?: number | null;
   readonly hasCoupMarker?: boolean;
   readonly friendlyCampRoles?: readonly Role[];
   readonly missionPhaseFlags?: GalacticMissionPhaseFlags;
@@ -499,6 +499,7 @@ export interface RevealSecretAction {
   readonly environId?: EnvironId;
   readonly discovererOperativeId?: OperativeId;
   readonly missionGroupOperativeIds?: readonly OperativeId[];
+  readonly chosenOptionId?: string;
   readonly viaOrbitalIntel?: boolean;
   readonly discoverySource?: "opposing_search" | "archive";
 }
