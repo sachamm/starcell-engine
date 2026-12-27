@@ -6,7 +6,7 @@ import type {
   RecordedAction,
 } from "./actions.js";
 import type { UnitTemplateDef } from "./campaign.js";
-import { deepCloneJson } from "./canonical.js";
+import { canonicalStringify, deepCloneJson } from "./canonical.js";
 import type { PublicCatalog } from "./catalog.js";
 import type {
   DecisionSubmission,
@@ -23,7 +23,27 @@ import type { DecisionKind, DecisionWindow, PendingDecision, VisiblePrompt } fro
 import type { EventLogEntry } from "./events.js";
 import type { CardId, PromptId, Role, UnitTemplateId } from "./ids.js";
 import { checkStateInvariants } from "./invariants.js";
-import { LocalSeatClient, LocalSessionStorageClient } from "./local-client.js";
+import { LocalPlayerSession, LocalSeatClient, LocalSessionStorageClient } from "./local-client.js";
+import {
+  buildManifestOrderMaps,
+  createObservationDeltaEvent,
+  EphemeralHandleTable,
+  toObservedStateV2,
+  type ManifestOrderMaps,
+  type ObservationBatch,
+  type ObservationEvent,
+  type ObservedStateV2,
+} from "./observation.js";
+import type {
+  ConcedeResult,
+  PlayerSession,
+  PostMatchDisclosurePayload,
+  SessionDecisionSubmission,
+  SessionErrorCode,
+  SessionResult,
+  WireDecisionRequest,
+} from "./session.js";
+import type { GameOutcome } from "./frames.js";
 import {
   computeCanonicalViewSignature,
   countVisibleEventsForRole,
@@ -125,6 +145,21 @@ function makeLegacyError(code: ActionErrorCode): SubmitActionResult {
     ok: false,
     code,
     message: STATIC_ERROR_MESSAGES[code],
+  };
+}
+
+const STATIC_SESSION_ERROR_MESSAGES: Record<SessionErrorCode, string> = {
+  INVALID_DECISION_TOKEN: "Decision token is not active for this seat.",
+  INVALID_ACTION: "Action is not valid for the current decision.",
+  MATCH_TERMINATED: "Match has already ended.",
+  ENGINE_FAULT: "Action processing failed.",
+};
+
+function makeSessionError(code: SessionErrorCode): SessionResult {
+  return {
+    ok: false,
+    code,
+    message: STATIC_SESSION_ERROR_MESSAGES[code],
   };
 }
 
@@ -333,6 +368,39 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     hegemony: new Set(),
   };
 
+  // Phase 3.0 V2 Information Barrier & PlayerSession state
+  readonly #v2OrderMaps: ManifestOrderMaps;
+  readonly #v2HandleTables: Record<Role, EphemeralHandleTable> = {
+    insurgent: new EphemeralHandleTable("insurgent"),
+    hegemony: new EphemeralHandleTable("hegemony"),
+  };
+  #v2EventsByRole: Record<Role, ObservationEvent[]> = {
+    insurgent: [],
+    hegemony: [],
+  };
+  #v2LatestSnapshotByRole!: Record<Role, ObservedStateV2>;
+  readonly #v2SessionListenersByRole: Record<Role, Set<(batch: ObservationBatch) => void>> = {
+    insurgent: new Set(),
+    hegemony: new Set(),
+  };
+  #v2PromptOrdinalsByRole: Record<Role, number> = {
+    insurgent: 0,
+    hegemony: 0,
+  };
+  #v2ActiveDecisionTokensByRole: Record<
+    Role,
+    {
+      readonly internalPromptId: PromptId;
+      readonly promptOrdinal: number;
+      readonly decisionToken: string;
+    } | null
+  > = {
+    insurgent: null,
+    hegemony: null,
+  };
+  #v2TokenCounter = 0;
+  #concessionOutcome: GameOutcome | null = null;
+
   constructor(
     initialState: GameState,
     reducerOrOptions: StateReducer | LocalGameHostOptions = defaultReducer,
@@ -392,6 +460,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#barrierCommitments,
     );
     this.#materializeNewEvents(this.#state);
+    this.#v2OrderMaps = buildManifestOrderMaps(this.#catalog);
+    this.#initV2Streams();
   }
 
   #materializeNewEvents(state: GameState): void {
@@ -715,6 +785,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#materializeNewEvents(committed);
 
       this.#notifyRoles(changedRoles, beforeEventCursors);
+      this.#syncV2Streams(changedRoles);
       return { ok: true };
     } catch {
       return { ok: false, code: "ENGINE_FAULT", message: STATIC_ERROR_MESSAGES.ENGINE_FAULT };
@@ -989,6 +1060,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       // 11. Post-commit notifications ONLY for seats whose viewRevision changed.
       //     Listener errors are isolated and NEVER roll back the commit.
       const beatsByRole = this.#notifyRoles(changedRoles, beforeEventCursors);
+      this.#syncV2Streams(changedRoles);
 
       const resultObserved = this.getObservedState(role);
       const resultBeats = beatsByRole[role];
@@ -1060,6 +1132,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
 
       // Only the undoing seat's viewRevision changed.
       const beatsByRole = this.#notifyRoles([role], beforeEventCursors);
+      this.#syncV2Streams([role]);
 
       return {
         ok: true,
@@ -1270,6 +1343,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     };
 
     // Atomic swap only after full validation and staging succeed.
+    this.#concessionOutcome = null;
     this.#state = candidateState;
     this.#barrierCommitments = candidateBarrier;
     this.#undoState = candidateUndo;
@@ -1279,6 +1353,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#resetAndRestoreProjectedHistory(candidateState, snapshot.projectedHistory);
 
     this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
+    this.#syncV2Streams(CANONICAL_ROLE_ORDER);
   }
 
   /**
@@ -1467,6 +1542,334 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       header: this.getReplayHeader(),
       actions: this.getActionLog(),
       stateHashesByRevision: this.getStateHashesByRevision(),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 3.0 V2 Information Barrier, ObservationBatch & PlayerSession API
+  // -------------------------------------------------------------------------
+
+  #issueOpaqueDecisionToken(role: Role): string {
+    this.#v2TokenCounter += 1;
+    // Deterministic per-seat opaque token strictly independent of hidden state,
+    // authoritative revision, and matchSeed.
+    const prefix = role === "insurgent" ? "dt_i" : "dt_h";
+    const mixed = ((this.#v2TokenCounter * 0x9e3779b1) ^ 0x5bf03635) >>> 0;
+    return `${prefix}_${this.#v2TokenCounter}_${mixed.toString(16).padStart(8, "0")}`;
+  }
+
+  #syncV2DecisionTokens(): void {
+    for (const role of CANONICAL_ROLE_ORDER) {
+      const internalId = this.#getActiveInternalPromptId(
+        this.#state,
+        role,
+        this.#barrierCommitments,
+      );
+      if (internalId === null || this.#getAuthoritativeOutcome() !== null) {
+        this.#v2ActiveDecisionTokensByRole[role] = null;
+      } else if (this.#v2ActiveDecisionTokensByRole[role]?.internalPromptId !== internalId) {
+        this.#v2PromptOrdinalsByRole[role] += 1;
+        this.#v2ActiveDecisionTokensByRole[role] = {
+          internalPromptId: internalId,
+          promptOrdinal: this.#v2PromptOrdinalsByRole[role],
+          decisionToken: this.#issueOpaqueDecisionToken(role),
+        };
+      }
+    }
+  }
+
+  #getAuthoritativeOutcome(): GameOutcome | null {
+    return this.#concessionOutcome ?? this.#state.board?.outcome ?? null;
+  }
+
+  #projectV2Snapshot(role: Role, obsSeq: number): ObservedStateV2 {
+    const legacy = this.getObservedState(role);
+    const ruleset = this.#getRulesetConfig();
+    const activeToken = this.#v2ActiveDecisionTokensByRole[role];
+    const outcome = this.#getAuthoritativeOutcome();
+    const baseV2 = toObservedStateV2(legacy, {
+      obsSeq,
+      tier: ruleset.tier,
+      hqMode: ruleset.hqMode ?? "disabled",
+      orderMaps: this.#v2OrderMaps,
+      handleTable: this.#v2HandleTables[role],
+      hasActiveDecision: activeToken !== null && outcome === null,
+    });
+    if (outcome !== null && baseV2.terminalOutcome === null) {
+      return {
+        ...baseV2,
+        waitingOn: [],
+        hasActiveDecision: false,
+        terminalOutcome: {
+          winner: outcome.winner,
+          reason: outcome.reason,
+          finalVp: {
+            insurgent: outcome.insurgentVp,
+            hegemony: outcome.insurgentVp === 0 ? 0 : -outcome.insurgentVp,
+          },
+        },
+      };
+    }
+    return baseV2;
+  }
+
+  #initV2Streams(): void {
+    this.#syncV2DecisionTokens();
+    const snapshots = {} as Record<Role, ObservedStateV2>;
+    for (const role of CANONICAL_ROLE_ORDER) {
+      const snap = this.#projectV2Snapshot(role, 0);
+      snapshots[role] = snap;
+      this.#v2EventsByRole[role] = [
+        {
+          seq: 0,
+          turn: snap.turn,
+          phase: snap.phase,
+          kind: "state.init",
+          body: { snapshot: deepCloneJson(snap) },
+        },
+      ];
+    }
+    this.#v2LatestSnapshotByRole = snapshots;
+  }
+
+  #syncV2Streams(candidateRoles: readonly Role[], eventKind = "observation.delta"): void {
+    this.#syncV2DecisionTokens();
+    for (const role of candidateRoles) {
+      const prev = this.#v2LatestSnapshotByRole[role];
+      const nextSeq = this.#v2EventsByRole[role].length;
+      const next = this.#projectV2Snapshot(role, nextSeq);
+
+      // Emit a new ObservationEvent iff the observable projection changed (excluding obsSeq)
+      // or an explicit terminal event kind was requested.
+      const { obsSeq: _pSeq, ...prevComparable } = prev;
+      const { obsSeq: _nSeq, ...nextComparable } = next;
+      const changed =
+        eventKind === "game.conceded" ||
+        canonicalStringify(prevComparable) !== canonicalStringify(nextComparable);
+
+      if (!changed) {
+        continue;
+      }
+
+      const evt = createObservationDeltaEvent(prev, next, nextSeq, eventKind);
+      this.#v2EventsByRole[role].push(evt);
+      this.#v2LatestSnapshotByRole[role] = next;
+
+      const listeners = this.#v2SessionListenersByRole[role];
+      if (listeners.size > 0) {
+        const batch: ObservationBatch = {
+          role,
+          fromSeq: nextSeq,
+          toSeq: nextSeq,
+          events: [deepCloneJson(evt)],
+          snapshot: deepCloneJson(next),
+        };
+        for (const listener of [...listeners]) {
+          try {
+            listener(deepCloneJson(batch));
+          } catch {
+            // Post-commit listener errors never roll back authoritative state.
+          }
+        }
+      }
+    }
+  }
+
+  createPlayerSession<R extends Role>(role: R): PlayerSession<R> {
+    return new LocalPlayerSession<R>(this, role);
+  }
+
+  getObservedStateV2(role: Role): ObservedStateV2 {
+    return deepCloneJson(this.#v2LatestSnapshotByRole[role]);
+  }
+
+  getObservationBatch(role: Role, fromSeq = 0): ObservationBatch {
+    const events = this.#v2EventsByRole[role];
+    const clampedFrom = Math.max(0, Math.floor(fromSeq));
+    const slice = events.filter((e) => e.seq >= clampedFrom);
+    const toSeq = events.length > 0 ? events[events.length - 1]!.seq : 0;
+    return {
+      role,
+      fromSeq: clampedFrom,
+      toSeq,
+      events: deepCloneJson(slice),
+      snapshot: deepCloneJson(this.#v2LatestSnapshotByRole[role]),
+    };
+  }
+
+  getWireDecisionRequest(role: Role): WireDecisionRequest | null {
+    if (this.#getAuthoritativeOutcome() !== null) {
+      return null;
+    }
+    const tokenInfo = this.#v2ActiveDecisionTokensByRole[role];
+    const window = this.#state.activeDecisionWindow;
+    if (tokenInfo === null || window === undefined || window === null) {
+      return null;
+    }
+    const prompt =
+      window.mode === "single"
+        ? window.prompt.role === role
+          ? window.prompt
+          : undefined
+        : window.prompts.find((p) => p.role === role);
+    if (prompt === undefined) {
+      return null;
+    }
+    return {
+      promptOrdinal: tokenInfo.promptOrdinal,
+      decisionToken: tokenInfo.decisionToken,
+      kind: prompt.kind,
+      deadlinePhase: this.#state.phase,
+      context: projectPromptContext(prompt.kind, prompt.context),
+    };
+  }
+
+  /**
+   * V2 seat-bound decision submission keyed strictly by opaque `decisionToken`.
+   * Rejects duplicate, expired, wrong-seat, or already-committed simultaneous barrier
+   * submissions with uniform `INVALID_DECISION_TOKEN` (zero `STALE_REVISION` probing leaks).
+   */
+  submitSessionDecision<R extends Role>(
+    role: R,
+    submission: SessionDecisionSubmission,
+  ): SessionResult {
+    if (this.#getAuthoritativeOutcome() !== null) {
+      return makeSessionError("MATCH_TERMINATED");
+    }
+    const tokenInfo = this.#v2ActiveDecisionTokensByRole[role];
+    if (
+      tokenInfo === null ||
+      typeof submission.decisionToken !== "string" ||
+      submission.decisionToken !== tokenInfo.decisionToken
+    ) {
+      return makeSessionError("INVALID_DECISION_TOKEN");
+    }
+
+    const legacyPublicToken = this.#promptTokens.activeTokenByRole[role]?.publicToken;
+    if (legacyPublicToken === undefined) {
+      return makeSessionError("INVALID_DECISION_TOKEN");
+    }
+
+    const beforeSeq = this.#v2EventsByRole[role].length;
+    const res = this.submitDecision(role, {
+      expectedView: { role, revision: this.getViewRevision(role) },
+      promptId: legacyPublicToken,
+      action: submission.action,
+    });
+
+    if (!res.ok) {
+      if (res.code === "ENGINE_FAULT") {
+        return makeSessionError("ENGINE_FAULT");
+      }
+      if (res.code === "INVALID_ACTION") {
+        return makeSessionError("INVALID_ACTION");
+      }
+      return makeSessionError("INVALID_DECISION_TOKEN");
+    }
+
+    return {
+      ok: true,
+      batch: this.getObservationBatch(role, beforeSeq),
+    };
+  }
+
+  /**
+   * Authoritative `Concede` command (ADR 0004 D6).
+   * Transitions the match to a terminal `GameOutcome` (`reason: "concession"`, winner = opposing role)
+   * and unlocks post-match disclosure strictly after authoritative confirmation.
+   */
+  concede(role: Role): ConcedeResult {
+    if (this.#getAuthoritativeOutcome() !== null) {
+      return {
+        ok: false,
+        code: "MATCH_TERMINATED",
+        message: STATIC_SESSION_ERROR_MESSAGES.MATCH_TERMINATED,
+      };
+    }
+
+    const winner: Role = role === "insurgent" ? "hegemony" : "insurgent";
+    const outcome: GameOutcome = {
+      winner,
+      reason: "concession",
+      insurgentVp: 0,
+      vpThreshold: this.#catalog.victorySchedule.vpThreshold,
+      turn: this.#state.turn,
+    };
+
+    const nextRevision = this.#state.revision + 1;
+    const recorded: RecordedAction = {
+      revision: nextRevision,
+      turn: this.#state.turn,
+      phase: this.#state.phase,
+      role,
+      action: { type: "session.concede", data: { concedingRole: role } },
+    };
+
+    const nextBoard =
+      this.#state.board !== undefined
+        ? {
+            ...this.#state.board,
+            activeTurnPhase: "game_over" as const,
+            outcome,
+          }
+        : undefined;
+
+    const prevViewRevs = this.#state.viewRevisions ?? { insurgent: 0, hegemony: 0 };
+    const nextState: GameState = {
+      ...this.#state,
+      revision: nextRevision,
+      phase: "game_over",
+      pendingDecisions: [],
+      activeDecisionWindow: null,
+      actionLog: [...this.#state.actionLog, recorded],
+      viewRevisions: {
+        insurgent: prevViewRevs.insurgent + 1,
+        hegemony: prevViewRevs.hegemony + 1,
+      },
+      ...(nextBoard !== undefined ? { board: nextBoard } : {}),
+    };
+
+    const beforeSeq = this.#v2EventsByRole[role].length;
+    this.#concessionOutcome = outcome;
+    this.#state = nextState;
+    this.#barrierCommitments = null;
+    this.#promptTokens = this.#syncPromptTokens(this.#promptTokens, nextState, null);
+    this.#stateHashesByRevision[nextState.revision] = this.#computeCurrentStateHash(
+      nextState,
+      null,
+    );
+
+    this.#syncV2Streams(CANONICAL_ROLE_ORDER, "game.conceded");
+
+    return {
+      ok: true,
+      outcome: deepCloneJson(outcome),
+      batch: this.getObservationBatch(role, beforeSeq),
+    };
+  }
+
+  /**
+   * Returns the post-match hidden-state disclosure payload strictly AFTER authoritative
+   * terminal confirmation (`outcome !== null`). Returns `null` while the match is active.
+   */
+  getPostMatchDisclosure(_role: Role): PostMatchDisclosurePayload | null {
+    const outcome = this.#getAuthoritativeOutcome();
+    if (outcome === null) {
+      return null;
+    }
+    return {
+      authorized: true,
+      outcome: deepCloneJson(outcome),
+      secretBaseLocationId: this.#state.secretBase.locationId,
+      secretBaseRevealed: this.#state.secretBase.revealed,
+      totalAuthoritativeActions: this.#state.actionLog.length,
+    };
+  }
+
+  subscribeSession(role: Role, listener: (batch: ObservationBatch) => void): () => void {
+    this.#v2SessionListenersByRole[role].add(listener);
+    return () => {
+      this.#v2SessionListenersByRole[role].delete(listener);
     };
   }
 }

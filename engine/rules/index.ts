@@ -19,5 +19,6 @@ export * as provinceRules from "./province/index.js";
 export * as hqRules from "./hq/index.js";
 export * as galacticRules from "./galactic/index.js";
 export * as variantRules from "./variants/index.js";
+export * as forwardModel from "./forward-model/index.js";
 export * from "./variants/resolver.js";
 export * from "./variants/catalog.js";

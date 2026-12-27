@@ -1,0 +1,218 @@
+/**
+ * Phase 3.0 Decoupled Generic Forward Model Types (`RulesState`, branded `SimState`,
+ * `PublicRules`, `BeliefParticle`, `ChanceNode`, `ChanceSource`, `ForwardStepResult`).
+ *
+ * Strictly browser-safe & AI-safe:
+ * - Zero `node:*` imports.
+ * - NEVER imports authoritative `GameState`, host RNG (`rng.ts`/`rng-v2.ts`), or `LocalGameHost`.
+ * - `SimState` is structurally unassignable from authoritative `GameState`.
+ */
+
+import type { ActionPayload } from "../../core/actions.js";
+import type { PublicCatalog } from "../../core/catalog.js";
+import type { HqMode, RulesetConfig, RulesTier } from "../../core/config.js";
+import type { EnvironId, OperativeId, PlanetId, Role, UnitId, UnitTemplateId } from "../../core/ids.js";
+import type {
+  ObservedHqImmutableFactV2,
+  ObservedStateV2,
+} from "../../core/observation.js";
+import type {
+  ObservedDeckSummary,
+  ObservedMissionGroup,
+  ObservedOperative,
+  ObservedTerminalOutcome,
+} from "../../core/projection/types.js";
+
+/**
+ * Opaque host-issued AI randomness interface (zero host RNG internals).
+ */
+export interface AgentRng {
+  nextU32(): number;
+  nextFloat(): number;
+  nextInt(maxExclusive: number): number;
+  fork(label: string): AgentRng;
+}
+
+declare const SIM_STATE_BRAND: unique symbol;
+
+export type Brand<T, B extends string> = T & { readonly [SIM_STATE_BRAND]: B };
+
+export interface PublicRules {
+  readonly rulesHash: string;
+  readonly ruleset: RulesetConfig;
+  readonly catalog: PublicCatalog;
+}
+
+export interface RulesUnitState {
+  readonly id: UnitId;
+  readonly templateId: UnitTemplateId;
+  readonly role: Role;
+  readonly environId: EnvironId;
+  readonly environCombat: number;
+  readonly mobile: boolean;
+  readonly revealed: boolean;
+  /** Viewer-local handle preserved for projection consistency when unit is concealed. */
+  readonly concealedHandle?: string;
+  readonly concealedFirstObservedSeq?: number;
+}
+
+export interface RulesEnvironState {
+  readonly id: EnvironId;
+  readonly planetId: PlanetId;
+  readonly unitIds: readonly UnitId[];
+  readonly operatives: readonly ObservedOperative[];
+  readonly missionGroups: readonly ObservedMissionGroup[];
+  readonly hasInsurgentCamp: boolean;
+  readonly reactionStatus: "available" | "used" | "not_eligible";
+}
+
+export interface RulesPlanetState {
+  readonly id: PlanetId;
+  readonly controlState: string;
+  readonly actualController: string;
+  readonly loyalty: number | null;
+  readonly coupMarker: boolean;
+  readonly pdbLevel: number;
+  readonly pdbStatus: string;
+  readonly popularSurgeEnvironId: EnvironId | null;
+  readonly environIds: readonly EnvironId[];
+}
+
+export interface RulesHqState {
+  readonly mode: HqMode;
+  readonly exists: boolean;
+  readonly destroyed: boolean;
+  readonly locationEnvironId: EnvironId | null;
+  readonly locationPlanetId: PlanetId | null;
+  readonly hqRevealed: boolean;
+  readonly inTransitDestinationEnvironId: EnvironId | null;
+  readonly inTransitDestinationPlanetId: PlanetId | null;
+  readonly departureDetected: boolean;
+  readonly cooldownRemainingPlayerTurns: number;
+  readonly excludedPlanetIds: readonly PlanetId[];
+  readonly immutableFacts: readonly ObservedHqImmutableFactV2[];
+  /** Private Insurgent RP/FP balance (in `relocatable_extension`, hidden from Hegemony). */
+  readonly insurgentPrivateBalance: number;
+  /** Unobserved private relocation debits sampled in a belief particle. */
+  readonly unobservedRelocationDebits: number;
+}
+
+export interface RulesDeckState {
+  readonly drawPile: readonly string[];
+  readonly discardPileCount: number;
+  readonly resolvingCount: number;
+  readonly reservedBonusCount: number;
+}
+
+export interface RulesEconomyState {
+  readonly resourcesByRole: Readonly<Record<Role, number>>;
+  readonly forcePointsByRole: Readonly<Record<Role, number>>;
+}
+
+export interface RulesGalacticState {
+  readonly turnSlot: 1 | 2 | 3 | 4;
+  readonly playerTurnOrdinal: number;
+  readonly activeAssignmentCardId: string | null;
+  readonly assignmentQueue: readonly string[];
+  readonly planetarySecrets: Readonly<Record<PlanetId, string | null>>;
+}
+
+/**
+ * Pure simulation state excluding host RNG and authoritative `actionLog`.
+ * Uses flat maps for copy-on-write structural sharing across Tier 1, Tier 2, and Tier 3 rollouts.
+ */
+export interface RulesState {
+  readonly campaignId: string;
+  readonly scenarioId: string;
+  readonly tier: RulesTier;
+  readonly viewerRole: Role;
+  readonly obsSeq: number;
+  readonly turn: number;
+  readonly turnLimit: number;
+  readonly phase: string;
+  readonly activeTurnRole: Role;
+  readonly intelObjective: Readonly<Record<Role, boolean>>;
+  readonly planetOrder: readonly PlanetId[];
+  readonly planets: Readonly<Record<PlanetId, RulesPlanetState>>;
+  readonly environs: Readonly<Record<EnvironId, RulesEnvironState>>;
+  readonly units: Readonly<Record<UnitId, RulesUnitState>>;
+  readonly deck: RulesDeckState | null;
+  readonly waitingOn: readonly { readonly role: Role; readonly waiting: true }[];
+  readonly hasActiveDecision: boolean;
+  readonly hq: RulesHqState;
+  readonly economy: RulesEconomyState;
+  readonly galactic: RulesGalacticState | null;
+  readonly terminalOutcome: ObservedTerminalOutcome | null;
+  /** Explicitly forbidden so authoritative `GameState` is structurally unassignable. */
+  readonly rng?: never;
+  readonly actionLog?: never;
+}
+
+/**
+ * Branded determinized simulation state. Structurally unassignable from authoritative `GameState`.
+ */
+export type SimState = Brand<RulesState, "determinized">;
+
+export interface BeliefParticle {
+  /** Optional pinned unit template assignments per concealed stack key (`${environId}::${role}`). */
+  readonly concealedUnits?: Readonly<Record<string, readonly UnitTemplateId[]>>;
+  /** Sampled hidden HQ environ & planet for `fixed_baseline` or `relocatable_extension`. */
+  readonly hqLocationEnvironId?: EnvironId | null;
+  readonly hqLocationPlanetId?: PlanetId | null;
+  readonly hqRevealed?: boolean;
+  readonly hqInTransitDestinationEnvironId?: EnvironId | null;
+  readonly hqInTransitDestinationPlanetId?: PlanetId | null;
+  readonly hqCooldownRemainingPlayerTurns?: number;
+  /** Sampled unobserved private relocation debits under `relocatable_extension`. */
+  readonly unobservedRelocationDebits?: number;
+  /** Sampled top-of-deck card IDs for determinized draw simulation. */
+  readonly actionDeckOrder?: readonly string[];
+  /** Sampled hidden Strategic Assignment queue (Tier 3). */
+  readonly strategicAssignmentQueue?: readonly string[];
+  /** Sampled hidden planetary secrets (Tier 3). */
+  readonly planetarySecrets?: Readonly<Record<PlanetId, string | null>>;
+}
+
+export interface ChanceOutcome<T> {
+  readonly value: T;
+  readonly probability: number;
+}
+
+export interface ChanceNode<T> {
+  readonly id: string;
+  readonly kind: "die_roll" | "discrete" | "bernoulli" | "draw_card";
+  readonly outcomes: readonly ChanceOutcome<T>[];
+}
+
+export interface ChanceSource {
+  resolve<T>(node: ChanceNode<T>): T;
+}
+
+export interface ForwardModelEvent {
+  readonly kind: string;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+
+export interface ForwardStepResult<S extends RulesState> {
+  readonly state: S;
+  readonly events: readonly ForwardModelEvent[];
+  readonly terminal: boolean;
+  readonly outcome: ObservedTerminalOutcome | null;
+}
+
+export interface ActionCategorySummary {
+  readonly category: string;
+  readonly count: number;
+}
+
+/**
+ * Public-only legal action space reconstructible strictly from `(ObservedStateV2, PublicRules)`.
+ */
+export interface LegalActionSpace {
+  enumerate(limit?: number): readonly ActionPayload[];
+  contains(action: ActionPayload): boolean;
+  sample(rng: AgentRng): ActionPayload;
+  categories(): readonly ActionCategorySummary[];
+}
+
+export type { ActionPayload, ObservedDeckSummary, ObservedStateV2, ObservedTerminalOutcome };

@@ -12,6 +12,15 @@ import type {
   ViewVersion,
 } from "./client.js";
 import type { LocalGameHost } from "./host.js";
+import type { ObservationBatch, ObservedStateV2 } from "./observation.js";
+import type {
+  ConcedeResult,
+  PlayerSession,
+  PostMatchDisclosurePayload,
+  SessionDecisionSubmission,
+  SessionResult,
+  WireDecisionRequest,
+} from "./session.js";
 
 /**
  * Bound-seat client for a single role `R` (Solo vs. AI or local harness).
@@ -85,4 +94,57 @@ export function createLocalSeatClient<R extends Role>(
 
 export function createLocalSessionStorageClient(host: LocalGameHost): SessionStorageClient {
   return new LocalSessionStorageClient(host);
+}
+
+/**
+ * Seat-bound V2 `PlayerSession<R>` wrapping `LocalGameHost` with opaque `decisionToken`s,
+ * gap-free `ObservationBatch` streams, authoritative `concede()`, and post-match disclosure gating.
+ */
+export class LocalPlayerSession<R extends Role> implements PlayerSession<R> {
+  readonly #role: R;
+  readonly #host: LocalGameHost;
+
+  constructor(host: LocalGameHost, role: R) {
+    this.#host = host;
+    this.#role = role;
+  }
+
+  get role(): R {
+    return this.#role;
+  }
+
+  async getSnapshot(): Promise<ObservedStateV2> {
+    return this.#host.getObservedStateV2(this.#role);
+  }
+
+  async getObservationBatch(fromSeq = 0): Promise<ObservationBatch> {
+    return this.#host.getObservationBatch(this.#role, fromSeq);
+  }
+
+  async getActiveDecision(): Promise<WireDecisionRequest | null> {
+    return this.#host.getWireDecisionRequest(this.#role);
+  }
+
+  async submitDecision(submission: SessionDecisionSubmission): Promise<SessionResult> {
+    return this.#host.submitSessionDecision(this.#role, submission);
+  }
+
+  async concede(): Promise<ConcedeResult> {
+    return this.#host.concede(this.#role);
+  }
+
+  async getPostMatchDisclosure(): Promise<PostMatchDisclosurePayload | null> {
+    return this.#host.getPostMatchDisclosure(this.#role);
+  }
+
+  subscribe(listener: (batch: ObservationBatch) => void): () => void {
+    return this.#host.subscribeSession(this.#role, listener);
+  }
+}
+
+export function createLocalPlayerSession<R extends Role>(
+  host: LocalGameHost,
+  role: R,
+): PlayerSession<R> {
+  return new LocalPlayerSession<R>(host, role);
 }

@@ -1,0 +1,516 @@
+/**
+ * Phase 3.0 `determinize(obs, rules, particle, rng): SimState` & `projectSimStateForSide`.
+ *
+ * Supports Tier 1 (`star_system`), Tier 2 (`province`), Tier 3 (`galactic`), and all
+ * `hqMode`s (`disabled`, `fixed_baseline`, `relocatable_extension` including
+ * `unobservedRelocationDebits`).
+ *
+ * Guarantees Projection Consistency:
+ * `projectSimStateForSide(determinize(obs, rules, particle, rng), obs.viewerRole, rules)`
+ * deep-equals `obs` on all observable fields for every sampled `BeliefParticle`.
+ */
+
+import { deepCloneJson } from "../../core/canonical.js";
+import type { UnitTemplateDef } from "../../core/campaign.js";
+import type { HqMode } from "../../core/config.js";
+import type { EnvironId, PlanetId, Role, UnitId, UnitTemplateId } from "../../core/ids.js";
+import {
+  buildManifestOrderMaps,
+  toObservedStateV2,
+  type ObservedConcealedStackV2,
+  type ObservedEnvironV2,
+  type ObservedHqViewV2,
+  type ObservedMilitaryEntryV2,
+  type ObservedPlanetV2,
+  type ObservedStateV2,
+} from "../../core/observation.js";
+import type { ObservedRevealedUnit, ObservedState } from "../../core/projection/types.js";
+import type {
+  AgentRng,
+  BeliefParticle,
+  PublicRules,
+  RulesDeckState,
+  RulesEnvironState,
+  RulesHqState,
+  RulesPlanetState,
+  RulesState,
+  RulesUnitState,
+  SimState,
+} from "./types.js";
+
+function isObservedStateV2(obs: ObservedState | ObservedStateV2): obs is ObservedStateV2 {
+  return "obsSeq" in obs && "hq" in obs && !("actionCount" in obs);
+}
+
+function normalizeObserved(
+  obs: ObservedState | ObservedStateV2,
+  rules: PublicRules,
+): ObservedStateV2 {
+  if (isObservedStateV2(obs)) {
+    return obs;
+  }
+  return toObservedStateV2(obs, {
+    obsSeq: obs.viewRevision ?? 0,
+    tier: rules.ruleset.tier,
+    hqMode: rules.ruleset.hqMode ?? "disabled",
+    orderMaps: buildManifestOrderMaps(rules.catalog),
+  });
+}
+
+function pickTemplateForRole(
+  role: Role,
+  templatesByRole: Readonly<Record<Role, readonly UnitTemplateDef[]>>,
+  rng: AgentRng,
+): { readonly id: UnitTemplateId; readonly environCombat: number; readonly mobile: boolean } {
+  const candidates = templatesByRole[role];
+  if (candidates.length === 0) {
+    return {
+      id: `${role}_generic_unit`,
+      environCombat: 2,
+      mobile: true,
+    };
+  }
+  const picked = candidates[rng.nextInt(candidates.length)]!;
+  return {
+    id: picked.id,
+    environCombat: picked.environCombat,
+    mobile: picked.mobile,
+  };
+}
+
+/**
+ * Determinizes a viewer's `ObservedStateV2` (or Phase 1 `ObservedState`) + `BeliefParticle`
+ * into a branded `SimState` suitable for fast multi-step forward-model rollouts.
+ */
+export function determinize(
+  obsInput: ObservedState | ObservedStateV2,
+  rules: PublicRules,
+  particle: BeliefParticle,
+  rng: AgentRng,
+): SimState {
+  const obs = normalizeObserved(obsInput, rules);
+  const hqMode: HqMode = rules.ruleset.hqMode ?? obs.hq.mode;
+
+  const templateMap = new Map<UnitTemplateId, UnitTemplateDef>();
+  const templatesByRole: Record<Role, UnitTemplateDef[]> = {
+    insurgent: [],
+    hegemony: [],
+  };
+  for (const tpl of rules.catalog.units) {
+    templateMap.set(tpl.id, tpl);
+    templatesByRole[tpl.role].push(tpl);
+  }
+
+  const planetOrder: PlanetId[] = [];
+  const planets: Record<PlanetId, RulesPlanetState> = {};
+  const environs: Record<EnvironId, RulesEnvironState> = {};
+  const units: Record<UnitId, RulesUnitState> = {};
+  const allEnvironPlanetPairs: { readonly environId: EnvironId; readonly planetId: PlanetId }[] = [];
+
+  let syntheticUnitSeq = 1;
+
+  for (const planet of obs.planets) {
+    planetOrder.push(planet.id);
+    const environIds: EnvironId[] = [];
+
+    for (const env of planet.environs) {
+      environIds.push(env.id);
+      allEnvironPlanetPairs.push({ environId: env.id, planetId: planet.id });
+      const unitIds: UnitId[] = [];
+
+      for (const mil of env.military) {
+        if (mil.kind === "revealed_unit") {
+          unitIds.push(mil.unitId);
+          units[mil.unitId] = {
+            id: mil.unitId,
+            templateId: mil.templateId,
+            role: mil.role,
+            environId: env.id,
+            environCombat: mil.environCombat,
+            mobile: mil.mobile,
+            revealed: true,
+          };
+        } else {
+          const stackKey = `${env.id}::${mil.role}`;
+          const pinned = particle.concealedUnits?.[stackKey];
+          for (let i = 0; i < mil.count; i += 1) {
+            const pinnedTplId = pinned?.[i];
+            const tpl =
+              pinnedTplId !== undefined
+                ? (templateMap.get(pinnedTplId) ?? {
+                    id: pinnedTplId,
+                    environCombat: 2,
+                    mobile: true,
+                  })
+                : pickTemplateForRole(mil.role, templatesByRole, rng);
+            const synthId: UnitId = `sim_c_${mil.role}_${syntheticUnitSeq}`;
+            syntheticUnitSeq += 1;
+            unitIds.push(synthId);
+            units[synthId] = {
+              id: synthId,
+              templateId: tpl.id,
+              role: mil.role,
+              environId: env.id,
+              environCombat: tpl.environCombat,
+              mobile: tpl.mobile,
+              revealed: false,
+              concealedHandle: mil.handle,
+              concealedFirstObservedSeq: mil.firstObservedSeq,
+            };
+          }
+        }
+      }
+
+      environs[env.id] = {
+        id: env.id,
+        planetId: planet.id,
+        unitIds,
+        operatives: deepCloneJson(env.operatives),
+        missionGroups: deepCloneJson(env.missionGroups),
+        hasInsurgentCamp: env.hasInsurgentCamp,
+        reactionStatus: env.reactionStatus,
+      };
+    }
+
+    planets[planet.id] = {
+      id: planet.id,
+      controlState: planet.controlState,
+      actualController: planet.actualController,
+      loyalty: planet.loyalty,
+      coupMarker: planet.coupMarker,
+      pdbLevel: planet.pdbLevel,
+      pdbStatus: planet.pdbStatus,
+      popularSurgeEnvironId: planet.popularSurgeEnvironId,
+      environIds,
+    };
+  }
+
+  const hq = buildDeterminizedHq(obs, hqMode, particle, allEnvironPlanetPairs, rng);
+
+  let deck: RulesDeckState | null = null;
+  if (obs.deckSummary !== null) {
+    const drawCount = obs.deckSummary.drawPileCount;
+    const drawPile: string[] = [];
+    for (let i = 0; i < drawCount; i += 1) {
+      drawPile.push(particle.actionDeckOrder?.[i] ?? `sim_card_${i + 1}`);
+    }
+    deck = {
+      drawPile,
+      discardPileCount: obs.deckSummary.discardPileCount,
+      resolvingCount: obs.deckSummary.resolvingCount,
+      reservedBonusCount: obs.deckSummary.reservedBonusCount,
+    };
+  }
+
+  const galactic =
+    obs.tier === "galactic"
+      ? {
+          turnSlot: (obs.activeTurnRole === "insurgent" ? 1 : 2) as 1 | 2 | 3 | 4,
+          playerTurnOrdinal: Math.max(1, (obs.turn - 1) * 4 + (obs.activeTurnRole === "insurgent" ? 1 : 2)),
+          activeAssignmentCardId: particle.strategicAssignmentQueue?.[0] ?? null,
+          assignmentQueue: particle.strategicAssignmentQueue
+            ? [...particle.strategicAssignmentQueue]
+            : [],
+          planetarySecrets: particle.planetarySecrets ? { ...particle.planetarySecrets } : {},
+        }
+      : null;
+
+  const state: RulesState = {
+    campaignId: obs.campaignId,
+    scenarioId: obs.scenarioId,
+    tier: obs.tier,
+    viewerRole: obs.viewerRole,
+    obsSeq: obs.obsSeq,
+    turn: obs.turn,
+    turnLimit: obs.turnLimit,
+    phase: obs.phase,
+    activeTurnRole: obs.activeTurnRole,
+    intelObjective: {
+      insurgent: obs.intelObjective.insurgent,
+      hegemony: obs.intelObjective.hegemony,
+    },
+    planetOrder,
+    planets,
+    environs,
+    units,
+    deck,
+    waitingOn: obs.waitingOn.map((w) => ({ role: w.role, waiting: true as const })),
+    hasActiveDecision: obs.hasActiveDecision,
+    hq,
+    economy: {
+      resourcesByRole: {
+        insurgent: hq.insurgentPrivateBalance,
+        hegemony: 0,
+      },
+      forcePointsByRole: {
+        insurgent: obs.tier === "province" ? hq.insurgentPrivateBalance : 0,
+        hegemony: 0,
+      },
+    },
+    galactic,
+    terminalOutcome: obs.terminalOutcome ? deepCloneJson(obs.terminalOutcome) : null,
+  };
+
+  return state as SimState;
+}
+
+function buildDeterminizedHq(
+  obs: ObservedStateV2,
+  hqMode: HqMode,
+  particle: BeliefParticle,
+  allEnvirons: readonly { readonly environId: EnvironId; readonly planetId: PlanetId }[],
+  rng: AgentRng,
+): RulesHqState {
+  const obsHq = obs.hq;
+  if (hqMode === "disabled" || obsHq.mode === "disabled") {
+    return {
+      mode: "disabled",
+      exists: false,
+      destroyed: false,
+      locationEnvironId: null,
+      locationPlanetId: null,
+      hqRevealed: false,
+      inTransitDestinationEnvironId: null,
+      inTransitDestinationPlanetId: null,
+      departureDetected: false,
+      cooldownRemainingPlayerTurns: 0,
+      excludedPlanetIds: [],
+      immutableFacts: [],
+      insurgentPrivateBalance: 0,
+      unobservedRelocationDebits: 0,
+    };
+  }
+
+  if (obsHq.role === "insurgent") {
+    const debits = particle.unobservedRelocationDebits ?? 0;
+    const baseBal = obsHq.privateBalance ?? 0;
+    return {
+      mode: obsHq.mode,
+      exists: !obsHq.destroyed,
+      destroyed: obsHq.destroyed,
+      locationEnvironId: obsHq.locationEnvironId,
+      locationPlanetId: obsHq.locationPlanetId,
+      hqRevealed: obsHq.hqRevealed,
+      inTransitDestinationEnvironId: particle.hqInTransitDestinationEnvironId ?? null,
+      inTransitDestinationPlanetId: obsHq.inTransitDestinationPlanetId,
+      departureDetected: false,
+      cooldownRemainingPlayerTurns: obsHq.cooldownRemainingPlayerTurns,
+      excludedPlanetIds: [],
+      immutableFacts: [],
+      insurgentPrivateBalance: baseBal,
+      unobservedRelocationDebits: debits,
+    };
+  }
+
+  // Hegemony viewer
+  const excludedSet = new Set<string>(obsHq.excludedPlanetIds);
+  const eligibleCandidates = allEnvirons.filter((e) => !excludedSet.has(e.planetId));
+
+  let sampledEnvId: EnvironId | null = particle.hqLocationEnvironId ?? null;
+  let sampledPlanetId: PlanetId | null = particle.hqLocationPlanetId ?? null;
+
+  if (obsHq.mode === "fixed_baseline" && obsHq.disclosedLocationEnvironId !== null) {
+    sampledEnvId = obsHq.disclosedLocationEnvironId;
+    const found = allEnvirons.find((e) => e.environId === sampledEnvId);
+    sampledPlanetId = found?.planetId ?? sampledPlanetId;
+  } else if (sampledEnvId === null && eligibleCandidates.length > 0) {
+    const chosen = eligibleCandidates[rng.nextInt(eligibleCandidates.length)]!;
+    sampledEnvId = chosen.environId;
+    sampledPlanetId = chosen.planetId;
+  } else if (sampledEnvId !== null && sampledPlanetId === null) {
+    const found = allEnvirons.find((e) => e.environId === sampledEnvId);
+    sampledPlanetId = found?.planetId ?? null;
+  }
+
+  const unobservedDebits = particle.unobservedRelocationDebits ?? 0;
+  const basePrivateBalance = obs.tier === "galactic" ? 12 : 6;
+
+  if (obsHq.mode === "fixed_baseline") {
+    return {
+      mode: "fixed_baseline",
+      exists: obsHq.hqExists,
+      destroyed: obsHq.destroyed,
+      locationEnvironId: sampledEnvId,
+      locationPlanetId: sampledPlanetId,
+      hqRevealed: obsHq.disclosedLocationEnvironId !== null,
+      inTransitDestinationEnvironId: null,
+      inTransitDestinationPlanetId: null,
+      departureDetected: false,
+      cooldownRemainingPlayerTurns: 0,
+      excludedPlanetIds: [...obsHq.excludedPlanetIds],
+      immutableFacts: [],
+      insurgentPrivateBalance: Math.max(0, basePrivateBalance - unobservedDebits),
+      unobservedRelocationDebits: unobservedDebits,
+    };
+  }
+
+  // relocatable_extension (Hegemony viewer)
+  return {
+    mode: "relocatable_extension",
+    exists: obsHq.hqExists,
+    destroyed: obsHq.destroyed,
+    locationEnvironId: sampledEnvId,
+    locationPlanetId: sampledPlanetId,
+    hqRevealed: particle.hqRevealed ?? false,
+    inTransitDestinationEnvironId: particle.hqInTransitDestinationEnvironId ?? null,
+    inTransitDestinationPlanetId: particle.hqInTransitDestinationPlanetId ?? null,
+    departureDetected: false,
+    cooldownRemainingPlayerTurns: particle.hqCooldownRemainingPlayerTurns ?? 0,
+    excludedPlanetIds: [...obsHq.excludedPlanetIds],
+    immutableFacts: deepCloneJson(obsHq.immutableFacts),
+    insurgentPrivateBalance: Math.max(0, basePrivateBalance - unobservedDebits),
+    unobservedRelocationDebits: unobservedDebits,
+  };
+}
+
+/**
+ * Projects a `RulesState` / `SimState` back into `ObservedStateV2` for `viewerRole`.
+ * Used to verify the Projection Consistency Property:
+ * `projectSimStateForSide(determinize(obs, rules, particle, rng), obs.viewerRole, rules)`
+ * deep-equals `obs` on all observable fields.
+ */
+export function projectSimStateForSide(
+  state: RulesState,
+  viewerRole: Role,
+  _rules?: PublicRules,
+): ObservedStateV2 {
+  const planets: ObservedPlanetV2[] = state.planetOrder.map((planetId) => {
+    const planet = state.planets[planetId]!;
+    const environs: ObservedEnvironV2[] = planet.environIds.map((envId) => {
+      const env = state.environs[envId]!;
+      const revealed: ObservedRevealedUnit[] = [];
+      const concealedByRole = new Map<
+        Role,
+        { count: number; handle: string; firstObservedSeq: number }
+      >();
+
+      for (const unitId of env.unitIds) {
+        const unit = state.units[unitId];
+        if (unit === undefined) {
+          continue;
+        }
+        if (unit.role === viewerRole || unit.revealed) {
+          revealed.push({
+            kind: "revealed_unit",
+            unitId: unit.id,
+            templateId: unit.templateId,
+            role: unit.role,
+            environCombat: unit.environCombat,
+            mobile: unit.mobile,
+          });
+        } else {
+          const existing = concealedByRole.get(unit.role);
+          if (existing === undefined) {
+            concealedByRole.set(unit.role, {
+              count: 1,
+              handle: unit.concealedHandle ?? `h_${unit.role}_${state.obsSeq}`,
+              firstObservedSeq: unit.concealedFirstObservedSeq ?? state.obsSeq,
+            });
+          } else {
+            existing.count += 1;
+          }
+        }
+      }
+
+      const concealed: ObservedConcealedStackV2[] = [...concealedByRole.entries()]
+        .map(([role, info]) => ({
+          kind: "concealed_stack" as const,
+          handle: info.handle,
+          firstObservedSeq: info.firstObservedSeq,
+          environId: env.id,
+          role,
+          count: info.count,
+        }))
+        .sort((a, b) => a.firstObservedSeq - b.firstObservedSeq);
+
+      const military: ObservedMilitaryEntryV2[] = [...revealed, ...concealed];
+
+      return {
+        id: env.id,
+        planetId: env.planetId,
+        military,
+        operatives: deepCloneJson(env.operatives),
+        missionGroups: deepCloneJson(env.missionGroups),
+        hasInsurgentCamp: env.hasInsurgentCamp,
+        reactionStatus: env.reactionStatus,
+      };
+    });
+
+    return {
+      id: planet.id,
+      controlState: planet.controlState,
+      actualController: planet.actualController,
+      loyalty: planet.loyalty,
+      coupMarker: planet.coupMarker,
+      pdbLevel: planet.pdbLevel,
+      pdbStatus: planet.pdbStatus,
+      popularSurgeEnvironId: planet.popularSurgeEnvironId,
+      environs,
+    };
+  });
+
+  let hq: ObservedHqViewV2;
+  if (state.hq.mode === "disabled") {
+    hq = { mode: "disabled" };
+  } else if (viewerRole === "insurgent") {
+    hq = {
+      mode: state.hq.mode,
+      role: "insurgent",
+      locationEnvironId: state.hq.locationEnvironId,
+      locationPlanetId: state.hq.locationPlanetId,
+      hqRevealed: state.hq.hqRevealed,
+      destroyed: state.hq.destroyed,
+      inTransitDestinationPlanetId: state.hq.inTransitDestinationPlanetId,
+      cooldownRemainingPlayerTurns: state.hq.cooldownRemainingPlayerTurns,
+      privateBalance: state.hq.insurgentPrivateBalance,
+    };
+  } else if (state.hq.mode === "fixed_baseline") {
+    hq = {
+      mode: "fixed_baseline",
+      role: "hegemony",
+      hqExists: state.hq.exists,
+      destroyed: state.hq.destroyed,
+      disclosedLocationEnvironId: state.hq.hqRevealed ? state.hq.locationEnvironId : null,
+      excludedPlanetIds: [...state.hq.excludedPlanetIds],
+    };
+  } else {
+    hq = {
+      mode: "relocatable_extension",
+      role: "hegemony",
+      hqExists: state.hq.exists,
+      destroyed: state.hq.destroyed,
+      excludedPlanetIds: [...state.hq.excludedPlanetIds],
+      immutableFacts: deepCloneJson(state.hq.immutableFacts),
+    };
+  }
+
+  return {
+    viewerRole,
+    campaignId: state.campaignId,
+    scenarioId: state.scenarioId,
+    tier: state.tier,
+    obsSeq: state.obsSeq,
+    turn: state.turn,
+    phase: state.phase,
+    activeTurnRole: state.activeTurnRole,
+    turnLimit: state.turnLimit,
+    intelObjective: {
+      insurgent: state.intelObjective.insurgent,
+      hegemony: state.intelObjective.hegemony,
+    },
+    planets,
+    deckSummary:
+      state.deck !== null
+        ? {
+            drawPileCount: state.deck.drawPile.length,
+            discardPileCount: state.deck.discardPileCount,
+            resolvingCount: state.deck.resolvingCount,
+            reservedBonusCount: state.deck.reservedBonusCount,
+          }
+        : null,
+    waitingOn: state.waitingOn.map((w) => ({ role: w.role, waiting: true as const })),
+    hasActiveDecision: state.hasActiveDecision,
+    hq,
+    terminalOutcome: state.terminalOutcome ? deepCloneJson(state.terminalOutcome) : null,
+  };
+}

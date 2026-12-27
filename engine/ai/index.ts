@@ -4,3 +4,4 @@ export * from "./freeze.js";
 export * from "./heuristic-agent.js";
 export * from "./random-agent.js";
 export * from "./rng.js";
+export * from "./v2/index.js";

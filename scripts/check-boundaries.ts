@@ -206,6 +206,7 @@ function isSimIsolatedFile(rel: string): boolean {
 const FORBIDDEN_HOST_TARGETS = new Set([
   "engine/core/host.ts",
   "engine/core/rng.ts",
+  "engine/core/rng-v2.ts",
   "engine/core/projection.ts",
   "engine/core/projection/index.ts",
   "engine/core/state.ts",
@@ -232,9 +233,10 @@ function isForbiddenForAi(targetRel: string): string | null {
   if (
     targetRel.startsWith("engine/rules/") &&
     !targetRel.startsWith("engine/rules/queries/") &&
+    !targetRel.startsWith("engine/rules/forward-model/") &&
     targetRel !== "engine/rules/legal/types.ts"
   ) {
-    return `AI may only import pure queries and legal/types from engine/rules (found "${targetRel}").`;
+    return `AI may only import pure queries, forward-model, and legal/types from engine/rules (found "${targetRel}").`;
   }
   return null;
 }
