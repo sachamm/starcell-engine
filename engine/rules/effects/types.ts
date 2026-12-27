@@ -35,6 +35,7 @@ export interface EffectEvalContext {
   readonly environId?: EnvironId;
   readonly planetId?: PlanetId;
   readonly groupId?: EntityId;
+  readonly memberIds?: readonly OperativeId[];
   readonly actorOperativeId?: OperativeId;
   readonly missionCode?: MissionCode;
   readonly designatedTargetId?: OperativeId;
@@ -111,6 +112,7 @@ export type EffectSideEffect =
       readonly chooserRole: Role;
       readonly targetKind: "unit" | "operative" | "prisoner";
       readonly eligibleTargetIds: readonly EntityId[];
+      readonly revealScopeId?: EntityId;
     }
   | {
       readonly kind: "override_rule_flag";

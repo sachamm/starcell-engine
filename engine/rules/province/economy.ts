@@ -1,7 +1,14 @@
-import type { PdbLevel, PlanetId, Role, UnitTemplateId } from "../../core/ids.js";
+import type { UnitTemplateDef } from "../../core/campaign.js";
+import type { EnvironId, PdbLevel, PlanetId, Role, UnitTemplateId } from "../../core/ids.js";
+import { creditInsurgentPrivateBalance, debitInsurgentPrivateBalance } from "../hq/relocatable.js";
+import type { HqState } from "../hq/types.js";
 import type { ProvinceEconomyState, ProvinceState, ProvinceValidationError } from "./types.js";
 
-export type ForcePointDeploymentSource = "hq_origin" | "non_hq_purchase" | "uprising_militia" | "off_map_reinforcement";
+export type ForcePointDeploymentSource =
+  | "hq_origin"
+  | "non_hq_purchase"
+  | "uprising_militia"
+  | "off_map_reinforcement";
 
 export interface PurchaseUnitsInput {
   readonly role: Role;
@@ -9,40 +16,244 @@ export interface PurchaseUnitsInput {
   readonly count: number;
   readonly unitForcePointCost: number;
   readonly deploymentSource: ForcePointDeploymentSource;
+  /** Optional authoritative template definition (or catalog) to derive cost/role/militia eligibility on host. */
+  readonly unitTemplate?: Pick<UnitTemplateDef, "id" | "role" | "category" | "forcePointCost" | "recruitmentCategory">;
+  readonly unitCatalog?: readonly Pick<UnitTemplateDef, "id" | "role" | "category" | "forcePointCost" | "recruitmentCategory">[];
+  /** Optional target environ/HQ flag so host authoritatively classifies HQ-origin deployments. */
+  readonly targetEnvironId?: EnvironId;
+  readonly deployAtHq?: boolean;
 }
 
 export interface PurchaseUnitsResult {
   readonly ok: true;
   readonly economy: ProvinceEconomyState;
+  readonly hq: HqState;
+  readonly state: ProvinceState;
   readonly totalCost: number;
+  readonly resolvedSource: ForcePointDeploymentSource;
 }
 
 /**
- * `province.purchaseUnits`:
- * - Enforces force-pool limits and available Force Points.
- * - Under Tier 2 permanent HQ destruction (`hq.hqOriginDeploymentsProhibited === true`),
- *   prohibits `hq_origin` FP deployments while preserving `non_hq_purchase` and `uprising_militia`.
+ * R-P2-16: Single authoritative Force Point balance lookup.
+ * Under `relocatable_extension`, Insurgent FP lives authoritatively on `hq.insurgentPrivateBalance`
+ * (and is mirrored into `economy.forcePointsByRole.insurgent` on every mutation).
+ */
+export function getAuthoritativeForcePoints(state: ProvinceState, role: Role): number {
+  if (role === "insurgent" && state.hq.mode === "relocatable_extension") {
+    return state.hq.insurgentPrivateBalance;
+  }
+  return state.economy.forcePointsByRole[role];
+}
+
+/**
+ * R-P2-16: Credits Province Force Points into the unified authoritative balance.
+ */
+export function creditProvinceForcePoints(
+  state: ProvinceState,
+  role: Role,
+  amount: number,
+): ProvinceState {
+  if (!Number.isSafeInteger(amount) || amount < 0) {
+    throw new RangeError(`Force Point credit must be a non-negative safe integer, got ${amount}.`);
+  }
+  if (role === "insurgent") {
+    const nextBalance = getAuthoritativeForcePoints(state, "insurgent") + amount;
+    const nextHq: HqState =
+      state.hq.mode === "relocatable_extension"
+        ? creditInsurgentPrivateBalance(state.hq, amount)
+        : Object.freeze({ ...state.hq, insurgentPrivateBalance: nextBalance });
+    return Object.freeze({
+      ...state,
+      hq: nextHq,
+      economy: Object.freeze({
+        ...state.economy,
+        forcePointsByRole: Object.freeze({
+          ...state.economy.forcePointsByRole,
+          insurgent: nextBalance,
+        }),
+      }),
+    });
+  }
+  return Object.freeze({
+    ...state,
+    economy: Object.freeze({
+      ...state.economy,
+      forcePointsByRole: Object.freeze({
+        ...state.economy.forcePointsByRole,
+        hegemony: state.economy.forcePointsByRole.hegemony + amount,
+      }),
+    }),
+  });
+}
+
+/**
+ * R-P2-16: Debits Province Force Points from the unified authoritative balance,
+ * keeping `hq.insurgentPrivateBalance` and `economy.forcePointsByRole.insurgent` in lockstep.
+ */
+export function debitProvinceForcePoints(
+  state: ProvinceState,
+  role: Role,
+  amount: number,
+): { readonly ok: true; readonly state: ProvinceState } | ProvinceValidationError {
+  if (!Number.isSafeInteger(amount) || amount < 0) {
+    return {
+      ok: false,
+      code: "INVALID_COST",
+      message: `Force Point debit must be a non-negative safe integer, got ${String(amount)}.`,
+    };
+  }
+  const available = getAuthoritativeForcePoints(state, role);
+  if (available < amount) {
+    return {
+      ok: false,
+      code: "INSUFFICIENT_FORCE_POINTS",
+      message: `${role} needs ${amount} FP, but has ${available} FP.`,
+    };
+  }
+  if (role === "insurgent") {
+    let nextHq: HqState;
+    if (state.hq.mode === "relocatable_extension") {
+      const deb = debitInsurgentPrivateBalance(state.hq, amount);
+      if (!deb.ok) {
+        return {
+          ok: false,
+          code: "INSUFFICIENT_FORCE_POINTS",
+          message: deb.message,
+        };
+      }
+      nextHq = deb.state;
+    } else {
+      nextHq = Object.freeze({
+        ...state.hq,
+        insurgentPrivateBalance: Math.max(0, available - amount),
+      });
+    }
+    const nextBalance = available - amount;
+    return {
+      ok: true,
+      state: Object.freeze({
+        ...state,
+        hq: nextHq,
+        economy: Object.freeze({
+          ...state.economy,
+          forcePointsByRole: Object.freeze({
+            ...state.economy.forcePointsByRole,
+            insurgent: nextBalance,
+          }),
+        }),
+      }),
+    };
+  }
+  return {
+    ok: true,
+    state: Object.freeze({
+      ...state,
+      economy: Object.freeze({
+        ...state.economy,
+        forcePointsByRole: Object.freeze({
+          ...state.economy.forcePointsByRole,
+          hegemony: available - amount,
+        }),
+      }),
+    }),
+  };
+}
+
+function isLocalUprisingMilitiaTemplate(
+  tpl: Pick<UnitTemplateDef, "role" | "category" | "recruitmentCategory">,
+): boolean {
+  if (tpl.role !== "insurgent") return false;
+  if (tpl.recruitmentCategory === "space") return false;
+  return tpl.category === "insurgent_garrison" || tpl.category === "militia";
+}
+
+/**
+ * `province.purchaseUnits` (R-P2-15 & R-P2-16):
+ * - Derives deployment source & unit cost authoritatively on host when template/catalog is provided.
+ * - Restricts `uprising_militia` strictly to Insurgent local uprising militia/garrison templates.
+ * - Enforces Tier 2 permanent HQ destruction (`hq.destroyed || hq.hqOriginDeploymentsProhibited`)
+ *   against HQ-origin deployments (even if caller claims another source while targeting HQ).
+ * - Debits from the single unified authoritative FP balance.
  */
 export function purchaseProvinceUnits(
   state: ProvinceState,
   input: PurchaseUnitsInput,
 ): PurchaseUnitsResult | ProvinceValidationError {
-  if (!Number.isInteger(input.count) || input.count <= 0) {
+  if (!Number.isSafeInteger(input.count) || input.count <= 0) {
     return {
       ok: false,
       code: "INVALID_COUNT",
       message: "Unit purchase count must be a positive integer.",
     };
   }
+
+  // Authoritatively look up unit template if provided
+  const resolvedTemplate =
+    input.unitTemplate ??
+    input.unitCatalog?.find((u) => u.id === input.unitTemplateId);
+
+  if (resolvedTemplate !== undefined && resolvedTemplate.role !== input.role) {
+    return {
+      ok: false,
+      code: "ROLE_TEMPLATE_MISMATCH",
+      message: `Unit template "${input.unitTemplateId}" belongs to ${resolvedTemplate.role}, not ${input.role}.`,
+    };
+  }
+
+  // Authoritatively derive deploymentSource on host
+  const targetsHqSite =
+    input.deployAtHq === true ||
+    (input.targetEnvironId !== undefined &&
+      state.hq.locationEnvironId !== null &&
+      input.targetEnvironId === state.hq.locationEnvironId);
+  const resolvedSource: ForcePointDeploymentSource =
+    input.role === "insurgent" && targetsHqSite ? "hq_origin" : input.deploymentSource;
+
   if (
     input.role === "insurgent" &&
-    input.deploymentSource === "hq_origin" &&
+    resolvedSource === "hq_origin" &&
     (state.hq.destroyed || state.hq.hqOriginDeploymentsProhibited)
   ) {
     return {
       ok: false,
       code: "HQ_ORIGIN_DEPLOYMENT_PROHIBITED",
-      message: "Hidden HQ has been permanently destroyed; HQ-origin Force Point deployments are prohibited.",
+      message:
+        "Hidden HQ has been permanently destroyed; HQ-origin Force Point deployments are prohibited.",
+    };
+  }
+
+  // R-P2-15: Restrict uprising_militia strictly by role and template
+  if (resolvedSource === "uprising_militia") {
+    if (input.role !== "insurgent") {
+      return {
+        ok: false,
+        code: "UPRISING_MILITIA_FORBIDDEN",
+        message: "Only Insurgent may deploy local uprising militia.",
+      };
+    }
+    if (resolvedTemplate !== undefined && !isLocalUprisingMilitiaTemplate(resolvedTemplate)) {
+      return {
+        ok: false,
+        code: "UPRISING_MILITIA_TEMPLATE_FORBIDDEN",
+        message: `Unit template "${input.unitTemplateId}" is not eligible for local uprising militia deployment.`,
+      };
+    }
+  }
+
+  const authoritativeUnitCost =
+    resolvedTemplate !== undefined ? resolvedTemplate.forcePointCost : input.unitForcePointCost;
+  if (!Number.isSafeInteger(authoritativeUnitCost) || authoritativeUnitCost < 0) {
+    return {
+      ok: false,
+      code: "INVALID_COST",
+      message: `Unit Force Point cost must be a non-negative safe integer, got ${String(authoritativeUnitCost)}.`,
+    };
+  }
+  if (resolvedSource !== "uprising_militia" && authoritativeUnitCost <= 0) {
+    return {
+      ok: false,
+      code: "INVALID_COST",
+      message: `Standard unit purchase cost must be positive, got ${authoritativeUnitCost}.`,
     };
   }
 
@@ -55,34 +266,33 @@ export function purchaseProvinceUnits(
     };
   }
 
-  // Local uprising militia uses rebellion yield, not treasury FP; standard purchases debit FP
+  // Local uprising militia uses rebellion yield, not treasury FP; standard purchases debit unified FP
   const totalCost =
-    input.deploymentSource === "uprising_militia" ? 0 : input.count * input.unitForcePointCost;
-  const availableFp = state.economy.forcePointsByRole[input.role];
-  if (availableFp < totalCost) {
-    return {
-      ok: false,
-      code: "INSUFFICIENT_FORCE_POINTS",
-      message: `${input.role} needs ${totalCost} FP, but has ${availableFp} FP.`,
-    };
+    resolvedSource === "uprising_militia" ? 0 : input.count * authoritativeUnitCost;
+  const debited = debitProvinceForcePoints(state, input.role, totalCost);
+  if (!debited.ok) {
+    return debited;
   }
 
   const nextEconomy: ProvinceEconomyState = Object.freeze({
-    ...state.economy,
-    forcePointsByRole: Object.freeze({
-      ...state.economy.forcePointsByRole,
-      [input.role]: availableFp - totalCost,
-    }),
+    ...debited.state.economy,
     poolRemainingByTemplate: Object.freeze({
-      ...state.economy.poolRemainingByTemplate,
+      ...debited.state.economy.poolRemainingByTemplate,
       [input.unitTemplateId]: poolRemaining - input.count,
     }),
+  });
+  const nextState: ProvinceState = Object.freeze({
+    ...debited.state,
+    economy: nextEconomy,
   });
 
   return Object.freeze({
     ok: true,
     economy: nextEconomy,
+    hq: nextState.hq,
+    state: nextState,
     totalCost,
+    resolvedSource,
   });
 }
 
@@ -94,48 +304,58 @@ export interface UpgradePdbInput {
 }
 
 /**
- * `province.upgradePdb`:
- * Upgrades a planet's PDB level (0 -> 1 or 1 -> 2) using Province Force Points.
+ * `province.upgradePdb` (R-P2-15 & R-P2-16):
+ * Upgrades a controlled planet's PDB by strictly 1 level (0 -> 1 or 1 -> 2) using unified Province Force Points.
  */
 export function upgradeProvincePdb(
   state: ProvinceState,
   input: UpgradePdbInput,
-): { readonly ok: true; readonly state: ProvinceState; readonly costPaid: number } | ProvinceValidationError {
+):
+  | { readonly ok: true; readonly state: ProvinceState; readonly costPaid: number }
+  | ProvinceValidationError {
   const planet = state.planets[input.planetId];
   if (planet === undefined) {
     return { ok: false, code: "UNKNOWN_PLANET", message: `Unknown planet ${input.planetId}.` };
   }
-  if (input.targetLevel <= planet.pdbLevel) {
+  // R-P2-15: Enforce planet control by the upgrading role
+  const requiredControlState =
+    input.role === "hegemony" ? "hegemony_controlled" : "insurgent_controlled";
+  if (planet.controlState !== requiredControlState) {
+    return {
+      ok: false,
+      code: "PLANET_NOT_CONTROLLED",
+      message: `${input.role} does not control planet ${input.planetId} (state: ${planet.controlState}).`,
+    };
+  }
+  // R-P2-15: Enforce strict single-level upgrade (0 -> 1 or 1 -> 2, never 0 -> 2)
+  if (input.targetLevel !== planet.pdbLevel + 1 || input.targetLevel > 2) {
     return {
       ok: false,
       code: "INVALID_PDB_UPGRADE_LEVEL",
-      message: `Target PDB level (${input.targetLevel}) must exceed current level (${planet.pdbLevel}).`,
+      message: `PDB upgrade must advance strictly 1 level from ${planet.pdbLevel} to ${planet.pdbLevel + 1} (got ${input.targetLevel}).`,
     };
   }
-  const availableFp = state.economy.forcePointsByRole[input.role];
-  if (availableFp < input.fpCost) {
+  if (!Number.isSafeInteger(input.fpCost) || input.fpCost <= 0) {
     return {
       ok: false,
-      code: "INSUFFICIENT_FORCE_POINTS",
-      message: `PDB upgrade requires ${input.fpCost} FP, but ${input.role} has ${availableFp} FP.`,
+      code: "INVALID_COST",
+      message: `PDB upgrade FP cost must be a positive safe integer, got ${String(input.fpCost)}.`,
     };
   }
 
+  const debited = debitProvinceForcePoints(state, input.role, input.fpCost);
+  if (!debited.ok) {
+    return debited;
+  }
+
   const nextState: ProvinceState = Object.freeze({
-    ...state,
+    ...debited.state,
     planets: Object.freeze({
-      ...state.planets,
+      ...debited.state.planets,
       [input.planetId]: Object.freeze({
         ...planet,
         pdbLevel: input.targetLevel,
         pdbStatus: "up",
-      }),
-    }),
-    economy: Object.freeze({
-      ...state.economy,
-      forcePointsByRole: Object.freeze({
-        ...state.economy.forcePointsByRole,
-        [input.role]: availableFp - input.fpCost,
       }),
     }),
   });

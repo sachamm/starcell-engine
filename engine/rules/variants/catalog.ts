@@ -53,7 +53,6 @@ export type VariantFlagName =
 
 export type LegacyVariantFlagAlias =
   | "keepMobileRevealed"
-  | "rebellionControlIgnoresPdb"
   | "actionResolutionMode";
 
 export type VariantDependency =
@@ -145,7 +144,6 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
   "VAR-OB-02": defineVariant({
     id: "VAR-OB-02",
     flag: "alternateControlConversion",
-    legacyAlias: "rebellionControlIgnoresPdb",
     defaultEnabled: false,
     applicableTiers: ALL_TIERS,
     profiles: PROF_BOTH,

@@ -88,6 +88,10 @@ test("RC2-P1-1: 2-letter Sabotage (S) with 2 feasible options prompts event.choo
         ...b.units,
         [hegUnit.id]: { ...hegUnit, status: "on_map", environId: "env_01" },
       },
+      operatives: {
+        ...b.operatives,
+        op_ins_01: { ...b.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" },
+      },
       missionGroups: { [group.id]: group },
     },
     actionDeck: {
@@ -678,6 +682,10 @@ test("FS2-Tests: Sabotage option-then-target across bank/bonus/cleanup, Hegemony
             ...b.units,
             [hegUnit1.id]: { ...hegUnit1, status: "on_map" as const, environId: "env_01" },
             [hegUnit2.id]: { ...hegUnit2, status: "on_map" as const, environId: "env_01" },
+          },
+          operatives: {
+            ...b.operatives,
+            op_ins_01: { ...b.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" as const },
           },
           missionGroups: { [group.id]: group },
         },

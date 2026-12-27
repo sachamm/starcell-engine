@@ -16,6 +16,7 @@ import {
   getActualController,
   getOperativesInEnviron,
   getUnitsInEnviron,
+  pruneMissionGroupsToActiveMembers,
   requireBoard,
 } from "../effects/helpers.js";
 import { oppositeRole } from "../queries/tables.js";
@@ -197,7 +198,7 @@ export function disposeDetectionElimination(
     }
   }
 
-  const nextState: GameState = {
+  const nextState: GameState = pruneMissionGroupsToActiveMembers({
     ...state,
     board: {
       ...board,
@@ -205,7 +206,7 @@ export function disposeDetectionElimination(
       operatives: nextOps,
       possessions: nextPoss,
     },
-  };
+  });
   const ev = appendDomainEvent(nextState, "transport.destroyed_in_detection", actorRole, "public", {
     transportId,
     eliminatedOperativeIds: [...aboardSet].sort(compareOrdinal),

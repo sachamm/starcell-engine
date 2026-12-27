@@ -611,7 +611,9 @@ export function previewDominoCascade(
       continue;
     }
     const qualifying = shared.filter((pop) => {
-      const hws = input.populationHomeworlds[pop] ?? [];
+      const hws = Object.hasOwn(input.populationHomeworlds, pop)
+        ? (input.populationHomeworlds[pop] ?? [])
+        : [];
       return !(hws.includes(p.planetId) && !hws.includes(source.planetId));
     });
     if (qualifying.length === 0) {

@@ -220,9 +220,11 @@ export function evaluateCondition(
       const memberIds: readonly string[] =
         ctx.groupId !== undefined && board.missionGroups[ctx.groupId] !== undefined
           ? board.missionGroups[ctx.groupId]!.memberIds
-          : ctx.actorOperativeId !== undefined
-            ? [ctx.actorOperativeId]
-            : [];
+          : ctx.memberIds !== undefined
+            ? ctx.memberIds
+            : ctx.actorOperativeId !== undefined
+              ? [ctx.actorOperativeId]
+              : [];
       for (const id of memberIds) {
         const op = board.operatives[id];
         const charDef = findCharacterDef(campaign, id);

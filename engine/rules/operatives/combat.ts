@@ -27,6 +27,7 @@ import {
   getEffectiveOperativeStat,
   getOperativesInEnviron,
   getUnitsInEnviron,
+  pruneMissionGroupsToActiveMembers,
   requireBoard,
 } from "../effects/helpers.js";
 import { executeEffects, expireModifiersForPhase } from "../effects/interpreter.js";
@@ -40,14 +41,15 @@ import { operativeCombatPossessionModifier } from "../possessions/modifiers.js";
 import {
   applyShieldAndMode,
   clampOpcColumn,
-  lookupOperativeCrt,
-  lookupSquadProfile,
-  OPC_BREAK_ACTIVE,
-  OPC_BREAK_INACTIVE,
-  OPC_COLUMN_LABELS,
-  operativeDiffBaseColumn,
   oppositeRole,
 } from "../queries/tables.js";
+import {
+  differentialToOperativeColumnIndex,
+  lookupBreakOffThresholds,
+  lookupOperativeCrtCell,
+  OPERATIVE_CRT_COLUMNS,
+} from "../tables/operative-crt.js";
+import { lookupSquadProfile } from "../tables/squad.js";
 
 export interface OperativeCombatProfileResult {
   readonly attackerCombat: number;
@@ -175,7 +177,11 @@ export function buildOperativeCombatProfile(
       const c = findCharacterDef(context.campaign, o.id);
       return c !== undefined && getEffectiveOperativeStat(o, c, "leadership") >= 1;
     });
-    attackerCombat = lookupSquadProfile(milStr, hasLeader).combat;
+    attackerCombat = lookupSquadProfile(
+      milStr,
+      hasLeader,
+      context.ruleset.config.tableOverrides,
+    ).combat;
   } else if ((source === "creature" || source === "security_drones") && creatureId !== undefined) {
     const creature = findCreatureDef(context.campaign, creatureId);
     if (creature !== undefined) {
@@ -229,7 +235,10 @@ export function buildOperativeCombatProfile(
 
   // 3. Column & Shifts
   const diff = attackerCombat - activeDefenderCombat;
-  const baseColumn = fixedColumn !== undefined ? clampOpcColumn(fixedColumn) : operativeDiffBaseColumn(diff);
+  const baseColumn =
+    fixedColumn !== undefined
+      ? clampOpcColumn(fixedColumn)
+      : differentialToOperativeColumnIndex(diff);
   let shift = 0;
   if (objective === "capture") {
     shift -= 2;
@@ -250,19 +259,24 @@ export function buildOperativeCombatProfile(
         ? applyShieldAndMode(3, attackerShieldReduction, mode).explanation
         : null;
 
+  const breakThresholds = lookupBreakOffThresholds(
+    finalColumn,
+    context.ruleset.config.tableOverrides,
+  );
+
   return {
     attackerCombat,
     activeDefenderCombat,
     diff,
     baseColumn,
     finalColumn,
-    finalColumnLabel: OPC_COLUMN_LABELS[finalColumn] ?? "0",
+    finalColumnLabel: OPERATIVE_CRT_COLUMNS[finalColumn] ?? "0",
     mode,
     objective,
     attackerShieldReduction,
     defenderShieldReduction,
-    breakActiveThreshold: OPC_BREAK_ACTIVE[finalColumn] ?? 3,
-    breakInactiveThreshold: OPC_BREAK_INACTIVE[finalColumn] ?? 4,
+    breakActiveThreshold: breakThresholds.active,
+    breakInactiveThreshold: breakThresholds.inactive,
     orderedShieldMath: sampleShield,
   };
 }
@@ -466,8 +480,9 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       actorRole: frame.defenderRole,
       environId: frame.environId,
     });
+    const prunedState = pruneMissionGroupsToActiveMembers(exp.state);
     return {
-      state: exp.state,
+      state: prunedState,
       step: {
         kind: "complete",
         result: {
@@ -937,6 +952,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           frameId: frame.frameId,
           environId: frame.environId,
           round: frame.round,
+          source: frame.source,
           mode: frame.weaponMode,
           objective: frame.objective,
           defenderIds: livingDefenders,
@@ -1227,10 +1243,14 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       const attRoll = rollDie(nextState.rng, 6, "dice");
       nextState = { ...nextState, rng: attRoll.next };
       lastAttRoll = attRoll.value;
-      const cell = lookupOperativeCrt(profile.finalColumn, attRoll.value);
-      const scaled = applyShieldAndMode(cell.rightWounds, profile.defenderShieldReduction, mode);
+      const cell = lookupOperativeCrtCell(
+        profile.finalColumn,
+        attRoll.value,
+        context.ruleset.config.tableOverrides,
+      );
+      const scaled = applyShieldAndMode(cell.defenderWounds, profile.defenderShieldReduction, mode);
       totalDefWounds += scaled.finalWounds;
-      if (objective === "capture" && cell.rightCapture) {
+      if (objective === "capture" && cell.defenderCapture) {
         totalCaptures += 1;
       }
     }
@@ -1242,10 +1262,14 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
       const defRoll = rollDie(nextState.rng, 6, "dice");
       nextState = { ...nextState, rng: defRoll.next };
       lastDefRoll = defRoll.value;
-      const cell = lookupOperativeCrt(profile.finalColumn, defRoll.value);
-      const scaled = applyShieldAndMode(cell.leftWounds, profile.attackerShieldReduction, mode);
+      const cell = lookupOperativeCrtCell(
+        profile.finalColumn,
+        defRoll.value,
+        context.ruleset.config.tableOverrides,
+      );
+      const scaled = applyShieldAndMode(cell.attackerWounds, profile.attackerShieldReduction, mode);
       totalAttWounds += scaled.finalWounds;
-      if (objective === "capture" && cell.leftCapture) {
+      if (objective === "capture" && cell.attackerCapture) {
         totalCaptures += 1;
       }
     }
@@ -1419,7 +1443,11 @@ function finalizeCombatRound(
     if (creatureDef?.selfWoundColumn !== undefined) {
       const selfRoll = rollDie(nextState.rng, 6, "dice");
       nextState = { ...nextState, rng: selfRoll.next };
-      totalAttWounds += lookupOperativeCrt(creatureDef.selfWoundColumn, selfRoll.value).leftWounds;
+      totalAttWounds += lookupOperativeCrtCell(
+        creatureDef.selfWoundColumn,
+        selfRoll.value,
+        context.ruleset.config.tableOverrides,
+      ).attackerWounds;
     }
     nextCreatureWounds += totalAttWounds;
     if (creatureDef !== undefined) {
@@ -1448,7 +1476,11 @@ function finalizeCombatRound(
         const c = findCharacterDef(context.campaign, o.id);
         return c !== undefined && !o.disabledThisPhase && getEffectiveOperativeStat(o, c, "leadership") >= 1;
       });
-    const squadEndurance = lookupSquadProfile(milStr, hasLeader).endurance;
+    const squadEndurance = lookupSquadProfile(
+      milStr,
+      hasLeader,
+      context.ruleset.config.tableOverrides,
+    ).endurance;
     nextCreatureWounds += totalAttWounds;
     attackersEliminated = nextCreatureWounds >= squadEndurance;
   } else if (frame.source === "hostile_residents" && speciesDef !== undefined) {

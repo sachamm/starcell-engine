@@ -87,12 +87,6 @@ function readExplicitVariantToggle(
     return { value: true, viaLegacyAlias: true };
   }
   if (
-    meta.legacyAlias === "rebellionControlIgnoresPdb" &&
-    config.variantFlags.rebellionControlIgnoresPdb
-  ) {
-    return { value: true, viaLegacyAlias: true };
-  }
-  if (
     meta.legacyAlias === "actionResolutionMode" &&
     config.variantFlags.actionResolutionMode === "dice_table"
   ) {

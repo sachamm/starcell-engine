@@ -164,7 +164,9 @@ export function evaluateDominoCascade(
     // Homeworld exception: if candidate is a homeworld for a shared population,
     // a colony (non-homeworld) source does not domino-shift that population's homeworld.
     const qualifyingPops = sharedAll.filter((pop) => {
-      const homeworlds = context.populationHomeworlds[pop] ?? [];
+      const homeworlds = Object.hasOwn(context.populationHomeworlds, pop)
+        ? (context.populationHomeworlds[pop] ?? [])
+        : [];
       const candidateIsHomeworld = homeworlds.includes(candidate.planetId);
       const sourceIsHomeworld = homeworlds.includes(sourcePlanet.planetId);
       if (candidateIsHomeworld && !sourceIsHomeworld) {

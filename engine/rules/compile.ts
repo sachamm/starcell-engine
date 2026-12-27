@@ -192,6 +192,48 @@ export function compileRuleset(config: RulesetConfig): ResolvedRuleset {
       `Action resolution mode "dice_table" is not supported in Phase 1 (use "card_deck").`,
     );
   }
+  // R-P2-12: Reject unwired Phase 2 variant profiles, HQ modes, and variant flags in star_system tier
+  if (config.variantProfile !== undefined && config.variantProfile !== "standard") {
+    throw new RulesCompilationError(
+      "UNSUPPORTED_VARIANT",
+      `Variant profile "${config.variantProfile}" is not wired in Phase 1 star_system tier.`,
+    );
+  }
+  if (config.hqMode !== undefined && config.hqMode !== "disabled") {
+    throw new RulesCompilationError(
+      "UNSUPPORTED_VARIANT",
+      `HQ mode "${config.hqMode}" is not wired in Phase 1 star_system tier.`,
+    );
+  }
+  const UNWIRED_VARIANT_FLAGS = [
+    "persistInspectedMobileVisibility",
+    "alternateControlConversion",
+    "rebellionPropagationEligibility",
+    "restrictEmergencyCrossProvinceMove",
+    "disableExposedHqInstantDefeat",
+    "permanentOperativeEliminationWithCappedSubs",
+    "largeBattleCasualtyScaling",
+    "unitDependentSquadGeneration",
+    "diceBasedMissionResolution",
+    "expandedMissionEventsAndAbortShield",
+    "alternateLandingBlockadeEligibility",
+    "shipOffenseInDefensiveEncounters",
+    "unifiedOrbitalBattlesAndPdbParticipation",
+    "alternateHomeworldPropagation",
+    "expandedSovereignActivationAndPolitics",
+    "revisedSecretsAndEvents",
+    "distributedMilitiaRecruitment",
+    "revisedAtrocityTargetingAndDestruction",
+    "graduatedEndgameWithoutInstantVictory",
+  ] as const;
+  for (const flagName of UNWIRED_VARIANT_FLAGS) {
+    if (config.variantFlags[flagName] === true) {
+      throw new RulesCompilationError(
+        "UNSUPPORTED_VARIANT",
+        `Variant flag "${flagName}" is not wired in Phase 1 star_system tier.`,
+      );
+    }
+  }
   if (config.visibility.undetectedOperativeVisibility === "hidden_from_opponent") {
     throw new RulesCompilationError(
       "UNSUPPORTED_VISIBILITY_MODE",

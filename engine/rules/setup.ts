@@ -121,12 +121,51 @@ export function createStarSystemGameState(
   }
 
   // 2. Initialize starting military units (in pool until setup.placeForces places them)
+  // L-P1-1: Guard startingForces counts against non-safe/excessive integers and faction unitPoolLimits BEFORE allocation
+  const MAX_STARTING_UNITS = 10_000;
   let nextEntitySeq = 1;
   const units: Record<UnitId, UnitState> = {};
   const createStartingUnits = (
     role: Role,
     entries: readonly { readonly unitTemplateId: string; readonly count: number }[],
   ): void => {
+    const factionDef = campaign.factions.factions.find((f) => f.role === role);
+    const poolLimits = factionDef?.unitPoolLimits;
+    const aggregatedByTemplate = new Map<string, number>();
+    let totalCount = 0;
+
+    for (const entry of entries) {
+      if (
+        typeof entry.count !== "number" ||
+        !Number.isSafeInteger(entry.count) ||
+        entry.count < 0 ||
+        entry.count > MAX_STARTING_UNITS
+      ) {
+        throw new Error(
+          `Invalid starting unit count ${String(entry.count)} for template "${entry.unitTemplateId}" (${role}) in scenario "${scenarioId}".`,
+        );
+      }
+      totalCount += entry.count;
+      if (totalCount > MAX_STARTING_UNITS) {
+        throw new Error(
+          `Total starting unit count (${totalCount}) exceeds maximum allowed (${MAX_STARTING_UNITS}) for ${role} in scenario "${scenarioId}".`,
+        );
+      }
+      const nextAgg = (aggregatedByTemplate.get(entry.unitTemplateId) ?? 0) + entry.count;
+      aggregatedByTemplate.set(entry.unitTemplateId, nextAgg);
+      if (
+        poolLimits !== undefined &&
+        Object.hasOwn(poolLimits, entry.unitTemplateId)
+      ) {
+        const limit = poolLimits[entry.unitTemplateId]!;
+        if (nextAgg > limit) {
+          throw new Error(
+            `Starting force count (${nextAgg}) for unit template "${entry.unitTemplateId}" (${role}) exceeds faction unitPoolLimits (${limit}).`,
+          );
+        }
+      }
+    }
+
     const sorted = [...entries].sort((a, b) =>
       compareOrdinal(a.unitTemplateId, b.unitTemplateId),
     );
@@ -250,22 +289,77 @@ export function createStarSystemGameState(
   }
 
   // 5. Initialize transports (starting + deck)
-  const startingTransportSet = new Set<TransportId>([
-    ...scenario.startingForces.hegemony.transportIds,
-    ...scenario.startingForces.insurgent.transportIds,
-  ]);
+  // L-P2-4: Reject duplicate starting transport IDs and contradictory/multiple transports assigned to the same operative
+  const transportDefsById = new Map(
+    campaign.possessions.transports.map((t) => [t.id, t]),
+  );
+  const startingTransportSet = new Set<TransportId>();
+  const startingTransportRoleById = new Map<TransportId, Role>();
+  const registerStartingTransports = (role: Role, ids: readonly TransportId[]): void => {
+    for (const tid of ids) {
+      if (startingTransportSet.has(tid)) {
+        throw new Error(
+          `Duplicate starting transport ID "${tid}" in scenario "${scenarioId}".`,
+        );
+      }
+      const tDef = transportDefsById.get(tid);
+      if (tDef === undefined) {
+        throw new Error(
+          `Unknown starting transport ID "${tid}" referenced by scenario "${scenarioId}".`,
+        );
+      }
+      if (tDef.role !== role) {
+        throw new Error(
+          `Starting transport "${tid}" has role "${tDef.role}" but is assigned to "${role}" in scenario "${scenarioId}".`,
+        );
+      }
+      startingTransportSet.add(tid);
+      startingTransportRoleById.set(tid, role);
+    }
+  };
+  registerStartingTransports("hegemony", scenario.startingForces.hegemony.transportIds);
+  registerStartingTransports("insurgent", scenario.startingForces.insurgent.transportIds);
+
   const transports: Record<TransportId, TransportState> = {};
+  const assignedTransportByOperative = new Map<OperativeId, TransportId>();
   for (const tDef of [...campaign.possessions.transports].sort((a, b) =>
     compareOrdinal(a.id, b.id),
   )) {
     const isStarting = startingTransportSet.has(tDef.id);
     const roleHasPlanet = tDef.role === "hegemony" ? hegemonyHasPlanet : insurgentHasPlanet;
-    const ownerOpId =
+    if (
       isStarting &&
       tDef.ownerOperativeId !== undefined &&
-      operatives[tDef.ownerOperativeId] !== undefined
-        ? tDef.ownerOperativeId
+      tDef.exclusivePilotId !== undefined &&
+      tDef.ownerOperativeId !== tDef.exclusivePilotId
+    ) {
+      throw new Error(
+        `Starting transport "${tDef.id}" has contradictory ownerOperativeId ("${tDef.ownerOperativeId}") and exclusivePilotId ("${tDef.exclusivePilotId}").`,
+      );
+    }
+    const candidateOwnerId = tDef.ownerOperativeId ?? tDef.exclusivePilotId;
+    const ownerOpId =
+      isStarting &&
+      candidateOwnerId !== undefined &&
+      operatives[candidateOwnerId] !== undefined
+        ? candidateOwnerId
         : null;
+
+    if (ownerOpId !== null) {
+      const op = operatives[ownerOpId]!;
+      if (op.role !== tDef.role) {
+        throw new Error(
+          `Starting transport "${tDef.id}" (${tDef.role}) cannot be assigned to operative "${ownerOpId}" (${op.role}).`,
+        );
+      }
+      const existingTid = assignedTransportByOperative.get(ownerOpId);
+      if (existingTid !== undefined) {
+        throw new Error(
+          `Multiple starting transports ("${existingTid}", "${tDef.id}") assigned to operative "${ownerOpId}".`,
+        );
+      }
+      assignedTransportByOperative.set(ownerOpId, tDef.id);
+    }
 
     const zone: TransportState["zone"] = !isStarting
       ? "deck"

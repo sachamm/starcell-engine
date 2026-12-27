@@ -1,4 +1,4 @@
-import type { CombatMode, MissionCode, PossessionId } from "../../core/ids.js";
+import type { CombatMode, MissionCode, OperativeId, PossessionId } from "../../core/ids.js";
 import type { GameState } from "../../core/state.js";
 import type { ModifierProvider, RuleContext } from "../contracts.js";
 import { findPossessionDef, requireBoard } from "../effects/helpers.js";
@@ -71,11 +71,16 @@ export const searchPossessionModifier: ModifierProvider = {
   evaluate(state: GameState, params: Readonly<Record<string, unknown>>, context: RuleContext) {
     const searcherKind = params["searcherKind"] as "military" | "operative" | undefined;
     const declaredIds = getOwnedDeclaredIds(state, extractDeclaredIds(params));
+    const board = requireBoard(state);
     let hidingDelta = 0;
     let intelligenceDelta = 0;
+    let forceIntelligenceDelta = 0;
+    const intelligenceDeltaByOwner: Record<OperativeId, number> = {};
 
     for (const id of declaredIds) {
       const def = findPossessionDef(context.campaign, id);
+      const pos = board.possessions[id];
+      const ownerId = pos?.ownerOperativeId ?? null;
       if (def === undefined) continue;
       for (const mode of def.modes) {
         if (mode.trigger !== "on_search_attempt" && mode.trigger !== "passive") continue;
@@ -92,6 +97,11 @@ export const searchPossessionModifier: ModifierProvider = {
             hidingDelta += eff.delta;
           } else if (eff.stat === "intelligence") {
             intelligenceDelta += eff.delta;
+            if (eff.appliesTo === "owner_force" || ownerId === null) {
+              forceIntelligenceDelta += eff.delta;
+            } else {
+              intelligenceDeltaByOwner[ownerId] = (intelligenceDeltaByOwner[ownerId] ?? 0) + eff.delta;
+            }
           }
         }
       }
@@ -100,6 +110,8 @@ export const searchPossessionModifier: ModifierProvider = {
     return {
       hidingDelta,
       intelligenceDelta,
+      forceIntelligenceDelta,
+      intelligenceDeltaByOwner,
     };
   },
 };
@@ -191,11 +203,16 @@ export const missionBonusPossessionModifier: ModifierProvider = {
   evaluate(state: GameState, params: Readonly<Record<string, unknown>>, context: RuleContext) {
     const missionCode = params["missionCode"] as MissionCode | undefined;
     const declaredIds = getOwnedDeclaredIds(state, extractDeclaredIds(params));
+    const board = requireBoard(state);
     let bonusDrawsDelta = 0;
     const statBonuses: Record<string, number> = {};
+    const forceStatBonuses: Record<string, number> = {};
+    const statBonusesByOwner: Record<OperativeId, Record<string, number>> = {};
 
     for (const id of declaredIds) {
       const def = findPossessionDef(context.campaign, id);
+      const pos = board.possessions[id];
+      const ownerId = pos?.ownerOperativeId ?? null;
       if (def === undefined) continue;
       for (const mode of def.modes) {
         if (mode.trigger !== "on_declare_mission" && mode.trigger !== "passive") continue;
@@ -214,6 +231,12 @@ export const missionBonusPossessionModifier: ModifierProvider = {
               bonusDrawsDelta += eff.delta;
             } else if (eff.stat !== "owner_choice") {
               statBonuses[eff.stat] = (statBonuses[eff.stat] ?? 0) + eff.delta;
+              if (eff.appliesTo === "owner_force" || ownerId === null) {
+                forceStatBonuses[eff.stat] = (forceStatBonuses[eff.stat] ?? 0) + eff.delta;
+              } else {
+                const ownerMap = (statBonusesByOwner[ownerId] ??= {});
+                ownerMap[eff.stat] = (ownerMap[eff.stat] ?? 0) + eff.delta;
+              }
             }
           }
         }
@@ -223,6 +246,8 @@ export const missionBonusPossessionModifier: ModifierProvider = {
     return {
       bonusDrawsDelta,
       statBonuses,
+      forceStatBonuses,
+      statBonusesByOwner,
     };
   },
 };
