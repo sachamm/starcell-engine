@@ -2248,6 +2248,11 @@ export function createIntentKernel(): IntentKernel {
             return null;
           });
         }
+        default: {
+          return makeSimpleBuilder(prompt.kind, "resolve_decision", [
+            { id: "pass", label: `Confirm ${prompt.kind}`, enabled: true, data: { pass: true } },
+          ]);
+        }
       }
     },
 

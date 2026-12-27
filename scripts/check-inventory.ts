@@ -1,7 +1,13 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ALL_DECISION_KINDS } from "../engine/core/decisions.js";
+import {
+  ALL_DECISION_KINDS,
+  TIER1_DECISION_KINDS,
+  TIER2_DECISION_KINDS,
+  TIER3_DECISION_KINDS,
+} from "../engine/core/decisions.js";
+import * as rulesQueries from "../engine/rules/queries/index.js";
 
 export type InventoryTier = "star_system" | "province" | "galactic";
 export type VerificationStatus = "verified" | "planned" | "in_progress";
@@ -209,17 +215,42 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     errors.push(`Expected 84 total decisionKinds, found ${decisionKinds.length}.`);
   }
 
-  // 1:1 match between Tier 1 decisionKinds and ALL_DECISION_KINDS
-  const engineKindSet = new Set<string>(ALL_DECISION_KINDS);
-  const invTier1Set = new Set<string>(tier1Decisions);
+  // Exact 84/84 1:1 parity between inventory decisionKinds and engine ALL_DECISION_KINDS
+  if (ALL_DECISION_KINDS.length !== 84) {
+    errors.push(`Engine ALL_DECISION_KINDS expected 84 entries, found ${ALL_DECISION_KINDS.length}.`);
+  }
+  if (TIER1_DECISION_KINDS.length !== 39) {
+    errors.push(`Engine TIER1_DECISION_KINDS expected 39 entries, found ${TIER1_DECISION_KINDS.length}.`);
+  }
+  if (TIER2_DECISION_KINDS.length !== 27) {
+    errors.push(`Engine TIER2_DECISION_KINDS expected 27 entries, found ${TIER2_DECISION_KINDS.length}.`);
+  }
+  if (TIER3_DECISION_KINDS.length !== 18) {
+    errors.push(`Engine TIER3_DECISION_KINDS expected 18 entries, found ${TIER3_DECISION_KINDS.length}.`);
+  }
+
+  const engineAllKindSet = new Set<string>(ALL_DECISION_KINDS);
   for (const k of ALL_DECISION_KINDS) {
+    if (!seenDecisionKinds.has(k)) {
+      errors.push(`Inventory decisionKinds is missing engine ALL_DECISION_KINDS entry "${k}".`);
+    }
+  }
+  for (const k of seenDecisionKinds) {
+    if (!engineAllKindSet.has(k)) {
+      errors.push(`Inventory decisionKinds contains "${k}" which is not in engine ALL_DECISION_KINDS.`);
+    }
+  }
+
+  const engineTier1Set = new Set<string>(TIER1_DECISION_KINDS);
+  const invTier1Set = new Set<string>(tier1Decisions);
+  for (const k of TIER1_DECISION_KINDS) {
     if (!invTier1Set.has(k)) {
-      errors.push(`Tier 1 decisionKinds is missing engine ALL_DECISION_KINDS entry "${k}".`);
+      errors.push(`Tier 1 decisionKinds is missing engine TIER1_DECISION_KINDS entry "${k}".`);
     }
   }
   for (const k of tier1Decisions) {
-    if (!engineKindSet.has(k)) {
-      errors.push(`Tier 1 decisionKinds contains "${k}" which is not in engine ALL_DECISION_KINDS.`);
+    if (!engineTier1Set.has(k)) {
+      errors.push(`Tier 1 decisionKinds contains "${k}" which is not in engine TIER1_DECISION_KINDS.`);
     }
   }
 
@@ -254,6 +285,30 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
   if (t3Q !== 5) errors.push(`Expected 5 Tier 3 queries, found ${t3Q}.`);
   if (queries.length !== 34) {
     errors.push(`Expected 34 total queries, found ${queries.length}.`);
+  }
+
+  // Exact 34/34 1:1 parity between inventory queries and engine/rules/queries/index.ts exports
+  const engineQueryNames = rulesQueries.ALL_QUERY_NAMES;
+  if (engineQueryNames.length !== 34) {
+    errors.push(`Engine ALL_QUERY_NAMES expected 34 entries, found ${engineQueryNames.length}.`);
+  }
+  const engineQueryNameSet = new Set<string>(engineQueryNames);
+  const exportedQueryRecord = rulesQueries as unknown as Record<string, unknown>;
+  for (const qName of engineQueryNames) {
+    if (!seenQueries.has(qName)) {
+      errors.push(`Inventory queries is missing engine ALL_QUERY_NAMES entry "${qName}".`);
+    }
+    if (typeof exportedQueryRecord[qName] !== "function") {
+      errors.push(`engine/rules/queries/index.ts does not export function "${qName}".`);
+    }
+  }
+  for (const qName of seenQueries) {
+    if (!engineQueryNameSet.has(qName)) {
+      errors.push(`Inventory queries contains "${qName}" which is not in engine ALL_QUERY_NAMES.`);
+    }
+    if (typeof exportedQueryRecord[qName] !== "function") {
+      errors.push(`engine/rules/queries/index.ts is missing exported query function "${qName}".`);
+    }
   }
 
   const variants = Array.isArray(inv.variants) ? inv.variants : [];

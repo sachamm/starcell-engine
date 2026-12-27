@@ -1024,7 +1024,7 @@ function resolveEffectivePlanetId(
   return undefined;
 }
 
-function evaluateGalacticCondition(
+export function evaluateGalacticCondition(
   state: GalacticState,
   condition: Condition,
   scope?: EffectExecutionScope,
@@ -1214,6 +1214,21 @@ function evaluateGalacticCondition(
         }
         return scopedPlanetId === undefined || op.planetId === scopedPlanetId;
       });
+    case "enemy_prisoner_present": {
+      if (condition.scope === "environ" && scope?.environId === undefined) {
+        return false;
+      }
+      const enemyRole: Role = actorRole === "insurgent" ? "hegemony" : "insurgent";
+      return Object.values(state.operatives).some((op) => {
+        if (op.role !== enemyRole || op.lane !== "prisoner") {
+          return false;
+        }
+        if (condition.scope === "environ") {
+          return op.environId === scope!.environId;
+        }
+        return scopedPlanetId === undefined || op.planetId === scopedPlanetId;
+      });
+    }
     case "active_operatives_lte_starting_count": {
       const startingCount =
         scope?.startingOperativeCount ??
@@ -1361,6 +1376,8 @@ const SUPPORTED_GALACTIC_EFFECT_KINDS = new Set<Effect["kind"]>([
   "negate_mission",
   "acquire_possession",
   "lose_possession",
+  "summon_sovereign",
+  "adjust_resource",
 ]);
 
 function findUnsupportedEffectInRollTables(
@@ -3776,6 +3793,66 @@ function applySingleGalacticEffect(
       };
     }
 
+    case "summon_sovereign": {
+      const targetPlanets =
+        scopedPlanetId !== undefined && Object.hasOwn(state.planets, scopedPlanetId)
+          ? [state.planets[scopedPlanetId]!]
+          : [];
+      if (targetPlanets.length === 0) {
+        return { ok: true, state };
+      }
+      const planet = targetPlanets[0]!;
+      if (planet.politicalState === "destroyed" || isGalacticPlanetLoyaltyLocked(planet)) {
+        appliedKinds.push("summon_sovereign");
+        return { ok: true, state };
+      }
+      const delta = actorRole === "insurgent" ? -1 : 1;
+      const nextLoyalty = clampLoyalty(planet.loyalty + delta);
+      const nextState = enforceGalacticCampRemovalForPlanets(
+        {
+          ...state,
+          planets: {
+            ...state.planets,
+            [planet.id]: {
+              ...planet,
+              loyalty: nextLoyalty,
+            },
+          },
+        },
+        [planet.id],
+      );
+      appliedKinds.push("summon_sovereign");
+      return { ok: true, state: nextState };
+    }
+
+    case "adjust_resource": {
+      const enemyRole: Role = actorRole === "insurgent" ? "hegemony" : "insurgent";
+      const targetRole: Role =
+        effect.target === "actor"
+          ? actorRole
+          : effect.target === "opponent"
+            ? enemyRole
+            : effect.target;
+      const defaultCap = targetRole === "insurgent" ? 199 : 99;
+      const cap =
+        state.resourceCaps !== undefined && typeof state.resourceCaps[targetRole] === "number"
+          ? state.resourceCaps[targetRole]
+          : defaultCap;
+      const currentAmount = state.resources[targetRole];
+      const clamped = Math.max(0, Math.min(cap, currentAmount + effect.delta));
+      appliedKinds.push("adjust_resource");
+      return {
+        ok: true,
+        state: {
+          ...state,
+          resources: {
+            ...state.resources,
+            [targetRole]: clamped,
+          },
+        },
+      };
+    }
+
     default:
       return {
         ok: false,
@@ -4080,11 +4157,50 @@ export function executePlanetarySecretEffects(
   };
 }
 
+const GALACTIC_TARGET_PHASE_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  resource_admin: "resource_administration",
+  resource_administration: "resource_administration",
+  galactic_events: "galactic_event",
+  galactic_event: "galactic_event",
+  interplanetary_move: "movement",
+  movement_start: "movement",
+  military_movement: "movement",
+  movement: "movement",
+  missions: "missions",
+  mission: "missions",
+  opposing_search: "opposing_search",
+  opposing_search_start: "opposing_search",
+  search: "opposing_search",
+  strategic_assignment: "strategic_assignment",
+  strategic_assignments: "strategic_assignment",
+});
+
+/**
+ * Normalizes campaign-authored Galactic Event `targetPhase` aliases to canonical
+ * Galactic stage/sub-phase identifiers.
+ */
+export function normalizeGalacticTargetPhase(phase: string): string {
+  const trimmed = phase.trim();
+  if (Object.hasOwn(GALACTIC_TARGET_PHASE_ALIASES, trimmed)) {
+    return GALACTIC_TARGET_PHASE_ALIASES[trimmed]!;
+  }
+  return trimmed;
+}
+
 /**
  * Checks whether an active Galactic Event's `targetPhase` matches one of the active phase aliases.
  */
 function doesEventTargetPhaseMatch(targetPhase: string, phases: readonly string[]): boolean {
-  return targetPhase === "any" || phases.includes(targetPhase);
+  const normalizedTarget = normalizeGalacticTargetPhase(targetPhase);
+  if (normalizedTarget === "any") {
+    return true;
+  }
+  for (const phase of phases) {
+    if (phase === targetPhase || normalizeGalacticTargetPhase(phase) === normalizedTarget) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

@@ -311,6 +311,15 @@
         },
         {
           "type": "object",
+          "required": ["kind", "scope"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "enemy_prisoner_present" },
+            "scope": { "type": "string", "enum": ["environ", "planet"] }
+          }
+        },
+        {
+          "type": "object",
           "required": ["kind", "role"],
           "additionalProperties": false,
           "properties": {
@@ -950,6 +959,25 @@
                 "negate_creature_surprise"
               ]
             }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "summon_sovereign" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "target", "currency", "delta"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "adjust_resource" },
+            "target": { "type": "string", "enum": ["actor", "opponent", "insurgent", "hegemony"] },
+            "currency": { "type": "string", "enum": ["force_points", "resources"] },
+            "delta": { "type": "integer" }
           }
         }
       ]

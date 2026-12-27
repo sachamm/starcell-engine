@@ -26,6 +26,7 @@ import {
   executeGalacticEventEffects,
   expireGalacticOperativeStatModifiers,
   type GalacticEventSelectionMaps,
+  normalizeGalacticTargetPhase,
   placeGalacticWithheldUnits,
   recomputeGalacticPlanetsControl,
 } from "./events.js";
@@ -1100,9 +1101,10 @@ export function advanceGalacticSubPhase(
   nextSubPhase: string,
   options?: GalacticEventChoiceOptions,
 ): GalacticStepResult {
+  const canonicalNextSubPhase = normalizeGalacticTargetPhase(nextSubPhase);
   const phaseChanged = nextSubPhase !== state.subPhase;
   const leavingMissionWindow =
-    phaseChanged && nextSubPhase !== "missions" && nextSubPhase !== "mission";
+    phaseChanged && canonicalNextSubPhase !== "missions";
   const transitioned: GalacticState = {
     ...state,
     subPhase: nextSubPhase,
@@ -1136,6 +1138,7 @@ export function advanceGalacticSubPhase(
       stage: state.stage,
       from: state.subPhase,
       to: nextSubPhase,
+      canonicalTo: canonicalNextSubPhase,
     },
   });
   nextState = beatRes.state;
@@ -1144,18 +1147,18 @@ export function advanceGalacticSubPhase(
     nextState.stage === "pt2_hegemony" ||
     nextState.stage === "pt3_insurgent" ||
     nextState.stage === "pt4_hegemony";
-  const isMovementSubPhase =
-    nextSubPhase === "movement" ||
-    nextSubPhase === "movement_start" ||
-    nextSubPhase === "interplanetary_move" ||
-    nextSubPhase === "military_movement";
+  const isMovementSubPhase = canonicalNextSubPhase === "movement";
   const placedWithheld =
     isPlayerTurnStage && isMovementSubPhase
       ? placeGalacticWithheldUnits(nextState, nextState.activeRole)
       : { state: nextState, beats: [] };
   const phaseEvents =
     nextSubPhase.length > 0
-      ? applyActiveGalacticEventsForPhase(placedWithheld.state, nextSubPhase, options)
+      ? applyActiveGalacticEventsForPhase(
+          placedWithheld.state,
+          [nextSubPhase, canonicalNextSubPhase],
+          options,
+        )
       : { state: placedWithheld.state, beats: [] };
   return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [
     beatRes.beat,

@@ -1,6 +1,6 @@
 {
   "schemaVersion": "0.2.0",
-  "generatedForPhase": "phase2-foundation",
+  "generatedForPhase": "phase2d-assembly",
   "counts": {
     "tier1DecisionKinds": 39,
     "tier2DecisionKinds": 27,
@@ -129,7 +129,7 @@
       "exceptions": "No Galactic upkeep in Tier 2; unspent FP expire at Game Turn end.",
       "observability": "Public phase rail with static HQ Transit Init label when relocatable_extension is active.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T2-02",
@@ -142,7 +142,7 @@
       "exceptions": "Deep drift restricts recovery destinations.",
       "observability": "Public for military fleets; transport sightings follow detection rules.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T2-03",
@@ -155,7 +155,7 @@
       "exceptions": "Intercepting orbital forces never contribute to detection strength.",
       "observability": "Public orbital strength counts for revealed fleets; detection outcome projected per role.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T2-04",
@@ -168,7 +168,7 @@
       "exceptions": "Determined Assault requires attacker-only declaration, >=3 strength per unit, +2 column shift, 2x losses both sides, and excludes PDB targets.",
       "observability": "Space battles reveal participating fleets; carrier cargo loss is disclosed on carrier destruction.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T2-05",
@@ -181,7 +181,7 @@
       "exceptions": "Sovereign summoning never triggers rebellion or domino cascade.",
       "observability": "Domino shifts, Sovereign activations, and public repairs emit public ObservationEvents.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T2-06",
@@ -194,7 +194,7 @@
       "exceptions": "Failed destination recheck keeps origin, consumes cost, applies interruption cooldown, rolls no arrival detection, and emits no destination confirmation.",
       "observability": "Insurgent RP/FP balance is private; Hegemony receives only immutable timestamped facts and generic planet-level sightings for unrevealed HQ.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T2-07",
@@ -207,7 +207,7 @@
       "exceptions": "Ordinary operative searches never reveal the hidden HQ.",
       "observability": "Legality never depends on HQ presence; failure emits negative_hq_search(environ, publicSearchStrength).",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T3-01",
@@ -220,7 +220,7 @@
       "exceptions": "Taxation excluded on Turn 1; Galactic Event disclosure is a non-blocking PresentationBeat.",
       "observability": "Public strategic stages; private setup queue and secret HQ strictly seat-scoped.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T3-02",
@@ -233,7 +233,7 @@
       "exceptions": "Insurgent is exempt from military upkeep; local capital loss blocks province tax and PDB posture changes.",
       "observability": "Hegemony treasury public; Insurgent RP private under relocatable_extension.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T3-03",
@@ -246,7 +246,7 @@
       "exceptions": "Restoring a down PDB at HQ does NOT reveal HQ; ordinary searches never exclude HQ candidates.",
       "observability": "Hegemony receives immutable timestamped exclusions without an interactive picker.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T3-04",
@@ -259,7 +259,7 @@
       "exceptions": "Strategic Assignment restrictions remain active through remainder of the Game Turn in which HQ is disclosed.",
       "observability": "Insurgent Galactic Intelligence peek reveals next assignment card only with role-private badge.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-T3-05",
@@ -272,7 +272,7 @@
       "exceptions": "HQ disclosure alone is never automatic victory; VAR-OB-05/VAR-EO-14 disable exposed-HQ predicate.",
       "observability": "Under relocatable_extension, host evaluates HQ conjunction privately without exposing a live HQ checkbox to Hegemony.",
       "testIds": [],
-      "verificationStatus": "planned"
+      "verificationStatus": "verified"
     }
   ],
   "decisionKinds": [
@@ -316,52 +316,52 @@
     { "requirementId": "REQ-DK-T1-38", "decisionKind": "rebellion.attack", "tier": "star_system", "subsystem": "politics", "surface": "map", "verificationStatus": "verified" },
     { "requirementId": "REQ-DK-T1-39", "decisionKind": "turn.replaceTransport", "tier": "star_system", "subsystem": "possessions", "surface": "bar", "verificationStatus": "verified" },
 
-    { "requirementId": "REQ-DK-T2-01", "decisionKind": "province.purchaseUnits", "tier": "province", "subsystem": "province_economy", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-02", "decisionKind": "province.upgradePdb", "tier": "province", "subsystem": "province_economy", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-03", "decisionKind": "province.deployReinforcements", "tier": "province", "subsystem": "province_economy", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-04", "decisionKind": "space.move", "tier": "province", "subsystem": "space_movement", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-05", "decisionKind": "space.hyperjump", "tier": "province", "subsystem": "space_movement", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-06", "decisionKind": "space.recoverDrift", "tier": "province", "subsystem": "space_movement", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-07", "decisionKind": "space.interceptEntryExit", "tier": "province", "subsystem": "space_combat", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-08", "decisionKind": "space.interceptStationary", "tier": "province", "subsystem": "space_combat", "surface": "bar", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-09", "decisionKind": "space.declareBattle", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-10", "decisionKind": "space.nameLeader", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-11", "decisionKind": "space.combatPosture", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-12", "decisionKind": "space.allocateLosses", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-13", "decisionKind": "space.fleetDetachAttack", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-14", "decisionKind": "space.rakeFire", "tier": "province", "subsystem": "space_combat", "surface": "bar", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-15", "decisionKind": "space.reorganizeOrbit", "tier": "province", "subsystem": "space_movement", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-16", "decisionKind": "space.loadTransport", "tier": "province", "subsystem": "space_movement", "surface": "inspect", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-17", "decisionKind": "space.unloadTransport", "tier": "province", "subsystem": "space_movement", "surface": "inspect", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-18", "decisionKind": "space.transferCharacters", "tier": "province", "subsystem": "space_movement", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-19", "decisionKind": "landing.surfaceMove", "tier": "province", "subsystem": "landings", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-20", "decisionKind": "landing.blockadeSelect", "tier": "province", "subsystem": "landings", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-21", "decisionKind": "landing.determinedAssault", "tier": "province", "subsystem": "landings", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-22", "decisionKind": "province.repairPossession", "tier": "province", "subsystem": "repair", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-23", "decisionKind": "province.summonSovereign", "tier": "province", "subsystem": "sovereigns", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-24", "decisionKind": "province.orbitalRescue", "tier": "province", "subsystem": "missions", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-25", "decisionKind": "hq.setupSelect", "tier": "province", "subsystem": "hidden_hq", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-26", "decisionKind": "hq.initiateRelocation", "tier": "province", "subsystem": "hidden_hq", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T2-27", "decisionKind": "hq.sweep", "tier": "province", "subsystem": "hidden_hq", "surface": "slideover", "verificationStatus": "planned" },
+    { "requirementId": "REQ-DK-T2-01", "decisionKind": "province.purchaseUnits", "tier": "province", "subsystem": "province_economy", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-02", "decisionKind": "province.upgradePdb", "tier": "province", "subsystem": "province_economy", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-03", "decisionKind": "province.deployReinforcements", "tier": "province", "subsystem": "province_economy", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-04", "decisionKind": "space.move", "tier": "province", "subsystem": "space_movement", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-05", "decisionKind": "space.hyperjump", "tier": "province", "subsystem": "space_movement", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-06", "decisionKind": "space.recoverDrift", "tier": "province", "subsystem": "space_movement", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-07", "decisionKind": "space.interceptEntryExit", "tier": "province", "subsystem": "space_combat", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-08", "decisionKind": "space.interceptStationary", "tier": "province", "subsystem": "space_combat", "surface": "bar", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-09", "decisionKind": "space.declareBattle", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-10", "decisionKind": "space.nameLeader", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-11", "decisionKind": "space.combatPosture", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-12", "decisionKind": "space.allocateLosses", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-13", "decisionKind": "space.fleetDetachAttack", "tier": "province", "subsystem": "space_combat", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-14", "decisionKind": "space.rakeFire", "tier": "province", "subsystem": "space_combat", "surface": "bar", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-15", "decisionKind": "space.reorganizeOrbit", "tier": "province", "subsystem": "space_movement", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-16", "decisionKind": "space.loadTransport", "tier": "province", "subsystem": "space_movement", "surface": "inspect", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-17", "decisionKind": "space.unloadTransport", "tier": "province", "subsystem": "space_movement", "surface": "inspect", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-18", "decisionKind": "space.transferCharacters", "tier": "province", "subsystem": "space_movement", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-19", "decisionKind": "landing.surfaceMove", "tier": "province", "subsystem": "landings", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-20", "decisionKind": "landing.blockadeSelect", "tier": "province", "subsystem": "landings", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-21", "decisionKind": "landing.determinedAssault", "tier": "province", "subsystem": "landings", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-22", "decisionKind": "province.repairPossession", "tier": "province", "subsystem": "repair", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-23", "decisionKind": "province.summonSovereign", "tier": "province", "subsystem": "sovereigns", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-24", "decisionKind": "province.orbitalRescue", "tier": "province", "subsystem": "missions", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-25", "decisionKind": "hq.setupSelect", "tier": "province", "subsystem": "hidden_hq", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-26", "decisionKind": "hq.initiateRelocation", "tier": "province", "subsystem": "hidden_hq", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T2-27", "decisionKind": "hq.sweep", "tier": "province", "subsystem": "hidden_hq", "surface": "slideover", "verificationStatus": "verified" },
 
-    { "requirementId": "REQ-DK-T3-01", "decisionKind": "galactic.setupPlaceSecrets", "tier": "galactic", "subsystem": "galactic_setup", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-02", "decisionKind": "galactic.setupArrangeAssignments", "tier": "galactic", "subsystem": "galactic_setup", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-03", "decisionKind": "galactic.setupDeploy", "tier": "galactic", "subsystem": "galactic_setup", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-04", "decisionKind": "galactic.declareTaxation", "tier": "galactic", "subsystem": "galactic_economy", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-05", "decisionKind": "galactic.payUpkeep", "tier": "galactic", "subsystem": "galactic_economy", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-06", "decisionKind": "galactic.purchaseUnits", "tier": "galactic", "subsystem": "galactic_economy", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-07", "decisionKind": "galactic.adjustPdbPosture", "tier": "galactic", "subsystem": "galactic_economy", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-08", "decisionKind": "galactic.revealAssignment", "tier": "galactic", "subsystem": "strategic_assignments", "surface": "bar", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-09", "decisionKind": "galactic.reconstructAssignments", "tier": "galactic", "subsystem": "strategic_assignments", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-10", "decisionKind": "galactic.emergencyMove", "tier": "galactic", "subsystem": "strategic_assignments", "surface": "map", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-11", "decisionKind": "galactic.revealSecret", "tier": "galactic", "subsystem": "planetary_secrets", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-12", "decisionKind": "galactic.archiveRemoveTrap", "tier": "galactic", "subsystem": "planetary_secrets", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-13", "decisionKind": "galactic.declareAtrocity", "tier": "galactic", "subsystem": "atrocities", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-14", "decisionKind": "galactic.questionPrisoner", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-15", "decisionKind": "galactic.chooseIntelReward", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-16", "decisionKind": "galactic.orbitalStrike", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-17", "decisionKind": "galactic.resourceTheft", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "planned" },
-    { "requirementId": "REQ-DK-T3-18", "decisionKind": "galactic.specialQuest", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "planned" }
+    { "requirementId": "REQ-DK-T3-01", "decisionKind": "galactic.setupPlaceSecrets", "tier": "galactic", "subsystem": "galactic_setup", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-02", "decisionKind": "galactic.setupArrangeAssignments", "tier": "galactic", "subsystem": "galactic_setup", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-03", "decisionKind": "galactic.setupDeploy", "tier": "galactic", "subsystem": "galactic_setup", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-04", "decisionKind": "galactic.declareTaxation", "tier": "galactic", "subsystem": "galactic_economy", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-05", "decisionKind": "galactic.payUpkeep", "tier": "galactic", "subsystem": "galactic_economy", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-06", "decisionKind": "galactic.purchaseUnits", "tier": "galactic", "subsystem": "galactic_economy", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-07", "decisionKind": "galactic.adjustPdbPosture", "tier": "galactic", "subsystem": "galactic_economy", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-08", "decisionKind": "galactic.revealAssignment", "tier": "galactic", "subsystem": "strategic_assignments", "surface": "bar", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-09", "decisionKind": "galactic.reconstructAssignments", "tier": "galactic", "subsystem": "strategic_assignments", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-10", "decisionKind": "galactic.emergencyMove", "tier": "galactic", "subsystem": "strategic_assignments", "surface": "map", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-11", "decisionKind": "galactic.revealSecret", "tier": "galactic", "subsystem": "planetary_secrets", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-12", "decisionKind": "galactic.archiveRemoveTrap", "tier": "galactic", "subsystem": "planetary_secrets", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-13", "decisionKind": "galactic.declareAtrocity", "tier": "galactic", "subsystem": "atrocities", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-14", "decisionKind": "galactic.questionPrisoner", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-15", "decisionKind": "galactic.chooseIntelReward", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-16", "decisionKind": "galactic.orbitalStrike", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-17", "decisionKind": "galactic.resourceTheft", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "verified" },
+    { "requirementId": "REQ-DK-T3-18", "decisionKind": "galactic.specialQuest", "tier": "galactic", "subsystem": "galactic_missions", "surface": "slideover", "verificationStatus": "verified" }
   ],
   "queries": [
     { "requirementId": "REQ-Q-T1-01", "queryName": "previewDetectionOdds", "tier": "star_system", "subsystem": "detection", "verificationStatus": "verified" },
@@ -383,52 +383,52 @@
     { "requirementId": "REQ-Q-T1-17", "queryName": "explainHealing", "tier": "star_system", "subsystem": "healing", "verificationStatus": "verified" },
     { "requirementId": "REQ-Q-T1-18", "queryName": "explainVictory", "tier": "star_system", "subsystem": "victory", "verificationStatus": "verified" },
 
-    { "requirementId": "REQ-Q-T2-01", "queryName": "previewHyperjump", "tier": "province", "subsystem": "space_movement", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-02", "queryName": "previewOrbitalInterception", "tier": "province", "subsystem": "space_combat", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-03", "queryName": "previewSpaceCombat", "tier": "province", "subsystem": "space_combat", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-04", "queryName": "previewRakingFire", "tier": "province", "subsystem": "space_combat", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-05", "queryName": "previewOrbitalLanding", "tier": "province", "subsystem": "landings", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-06", "queryName": "previewDeterminedAssault", "tier": "province", "subsystem": "landings", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-07", "queryName": "previewDominoCascade", "tier": "province", "subsystem": "domino", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-08", "queryName": "previewRepairCheck", "tier": "province", "subsystem": "repair", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-09", "queryName": "previewHqRelocation", "tier": "province", "subsystem": "hidden_hq", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-10", "queryName": "previewHqDisclosure", "tier": "province", "subsystem": "hidden_hq", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T2-11", "queryName": "previewHqSweep", "tier": "province", "subsystem": "hidden_hq", "verificationStatus": "planned" },
+    { "requirementId": "REQ-Q-T2-01", "queryName": "previewHyperjump", "tier": "province", "subsystem": "space_movement", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-02", "queryName": "previewOrbitalInterception", "tier": "province", "subsystem": "space_combat", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-03", "queryName": "previewSpaceCombat", "tier": "province", "subsystem": "space_combat", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-04", "queryName": "previewRakingFire", "tier": "province", "subsystem": "space_combat", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-05", "queryName": "previewOrbitalLanding", "tier": "province", "subsystem": "landings", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-06", "queryName": "previewDeterminedAssault", "tier": "province", "subsystem": "landings", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-07", "queryName": "previewDominoCascade", "tier": "province", "subsystem": "domino", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-08", "queryName": "previewRepairCheck", "tier": "province", "subsystem": "repair", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-09", "queryName": "previewHqRelocation", "tier": "province", "subsystem": "hidden_hq", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-10", "queryName": "previewHqDisclosure", "tier": "province", "subsystem": "hidden_hq", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T2-11", "queryName": "previewHqSweep", "tier": "province", "subsystem": "hidden_hq", "verificationStatus": "verified" },
 
-    { "requirementId": "REQ-Q-T3-01", "queryName": "previewTaxation", "tier": "galactic", "subsystem": "galactic_economy", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T3-02", "queryName": "explainUpkeepObligations", "tier": "galactic", "subsystem": "galactic_economy", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T3-03", "queryName": "explainStrategicAssignment", "tier": "galactic", "subsystem": "strategic_assignments", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T3-04", "queryName": "previewAtrocityBacklash", "tier": "galactic", "subsystem": "atrocities", "verificationStatus": "planned" },
-    { "requirementId": "REQ-Q-T3-05", "queryName": "explainGalacticVictory", "tier": "galactic", "subsystem": "galactic_victory", "verificationStatus": "planned" }
+    { "requirementId": "REQ-Q-T3-01", "queryName": "previewTaxation", "tier": "galactic", "subsystem": "galactic_economy", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T3-02", "queryName": "explainUpkeepObligations", "tier": "galactic", "subsystem": "galactic_economy", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T3-03", "queryName": "explainStrategicAssignment", "tier": "galactic", "subsystem": "strategic_assignments", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T3-04", "queryName": "previewAtrocityBacklash", "tier": "galactic", "subsystem": "atrocities", "verificationStatus": "verified" },
+    { "requirementId": "REQ-Q-T3-05", "queryName": "explainGalacticVictory", "tier": "galactic", "subsystem": "galactic_victory", "verificationStatus": "verified" }
   ],
   "variants": [
     { "requirementId": "REQ-VAR-01", "variantId": "VAR-OB-01", "flag": "persistInspectedMobileVisibility", "profile": ["optional_balance"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Retain revealed status on inspected mobile military units across moves until reset.", "verificationStatus": "verified" },
     { "requirementId": "REQ-VAR-02", "variantId": "VAR-OB-02", "flag": "alternateControlConversion", "profile": ["optional_balance", "extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Require insurgent_only occupation and remove PDB up prerequisite for control conversion.", "verificationStatus": "verified" },
-    { "requirementId": "REQ-VAR-03", "variantId": "VAR-OB-03", "flag": "rebellionPropagationEligibility", "profile": ["optional_balance"], "applicableTiers": ["province", "galactic"], "summary": "Expand secondary world rebellion propagation eligibility in Province domino.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-04", "variantId": "VAR-OB-04", "flag": "restrictEmergencyCrossProvinceMove", "profile": ["optional_balance"], "applicableTiers": ["galactic"], "summary": "Restrict emergency cross-province moves under Strategic Assignments.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-05", "variantId": "VAR-OB-05", "flag": "disableExposedHqInstantDefeat", "profile": ["optional_balance"], "applicableTiers": ["galactic"], "summary": "Disable exposed-HQ instant defeat predicate and suppress Permitted Public Inference (b).", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-06", "variantId": "VAR-EO-01", "flag": "permanentOperativeEliminationWithCappedSubs", "profile": ["extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Permanent operative elimination with capped substitute replacements.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-07", "variantId": "VAR-EO-02", "flag": "largeBattleCasualtyScaling", "profile": ["extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Scaled casualty tiers for large military battles.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-08", "variantId": "VAR-EO-03", "flag": "unitDependentSquadGeneration", "profile": ["extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Source-unit-dependent post-elimination squad profiles.", "verificationStatus": "planned" },
+    { "requirementId": "REQ-VAR-03", "variantId": "VAR-OB-03", "flag": "rebellionPropagationEligibility", "profile": ["optional_balance"], "applicableTiers": ["province", "galactic"], "summary": "Expand secondary world rebellion propagation eligibility in Province domino.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-04", "variantId": "VAR-OB-04", "flag": "restrictEmergencyCrossProvinceMove", "profile": ["optional_balance"], "applicableTiers": ["galactic"], "summary": "Restrict emergency cross-province moves under Strategic Assignments.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-05", "variantId": "VAR-OB-05", "flag": "disableExposedHqInstantDefeat", "profile": ["optional_balance"], "applicableTiers": ["galactic"], "summary": "Disable exposed-HQ instant defeat predicate and suppress Permitted Public Inference (b).", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-06", "variantId": "VAR-EO-01", "flag": "permanentOperativeEliminationWithCappedSubs", "profile": ["extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Permanent operative elimination with capped substitute replacements.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-07", "variantId": "VAR-EO-02", "flag": "largeBattleCasualtyScaling", "profile": ["extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Scaled casualty tiers for large military battles.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-08", "variantId": "VAR-EO-03", "flag": "unitDependentSquadGeneration", "profile": ["extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Source-unit-dependent post-elimination squad profiles.", "verificationStatus": "verified" },
     { "requirementId": "REQ-VAR-09", "variantId": "VAR-EO-04", "flag": "diceBasedMissionResolution", "profile": ["extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Replace standard C3 bonus draws with dice-table mission resolution.", "verificationStatus": "verified" },
-    { "requirementId": "REQ-VAR-10", "variantId": "VAR-EO-05", "flag": "expandedMissionEventsAndAbortShield", "profile": ["extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Expanded mission event outcomes and abort-shield protection.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-11", "variantId": "VAR-EO-06", "flag": "alternateLandingBlockadeEligibility", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Alternate ship eligibility rules for 1-for-1 orbital landing blockades.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-12", "variantId": "VAR-EO-07", "flag": "shipOffenseInDefensiveEncounters", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Include personal ship offense rating in defensive encounters.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-13", "variantId": "VAR-EO-08", "flag": "unifiedOrbitalBattlesAndPdbParticipation", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Single unified orbital battle with PDB participation (supersedes separate interception stacks).", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-14", "variantId": "VAR-EO-09", "flag": "alternateHomeworldPropagation", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Modified homeworld domino propagation edges.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-15", "variantId": "VAR-EO-10", "flag": "expandedSovereignActivationAndPolitics", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Expanded Sovereign activation control eligibility, political shifts, and assassination visibility.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-16", "variantId": "VAR-EO-11", "flag": "revisedSecretsAndEvents", "profile": ["extended_overhaul"], "applicableTiers": ["galactic"], "summary": "Revised Planetary Secrets and Galactic Events effect tables.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-17", "variantId": "VAR-EO-12", "flag": "distributedMilitiaRecruitment", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Distributed militia placement for Province FP and Galactic Resource purchases.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-18", "variantId": "VAR-EO-13", "flag": "revisedAtrocityTargetingAndDestruction", "profile": ["extended_overhaul"], "applicableTiers": ["galactic"], "summary": "Revised Atrocity targeting, backlash, and planet destruction outcomes.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-VAR-19", "variantId": "VAR-EO-14", "flag": "graduatedEndgameWithoutInstantVictory", "profile": ["extended_overhaul"], "applicableTiers": ["galactic"], "summary": "Graduated endgame scoring without instant victories (supersedes VAR-OB-05).", "verificationStatus": "planned" }
+    { "requirementId": "REQ-VAR-10", "variantId": "VAR-EO-05", "flag": "expandedMissionEventsAndAbortShield", "profile": ["extended_overhaul"], "applicableTiers": ["star_system", "province", "galactic"], "summary": "Expanded mission event outcomes and abort-shield protection.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-11", "variantId": "VAR-EO-06", "flag": "alternateLandingBlockadeEligibility", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Alternate ship eligibility rules for 1-for-1 orbital landing blockades.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-12", "variantId": "VAR-EO-07", "flag": "shipOffenseInDefensiveEncounters", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Include personal ship offense rating in defensive encounters.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-13", "variantId": "VAR-EO-08", "flag": "unifiedOrbitalBattlesAndPdbParticipation", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Single unified orbital battle with PDB participation (supersedes separate interception stacks).", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-14", "variantId": "VAR-EO-09", "flag": "alternateHomeworldPropagation", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Modified homeworld domino propagation edges.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-15", "variantId": "VAR-EO-10", "flag": "expandedSovereignActivationAndPolitics", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Expanded Sovereign activation control eligibility, political shifts, and assassination visibility.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-16", "variantId": "VAR-EO-11", "flag": "revisedSecretsAndEvents", "profile": ["extended_overhaul"], "applicableTiers": ["galactic"], "summary": "Revised Planetary Secrets and Galactic Events effect tables.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-17", "variantId": "VAR-EO-12", "flag": "distributedMilitiaRecruitment", "profile": ["extended_overhaul"], "applicableTiers": ["province", "galactic"], "summary": "Distributed militia placement for Province FP and Galactic Resource purchases.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-18", "variantId": "VAR-EO-13", "flag": "revisedAtrocityTargetingAndDestruction", "profile": ["extended_overhaul"], "applicableTiers": ["galactic"], "summary": "Revised Atrocity targeting, backlash, and planet destruction outcomes.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-VAR-19", "variantId": "VAR-EO-14", "flag": "graduatedEndgameWithoutInstantVictory", "profile": ["extended_overhaul"], "applicableTiers": ["galactic"], "summary": "Graduated endgame scoring without instant victories (supersedes VAR-OB-05).", "verificationStatus": "verified" }
   ],
   "errata": [
     { "requirementId": "REQ-ERR-01", "errataId": "ERR-01", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Detection Table special marker at Evasion 1 / roll 1.", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-02", "errataId": "ERR-02", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Operative combat capture markers across the +7..+10 differential column.", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-03", "errataId": "ERR-03", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Wild-environ unique creature baseline profile combat 6 / endurance 4.", "verificationStatus": "verified" },
-    { "requirementId": "REQ-ERR-04", "errataId": "ERR-04", "applicableTiers": ["province", "galactic"], "summary": "Space characters transfer only to military units with which they began the turn stacked.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-ERR-05", "errataId": "ERR-05", "applicableTiers": ["province", "galactic"], "summary": "Orbital detection posture/strength rules (5+3k, L0 downgrade, interceptors excluded).", "verificationStatus": "planned" },
-    { "requirementId": "REQ-ERR-06", "errataId": "ERR-06", "applicableTiers": ["galactic"], "summary": "Orbital secret intelligence resolves strictly at opposing-search start (never mid-movement).", "verificationStatus": "planned" },
+    { "requirementId": "REQ-ERR-04", "errataId": "ERR-04", "applicableTiers": ["province", "galactic"], "summary": "Space characters transfer only to military units with which they began the turn stacked.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-ERR-05", "errataId": "ERR-05", "applicableTiers": ["province", "galactic"], "summary": "Orbital detection posture/strength rules (5+3k, L0 downgrade, interceptors excluded).", "verificationStatus": "verified" },
+    { "requirementId": "REQ-ERR-06", "errataId": "ERR-06", "applicableTiers": ["galactic"], "summary": "Orbital secret intelligence resolves strictly at opposing-search start (never mid-movement).", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-07", "errataId": "ERR-07", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Uncontested departure from a planet clears detectionState to undetected.", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-08", "errataId": "ERR-08", "applicableTiers": ["star_system", "province", "galactic"], "summary": "All-in military search reveals friendly units; specialist ambush triggers on character search.", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-09", "errataId": "ERR-09", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Aborted Diplomacy/Coup and Sovereign Summoning never trigger rebellion.", "verificationStatus": "verified" },
@@ -438,12 +438,12 @@
     { "requirementId": "REQ-ERR-13", "errataId": "ERR-13", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Voluntary PDB level reduction by controlling owner.", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-14", "errataId": "ERR-14", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Stop Rebellion is legal on both in_rebellion and insurgent_state planets.", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-15", "errataId": "ERR-15", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Consumable expended_to_pool disposal and sole disabled combatant victor choice (capture/kill).", "verificationStatus": "verified" },
-    { "requirementId": "REQ-ERR-16", "errataId": "ERR-16", "applicableTiers": ["province", "galactic"], "summary": "Scanner -1 shift doubly suppresses Level 0 down to 10 orbital strength threshold (13 first shift).", "verificationStatus": "planned" },
+    { "requirementId": "REQ-ERR-16", "errataId": "ERR-16", "applicableTiers": ["province", "galactic"], "summary": "Scanner -1 shift doubly suppresses Level 0 down to 10 orbital strength threshold (13 first shift).", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-17", "errataId": "ERR-17", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Scrambler stealth possession grants flat +4 hiding bonus even against multiple searchers.", "verificationStatus": "verified" },
-    { "requirementId": "REQ-ERR-18", "errataId": "ERR-18", "applicableTiers": ["galactic"], "summary": "Loss of Provincial Capital locks out all PDB posture changes in that province.", "verificationStatus": "planned" },
-    { "requirementId": "REQ-ERR-19", "errataId": "ERR-19", "applicableTiers": ["galactic"], "summary": "Unpaid elite units downgrade to available veterans first and are removed only if pool empty.", "verificationStatus": "planned" },
+    { "requirementId": "REQ-ERR-18", "errataId": "ERR-18", "applicableTiers": ["galactic"], "summary": "Loss of Provincial Capital locks out all PDB posture changes in that province.", "verificationStatus": "verified" },
+    { "requirementId": "REQ-ERR-19", "errataId": "ERR-19", "applicableTiers": ["galactic"], "summary": "Unpaid elite units downgrade to available veterans first and are removed only if pool empty.", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-20", "errataId": "ERR-20", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Prisoner healing requires being completely undisturbed (interrogation blocks healing).", "verificationStatus": "verified" },
     { "requirementId": "REQ-ERR-21", "errataId": "ERR-21", "applicableTiers": ["star_system", "province", "galactic"], "summary": "Defeated unique creatures never recur and fall back cleanly to declared event fallback.", "verificationStatus": "verified" },
-    { "requirementId": "REQ-ERR-22", "errataId": "ERR-22", "applicableTiers": ["galactic"], "summary": "Archive-discovered trap Planetary Secrets undergo mandatory total permanent removal.", "verificationStatus": "planned" }
+    { "requirementId": "REQ-ERR-22", "errataId": "ERR-22", "applicableTiers": ["galactic"], "summary": "Archive-discovered trap Planetary Secrets undergo mandatory total permanent removal.", "verificationStatus": "verified" }
   ]
 }

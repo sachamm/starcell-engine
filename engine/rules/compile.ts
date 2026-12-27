@@ -1,9 +1,11 @@
 import { canonicalStringify, deepCloneJson } from "../core/canonical.js";
 import type {
-  ResolvedRuleset,
+  CompiledRuleset,
+  HqMode,
   RulesCapabilities,
   RulesetConfig,
 } from "../core/config.js";
+import { resolveVariants, type VariantResolutionOptions } from "./variants/resolver.js";
 
 export class RulesCompilationError extends Error {
   readonly code: string;
@@ -163,21 +165,68 @@ const STAR_SYSTEM_CAPABILITIES: RulesCapabilities = Object.freeze({
   galacticAtrocity: false,
 });
 
+function buildTierCapabilities(
+  config: RulesetConfig,
+  hqMode: HqMode,
+): RulesCapabilities {
+  if (config.tier === "star_system") {
+    return STAR_SYSTEM_CAPABILITIES;
+  }
+  const base: RulesCapabilities =
+    config.tier === "province"
+      ? {
+          spaceMovement: true,
+          spaceCombat: true,
+          forcePointEconomy: true,
+          secretBaseRelocation: hqMode === "relocatable_extension",
+          provincialEvents: false,
+          galacticAtrocity: false,
+        }
+      : {
+          spaceMovement: true,
+          spaceCombat: true,
+          forcePointEconomy: true,
+          secretBaseRelocation: hqMode === "relocatable_extension",
+          provincialEvents: true,
+          galacticAtrocity: true,
+        };
+
+  if (config.capabilities === undefined) {
+    return Object.freeze(base);
+  }
+  return Object.freeze({
+    spaceMovement: config.capabilities.spaceMovement ?? base.spaceMovement,
+    spaceCombat: config.capabilities.spaceCombat ?? base.spaceCombat,
+    forcePointEconomy: config.capabilities.forcePointEconomy ?? base.forcePointEconomy,
+    secretBaseRelocation: config.capabilities.secretBaseRelocation ?? base.secretBaseRelocation,
+    provincialEvents: config.capabilities.provincialEvents ?? base.provincialEvents,
+    galacticAtrocity: config.capabilities.galacticAtrocity ?? base.galacticAtrocity,
+  });
+}
+
 /**
- * Compiles and validates a serializable RulesetConfig into an immutable ResolvedRuleset.
- * Deterministically rejects unsupported Phase 1 flags.
+ * Compiles and validates a serializable RulesetConfig into an immutable ResolvedRuleset
+ * across all three tiers (`star_system`, `province`, `galactic`), integrating typed
+ * variant resolution (`resolveVariants`) and exposing `hqMode` + tier capabilities.
  */
-export function compileRuleset(config: RulesetConfig): ResolvedRuleset {
+export function compileRuleset(
+  config: RulesetConfig,
+  options?: VariantResolutionOptions,
+): CompiledRuleset {
   if (config.schemaVersion !== 1) {
     throw new RulesCompilationError(
       "UNSUPPORTED_SCHEMA_VERSION",
       `Unsupported ruleset schemaVersion: ${String(config.schemaVersion)}.`,
     );
   }
-  if (config.tier !== "star_system") {
+  if (
+    config.tier !== "star_system" &&
+    config.tier !== "province" &&
+    config.tier !== "galactic"
+  ) {
     throw new RulesCompilationError(
       "UNSUPPORTED_TIER",
-      `Rules tier "${config.tier}" is not supported in Phase 1 (only "star_system" is enabled).`,
+      `Unsupported rules tier "${String(config.tier)}".`,
     );
   }
   if (config.baseline !== "official_2e") {
@@ -186,48 +235,84 @@ export function compileRuleset(config: RulesetConfig): ResolvedRuleset {
       `Unsupported rules baseline "${String(config.baseline)}".`,
     );
   }
-  if (config.variantFlags.actionResolutionMode === "dice_table") {
-    throw new RulesCompilationError(
-      "UNSUPPORTED_ACTION_RESOLUTION_MODE",
-      `Action resolution mode "dice_table" is not supported in Phase 1 (use "card_deck").`,
-    );
-  }
-  if (config.visibility.undetectedOperativeVisibility === "hidden_from_opponent") {
-    throw new RulesCompilationError(
-      "UNSUPPORTED_VISIBILITY_MODE",
-      `Visibility mode "hidden_from_opponent" is not supported in Phase 1 (use "public_untargetable").`,
-    );
-  }
-  if (config.visibility.missionAssignmentsVisible === false) {
-    throw new RulesCompilationError(
-      "UNSUPPORTED_MISSION_VISIBILITY",
-      `missionAssignmentsVisible=false is not supported in Phase 1.`,
-    );
-  }
-  if (config.capabilities !== undefined) {
-    const capEntries = Object.entries(config.capabilities) as [
-      keyof RulesCapabilities,
-      boolean | undefined,
-    ][];
-    for (const [capName, enabled] of capEntries) {
-      if (enabled === true) {
-        throw new RulesCompilationError(
-          "UNSUPPORTED_CAPABILITY",
-          `Phase 2 capability "${capName}" cannot be enabled in Phase 1 star_system tier.`,
-        );
+  if (config.tier === "star_system") {
+    if (
+      config.variantFlags.actionResolutionMode === "dice_table" &&
+      config.variantProfile !== "extended_overhaul" &&
+      config.variantFlags.diceBasedMissionResolution !== true
+    ) {
+      throw new RulesCompilationError(
+        "UNSUPPORTED_ACTION_RESOLUTION_MODE",
+        `Action resolution mode "dice_table" requires variantProfile="extended_overhaul" or diceBasedMissionResolution=true.`,
+      );
+    }
+    if (config.visibility.undetectedOperativeVisibility === "hidden_from_opponent") {
+      throw new RulesCompilationError(
+        "UNSUPPORTED_VISIBILITY_MODE",
+        `Visibility mode "hidden_from_opponent" is not supported on star_system tier (use "public_untargetable").`,
+      );
+    }
+    if (config.visibility.missionAssignmentsVisible === false) {
+      throw new RulesCompilationError(
+        "UNSUPPORTED_MISSION_VISIBILITY",
+        `missionAssignmentsVisible=false is not supported on star_system tier.`,
+      );
+    }
+    if (config.capabilities !== undefined) {
+      const capEntries = Object.entries(config.capabilities) as [
+        keyof RulesCapabilities,
+        boolean | undefined,
+      ][];
+      for (const [capName, enabled] of capEntries) {
+        if (enabled === true) {
+          throw new RulesCompilationError(
+            "UNSUPPORTED_CAPABILITY",
+            `Phase 2 capability "${capName}" cannot be enabled in star_system tier.`,
+          );
+        }
       }
     }
   }
 
+  const resolvedVariants = resolveVariants(config, options);
+  if (!resolvedVariants.valid) {
+    const errMessages = resolvedVariants.diagnostics
+      .filter((d) => d.severity === "error")
+      .map((d) => `${d.code}: ${d.message}`)
+      .join("; ");
+    throw new RulesCompilationError(
+      "INVALID_VARIANT_CONFIGURATION",
+      `Invalid variant configuration: ${errMessages}`,
+    );
+  }
+
+  const hqMode: HqMode = resolvedVariants.hqMode;
+  const capabilities = buildTierCapabilities(config, hqMode);
   const normalizedConfig = deepCloneJson(config);
+  const variantsSummary = Object.freeze({
+    profile: resolvedVariants.profile,
+    tier: resolvedVariants.tier,
+    hqMode: resolvedVariants.hqMode,
+    activeIds: resolvedVariants.activeIds,
+    supersededIds: resolvedVariants.supersededIds,
+    inapplicableIds: resolvedVariants.inapplicableIds,
+    flags: resolvedVariants.flags,
+    suppressions: Object.freeze({ ...resolvedVariants.suppressions }),
+    valid: resolvedVariants.valid,
+  });
+
   const fingerprint = computeCanonicalFingerprint({
     config: normalizedConfig,
-    capabilities: STAR_SYSTEM_CAPABILITIES,
+    capabilities,
+    hqMode,
+    activeVariants: variantsSummary.activeIds,
   });
 
   return Object.freeze({
     config: Object.freeze(normalizedConfig),
-    capabilities: STAR_SYSTEM_CAPABILITIES,
+    capabilities,
+    hqMode,
+    variants: variantsSummary,
     fingerprint,
   });
 }

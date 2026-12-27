@@ -1920,6 +1920,187 @@ function executeSingleEffect(
         pendingFrames: [],
         events: [],
       };
+
+    case "summon_sovereign": {
+      if (planetId === undefined) {
+        return { state, sideEffects: [], pendingFrames: [], events: [] };
+      }
+      const planet = board.planets[planetId];
+      if (planet === undefined) {
+        return { state, sideEffects: [], pendingFrames: [], events: [] };
+      }
+      let planetDef: { readonly sovereignId?: EntityId } | undefined;
+      let parentSystem: { readonly provinceId?: EntityId; readonly planets: readonly { readonly id: PlanetId }[] } | undefined;
+      for (const sys of campaign.galaxy.systems) {
+        const found = sys.planets.find((p) => p.id === planetId);
+        if (found !== undefined) {
+          planetDef = found;
+          parentSystem = sys;
+          break;
+        }
+      }
+      const sovereignId = planetDef?.sovereignId ?? null;
+      const sovereignDef =
+        sovereignId !== null
+          ? campaign.sovereigns?.find((s) => s.id === sovereignId) ??
+            campaign.characters.find((c) => c.id === sovereignId && c.sovereignConfig !== undefined)
+          : undefined;
+      const sovConfig = sovereignDef?.sovereignConfig;
+      if (sovereignId === null || sovConfig === undefined) {
+        return {
+          state,
+          sideEffects: [
+            {
+              kind: "summon_sovereign",
+              planetId,
+              sovereignId,
+              activated: false,
+              triggersRebellion: false,
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
+      }
+      if (!sovConfig.alignmentEligibility.includes(ctx.actorRole)) {
+        return {
+          state,
+          sideEffects: [
+            {
+              kind: "summon_sovereign",
+              planetId,
+              sovereignId,
+              activated: false,
+              triggersRebellion: false,
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
+      }
+      const regionPlanetIds = new Set<PlanetId>();
+      const targetProvinceId = sovConfig.provinceId ?? parentSystem?.provinceId;
+      for (const sys of campaign.galaxy.systems) {
+        if (targetProvinceId !== undefined ? sys.provinceId === targetProvinceId : sys === parentSystem) {
+          for (const p of sys.planets) {
+            regionPlanetIds.add(p.id);
+          }
+        }
+      }
+      let controlledOrRebelliousCount = 0;
+      for (const pid of regionPlanetIds) {
+        const pState = board.planets[pid];
+        if (pState === undefined) continue;
+        const ctrl = getActualController(board, pid);
+        if (
+          ctrl === ctx.actorRole ||
+          (ctx.actorRole === "insurgent" && pState.controlState === "rebellion")
+        ) {
+          controlledOrRebelliousCount += 1;
+        }
+      }
+      if (controlledOrRebelliousCount < sovConfig.activationThreshold) {
+        return {
+          state,
+          sideEffects: [
+            {
+              kind: "summon_sovereign",
+              planetId,
+              sovereignId,
+              activated: false,
+              triggersRebellion: false,
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
+      }
+      let nextState = state;
+      const beforeLoyalty = planet.loyalty;
+      const afterLoyalty = isLoyaltyLocked(planet.controlState)
+        ? beforeLoyalty
+        : shiftLoyaltyValue(beforeLoyalty, 1, "toward_actor", ctx.actorRole);
+      if (afterLoyalty !== beforeLoyalty) {
+        nextState = {
+          ...state,
+          board: {
+            ...board,
+            planets: {
+              ...board.planets,
+              [planetId]: {
+                ...planet,
+                loyalty: afterLoyalty,
+              },
+            },
+          },
+        };
+        nextState = enforceCampRemovalForPlanet(nextState, planetId);
+      }
+      const ev = appendDomainEvent(nextState, "sovereign.summoned", ctx.actorRole, "public", {
+        planetId,
+        sovereignId,
+        beforeLoyalty,
+        afterLoyalty,
+        triggersRebellion: false,
+      });
+      return {
+        state: ev.state,
+        sideEffects: [
+          {
+            kind: "summon_sovereign",
+            planetId,
+            sovereignId,
+            activated: true,
+            triggersRebellion: false,
+          },
+        ],
+        pendingFrames: [],
+        events: [ev.event],
+      };
+    }
+
+    case "adjust_resource": {
+      const targetRole =
+        effect.target === "actor"
+          ? ctx.actorRole
+          : effect.target === "opponent"
+            ? enemyRole
+            : effect.target;
+      const defaultCap = targetRole === "insurgent" ? 199 : 99;
+      const configuredCap = campaign.factions.factions.find(
+        (f) => f.role === targetRole,
+      )?.resourceCap;
+      const cap =
+        typeof configuredCap === "number" && Number.isFinite(configuredCap) && configuredCap >= 0
+          ? configuredCap
+          : defaultCap;
+      const before = 0;
+      const after = Math.max(0, Math.min(cap, before + effect.delta));
+      const ev = appendDomainEvent(state, "resource.adjusted", ctx.actorRole, "public", {
+        role: targetRole,
+        currency: effect.currency,
+        delta: effect.delta,
+        before,
+        after,
+        cap,
+      });
+      return {
+        state: ev.state,
+        sideEffects: [
+          {
+            kind: "adjust_resource",
+            role: targetRole,
+            currency: effect.currency,
+            delta: effect.delta,
+            before,
+            after,
+            cap,
+          },
+        ],
+        pendingFrames: [],
+        events: [ev.event],
+      };
+    }
   }
 }
 

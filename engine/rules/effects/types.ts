@@ -132,6 +132,22 @@ export type EffectSideEffect =
       readonly effectKind: string;
       readonly chooserRole: Role;
       readonly options: readonly string[];
+    }
+  | {
+      readonly kind: "summon_sovereign";
+      readonly planetId: PlanetId;
+      readonly sovereignId: EntityId | null;
+      readonly activated: boolean;
+      readonly triggersRebellion: false;
+    }
+  | {
+      readonly kind: "adjust_resource";
+      readonly role: Role;
+      readonly currency: "force_points" | "resources";
+      readonly delta: number;
+      readonly before: number;
+      readonly after: number;
+      readonly cap: number;
     };
 
 export interface EffectExecutionResult {

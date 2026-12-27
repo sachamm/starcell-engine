@@ -153,6 +153,7 @@ export function App({ clientFactory }: AppProps) {
   const [seededEvents, setSeededEvents] = useState<readonly EventLogEntry[]>([]);
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [submitSeq, setSubmitSeq] = useState<number>(0);
+  const [lastSubmittedKind, setLastSubmittedKind] = useState<string>("");
 
   const [viewMode, setViewMode] = useState<"map" | "list">("map");
   const [rightTab, setRightTab] = useState<RightPanelTab>("inspect");
@@ -318,6 +319,7 @@ export function App({ clientFactory }: AppProps) {
         setStatusMessage(`Submission rejected (${result.code}): ${result.message}`);
       } else {
         setStatusMessage(`Submitted ${action.kind}.`);
+        setLastSubmittedKind(action.kind);
       }
       setSubmitSeq((n) => n + 1);
     },
@@ -610,6 +612,7 @@ export function App({ clientFactory }: AppProps) {
         aria-atomic="true"
         data-testid="aria-live-region"
         data-submit-seq={String(submitSeq)}
+        data-last-submitted-kind={lastSubmittedKind}
       >
         {liveAnnouncement}
       </div>

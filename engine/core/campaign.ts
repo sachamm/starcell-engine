@@ -126,6 +126,7 @@ export type Condition =
   | { readonly kind: "enemy_leader_with_military"; readonly scope: "environ" }
   | { readonly kind: "base_state"; readonly owner: "actor" | "opponent"; readonly status: PdbStatus; readonly minLevel?: PdbLevel }
   | { readonly kind: "friendly_prisoner_present"; readonly scope: "environ" | "planet" }
+  | { readonly kind: "enemy_prisoner_present"; readonly scope: "environ" | "planet" }
   | { readonly kind: "pool_nonempty"; readonly role: "actor" | Role }
   | { readonly kind: "active_operatives_lte_starting_count" }
   | { readonly kind: "possession_deck_nonempty" }
@@ -228,6 +229,13 @@ export type Effect =
   | { readonly kind: "trigger_residents_encounter"; readonly ignoreIfInsurgentOnRebelliousPlanet: boolean }
   | { readonly kind: "abort_mission"; readonly targetMissionCodes: readonly MissionCode[] | "all_in_group" }
   | { readonly kind: "negate_mission"; readonly codes: readonly MissionCode[]; readonly scope: "same_environ" }
+  | { readonly kind: "summon_sovereign" }
+  | {
+      readonly kind: "adjust_resource";
+      readonly target: "actor" | "opponent" | "insurgent" | "hegemony";
+      readonly currency: "force_points" | "resources";
+      readonly delta: number;
+    }
   | { readonly kind: "ignore_event"; readonly eventTags: readonly string[]; readonly uses: "first" | "all" }
   | {
       readonly kind: "modify_stat";
