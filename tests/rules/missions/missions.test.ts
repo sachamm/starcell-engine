@@ -249,3 +249,78 @@ test("MissionCleanupFrame marks failed mission groups without onFailureEffects a
   assert.equal(grp.completed, true);
   assert.equal(grp.banked, false);
 });
+
+test("MissionCleanupFrame marks groups with missing mission definition or missing environ as completed", () => {
+  const ctx = createTestRuleContext();
+  const services = createTestServices(ctx);
+  const state = createTestGameState({
+    missionGroups: {
+      grp_missing_def: {
+        id: "grp_missing_def",
+        role: "insurgent",
+        environId: "env_urban",
+        missionCode: "Z" as "D",
+        memberIds: ["op_ins_1"],
+        isCamp: false,
+        targetOperativeId: null,
+        declaredPossessionIds: [],
+        accumulatedLetters: 0,
+        banked: false,
+        aborted: false,
+        searchedThisPhase: false,
+        completed: false,
+      },
+      grp_missing_env: {
+        id: "grp_missing_env",
+        role: "insurgent",
+        environId: "env_missing",
+        missionCode: "D",
+        memberIds: ["op_ins_1"],
+        isCamp: false,
+        targetOperativeId: null,
+        declaredPossessionIds: [],
+        accumulatedLetters: 0,
+        banked: false,
+        aborted: false,
+        searchedThisPhase: false,
+        completed: false,
+      },
+    },
+  });
+
+  const cleanMissingDef = handleMissionCleanupFrame(
+    state,
+    {
+      kind: "mission_cleanup",
+      frameId: "clean_missing_def",
+      environId: "env_urban",
+      deferredCompletionGroupIds: ["grp_missing_def"],
+      outstandingFailureRollGroupIds: [],
+      cardsRestored: false,
+      finalReshuffleDone: false,
+    },
+    services,
+    { kind: "enter" },
+  );
+  assert.equal(cleanMissingDef.step.kind, "complete");
+  assert.equal(cleanMissingDef.state.board!.missionGroups["grp_missing_def"]!.completed, true);
+  assert.equal(cleanMissingDef.state.board!.missionGroups["grp_missing_def"]!.banked, false);
+
+  const cleanMissingEnv = handleMissionCleanupFrame(
+    cleanMissingDef.state,
+    {
+      kind: "mission_cleanup",
+      frameId: "clean_missing_env",
+      environId: "env_missing",
+      deferredCompletionGroupIds: ["grp_missing_env"],
+      outstandingFailureRollGroupIds: [],
+      cardsRestored: false,
+      finalReshuffleDone: false,
+    },
+    services,
+    { kind: "enter" },
+  );
+  assert.equal(cleanMissingEnv.step.kind, "complete");
+  assert.equal(cleanMissingEnv.state.board!.missionGroups["grp_missing_env"]!.completed, true);
+  assert.equal(cleanMissingEnv.state.board!.missionGroups["grp_missing_env"]!.banked, false);
+});

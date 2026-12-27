@@ -120,7 +120,7 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
   if (frame.mode === "transport") {
     // Handle Detection "E" (or zero survivors) before validating ownerOperativeId,
     // since Detection "E" removes the transport and clears ownerOperativeId = null.
-    if (input.kind === "child_complete") {
+    if (input.kind === "child_complete" && input.result.kind === "detection") {
       const outcome = input.result.payload["outcome"] as "U" | "D" | "Dd" | "E" | undefined;
       const survivorIds =
         (input.result.payload["survivorIds"] as readonly OperativeId[] | undefined) ?? [];

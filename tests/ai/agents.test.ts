@@ -409,6 +409,7 @@ test("Regression: benchmark seed bench:1:pair:181:scn_flashpoint completes clean
     assert.ok(win !== null && win !== undefined, "Session stalled without DecisionWindow");
     const activeRoles: Role[] =
       win.mode === "single" ? [win.prompt.role] : win.prompts.map((p) => p.role);
+    let submittedThisIteration = 0;
     for (const role of activeRoles) {
       const rv = await clients[role].getView();
       const prompt = rv.observed.visiblePrompts?.[0];
@@ -428,7 +429,12 @@ test("Regression: benchmark seed bench:1:pair:181:scn_flashpoint completes clean
       });
       assert.equal(res.ok, true, res.ok ? "" : `${res.code}: ${res.message}`);
       decisions += 1;
+      submittedThisIteration += 1;
     }
+    assert.ok(
+      submittedThisIteration > 0,
+      "Expected at least one active role to have a visible prompt per DecisionWindow",
+    );
   }
 
   assert.fail("Expected bench:1:pair:181:scn_flashpoint to finish within 1200 decisions");
@@ -471,6 +477,7 @@ test("Regression: benchmark seed bench:1:pair:136:scn_spark completes cleanly af
     assert.ok(win !== null && win !== undefined, "Session stalled without DecisionWindow");
     const activeRoles: Role[] =
       win.mode === "single" ? [win.prompt.role] : win.prompts.map((p) => p.role);
+    let submittedThisIteration = 0;
     for (const role of activeRoles) {
       const rv = await clients[role].getView();
       const prompt = rv.observed.visiblePrompts?.[0];
@@ -490,7 +497,12 @@ test("Regression: benchmark seed bench:1:pair:136:scn_spark completes cleanly af
       });
       assert.equal(res.ok, true, res.ok ? "" : `${res.code}: ${res.message}`);
       decisions += 1;
+      submittedThisIteration += 1;
     }
+    assert.ok(
+      submittedThisIteration > 0,
+      "Expected at least one active role to have a visible prompt per DecisionWindow",
+    );
   }
 
   assert.fail("Expected bench:1:pair:136:scn_spark to finish within 1200 decisions");
