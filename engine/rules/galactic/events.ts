@@ -387,6 +387,73 @@ export function getEffectiveGalacticOperativeStat(
   return Math.max(0, base + bonus);
 }
 
+const GALACTIC_STAGE_ORDER: Readonly<Record<GalacticStage, number>> = {
+  setup: 0,
+  galactic_event: 1,
+  resource_administration: 2,
+  strategic_assignment: 3,
+  pt1_insurgent: 4,
+  pt2_hegemony: 5,
+  mid_turn_checkpoint: 6,
+  pt3_insurgent: 7,
+  pt4_hegemony: 8,
+  end_of_turn_checkpoint: 9,
+  game_over: 10,
+};
+
+const GALACTIC_SUB_PHASE_ORDER: Readonly<Record<string, number>> = {
+  start: 0,
+  movement_start: 1,
+  movement: 1,
+  interplanetary_move: 1,
+  military_movement: 1,
+  opposing_search_start: 2,
+  opposing_search: 2,
+  search: 2,
+  missions: 3,
+  mission: 3,
+  combat: 4,
+  end: 5,
+};
+
+function isNextSameSegmentModifierExpired(
+  mod: GalacticActiveStatModifier,
+  checkTurn: number,
+  checkStage: GalacticStage,
+  checkPhase: string,
+): boolean {
+  if (mod.duration !== "until_next_same_segment" || mod.expiresAtTurn === undefined) {
+    return false;
+  }
+  if (checkTurn > mod.expiresAtTurn) {
+    return true;
+  }
+  if (checkTurn < mod.expiresAtTurn) {
+    return false;
+  }
+  if (mod.expiresAtStage === undefined) {
+    return true;
+  }
+  const currentStageRank = GALACTIC_STAGE_ORDER[checkStage];
+  const expiryStageRank = GALACTIC_STAGE_ORDER[mod.expiresAtStage];
+  if (currentStageRank > expiryStageRank) {
+    return true;
+  }
+  if (currentStageRank < expiryStageRank) {
+    return false;
+  }
+  if (mod.expiresAtPhase === undefined || checkPhase === mod.expiresAtPhase) {
+    return true;
+  }
+  if (
+    Object.hasOwn(GALACTIC_SUB_PHASE_ORDER, checkPhase) &&
+    Object.hasOwn(GALACTIC_SUB_PHASE_ORDER, mod.expiresAtPhase)
+  ) {
+    return GALACTIC_SUB_PHASE_ORDER[checkPhase]! >= GALACTIC_SUB_PHASE_ORDER[mod.expiresAtPhase]!;
+  }
+  return false;
+}
+
 export function expireGalacticOperativeStatModifiers(
   state: GalacticState,
   options?: {
@@ -394,10 +461,12 @@ export function expireGalacticOperativeStatModifiers(
     readonly expiredSourceIds?: ReadonlySet<EntityId>;
     readonly nextTurn?: number;
     readonly nextStage?: GalacticStage;
+    readonly nextPhase?: string;
   },
 ): GalacticState {
   const checkTurn = options?.nextTurn ?? state.turn;
   const checkStage = options?.nextStage ?? state.stage;
+  const checkPhase = options?.nextPhase ?? state.subPhase;
   const expirePhase = options?.expirePhase === true;
   const expiredSourceIds = options?.expiredSourceIds;
   let changed = false;
@@ -420,14 +489,8 @@ export function expireGalacticOperativeStatModifiers(
       ) {
         return false;
       }
-      if (mod.duration === "until_next_same_segment" && mod.expiresAtTurn !== undefined) {
-        if (
-          checkTurn > mod.expiresAtTurn ||
-          (checkTurn === mod.expiresAtTurn &&
-            (mod.expiresAtStage === undefined || mod.expiresAtStage === checkStage))
-        ) {
-          return false;
-        }
+      if (isNextSameSegmentModifierExpired(mod, checkTurn, checkStage, checkPhase)) {
+        return false;
       }
       return true;
     });
@@ -2908,6 +2971,7 @@ function runGalacticEffectList(
   targetPhase: string,
   scope?: EffectExecutionScope,
 ): InternalEffectListResult {
+  const syncedState = expireGalacticOperativeStatModifiers(state);
   const appliedKinds: Effect["kind"][] = [];
   const eliminatedUnits: EliminatedUnitDisclosure[] = [];
   const cursors: EffectSelectionCursors = {
@@ -2920,7 +2984,7 @@ function runGalacticEffectList(
   };
   const boundBaseControllers: Record<PlanetId, Role | "neither"> = {};
   if (scope?.boundBaseControllersByPlanetId === undefined) {
-    for (const [pid, planet] of Object.entries(state.planets)) {
+    for (const [pid, planet] of Object.entries(syncedState.planets)) {
       boundBaseControllers[pid] = planet.actualController;
     }
   }
@@ -2930,7 +2994,7 @@ function runGalacticEffectList(
       scope?.boundBaseControllersByPlanetId ?? boundBaseControllers,
   };
   const res = applyGalacticEffectList(
-    state,
+    syncedState,
     effects,
     eventId,
     targetPhase,

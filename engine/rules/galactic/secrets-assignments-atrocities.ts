@@ -614,6 +614,7 @@ export function validateRevealAssignment(
         stage: "pt1_insurgent",
         turnSlot: 1,
         activeRole: "insurgent",
+        subPhase: "start",
         strategicAssignments: {
           ...state.strategicAssignments,
           restrictionsLifted: true,
@@ -626,6 +627,7 @@ export function validateRevealAssignment(
         stage: "pt1_insurgent",
         turnSlot: 1,
         activeRole: "insurgent",
+        subPhase: "start",
         strategicAssignments: {
           ...state.strategicAssignments,
           activeCardId: nextCardId,
@@ -685,6 +687,7 @@ export function applyRevealAssignment(
       stage: "pt1_insurgent",
       turnSlot: 1,
       activeRole: "insurgent",
+      subPhase: "start",
       strategicAssignments: {
         ...state.strategicAssignments,
         restrictionsLifted: true,
@@ -719,6 +722,7 @@ export function applyRevealAssignment(
     stage: "pt1_insurgent",
     turnSlot: 1,
     activeRole: "insurgent",
+    subPhase: "start",
     strategicAssignments: {
       ...state.strategicAssignments,
       activeCardId: cardId,

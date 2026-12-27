@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { canonicalStringify } from "../../../engine/core/canonical.js";
 import {
+  advanceGalacticSubPhase,
   applyGalacticAction,
   applyHegemonyHqIntelGain,
   applyLocalUprisingMilitia,
@@ -90,6 +91,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       ...pdbState,
       upkeepCompletedThisTurn: true,
       resourceAdminSubStage: "pdb_posture",
+      pdbPostureCompletedByRole: { hegemony: true, insurgent: false },
       hq: { ...pdbState.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05", revealed: false },
       planets: {
         ...pdbState.planets,
@@ -109,7 +111,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       {
         ...pdbState,
         resourceAdminSubStage: "pdb_posture",
-        pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
+        pdbPostureCompletedByRole: { hegemony: true, insurgent: false },
       },
       {
         kind: "galactic.adjustPdbPosture",
@@ -130,6 +132,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       ...deployState,
       upkeepCompletedThisTurn: true,
       resourceAdminSubStage: "purchase",
+      purchaseCompletedByRole: { hegemony: true, insurgent: false },
       hq: { ...deployState.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05", revealed: false },
     };
     deployState = applyGalacticAction(deployState, {
@@ -168,6 +171,9 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       // Even if Insurgent later gains resources, Resource Track purchases (including HQ-only elites) are permanently barred
       const withLaterResources: typeof state = {
         ...state,
+        upkeepCompletedThisTurn: true,
+        resourceAdminSubStage: "purchase",
+        purchaseCompletedByRole: { hegemony: true, insurgent: false },
         resources: { ...state.resources, insurgent: 50 },
       };
       assert.equal(
@@ -3999,5 +4005,92 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(afterDevastate.operatives["op_ins_1"]?.wounds, 4);
     assert.equal(afterDevastate.operatives["op_ins_1"]?.lane, "mission_stack");
     assert.equal(afterDevastate.operatives["op_ins_1"]?.environId, "env_p_05");
+  });
+
+  it("honors expiresAtPhase when expiring until_next_same_segment stat modifiers", () => {
+    const base = createGalacticTestState({
+      turn: 2,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+    });
+    const navNextSegSecret = {
+      id: "sec_nav_next_seg",
+      name: "Route Telemetry",
+      secretType: "cache" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "modify_stat" as const,
+          stat: "navigation" as const,
+          delta: 2,
+          appliesTo: "owner" as const,
+          duration: "until_next_same_segment" as const,
+        },
+      ],
+    };
+
+    let s = executePlanetarySecretEffects(
+      { ...base, subPhase: "missions" },
+      navNextSegSecret,
+      {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+        actorOperativeId: "op_ins_1",
+      },
+    ).state;
+    assert.equal(getEffectiveGalacticOperativeStat(s.operatives["op_ins_1"]!, "navigation"), 5);
+
+    // Advance through Turn 2 PT2/PT3/PT4 and Turn 3 pre-PT1 stages -> enters Turn 3 PT1 at subPhase "start"
+    s = finishInsurgentPlayerTurn(s).state;
+    s = runHegemonyCheckpoint(s).state;
+    s = finishInsurgentPlayerTurn(s).state;
+    s = runHegemonyCheckpoint(s).state;
+    s = resolveGalacticEventStage({
+      ...s,
+      galacticEvents: { ...s.galacticEvents, drawPile: [] },
+    }).state;
+    s = finishResourceAdministrationStage({ ...s, upkeepCompletedThisTurn: true }).state;
+    s = applyGalacticAction(s, { kind: "galactic.revealAssignment" }).state;
+    assert.equal(s.turn, 3);
+    assert.equal(s.stage, "pt1_insurgent");
+    assert.equal(s.subPhase, "start");
+    assert.equal(getEffectiveGalacticOperativeStat(s.operatives["op_ins_1"]!, "navigation"), 5);
+
+    // Remains active during Turn 3 movement and search segments
+    const mov = advanceGalacticSubPhase(s, "movement").state;
+    assert.equal(getEffectiveGalacticOperativeStat(mov.operatives["op_ins_1"]!, "navigation"), 5);
+    const search = advanceGalacticSubPhase(mov, "opposing_search_start").state;
+    assert.equal(getEffectiveGalacticOperativeStat(search.operatives["op_ins_1"]!, "navigation"), 5);
+
+    // Expires strictly upon entering Turn 3 PT1 "missions" segment
+    const missions = advanceGalacticSubPhase(search, "missions").state;
+    assert.equal(getEffectiveGalacticOperativeStat(missions.operatives["op_ins_1"]!, "navigation"), 3);
+
+    // Also expires cleanly on direct Orbital Strike resolution once subPhase reaches "missions"
+    const authAtSearch = authorizeOrbitalStrikeAttempt(search, {
+      actorRole: "insurgent",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_05",
+      targetEnvironId: "env_p_05",
+    }).state;
+    const strikeAtMissions = resolveOrbitalStrikeWithRoll(
+      { ...authAtSearch, subPhase: "missions" },
+      {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+        attributeUsed: "navigation",
+      },
+      2,
+    );
+    assert.equal(strikeAtMissions.detail?.["total"], 5);
+    assert.equal(strikeAtMissions.detail?.["outcomeBand"], "partial_suppression");
   });
 });

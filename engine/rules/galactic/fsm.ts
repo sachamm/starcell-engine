@@ -278,6 +278,7 @@ export function resolveGalacticEventStage(
   let nextState: GalacticState = {
     ...state,
     stage: "resource_administration",
+    subPhase: "start",
     activeRole: "hegemony",
     // Taxation is strictly excluded on Turn 1; start directly at upkeep on Turn 1.
     resourceAdminSubStage: state.turn === 1 ? "upkeep" : "taxation",
@@ -285,7 +286,10 @@ export function resolveGalacticEventStage(
     purchaseCompletedByRole: { hegemony: false, insurgent: false },
     pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
   };
-  nextState = expireGalacticOperativeStatModifiers(nextState, { expirePhase: true });
+  nextState = expireGalacticOperativeStatModifiers(nextState, {
+    expirePhase: true,
+    nextPhase: "start",
+  });
 
   if (topId !== undefined) {
     const def = state.galacticEvents.catalog[topId];
@@ -471,6 +475,7 @@ function clearPlayerTurnTransientFlags(
     readonly expiredSourceIds?: ReadonlySet<EntityId>;
     readonly nextTurn?: number;
     readonly nextStage?: GalacticStage;
+    readonly nextPhase?: string;
   },
 ): GalacticState {
   const updatedOperatives: Record<EntityId, GalacticOperativeState> = {};
@@ -517,6 +522,7 @@ function clearPlayerTurnTransientFlags(
         : {}),
       ...(options?.nextTurn !== undefined ? { nextTurn: options.nextTurn } : {}),
       ...(options?.nextStage !== undefined ? { nextStage: options.nextStage } : {}),
+      ...(options?.nextPhase !== undefined ? { nextPhase: options.nextPhase } : {}),
     },
   );
 }
@@ -539,7 +545,7 @@ export function finishInsurgentPlayerTurn(
   const nextTurnSlot = state.stage === "pt1_insurgent" ? 2 : 4;
 
   let nextState = decrementHqCooldown(
-    clearPlayerTurnTransientFlags(state, { nextTurn: state.turn, nextStage }),
+    clearPlayerTurnTransientFlags(state, { nextTurn: state.turn, nextStage, nextPhase: "start" }),
   );
   nextState = {
     ...nextState,
@@ -897,6 +903,7 @@ export function runHegemonyCheckpoint(
         ...(expiredEventIdsSet !== undefined ? { expiredSourceIds: expiredEventIdsSet } : {}),
         nextTurn: isEndOfTurn ? current.turn + 1 : current.turn,
         nextStage: isEndOfTurn ? "galactic_event" : "pt3_insurgent",
+        nextPhase: "start",
       },
     ),
     Object.keys(current.planets),
@@ -1004,4 +1011,49 @@ export function runHegemonyCheckpoint(
   });
 
   return { state: beatRes.state, beats: [...beats, beatRes.beat] };
+}
+
+/**
+ * Advances `subPhase` within the current Galactic stage, expiring phase-duration modifiers
+ * on segment change and `until_next_same_segment` modifiers when their matching segment is reached.
+ */
+export function advanceGalacticSubPhase(
+  state: GalacticState,
+  nextSubPhase: string,
+  options?: GalacticEventChoiceOptions,
+): GalacticStepResult {
+  const phaseChanged = nextSubPhase !== state.subPhase;
+  const transitioned: GalacticState = {
+    ...state,
+    subPhase: nextSubPhase,
+  };
+  let nextState = phaseChanged
+    ? clearPhaseDisabledOperatives(transitioned)
+    : expireGalacticOperativeStatModifiers(transitioned, {
+        expirePhase: false,
+        nextTurn: state.turn,
+        nextStage: state.stage,
+        nextPhase: nextSubPhase,
+      });
+  const beatRes = appendPresentationBeat(nextState, {
+    kind: "galactic.subphase_advanced",
+    actorRole: state.activeRole,
+    procedureRoot: "galactic.fsm",
+    summary: `Turn ${state.turn} (${state.stage}): Advanced sub-phase from "${state.subPhase}" to "${nextSubPhase}".`,
+    detail: {
+      turn: state.turn,
+      stage: state.stage,
+      from: state.subPhase,
+      to: nextSubPhase,
+    },
+  });
+  nextState = beatRes.state;
+  const phaseEvents =
+    nextSubPhase.length > 0
+      ? applyActiveGalacticEventsForPhase(nextState, nextSubPhase, options)
+      : { state: nextState, beats: [] };
+  return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [
+    beatRes.beat,
+    ...phaseEvents.beats,
+  ]);
 }

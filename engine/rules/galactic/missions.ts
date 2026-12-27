@@ -15,6 +15,7 @@ import { clampRoleResources } from "./economy.js";
 import {
   eliminateGalacticUnitWithReveal,
   type EliminatedUnitDisclosure,
+  expireGalacticOperativeStatModifiers,
   getEffectiveGalacticOperativeStat,
   recomputeGalacticPlanetsControl,
 } from "./events.js";
@@ -101,13 +102,11 @@ export function validateOperativeAvailableForMission(
   if (
     op === undefined ||
     op.role !== expectedRole ||
-    op.lane === "eliminated" ||
-    op.lane === "prisoner" ||
-    op.lane === "reserve"
+    op.lane !== "mission_stack"
   ) {
     return {
       valid: false,
-      reason: `Operative "${operativeId}" must be an active deployed ${expectedRole} operative.`,
+      reason: `Operative "${operativeId}" must be an active ${expectedRole} operative in the mission_stack lane.`,
     };
   }
   if (op.disabled) {
@@ -142,12 +141,10 @@ export function resolveQuestionPrisonerMissionCompletion(
   if (
     interrogator === undefined ||
     interrogator.role !== "hegemony" ||
-    interrogator.lane === "eliminated" ||
-    interrogator.lane === "prisoner" ||
-    interrogator.lane === "reserve" ||
+    interrogator.lane !== "mission_stack" ||
     interrogator.disabled
   ) {
-    throw new Error(`Interrogator "${params.interrogatorId}" must be an active Hegemony operative.`);
+    throw new Error(`Interrogator "${params.interrogatorId}" must be an active Hegemony operative in the mission_stack lane.`);
   }
   if (prisoner === undefined || prisoner.role !== "insurgent" || prisoner.lane !== "prisoner") {
     throw new Error(`Target "${params.prisonerId}" must be an Insurgent prisoner.`);
@@ -193,12 +190,13 @@ export function validateQuestionPrisoner(
   if (
     interrogator === undefined ||
     interrogator.role !== "hegemony" ||
-    interrogator.lane === "eliminated" ||
-    interrogator.lane === "prisoner" ||
-    interrogator.lane === "reserve" ||
+    interrogator.lane !== "mission_stack" ||
     interrogator.disabled
   ) {
-    return { valid: false, reason: `Interrogator "${action.interrogatorId}" must be an active Hegemony operative.` };
+    return {
+      valid: false,
+      reason: `Interrogator "${action.interrogatorId}" must be an active Hegemony operative in the mission_stack lane.`,
+    };
   }
   if (prisoner === undefined || prisoner.role !== "insurgent" || prisoner.lane !== "prisoner") {
     return { valid: false, reason: `Target "${action.prisonerId}" must be an Insurgent prisoner.` };
@@ -773,15 +771,20 @@ export function authorizeOrbitalStrikeAttempt(
   state: GalacticState,
   params: PendingOrbitalStrikeState,
 ): GalacticStepResult {
-  const opCheck = validateOperativeAvailableForMission(state, params.operativeId, params.actorRole);
+  const syncedState = expireGalacticOperativeStatModifiers(state);
+  const opCheck = validateOperativeAvailableForMission(
+    syncedState,
+    params.operativeId,
+    params.actorRole,
+  );
   if (!opCheck.valid) {
     throw new Error(opCheck.reason);
   }
-  const planet = Object.hasOwn(state.planets, params.targetPlanetId)
-    ? state.planets[params.targetPlanetId]
+  const planet = Object.hasOwn(syncedState.planets, params.targetPlanetId)
+    ? syncedState.planets[params.targetPlanetId]
     : undefined;
-  const environ = Object.hasOwn(state.environs, params.targetEnvironId)
-    ? state.environs[params.targetEnvironId]
+  const environ = Object.hasOwn(syncedState.environs, params.targetEnvironId)
+    ? syncedState.environs[params.targetEnvironId]
     : undefined;
   if (planet === undefined || planet.politicalState === "destroyed") {
     throw new Error(`Target planet "${params.targetPlanetId}" is invalid or destroyed.`);
@@ -792,7 +795,7 @@ export function authorizeOrbitalStrikeAttempt(
     );
   }
   const nextState: GalacticState = {
-    ...state,
+    ...syncedState,
     pendingOrbitalStrike: Object.freeze({ ...params }),
   };
   const { state: withBeat, beat } = appendPresentationBeat(nextState, {
@@ -857,14 +860,15 @@ export function resolveOrbitalStrikeWithRoll(
   action: OrbitalStrikeAction,
   forcedRoll?: number,
 ): GalacticStepResult {
-  const validation = validateOrbitalStrike(state, action);
+  const syncedState = expireGalacticOperativeStatModifiers(state);
+  const validation = validateOrbitalStrike(syncedState, action);
   if (!validation.valid) {
     throw new Error(validation.reason);
   }
 
   if (action.abort === true) {
     const nextState: GalacticState = {
-      ...state,
+      ...syncedState,
       pendingOrbitalStrike: null,
     };
     const { state: withBeat, beat } = appendPresentationBeat(nextState, {
@@ -883,27 +887,27 @@ export function resolveOrbitalStrikeWithRoll(
     return { state: withBeat, beats: [beat], detail: { aborted: true } };
   }
 
-  const op = state.operatives[action.operativeId]!;
+  const op = syncedState.operatives[action.operativeId]!;
   const attrValue = getEffectiveGalacticOperativeStat(
     op,
     action.attributeUsed === "spaceLeadership" ? "spaceLeadership" : "navigation",
     { missionCode: "J" },
   );
-  const difficulty = computeOrbitalStrikeDifficulty(state, action.targetPlanetId);
+  const difficulty = computeOrbitalStrikeDifficulty(syncedState, action.targetPlanetId);
 
   let roll: number;
-  let nextRng = state.rng;
+  let nextRng = syncedState.rng;
   if (forcedRoll !== undefined) {
     roll = forcedRoll;
   } else {
-    const drawn = rollDie(state.rng, 6, "dice");
+    const drawn = rollDie(syncedState.rng, 6, "dice");
     roll = drawn.value;
     nextRng = drawn.next;
   }
 
   const total = roll + attrValue;
-  const targetEnviron = state.environs[action.targetEnvironId]!;
-  const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
+  const targetEnviron = syncedState.environs[action.targetEnvironId]!;
+  const updatedUnits: Record<UnitId, GalacticUnitState> = { ...syncedState.units };
   let outcomeBand: "full_success" | "partial_suppression" | "zero_success_counterfire";
   let eliminatedUnitId: UnitId | null = null;
   let eliminatedUnitDisclosure: EliminatedUnitDisclosure | null = null;
@@ -912,27 +916,27 @@ export function resolveOrbitalStrikeWithRoll(
 
   if (total >= difficulty) {
     outcomeBand = "full_success";
-    updatedEnviron = { ...targetEnviron, suppressed: true, suppressedUntilTurn: state.turn };
-    const enemyUnitId = Object.keys(state.units)
+    updatedEnviron = { ...targetEnviron, suppressed: true, suppressedUntilTurn: syncedState.turn };
+    const enemyUnitId = Object.keys(syncedState.units)
       .sort(compareOrdinal)
       .find((uid) => {
-        const u = state.units[uid]!;
+        const u = syncedState.units[uid]!;
         return (
           u.status === "on_map" &&
           u.environId === action.targetEnvironId &&
           u.role !== action.actorRole
         );
       });
-    const enemyUnit = enemyUnitId !== undefined ? state.units[enemyUnitId] : undefined;
+    const enemyUnit = enemyUnitId !== undefined ? syncedState.units[enemyUnitId] : undefined;
     if (enemyUnit !== undefined) {
-      const eliminated = eliminateGalacticUnitWithReveal(state, enemyUnit);
+      const eliminated = eliminateGalacticUnitWithReveal(syncedState, enemyUnit);
       updatedUnits[enemyUnit.id] = eliminated.unit;
       eliminatedUnitId = enemyUnit.id;
       eliminatedUnitDisclosure = eliminated.disclosure;
     }
   } else if (total >= difficulty - 2) {
     outcomeBand = "partial_suppression";
-    updatedEnviron = { ...targetEnviron, suppressed: true, suppressedUntilTurn: state.turn };
+    updatedEnviron = { ...targetEnviron, suppressed: true, suppressedUntilTurn: syncedState.turn };
   } else {
     outcomeBand = "zero_success_counterfire";
     const nextWounds = op.wounds + 1;
@@ -947,23 +951,23 @@ export function resolveOrbitalStrikeWithRoll(
 
   const nextPlanets =
     eliminatedUnitId !== null
-      ? recomputeGalacticPlanetsControl(state.planets, updatedUnits, state.ruleset, [
+      ? recomputeGalacticPlanetsControl(syncedState.planets, updatedUnits, syncedState.ruleset, [
           action.targetPlanetId,
         ])
-      : state.planets;
+      : syncedState.planets;
 
   const nextState: GalacticState = {
-    ...state,
+    ...syncedState,
     pendingOrbitalStrike: null,
     rng: nextRng,
     planets: nextPlanets,
     units: updatedUnits,
     environs: {
-      ...state.environs,
+      ...syncedState.environs,
       [targetEnviron.id]: updatedEnviron,
     },
     operatives: {
-      ...state.operatives,
+      ...syncedState.operatives,
       [op.id]: updatedOp,
     },
   };

@@ -18,6 +18,7 @@ import {
   runHegemonyCheckpoint,
   skipUnavailableTaxation,
   validateGalacticAction,
+  validateOperativeAvailableForMission,
 } from "../../../engine/rules/galactic/index.js";
 import {
   createGalacticRulesQuerySet,
@@ -506,6 +507,7 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
         ...liveHqExpose,
         upkeepCompletedThisTurn: true,
         resourceAdminSubStage: "purchase",
+        purchaseCompletedByRole: { hegemony: true, insurgent: false },
         hq: { ...liveHqExpose.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05", revealed: false },
       },
       {
@@ -1696,5 +1698,114 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(applied.unitPool["tpl_B"], 0);
     assert.equal(applied.unitPool["tpl_A"], 0);
     assert.equal(applied.unitPool["tpl_C"], 1);
+  });
+
+  it("requires mission_stack membership for Galactic mission operatives", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+    });
+    const milOpState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_1: {
+          ...base.operatives["op_ins_1"]!,
+          lane: "military_stack" as const,
+        },
+        op_heg_1: {
+          ...base.operatives["op_heg_1"]!,
+          lane: "military_stack" as const,
+        },
+      },
+    };
+
+    assert.equal(validateOperativeAvailableForMission(milOpState, "op_ins_1", "insurgent").valid, false);
+    assert.throws(() =>
+      authorizeOrbitalStrikeAttempt(milOpState, {
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+      }),
+    );
+
+    const withPendingMissions = {
+      ...milOpState,
+      pendingOrbitalStrike: {
+        actorRole: "insurgent" as const,
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+      },
+      pendingResourceTheft: {
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+      },
+      pendingSpecialQuest: {
+        questId: "quest_1",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+      },
+    };
+    assert.equal(
+      validateGalacticAction(withPendingMissions, {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+        attributeUsed: "navigation",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(withPendingMissions, {
+        kind: "galactic.resourceTheft",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(withPendingMissions, {
+        kind: "galactic.specialQuest",
+        questId: "quest_1",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(withPendingMissions, {
+        kind: "galactic.questionPrisoner",
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+        mode: "start",
+      }).valid,
+      false,
+    );
+
+    // Same operative in mission_stack succeeds
+    const missionStackState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_1: { ...base.operatives["op_ins_1"]!, lane: "mission_stack" as const },
+      },
+    };
+    assert.equal(
+      validateOperativeAvailableForMission(missionStackState, "op_ins_1", "insurgent").valid,
+      true,
+    );
+    assert.doesNotThrow(() =>
+      authorizeOrbitalStrikeAttempt(missionStackState, {
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+        targetEnvironId: "env_p_05",
+      }),
+    );
   });
 });

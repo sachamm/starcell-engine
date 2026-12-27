@@ -5,6 +5,7 @@
 
 import type { Role } from "../../core/ids.js";
 import { appendPresentationBeat } from "./beats.js";
+import { expireGalacticOperativeStatModifiers } from "./events.js";
 import {
   applyAdjustPdbPosture,
   applyDeclareTaxation,
@@ -246,21 +247,25 @@ export function validateGalacticAction(
   state: GalacticState,
   action: GalacticAction,
 ): GalacticValidationResult {
+  const syncedState = expireGalacticOperativeStatModifiers(state);
   // Terminal-state guard: reject all actions after game over.
-  if (state.outcome !== null || state.stage === "game_over") {
+  if (syncedState.outcome !== null || syncedState.stage === "game_over") {
     return { valid: false, reason: "Match has already ended; no further actions are permitted." };
   }
 
   // Mandatory pending-decision guards with deterministic precedence
   // (archive trap removal always resolves before intel reward selection so both never deadlock).
-  if (state.pendingArchiveTrapPlanetId !== null) {
+  if (syncedState.pendingArchiveTrapPlanetId !== null) {
     if (action.kind !== "galactic.archiveRemoveTrap") {
       return {
         valid: false,
-        reason: `Mandatory archive trap removal on "${state.pendingArchiveTrapPlanetId}" must be resolved first.`,
+        reason: `Mandatory archive trap removal on "${syncedState.pendingArchiveTrapPlanetId}" must be resolved first.`,
       };
     }
-  } else if (state.pendingIntelRewardRole !== null && action.kind !== "galactic.chooseIntelReward") {
+  } else if (
+    syncedState.pendingIntelRewardRole !== null &&
+    action.kind !== "galactic.chooseIntelReward"
+  ) {
     return {
       valid: false,
       reason: "Pending Galactic Intelligence reward choice must be resolved first.",
@@ -268,10 +273,10 @@ export function validateGalacticAction(
   }
 
   // Resource Administration sub-stage ordering guard.
-  if (state.stage === "resource_administration") {
+  if (syncedState.stage === "resource_administration") {
     if (
-      state.resourceAdminSubStage === "taxation" &&
-      state.turn > 1 &&
+      syncedState.resourceAdminSubStage === "taxation" &&
+      syncedState.turn > 1 &&
       action.kind === "galactic.payUpkeep"
     ) {
       return {
@@ -282,19 +287,20 @@ export function validateGalacticAction(
   }
 
   const spec = GALACTIC_DECISION_REGISTRY[action.kind] as GalacticDecisionSpec<typeof action.kind>;
-  return spec.validate(state, action as never);
+  return spec.validate(syncedState, action as never);
 }
 
 export function applyGalacticAction(
   state: GalacticState,
   action: GalacticAction,
 ): GalacticStepResult {
-  const preCheck = validateGalacticAction(state, action);
+  const syncedState = expireGalacticOperativeStatModifiers(state);
+  const preCheck = validateGalacticAction(syncedState, action);
   if (!preCheck.valid) {
     throw new Error(preCheck.reason);
   }
   const spec = GALACTIC_DECISION_REGISTRY[action.kind] as GalacticDecisionSpec<typeof action.kind>;
-  const result = spec.handle(state, action as never);
+  const result = spec.handle(syncedState, action as never);
 
   // Evaluate immediate victory predicates right after authoritative state transitions.
   if (result.state.outcome === null && result.state.stage !== "game_over") {

@@ -492,6 +492,13 @@ export function validatePurchaseUnits(
       reason: `${action.role} has already completed unit purchases on Turn ${state.turn}.`,
     };
   }
+  const expectedRole: Role = !state.purchaseCompletedByRole.hegemony ? "hegemony" : "insurgent";
+  if (action.role !== expectedRole) {
+    return {
+      valid: false,
+      reason: `Expected "${expectedRole}" to complete unit purchases before "${action.role}".`,
+    };
+  }
 
   if (
     action.role === "insurgent" &&
@@ -872,6 +879,13 @@ export function validateAdjustPdbPosture(
     return {
       valid: false,
       reason: `${action.role} has already completed PDB posture adjustments on Turn ${state.turn}.`,
+    };
+  }
+  const expectedRole: Role = !state.pdbPostureCompletedByRole.hegemony ? "hegemony" : "insurgent";
+  if (action.role !== expectedRole) {
+    return {
+      valid: false,
+      reason: `Expected "${expectedRole}" to complete PDB posture adjustments before "${action.role}".`,
     };
   }
 

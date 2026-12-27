@@ -375,7 +375,11 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
 
     // Insurgent urban/wild restriction applies strictly to purchased unit's recruitmentCategory
     // (deploying an urban unit into a wild environ is ALLOWED if declared urban, but rejected if declared wild)
-    const wildDeployWrongCategory = validateGalacticAction(state, {
+    const insPurchaseState = {
+      ...state,
+      purchaseCompletedByRole: { hegemony: true, insurgent: false },
+    };
+    const wildDeployWrongCategory = validateGalacticAction(insPurchaseState, {
       kind: "galactic.purchaseUnits",
       role: "insurgent",
       purchases: [
@@ -389,7 +393,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     });
     assert.equal(wildDeployWrongCategory.valid, false);
 
-    const wildDeployMatchingCategory = validateGalacticAction(state, {
+    const wildDeployMatchingCategory = validateGalacticAction(insPurchaseState, {
       kind: "galactic.purchaseUnits",
       role: "insurgent",
       purchases: [
@@ -405,7 +409,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
 
     // Incompatible recruitment source (uprising-only militia) rejected on Resource Track purchase
     assert.equal(
-      validateGalacticAction(state, {
+      validateGalacticAction(insPurchaseState, {
         kind: "galactic.purchaseUnits",
         role: "insurgent",
         purchases: [{ unitTemplateId: "ins_militia", planetId: "p_05", environId: "env_p_05" }],
@@ -1247,6 +1251,7 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       ...base,
       upkeepCompletedThisTurn: true,
       resourceAdminSubStage: "pdb_posture" as const,
+      pdbPostureCompletedByRole: { hegemony: true, insurgent: false },
       hq: {
         ...base.hq,
         locationPlanetId: "p_05",
@@ -1757,5 +1762,77 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     }).state;
     assert.equal(immResolved.units["u_ins_a"]?.status, "on_map");
     assert.equal(immResolved.units["u_ins_b"]?.status, "eliminated");
+  });
+
+  it("enforces Hegemony-first acting-role order during purchase and PDB posture sub-stages", () => {
+    let state = createGalacticTestState({ stage: "galactic_event", setupStage: "complete", turn: 1 });
+    state = resolveGalacticEventStage(state).state;
+    state = applyGalacticAction(state, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: ["p_01", "p_02", "p_03"],
+    }).state;
+    assert.equal(state.resourceAdminSubStage, "purchase");
+    assert.equal(buildGalacticPrompt(state, "p-order-buy")?.role, "hegemony");
+
+    // Insurgent cannot purchase before Hegemony
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.purchaseUnits",
+        role: "insurgent",
+        purchases: [],
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      applyGalacticAction(state, {
+        kind: "galactic.purchaseUnits",
+        role: "insurgent",
+        purchases: [],
+      }),
+    );
+
+    // Hegemony completes first, then Insurgent advances to pdb_posture
+    state = applyGalacticAction(state, {
+      kind: "galactic.purchaseUnits",
+      role: "hegemony",
+      purchases: [],
+    }).state;
+    state = applyGalacticAction(state, {
+      kind: "galactic.purchaseUnits",
+      role: "insurgent",
+      purchases: [],
+    }).state;
+    assert.equal(state.resourceAdminSubStage, "pdb_posture");
+    assert.equal(buildGalacticPrompt(state, "p-order-pdb")?.role, "hegemony");
+
+    // Insurgent cannot adjust PDB posture before Hegemony
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.adjustPdbPosture",
+        role: "insurgent",
+        adjustments: [],
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      applyGalacticAction(state, {
+        kind: "galactic.adjustPdbPosture",
+        role: "insurgent",
+        adjustments: [],
+      }),
+    );
+
+    state = applyGalacticAction(state, {
+      kind: "galactic.adjustPdbPosture",
+      role: "hegemony",
+      adjustments: [],
+    }).state;
+    state = applyGalacticAction(state, {
+      kind: "galactic.adjustPdbPosture",
+      role: "insurgent",
+      adjustments: [],
+    }).state;
+    assert.equal(state.resourceAdminSubStage, "done");
   });
 });
