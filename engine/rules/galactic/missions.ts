@@ -7,6 +7,7 @@
  * 5. `galactic.specialQuest` (Q quest, insurgent, environ_size, progression flags & rewards)
  */
 
+import { compareOrdinal } from "../../core/canonical.js";
 import type { EntityId, OperativeId, PlanetId, Role, UnitId } from "../../core/ids.js";
 import { rollDie } from "../../core/rng.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
@@ -549,7 +550,8 @@ export function applyChooseIntelReward(
   // reveal_hegemony_stack
   const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
   const revealedIds: UnitId[] = [];
-  for (const unit of Object.values(state.units)) {
+  for (const uid of Object.keys(state.units).sort(compareOrdinal)) {
+    const unit = state.units[uid]!;
     if (
       unit.role === "hegemony" &&
       unit.status === "on_map" &&
@@ -837,12 +839,17 @@ export function resolveOrbitalStrikeWithRoll(
   if (total >= difficulty) {
     outcomeBand = "full_success";
     updatedEnviron = { ...targetEnviron, suppressed: true, suppressedUntilTurn: state.turn };
-    const enemyUnit = Object.values(state.units).find(
-      (u) =>
-        u.status === "on_map" &&
-        u.environId === action.targetEnvironId &&
-        u.role !== action.actorRole,
-    );
+    const enemyUnitId = Object.keys(state.units)
+      .sort(compareOrdinal)
+      .find((uid) => {
+        const u = state.units[uid]!;
+        return (
+          u.status === "on_map" &&
+          u.environId === action.targetEnvironId &&
+          u.role !== action.actorRole
+        );
+      });
+    const enemyUnit = enemyUnitId !== undefined ? state.units[enemyUnitId] : undefined;
     if (enemyUnit !== undefined) {
       updatedUnits[enemyUnit.id] = {
         ...enemyUnit,

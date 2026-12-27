@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { canonicalStringify } from "../../../engine/core/canonical.js";
 import {
   applyGalacticAction,
   applyLocalUprisingMilitia,
@@ -1309,5 +1310,45 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       operativePlacements: [],
     }).state;
     assert.equal(afterDeploy.planets["p_05"]?.actualController, "neither");
+  });
+
+  it("downgrades unpaid elites in canonical unit ID order when replacement pool is limited", () => {
+    const base = createGalacticTestState({
+      turn: 1,
+      stage: "resource_administration",
+      setupStage: "complete",
+      hegemonyResources: 0,
+    });
+    const zElite = {
+      id: "z_elite",
+      templateId: "heg_elite",
+      role: "hegemony" as const,
+      provinceId: "prov_1",
+      planetId: "p_01",
+      environId: "env_p_01",
+      status: "on_map" as const,
+      revealed: true,
+    };
+    const aElite = { ...zElite, id: "a_elite" };
+    const rawState = {
+      ...base,
+      resourceAdminSubStage: "upkeep" as const,
+      unitPool: { ...base.unitPool, heg_vet: 1 },
+      units: { z_elite: zElite, a_elite: aElite },
+    };
+    const roundTripped = JSON.parse(canonicalStringify(rawState));
+    const payNothing = {
+      kind: "galactic.payUpkeep" as const,
+      paidUnitIds: [],
+      paidPdbPlanetIds: [],
+    };
+    const rawRes = applyGalacticAction(rawState, payNothing).state;
+    const rtRes = applyGalacticAction(roundTripped, payNothing).state;
+    assert.equal(rawRes.units["a_elite"]?.templateId, "heg_vet");
+    assert.equal(rawRes.units["a_elite"]?.status, "on_map");
+    assert.equal(rawRes.units["z_elite"]?.status, "eliminated");
+    assert.equal(rtRes.units["a_elite"]?.templateId, "heg_vet");
+    assert.equal(rtRes.units["a_elite"]?.status, "on_map");
+    assert.equal(rtRes.units["z_elite"]?.status, "eliminated");
   });
 });

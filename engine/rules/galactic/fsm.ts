@@ -440,8 +440,25 @@ function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
         : {}),
     };
   }
+  let updatedEnvirons = state.environs;
+  let environsChanged = false;
+  const nextEnvirons: Record<EnvironId, GalacticEnvironState> = {};
+  for (const [eid, env] of Object.entries(state.environs)) {
+    if (env.missionPhaseFlags !== undefined) {
+      environsChanged = true;
+      const { missionPhaseFlags: _expired, ...rest } = env;
+      nextEnvirons[eid] = rest;
+    } else {
+      nextEnvirons[eid] = env;
+    }
+  }
+  if (environsChanged) {
+    updatedEnvirons = nextEnvirons;
+  }
+
   return {
     ...state,
+    environs: updatedEnvirons,
     operatives: updatedOperatives,
     pendingResourceTheft: null,
     pendingQuestioningResolution: null,

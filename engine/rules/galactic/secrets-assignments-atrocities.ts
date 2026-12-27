@@ -3,6 +3,7 @@
  * (`docs/RULES_SPEC_T3.md` §4).
  */
 
+import { compareOrdinal } from "../../core/canonical.js";
 import type { EntityId, EnvironId, PlanetId, Role, UnitId } from "../../core/ids.js";
 import { clampLoyalty } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
@@ -180,6 +181,25 @@ export function validateRevealSecret(
       };
     }
   }
+  if (action.missionGroupOperativeIds !== undefined) {
+    for (const memberId of action.missionGroupOperativeIds) {
+      const op = Object.hasOwn(state.operatives, memberId)
+        ? state.operatives[memberId]
+        : undefined;
+      if (
+        op === undefined ||
+        op.role !== "insurgent" ||
+        (op.lane !== "military_stack" && op.lane !== "mission_stack") ||
+        op.planetId !== action.planetId ||
+        (action.environId !== undefined && op.environId !== action.environId)
+      ) {
+        return {
+          valid: false,
+          reason: `Mission group operative "${memberId}" must be an active Insurgent operative on planet "${action.planetId}".`,
+        };
+      }
+    }
+  }
   return { valid: true };
 }
 
@@ -216,6 +236,9 @@ export function applyRevealSecret(
       ...(resolvedEnvironId !== undefined ? { environId: resolvedEnvironId } : {}),
       ...(action.discovererOperativeId !== undefined
         ? { actorOperativeId: action.discovererOperativeId }
+        : {}),
+      ...(action.missionGroupOperativeIds !== undefined
+        ? { missionGroupOperativeIds: action.missionGroupOperativeIds }
         : {}),
     });
     workingState = exec.state;
@@ -870,7 +893,8 @@ export function applyDeclareAtrocity(
     }
 
     // All non-acting military units and operatives on the destroyed planet are eliminated.
-    for (const unit of Object.values(state.units)) {
+    for (const uid of Object.keys(state.units).sort(compareOrdinal)) {
+      const unit = state.units[uid]!;
       if (unit.status === "on_map" && unit.planetId === action.planetId && unit.id !== action.unitId) {
         updatedUnits[unit.id] = {
           ...unit,
@@ -882,7 +906,8 @@ export function applyDeclareAtrocity(
         eliminatedUnitIds.push(unit.id);
       }
     }
-    for (const op of Object.values(state.operatives)) {
+    for (const oid of Object.keys(state.operatives).sort(compareOrdinal)) {
+      const op = state.operatives[oid]!;
       if (op.planetId === action.planetId && op.lane !== "eliminated") {
         updatedOperatives[op.id] = {
           ...op,
@@ -896,7 +921,8 @@ export function applyDeclareAtrocity(
     }
 
     // Province-wide loyalty backlash (-2 toward unrest on all surviving planets in province).
-    for (const p of Object.values(updatedPlanets)) {
+    for (const pid of Object.keys(updatedPlanets).sort(compareOrdinal)) {
+      const p = updatedPlanets[pid]!;
       if (p.provinceId === targetPlanet.provinceId && p.id !== targetPlanet.id && p.politicalState === "active") {
         const nextLoyalty = clampLoyalty(p.loyalty - 2);
         updatedPlanets[p.id] = { ...p, loyalty: nextLoyalty };
@@ -925,7 +951,8 @@ export function applyDeclareAtrocity(
     };
     backlashPlanetIds.push(action.planetId);
 
-    for (const p of Object.values(updatedPlanets)) {
+    for (const pid of Object.keys(updatedPlanets).sort(compareOrdinal)) {
+      const p = updatedPlanets[pid]!;
       if (p.provinceId === targetPlanet.provinceId && p.id !== targetPlanet.id && p.politicalState === "active") {
         updatedPlanets[p.id] = { ...p, loyalty: clampLoyalty(p.loyalty - 1) };
         backlashPlanetIds.push(p.id);
@@ -934,7 +961,8 @@ export function applyDeclareAtrocity(
 
     // Eliminate up to 2 enemy military units in the devastated environ.
     let lossesApplied = 0;
-    for (const unit of Object.values(state.units)) {
+    for (const uid of Object.keys(state.units).sort(compareOrdinal)) {
+      const unit = state.units[uid]!;
       if (
         lossesApplied < 2 &&
         unit.status === "on_map" &&
@@ -954,7 +982,8 @@ export function applyDeclareAtrocity(
     }
 
     // Inflict 1 wound to operatives in the devastated environ (eliminating if wounds >= maxEndurance).
-    for (const op of Object.values(state.operatives)) {
+    for (const oid of Object.keys(state.operatives).sort(compareOrdinal)) {
+      const op = state.operatives[oid]!;
       if (op.environId === environId && op.lane !== "eliminated") {
         const nextWounds = op.wounds + 1;
         const eliminated = nextWounds >= op.maxEndurance;

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { canonicalStringify } from "../../../engine/core/canonical.js";
 import {
   applyGalacticAction,
   authorizeOrbitalStrikeAttempt,
@@ -1065,5 +1066,49 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       friendlyOnlyUnknownCompPreview.value.estimatedMilitaryLossRange[0] <= friendlyOnlyEliminated &&
         friendlyOnlyEliminated <= friendlyOnlyUnknownCompPreview.value.estimatedMilitaryLossRange[1],
     );
+  });
+
+  it("selects Orbital Strike casualties in canonical unit ID order across insertion orders and canonicalStringify round-trip", () => {
+    const base = createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" });
+    const zEnemy = {
+      id: "z_enemy",
+      templateId: "heg_vet",
+      role: "hegemony" as const,
+      provinceId: "prov_1",
+      planetId: "p_01",
+      environId: "env_p_01",
+      status: "on_map" as const,
+      revealed: true,
+    };
+    const aEnemy = { ...zEnemy, id: "a_enemy" };
+    const rawState = authorizeOrbitalStrikeAttempt(
+      {
+        ...base,
+        units: { z_enemy: zEnemy, a_enemy: aEnemy },
+      },
+      {
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+        targetEnvironId: "env_p_01",
+      },
+    ).state;
+    const roundTripped = JSON.parse(canonicalStringify(rawState));
+    const strikeAction = {
+      kind: "galactic.orbitalStrike" as const,
+      actorRole: "insurgent" as const,
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_01",
+      targetEnvironId: "env_p_01",
+      attributeUsed: "spaceLeadership" as const,
+    };
+    const rawRes = resolveOrbitalStrikeWithRoll(rawState, strikeAction, 6);
+    const rtRes = resolveOrbitalStrikeWithRoll(roundTripped, strikeAction, 6);
+    assert.equal(rawRes.detail?.["eliminatedUnitId"], "a_enemy");
+    assert.equal(rtRes.detail?.["eliminatedUnitId"], "a_enemy");
+    assert.equal(rawRes.state.units["a_enemy"]?.status, "eliminated");
+    assert.equal(rawRes.state.units["z_enemy"]?.status, "on_map");
+    assert.equal(rtRes.state.units["a_enemy"]?.status, "eliminated");
+    assert.equal(rtRes.state.units["z_enemy"]?.status, "on_map");
   });
 });

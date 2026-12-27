@@ -4,6 +4,7 @@
  * (`docs/RULES_SPEC_T3.md` §2).
  */
 
+import { compareOrdinal } from "../../core/canonical.js";
 import type {
   EntityId,
   EnvironId,
@@ -161,9 +162,10 @@ export function applyDeclareTaxation(
   }
 
   const seatLost = isCentralGovernmentSeatLost(state);
-  const provincePlanets = Object.values(state.planets).filter(
-    (p) => p.provinceId === action.provinceId,
-  );
+  const provincePlanets = Object.keys(state.planets)
+    .sort(compareOrdinal)
+    .map((pid) => state.planets[pid]!)
+    .filter((p) => p.provinceId === action.provinceId);
 
   let totalTaxCollected = 0;
   const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
@@ -329,7 +331,8 @@ export function applyPayUpkeep(
   const downgradedUnitIds: UnitId[] = [];
   const removedUnitIds: UnitId[] = [];
 
-  for (const unit of Object.values(state.units)) {
+  for (const uid of Object.keys(state.units).sort(compareOrdinal)) {
+    const unit = state.units[uid]!;
     // Insurgent is strictly exempt from military upkeep.
     if (unit.role !== "hegemony" || unit.status !== "on_map") {
       continue;
@@ -387,7 +390,8 @@ export function applyPayUpkeep(
     }
   }
 
-  for (const planet of Object.values(state.planets)) {
+  for (const pid of Object.keys(state.planets).sort(compareOrdinal)) {
+    const planet = state.planets[pid]!;
     if (!isPlanetEligibleForHegemonyPdbUpkeep(planet)) {
       continue;
     }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { canonicalStringify } from "../../../engine/core/canonical.js";
 import {
   applyGalacticAction,
   applyHegemonyHqIntelGain,
@@ -10,6 +11,7 @@ import {
   computeGalacticTerritorialVp,
   computeOrbitalStrikeDifficulty,
   executePlanetarySecretEffects,
+  finishInsurgentPlayerTurn,
   isHegemonySystemMovementAllowedByAssignment,
   runHegemonyCheckpoint,
   selectFixedBaselineHq,
@@ -1045,5 +1047,336 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(afterGroupKill.operatives["op_ins_1"]?.lane, "eliminated");
     assert.equal(afterGroupKill.operatives["op_heg_1"]?.lane, "mission_stack");
     assert.equal(afterGroupKill.operatives["op_ins_prisoner"]?.lane, "prisoner");
+  });
+
+  it("executes establish_camp, group_any_min_stat, state-changing secret/event effects, and canonical atrocity losses", () => {
+    const base = {
+      ...createGalacticTestState({ turn: 2, stage: "pt1_insurgent", setupStage: "complete" }),
+      subPhase: "opposing_search_start",
+    };
+
+    // 1. establish_camp via applyRevealSecret updates environ state (no inert modifier) and satisfies friendly_camp_in_environ
+    const campState = {
+      ...base,
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_camp: {
+          id: "sec_camp",
+          name: "Hidden Safehouse",
+          secretType: "special_site" as const,
+          revealTiming: "insurgent_opposing_search_start" as const,
+          privateToDiscoverer: false,
+          removableByArchive: false,
+          oneShot: true,
+          rebellionResourceExempt: false,
+          effects: [{ kind: "establish_camp" as const }],
+        },
+        sec_camp_check: {
+          id: "sec_camp_check",
+          name: "Camp Signal Check",
+          secretType: "cache" as const,
+          revealTiming: "insurgent_opposing_search_start" as const,
+          privateToDiscoverer: false,
+          removableByArchive: false,
+          oneShot: true,
+          rebellionResourceExempt: false,
+          effects: [
+            {
+              kind: "conditional" as const,
+              when: { kind: "friendly_camp_in_environ" as const, expected: true },
+              then: [{ kind: "record_popular_surge" as const }],
+            },
+          ],
+        },
+      },
+      planetarySecrets: {
+        p_05: {
+          planetId: "p_05",
+          secretId: "sec_camp",
+          secretType: "special_site" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    const afterCampReveal = applyGalacticAction(campState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_05",
+      environId: "env_p_05",
+      discovererOperativeId: "op_ins_1",
+    }).state;
+    assert.deepEqual(afterCampReveal.environs["env_p_05"]?.friendlyCampRoles, ["insurgent"]);
+    assert.equal(afterCampReveal.galacticEvents.activeEventModifiers?.length ?? 0, 0);
+
+    const afterCampCheck = executePlanetarySecretEffects(
+      afterCampReveal,
+      campState.planetarySecretCatalog["sec_camp_check"]!,
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent" },
+    ).state;
+    assert.equal(afterCampCheck.planets["p_05"]?.popularSurgeEnvironId, "env_p_05");
+
+    // 2. group_any_min_stat checks full missionGroupOperativeIds even when actorOperativeId has low stat;
+    //    actor_min_stat still checks only the discovering actor.
+    const groupState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_low: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_low",
+          intelligence: 1,
+        },
+        op_ins_smart: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_smart",
+          intelligence: 5,
+        },
+      },
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_group_stat: {
+          id: "sec_group_stat",
+          name: "Cipher Vault",
+          secretType: "archive_intel" as const,
+          revealTiming: "insurgent_opposing_search_start" as const,
+          privateToDiscoverer: false,
+          removableByArchive: false,
+          oneShot: true,
+          rebellionResourceExempt: false,
+          effects: [
+            {
+              kind: "choose_one" as const,
+              chooser: "owner" as const,
+              onNoneFeasible: "skip" as const,
+              options: [
+                {
+                  id: "opt_group_high_intel",
+                  feasibleWhen: {
+                    kind: "group_any_min_stat" as const,
+                    stat: "intelligence" as const,
+                    min: 4,
+                    useEffective: true,
+                  },
+                  effects: [{ kind: "set_intel_objective" as const }],
+                },
+              ],
+            },
+            {
+              kind: "conditional" as const,
+              when: { kind: "actor_min_stat" as const, stat: "intelligence" as const, min: 4 },
+              then: [{ kind: "establish_camp" as const }],
+            },
+          ],
+        },
+      },
+      planetarySecrets: {
+        p_05: {
+          planetId: "p_05",
+          secretId: "sec_group_stat",
+          secretType: "archive_intel" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    const afterDirectGroup = executePlanetarySecretEffects(
+      groupState,
+      groupState.planetarySecretCatalog["sec_group_stat"]!,
+      {
+        planetId: "p_05",
+        environId: "env_p_05",
+        actorRole: "insurgent",
+        actorOperativeId: "op_ins_low",
+        missionGroupOperativeIds: ["op_ins_low", "op_ins_smart"],
+      },
+    ).state;
+    assert.equal(afterDirectGroup.intelObjectiveAchievedByRole?.insurgent, true);
+    assert.equal(afterDirectGroup.intelMissionVpByRole.insurgent, 1);
+    assert.equal(afterDirectGroup.environs["env_p_05"]?.friendlyCampRoles, undefined);
+
+    const afterActionGroup = applyGalacticAction(groupState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_05",
+      environId: "env_p_05",
+      discovererOperativeId: "op_ins_low",
+      missionGroupOperativeIds: ["op_ins_low", "op_ins_smart"],
+    }).state;
+    assert.equal(afterActionGroup.intelObjectiveAchievedByRole?.insurgent, true);
+    assert.equal(afterActionGroup.environs["env_p_05"]?.friendlyCampRoles, undefined);
+
+    // 3. Other state-changing effects mutate state directly instead of storing inert modifiers
+    const miscState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_reserve: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_reserve",
+          planetId: null,
+          environId: null,
+          lane: "reserve" as const,
+        },
+      },
+      units: {
+        u_heg_militia: {
+          id: "u_heg_militia",
+          templateId: "heg_militia",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const miscSecret = {
+      id: "sec_misc_state",
+      name: "Sector Network",
+      secretType: "special_site" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "shift_loyalty" as const,
+          delta: 1,
+          direction: "toward_insurgent" as const,
+          allowTriggerRebellion: false,
+          placeCoupMarker: true,
+        },
+        {
+          kind: "set_mission_phase_flag" as const,
+          scope: "environ" as const,
+          flag: "grant_extra_bonus_draw" as const,
+          value: 2,
+        },
+        { kind: "recruit_operative" as const, count: 1 },
+        {
+          kind: "subvert_enemy_units" as const,
+          chooser: "non_phasing" as const,
+          removeOptions: [{ unitCategory: "militia" as const, count: 1 }],
+          spawnUnitCategory: "insurgent_garrison" as const,
+          matchEnvironType: true as const,
+          onOverStack: "withhold" as const,
+        },
+        { kind: "capture_mission_group" as const, requireEnemyPresenceInEnviron: true },
+      ],
+    };
+    const afterMisc = executePlanetarySecretEffects(miscState, miscSecret, {
+      planetId: "p_05",
+      environId: "env_p_05",
+      actorRole: "insurgent",
+      missionGroupOperativeIds: ["op_ins_1"],
+    }).state;
+    assert.equal(afterMisc.galacticEvents.activeEventModifiers?.length ?? 0, 0);
+    assert.equal(afterMisc.environs["env_p_05"]?.hasCoupMarker, true);
+    assert.equal(afterMisc.environs["env_p_05"]?.missionPhaseFlags?.extraBonusDraws, 2);
+    assert.equal(afterMisc.operatives["op_ins_reserve"]?.lane, "mission_stack");
+    assert.equal(afterMisc.operatives["op_ins_reserve"]?.environId, "env_p_05");
+    assert.equal(afterMisc.units["u_heg_militia"]?.status, "eliminated");
+    const spawnedIns = Object.values(afterMisc.units).find(
+      (u) => u.role === "insurgent" && u.status === "on_map" && u.environId === "env_p_05",
+    );
+    assert.ok(spawnedIns !== undefined);
+    // capture_mission_group with requireEnemyPresenceInEnviron=true skips capture after enemy militia was eliminated
+    assert.equal(afterMisc.operatives["op_ins_1"]?.lane, "mission_stack");
+
+    // Capturing with enemy operative present succeeds
+    const captureReady = {
+      ...miscState,
+      operatives: {
+        ...miscState.operatives,
+        op_heg_1: { ...base.operatives["op_heg_1"]!, planetId: "p_05", environId: "env_p_05" },
+      },
+    };
+    const afterCapture = executePlanetarySecretEffects(
+      captureReady,
+      { ...miscSecret, effects: [{ kind: "capture_mission_group" as const, requireEnemyPresenceInEnviron: true }] },
+      { planetId: "p_05", environId: "env_p_05", actorRole: "insurgent", missionGroupOperativeIds: ["op_ins_1"] },
+    ).state;
+    assert.equal(afterCapture.operatives["op_ins_1"]?.lane, "prisoner");
+    assert.equal(afterCapture.operatives["op_ins_1"]?.guardedByOperativeId, "op_heg_1");
+
+    // missionPhaseFlags clear cleanly at end of Player Turn
+    const afterTurnEnd = finishInsurgentPlayerTurn(afterMisc).state;
+    assert.equal(afterTurnEnd.environs["env_p_05"]?.missionPhaseFlags, undefined);
+
+    // 4. applyDeclareAtrocity (devastate_environ) eliminates identical 2 units regardless of insertion order
+    const mkAtrocityState = (insertedFirst: boolean) => {
+      const s = createGalacticTestState({ turn: 3, stage: "pt2_hegemony", setupStage: "complete" });
+      const uA = {
+        id: "a_unit",
+        templateId: "ins_urban_cell",
+        role: "insurgent" as const,
+        provinceId: "prov_1",
+        planetId: "p_05",
+        environId: "env_p_05",
+        status: "on_map" as const,
+        revealed: true,
+      };
+      const uM = { ...uA, id: "m_unit" };
+      const uZ = { ...uA, id: "z_unit" };
+      const uElite = {
+        id: "u_elite",
+        templateId: "heg_dreadnought",
+        role: "hegemony" as const,
+        provinceId: "prov_1",
+        planetId: "p_05",
+        environId: "env_p_05",
+        status: "on_map" as const,
+        revealed: true,
+      };
+      return {
+        ...s,
+        atrocityOpportunity: {
+          active: true,
+          triggerRole: "hegemony" as const,
+          planetId: "p_05",
+          environId: "env_p_05",
+          usedThisOpportunity: false,
+        },
+        units: insertedFirst
+          ? { z_unit: uZ, m_unit: uM, a_unit: uA, u_elite: uElite }
+          : { a_unit: uA, m_unit: uM, z_unit: uZ, u_elite: uElite },
+      };
+    };
+    const rawAtrocity = applyGalacticAction(mkAtrocityState(true), {
+      kind: "galactic.declareAtrocity",
+      actorRole: "hegemony",
+      unitId: "u_elite",
+      atrocityKind: "devastate_environ",
+      planetId: "p_05",
+      environId: "env_p_05",
+    }).state;
+    const roundTrippedAtrocity = applyGalacticAction(
+      JSON.parse(canonicalStringify(mkAtrocityState(true))),
+      {
+        kind: "galactic.declareAtrocity",
+        actorRole: "hegemony",
+        unitId: "u_elite",
+        atrocityKind: "devastate_environ",
+        planetId: "p_05",
+        environId: "env_p_05",
+      },
+    ).state;
+    assert.equal(rawAtrocity.units["a_unit"]?.status, "eliminated");
+    assert.equal(rawAtrocity.units["m_unit"]?.status, "eliminated");
+    assert.equal(rawAtrocity.units["z_unit"]?.status, "on_map");
+    assert.equal(roundTrippedAtrocity.units["a_unit"]?.status, "eliminated");
+    assert.equal(roundTrippedAtrocity.units["m_unit"]?.status, "eliminated");
+    assert.equal(roundTrippedAtrocity.units["z_unit"]?.status, "on_map");
   });
 });

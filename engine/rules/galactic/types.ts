@@ -8,6 +8,7 @@ import type {
   GalacticEventDef,
   PlanetarySecretDef,
   StrategicAssignmentDef,
+  UnitTemplateDef,
   VictoryConditionAstDef,
 } from "../../core/campaign.js";
 import type { HqMode, RulesetConfig } from "../../core/config.js";
@@ -134,7 +135,15 @@ export interface GalacticPlanetState {
   readonly isStarFaringHomeworld: boolean;
   readonly secretEligible: boolean;
   readonly suppressedUntilTurn: number | null;
+  readonly popularSurgeEnvironId?: EnvironId | null;
   readonly environIds: readonly EnvironId[];
+}
+
+export interface GalacticMissionPhaseFlags {
+  readonly blockEnemySearch: boolean;
+  readonly blockCreatures: boolean;
+  readonly blockBonusDraws: boolean;
+  readonly extraBonusDraws: number;
 }
 
 export interface GalacticEnvironState {
@@ -148,6 +157,7 @@ export interface GalacticEnvironState {
   readonly coupRating?: number;
   readonly hasCoupMarker?: boolean;
   readonly friendlyCampRoles?: readonly Role[];
+  readonly missionPhaseFlags?: GalacticMissionPhaseFlags;
 }
 
 export type UnitRecruitmentCategory = "urban" | "wild" | "space" | "any";
@@ -161,6 +171,7 @@ export type UnitRecruitmentSource =
 export interface GalacticUnitTemplate {
   readonly id: UnitTemplateId;
   readonly role: Role;
+  readonly category?: UnitTemplateDef["category"];
   readonly resourceCost: number;
   readonly upkeepCost: number;
   readonly unpaidUpkeepBehavior: "replace_or_remove" | "remove";
@@ -381,6 +392,7 @@ export interface GalacticState {
   readonly questCatalog?: Readonly<Record<EntityId, GalacticQuestDef>>;
   readonly questProgress: GalacticQuestProgressState;
   readonly intelMissionVpByRole: Readonly<Record<Role, number>>;
+  readonly intelObjectiveAchievedByRole?: Readonly<Record<Role, boolean>>;
   readonly pendingArchiveTrapPlanetId: PlanetId | null;
   readonly pendingIntelRewardRole: Role | null;
   readonly pendingResourceTheft: PendingResourceTheftState | null;
@@ -485,6 +497,7 @@ export interface RevealSecretAction {
   readonly planetId: PlanetId;
   readonly environId?: EnvironId;
   readonly discovererOperativeId?: OperativeId;
+  readonly missionGroupOperativeIds?: readonly OperativeId[];
   readonly viaOrbitalIntel?: boolean;
   readonly discoverySource?: "opposing_search" | "archive";
 }
