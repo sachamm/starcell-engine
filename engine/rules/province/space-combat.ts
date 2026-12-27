@@ -63,8 +63,17 @@ export function commitOrbitalInterception(params: {
     };
   }
 
+  const seen = new Set<UnitId>();
   const committed: SpaceUnitState[] = [];
   for (const uid of params.stackUnitIds) {
+    if (seen.has(uid)) {
+      return {
+        ok: false,
+        code: "DUPLICATE_UNIT_ID",
+        message: `Duplicate unit ${uid} in interception commitment.`,
+      };
+    }
+    seen.add(uid);
     const unit = params.allUnits[uid];
     if (unit === undefined) {
       return { ok: false, code: "UNKNOWN_UNIT", message: `Unknown unit ${uid}.` };

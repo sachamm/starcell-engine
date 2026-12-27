@@ -315,6 +315,20 @@ describe("Province Hyperjump, Drift, Interception, Space Combat, Carriers & ERR-
     });
     assert.equal(noReinforce.ok, false);
 
+    // Duplicate unit IDs in interception commitment are rejected so strength cannot be double-counted
+    const dupIntercept = commitOrbitalInterception({
+      kind: "entry_exit",
+      allowStationaryOrbitalInterception: true,
+      planetId: "planet_a",
+      stackUnitIds: ["h1", "h1"],
+      allUnits,
+      newInterceptionGroupId: "grp_dup",
+    });
+    assert.equal(dupIntercept.ok, false);
+    if (!dupIntercept.ok) {
+      assert.equal(dupIntercept.code, "DUPLICATE_UNIT_ID");
+    }
+
     // Whole-stack entry/exit interception succeeds and consumes interceptors for turn
     const committed = commitOrbitalInterception({
       kind: "entry_exit",
