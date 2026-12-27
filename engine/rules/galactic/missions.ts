@@ -42,6 +42,17 @@ import type {
 // 1. Question Prisoner (`galactic.questionPrisoner`)
 // ============================================================================
 
+function isHegemonyPlayerTurn(state: GalacticState): boolean {
+  return (
+    state.activeRole === "hegemony" &&
+    (state.stage === "pt2_hegemony" || state.stage === "pt4_hegemony")
+  );
+}
+
+function isGalacticMissionWindow(state: GalacticState): boolean {
+  return state.subPhase === "missions" || state.subPhase === "mission";
+}
+
 /**
  * Checks whether an operative (guard or prisoner) is excluded from other missions
  * due to active prisoner questioning.
@@ -148,6 +159,11 @@ export function resolveQuestionPrisonerMissionCompletion(
   state: GalacticState,
   params: { readonly interrogatorId: OperativeId; readonly prisonerId: OperativeId },
 ): GalacticStepResult {
+  if (!isHegemonyPlayerTurn(state) || !isGalacticMissionWindow(state)) {
+    throw new Error(
+      "Question Prisoner mission completion is only permitted during Hegemony's mission phase (PT2 or PT4).",
+    );
+  }
   const interrogator = Object.hasOwn(state.operatives, params.interrogatorId)
     ? state.operatives[params.interrogatorId]
     : undefined;
@@ -200,6 +216,30 @@ export function validateQuestionPrisoner(
   state: GalacticState,
   action: QuestionPrisonerAction,
 ): GalacticValidationResult {
+  if (action.mode === "start" && (!isHegemonyPlayerTurn(state) || !isGalacticMissionWindow(state))) {
+    return {
+      valid: false,
+      reason:
+        "Starting Question Prisoner is only permitted during Hegemony's mission phase (PT2 or PT4).",
+    };
+  }
+  if (
+    action.mode === "resolve" &&
+    (!isHegemonyPlayerTurn(state) || !isGalacticMissionWindow(state))
+  ) {
+    return {
+      valid: false,
+      reason:
+        "Resolving Question Prisoner is only permitted during Hegemony's mission phase (PT2 or PT4).",
+    };
+  }
+  if (action.mode === "suspend_and_heal_choice" && !isHegemonyPlayerTurn(state)) {
+    return {
+      valid: false,
+      reason:
+        "Suspending Question Prisoner is only permitted during a Hegemony Player Turn (PT2 or PT4).",
+    };
+  }
   const interrogator = Object.hasOwn(state.operatives, action.interrogatorId)
     ? state.operatives[action.interrogatorId]
     : undefined;

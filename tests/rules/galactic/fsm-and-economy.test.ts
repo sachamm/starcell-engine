@@ -11,6 +11,7 @@ import {
   executePlanetarySecretEffects,
   finishInsurgentPlayerTurn,
   finishResourceAdministrationStage,
+  type GalacticState,
   isOperativeExcludedByQuestioning,
   resolveGalacticEventStage,
   runHegemonyCheckpoint,
@@ -841,7 +842,11 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
   });
 
   it("clears interrogator questioning references when free_prisoners releases an actively questioned prisoner", () => {
-    let state = createGalacticTestState({ stage: "pt2_hegemony", setupStage: "complete", turn: 1 });
+    let state: GalacticState = {
+      ...createGalacticTestState({ stage: "pt2_hegemony", setupStage: "complete", turn: 1 }),
+      activeRole: "hegemony",
+      subPhase: "missions",
+    };
     state = applyGalacticAction(state, {
       kind: "galactic.questionPrisoner",
       interrogatorId: "op_heg_1",

@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { canonicalStringify } from "../../../engine/core/canonical.js";
 import {
+  advanceGalacticSubPhase,
   applyGalacticAction,
   authorizeOrbitalStrikeAttempt,
   computeGalacticTerritorialVp,
   evaluateGalacticVictory,
+  finishInsurgentPlayerTurn,
   GALACTIC_DECISION_KINDS,
   GALACTIC_DECISION_REGISTRY,
+  type GalacticState,
   isOperativeExcludedByQuestioning,
   isPrisonerHealingBlocked,
   resolveGalacticIntelligenceCompletion,
@@ -50,6 +53,8 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     });
     state = {
       ...state,
+      activeRole: "hegemony",
+      subPhase: "missions",
       hq: { ...state.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05" },
       planetarySecrets: {
         p_18: {
@@ -1223,10 +1228,14 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
   });
 
   it("consumes prisoner healing opportunity on suspension so start/suspend loops cannot heal repeatedly within the same Player Turn", () => {
-    let state = createGalacticTestState({
-      stage: "pt2_hegemony",
-      setupStage: "complete",
-    });
+    let state: GalacticState = {
+      ...createGalacticTestState({
+        stage: "pt2_hegemony",
+        setupStage: "complete",
+      }),
+      activeRole: "hegemony",
+      subPhase: "missions",
+    };
 
     // Cycle 1: start -> suspend with allowPrisonerHealing: true reduces wounds 2 -> 1
     state = applyGalacticAction(state, {
@@ -1264,8 +1273,10 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(secondSuspend.beats[0]?.detail?.["healed"], false);
 
     // Advancing past the Player Turn resets healingConsumedThisTurn so healing works on the next turn
-    const nextTurnState = runHegemonyCheckpoint(secondSuspend.state).state;
-    assert.equal(nextTurnState.operatives["op_ins_prisoner"]?.healingConsumedThisTurn, false);
+    const pt3State = runHegemonyCheckpoint(secondSuspend.state).state;
+    assert.equal(pt3State.operatives["op_ins_prisoner"]?.healingConsumedThisTurn, false);
+    const pt4Hegemony = finishInsurgentPlayerTurn(pt3State).state;
+    const nextTurnState = advanceGalacticSubPhase(pt4Hegemony, "missions").state;
     const nextStart = applyGalacticAction(nextTurnState, {
       kind: "galactic.questionPrisoner",
       interrogatorId: "op_heg_1",
@@ -1777,15 +1788,20 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       }).valid,
       false,
     );
-    assert.equal(
-      validateGalacticAction(withPendingMissions, {
-        kind: "galactic.questionPrisoner",
-        interrogatorId: "op_heg_1",
-        prisonerId: "op_ins_prisoner",
-        mode: "start",
-      }).valid,
-      false,
-    );
+    const hegMilOpState = {
+      ...withPendingMissions,
+      stage: "pt2_hegemony" as const,
+      activeRole: "hegemony" as const,
+      subPhase: "missions",
+    };
+    const questionMilRes = validateGalacticAction(hegMilOpState, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "start",
+    });
+    assert.equal(questionMilRes.valid, false);
+    assert.match(questionMilRes.reason ?? "", /mission_stack/i);
 
     // Same operative in mission_stack succeeds
     const missionStackState = {
@@ -1877,5 +1893,131 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(res.state.operatives["op_ins_co_mission"]?.detected, true);
     assert.equal(res.state.operatives["op_ins_co_mil"]?.detected, false);
     assert.equal(res.state.operatives["op_ins_other_env"]?.detected, false);
+  });
+
+  it("gates galactic.questionPrisoner initiation, suspension, and resolution to the Hegemony mission window", () => {
+    const startAction = {
+      kind: "galactic.questionPrisoner" as const,
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "start" as const,
+    };
+
+    // Exact repro: Insurgent PT1 mission window rejects start and leaves prisoner undisturbed
+    const pt1Ins = {
+      ...createGalacticTestState({ stage: "pt1_insurgent", setupStage: "complete" }),
+      activeRole: "insurgent" as const,
+      subPhase: "missions",
+    };
+    assert.equal(validateGalacticAction(pt1Ins, startAction).valid, false);
+    assert.throws(() => applyGalacticAction(pt1Ins, startAction));
+    assert.equal(pt1Ins.operatives["op_ins_prisoner"]?.disturbedThisTurn, false);
+    assert.equal(isPrisonerHealingBlocked(pt1Ins, "op_ins_prisoner"), false);
+
+    // Other invalid windows: PT3 Insurgent, PT2 non-mission subPhases, and resource_administration
+    const invalidStates = [
+      {
+        ...createGalacticTestState({ stage: "pt3_insurgent", setupStage: "complete" }),
+        activeRole: "insurgent" as const,
+        subPhase: "missions",
+      },
+      {
+        ...createGalacticTestState({ stage: "pt2_hegemony", setupStage: "complete" }),
+        activeRole: "hegemony" as const,
+        subPhase: "start",
+      },
+      {
+        ...createGalacticTestState({ stage: "pt2_hegemony", setupStage: "complete" }),
+        activeRole: "hegemony" as const,
+        subPhase: "movement",
+      },
+      {
+        ...createGalacticTestState({ stage: "pt2_hegemony", setupStage: "complete" }),
+        activeRole: "hegemony" as const,
+        subPhase: "opposing_search",
+      },
+      {
+        ...createGalacticTestState({ stage: "resource_administration", setupStage: "complete" }),
+        activeRole: "hegemony" as const,
+        subPhase: "missions",
+      },
+    ];
+    for (const invalidState of invalidStates) {
+      assert.equal(validateGalacticAction(invalidState, startAction).valid, false);
+    }
+
+    // Valid windows: pt2_hegemony ("missions") and pt4_hegemony ("mission")
+    const pt4Mission = {
+      ...createGalacticTestState({ stage: "pt4_hegemony", setupStage: "complete" }),
+      activeRole: "hegemony" as const,
+      subPhase: "mission",
+    };
+    assert.equal(validateGalacticAction(pt4Mission, startAction).valid, true);
+
+    const pt2Mission = {
+      ...createGalacticTestState({ stage: "pt2_hegemony", setupStage: "complete" }),
+      activeRole: "hegemony" as const,
+      subPhase: "missions",
+    };
+    assert.equal(validateGalacticAction(pt2Mission, startAction).valid, true);
+    const started = applyGalacticAction(pt2Mission, startAction).state;
+    assert.equal(started.operatives["op_ins_prisoner"]?.disturbedThisTurn, true);
+
+    // Transition to PT3 (Insurgent turn): suspend and resolve (plus completion helper) rejected
+    const pt3AfterCheckpoint = runHegemonyCheckpoint(started).state;
+    assert.equal(pt3AfterCheckpoint.stage, "pt3_insurgent");
+    assert.equal(
+      validateGalacticAction(pt3AfterCheckpoint, {
+        kind: "galactic.questionPrisoner",
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+        mode: "suspend_and_heal_choice",
+        allowPrisonerHealing: true,
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      resolveQuestionPrisonerMissionCompletion(pt3AfterCheckpoint, {
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+      }),
+    );
+    assert.equal(
+      validateGalacticAction(pt3AfterCheckpoint, {
+        kind: "galactic.questionPrisoner",
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+        mode: "resolve",
+      }).valid,
+      false,
+    );
+
+    // Advance into PT4 Hegemony mission window: both suspension and completion+resolution succeed
+    const pt4Heg = advanceGalacticSubPhase(
+      finishInsurgentPlayerTurn(pt3AfterCheckpoint).state,
+      "missions",
+    ).state;
+    assert.equal(
+      validateGalacticAction(pt4Heg, {
+        kind: "galactic.questionPrisoner",
+        interrogatorId: "op_heg_1",
+        prisonerId: "op_ins_prisoner",
+        mode: "suspend_and_heal_choice",
+        allowPrisonerHealing: true,
+      }).valid,
+      true,
+    );
+    const completed = resolveQuestionPrisonerMissionCompletion(pt4Heg, {
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+    }).state;
+    const resolved = applyGalacticAction(completed, {
+      kind: "galactic.questionPrisoner",
+      interrogatorId: "op_heg_1",
+      prisonerId: "op_ins_prisoner",
+      mode: "resolve",
+    }).state;
+    assert.equal(resolved.hq.intelGainCount, 1);
+    assert.equal(resolved.pendingQuestioningResolution, null);
   });
 });
