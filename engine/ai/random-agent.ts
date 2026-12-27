@@ -131,7 +131,7 @@ export class RandomLegalAgent implements StarSystemAgent {
     legalActions: readonly ActionPayload[],
   ): ActionPayload {
     if (this.#freezeInputs) {
-      deepFreeze(observed);
+      deepFreeze(deepCloneJson(observed));
     }
     if (legalActions.length === 0) {
       throw new RangeError("RandomLegalAgent received empty legalActions.");
@@ -142,9 +142,9 @@ export class RandomLegalAgent implements StarSystemAgent {
 
   selectDecision(input: AgentDecisionInput): GameAction {
     if (this.#freezeInputs) {
-      deepFreeze(input.observed);
-      deepFreeze(input.prompt);
-      deepFreeze(input.catalog);
+      deepFreeze(deepCloneJson(input.observed));
+      deepFreeze(deepCloneJson(input.prompt));
+      deepFreeze(deepCloneJson(input.catalog));
     }
 
     const candidates = enumerateCandidateActions(input.legal);
@@ -192,6 +192,11 @@ export class RandomLegalAgent implements StarSystemAgent {
   restoreMemory(snapshot: AgentMemorySnapshot): void {
     if (snapshot.role !== this.role) {
       throw new RangeError(`Cannot restore memory for role "${snapshot.role}" into "${this.role}" agent.`);
+    }
+    if (snapshot.policyVersion !== this.policyVersion) {
+      throw new RangeError(
+        `Cannot restore memory with policyVersion "${snapshot.policyVersion}" into "${this.policyVersion}".`,
+      );
     }
     this.#rng = restoreAgentRng(snapshot.rng);
   }

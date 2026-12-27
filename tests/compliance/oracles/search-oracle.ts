@@ -64,11 +64,14 @@ export function hidingValueToRowKey(hidingValue: number): HidingValueRowKey {
 export function computeHidingValue(params: {
   readonly maxDeclaredIntelligence: number;
   readonly environSize: number;
-  readonly hidingOperativeCount: number; // ERR-12: excludes companions
+  readonly hidingOperativeCount: number;
+  /** ERR-12: companions never penalize Hiding Value (explicitly accepted and ignored). */
+  readonly companionCount?: number;
   readonly hasScannerVsMilitary?: boolean;
   readonly hasScrambler?: boolean; // ERR-15: +4 even vs multiple searching operatives
   readonly traitModifier?: number;
 }): number {
+  void params.companionCount;
   let value =
     params.maxDeclaredIntelligence + params.environSize - params.hidingOperativeCount;
   if (params.hasScannerVsMilitary) {

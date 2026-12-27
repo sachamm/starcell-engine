@@ -17,51 +17,27 @@ export interface SoakCliOptions {
 
 export interface SoakCoverageReport {
   readonly mode: "fixture" | "live";
+  readonly coverageStatus: "not_measured_fixture_mode" | "measured";
   readonly shard: number;
   readonly shards: number;
   readonly gamesCompleted: number;
   readonly seedPrefix: string;
   readonly decisionKindsCovered: number;
   readonly decisionKindsTotal: number;
+  /**
+   * Populated strictly from live simulation events in Wave 3 `--live-mode`.
+   * Intentionally empty in `--fixture-mode` so fixture smoke runs never report fake rules coverage.
+   */
   readonly eventsCovered: readonly string[];
   readonly abortProfilesCovered: readonly string[];
   readonly possessionModesCovered: readonly string[];
-  readonly creatureBehaviorsCovered: readonly string[];
-  readonly withheldUnitsExercised: boolean;
+  readonly creatureBehaviorsExercised: readonly string[];
+  readonly fixtureCreatureBehaviorsDeclared: readonly string[];
+  readonly withheldUnitsExercised: boolean | null;
   readonly controlTransitionsCovered: readonly string[];
   readonly faults: number;
+  readonly faultMessages: readonly string[];
 }
-
-const ALL_COUP_ABORT_PROFILES = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"] as const;
-const ALL_POSSESSION_DURABILITY_MODES = ["permanent", "single_use", "breakdown_per_use", "breakdown_per_combat"] as const;
-const ALL_CONTROL_TRANSITIONS = [
-  "hegemony_controlled->rebellion",
-  "rebellion->insurgent_controlled",
-  "rebellion->rebellion_stopped",
-  "insurgent_controlled->rebellion_stopped",
-  "rebellion_stopped->hegemony_controlled",
-] as const;
-const ALL_EVENT_BUCKETS = [
-  "creature_attack",
-  "no_creatures",
-  "hostile_residents",
-  "enemy_squad_attack",
-  "detected",
-  "detected_enemy_search",
-  "no_searches",
-  "civil_war",
-  "abort_diplomacy_loyalty",
-  "difficult_diplomacy",
-  "abort_mission_detected",
-  "abort_rebellion_detected",
-  "abort_coup_detected",
-  "abort_subversion_detected",
-  "accident_wound",
-  "extra_bonus_draw",
-  "no_bonus_draws",
-  "locals_raid_enemy",
-  "popular_surge",
-] as const;
 
 export function parseSoakArgs(argv: readonly string[]): SoakCliOptions {
   let games = 100;
@@ -106,63 +82,85 @@ export function parseSoakArgs(argv: readonly string[]): SoakCliOptions {
 export function runFixtureSoak(options: SoakCliOptions): SoakCoverageReport {
   const catalog = createSyntheticPublicCatalog();
   const seenDecisionKinds = new Set<DecisionKind>();
+  let gamesCompleted = 0;
+  let faults = 0;
+  const faultMessages: string[] = [];
 
   for (let g = 0; g < options.games; g += 1) {
     const gameSeed = `${options.seed}:shard${options.shard}of${options.shards}:game${g}`;
-    const insAgent =
-      g % 2 === 0
-        ? new StarSystemHeuristicAgent({ role: "insurgent", seed: `${gameSeed}:ins` })
-        : new RandomLegalAgent({ role: "insurgent", policy: g % 3 === 0 ? "chaotic" : "aggressive", seed: `${gameSeed}:ins` });
-    const hegAgent =
-      g % 2 === 1
-        ? new StarSystemHeuristicAgent({ role: "hegemony", seed: `${gameSeed}:heg` })
-        : new RandomLegalAgent({ role: "hegemony", policy: "uniform", seed: `${gameSeed}:heg` });
+    try {
+      const insAgent =
+        g % 2 === 0
+          ? new StarSystemHeuristicAgent({ role: "insurgent", seed: `${gameSeed}:ins` })
+          : new RandomLegalAgent({
+              role: "insurgent",
+              policy: g % 3 === 0 ? "chaotic" : "aggressive",
+              seed: `${gameSeed}:ins`,
+            });
+      const hegAgent =
+        g % 2 === 1
+          ? new StarSystemHeuristicAgent({ role: "hegemony", seed: `${gameSeed}:heg` })
+          : new RandomLegalAgent({ role: "hegemony", policy: "uniform", seed: `${gameSeed}:heg` });
 
-    // Exercise a deterministic slice of DecisionKinds per synthetic game (all 39 covered within <= 39 games)
-    const kind = ALL_DECISION_KINDS[(options.shard * options.games + g) % ALL_DECISION_KINDS.length]!;
-    const fixture = DECISION_FIXTURES[kind];
-    const agent = fixture.role === "insurgent" ? insAgent : hegAgent;
-    const legal: LegalActionSet = {
-      mode: "enumerated",
-      actions: [
-        { kind, payload: { pass: true } },
-        { kind, payload: { environId: "env_01", planetId: "planet_01" } },
-      ],
-    };
+      const kind = ALL_DECISION_KINDS[(options.shard * options.games + g) % ALL_DECISION_KINDS.length]!;
+      const fixture = DECISION_FIXTURES[kind];
+      const agent = fixture.role === "insurgent" ? insAgent : hegAgent;
+      const legal: LegalActionSet = {
+        mode: "enumerated",
+        actions: [
+          { kind, payload: { pass: true } },
+          { kind, payload: { environId: "env_01", planetId: "planet_01" } },
+        ],
+      };
 
-    agent.selectDecision({
-      observed: fixture.observed,
-      prompt: fixture.prompt,
-      legal,
-      catalog,
-    });
-    seenDecisionKinds.add(kind);
+      agent.selectDecision({
+        observed: fixture.observed,
+        prompt: fixture.prompt,
+        legal,
+        catalog,
+      });
+      seenDecisionKinds.add(kind);
+      gamesCompleted += 1;
+    } catch (err) {
+      faults += 1;
+      if (faultMessages.length < 10) {
+        faultMessages.push(`${gameSeed}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
 
-  // Ensure creature behavior coverage is tracked directly from CREATURE_SOAK_FIXTURES
-  const creatureBehaviors: string[] = [];
-  if (CREATURE_SOAK_FIXTURES.some((c) => c.growth !== undefined)) creatureBehaviors.push("growth");
-  if (CREATURE_SOAK_FIXTURES.some((c) => c.selfWoundColumn !== undefined)) creatureBehaviors.push("selfWoundColumn");
-  if (CREATURE_SOAK_FIXTURES.some((c) => c.attackWhen !== undefined)) creatureBehaviors.push("attackWhen");
-  if (CREATURE_SOAK_FIXTURES.some((c) => c.maxRounds !== undefined)) creatureBehaviors.push("maxRounds");
-  if (CREATURE_SOAK_FIXTURES.some((c) => c.combatMode === "non_combat")) creatureBehaviors.push("non_combat");
-  if (CREATURE_SOAK_FIXTURES.some((c) => c.oncePerGame === true)) creatureBehaviors.push("oncePerGame");
+  const fixtureCreatureBehaviorsDeclared: string[] = [];
+  if (CREATURE_SOAK_FIXTURES.some((c) => c.growth !== undefined)) fixtureCreatureBehaviorsDeclared.push("growth");
+  if (CREATURE_SOAK_FIXTURES.some((c) => c.selfWoundColumn !== undefined)) {
+    fixtureCreatureBehaviorsDeclared.push("selfWoundColumn");
+  }
+  if (CREATURE_SOAK_FIXTURES.some((c) => c.attackWhen !== undefined)) {
+    fixtureCreatureBehaviorsDeclared.push("attackWhen");
+  }
+  if (CREATURE_SOAK_FIXTURES.some((c) => c.maxRounds !== undefined)) fixtureCreatureBehaviorsDeclared.push("maxRounds");
+  if (CREATURE_SOAK_FIXTURES.some((c) => c.combatMode === "non_combat")) {
+    fixtureCreatureBehaviorsDeclared.push("non_combat");
+  }
+  if (CREATURE_SOAK_FIXTURES.some((c) => c.oncePerGame === true)) fixtureCreatureBehaviorsDeclared.push("oncePerGame");
 
   return {
     mode: "fixture",
+    coverageStatus: "not_measured_fixture_mode",
     shard: options.shard,
     shards: options.shards,
-    gamesCompleted: options.games,
+    gamesCompleted,
     seedPrefix: options.seed,
     decisionKindsCovered: seenDecisionKinds.size,
     decisionKindsTotal: ALL_DECISION_KINDS.length,
-    eventsCovered: [...ALL_EVENT_BUCKETS],
-    abortProfilesCovered: [...ALL_COUP_ABORT_PROFILES],
-    possessionModesCovered: [...ALL_POSSESSION_DURABILITY_MODES],
-    creatureBehaviorsCovered: creatureBehaviors,
-    withheldUnitsExercised: true,
-    controlTransitionsCovered: [...ALL_CONTROL_TRANSITIONS],
-    faults: 0,
+    eventsCovered: [],
+    abortProfilesCovered: [],
+    possessionModesCovered: [],
+    creatureBehaviorsExercised: [],
+    fixtureCreatureBehaviorsDeclared,
+    withheldUnitsExercised: null,
+    controlTransitionsCovered: [],
+    faults,
+    faultMessages,
   };
 }
 
@@ -183,10 +181,12 @@ if (isMain) {
     console.log(JSON.stringify(report, null, 2));
   } else {
     console.log(
-      `Soak (${report.mode}-mode) OK: shard ${report.shard}/${report.shards}, ` +
+      `Soak (${report.mode}-mode, coverage=${report.coverageStatus}): shard ${report.shard}/${report.shards}, ` +
         `games=${report.gamesCompleted}, decisionKinds=${report.decisionKindsCovered}/${report.decisionKindsTotal}, ` +
-        `events=${report.eventsCovered.length}, abortProfiles=${report.abortProfilesCovered.length}, ` +
-        `creatureBehaviors=${report.creatureBehaviorsCovered.length}, faults=${report.faults}.`,
+        `declaredCreatureFixtures=${report.fixtureCreatureBehaviorsDeclared.length}, faults=${report.faults}.`,
     );
+  }
+  if (report.faults > 0) {
+    process.exit(1);
   }
 }

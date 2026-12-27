@@ -48,7 +48,12 @@ function hashSeedString(seed: string): bigint {
 }
 
 export function createAgentRng(seed: string | number): AgentRngState {
-  const canonicalSeed = typeof seed === "number" ? String(seed >>> 0) : seed;
+  if (typeof seed === "number") {
+    if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) {
+      throw new RangeError("Numeric agent RNG seed must be an integer in [0, 0xffffffff].");
+    }
+  }
+  const canonicalSeed = typeof seed === "number" ? String(seed) : seed;
   let sm = hashSeedString(canonicalSeed);
   const out0 = splitMix64(sm);
   sm = out0.next;
@@ -147,11 +152,14 @@ export function nextAgentFloat(rng: AgentRngState): AgentRngDraw<number> {
 }
 
 export function nextAgentInt(rng: AgentRngState, maxExclusive: number): AgentRngDraw<number> {
-  if (!Number.isInteger(maxExclusive) || maxExclusive < 1) {
-    throw new RangeError("maxExclusive must be an integer >= 1.");
+  if (!Number.isInteger(maxExclusive) || maxExclusive < 1 || maxExclusive > 0x100000000) {
+    throw new RangeError("maxExclusive must be an integer in [1, 0x100000000].");
   }
   if (maxExclusive === 1) {
     return { value: 0, next: rng };
+  }
+  if (maxExclusive === 0x100000000) {
+    return nextAgentUint32(rng);
   }
   const limit = Math.floor(0x100000000 / maxExclusive) * maxExclusive;
   let current = rng;

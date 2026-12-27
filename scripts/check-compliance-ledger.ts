@@ -4,11 +4,13 @@ import { fileURLToPath } from "node:url";
 
 export type LedgerStatus = "verified" | "ruling" | "source_missing";
 export type LedgerSourceClass = "official" | "none";
+export type LedgerCoverageLevel = "oracle" | "engine" | "scaffold";
 
 export interface ComplianceLedgerEntry {
   readonly id: string;
   readonly status: LedgerStatus;
   readonly sourceClass: LedgerSourceClass;
+  readonly coverage?: LedgerCoverageLevel;
   readonly tests: readonly string[];
   readonly approvedBy: string | null;
   readonly approvalRef: string | null;
@@ -21,26 +23,56 @@ export interface ComplianceLedgerFile {
   readonly entries: readonly ComplianceLedgerEntry[];
 }
 
+export interface LedgerVerificationOptions {
+  readonly ledgerDirRel?: string;
+  /**
+   * When true (Wave 3 full-integration gate), fail on any entry still at `coverage: "scaffold"`.
+   */
+  readonly strictEngineCoverage?: boolean;
+}
+
 export interface LedgerVerificationResult {
   readonly filesChecked: number;
   readonly entriesChecked: number;
+  readonly coverageCounts: Readonly<Record<LedgerCoverageLevel, number>>;
   readonly errors: readonly string[];
 }
 
 const VALID_STATUSES = new Set<string>(["verified", "ruling", "source_missing"]);
 const VALID_SOURCE_CLASSES = new Set<string>(["official", "none"]);
+const VALID_COVERAGE_LEVELS = new Set<string>(["oracle", "engine", "scaffold"]);
+
+function isSafeRepoRelativePath(rootDir: string, relPath: string): boolean {
+  if (relPath.includes("\\") || relPath.includes("..") || path.isAbsolute(relPath)) {
+    return false;
+  }
+  const absRoot = path.resolve(rootDir);
+  const absTarget = path.resolve(absRoot, relPath);
+  const relativeBack = path.relative(absRoot, absTarget);
+  return !relativeBack.startsWith("..") && !path.isAbsolute(relativeBack);
+}
 
 export function checkComplianceLedgers(
   rootDir: string,
-  ledgerDirRel = "tests/compliance/ledger",
+  options: string | LedgerVerificationOptions = {},
 ): LedgerVerificationResult {
+  const opts: LedgerVerificationOptions =
+    typeof options === "string" ? { ledgerDirRel: options } : options;
+  const ledgerDirRel = opts.ledgerDirRel ?? "tests/compliance/ledger";
+  const strictEngineCoverage = opts.strictEngineCoverage ?? false;
   const ledgerDir = path.resolve(rootDir, ledgerDirRel);
   const errors: string[] = [];
+  const coverageCounts: Record<LedgerCoverageLevel, number> = {
+    oracle: 0,
+    engine: 0,
+    scaffold: 0,
+  };
 
   if (!existsSync(ledgerDir) || !statSync(ledgerDir).isDirectory()) {
     return {
       filesChecked: 0,
       entriesChecked: 0,
+      coverageCounts,
       errors: [`Compliance ledger directory not found: ${ledgerDirRel}`],
     };
   }
@@ -53,6 +85,7 @@ export function checkComplianceLedgers(
     return {
       filesChecked: 0,
       entriesChecked: 0,
+      coverageCounts,
       errors: [`No compliance ledger JSON files found in ${ledgerDirRel}`],
     };
   }
@@ -124,6 +157,21 @@ export function checkComplianceLedgers(
         errors.push(`${entryLabel}: status "verified" requires sourceClass "official" (got "${String(sourceClass)}")`);
       }
 
+      const coverage = entry["coverage"];
+      if (coverage !== undefined) {
+        if (typeof coverage !== "string" || !VALID_COVERAGE_LEVELS.has(coverage)) {
+          errors.push(`${entryLabel}: invalid coverage "${String(coverage)}" (expected oracle | engine | scaffold)`);
+        } else {
+          coverageCounts[coverage as LedgerCoverageLevel] += 1;
+          if (strictEngineCoverage && coverage === "scaffold") {
+            errors.push(`${entryLabel}: coverage "scaffold" is not allowed under --strict-engine`);
+          }
+        }
+      } else {
+        // Legacy ledgers omitting `coverage` count as engine once WS-3A/3B author live tests
+        coverageCounts.engine += 1;
+      }
+
       const approvedBy = entry["approvedBy"];
       const approvalRef = entry["approvalRef"];
       if (!("approvedBy" in entry) || !("approvalRef" in entry)) {
@@ -147,7 +195,7 @@ export function checkComplianceLedgers(
             errors.push(`${entryLabel}: test path must be a non-empty string`);
             continue;
           }
-          if (testRel.includes("\\") || testRel.includes("..")) {
+          if (!isSafeRepoRelativePath(rootDir, testRel)) {
             errors.push(`${entryLabel}: test path "${testRel}" must be a clean forward-slash repo-relative path`);
             continue;
           }
@@ -163,6 +211,7 @@ export function checkComplianceLedgers(
   return {
     filesChecked: jsonFiles.length,
     entriesChecked,
+    coverageCounts,
     errors,
   };
 }
@@ -172,7 +221,8 @@ const isMain =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
-  const result = checkComplianceLedgers(process.cwd());
+  const strictEngineCoverage = process.argv.includes("--strict-engine");
+  const result = checkComplianceLedgers(process.cwd(), { strictEngineCoverage });
   if (result.errors.length > 0) {
     console.error("Compliance ledger check FAILED:");
     for (const err of result.errors) {
@@ -181,6 +231,8 @@ if (isMain) {
     process.exit(1);
   }
   console.log(
-    `Compliance ledger check OK (${result.filesChecked} ledger file(s), ${result.entriesChecked} entries verified).`,
+    `Compliance ledger check OK (${result.filesChecked} ledger file(s), ${result.entriesChecked} entries; ` +
+      `coverage: engine=${result.coverageCounts.engine}, oracle=${result.coverageCounts.oracle}, ` +
+      `scaffold=${result.coverageCounts.scaffold}).`,
   );
 }

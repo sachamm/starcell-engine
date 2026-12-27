@@ -59,26 +59,38 @@ export interface StarSystemAgent extends PlayerAgent {
   restoreMemory(snapshot: AgentMemorySnapshot): void;
 }
 
+export interface CandidateEnumerationResult {
+  readonly actions: readonly GameAction[];
+  readonly truncated: boolean;
+}
+
 /**
  * Deterministically enumerates candidate GameActions from either an enumerated or
- * composed LegalActionSet (bounded DFS over ActionBuilder.describe/build).
+ * composed LegalActionSet with explicit candidate and visited-draft bounds to prevent
+ * unbounded exploration on pathological ActionBuilders.
  */
-export function enumerateCandidateActions(
+export function enumerateCandidateActionsWithMeta(
   legal: LegalActionSet,
   maxComposedCandidates = 64,
-): readonly GameAction[] {
+  maxVisitedDrafts = 512,
+): CandidateEnumerationResult {
   if (legal.mode === "enumerated") {
-    return legal.actions
-      .map((a) => deepCloneJson(a))
-      .sort((a, b) => compareOrdinal(canonicalStringify(a), canonicalStringify(b)));
+    return {
+      actions: legal.actions
+        .map((a) => deepCloneJson(a))
+        .sort((a, b) => compareOrdinal(canonicalStringify(a), canonicalStringify(b))),
+      truncated: false,
+    };
   }
 
   const collected: GameAction[] = [];
   const seen = new Set<string>();
   const builder: ActionBuilder = legal.builder;
+  let truncated = false;
 
   function pushIfValid(draft: Readonly<Record<string, unknown>>): void {
     if (collected.length >= maxComposedCandidates) {
+      truncated = true;
       return;
     }
     const built = builder.build(draft);
@@ -109,6 +121,7 @@ export function enumerateCandidateActions(
 
     for (const entry of enabledEntries) {
       if (collected.length >= maxComposedCandidates) {
+        truncated = true;
         break;
       }
       const nextDraft: Record<string, unknown> = {
@@ -118,11 +131,33 @@ export function enumerateCandidateActions(
       };
       const draftKey = canonicalStringify(nextDraft);
       if (!visitedDrafts.has(draftKey)) {
+        if (visitedDrafts.size >= maxVisitedDrafts) {
+          truncated = true;
+          break;
+        }
         visitedDrafts.add(draftKey);
         queue.push(nextDraft);
       }
     }
   }
 
-  return collected.sort((a, b) => compareOrdinal(canonicalStringify(a), canonicalStringify(b)));
+  if (queue.length > 0) {
+    truncated = true;
+  }
+
+  return {
+    actions: collected.sort((a, b) => compareOrdinal(canonicalStringify(a), canonicalStringify(b))),
+    truncated,
+  };
+}
+
+/**
+ * Convenience wrapper returning sorted candidate GameActions.
+ */
+export function enumerateCandidateActions(
+  legal: LegalActionSet,
+  maxComposedCandidates = 64,
+  maxVisitedDrafts = 512,
+): readonly GameAction[] {
+  return enumerateCandidateActionsWithMeta(legal, maxComposedCandidates, maxVisitedDrafts).actions;
 }

@@ -96,10 +96,16 @@ test("RUL-08: Interphase control transition executes before Instant Victory chec
 });
 
 test("RUL-09: Simultaneous Instant Victory resolves to active turn owner or Interphase VP comparison [Wave3:live-engine]", () => {
-  const interphaseWinner = (insurgentVp: number, vpThreshold: number) =>
-    insurgentVp >= vpThreshold ? "insurgent" : "hegemony";
-  assert.equal(interphaseWinner(12, 12), "insurgent");
-  assert.equal(interphaseWinner(11, 12), "hegemony");
+  const resolveSimultaneous = (
+    phase: "player_turn" | "interphase",
+    activeTurnRole: "insurgent" | "hegemony",
+    insurgentVp: number,
+    vpThreshold: number,
+  ) => (phase === "player_turn" ? activeTurnRole : insurgentVp >= vpThreshold ? "insurgent" : "hegemony");
+  assert.equal(resolveSimultaneous("player_turn", "insurgent", 0, 12), "insurgent");
+  assert.equal(resolveSimultaneous("player_turn", "hegemony", 20, 12), "hegemony");
+  assert.equal(resolveSimultaneous("interphase", "hegemony", 12, 12), "insurgent");
+  assert.equal(resolveSimultaneous("interphase", "insurgent", 11, 12), "hegemony");
 });
 
 test("RUL-10: Voluntary defense base reduction occurs during ops.begin_movement [Wave3:live-engine]", () => {

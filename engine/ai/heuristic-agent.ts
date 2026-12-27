@@ -187,7 +187,7 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
     legalActions: readonly ActionPayload[],
   ): ActionPayload {
     if (this.#freezeInputs) {
-      deepFreeze(observed);
+      deepFreeze(deepCloneJson(observed));
     }
     if (legalActions.length === 0) {
       throw new RangeError("StarSystemHeuristicAgent received empty legalActions.");
@@ -209,17 +209,15 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
   }
 
   selectDecision(input: AgentDecisionInput): GameAction {
-    if (this.#freezeInputs) {
-      deepFreeze(input.observed);
-      deepFreeze(input.prompt);
-      deepFreeze(input.catalog);
-    }
+    const observed = this.#freezeInputs ? deepFreeze(deepCloneJson(input.observed)) : input.observed;
+    const prompt = this.#freezeInputs ? deepFreeze(deepCloneJson(input.prompt)) : input.prompt;
+    const catalog = this.#freezeInputs ? deepFreeze(deepCloneJson(input.catalog)) : input.catalog;
 
-    this.#belief.update(input.observed, input.catalog);
+    this.#belief.update(observed, catalog);
 
     const candidates = enumerateCandidateActions(input.legal);
     if (candidates.length === 0) {
-      throw new RangeError(`StarSystemHeuristicAgent received zero legal candidates for prompt "${input.prompt.kind}".`);
+      throw new RangeError(`StarSystemHeuristicAgent received zero legal candidates for prompt "${prompt.kind}".`);
     }
     if (candidates.length === 1) {
       return deepCloneJson(candidates[0]!);
@@ -231,9 +229,9 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
     for (const candidate of candidates) {
       let score = this.#scoreCandidate(
         candidate,
-        input.observed,
-        input.prompt,
-        input.catalog,
+        observed,
+        prompt,
+        catalog,
         input.queries,
       );
       if (this.#tieBreakNoise > 0) {
@@ -552,9 +550,16 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
     if (snapshot.role !== this.role) {
       throw new RangeError(`Cannot restore memory for role "${snapshot.role}" into "${this.role}" agent.`);
     }
+    if (snapshot.policyVersion !== this.policyVersion) {
+      throw new RangeError(
+        `Cannot restore memory with policyVersion "${snapshot.policyVersion}" into "${this.policyVersion}".`,
+      );
+    }
     this.#rng = restoreAgentRng(snapshot.rng);
     if (snapshot.belief !== undefined) {
       this.#belief.restore(snapshot.belief);
+    } else {
+      this.#belief.clear();
     }
   }
 }

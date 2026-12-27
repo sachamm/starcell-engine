@@ -85,8 +85,16 @@ export class ConcealedStackBeliefTracker {
     const activeEnvirons = new Set<EnvironId>();
 
     // Optional public lastKnown hints (disclosed facts from prior reveals in the same Environ)
-    const lastKnownStrengthByEnviron = new Map<EnvironId, number>();
+    // Filter by opponent role when present and deterministically select latest (observedSeq, observedTurn)
+    const lastKnownStrengthByEnviron = new Map<
+      EnvironId,
+      { readonly strength: number; readonly seq: number; readonly turn: number }
+    >();
     for (const snap of observed.lastKnown ?? []) {
+      const factRole = snap.disclosedFacts["role"];
+      if (factRole !== undefined && factRole !== opponentRole) {
+        continue;
+      }
       const strength = snap.disclosedFacts["revealedStrength"];
       if (
         snap.observedEnviron !== null &&
@@ -94,7 +102,18 @@ export class ConcealedStackBeliefTracker {
         Number.isFinite(strength) &&
         strength >= 0
       ) {
-        lastKnownStrengthByEnviron.set(snap.observedEnviron, strength);
+        const prev = lastKnownStrengthByEnviron.get(snap.observedEnviron);
+        const isNewer =
+          prev === undefined ||
+          snap.observedSeq > prev.seq ||
+          (snap.observedSeq === prev.seq && snap.observedTurn > prev.turn);
+        if (isNewer) {
+          lastKnownStrengthByEnviron.set(snap.observedEnviron, {
+            strength,
+            seq: snap.observedSeq,
+            turn: snap.observedTurn,
+          });
+        }
       }
     }
 
@@ -116,10 +135,10 @@ export class ConcealedStackBeliefTracker {
         const priorExpected = concealedCount * prior.meanUnitStrength;
 
         // Blend public prior with lastKnown disclosed strength if still bounded by [min, max]
-        const hint = lastKnownStrengthByEnviron.get(environ.id);
+        const hintEntry = lastKnownStrengthByEnviron.get(environ.id);
         let expectedStrength = priorExpected;
-        if (hint !== undefined && hint >= minStrength && hint <= maxStrength) {
-          expectedStrength = priorExpected * 0.5 + hint * 0.5;
+        if (hintEntry !== undefined && hintEntry.strength >= minStrength && hintEntry.strength <= maxStrength) {
+          expectedStrength = priorExpected * 0.5 + hintEntry.strength * 0.5;
         }
 
         this.#estimates.set(environ.id, {
@@ -153,6 +172,10 @@ export class ConcealedStackBeliefTracker {
       observerRole: this.#observerRole,
       estimates: this.getAllEstimates(),
     };
+  }
+
+  clear(): void {
+    this.#estimates.clear();
   }
 
   restore(snapshot: ConcealedStackBeliefSnapshot): void {

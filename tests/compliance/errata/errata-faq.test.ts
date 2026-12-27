@@ -117,14 +117,16 @@ test("ERR-12: Companions do not count toward hiding operative count in Hiding Va
     maxDeclaredIntelligence: 3,
     environSize: 3,
     hidingOperativeCount: 1,
+    companionCount: 0,
   });
-  const withCompanion = computeHidingValue({
+  const withCompanions = computeHidingValue({
     maxDeclaredIntelligence: 3,
     environSize: 3,
-    hidingOperativeCount: 1, // companion excluded
+    hidingOperativeCount: 1,
+    companionCount: 2,
   });
-  assert.equal(withCompanion, withoutCompanion);
-  assert.equal(withCompanion, 5);
+  assert.equal(withCompanions, withoutCompanion);
+  assert.equal(withCompanions, 5);
 });
 
 test("ERR-13: Only current transport owner with Navigation >= 1 may pilot (even uncapped prototype)", () => {

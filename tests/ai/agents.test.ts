@@ -3,7 +3,10 @@ import test from "node:test";
 import {
   ConcealedStackBeliefTracker,
   createAgentRng,
+  deepFreeze,
   enumerateCandidateActions,
+  enumerateCandidateActionsWithMeta,
+  isDeepFrozen,
   nextAgentInt,
   RandomLegalAgent,
   restoreAgentRng,
@@ -40,6 +43,11 @@ test("AgentRngState is deterministic, self-contained, and round-trips snapshots 
   const snap = snapshotAgentRng(rngA);
   const restored = restoreAgentRng(snap);
   assert.equal(nextAgentInt(rngA, 100).value, nextAgentInt(restored, 100).value);
+
+  // Guard against non-uint32 numeric seeds and maxExclusive > 2^32
+  assert.throws(() => createAgentRng(1.5), RangeError);
+  assert.throws(() => createAgentRng(0x100000000), RangeError);
+  assert.throws(() => nextAgentInt(rngA, 0x100000001), RangeError);
 });
 
 test("enumerateCandidateActions deterministically enumerates composed ActionBuilder trees", () => {
@@ -80,6 +88,29 @@ test("enumerateCandidateActions deterministically enumerates composed ActionBuil
     candidates.map((c) => c.payload["missionCode"]),
     ["D", "R"],
   );
+
+  // Pathological builder that never commits must terminate via maxVisitedDrafts and signal truncation
+  let stepCounter = 0;
+  const runawayBuilder: ActionBuilder = {
+    kind: "ops.move",
+    describe() {
+      stepCounter += 1;
+      return {
+        step: `s_${stepCounter}`,
+        canCommit: false,
+        options: [
+          { id: `opt_a_${stepCounter}`, label: "A", enabled: true },
+          { id: `opt_b_${stepCounter}`, label: "B", enabled: true },
+        ],
+      };
+    },
+    build() {
+      return null;
+    },
+  };
+  const bounded = enumerateCandidateActionsWithMeta({ mode: "composed", builder: runawayBuilder }, 8, 25);
+  assert.equal(bounded.actions.length, 0);
+  assert.equal(bounded.truncated, true);
 });
 
 test("RandomLegalAgent supports uniform, aggressive, and chaotic policies with deep-freeze immutability", () => {
@@ -97,17 +128,20 @@ test("RandomLegalAgent supports uniform, aggressive, and chaotic policies with d
     const a1 = new RandomLegalAgent({ role: "insurgent", policy, seed: "policy-seed-1" });
     const a2 = new RandomLegalAgent({ role: "insurgent", policy, seed: "policy-seed-1" });
 
-    const obs1 = structuredClone(fixture.observed);
+    const obs1 = deepFreeze(structuredClone(fixture.observed));
     const obs2 = structuredClone(fixture.observed);
-    const cat1 = structuredClone(catalog);
+    const cat1 = deepFreeze(structuredClone(catalog));
     const cat2 = structuredClone(catalog);
 
     const pick1 = a1.selectDecision({ observed: obs1, prompt: fixture.prompt, legal, catalog: cat1 });
     const pick2 = a2.selectDecision({ observed: obs2, prompt: fixture.prompt, legal, catalog: cat2 });
 
     assert.deepEqual(pick1, pick2);
-    assertDeepFrozenTree(obs1, "RandomLegalAgent observed input");
-    assertDeepFrozenTree(cat1, "RandomLegalAgent catalog input");
+    assertDeepFrozenTree(obs1, "RandomLegalAgent pre-frozen observed input");
+    assertDeepFrozenTree(cat1, "RandomLegalAgent pre-frozen catalog input");
+    // Caller-owned unfrozen inputs are NOT frozen in place as a side effect
+    assert.equal(isDeepFrozen(obs2), false);
+    assert.equal(isDeepFrozen(cat2), false);
   }
 
   // Verify injected sampler override works deterministically
@@ -138,8 +172,8 @@ test("StarSystemHeuristicAgent applies role-specific profiles, updates public be
   };
 
   const insAgent = new StarSystemHeuristicAgent({ role: "insurgent", seed: "h-ins-1" });
-  const obs = structuredClone(fixture.observed);
-  const cat = structuredClone(catalog);
+  const obs = deepFreeze(structuredClone(fixture.observed));
+  const cat = deepFreeze(structuredClone(catalog));
   const action = insAgent.selectDecision({
     observed: obs,
     prompt: fixture.prompt,
@@ -147,8 +181,8 @@ test("StarSystemHeuristicAgent applies role-specific profiles, updates public be
     catalog: cat,
   });
   assert.equal(action.payload["missionCode"], "R");
-  assertDeepFrozenTree(obs, "HeuristicAgent observed input");
-  assertDeepFrozenTree(cat, "HeuristicAgent catalog input");
+  assertDeepFrozenTree(obs, "HeuristicAgent pre-frozen observed input");
+  assertDeepFrozenTree(cat, "HeuristicAgent pre-frozen catalog input");
 
   // Public belief tracker estimates concealed Hegemony stack in env_01 without peeking at hidden state
   const est = insAgent.getBeliefTracker().estimateStackStrength("env_01");
@@ -156,7 +190,7 @@ test("StarSystemHeuristicAgent applies role-specific profiles, updates public be
   assert.equal(est?.count, 1);
   assert.ok((est?.expectedStrength ?? 0) >= 1);
 
-  // Snapshot/restore preserves belief state
+  // Snapshot/restore preserves belief state and rejects policyVersion mismatch
   const snap = insAgent.snapshotMemory();
   const cloned = new StarSystemHeuristicAgent({ role: "insurgent", seed: "different-seed" });
   cloned.restoreMemory(snap);
@@ -164,6 +198,18 @@ test("StarSystemHeuristicAgent applies role-specific profiles, updates public be
     canonicalStringify(cloned.getBeliefTracker().snapshot()),
     canonicalStringify(insAgent.getBeliefTracker().snapshot()),
   );
+  assert.throws(
+    () => cloned.restoreMemory({ ...snap, policyVersion: "wrong-policy-v0" }),
+    RangeError,
+  );
+  // Restoring a snapshot without belief clears stale estimates
+  cloned.restoreMemory({
+    policyVersion: snap.policyVersion,
+    agentId: snap.agentId,
+    role: snap.role,
+    rng: snap.rng,
+  });
+  assert.equal(cloned.getBeliefTracker().getAllEstimates().length, 0);
 });
 
 test("Twin-World Agent Equivalence: agents emit identical action sequences across hidden-secret twin worlds", () => {
