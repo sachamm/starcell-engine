@@ -13,6 +13,12 @@ export default defineConfig({
     trace: "on-first-retry",
     viewport: { width: 1280, height: 720 },
   },
+  webServer: {
+    command: "npm run dev:ui",
+    url: "http://127.0.0.1:4173",
+    reuseExistingServer: !process.env["CI"],
+    timeout: 30_000,
+  },
   projects: [
     {
       name: "chromium",

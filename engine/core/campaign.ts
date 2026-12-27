@@ -356,6 +356,8 @@ export interface FactionDef {
   readonly name: string;
   readonly pdbRepairParity: "odd" | "even";
   readonly unitPoolLimits: Readonly<Record<UnitTemplateId, number>>;
+  readonly loyaltyLabels?: Readonly<Record<string, string>>;
+  readonly rebellionSpawnCostTables?: Readonly<Record<string, unknown>>;
   readonly theme: {
     readonly primaryHex: string;
     readonly accentHex: string;
@@ -527,6 +529,18 @@ export interface ScenarioDef {
   readonly ruleset: RulesetConfig;
   readonly turnLimit: number;
   readonly activeSystemIds: readonly SystemId[];
+  readonly planetOverrides?: Readonly<
+    Record<
+      PlanetId,
+      {
+        readonly loyalty?: LoyaltyLevel;
+        readonly controlState?: PlanetControlState;
+        readonly pdbLevel?: PdbLevel;
+        readonly pdbStatus?: PdbStatus;
+      }
+    >
+  >;
+  readonly reserveOperativeIds?: readonly OperativeId[];
   readonly startingForces: {
     readonly hegemony: {
       readonly units: readonly { readonly unitTemplateId: UnitTemplateId; readonly count: number }[];

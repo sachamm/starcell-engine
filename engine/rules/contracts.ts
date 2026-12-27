@@ -1,11 +1,13 @@
 import type { GameAction } from "../core/actions.js";
 import type { CampaignPack } from "../core/campaign.js";
+import type { ObservedState, PublicCatalog } from "../core/client.js";
 import type { ResolvedRuleset } from "../core/config.js";
 import type { DecisionKind, VisiblePrompt } from "../core/decisions.js";
-import type { ResolutionFrame, ResolutionFrameKind, StepResult } from "../core/frames.js";
-import type { ObservedState, PublicCatalog } from "../core/client.js";
+import type { FrameResult, ResolutionFrame, ResolutionFrameKind, StepResult } from "../core/frames.js";
+import type { Role } from "../core/ids.js";
 import type { GameState } from "../core/state.js";
 import type { IntentKernel, IntentValidation, LegalActionSet } from "./legal/types.js";
+import type { RulesQuerySet } from "./queries/types.js";
 
 export type { IntentKernel, IntentValidation, LegalActionSet };
 
@@ -14,11 +16,23 @@ export interface RuleContext {
   readonly campaign: CampaignPack;
 }
 
+export type FrameStepInput =
+  | { readonly kind: "enter" }
+  | { readonly kind: "action"; readonly role: Role; readonly action: GameAction }
+  | { readonly kind: "simultaneous"; readonly actions: Readonly<Record<Role, GameAction>> }
+  | { readonly kind: "child_complete"; readonly result: FrameResult };
+
+export interface HandlerServices {
+  readonly context: RuleContext;
+  readonly profiles: Readonly<ProfileProviders>;
+  readonly modifiers: ModifierRegistry;
+}
+
 export type FrameHandler<K extends ResolutionFrameKind = ResolutionFrameKind> = (
   state: GameState,
   frame: Extract<ResolutionFrame, { readonly kind: K }>,
-  context: RuleContext,
-  input?: GameAction,
+  services: HandlerServices,
+  input: FrameStepInput,
 ) => { readonly state: GameState; readonly step: StepResult };
 
 export type HandlerMap = {
@@ -43,6 +57,8 @@ export interface ProfileProviders {
   readonly operativeCombat?: ProfileProviderFn;
   readonly missions?: ProfileProviderFn;
 }
+
+export type RulesQueryFactory = (profiles: Readonly<ProfileProviders>) => RulesQuerySet;
 
 export type ModifierHookPoint =
   | "detection"
@@ -78,6 +94,14 @@ export type IntentValidator = (
 
 export type IntentValidatorMap = Partial<Record<DecisionKind, IntentValidator>>;
 
+export interface PhaseDriver {
+  advance(
+    state: GameState,
+    services: HandlerServices,
+    input?: FrameStepInput,
+  ): { readonly state: GameState; readonly step: StepResult };
+}
+
 /**
  * Dependency-neutral domain module contract implemented independently by WS-3A and WS-3B.
  */
@@ -87,6 +111,7 @@ export interface DomainModule {
   readonly profiles: Partial<ProfileProviders>;
   readonly modifiers: readonly ModifierProvider[];
   readonly intentValidators: IntentValidatorMap;
+  readonly phaseDriver?: PhaseDriver;
 }
 
 /**
@@ -98,4 +123,5 @@ export interface RulesKernel {
   readonly profiles: Readonly<ProfileProviders>;
   readonly modifiers: ModifierRegistry;
   readonly intents: IntentKernel;
+  readonly phaseDriver: PhaseDriver;
 }

@@ -287,12 +287,14 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
 
       const nextEdges = directImports.get(target) ?? [];
       for (const nextEdge of nextEdges) {
-        if (isSimIsolatedFile(startRel) && isNodeSpecifier(nextEdge.specifier)) {
+        if ((isSimIsolatedFile(startRel) || startRel.startsWith("engine/ui/")) && isNodeSpecifier(nextEdge.specifier)) {
           violations.push({
             file: startRel,
             specifier: current.firstSpec,
             target: `${target} -> ${nextEdge.specifier}`,
-            reason: "Simulation/view-model modules must not transitively depend on Node built-ins.",
+            reason: startRel.startsWith("engine/ui/")
+              ? "Browser UI modules must not transitively depend on Node built-ins."
+              : "Simulation/view-model modules must not transitively depend on Node built-ins.",
           });
         }
         if (nextEdge.resolved !== null && !visited.has(nextEdge.resolved)) {

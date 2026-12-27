@@ -12,6 +12,7 @@ import {
   createMockDomainModuleA,
   createMockDomainModuleB,
   createMockIntentKernel,
+  createMockPhaseDriver,
   createMockRuleContext,
 } from "../fixtures/mock-kernels/index.js";
 import { DECISION_FIXTURES, FakeGameClient } from "../fixtures/observed/index.js";
@@ -26,6 +27,7 @@ test("composeRulesKernel validates exhaustive frame registration, rejects duplic
   for (const kind of ALL_FRAME_KINDS) {
     assert.equal(typeof kernel.handlers[kind], "function");
   }
+  assert.equal(typeof kernel.phaseDriver.advance, "function");
 
   // Modifiers sorted by priority ascending, then ordinal ID ascending
   const detectionMods = kernel.modifiers.forHook("detection").map((m) => m.id);
@@ -39,8 +41,23 @@ test("composeRulesKernel validates exhaustive frame registration, rejects duplic
 
   // Duplicate frame handler rejected
   assert.throws(
-    () => composeRulesKernel([modA, modB, modA], ctx, intents),
+    () => composeRulesKernel([modA, modB, modB], ctx, intents),
     (err: unknown) => err instanceof RulesCompositionError && err.message.includes("Duplicate handler"),
+  );
+
+  // Missing phaseDriver rejected
+  const modAWithoutDriver = { ...modA };
+  delete (modAWithoutDriver as { phaseDriver?: unknown }).phaseDriver;
+  assert.throws(
+    () => composeRulesKernel([modAWithoutDriver, modB], ctx, intents),
+    (err: unknown) => err instanceof RulesCompositionError && err.message.includes("Missing required phaseDriver"),
+  );
+
+  // Duplicate phaseDriver rejected
+  const modBWithDriver = { ...modB, phaseDriver: createMockPhaseDriver() };
+  assert.throws(
+    () => composeRulesKernel([modA, modBWithDriver], ctx, intents),
+    (err: unknown) => err instanceof RulesCompositionError && err.message.includes("Duplicate phaseDriver"),
   );
 });
 

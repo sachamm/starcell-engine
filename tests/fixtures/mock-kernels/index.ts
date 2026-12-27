@@ -6,11 +6,12 @@ import type {
   FrameHandler,
   HandlerMap,
   IntentKernel,
+  PhaseDriver,
   RuleContext,
 } from "../../../engine/rules/contracts.js";
 
 function makeStubHandler<K extends ResolutionFrameKind>(kind: K): FrameHandler<K> {
-  return (state, frame) => ({
+  return (state, frame, _services, _input) => ({
     state,
     step: {
       kind: "complete",
@@ -22,6 +23,25 @@ function makeStubHandler<K extends ResolutionFrameKind>(kind: K): FrameHandler<K
       },
     },
   });
+}
+
+export function createMockPhaseDriver(): PhaseDriver {
+  return {
+    advance(state) {
+      return {
+        state,
+        step: {
+          kind: "complete",
+          result: {
+            frameId: "phase-driver-noop",
+            kind: "stabilization",
+            status: "completed",
+            payload: {},
+          },
+        },
+      };
+    },
+  };
 }
 
 export function createMockRuleContext(): RuleContext {
@@ -135,6 +155,7 @@ export function createMockDomainModuleA(): DomainModule {
       },
     ],
     intentValidators: {},
+    phaseDriver: createMockPhaseDriver(),
   };
 }
 

@@ -9,6 +9,7 @@ import type {
   ModifierHookPoint,
   ModifierProvider,
   ModifierRegistry,
+  PhaseDriver,
   ProfileProviders,
   RuleContext,
   RulesKernel,
@@ -44,7 +45,19 @@ export function composeRulesKernel(
   const intentValidators: IntentValidatorMap = {};
   const validatorOwners = new Map<string, string>();
 
+  let phaseDriver: PhaseDriver | undefined;
+  let phaseDriverOwner: string | undefined;
+
   for (const mod of modules) {
+    if (mod.phaseDriver !== undefined) {
+      if (phaseDriver !== undefined) {
+        throw new RulesCompositionError(
+          `Duplicate phaseDriver registered by "${mod.id}" (already owned by "${phaseDriverOwner}").`,
+        );
+      }
+      phaseDriver = mod.phaseDriver;
+      phaseDriverOwner = mod.id;
+    }
     for (const [rawKind, handler] of Object.entries(mod.handlers)) {
       if (handler === undefined) {
         continue;
@@ -111,6 +124,10 @@ export function composeRulesKernel(
     );
   }
 
+  if (phaseDriver === undefined) {
+    throw new RulesCompositionError("Missing required phaseDriver registration across domain modules.");
+  }
+
   // Deterministic ordering: priority ascending, then ordinal ID ascending.
   const sortedModifiers = Object.freeze(
     [...modifiers].sort((a, b) => {
@@ -159,5 +176,6 @@ export function composeRulesKernel(
     profiles: Object.freeze(profiles) as Readonly<ProfileProviders>,
     modifiers: modifierRegistry,
     intents: composedIntents,
+    phaseDriver,
   });
 }

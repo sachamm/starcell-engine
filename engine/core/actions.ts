@@ -31,4 +31,6 @@ export interface RecordedAction {
   readonly phase: string;
   readonly role: Role;
   readonly action: ActionPayload;
+  readonly promptId?: PromptId;
+  readonly gameAction?: GameAction;
 }
