@@ -1,0 +1,357 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  ConcealedStackBeliefTracker,
+  createAgentRng,
+  deepFreeze,
+  enumerateCandidateActions,
+  enumerateCandidateActionsWithMeta,
+  isDeepFrozen,
+  nextAgentInt,
+  RandomLegalAgent,
+  restoreAgentRng,
+  snapshotAgentRng,
+  StarSystemHeuristicAgent,
+} from "../../engine/ai/index.js";
+import { canonicalStringify } from "../../engine/core/canonical.js";
+import type { GameAction, Role } from "../../engine/core/client.js";
+import type { ActionBuilder, LegalActionSet } from "../../engine/rules/legal/types.js";
+import { createSyntheticPublicCatalog, DECISION_FIXTURES } from "../fixtures/observed/index.js";
+import {
+  assertDeepFrozenTree,
+  assertObservationNonInterference,
+  assertTraceNonInterference,
+  createTwinWorldPair,
+} from "../support/index.js";
+
+test("AgentRngState is deterministic, self-contained, and round-trips snapshots cleanly", () => {
+  let rngA = createAgentRng("ws4-seed-alpha");
+  let rngB = createAgentRng("ws4-seed-alpha");
+  const seqA: number[] = [];
+  const seqB: number[] = [];
+
+  for (let i = 0; i < 16; i += 1) {
+    const drawA = nextAgentInt(rngA, 10);
+    const drawB = nextAgentInt(rngB, 10);
+    rngA = drawA.next;
+    rngB = drawB.next;
+    seqA.push(drawA.value);
+    seqB.push(drawB.value);
+  }
+  assert.deepEqual(seqA, seqB);
+
+  const snap = snapshotAgentRng(rngA);
+  const restored = restoreAgentRng(snap);
+  assert.equal(nextAgentInt(rngA, 100).value, nextAgentInt(restored, 100).value);
+
+  // Guard against non-uint32 numeric seeds and maxExclusive > 2^32
+  assert.throws(() => createAgentRng(1.5), RangeError);
+  assert.throws(() => createAgentRng(0x100000000), RangeError);
+  assert.throws(() => nextAgentInt(rngA, 0x100000001), RangeError);
+});
+
+test("enumerateCandidateActions deterministically enumerates composed ActionBuilder trees", () => {
+  const builder: ActionBuilder = {
+    kind: "missions.assign",
+    describe(draft) {
+      if (draft["mission"] === undefined) {
+        return {
+          step: "mission",
+          canCommit: false,
+          options: [
+            { id: "D", label: "Diplomacy", enabled: true, data: { missionCode: "D" } },
+            { id: "R", label: "Start Rebellion", enabled: true, data: { missionCode: "R" } },
+            { id: "A", label: "Assassination", enabled: false, disabledReason: "No target" },
+          ],
+        };
+      }
+      return {
+        step: "confirm",
+        canCommit: true,
+        options: [],
+      };
+    },
+    build(draft) {
+      if (typeof draft["missionCode"] !== "string") {
+        return null;
+      }
+      return {
+        kind: "missions.assign",
+        payload: { missionCode: draft["missionCode"] },
+      };
+    },
+  };
+
+  const candidates = enumerateCandidateActions({ mode: "composed", builder });
+  assert.equal(candidates.length, 2);
+  assert.deepEqual(
+    candidates.map((c) => c.payload["missionCode"]),
+    ["D", "R"],
+  );
+
+  // Pathological builder that never commits must terminate via maxVisitedDrafts and signal truncation
+  let stepCounter = 0;
+  const runawayBuilder: ActionBuilder = {
+    kind: "ops.move",
+    describe() {
+      stepCounter += 1;
+      return {
+        step: `s_${stepCounter}`,
+        canCommit: false,
+        options: [
+          { id: `opt_a_${stepCounter}`, label: "A", enabled: true },
+          { id: `opt_b_${stepCounter}`, label: "B", enabled: true },
+        ],
+      };
+    },
+    build() {
+      return null;
+    },
+  };
+  const bounded = enumerateCandidateActionsWithMeta({ mode: "composed", builder: runawayBuilder }, 8, 25);
+  assert.equal(bounded.actions.length, 0);
+  assert.equal(bounded.truncated, true);
+});
+
+test("RandomLegalAgent supports uniform, aggressive, and chaotic policies with deep-freeze immutability", () => {
+  const catalog = createSyntheticPublicCatalog();
+  const fixture = DECISION_FIXTURES["combat.declare"];
+  const legal: LegalActionSet = {
+    mode: "enumerated",
+    actions: [
+      { kind: "combat.declare", payload: { declare: false } },
+      { kind: "combat.declare", payload: { declare: true, environId: "env_01" } },
+    ],
+  };
+
+  for (const policy of ["uniform", "aggressive", "chaotic"] as const) {
+    const a1 = new RandomLegalAgent({ role: "insurgent", policy, seed: "policy-seed-1" });
+    const a2 = new RandomLegalAgent({ role: "insurgent", policy, seed: "policy-seed-1" });
+
+    const obs1 = deepFreeze(structuredClone(fixture.observed));
+    const obs2 = structuredClone(fixture.observed);
+    const cat1 = deepFreeze(structuredClone(catalog));
+    const cat2 = structuredClone(catalog);
+
+    const pick1 = a1.selectDecision({ observed: obs1, prompt: fixture.prompt, legal, catalog: cat1 });
+    const pick2 = a2.selectDecision({ observed: obs2, prompt: fixture.prompt, legal, catalog: cat2 });
+
+    assert.deepEqual(pick1, pick2);
+    assertDeepFrozenTree(obs1, "RandomLegalAgent pre-frozen observed input");
+    assertDeepFrozenTree(cat1, "RandomLegalAgent pre-frozen catalog input");
+    // Caller-owned unfrozen inputs are NOT frozen in place as a side effect
+    assert.equal(isDeepFrozen(obs2), false);
+    assert.equal(isDeepFrozen(cat2), false);
+  }
+
+  // Verify injected sampler override works deterministically
+  const fixedSamplerAgent = new RandomLegalAgent({
+    role: "hegemony",
+    policy: "uniform",
+    sampler: () => 1,
+  });
+  const picked = fixedSamplerAgent.selectDecision({
+    observed: structuredClone(fixture.observed),
+    prompt: fixture.prompt,
+    legal,
+    catalog: structuredClone(catalog),
+  });
+  assert.equal(picked.payload["declare"], true);
+});
+
+test("StarSystemHeuristicAgent applies role-specific profiles, updates public belief tracker, and freezes inputs", () => {
+  const catalog = createSyntheticPublicCatalog();
+  const fixture = DECISION_FIXTURES["missions.assign"];
+  const legal: LegalActionSet = {
+    mode: "enumerated",
+    actions: [
+      { kind: "missions.assign", payload: { pass: true } },
+      { kind: "missions.assign", payload: { missionCode: "P", environId: "env_01" } },
+      { kind: "missions.assign", payload: { missionCode: "R", environId: "env_01" } },
+    ],
+  };
+
+  const insAgent = new StarSystemHeuristicAgent({ role: "insurgent", seed: "h-ins-1" });
+  const obs = deepFreeze(structuredClone(fixture.observed));
+  const cat = deepFreeze(structuredClone(catalog));
+  const action = insAgent.selectDecision({
+    observed: obs,
+    prompt: fixture.prompt,
+    legal,
+    catalog: cat,
+  });
+  assert.equal(action.payload["missionCode"], "R");
+  assertDeepFrozenTree(obs, "HeuristicAgent pre-frozen observed input");
+  assertDeepFrozenTree(cat, "HeuristicAgent pre-frozen catalog input");
+
+  // Public belief tracker estimates concealed Hegemony stack in env_01 without peeking at hidden state
+  const est = insAgent.getBeliefTracker().estimateStackStrength("env_01");
+  assert.notEqual(est, null);
+  assert.equal(est?.count, 1);
+  assert.ok((est?.expectedStrength ?? 0) >= 1);
+
+  // Snapshot/restore preserves belief state and rejects policyVersion mismatch
+  const snap = insAgent.snapshotMemory();
+  const cloned = new StarSystemHeuristicAgent({ role: "insurgent", seed: "different-seed" });
+  cloned.restoreMemory(snap);
+  assert.equal(
+    canonicalStringify(cloned.getBeliefTracker().snapshot()),
+    canonicalStringify(insAgent.getBeliefTracker().snapshot()),
+  );
+  assert.throws(
+    () => cloned.restoreMemory({ ...snap, policyVersion: "wrong-policy-v0" }),
+    RangeError,
+  );
+  // Restoring a snapshot without belief clears stale estimates
+  cloned.restoreMemory({
+    policyVersion: snap.policyVersion,
+    agentId: snap.agentId,
+    role: snap.role,
+    rng: snap.rng,
+  });
+  assert.equal(cloned.getBeliefTracker().getAllEstimates().length, 0);
+});
+
+test("Twin-World Agent Equivalence: agents emit identical action sequences across hidden-secret twin worlds", () => {
+  const twin = createTwinWorldPair("insurgent", "missions.assign");
+  assertObservationNonInterference(twin.worldA.observed, twin.worldB.observed);
+
+  const legal: LegalActionSet = {
+    mode: "enumerated",
+    actions: [
+      { kind: "missions.assign", payload: { pass: true } },
+      { kind: "missions.assign", payload: { missionCode: "D", environId: "env_01" } },
+      { kind: "missions.assign", payload: { missionCode: "C", environId: "env_01" } },
+      { kind: "missions.assign", payload: { missionCode: "S", environId: "env_01" } },
+    ],
+  };
+
+  const agentsA = [
+    new RandomLegalAgent({ role: "insurgent", policy: "chaotic", seed: "twin-r-1" }),
+    new StarSystemHeuristicAgent({ role: "insurgent", seed: "twin-h-1" }),
+  ];
+  const agentsB = [
+    new RandomLegalAgent({ role: "insurgent", policy: "chaotic", seed: "twin-r-1" }),
+    new StarSystemHeuristicAgent({ role: "insurgent", seed: "twin-h-1" }),
+  ];
+
+  for (let i = 0; i < agentsA.length; i += 1) {
+    const traceA: GameAction[] = [];
+    const traceB: GameAction[] = [];
+    for (let step = 0; step < 5; step += 1) {
+      traceA.push(
+        agentsA[i]!.selectDecision({
+          observed: twin.worldA.observed,
+          prompt: twin.prompt,
+          legal,
+          catalog: twin.catalog,
+        }),
+      );
+      traceB.push(
+        agentsB[i]!.selectDecision({
+          observed: twin.worldB.observed,
+          prompt: twin.prompt,
+          legal,
+          catalog: twin.catalog,
+        }),
+      );
+    }
+    assertTraceNonInterference(traceA, traceB);
+  }
+});
+
+interface PairedSeedBenchmarkResult {
+  readonly games: number;
+  readonly heuristicWinRate: number;
+  readonly randomBaselineWinRate: number;
+  readonly improvementPercentagePoints: number;
+  readonly meetsStrengthGate: boolean;
+}
+
+/**
+ * Paired-seed benchmark evaluator wired for Wave 3 live host execution:
+ * Gate target: heuristic win rate >= 80% AND >= +25 percentage points over random on the same side.
+ */
+function evaluatePairedSeedBenchmark(
+  games: number,
+  playMatch: (seed: number, seatPolicy: "heuristic" | "random", role: Role) => Role,
+  role: Role,
+): PairedSeedBenchmarkResult {
+  let heuristicWins = 0;
+  let randomWins = 0;
+  for (let seed = 1; seed <= games; seed += 1) {
+    if (playMatch(seed, "heuristic", role) === role) {
+      heuristicWins += 1;
+    }
+    if (playMatch(seed, "random", role) === role) {
+      randomWins += 1;
+    }
+  }
+  const heuristicWinRate = heuristicWins / games;
+  const randomBaselineWinRate = randomWins / games;
+  const improvementPercentagePoints = (heuristicWinRate - randomBaselineWinRate) * 100;
+  return {
+    games,
+    heuristicWinRate,
+    randomBaselineWinRate,
+    improvementPercentagePoints,
+    meetsStrengthGate: heuristicWinRate >= 0.8 && improvementPercentagePoints >= 25,
+  };
+}
+
+test("Paired-seed benchmark scaffold verifies >=80% win rate and >=+25pp gate math [Wave3:live-engine]", () => {
+  // Synthetic deterministic matchup scaffold using heuristic vs random choices
+  const catalog = createSyntheticPublicCatalog();
+  const fixture = DECISION_FIXTURES["missions.assign"];
+  const legal: LegalActionSet = {
+    mode: "enumerated",
+    actions: [
+      { kind: "missions.assign", payload: { pass: true } },
+      { kind: "missions.assign", payload: { missionCode: "R", environId: "env_01" } },
+    ],
+  };
+
+  const result = evaluatePairedSeedBenchmark(
+    40,
+    (seed, seatPolicy, role) => {
+      const agent =
+        seatPolicy === "heuristic"
+          ? new StarSystemHeuristicAgent({ role, seed })
+          : new RandomLegalAgent({ role, policy: "uniform", seed });
+      const act = agent.selectDecision({
+        observed: fixture.observed,
+        prompt: fixture.prompt,
+        legal,
+        catalog,
+      });
+      return act.payload["missionCode"] === "R" ? role : role === "insurgent" ? "hegemony" : "insurgent";
+    },
+    "insurgent",
+  );
+
+  assert.equal(result.games, 40);
+  assert.ok(result.heuristicWinRate >= 0.8);
+  assert.ok(result.improvementPercentagePoints >= 25);
+  assert.equal(result.meetsStrengthGate, true);
+});
+
+test("ConcealedStackBeliefTracker clears estimates when stacks disappear and rejects cross-role restore", () => {
+  const catalog = createSyntheticPublicCatalog();
+  const tracker = new ConcealedStackBeliefTracker("insurgent");
+  const fixture = DECISION_FIXTURES["missions.assign"];
+  tracker.update(fixture.observed, catalog);
+  assert.equal(tracker.getAllEstimates().length, 1);
+
+  const emptyObs = {
+    ...fixture.observed,
+    planets: (fixture.observed.planets ?? []).map((p) => ({
+      ...p,
+      environs: p.environs.map((e) => ({ ...e, military: [] })),
+    })),
+  };
+  tracker.update(emptyObs, catalog);
+  assert.equal(tracker.getAllEstimates().length, 0);
+
+  const hegTracker = new ConcealedStackBeliefTracker("hegemony");
+  assert.throws(() => hegTracker.restore(tracker.snapshot()), RangeError);
+});

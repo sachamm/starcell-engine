@@ -1,0 +1,219 @@
+{
+  "schemaVersion": 1,
+  "ledger": "rulings",
+  "entries": [
+    {
+      "id": "RUL-01",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "oracle",
+      "summary": "sensor_scanner vs Level 0 Up defaults to faq_down (effectively Down, 0 RNG); shift_right_2 selectable via RulesetConfig.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-02",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "When all surviving defenders are wounded to Combat 0, allow designating any 1 surviving defender Active.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-03",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Action Deck exhaustion during C3 Bonus Draws reshuffles non-resolving cards via deck stream and caps draw at available cards.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-04",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "oracle",
+      "summary": "Search Value 0 is impossible and consumes 0 RNG draws.",
+      "tests": [
+        "tests/compliance/oracles/oracles.test.ts",
+        "tests/compliance/errata/rulings.test.ts"
+      ],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-05",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "If escort military is destroyed by defense base fire in transit, surviving operatives arrive detected in mission_stack, transports follow survivors or return to deck, and escorted enemy prisoners are freed at destination.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-06",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "oracle",
+      "summary": "Failed Active break-off +1 column shift applies to the combat round resolved immediately after the failed attempt.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-07",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Military Combat leader naming order is Attacker first, then Defender.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-08",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Interphase rebellion-to-insurgent_controlled transition runs before Instant Victory evaluation and turn advance.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-09",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Simultaneous Instant Victory resolves to active turn owner, or at Interphase by comparing current Insurgent VP against scenario vpThreshold.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-10",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Voluntary defense base level reduction is legal during the owning controller's ops.begin_movement decision.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-11",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "oracle",
+      "summary": "Detection Routine defaults to mandatory_when_eligible; optional_decline_clears_on_departure is available via RulesetConfig.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-12",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Mission Event search targets 1 random active group even if undetected; Auto-Found lets Non-Phasing choose operatives or squad when both present.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-13",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "oracle",
+      "summary": "Same-card loyalty unlock + Start Rebellion defaults to strictly_subsequent_draw; same_card_allowed available via RulesetConfig.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-14",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Involuntary defense during Search Phase does not set actedThisTurn and does not block end-of-turn natural healing.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-15",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Naming an operative from an unresolved Mission Group as Rebellion Combat leader moves them to military_stack and aborts the group if emptied.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-16",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "bodyguard_bot rolls breakdown once per combat for +2 defending combat, immediately on creature negation, and discards immediately on wound absorption.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-17",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "ecm_scrambler halving of hostile_residents combat rounds down with minimum 1.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-18",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "When stimulant_booster temporary +2 Endurance expires, wounds >= base Endurance immediately kills the operative.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-19",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Concealed Hegemony military units eliminated outside Combat or Search are revealed in the elimination event.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-20",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "scaffold",
+      "summary": "Effective Diplomacy including temporary boosts counts toward the >= 2 difficult_diplomacy ignore threshold.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    },
+    {
+      "id": "RUL-21",
+      "status": "ruling",
+      "sourceClass": "none",
+      "coverage": "oracle",
+      "summary": "Military Combat loss.allocate uses a private simultaneous DecisionWindow against frozen CRT loss inputs.",
+      "tests": ["tests/compliance/errata/rulings.test.ts"],
+      "approvedBy": "project-owner",
+      "approvalRef": "owner-approval-2026-12-26"
+    }
+  ]
+}
