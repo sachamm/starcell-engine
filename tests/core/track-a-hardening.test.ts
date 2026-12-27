@@ -3726,4 +3726,104 @@ test("Pre-review b3519b8 fixes: nested attribution, initial entity visibility, r
     assert.equal(res.ok, false);
     if (!res.ok) assert.ok(res.violations.length > 0);
   }
+
+  // Pre-review 6228e51 P2-1: importing a different rev-0 game resets active genesis so advancing to rev-1 succeeds
+  const altSeed = "000000000000000000000000000000aa";
+  const altBoard = makeBoard({
+    ...baseBoard,
+    operatives: {
+      ...baseBoard.operatives,
+      op_heg_1: {
+        ...baseBoard.operatives["op_heg_1"]!,
+        environId: "env_02",
+        wounds: 0,
+      },
+    },
+  });
+  const altRev0State = makeState({
+    rng: createRng(altSeed),
+    board: altBoard,
+    lastKnownByRole: {
+      insurgent: [
+        {
+          entityId: "op_heg_1",
+          observedTurn: 1,
+          observedSeq: 0,
+          observedEnviron: "env_02",
+          disclosedFacts: { wounds: 0 },
+        },
+      ],
+      hegemony: [],
+    },
+  });
+  const altHostSource = new LocalGameHost(altRev0State, {
+    kernel: revKernel,
+    catalog: catalogWithUnits,
+    sessionMode: "solo",
+    humanRole: "insurgent",
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+  });
+  const altBlob = altHostSource.exportSave();
+  const hostToReplace = new LocalGameHost(rev0OpState, {
+    kernel: revKernel,
+    catalog: catalogWithUnits,
+    sessionMode: "solo",
+    humanRole: "insurgent",
+    replayHeader: { campaignFingerprint: "mock-campaign-fp" },
+    createGenesisState: (seed) => (seed === altSeed ? altRev0State : rev0OpState),
+  });
+  hostToReplace.importSave(altBlob);
+  const replacedSeat = hostToReplace.createSeatClient("insurgent");
+  const replacedV0 = await replacedSeat.getView();
+  assert.equal(replacedV0.observed.lastKnown?.[0]?.observedEnviron, "env_02");
+  const replacedSubmit = await replacedSeat.submit({
+    expectedView: replacedV0.view,
+    promptId: replacedV0.observed.visiblePrompts![0]!.promptId,
+    action: { kind: "ops.reorganize", payload: {} },
+  });
+  assert.equal(replacedSubmit.ok, true);
+  assert.equal(hostToReplace.getStateSnapshot().revision, 1);
+  if (replacedSubmit.ok) {
+    assert.equal(replacedSubmit.observed.lastKnown?.[0]?.observedEnviron, "env_02");
+  }
+
+  // Pre-review 6228e51 P2-2: nested multi-entity record with conflicting environId suppresses top-level fallback
+  const conflictEnvEvt: DomainEvent = {
+    id: "evt_env_conflict",
+    seq: 1,
+    turn: 1,
+    phase: "mission",
+    kind: "operative.updated",
+    actorRole: "hegemony",
+    visibility: "public",
+    payload: {
+      environId: "env_01",
+      participants: [{ entityIds: ["op_ins_1", "op_ins_2"], environId: "env_02" }],
+    },
+  };
+  const conflictEnvState = makeState({
+    board: baseBoard,
+    events: [conflictEnvEvt],
+    eventVisibilityBySeq: { 1: { insurgent: [], hegemony: [] } },
+    lastKnownByRole: {
+      insurgent: [
+        {
+          entityId: "op_ins_1",
+          observedTurn: 1,
+          observedSeq: 1,
+          observedEnviron: "env_01",
+          disclosedFacts: {},
+        },
+      ],
+      hegemony: [],
+    },
+  });
+  assert.throws(
+    () =>
+      deserializeSaveBlob(
+        serializeSaveBlob(makeV3Snapshot(conflictEnvState, makeProjectedHistoryForEvent(conflictEnvEvt))),
+        { unitTemplatesById: templates },
+      ),
+    (err: unknown) => err instanceof ReplayValidationError && err.code === "INVALID_CONTINUATION",
+  );
 });

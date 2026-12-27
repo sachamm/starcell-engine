@@ -130,8 +130,20 @@ function collectStructuredEntityEvidence(
   readonly attributedRecords: Record<string, unknown>[];
 } {
   let disclosed = false;
+  let hasDisclosingRecordWithOwnEnviron = false;
+  let hasUnambiguousDisclosingRecordWithoutEnviron = false;
   const attributedEnvirons = new Set<string>();
   const attributedRecords: Record<string, unknown>[] = [];
+
+  const hasEnvironKey = (rec: Record<string, unknown>): boolean => {
+    for (const key of ENVIRON_LOCATION_KEYS) {
+      const val = rec[key];
+      if (typeof val === "string" && val.length > 0) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const addEnvirons = (rec: Record<string, unknown>, target: Set<string>): void => {
     for (const key of ENVIRON_LOCATION_KEYS) {
@@ -165,6 +177,11 @@ function collectStructuredEntityEvidence(
     const directSubjects = extractDirectSubjectIds(rec);
     if (directSubjects.has(entityId)) {
       disclosed = true;
+      if (hasEnvironKey(rec)) {
+        hasDisclosingRecordWithOwnEnviron = true;
+      } else if (directSubjects.size === 1) {
+        hasUnambiguousDisclosingRecordWithoutEnviron = true;
+      }
       if (directSubjects.size === 1) {
         addEnvirons(rec, attributedEnvirons);
         attributedRecords.push(rec);
@@ -188,6 +205,11 @@ function collectStructuredEntityEvidence(
     }
     if (patchSubjects.has(entityId)) {
       disclosed = true;
+      if (hasEnvironKey(patch.detail)) {
+        hasDisclosingRecordWithOwnEnviron = true;
+      } else if (patchSubjects.size === 1) {
+        hasUnambiguousDisclosingRecordWithoutEnviron = true;
+      }
       if (patchSubjects.size === 1) {
         addEnvirons(patch.detail, attributedEnvirons);
         attributedRecords.push(patch.detail);
@@ -196,9 +218,12 @@ function collectStructuredEntityEvidence(
     visitChildren(patch.detail, 1);
   }
 
-  // Sole top-level container fallback for multi-entity events whose outer record has no direct subject IDs.
+  // Sole top-level container fallback: permitted only when an unambiguous disclosing record
+  // has no location of its own and no disclosing record (single- or multi-subject) supplies one.
   if (
     disclosed &&
+    hasUnambiguousDisclosingRecordWithoutEnviron &&
+    !hasDisclosingRecordWithOwnEnviron &&
     attributedEnvirons.size === 0 &&
     extractDirectSubjectIds(projEvt.data).size === 0 &&
     typeof projEvt.data["environId"] === "string" &&

@@ -818,6 +818,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     barrier: BarrierCommitments | null,
     undoState: SerializedUndoState,
     promptTokens: SeatPromptTokenSnapshot,
+    initialGenesisOverride?: {
+      readonly board: StarSystemBoardState | undefined;
+      readonly revealGrants: readonly RevealGrant[] | undefined;
+    },
   ): ProjectionOptions {
     const committedRoles =
       state.activeDecisionWindow?.mode === "simultaneous"
@@ -831,6 +835,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       state.activeDecisionWindow,
     );
     const seatToken = promptTokens.activeTokenByRole[role]?.publicToken;
+    const effInitialBoard =
+      initialGenesisOverride !== undefined
+        ? initialGenesisOverride.board
+        : this.#activeInitialBoard;
+    const effInitialGrants =
+      initialGenesisOverride !== undefined
+        ? initialGenesisOverride.revealGrants
+        : this.#activeInitialRevealGrants;
 
     return {
       ruleset: this.#getRulesetConfig(),
@@ -838,12 +850,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ...(committedRoles !== undefined ? { barrierCommittedRoles: committedRoles } : {}),
       ...(seatToken !== undefined ? { seatPromptToken: seatToken } : {}),
       undoStatus,
-      ...(this.#activeInitialBoard !== undefined
-        ? { initialBoard: this.#activeInitialBoard }
-        : {}),
-      ...(this.#activeInitialRevealGrants !== undefined
-        ? { initialRevealGrants: this.#activeInitialRevealGrants }
-        : {}),
+      ...(effInitialBoard !== undefined ? { initialBoard: effInitialBoard } : {}),
+      ...(effInitialGrants !== undefined ? { initialRevealGrants: effInitialGrants } : {}),
     };
   }
 
@@ -853,6 +861,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     barrier: BarrierCommitments | null,
     undoState: SerializedUndoState,
     promptTokens: SeatPromptTokenSnapshot = this.#promptTokens,
+    initialGenesisOverride?: {
+      readonly board: StarSystemBoardState | undefined;
+      readonly revealGrants: readonly RevealGrant[] | undefined;
+    },
   ): ObservedState {
     if (!isPhase1State(state, this.#kernel !== undefined)) {
       return projectStateForSide(state, role);
@@ -860,7 +872,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     return projectStateForSide(
       state,
       role,
-      this.#buildProjectionOptions(state, role, barrier, undoState, promptTokens),
+      this.#buildProjectionOptions(
+        state,
+        role,
+        barrier,
+        undoState,
+        promptTokens,
+        initialGenesisOverride,
+      ),
     );
   }
 
@@ -1582,8 +1601,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ? { invariants: { expectedDeckMultiset: this.#expectedDeckMultiset } }
         : {}),
     };
-    let resolvedImportedInitialBoard = this.#activeInitialBoard;
-    let resolvedImportedInitialGrants = this.#activeInitialRevealGrants;
+    let resolvedImportedInitialBoard: StarSystemBoardState | undefined = undefined;
+    let resolvedImportedInitialGrants: readonly RevealGrant[] | undefined = undefined;
     const expectations: SaveValidationExpectations = {
       ...baseExpectations,
       unitTemplatesById: baseExpectations.unitTemplatesById ?? this.#unitTemplatesById,
@@ -1657,6 +1676,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       );
     }
     const candidateState = snapshot.state;
+    if (candidateState.revision === 0) {
+      resolvedImportedInitialBoard =
+        candidateState.board !== undefined ? deepCloneJson(candidateState.board) : undefined;
+      resolvedImportedInitialGrants =
+        candidateState.revealGrants !== undefined
+          ? deepCloneJson(candidateState.revealGrants)
+          : undefined;
+    }
     const candidateBarrier = snapshot.barrierCommitments;
     const candidateUndo = snapshot.undoState ?? createInitialUndoState(this.#sessionMode);
     const candidateAgentContinuation =
@@ -1705,6 +1732,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     );
 
     // Stage BOTH role projections, canonical signatures, and notification payloads BEFORE mutating ANY live field (C-P1-4).
+    const importedGenesisOverride = {
+      board: resolvedImportedInitialBoard,
+      revealGrants: resolvedImportedInitialGrants,
+    };
     const stagedObservedByRole: Record<Role, ObservedState> = {
       insurgent: this.#projectFor(
         candidateState,
@@ -1712,6 +1743,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         candidateBarrier,
         candidateUndo,
         candidatePromptTokens,
+        importedGenesisOverride,
       ),
       hegemony: this.#projectFor(
         candidateState,
@@ -1719,6 +1751,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         candidateBarrier,
         candidateUndo,
         candidatePromptTokens,
+        importedGenesisOverride,
       ),
     };
     computeCanonicalViewSignature(stagedObservedByRole.insurgent);

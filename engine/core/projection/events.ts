@@ -1271,6 +1271,10 @@ const DYNAMIC_INITIAL_FACT_KEYS: ReadonlySet<string> = new Set([
 /**
  * Authenticates a sequence-zero `LastKnownSnapshot` against authoritative genesis (or revision-zero)
  * board state, viewer disclosure eligibility, and visibility policies (#2, P1-2, P2-3).
+ *
+ * When `isRevisionZero` is `false` and no authoritative `initialBoard` is supplied (standalone
+ * non-genesis validation), dynamic facts and non-null `observedEnviron` fail closed while static
+ * template-derived facts validate against current board identity and visibility (or current grants).
  */
 export function validateInitialLastKnownSnapshot(
   snap: LastKnownSnapshot,

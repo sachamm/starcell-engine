@@ -3217,4 +3217,40 @@ test("Pre-review b3519b8 P2-4: interrupts preceding deferred rewards/targets exe
     const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
     assert.ok(s1.step.kind === "await" && s1.step.decision.mode === "single" && s1.step.decision.prompt.kind === "reward.assign");
   }
+
+  // 5. P3-2: combat eliminates op2 before tail resumes -> acquire_possession auto-assigns to sole survivor op1
+  {
+    const { services, state, cardFrame, op1 } = makeInterruptEnv(
+      [
+        { kind: "found_attack" as const, attackers: "operatives" as const },
+        { kind: "acquire_possession" as const, count: 1 },
+      ],
+      true,
+    );
+    const s1 = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+    assert.equal(s1.step.kind, "push");
+    if (s1.step.kind !== "push") return;
+    assert.equal(s1.step.child.kind, "operative_combat");
+    const op2Id = Object.values(s1.state.board!.operatives).find(
+      (o) => o.role === "insurgent" && o.id !== op1 && o.lane === "mission_stack",
+    )!.id;
+    const afterCombatState: GameState = {
+      ...s1.state,
+      board: {
+        ...s1.state.board!,
+        operatives: {
+          ...s1.state.board!.operatives,
+          [op2Id]: { ...s1.state.board!.operatives[op2Id]!, lane: "eliminated", environId: null },
+        },
+      },
+    };
+    const s2 = handleMissionCardFrame(afterCombatState, s1.step.parent as MissionCardFrame, services, {
+      kind: "child_complete",
+      result: { frameId: s1.step.child.frameId, kind: "operative_combat", status: "completed", payload: {} },
+    });
+    assert.equal(s2.step.kind, "continue");
+    const owned = Object.values(s2.state.board!.possessions).filter((p) => p.zone === "owned");
+    assert.equal(owned.length, 1);
+    assert.equal(owned[0]!.ownerOperativeId, op1);
+  }
 });
