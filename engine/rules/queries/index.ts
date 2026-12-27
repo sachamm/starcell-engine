@@ -809,7 +809,14 @@ export function createRulesQuerySet(
       } else if (params.attackerIds !== undefined && params.attackerIds.length > 0) {
         const attackerIdSet = new Set(params.attackerIds);
         for (const op of loc.environ.operatives) {
-          if (!attackerIdSet.has(op.id) || op.disabledThisPhase) continue;
+          if (
+            !attackerIdSet.has(op.id) ||
+            op.role !== attackerRole ||
+            op.disabledThisPhase ||
+            (op.lane !== "mission_stack" && op.lane !== "military_stack")
+          ) {
+            continue;
+          }
           const c = findChar(catalog, op.id);
           if (c !== undefined) attackerCombat += Math.max(0, c.combat - op.wounds);
         }

@@ -7,6 +7,7 @@ async function readDecodedLiveSaveState(
 ): Promise<{
   readonly scenarioId?: string;
   readonly actionLog?: ReadonlyArray<{
+    readonly role?: string;
     readonly action?: { readonly type?: string; readonly data?: Readonly<Record<string, unknown>> };
     readonly gameAction?: { readonly kind?: string; readonly payload?: Readonly<Record<string, unknown>> };
   }>;
@@ -739,19 +740,20 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
         const liveText = await page.getByTestId("aria-live-region").innerText();
         expect(liveText).not.toMatch(/Submission rejected/i);
 
-        // FS3-P2-4: Verify accepted action in persisted live save actually contains declaredItemIds
+        // FS3-P2-4: Verify the human player's accepted action in persisted live save contains declaredItemIds
         await page.getByRole("button", { name: "Save", exact: true }).click();
         await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
         const savedState = await readDecodedLiveSaveState(page);
         const savedActionLog = savedState?.actionLog ?? [];
-        const hasDeclaredItems = savedActionLog.some((rec) => {
-          const items =
-            rec.gameAction?.payload?.["declaredItemIds"] ?? rec.action?.data?.["declaredItemIds"];
-          return Array.isArray(items) && items.length > 0;
-        });
+        const lastHumanAction = [...savedActionLog]
+          .reverse()
+          .find((rec) => rec.role === "insurgent");
+        const submittedItems =
+          lastHumanAction?.gameAction?.payload?.["declaredItemIds"] ??
+          lastHumanAction?.action?.data?.["declaredItemIds"];
         expect(
-          hasDeclaredItems,
-          "Expected accepted live actionLog entry to include non-empty declaredItemIds",
+          Array.isArray(submittedItems) && submittedItems.length > 0,
+          "Expected the newly accepted human actionLog entry to include non-empty declaredItemIds",
         ).toBe(true);
 
         submittedWithItem = true;

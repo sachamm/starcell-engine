@@ -742,6 +742,49 @@ test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only r
   });
   assert.equal(JSON.stringify(anchorProj).includes("heg_patrol"), false);
 
+  // Pre-review P1 (round 2): shared template on parent visible anchor MUST NOT leak concealed template into nested record or overlapping-ID summary
+  const boardShared = {
+    ...board,
+    units: {
+      ...board.units,
+      u_heg_vis: {
+        id: "u_heg_vis",
+        templateId: "heg_patrol",
+        role: "hegemony" as const,
+        environId: "env_01",
+        status: "on_map" as const,
+        originEnvironId: null,
+        movedThisSegment: false,
+        reactedThisSegment: false,
+        revealed: true,
+      },
+    },
+  };
+  const nestedLeakEvents: DomainEvent[] = [
+    {
+      id: "e_nested_shared",
+      seq: 3,
+      turn: 1,
+      phase: "movement",
+      kind: "movement.probe",
+      actorRole: "insurgent",
+      visibility: "public",
+      payload: {
+        unitId: "u_heg_vis",
+        templateId: "heg_patrol",
+        actorSummary: "u_heg_vis_extra spotted heg_patrol",
+        nestedConcealed: { unitId: "u_heg_1", label: "Concealed heg_patrol" },
+      },
+    },
+  ];
+  const nestedProj = projectEventsForRole(nestedLeakEvents, "insurgent", 0, {
+    board: boardShared,
+    unitTemplatesById: templates,
+  });
+  assert.equal(nestedProj[0]?.data["templateId"], "heg_patrol");
+  assert.equal(nestedProj[0]?.summary.includes("heg_patrol"), false);
+  assert.equal(JSON.stringify(nestedProj[0]?.data["nestedConcealed"]).includes("heg_patrol"), false);
+
   // FS1-P2-1: null/non-object pendingDecisions and empty pendingDecisions with active window return violations (never throw)
   const nullPdState = makeState({
     pendingDecisions: [null as unknown as GameState["pendingDecisions"][number]],

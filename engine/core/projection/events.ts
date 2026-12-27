@@ -155,6 +155,14 @@ function redactStringSecrets(
   return result;
 }
 
+function hasExactEntityToken(text: string, token: string): boolean {
+  if (token.length === 0 || text.length === 0) {
+    return false;
+  }
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`).test(text);
+}
+
 function collectSummaryConcealedTemplates(
   text: string,
   _event: DomainEvent,
@@ -167,14 +175,14 @@ function collectSummaryConcealedTemplates(
   if (concealedUnitIds.size === 0 && concealedTemplateIds.size === 0) {
     return out;
   }
-  // Collect templates explicitly anchored by a visible unit ID mentioned in the text.
+  // Only exempt a template if the summary has NO concealed unit token AND explicitly mentions a verified visible unit by exact token boundary.
   const visibleAnchoredTemplates = new Set<string>();
-  if (board !== undefined) {
+  if (board !== undefined && !containsAnyToken(text, concealedUnitIds)) {
     for (const unit of Object.values(board.units)) {
       if (
         !concealedUnitIds.has(unit.id) &&
         unit.id.length > 0 &&
-        text.includes(unit.id) &&
+        hasExactEntityToken(text, unit.id) &&
         (unit.role === viewerRole || unit.revealed)
       ) {
         visibleAnchoredTemplates.add(unit.templateId);
@@ -360,10 +368,14 @@ function sanitizeValueRecursive(
         continue;
       }
 
+      // Scope visible-anchor template exemptions strictly to THIS object's own direct fields;
+      // pass the original concealedTemplateIds into nested objects/arrays so each nested record is evaluated independently.
+      const nextTemplateSet =
+        typeof child === "string" ? effectiveConcealedTemplates : concealedTemplateIds;
       const sanitized = sanitizeValueRecursive(
         child,
         concealedUnitIds,
-        effectiveConcealedTemplates,
+        nextTemplateSet,
         stripEnemyUnitFields,
         childRedactTemplates,
         depth + 1,

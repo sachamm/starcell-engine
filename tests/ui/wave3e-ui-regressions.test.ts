@@ -427,7 +427,7 @@ test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat pr
     );
   }
 
-  // FS3-P2-2 & Pre-review P3: previewOperativeCombatRound computes distinct squad vs explicit attackerIds differentials
+  // FS3-P2-2 & Pre-review P2/P3: previewOperativeCombatRound computes exact squad vs operative differentials and ignores wrong-role/ineligible attackerIds
   const squadPreview = queries.previewOperativeCombatRound(hegObs, hegCatalog, {
     environId: "env_01",
     mode: "firefight",
@@ -443,14 +443,35 @@ test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat pr
     source: "operatives",
     attackerIds: ["op_heg_01"],
   });
+  const mixedRolePreview = queries.previewOperativeCombatRound(hegObs, hegCatalog, {
+    environId: "env_01",
+    mode: "firefight",
+    objective: "capture",
+    activeDefenderIds: ["op_ins_02"],
+    source: "operatives",
+    attackerIds: ["op_heg_01", "op_ins_01"], // op_ins_01 is defender's role -> MUST be ignored!
+  });
   assert.equal(squadPreview.kind, "exact");
   assert.equal(opPreview.kind, "exact");
-  if (squadPreview.kind === "exact" && opPreview.kind === "exact") {
-    assert.ok(squadPreview.value.breakdown.baseLabel.length > 0);
-    assert.ok(opPreview.value.breakdown.baseLabel.length > 0);
+  assert.equal(mixedRolePreview.kind, "exact");
+  if (
+    squadPreview.kind === "exact" &&
+    opPreview.kind === "exact" &&
+    mixedRolePreview.kind === "exact"
+  ) {
+    // Mixed-role attackerIds must produce the exact same differential as op_heg_01 alone
+    assert.equal(
+      mixedRolePreview.value.breakdown.baseLabel,
+      opPreview.value.breakdown.baseLabel,
+    );
+    assert.equal(
+      mixedRolePreview.value.breakdown.finalColumnOrTarget,
+      opPreview.value.breakdown.finalColumnOrTarget,
+    );
+    // Squad (military units + leader) vs single operative op_heg_01 must differ in baseLabel
     assert.notEqual(
-      squadPreview.value.breakdown.finalColumnOrTarget,
-      "",
+      squadPreview.value.breakdown.baseLabel,
+      opPreview.value.breakdown.baseLabel,
     );
   }
 
