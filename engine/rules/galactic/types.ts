@@ -1,0 +1,523 @@
+/**
+ * Milestone 2B — Tier 3 Galactic domain types, 18 DecisionKinds, state contracts,
+ * and action payloads (`docs/RULES_SPEC_T3.md`).
+ */
+
+import type {
+  GalacticEventDef,
+  PlanetarySecretDef,
+  StrategicAssignmentDef,
+  VictoryConditionAstDef,
+} from "../../core/campaign.js";
+import type { HqMode, RulesetConfig } from "../../core/config.js";
+import type {
+  EntityId,
+  EnvironId,
+  EnvironType,
+  LoyaltyLevel,
+  OperativeId,
+  PdbLevel,
+  PdbStatus,
+  PlanetControlState,
+  PlanetId,
+  PromptId,
+  Role,
+  SystemId,
+  UnitId,
+  UnitTemplateId,
+} from "../../core/ids.js";
+import type { PresentationBeat } from "../../core/presentation.js";
+import type { SeededRngState } from "../../core/rng.js";
+import type { AtrocityKind, TaxRateChoice } from "../queries/galactic-queries.js";
+
+/**
+ * Exhaustive list of all 18 Tier 3 Galactic DecisionKinds (`docs/RULES_SPEC_T3.md` §6.2).
+ *
+ * Non-decision flows explicitly excluded:
+ * - Galactic Event Disclosure (non-blocking `PresentationBeat`)
+ * - Hegemony Galactic Intelligence HQ candidate exclusions (host `automatic`)
+ */
+export const GALACTIC_DECISION_KINDS = [
+  "galactic.setupPlaceSecrets",
+  "galactic.setupArrangeAssignments",
+  "galactic.setupDeploy",
+  "galactic.declareTaxation",
+  "galactic.payUpkeep",
+  "galactic.purchaseUnits",
+  "galactic.adjustPdbPosture",
+  "galactic.revealAssignment",
+  "galactic.reconstructAssignments",
+  "galactic.emergencyMove",
+  "galactic.revealSecret",
+  "galactic.archiveRemoveTrap",
+  "galactic.declareAtrocity",
+  "galactic.questionPrisoner",
+  "galactic.chooseIntelReward",
+  "galactic.orbitalStrike",
+  "galactic.resourceTheft",
+  "galactic.specialQuest",
+] as const;
+
+export type GalacticDecisionKind = (typeof GALACTIC_DECISION_KINDS)[number];
+
+export type GalacticTurnSlot = 1 | 2 | 3 | 4;
+
+export type GalacticSetupStage =
+  | "setup_place_secrets"
+  | "setup_arrange_assignments"
+  | "setup_select_hq"
+  | "setup_deploy_hegemony"
+  | "setup_deploy_insurgent"
+  | "complete";
+
+export type GalacticStage =
+  | "setup"
+  | "galactic_event"
+  | "resource_administration"
+  | "strategic_assignment"
+  | "pt1_insurgent"
+  | "pt2_hegemony"
+  | "mid_turn_checkpoint"
+  | "pt3_insurgent"
+  | "pt4_hegemony"
+  | "end_of_turn_checkpoint"
+  | "game_over";
+
+export type GalacticCheckpointSubStep =
+  | "relocation_recheck"
+  | "control_and_cleanup"
+  | "victory_evaluation"
+  | "cooldown_decrement";
+
+export type GalacticResourceAdminSubStage =
+  | "taxation"
+  | "upkeep"
+  | "purchase"
+  | "pdb_posture"
+  | "done";
+
+export interface GalacticProvinceState {
+  readonly id: EntityId;
+  readonly name: string;
+  readonly capitalPlanetId: PlanetId;
+  readonly taxScheduleSlot: number;
+  readonly adjacentProvinceIds: readonly EntityId[];
+  readonly capitalLost: boolean;
+  readonly lastTaxedTurn: number | null;
+}
+
+export interface GalacticSystemState {
+  readonly id: SystemId;
+  readonly provinceId: EntityId;
+  readonly hqForbidden: boolean;
+  readonly planetIds: readonly PlanetId[];
+}
+
+export interface GalacticPlanetState {
+  readonly id: PlanetId;
+  readonly systemId: SystemId;
+  readonly provinceId: EntityId;
+  readonly taxValue: number;
+  readonly loyalty: LoyaltyLevel;
+  readonly initialLoyalty: LoyaltyLevel;
+  readonly controlState: PlanetControlState;
+  readonly actualController: Role | "neither";
+  readonly politicalState: "active" | "destroyed";
+  readonly pdbLevel: PdbLevel;
+  readonly pdbStatus: PdbStatus;
+  readonly pdbUpkeepCost: number;
+  readonly isProvincialCapital: boolean;
+  readonly isFirstProvinceCapital: boolean;
+  readonly isCentralGovernmentSeat: boolean;
+  readonly isStarFaringHomeworld: boolean;
+  readonly secretEligible: boolean;
+  readonly suppressedUntilTurn: number | null;
+  readonly environIds: readonly EnvironId[];
+}
+
+export interface GalacticEnvironState {
+  readonly id: EnvironId;
+  readonly planetId: PlanetId;
+  readonly environType: EnvironType;
+  readonly isHqEligible: boolean;
+  readonly devastated: boolean;
+  readonly suppressed: boolean;
+}
+
+export type UnitRecruitmentCategory = "urban" | "wild" | "space" | "any";
+export type UnitRecruitmentSource =
+  | "hq_only"
+  | "resource_track"
+  | "force_points"
+  | "uprising"
+  | "off_map_reinforcement";
+
+export interface GalacticUnitTemplate {
+  readonly id: UnitTemplateId;
+  readonly role: Role;
+  readonly resourceCost: number;
+  readonly upkeepCost: number;
+  readonly unpaidUpkeepBehavior: "replace_or_remove" | "remove";
+  readonly replacementUnitId?: UnitTemplateId;
+  readonly recruitmentCategory: UnitRecruitmentCategory;
+  readonly recruitmentSources: readonly UnitRecruitmentSource[];
+  readonly atrocityCapabilities: readonly AtrocityKind[];
+  readonly environCombat: number;
+  readonly spaceCombat: number;
+}
+
+export interface GalacticUnitState {
+  readonly id: UnitId;
+  readonly templateId: UnitTemplateId;
+  readonly role: Role;
+  readonly provinceId: EntityId | null;
+  readonly planetId: PlanetId | null;
+  readonly environId: EnvironId | null;
+  readonly status: "on_map" | "eliminated" | "pool";
+  readonly revealed: boolean;
+}
+
+export interface GalacticOperativeState {
+  readonly id: OperativeId;
+  readonly role: Role;
+  readonly planetId: PlanetId | null;
+  readonly environId: EnvironId | null;
+  readonly lane: "military_stack" | "mission_stack" | "prisoner" | "eliminated" | "reserve";
+  readonly wounds: number;
+  readonly maxEndurance: number;
+  readonly intelligence: number;
+  readonly navigation: number;
+  readonly spaceLeadership: number;
+  readonly detected: boolean;
+  readonly disabled: boolean;
+  readonly guardedByOperativeId: OperativeId | null;
+  readonly questioningPrisonerId: OperativeId | null;
+  readonly disturbedThisTurn: boolean;
+  readonly suspendedQuestioningHealingPending: boolean;
+}
+
+export interface ActiveGalacticEventRecord {
+  readonly eventId: EntityId;
+  readonly name: string;
+  readonly duration: GalacticEventDef["duration"];
+  readonly drawnOnTurn: number;
+}
+
+export interface GalacticEventDeckState {
+  readonly catalog: Readonly<Record<EntityId, GalacticEventDef>>;
+  readonly drawPile: readonly EntityId[];
+  readonly activeEvents: readonly ActiveGalacticEventRecord[];
+  readonly resolvedEventIds: readonly EntityId[];
+}
+
+export interface StrategicAssignmentState {
+  readonly catalog: Readonly<Record<EntityId, StrategicAssignmentDef>>;
+  readonly queueOrder: readonly EntityId[];
+  readonly nextIndex: number;
+  readonly activeCardId: EntityId | null;
+  readonly restrictionsLifted: boolean;
+  readonly reconstructionCount: number;
+  readonly insurgentPeekedCardId: EntityId | null;
+  readonly emergencyMoveUsedThisTurn: boolean;
+}
+
+export interface PlacedPlanetarySecretState {
+  readonly planetId: PlanetId;
+  readonly secretId: EntityId;
+  readonly secretType: PlanetarySecretDef["secretType"];
+  readonly revealed: boolean;
+  readonly inspectedByRoles: readonly Role[];
+  readonly permanentlyRemoved: boolean;
+  readonly removableByArchive: boolean;
+  readonly rebellionResourceExempt: boolean;
+  readonly oneShot: boolean;
+  readonly consumed: boolean;
+}
+
+export interface HqExclusionFact {
+  readonly planetId: PlanetId;
+  readonly recordedAtTurn: number;
+  readonly recordedAtPlayerTurnOrdinal: number;
+  readonly reason: "galactic_intel_gain";
+}
+
+export interface GalacticHqState {
+  readonly mode: HqMode;
+  readonly locationEnvironId: EnvironId | null;
+  readonly locationPlanetId: PlanetId | null;
+  readonly revealed: boolean;
+  readonly disclosedOnTurn: number | null;
+  readonly intelGainCount: number;
+  readonly excludedPlanetFacts: readonly HqExclusionFact[];
+  readonly destroyed: boolean;
+  readonly resourcePurchasesPermanentlyProhibited: boolean;
+  /**
+   * Optional hook fields for `relocatable_extension` interoperability at PT2/PT4 checkpoints.
+   */
+  readonly inTransitDestinationEnvironId: EnvironId | null;
+  readonly inTransitDestinationPlanetId: PlanetId | null;
+  readonly cooldownRemainingPlayerTurns: number;
+}
+
+export interface AtrocityOpportunityState {
+  readonly active: boolean;
+  readonly triggerRole: Role | null;
+  readonly planetId: PlanetId | null;
+  readonly environId: EnvironId | null;
+  readonly usedThisOpportunity: boolean;
+}
+
+export interface AtrocityHistoryRecord {
+  readonly turn: number;
+  readonly playerTurnOrdinal: number;
+  readonly actorRole: Role;
+  readonly atrocityKind: AtrocityKind;
+  readonly planetId: PlanetId;
+  readonly environId: EnvironId | null;
+  readonly unitId: UnitId;
+}
+
+export interface GalacticQuestProgressState {
+  readonly completedQuestIds: readonly EntityId[];
+  readonly flags: Readonly<Record<string, boolean>>;
+}
+
+export interface GalacticVictoryOutcome {
+  readonly winner: Role;
+  readonly reason: string;
+  readonly scoringRole: Role;
+  readonly insurgentTerritorialVp: number;
+  readonly territorialThreshold: number;
+  readonly turn: number;
+  readonly playerTurnOrdinal: number;
+}
+
+export interface GalacticState {
+  readonly turn: number;
+  readonly turnLimit: number;
+  readonly turnSlot: GalacticTurnSlot;
+  readonly playerTurnOrdinal: number;
+  readonly activeRole: Role;
+  readonly setupStage: GalacticSetupStage;
+  readonly stage: GalacticStage;
+  readonly subPhase: string;
+  readonly resourceAdminSubStage: GalacticResourceAdminSubStage;
+  readonly upkeepCompletedThisTurn: boolean;
+  readonly ruleset: RulesetConfig;
+  readonly resourceCaps: Readonly<Record<Role, number>>;
+  readonly resources: Readonly<Record<Role, number>>;
+  readonly provinces: Readonly<Record<EntityId, GalacticProvinceState>>;
+  readonly systems: Readonly<Record<SystemId, GalacticSystemState>>;
+  readonly planets: Readonly<Record<PlanetId, GalacticPlanetState>>;
+  readonly environs: Readonly<Record<EnvironId, GalacticEnvironState>>;
+  readonly unitTemplates: Readonly<Record<UnitTemplateId, GalacticUnitTemplate>>;
+  readonly unitPool: Readonly<Record<UnitTemplateId, number>>;
+  readonly units: Readonly<Record<UnitId, GalacticUnitState>>;
+  readonly operatives: Readonly<Record<OperativeId, GalacticOperativeState>>;
+  readonly galacticEvents: GalacticEventDeckState;
+  readonly strategicAssignments: StrategicAssignmentState;
+  readonly planetarySecretCatalog: Readonly<Record<EntityId, PlanetarySecretDef>>;
+  readonly planetarySecrets: Readonly<Record<PlanetId, PlacedPlanetarySecretState>>;
+  readonly hq: GalacticHqState;
+  readonly atrocityOpportunity: AtrocityOpportunityState;
+  readonly atrocityHistory: readonly AtrocityHistoryRecord[];
+  readonly questProgress: GalacticQuestProgressState;
+  readonly intelMissionVpByRole: Readonly<Record<Role, number>>;
+  readonly pendingArchiveTrapPlanetId: PlanetId | null;
+  readonly pendingIntelRewardRole: Role | null;
+  readonly victoryConditionAst?: VictoryConditionAstDef;
+  readonly populationHomeworldPlanetIds: readonly PlanetId[];
+  readonly rng: SeededRngState;
+  readonly outcome: GalacticVictoryOutcome | null;
+  readonly checkpointLog: readonly {
+    readonly turn: number;
+    readonly turnSlot: GalacticTurnSlot;
+    readonly subSteps: readonly GalacticCheckpointSubStep[];
+  }[];
+  readonly presentationBeats: readonly PresentationBeat[];
+  readonly nextBeatSeq: number;
+  readonly nextUnitSeq: number;
+}
+
+// --- Typed Action Payloads for all 18 Tier 3 DecisionKinds ---
+
+export interface SetupPlaceSecretsAction {
+  readonly kind: "galactic.setupPlaceSecrets";
+  readonly placements: readonly { readonly planetId: PlanetId; readonly secretId: EntityId }[];
+}
+
+export interface SetupArrangeAssignmentsAction {
+  readonly kind: "galactic.setupArrangeAssignments";
+  readonly orderedCardIds: readonly EntityId[];
+}
+
+export interface SetupDeployAction {
+  readonly kind: "galactic.setupDeploy";
+  readonly role: Role;
+  readonly unitPlacements: readonly {
+    readonly unitTemplateId: UnitTemplateId;
+    readonly planetId: PlanetId;
+    readonly environId: EnvironId;
+  }[];
+  readonly operativePlacements: readonly {
+    readonly operativeId: OperativeId;
+    readonly planetId: PlanetId;
+    readonly environId: EnvironId;
+  }[];
+}
+
+export interface DeclareTaxationAction {
+  readonly kind: "galactic.declareTaxation";
+  readonly provinceId: EntityId;
+  readonly ratesByPlanetId: Readonly<Record<PlanetId, TaxRateChoice>>;
+}
+
+export interface PayUpkeepAction {
+  readonly kind: "galactic.payUpkeep";
+  readonly paidUnitIds: readonly UnitId[];
+  readonly paidPdbPlanetIds: readonly PlanetId[];
+}
+
+export interface PurchaseUnitsAction {
+  readonly kind: "galactic.purchaseUnits";
+  readonly role: Role;
+  readonly purchases: readonly {
+    readonly unitTemplateId: UnitTemplateId;
+    readonly planetId: PlanetId;
+    readonly environId: EnvironId;
+    readonly recruitmentCategoryDeclared?: UnitRecruitmentCategory;
+    readonly useTurn1Exception?: boolean;
+  }[];
+}
+
+export interface AdjustPdbPostureAction {
+  readonly kind: "galactic.adjustPdbPosture";
+  readonly role: Role;
+  readonly adjustments: readonly {
+    readonly planetId: PlanetId;
+    readonly action: "upgrade_level" | "restore_down" | "set_up" | "set_down";
+    readonly resourceCost?: number;
+  }[];
+}
+
+export interface RevealAssignmentAction {
+  readonly kind: "galactic.revealAssignment";
+}
+
+export interface ReconstructAssignmentsAction {
+  readonly kind: "galactic.reconstructAssignments";
+  readonly orderedCardIds: readonly EntityId[];
+}
+
+export interface EmergencyMoveAction {
+  readonly kind: "galactic.emergencyMove";
+  readonly unitIds: readonly UnitId[];
+  readonly fromProvinceId: EntityId;
+  readonly toProvinceId: EntityId;
+  readonly destinationPlanetId: PlanetId;
+  readonly destinationEnvironId: EnvironId;
+}
+
+export interface RevealSecretAction {
+  readonly kind: "galactic.revealSecret";
+  readonly planetId: PlanetId;
+  readonly viaOrbitalIntel?: boolean;
+}
+
+export interface ArchiveRemoveTrapAction {
+  readonly kind: "galactic.archiveRemoveTrap";
+  readonly planetId: PlanetId;
+}
+
+export interface DeclareAtrocityAction {
+  readonly kind: "galactic.declareAtrocity";
+  readonly actorRole: Role;
+  readonly unitId: UnitId;
+  readonly atrocityKind: AtrocityKind;
+  readonly planetId: PlanetId;
+  readonly environId: EnvironId | null;
+}
+
+export interface QuestionPrisonerAction {
+  readonly kind: "galactic.questionPrisoner";
+  readonly interrogatorId: OperativeId;
+  readonly prisonerId: OperativeId;
+  readonly mode: "start" | "resolve" | "suspend_and_heal_choice";
+  readonly allowPrisonerHealing?: boolean;
+}
+
+export interface ChooseIntelRewardAction {
+  readonly kind: "galactic.chooseIntelReward";
+  readonly reward:
+    | { readonly kind: "inspect_secret"; readonly planetId: PlanetId }
+    | { readonly kind: "peek_next_assignment" }
+    | { readonly kind: "reveal_hegemony_stack"; readonly environId: EnvironId };
+}
+
+export interface OrbitalStrikeAction {
+  readonly kind: "galactic.orbitalStrike";
+  readonly actorRole: Role;
+  readonly operativeId: OperativeId;
+  readonly targetPlanetId: PlanetId;
+  readonly targetEnvironId: EnvironId;
+  readonly attributeUsed: "spaceLeadership" | "navigation";
+  readonly difficulty: number;
+  readonly forcedRoll?: number;
+}
+
+export interface ResourceTheftAction {
+  readonly kind: "galactic.resourceTheft";
+  readonly operativeId: OperativeId;
+  readonly targetPlanetId: PlanetId;
+  readonly amountStolen: number;
+  readonly deductFromHegemony?: boolean;
+}
+
+export interface SpecialQuestAction {
+  readonly kind: "galactic.specialQuest";
+  readonly questId: EntityId;
+  readonly operativeId: OperativeId;
+  readonly targetPlanetId: PlanetId;
+  readonly requiredFlags?: readonly string[];
+  readonly setFlags?: readonly string[];
+  readonly rewardResources?: number;
+  readonly choiceId?: string;
+}
+
+export type GalacticAction =
+  | SetupPlaceSecretsAction
+  | SetupArrangeAssignmentsAction
+  | SetupDeployAction
+  | DeclareTaxationAction
+  | PayUpkeepAction
+  | PurchaseUnitsAction
+  | AdjustPdbPostureAction
+  | RevealAssignmentAction
+  | ReconstructAssignmentsAction
+  | EmergencyMoveAction
+  | RevealSecretAction
+  | ArchiveRemoveTrapAction
+  | DeclareAtrocityAction
+  | QuestionPrisonerAction
+  | ChooseIntelRewardAction
+  | OrbitalStrikeAction
+  | ResourceTheftAction
+  | SpecialQuestAction;
+
+export interface GalacticDecisionPrompt {
+  readonly promptId: PromptId;
+  readonly role: Role;
+  readonly kind: GalacticDecisionKind;
+  readonly passLabel: string | null;
+  readonly context: Readonly<Record<string, unknown>>;
+}
+
+export type GalacticValidationResult =
+  | { readonly valid: true }
+  | { readonly valid: false; readonly reason: string };
+
+export interface GalacticStepResult {
+  readonly state: GalacticState;
+  readonly beats: readonly PresentationBeat[];
+  readonly detail?: Readonly<Record<string, unknown>>;
+}
