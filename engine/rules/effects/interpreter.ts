@@ -24,6 +24,7 @@ import {
   appendDomainEvent,
   applyEnvironDetectionContagion,
   checkRebellionStoppedNote3,
+  clearDanglingPrisonerGuards,
   enforceCampRemovalForPlanet,
   findCharacterDef,
   findEnvironDef,
@@ -175,23 +176,25 @@ function killOperativeById(
   nextState = disposeOperativePossessions(nextState, operativeId, "killed");
   const nextBoard = requireBoard(nextState);
   const latestOp = nextBoard.operatives[operativeId]!;
-  nextState = pruneMissionGroupsToActiveMembers({
-    ...nextState,
-    board: {
-      ...nextBoard,
-      operatives: {
-        ...nextBoard.operatives,
-        [operativeId]: {
-          ...latestOp,
-          lane: "eliminated",
-          environId: null,
-          detected: false,
-          transportId: null,
-          guardedById: null,
+  nextState = clearDanglingPrisonerGuards(
+    pruneMissionGroupsToActiveMembers({
+      ...nextState,
+      board: {
+        ...nextBoard,
+        operatives: {
+          ...nextBoard.operatives,
+          [operativeId]: {
+            ...latestOp,
+            lane: "eliminated",
+            environId: null,
+            detected: false,
+            transportId: null,
+            guardedById: null,
+          },
         },
       },
-    },
-  });
+    }),
+  );
 
   const ev = appendDomainEvent(nextState, "operative.killed", ctx.actorRole, "public", {
     operativeId,
@@ -256,22 +259,24 @@ function captureOperativeById(
         null)
       : null;
 
-  nextState = pruneMissionGroupsToActiveMembers({
-    ...nextState,
-    board: {
-      ...nextBoard,
-      operatives: {
-        ...nextBoard.operatives,
-        [operativeId]: {
-          ...latestOp,
-          lane: "prisoner",
-          detected: false,
-          transportId: null,
-          guardedById: guard,
+  nextState = clearDanglingPrisonerGuards(
+    pruneMissionGroupsToActiveMembers({
+      ...nextState,
+      board: {
+        ...nextBoard,
+        operatives: {
+          ...nextBoard.operatives,
+          [operativeId]: {
+            ...latestOp,
+            lane: "prisoner",
+            detected: false,
+            transportId: null,
+            guardedById: guard,
+          },
         },
       },
-    },
-  });
+    }),
+  );
 
   const ev = appendDomainEvent(nextState, "operative.captured", captorRole, "public", {
     operativeId,
@@ -698,13 +703,13 @@ function executeSingleEffect(
           revealed: true,
         };
       }
-      nextState = {
+      nextState = clearDanglingPrisonerGuards({
         ...nextState,
         board: {
           ...requireBoard(nextState),
           units: nextUnits,
         },
-      };
+      });
       for (const id of selectedIds) {
         const u = board.units[id]!;
         const ev = appendDomainEvent(nextState, "unit.eliminated", ctx.actorRole, "public", {
@@ -894,13 +899,13 @@ function executeSingleEffect(
         }
       }
 
-      nextState = {
+      nextState = clearDanglingPrisonerGuards({
         ...nextState,
         board: {
           ...requireBoard(nextState),
           units: nextUnits,
         },
-      };
+      });
 
       const ev = appendDomainEvent(nextState, "units.subverted", ctx.actorRole, "public", {
         environId: ctx.environId,

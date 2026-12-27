@@ -1671,9 +1671,7 @@ export function createRulesQuerySet(
       const planets = view.planets ?? [];
       let insControlled = 0;
       let hegControlled = 0;
-      const elimCounts = (
-        view as { readonly eliminatedOperativeCountsByRole?: Partial<Record<Role, number>> }
-      ).eliminatedOperativeCountsByRole;
+      const elimCounts = view.eliminatedOperativeCountsByRole;
 
       for (const p of planets) {
         if (p.controlState === "insurgent_controlled") {

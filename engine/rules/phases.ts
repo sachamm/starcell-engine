@@ -802,10 +802,19 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             return ids.sort(compareOrdinal);
           };
 
+          const hasUnmovedInTransitOps = (st: GameState): boolean => {
+            if (st.turn !== 1) return false;
+            const bCur = requireBoard(st);
+            return Object.values(bCur.operatives).some(
+              (o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment,
+            );
+          };
+
           if (input?.kind === "child_complete") {
             const prompted = makePrompt(state, activeRole, "ops.move", {
               role: activeRole,
               movedEntityIds: listMovedIds(state),
+              hasInTransitOperatives: hasUnmovedInTransitOps(state),
             });
             const allocated = makePhasePromptFrame(prompted.state);
             return {
@@ -859,6 +868,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const prompted = makePrompt(nextState, activeRole, "ops.move", {
                 role: activeRole,
                 movedEntityIds: listMovedIds(nextState),
+                hasInTransitOperatives: hasUnmovedInTransitOps(nextState),
               });
               const allocated = makePhasePromptFrame(prompted.state);
               return {
@@ -880,6 +890,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const prompted = makePrompt(nextState, activeRole, "ops.move", {
                 role: activeRole,
                 movedEntityIds: listMovedIds(nextState),
+                hasInTransitOperatives: hasUnmovedInTransitOps(nextState),
               });
               const allocated = makePhasePromptFrame(prompted.state);
               return {
@@ -963,6 +974,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   const prompted = makePrompt(state, activeRole, "ops.move", {
                     role: activeRole,
                     movedEntityIds: listMovedIds(state),
+                    hasInTransitOperatives: hasUnmovedInTransitOps(state),
                   });
                   const allocated = makePhasePromptFrame(prompted.state);
                   return {
@@ -1088,6 +1100,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 const prompted = makePrompt(state, activeRole, "ops.move", {
                   role: activeRole,
                   movedEntityIds: listMovedIds(state),
+                  hasInTransitOperatives: hasUnmovedInTransitOps(state),
                 });
                 const allocated = makePhasePromptFrame(prompted.state);
                 return {
@@ -1321,6 +1334,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           const prompted = makePrompt(state, activeRole, "ops.move", {
             role: activeRole,
             movedEntityIds: listMovedIds(state),
+            hasInTransitOperatives: hasUnmovedInTransitOps(state),
           });
           const allocated = makePhasePromptFrame(prompted.state);
           return {
@@ -1902,6 +1916,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 const rawAsgnItems =
                   (asgn as { readonly declaredItemIds?: readonly PossessionId[] }).declaredItemIds ??
                   asgn.declaredPossessionIds ??
+                  (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ??
                   [];
                 const validDeclaredPoss = isCamp
                   ? []

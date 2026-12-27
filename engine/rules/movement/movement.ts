@@ -6,6 +6,7 @@ import type {
 import type { OperativeId, UnitId } from "../../core/ids.js";
 import type { GameState, OperativeState, TransportState, UnitState } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
+import { clearDanglingPrisonerGuards } from "../effects/helpers.js";
 import {
   allocateFrameId,
   appendDomainEvent,
@@ -91,7 +92,7 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
       frame.destinationEnvironId,
       frame.role,
     );
-    let nextState: GameState = { ...state, board: nextBoard };
+    let nextState: GameState = clearDanglingPrisonerGuards({ ...state, board: nextBoard });
     nextState = appendDomainEvent(nextState, {
       kind: "movement.foot_completed",
       actorRole: frame.role,
@@ -624,7 +625,7 @@ function finishTransportLanding(
     frame.destinationEnvironId,
     frame.role,
   );
-  let nextState: GameState = { ...state, board: nextBoard };
+  let nextState: GameState = clearDanglingPrisonerGuards({ ...state, board: nextBoard });
   nextState = appendDomainEvent(nextState, {
     kind: "movement.transport_landed",
     actorRole: frame.role,
@@ -742,7 +743,7 @@ function finishEscortLanding(
     }
   }
 
-  let nextState: GameState = {
+  let nextState: GameState = clearDanglingPrisonerGuards({
     ...state,
     board: {
       ...board,
@@ -750,7 +751,7 @@ function finishEscortLanding(
       operatives: nextOps,
       transports: nextTransports,
     },
-  };
+  });
   nextState = appendDomainEvent(nextState, {
     kind: "movement.escort_landed",
     actorRole: frame.role,

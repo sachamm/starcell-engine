@@ -36,6 +36,7 @@ import type {
   StarSystemBoardState,
   UnitState,
 } from "../../core/state.js";
+import { clearDanglingPrisonerGuards } from "../effects/helpers.js";
 import { shouldKeepMobileRevealed } from "../policies/index.js";
 import {
   classifyMilitaryPresence,
@@ -459,7 +460,7 @@ export function eliminateUnitWithReveal(
     environId: null,
     revealed: true, // RUL-19: eliminated concealed units are permanently revealed
   };
-  let nextState: GameState = {
+  let nextState: GameState = clearDanglingPrisonerGuards({
     ...state,
     board: {
       ...board,
@@ -468,7 +469,7 @@ export function eliminateUnitWithReveal(
         [unitId]: nextUnit,
       },
     },
-  };
+  });
   nextState = appendDomainEvent(nextState, {
     kind: "unit.eliminated",
     actorRole: unit.role,

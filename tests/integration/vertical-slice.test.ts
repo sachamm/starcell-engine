@@ -8,12 +8,14 @@ import { checkStateInvariants } from "../../engine/core/invariants.js";
 import type { Role, ScenarioId } from "../../engine/core/ids.js";
 import { verifyReplay } from "../../engine/core/replay.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
+import { clearDanglingPrisonerGuards } from "../../engine/rules/effects/helpers.js";
 import {
   buildPublicCatalog,
   createStarSystemKernel,
   createStarSystemSession,
   type StarSystemSession,
 } from "../../engine/rules/star-system.js";
+import { buildLiveOddsCard } from "../../engine/ui/view-model/live-decision.js";
 
 const SANDBOX_DIR = path.resolve(process.cwd(), "examples/minimal-sandbox");
 
@@ -412,4 +414,101 @@ test("Gate I.4: Full Autonomous Matches (RandomLegalAgent vs StarSystemHeuristic
     assert.ok(outcome.winner === "insurgent" || outcome.winner === "hegemony");
     assert.ok(stats.decisions > 0);
   }
+});
+
+test("Cross-Track Integration Regressions: prisoner guard cleanup, 0-unit military search gating, ops.move hasInTransitOperatives, and multi-step missions.assign odds", async () => {
+  const campaign = loadSandboxCampaign();
+  const session = createStarSystemSession(campaign, "scn_flashpoint", "cross-track-reg-1");
+
+  // 1. Eliminating a guard clears dangling guardedById so Track A checkStateInvariants passes cleanly
+  const snap = session.host.getStateSnapshot();
+  const board = snap.board!;
+  const stateWithKilledGuard = clearDanglingPrisonerGuards({
+    ...snap,
+    board: {
+      ...board,
+      operatives: {
+        ...board.operatives,
+        op_heg_01: { ...board.operatives["op_heg_01"]!, lane: "eliminated", environId: null, transportId: null },
+        op_ins_05: { ...board.operatives["op_ins_05"]!, lane: "prisoner", environId: "env_01", guardedById: "op_heg_01" },
+      },
+    },
+  });
+  assert.equal(stateWithKilledGuard.board!.operatives["op_ins_05"]!.guardedById, null);
+  const inv = checkStateInvariants(stateWithKilledGuard);
+  assert.equal(inv.ok, true, inv.ok ? "" : inv.violations.map((v) => v.message).join("; "));
+
+  // 2. search.declare disables "military" when searchingRole has 0 friendly military units in target environ
+  const hegView = await session.hegemonyClient.getView();
+  const emptyMilView = {
+    ...hegView.observed,
+    planets: (hegView.observed.planets ?? []).map((p) => ({
+      ...p,
+      environs: p.environs.map((e) => (e.id === "env_03" ? { ...e, military: [] } : e)),
+    })),
+  };
+  const searchPrompt = {
+    promptId: "prm_test_search",
+    role: "hegemony" as const,
+    kind: "search.declare" as const,
+    context: { environId: "env_03", remainingSearchTypes: ["military", "operative"] },
+  };
+  const searchLegal = session.kernel.intents.legalFor(emptyMilView, searchPrompt, hegView.catalog);
+  assert.equal(searchLegal.mode, "composed");
+  if (searchLegal.mode === "composed") {
+    const milOpt = searchLegal.builder.describe({}).options.find((o) => o.id === "military");
+    assert.equal(milOpt?.enabled, false);
+    assert.equal(searchLegal.builder.build({ searchType: "military" }), null);
+  }
+
+  // 3. ops.move does NOT offer no-op Turn 1 destinations when hasInTransitOperatives is false
+  const movePrompt = {
+    promptId: "prm_test_move",
+    role: "hegemony" as const,
+    kind: "ops.move" as const,
+    context: { role: "hegemony", movedEntityIds: [], hasInTransitOperatives: false },
+  };
+  const emptyBoardMoveView = {
+    ...hegView.observed,
+    turn: 1,
+    planets: (hegView.observed.planets ?? []).map((p) => ({
+      ...p,
+      environs: p.environs.map((e) => ({ ...e, military: [], operatives: [] })),
+    })),
+  };
+  const moveLegal = session.kernel.intents.legalFor(emptyBoardMoveView, movePrompt, hegView.catalog);
+  assert.equal(moveLegal.mode, "composed");
+  if (moveLegal.mode === "composed") {
+    const optIds = moveLegal.builder.describe({}).options.map((o) => o.id);
+    assert.deepEqual(optIds, ["end_movement"]);
+  }
+
+  // 4. buildLiveOddsCard renders exact Mission Summary for Track B multi-step missions.assign payload
+  const insView = await session.insurgentClient.getView();
+  const missionPrompt = {
+    promptId: "prm_test_assign",
+    role: "insurgent" as const,
+    kind: "missions.assign" as const,
+    context: { environId: "env_01" },
+  };
+  const missionCard = buildLiveOddsCard(
+    missionPrompt,
+    insView.observed,
+    insView.catalog,
+    session.queries,
+    {
+      assignments: [{ environId: "env_01", missionCode: "R", memberIds: ["op_ins_01"] }],
+    },
+    {
+      kind: "missions.assign",
+      payload: {
+        assignments: [{ environId: "env_01", missionCode: "R", memberIds: ["op_ins_01"] }],
+      },
+    },
+    "Commit Mission Assignments",
+    true,
+    null,
+  );
+  assert.notEqual(missionCard.knowledge.tier, "unknown");
+  assert.equal(missionCard.outcomeBar.label.includes("Preview unavailable"), false);
 });

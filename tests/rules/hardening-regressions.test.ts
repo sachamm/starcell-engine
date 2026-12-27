@@ -516,10 +516,15 @@ test("R2-P2-2 & R2-P2-3: Search preserves Military Leadership bonus, excludes le
   const ctx = kernel.context;
   const services = { context: ctx, profiles: kernel.profiles, modifiers: kernel.modifiers };
 
+  const firstHegUnit = Object.values(snap.board!.units).find((u) => u.role === "hegemony")!;
   const state: GameState = {
     ...snap,
     board: {
       ...snap.board!,
+      units: {
+        ...snap.board!.units,
+        [firstHegUnit.id]: { ...firstHegUnit, status: "on_map", environId: "env_01" },
+      },
       operatives: {
         ...snap.board!.operatives,
         op_heg_01: { ...snap.board!.operatives["op_heg_01"]!, environId: "env_01", lane: "military_stack" },

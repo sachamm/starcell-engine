@@ -2,7 +2,7 @@ import type { OperativeId, PossessionId } from "../../core/ids.js";
 import { rollDie } from "../../core/rng.js";
 import type { GameState, OperativeState, PossessionState } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
-import { pruneMissionGroupsToActiveMembers } from "../effects/helpers.js";
+import { clearDanglingPrisonerGuards, pruneMissionGroupsToActiveMembers } from "../effects/helpers.js";
 import { isDetectionOptional } from "../policies/index.js";
 import {
   appendDomainEvent,
@@ -301,15 +301,17 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
     }
   }
 
-  nextState = pruneMissionGroupsToActiveMembers({
-    ...nextState,
-    board: {
-      ...currentBoard,
-      operatives: nextOps,
-      possessions: nextPossessions,
-      transports: nextTransports,
-    },
-  });
+  nextState = clearDanglingPrisonerGuards(
+    pruneMissionGroupsToActiveMembers({
+      ...nextState,
+      board: {
+        ...currentBoard,
+        operatives: nextOps,
+        possessions: nextPossessions,
+        transports: nextTransports,
+      },
+    }),
+  );
 
   nextState = appendDomainEvent(nextState, {
     kind: "detection.resolved",

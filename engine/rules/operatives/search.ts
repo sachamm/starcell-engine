@@ -323,6 +323,9 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
 
       // RC2-P1-2: Validate role, same Environ, non-prisoner lane, and non-disabled status on every searcher AND leader!
       if (searchType === "military") {
+        if (getUnitsInEnviron(board, frame.targetEnvironId, frame.searchingRole).length === 0) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
         if (leaderId !== null) {
           const leaderOp = board.operatives[leaderId];
           const leaderDef = findCharacterDef(services.context.campaign, leaderId);
@@ -562,7 +565,11 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
     });
     nextState = ev.state;
 
-    if (found) {
+    const squadUnits =
+      searchType === "military"
+        ? getUnitsInEnviron(requireBoard(nextState), frame.targetEnvironId, frame.searchingRole)
+        : [];
+    if (found && (searchType !== "military" || squadUnits.length > 0)) {
       // Push immediate OperativeCombatFrame (optional engage in Search Phase B)
       const combatAlloc = allocateId(nextState, "frame", "opcombat");
       nextState = combatAlloc.state;
@@ -574,10 +581,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
         environId: frame.targetEnvironId,
         attackerRole: frame.searchingRole,
         defenderRole: hidingRole,
-        attackerIds:
-          searchType === "military"
-            ? getUnitsInEnviron(requireBoard(nextState), frame.targetEnvironId, frame.searchingRole).map((u) => u.id)
-            : [...searcherIds],
+        attackerIds: searchType === "military" ? squadUnits.map((u) => u.id) : [...searcherIds],
         defenderIds,
         activeDefenderIds: defenderIds,
         inactiveDefenderIds: [],

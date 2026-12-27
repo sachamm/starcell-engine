@@ -19,6 +19,7 @@ import { evaluateCondition } from "../effects/conditions.js";
 import {
   allocateId,
   appendDomainEvent,
+  clearDanglingPrisonerGuards,
   findCharacterDef,
   findCreatureDef,
   findSpeciesDef,
@@ -408,7 +409,7 @@ function applyWoundsToOperatives(
       const disposed = disposeOperativeEquipment(nextState, id, "killed", context);
       nextState = disposed.state;
       const b2 = requireBoard(nextState);
-      nextState = {
+      nextState = clearDanglingPrisonerGuards({
         ...nextState,
         board: {
           ...b2,
@@ -425,7 +426,7 @@ function applyWoundsToOperatives(
             },
           },
         },
-      };
+      });
       killedIds.push(id);
     } else {
       nextState = {
@@ -1041,16 +1042,23 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         const disposed = disposeOperativeEquipment(nextState, targetId, "killed", context);
         nextState = disposed.state;
         const b2 = requireBoard(nextState);
-        nextState = {
+        nextState = clearDanglingPrisonerGuards({
           ...nextState,
           board: {
             ...b2,
             operatives: {
               ...b2.operatives,
-              [targetId]: { ...b2.operatives[targetId]!, lane: "eliminated", environId: null },
+              [targetId]: {
+                ...b2.operatives[targetId]!,
+                lane: "eliminated",
+                environId: null,
+                detected: false,
+                transportId: null,
+                guardedById: null,
+              },
             },
           },
-        };
+        });
       } else {
         const captor = victorRole;
         const disposed = disposeOperativeEquipment(nextState, targetId, "captured", context, { captorRole: captor });
@@ -1058,7 +1066,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         const preferredGuards = captor === frame.defenderRole ? frame.defenderIds : frame.attackerIds;
         const guardId = findCaptorGuardId(nextState, frame.environId, captor, preferredGuards);
         const b2 = requireBoard(nextState);
-        nextState = {
+        nextState = clearDanglingPrisonerGuards({
           ...nextState,
           board: {
             ...b2,
@@ -1072,7 +1080,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
               },
             },
           },
-        };
+        });
       }
     }
     return finishCombat(nextState, { resolvedDisabled: choice, targetId });
@@ -1522,7 +1530,7 @@ function finalizeCombatRound(
       // R2-P1-8: Assign captor guard on combat capture
       const guardId = findCaptorGuardId(nextState, frame.environId, captor, survivingAttackerIds);
       const b2 = requireBoard(nextState);
-      nextState = {
+      nextState = clearDanglingPrisonerGuards({
         ...nextState,
         board: {
           ...b2,
@@ -1536,7 +1544,7 @@ function finalizeCombatRound(
             },
           },
         },
-      };
+      });
       newCaptives.push(picked);
     }
   }

@@ -463,9 +463,19 @@ export function listEligibleDrawerItemIds(
   }
 
   const ctx = prompt.context;
+  const rawAssignments = Array.isArray(draft["assignments"])
+    ? (draft["assignments"] as readonly Record<string, unknown>[])
+    : [];
+  const lastAssignment =
+    rawAssignments.length > 0 ? rawAssignments[rawAssignments.length - 1] : undefined;
+
   const scopedEnvId =
     (typeof draft["originEnvironId"] === "string" ? draft["originEnvironId"] : null) ??
     (typeof draft["environId"] === "string" ? draft["environId"] : null) ??
+    (typeof draft["_envId"] === "string" ? draft["_envId"] : null) ??
+    (typeof lastAssignment?.["environId"] === "string"
+      ? (lastAssignment["environId"] as string)
+      : null) ??
     (typeof ctx["environId"] === "string" ? ctx["environId"] : null);
 
   let participantIds: ReadonlySet<string> | null = null;
@@ -512,10 +522,28 @@ export function listEligibleDrawerItemIds(
     participantIds = new Set(
       (ctx["defenderIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
     );
-  } else if (prompt.kind === "missions.assign" && Array.isArray(draft["memberIds"])) {
-    participantIds = new Set(
-      (draft["memberIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
-    );
+  } else if (prompt.kind === "missions.assign") {
+    if (Array.isArray(draft["memberIds"])) {
+      participantIds = new Set(
+        (draft["memberIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
+      );
+    } else if (rawAssignments.length > 0) {
+      const assignedMembers = new Set<string>();
+      for (const asgn of rawAssignments) {
+        if (Array.isArray(asgn["memberIds"])) {
+          for (const mid of asgn["memberIds"] as readonly unknown[]) {
+            if (typeof mid === "string") assignedMembers.add(mid);
+          }
+        }
+      }
+      if (assignedMembers.size > 0) {
+        participantIds = assignedMembers;
+      }
+    } else if (Array.isArray(draft["_memberIds"])) {
+      participantIds = new Set(
+        (draft["_memberIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
+      );
+    }
   }
 
   const allowedLanes: readonly string[] =
@@ -1417,13 +1445,32 @@ export function buildLiveOddsCard(
     prompt.kind === "missions.chooseEnviron" ||
     prompt.kind === "missions.bonusOrder"
   ) {
+    const rawAssignments = Array.isArray(draft["assignments"])
+      ? (draft["assignments"] as readonly Record<string, unknown>[])
+      : Array.isArray(payload?.["assignments"])
+        ? (payload["assignments"] as readonly Record<string, unknown>[])
+        : [];
+    const lastAsgn =
+      rawAssignments.length > 0 ? rawAssignments[rawAssignments.length - 1] : undefined;
+    const missionEnvId =
+      draftEnvId ??
+      asNonEmptyString(draft["_envId"]) ??
+      asNonEmptyString(lastAsgn?.["environId"]);
     const rawCode = asNonEmptyString(
-      draft["missionCode"] ?? payload?.["missionCode"] ?? ctx["missionCode"],
+      draft["missionCode"] ??
+        payload?.["missionCode"] ??
+        lastAsgn?.["missionCode"] ??
+        draft["_code"] ??
+        ctx["missionCode"],
     );
     const memberIds = asStringArray(
-      draft["memberIds"] ?? payload?.["memberIds"] ?? ctx["memberIds"],
+      draft["memberIds"] ??
+        payload?.["memberIds"] ??
+        lastAsgn?.["memberIds"] ??
+        draft["_memberIds"] ??
+        ctx["memberIds"],
     );
-    if (draftEnvId === null || rawCode === null || memberIds.length === 0) {
+    if (missionEnvId === null || rawCode === null || memberIds.length === 0) {
       return buildUnavailablePreviewCard(
         "Mission Summary",
         "Preview unavailable: select a mission code, environ, and participating operatives.",
@@ -1433,7 +1480,7 @@ export function buildLiveOddsCard(
       );
     }
     const preview = queries.previewMissionSummary(observed, catalog, {
-      environId: draftEnvId,
+      environId: missionEnvId,
       missionCode: rawCode as MissionCode,
       memberIds,
       ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),

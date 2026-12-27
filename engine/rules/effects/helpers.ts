@@ -541,3 +541,51 @@ export function resolveChooserRole(
   }
   return actorRole;
 }
+
+/**
+ * Clears `guardedById` to `null` on any prisoner whose guard is no longer a valid
+ * co-located (or in-transit) opposing operative or military unit.
+ * Preserves `lane: "prisoner"` so `StabilizationFrame` can reconcile custody
+ * (`custody.assignGuard` or automatic prisoner release).
+ */
+export function clearDanglingPrisonerGuards(state: GameState): GameState {
+  const board = state.board;
+  if (board === undefined) return state;
+  let changed = false;
+  const nextOps = { ...board.operatives };
+  for (const op of Object.values(board.operatives)) {
+    if (op.lane !== "prisoner" || op.guardedById === null) continue;
+    const guardOp = board.operatives[op.guardedById];
+    const guardUnit = board.units[op.guardedById];
+    let valid = false;
+    if (guardOp !== undefined) {
+      const validLane =
+        guardOp.lane === "military_stack" ||
+        guardOp.lane === "mission_stack" ||
+        guardOp.lane === "in_transit";
+      valid =
+        guardOp.role !== op.role &&
+        validLane &&
+        (guardOp.lane === "in_transit" || guardOp.environId === op.environId);
+    } else if (guardUnit !== undefined) {
+      const validStatus =
+        guardUnit.status === "on_map" || guardUnit.status === "in_transit";
+      valid =
+        guardUnit.role !== op.role &&
+        validStatus &&
+        (guardUnit.status === "in_transit" || guardUnit.environId === op.environId);
+    }
+    if (!valid) {
+      nextOps[op.id] = { ...op, guardedById: null };
+      changed = true;
+    }
+  }
+  if (!changed) return state;
+  return {
+    ...state,
+    board: {
+      ...board,
+      operatives: nextOps,
+    },
+  };
+}

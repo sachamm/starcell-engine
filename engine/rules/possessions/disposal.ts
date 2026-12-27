@@ -10,6 +10,7 @@ import type { GameState, OperativeState, PossessionState, TransportState } from 
 import type { RuleContext } from "../contracts.js";
 import {
   appendDomainEvent,
+  clearDanglingPrisonerGuards,
   findCharacterDef,
   findPossessionDef,
   findTransportDef,
@@ -198,15 +199,17 @@ export function disposeDetectionElimination(
     }
   }
 
-  const nextState: GameState = pruneMissionGroupsToActiveMembers({
-    ...state,
-    board: {
-      ...board,
-      transports: nextTransports,
-      operatives: nextOps,
-      possessions: nextPoss,
-    },
-  });
+  const nextState: GameState = clearDanglingPrisonerGuards(
+    pruneMissionGroupsToActiveMembers({
+      ...state,
+      board: {
+        ...board,
+        transports: nextTransports,
+        operatives: nextOps,
+        possessions: nextPoss,
+      },
+    }),
+  );
   const ev = appendDomainEvent(nextState, "transport.destroyed_in_detection", actorRole, "public", {
     transportId,
     eliminatedOperativeIds: [...aboardSet].sort(compareOrdinal),

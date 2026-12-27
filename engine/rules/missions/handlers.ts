@@ -1524,11 +1524,19 @@ function buildInterruptFrameFromSideEffects(
 
   for (const eff of sideEffects) {
     if (eff.kind === "trigger_search") {
-      // RUL-12: search 1 random unsearched active group
+      // RUL-12: search 1 random unsearched active group (only using search types actually available in Environ)
       const unsearched = getSurvivingOperativeGroups(state, environId, phasingRole).filter(
         (g) => !eff.onlyUnsearchedGroup || !g.searchedThisPhase,
       );
       if (unsearched.length === 0) continue;
+      const hasEnemyMil = getUnitsInEnviron(board, environId, enemyRole).length > 0;
+      const hasEnemyOps = getOperativesInEnviron(board, environId, enemyRole).some(
+        (o) => (o.lane === "mission_stack" || o.lane === "military_stack") && !o.disabledThisPhase,
+      );
+      const remainingSearchTypes: ("military" | "operative")[] = [];
+      if (hasEnemyMil) remainingSearchTypes.push("military");
+      if (eff.allowTwoSearches && hasEnemyOps) remainingSearchTypes.push("operative");
+      if (remainingSearchTypes.length === 0) continue;
       const draw = nextInt(state.rng, 0, unsearched.length - 1, "dice");
       const picked = unsearched[draw.value]!;
       let nextState: GameState = {
@@ -1550,7 +1558,7 @@ function buildInterruptFrameFromSideEffects(
         searchingRole: enemyRole,
         targetEnvironId: environId,
         targetGroupId: picked.id,
-        remainingSearchTypes: eff.allowTwoSearches ? ["military", "operative"] : ["military"],
+        remainingSearchTypes,
         chosenOrder: [],
         detachedOperativeIds: [],
         revealedMilitaryGrantIds: [],

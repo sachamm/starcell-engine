@@ -1250,7 +1250,14 @@ export function createIntentKernel(): IntentKernel {
 
         case "ops.move": {
           const allEnvOpts = listAllEnvironOptions(view, catalog);
-          const hasInTransit = (view.planets ?? []).length > 0 && view.turn === 1;
+          const hasInTransit =
+            ctx["hasInTransitOperatives"] === true ||
+            (ctx["hasInTransitOperatives"] === undefined &&
+              view.turn === 1 &&
+              prompt.role === "insurgent" &&
+              (view.planets ?? []).every((p) =>
+                p.environs.every((e) => !e.operatives.some((o) => o.role === "insurgent")),
+              ));
           const movedEntityIds = new Set<string>(
             Array.isArray(ctx["movedEntityIds"]) ? (ctx["movedEntityIds"] as readonly string[]) : [],
           );
@@ -1944,9 +1951,13 @@ export function createIntentKernel(): IntentKernel {
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
           const searcherOpIds: string[] = [];
           const eligibleLeaderIds: string[] = [];
+          let hasFriendlyMilitary = envId === null;
           if (envId !== null) {
             const found = findObservedEnviron(view, envId);
             if (found !== null) {
+              hasFriendlyMilitary = found.environ.military.some(
+                (m) => m.role === prompt.role && (m.kind === "revealed_unit" || m.count > 0),
+              );
               for (const op of found.environ.operatives) {
                 if (
                   op.role === prompt.role &&
@@ -1977,11 +1988,13 @@ export function createIntentKernel(): IntentKernel {
             {
               id: "military",
               label: "Military Search (commits all units)",
-              enabled: remaining.includes("military"),
+              enabled: remaining.includes("military") && hasFriendlyMilitary,
               data: { searchType: "military", leaderId: eligibleLeaderIds[0] ?? null },
               ...(!remaining.includes("military")
                 ? { disabledReason: "Military search already conducted in this Environ." }
-                : {}),
+                : !hasFriendlyMilitary
+                  ? { disabledReason: "No friendly military units available in this Environ." }
+                  : {}),
             },
             {
               id: "operative",
@@ -2020,6 +2033,9 @@ export function createIntentKernel(): IntentKernel {
               }
             }
             if (st === "military") {
+              if (!hasFriendlyMilitary) {
+                return "Military search requires at least one friendly military unit in this Environ.";
+              }
               const leaderId = draft["leaderId"];
               if (leaderId !== undefined && leaderId !== null) {
                 if (typeof leaderId !== "string" || consumed.has(leaderId) || !leaderSet.has(leaderId)) {
