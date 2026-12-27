@@ -514,6 +514,8 @@ export function validatePurchaseUnits(
 
   let totalCost = 0;
   const poolDelta = new Map<UnitTemplateId, number>();
+  const environArrivals = new Map<EnvironId, number>();
+  const existingByEnviron = new Map<EnvironId, number>();
 
   for (const item of action.purchases) {
     const tpl = Object.hasOwn(state.unitTemplates, item.unitTemplateId)
@@ -550,6 +552,27 @@ export function validatePurchaseUnits(
     }
     if (environ === undefined || environ.planetId !== planet.id || environ.devastated) {
       return { valid: false, reason: `Environ "${item.environId}" is invalid or devastated.` };
+    }
+
+    if (environ.size !== undefined) {
+      let existing = existingByEnviron.get(item.environId);
+      if (existing === undefined) {
+        existing = 0;
+        for (const u of Object.values(state.units)) {
+          if (u.status === "on_map" && u.role === action.role && u.environId === item.environId) {
+            existing += 1;
+          }
+        }
+        existingByEnviron.set(item.environId, existing);
+      }
+      const arrivals = (environArrivals.get(item.environId) ?? 0) + 1;
+      if (existing + arrivals > environ.size) {
+        return {
+          valid: false,
+          reason: `Purchase deployment exceeds environ "${item.environId}" stacking capacity (${existing + arrivals} > ${environ.size}).`,
+        };
+      }
+      environArrivals.set(item.environId, arrivals);
     }
 
     // Force-pool inventory exhaustion check (prototype-safe Map accumulator + Object.hasOwn)
@@ -780,14 +803,25 @@ export function applyLocalUprisingMilitia(
   for (let i = 0; i < spawnCount; i += 1) {
     const unitId = `gal-unit-${nextUnitSeq}`;
     nextUnitSeq += 1;
+    let isWithheld = false;
+    if (environ.size !== undefined) {
+      let onMapFriendlyCount = 0;
+      for (const u of Object.values(updatedUnits)) {
+        if (u.status === "on_map" && u.role === "insurgent" && u.environId === environ.id) {
+          onMapFriendlyCount += 1;
+        }
+      }
+      isWithheld = onMapFriendlyCount >= environ.size;
+    }
     updatedUnits[unitId] = {
       id: unitId,
       templateId: params.militiaTemplateId,
       role: "insurgent",
-      provinceId: planet.provinceId,
-      planetId: planet.id,
-      environId: environ.id,
-      status: "on_map",
+      provinceId: isWithheld ? null : planet.provinceId,
+      planetId: isWithheld ? null : planet.id,
+      environId: isWithheld ? null : environ.id,
+      originEnvironId: environ.id,
+      status: isWithheld ? "withheld" : "on_map",
       revealed: true,
     };
     spawnedIds.push(unitId);

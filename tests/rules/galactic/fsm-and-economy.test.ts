@@ -2009,4 +2009,116 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     s = resolveGalacticEventStage(s).state;
     assert.equal(s.planets["p_05"]?.loyalty, 1);
   });
+
+  it("enforces destination stacking limits on unit purchases and setup deployments", () => {
+    const base = createGalacticTestState({
+      turn: 2,
+      stage: "resource_administration",
+      setupStage: "complete",
+      hegemonyResources: 50,
+    });
+    const purchaseState = {
+      ...base,
+      activeRole: "hegemony" as const,
+      upkeepCompletedThisTurn: true,
+      resourceAdminSubStage: "purchase" as const,
+      purchaseCompletedByRole: { hegemony: false, insurgent: false },
+    };
+
+    // Purchasing 3 heg_vet into empty size-2 env_p_05 is rejected without charging resources
+    assert.equal(
+      validateGalacticAction(purchaseState, {
+        kind: "galactic.purchaseUnits",
+        role: "hegemony",
+        purchases: [
+          { unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" },
+          { unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" },
+          { unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" },
+        ],
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      applyGalacticAction(purchaseState, {
+        kind: "galactic.purchaseUnits",
+        role: "hegemony",
+        purchases: [
+          { unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" },
+          { unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" },
+          { unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" },
+        ],
+      }),
+    );
+    assert.equal(purchaseState.resources.hegemony, 50);
+
+    // Purchasing 1 heg_vet into full size-2 env_p_05 is rejected
+    const fullState = {
+      ...purchaseState,
+      units: {
+        u_h1: {
+          id: "u_h1",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_h2: {
+          id: "u_h2",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(fullState, {
+        kind: "galactic.purchaseUnits",
+        role: "hegemony",
+        purchases: [{ unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" }],
+      }).valid,
+      false,
+    );
+
+    // Purchasing 1 heg_vet into size-2 env_p_05 with 1 existing occupant succeeds
+    const oneOccState = {
+      ...purchaseState,
+      units: { u_h1: fullState.units.u_h1 },
+    };
+    const bought = applyGalacticAction(oneOccState, {
+      kind: "galactic.purchaseUnits",
+      role: "hegemony",
+      purchases: [{ unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" }],
+    }).state;
+    assert.equal(
+      Object.values(bought.units).filter((u) => u.status === "on_map" && u.environId === "env_p_05")
+        .length,
+      2,
+    );
+
+    // setupDeploy rejects placing 3 units into size-2 env_p_05
+    const setupState = createGalacticTestState({
+      stage: "setup",
+      setupStage: "setup_deploy_hegemony",
+    });
+    assert.equal(
+      validateGalacticAction(setupState, {
+        kind: "galactic.setupDeploy",
+        role: "hegemony",
+        unitPlacements: [
+          { unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" },
+          { unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" },
+          { unitTemplateId: "heg_vet", planetId: "p_05", environId: "env_p_05" },
+        ],
+        operativePlacements: [],
+      }).valid,
+      false,
+    );
+  });
 });

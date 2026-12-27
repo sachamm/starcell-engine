@@ -26,6 +26,7 @@ import {
   executeGalacticEventEffects,
   expireGalacticOperativeStatModifiers,
   type GalacticEventSelectionMaps,
+  placeGalacticWithheldUnits,
   recomputeGalacticPlanetsControl,
 } from "./events.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/planet-control.js";
@@ -111,6 +112,8 @@ export function validateSetupDeploy(
   }
 
   const poolCounts = new Map<UnitTemplateId, number>();
+  const environArrivals = new Map<EnvironId, number>();
+  const existingByEnviron = new Map<EnvironId, number>();
   for (const u of action.unitPlacements) {
     if (!Object.hasOwn(state.unitTemplates, u.unitTemplateId)) {
       return { valid: false, reason: `Unknown unit template "${u.unitTemplateId}".` };
@@ -137,8 +140,38 @@ export function validateSetupDeploy(
     const env = Object.hasOwn(state.environs, u.environId)
       ? state.environs[u.environId]
       : undefined;
-    if (planet === undefined || env === undefined || env.planetId !== planet.id) {
+    if (
+      planet === undefined ||
+      planet.politicalState === "destroyed" ||
+      env === undefined ||
+      env.planetId !== planet.id ||
+      env.devastated
+    ) {
       return { valid: false, reason: `Invalid placement location "${u.planetId}/${u.environId}".` };
+    }
+    if (env.size !== undefined) {
+      let existing = existingByEnviron.get(u.environId);
+      if (existing === undefined) {
+        existing = 0;
+        for (const existingUnit of Object.values(state.units)) {
+          if (
+            existingUnit.status === "on_map" &&
+            existingUnit.role === action.role &&
+            existingUnit.environId === u.environId
+          ) {
+            existing += 1;
+          }
+        }
+        existingByEnviron.set(u.environId, existing);
+      }
+      const arrivals = (environArrivals.get(u.environId) ?? 0) + 1;
+      if (existing + arrivals > env.size) {
+        return {
+          valid: false,
+          reason: `Setup deployment exceeds environ "${u.environId}" stacking capacity (${existing + arrivals} > ${env.size}).`,
+        };
+      }
+      environArrivals.set(u.environId, arrivals);
     }
   }
 
@@ -595,12 +628,17 @@ export function finishInsurgentPlayerTurn(
     },
   });
 
+  const placedWithheld = placeGalacticWithheldUnits(withBeat, "hegemony");
   const phaseEvents = applyActiveGalacticEventsForPhase(
-    withBeat,
+    placedWithheld.state,
     [nextStage, "player_turn", "movement"],
     options,
   );
-  return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [beat, ...phaseEvents.beats]);
+  return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [
+    beat,
+    ...placedWithheld.beats,
+    ...phaseEvents.beats,
+  ]);
 }
 
 /**
@@ -995,14 +1033,16 @@ export function runHegemonyCheckpoint(
         subSteps: executedSubSteps,
       },
     });
+    const placedWithheld = placeGalacticWithheldUnits(beatRes.state, "insurgent");
     const pt3Events = applyActiveGalacticEventsForPhase(
-      beatRes.state,
+      placedWithheld.state,
       ["pt3_insurgent", "player_turn", "movement"],
       eventChoiceOptions,
     );
     return finalizeImmediateVictoryIfTriggered(pt3Events.state, [
       ...beats,
       beatRes.beat,
+      ...placedWithheld.beats,
       ...pt3Events.beats,
     ]);
   }
@@ -1074,12 +1114,27 @@ export function advanceGalacticSubPhase(
     },
   });
   nextState = beatRes.state;
+  const isPlayerTurnStage =
+    nextState.stage === "pt1_insurgent" ||
+    nextState.stage === "pt2_hegemony" ||
+    nextState.stage === "pt3_insurgent" ||
+    nextState.stage === "pt4_hegemony";
+  const isMovementSubPhase =
+    nextSubPhase === "movement" ||
+    nextSubPhase === "movement_start" ||
+    nextSubPhase === "interplanetary_move" ||
+    nextSubPhase === "military_movement";
+  const placedWithheld =
+    isPlayerTurnStage && isMovementSubPhase
+      ? placeGalacticWithheldUnits(nextState, nextState.activeRole)
+      : { state: nextState, beats: [] };
   const phaseEvents =
     nextSubPhase.length > 0
-      ? applyActiveGalacticEventsForPhase(nextState, nextSubPhase, options)
-      : { state: nextState, beats: [] };
+      ? applyActiveGalacticEventsForPhase(placedWithheld.state, nextSubPhase, options)
+      : { state: placedWithheld.state, beats: [] };
   return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [
     beatRes.beat,
+    ...placedWithheld.beats,
     ...phaseEvents.beats,
   ]);
 }

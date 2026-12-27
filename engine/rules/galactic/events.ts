@@ -640,6 +640,99 @@ export function makeGalacticStageEventKey(
 }
 
 /**
+ * Places previously withheld units for `role` strictly back into their originating
+ * environ whenever stacking allows (never forfeited on overflow).
+ */
+export function placeGalacticWithheldUnits(
+  state: GalacticState,
+  role: Role,
+): GalacticStepResult {
+  const withheldIds = Object.keys(state.units)
+    .sort(compareOrdinal)
+    .filter((uid) => {
+      const u = state.units[uid]!;
+      return (
+        u.role === role &&
+        u.status === "withheld" &&
+        u.originEnvironId !== undefined &&
+        u.originEnvironId !== null
+      );
+    });
+  if (withheldIds.length === 0) {
+    return { state, beats: [] };
+  }
+
+  const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
+  const placedIds: UnitId[] = [];
+  const affectedPlanetIds = new Set<PlanetId>();
+
+  for (const uid of withheldIds) {
+    const unit = updatedUnits[uid]!;
+    const originId = unit.originEnvironId!;
+    const env = Object.hasOwn(state.environs, originId) ? state.environs[originId] : undefined;
+    const planet =
+      env !== undefined && Object.hasOwn(state.planets, env.planetId)
+        ? state.planets[env.planetId]
+        : undefined;
+    if (
+      env === undefined ||
+      env.devastated ||
+      planet === undefined ||
+      planet.politicalState !== "active"
+    ) {
+      continue;
+    }
+    if (env.size !== undefined) {
+      let existingCount = 0;
+      for (const u of Object.values(updatedUnits)) {
+        if (u.status === "on_map" && u.role === role && u.environId === originId) {
+          existingCount += 1;
+        }
+      }
+      if (existingCount >= env.size) {
+        continue;
+      }
+    }
+    updatedUnits[uid] = {
+      ...unit,
+      status: "on_map",
+      provinceId: planet.provinceId,
+      planetId: planet.id,
+      environId: originId,
+    };
+    placedIds.push(uid);
+    affectedPlanetIds.add(planet.id);
+  }
+
+  if (placedIds.length === 0) {
+    return { state, beats: [] };
+  }
+
+  const nextState: GalacticState = {
+    ...state,
+    planets: recomputeGalacticPlanetsControl(
+      state.planets,
+      updatedUnits,
+      state.ruleset,
+      affectedPlanetIds,
+    ),
+    units: updatedUnits,
+  };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.withheld_units_placed",
+    actorRole: role,
+    procedureRoot: "galactic.movement",
+    summary: `Placed ${placedIds.length} withheld ${role} unit(s) into their originating environ(s).`,
+    detail: {
+      role,
+      placedUnitIds: placedIds,
+    },
+    patches: [makePatch("units_deployed", placedIds)],
+  });
+  return { state: withBeat, beats: [beat] };
+}
+
+/**
  * Clears dangling questioning and guard references after prisoners are freed or operatives eliminated.
  */
 export function clearDanglingQuestioningReferences(

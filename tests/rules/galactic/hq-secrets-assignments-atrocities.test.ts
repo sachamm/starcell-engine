@@ -4756,4 +4756,163 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(afterStoppedWithSurge.unitPool["ins_militia"], rebBase.unitPool["ins_militia"]! - 1);
     assert.equal(afterStoppedWithSurge.resources.insurgent, 10 + 4);
   });
+
+  it("places withheld uprising units back into their originating environ when capacity opens at movement entry", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+    });
+    const fullState = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_18: {
+          ...base.planets["p_18"]!,
+          controlState: "hegemony_controlled" as const,
+          pdbStatus: "down" as const,
+          actualController: "neither" as const,
+        },
+      },
+      units: {
+        u_ins_1: {
+          id: "u_ins_1",
+          templateId: "ins_urban_cell",
+          role: "insurgent" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_ins_2: {
+          id: "u_ins_2",
+          templateId: "ins_urban_cell",
+          role: "insurgent" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    const startRebSecret = {
+      id: "sec_withheld_reenter",
+      name: "Underground Call",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "start_rebellion" as const }],
+    };
+
+    // Full size-2 environ: uprising militia spawns withheld
+    const afterReb = executePlanetarySecretEffects(fullState, startRebSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    const withheldId = Object.keys(afterReb.units).find(
+      (id) => afterReb.units[id]!.status === "withheld",
+    )!;
+    assert.ok(withheldId !== undefined);
+    assert.equal(afterReb.units[withheldId]?.originEnvironId, "env_p_18");
+
+    // Still full when entering movement -> stays withheld
+    const moveWhileFull = advanceGalacticSubPhase(afterReb, "movement");
+    assert.equal(moveWhileFull.state.units[withheldId]?.status, "withheld");
+    assert.equal(
+      moveWhileFull.beats.some((b) => b.kind === "galactic.withheld_units_placed"),
+      false,
+    );
+
+    // Eliminate 1 occupant and advance to movement -> withheld unit returns on_map and emits beat
+    const freedSlotState: typeof base = {
+      ...afterReb,
+      units: {
+        ...afterReb.units,
+        u_ins_1: {
+          ...afterReb.units["u_ins_1"]!,
+          status: "eliminated" as const,
+          provinceId: null,
+          planetId: null,
+          environId: null,
+        },
+      },
+    };
+    const placedViaMove = advanceGalacticSubPhase(freedSlotState, "movement");
+    assert.equal(placedViaMove.state.units[withheldId]?.status, "on_map");
+    assert.equal(placedViaMove.state.units[withheldId]?.planetId, "p_18");
+    assert.equal(placedViaMove.state.units[withheldId]?.environId, "env_p_18");
+    assert.equal(
+      placedViaMove.beats.some((b) => b.kind === "galactic.withheld_units_placed"),
+      true,
+    );
+
+    // Also verifies PT3 checkpoint entry places withheld units & recomputes actualController
+    const pt2State: typeof base = {
+      ...freedSlotState,
+      stage: "pt2_hegemony" as const,
+      activeRole: "hegemony" as const,
+      units: {
+        ...freedSlotState.units,
+        u_ins_2: {
+          ...freedSlotState.units["u_ins_2"]!,
+          status: "eliminated" as const,
+          provinceId: null,
+          planetId: null,
+          environId: null,
+        },
+      },
+    };
+    const placedViaPt3 = runHegemonyCheckpoint(pt2State);
+    assert.equal(placedViaPt3.state.stage, "pt3_insurgent");
+    assert.equal(placedViaPt3.state.units[withheldId]?.status, "on_map");
+    assert.equal(placedViaPt3.state.units[withheldId]?.environId, "env_p_18");
+    assert.equal(
+      placedViaPt3.beats.some((b) => b.kind === "galactic.withheld_units_placed"),
+      true,
+    );
+
+    // With 2 withheld units and 1 free slot, only the canonically first is placed
+    const twoWithheldState = {
+      ...freedSlotState,
+      units: {
+        ...freedSlotState.units,
+        a_withheld: {
+          id: "a_withheld",
+          templateId: "ins_militia",
+          role: "insurgent" as const,
+          provinceId: null,
+          planetId: null,
+          environId: null,
+          originEnvironId: "env_p_18",
+          status: "withheld" as const,
+          revealed: true,
+        },
+        z_withheld: {
+          id: "z_withheld",
+          templateId: "ins_militia",
+          role: "insurgent" as const,
+          provinceId: null,
+          planetId: null,
+          environId: null,
+          originEnvironId: "env_p_18",
+          status: "withheld" as const,
+          revealed: true,
+        },
+        [withheldId]: {
+          ...freedSlotState.units[withheldId]!,
+          status: "eliminated" as const,
+        },
+      },
+    };
+    const partialPlaced = advanceGalacticSubPhase(twoWithheldState, "movement").state;
+    assert.equal(partialPlaced.units["a_withheld"]?.status, "on_map");
+    assert.equal(partialPlaced.units["a_withheld"]?.environId, "env_p_18");
+    assert.equal(partialPlaced.units["z_withheld"]?.status, "withheld");
+  });
 });

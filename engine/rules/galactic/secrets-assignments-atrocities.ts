@@ -21,6 +21,7 @@ import {
   type GalacticEventSelectionMaps,
   getEffectiveGalacticOperativeStat,
   makeGalacticStageEventKey,
+  placeGalacticWithheldUnits,
   recomputeGalacticPlanetsControl,
   syncPendingQuestioningResolution,
 } from "./events.js";
@@ -640,7 +641,10 @@ export function validateRevealAssignment(
           emergencyMoveUsedThisTurn: false,
         },
       };
-  let workingState = clearPhaseDisabledOperatives(workingBase);
+  let workingState = placeGalacticWithheldUnits(
+    clearPhaseDisabledOperatives(workingBase),
+    "insurgent",
+  ).state;
   const selectionMaps = extractEventSelectionMaps(action);
   const pt1Phases = ["pt1_insurgent", "player_turn", "movement"];
   const firedKeys = new Set(workingState.galacticEvents.firedEventKeysThisStage ?? []);
@@ -711,12 +715,16 @@ export function applyRevealAssignment(
         liftedOnTurn: state.turn,
       },
     });
-    const pt1Events = applyActiveGalacticEventsForPhase(
+    const placedWithheld = placeGalacticWithheldUnits(
       clearPhaseDisabledOperatives(withBeat),
+      "insurgent",
+    );
+    const pt1Events = applyActiveGalacticEventsForPhase(
+      placedWithheld.state,
       ["pt1_insurgent", "player_turn", "movement"],
       selectionMaps,
     );
-    return { state: pt1Events.state, beats: [beat, ...pt1Events.beats] };
+    return { state: pt1Events.state, beats: [beat, ...placedWithheld.beats, ...pt1Events.beats] };
   }
 
   const cardId = state.strategicAssignments.queueOrder[state.strategicAssignments.nextIndex]!;
@@ -754,12 +762,16 @@ export function applyRevealAssignment(
     },
   });
 
-  const pt1Events = applyActiveGalacticEventsForPhase(
+  const placedWithheld = placeGalacticWithheldUnits(
     clearPhaseDisabledOperatives(withBeat),
+    "insurgent",
+  );
+  const pt1Events = applyActiveGalacticEventsForPhase(
+    placedWithheld.state,
     ["pt1_insurgent", "player_turn", "movement"],
     selectionMaps,
   );
-  return { state: pt1Events.state, beats: [beat, ...pt1Events.beats] };
+  return { state: pt1Events.state, beats: [beat, ...placedWithheld.beats, ...pt1Events.beats] };
 }
 
 export function validateReconstructAssignments(
