@@ -3825,3 +3825,200 @@ test("Codex P2-4: previewBreakOff matches computeCreatureEffectiveStats, returns
   assert.equal(projected.visiblePrompts[0]!.context["creatureId"], "cr_wounded");
   assert.equal(projected.visiblePrompts[0]!.context["creatureWounds"], 3);
 });
+
+test("PR #9 Codex P2-3: missions.rearrange enforces one-transport-per-operative in builder options and validateIntent, and executes valid distinct/chained transfers", () => {
+  const baseCampaign = loadSandbox();
+  // Add a second non-exclusive insurgent transport and two extra co-located insurgent operatives
+  const tr1Id = baseCampaign.possessions.transports.find(
+    (t) => t.role === "insurgent" && t.exclusivePilotId === undefined,
+  )!.id;
+  const tr2Def = {
+    ...baseCampaign.possessions.transports.find((t) => t.id === tr1Id)!,
+    id: "tr_ins_courier_b",
+    name: "Courier B",
+    ownerOperativeId: "op_ins_02",
+  };
+  const baseInsChar = baseCampaign.characters.find((c) => c.id === "op_ins_01")!;
+  const op3Def = { ...baseInsChar, id: "op_ins_03", name: "Agent Three" };
+  const op4Def = { ...baseInsChar, id: "op_ins_04", name: "Agent Four" };
+  const campaign: CampaignPack = {
+    ...baseCampaign,
+    characters: [...baseCampaign.characters, op3Def, op4Def],
+    possessions: {
+      ...baseCampaign.possessions,
+      transports: [...baseCampaign.possessions.transports, tr2Def],
+    },
+  };
+
+  const kernel = createStarSystemKernel(campaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const session = createStarSystemSession(campaign, "scn_flashpoint", "p2-3-rearrange");
+  const snap = session.host.getStateSnapshot();
+  const catalog = session.host.getRoleView("insurgent").catalog;
+
+  const baseOp = snap.board!.operatives["op_ins_01"]!;
+  const baseTr = snap.board!.transports[tr1Id]!;
+
+  // Co-locate op_ins_01 (owns tr1Id), op_ins_02 (owns tr_ins_courier_b), op_ins_03 (empty), op_ins_04 (empty) in env_01
+  const state: GameState = {
+    ...snap,
+    activeTurnRole: "insurgent",
+    phase: "mission",
+    board: {
+      ...snap.board!,
+      activeTurnPhase: "mission",
+      operatives: {
+        ...snap.board!.operatives,
+        op_ins_01: { ...baseOp, id: "op_ins_01", environId: "env_01", lane: "mission_stack", transportId: tr1Id },
+        op_ins_02: {
+          ...snap.board!.operatives["op_ins_02"]!,
+          environId: "env_01",
+          lane: "mission_stack",
+          transportId: "tr_ins_courier_b",
+        },
+        op_ins_03: { ...baseOp, id: "op_ins_03", environId: "env_01", lane: "mission_stack", transportId: null },
+        op_ins_04: { ...baseOp, id: "op_ins_04", environId: "env_01", lane: "mission_stack", transportId: null },
+      },
+      transports: {
+        ...snap.board!.transports,
+        [tr1Id]: { ...baseTr, id: tr1Id, zone: "on_map", environId: "env_01", ownerOperativeId: "op_ins_01" },
+        tr_ins_courier_b: {
+          ...baseTr,
+          id: "tr_ins_courier_b",
+          zone: "on_map",
+          environId: "env_01",
+          ownerOperativeId: "op_ins_02",
+        },
+      },
+    },
+  };
+
+  const obs = new LocalGameHost(state, { kernel }).getObservedState("insurgent");
+  const prompt = {
+    promptId: "prm_rearrange_p2_3",
+    role: "insurgent" as const,
+    kind: "missions.rearrange" as const,
+    context: {},
+  };
+
+  // 1. Builder option exclusion: after queueing tr1 -> op_ins_03, tr2 -> op_ins_03 MUST be excluded,
+  //    while tr2 -> op_ins_04 (distinct empty) and tr2 -> op_ins_01 (vacated by tr1) remain allowed.
+  const legal = kernel.intents.legalFor(obs, prompt, catalog);
+  assert.equal(legal.mode, "composed");
+  if (legal.mode !== "composed") return;
+
+  const step0 = legal.builder.describe({});
+  const xfer1To3 = step0.options.find((o) => o.id === `xfer_tr_${tr1Id}_to_op_ins_03`);
+  assert.ok(xfer1To3 !== undefined, "Initial draft should allow transferring tr1 to empty op_ins_03");
+  assert.equal(
+    step0.options.some((o) => o.id === `xfer_tr_${tr1Id}_to_op_ins_02`),
+    false,
+    "Initial draft must exclude op_ins_02 who already holds tr_ins_courier_b",
+  );
+
+  const step1 = legal.builder.describe(xfer1To3.data ?? {});
+  assert.equal(
+    step1.options.some((o) => o.id === "xfer_tr_tr_ins_courier_b_to_op_ins_03"),
+    false,
+    "Second transfer must exclude op_ins_03 already claimed in trMap",
+  );
+  assert.equal(
+    step1.options.some((o) => o.id === "xfer_tr_tr_ins_courier_b_to_op_ins_04"),
+    true,
+    "Second transfer should still allow distinct empty recipient op_ins_04",
+  );
+  assert.equal(
+    step1.options.some((o) => o.id === "xfer_tr_tr_ins_courier_b_to_op_ins_01"),
+    true,
+    "Second transfer should allow op_ins_01 whose transport was reassigned away",
+  );
+
+  // 2. validateIntent rejects duplicate recipient (both transports -> op_ins_03) AND transfer to occupied owner
+  const dupRes = kernel.intents.validateIntent(
+    obs,
+    prompt,
+    {
+      kind: "missions.rearrange",
+      payload: {
+        possessionAssignments: {},
+        transportAssignments: {
+          [tr1Id]: "op_ins_03",
+          tr_ins_courier_b: "op_ins_03",
+        },
+      },
+    },
+    catalog,
+  );
+  assert.equal(dupRes.valid, false);
+
+  const occupiedRes = kernel.intents.validateIntent(
+    obs,
+    prompt,
+    {
+      kind: "missions.rearrange",
+      payload: {
+        possessionAssignments: {},
+        transportAssignments: {
+          [tr1Id]: "op_ins_02",
+        },
+      },
+    },
+    catalog,
+  );
+  assert.equal(occupiedRes.valid, false);
+
+  // 3. Valid distinct transfers (tr1 -> op_ins_03, tr2 -> op_ins_04) validate and execute cleanly on the host
+  const distinctPayload = {
+    possessionAssignments: {},
+    transportAssignments: {
+      [tr1Id]: "op_ins_03",
+      tr_ins_courier_b: "op_ins_04",
+    },
+  };
+  const distinctValid = kernel.intents.validateIntent(
+    obs,
+    prompt,
+    { kind: "missions.rearrange", payload: distinctPayload },
+    catalog,
+  );
+  assert.equal(distinctValid.valid, true);
+
+  const afterDistinct = kernel.phaseDriver.advance(state, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "missions.rearrange", payload: distinctPayload },
+  });
+  assert.equal(afterDistinct.state.board!.transports[tr1Id]!.ownerOperativeId, "op_ins_03");
+  assert.equal(afterDistinct.state.board!.transports["tr_ins_courier_b"]!.ownerOperativeId, "op_ins_04");
+  assert.equal(afterDistinct.state.board!.operatives["op_ins_01"]!.transportId, null);
+  assert.equal(afterDistinct.state.board!.operatives["op_ins_02"]!.transportId, null);
+  assert.equal(afterDistinct.state.board!.operatives["op_ins_03"]!.transportId, tr1Id);
+  assert.equal(afterDistinct.state.board!.operatives["op_ins_04"]!.transportId, "tr_ins_courier_b");
+
+  // 4. Chained transfer (tr2 -> op_ins_01, tr1 -> op_ins_03) validates and executes cleanly regardless of key order
+  const chainedPayload = {
+    possessionAssignments: {},
+    transportAssignments: {
+      tr_ins_courier_b: "op_ins_01",
+      [tr1Id]: "op_ins_03",
+    },
+  };
+  const chainedValid = kernel.intents.validateIntent(
+    obs,
+    prompt,
+    { kind: "missions.rearrange", payload: chainedPayload },
+    catalog,
+  );
+  assert.equal(chainedValid.valid, true);
+
+  const afterChained = kernel.phaseDriver.advance(state, services, {
+    kind: "action",
+    role: "insurgent",
+    action: { kind: "missions.rearrange", payload: chainedPayload },
+  });
+  assert.equal(afterChained.state.board!.transports[tr1Id]!.ownerOperativeId, "op_ins_03");
+  assert.equal(afterChained.state.board!.transports["tr_ins_courier_b"]!.ownerOperativeId, "op_ins_01");
+  assert.equal(afterChained.state.board!.operatives["op_ins_01"]!.transportId, "tr_ins_courier_b");
+  assert.equal(afterChained.state.board!.operatives["op_ins_02"]!.transportId, null);
+  assert.equal(afterChained.state.board!.operatives["op_ins_03"]!.transportId, tr1Id);
+});

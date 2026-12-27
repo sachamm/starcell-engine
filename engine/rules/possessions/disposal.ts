@@ -472,7 +472,12 @@ export function rearrangePossessionsAndTransports(
       return { ok: false, reason: "Target operative must be co-located with the transport." };
     }
     const prevOwnerId = tr.ownerOperativeId;
-    if (prevOwnerId !== null && prevOwnerId !== targetOpId && nextOps[prevOwnerId] !== undefined) {
+    if (
+      prevOwnerId !== null &&
+      prevOwnerId !== targetOpId &&
+      nextOps[prevOwnerId] !== undefined &&
+      nextOps[prevOwnerId]!.transportId === trId
+    ) {
       nextOps[prevOwnerId] = { ...nextOps[prevOwnerId]!, transportId: null };
     }
     nextTransports[trId] = { ...tr, ownerOperativeId: targetOpId };

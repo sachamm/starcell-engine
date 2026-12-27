@@ -2428,6 +2428,29 @@ export function createIntentKernel(): IntentKernel {
         }
 
         case "missions.rearrange": {
+          const computeEffectiveTransportCounts = (
+            trMap: Readonly<Record<string, string>>,
+          ): Map<string, number> => {
+            const ownerByTransport = new Map<string, string>();
+            for (const p of view.planets ?? []) {
+              for (const e of p.environs) {
+                for (const o of e.operatives) {
+                  if (o.role === prompt.role && o.transportId !== null) {
+                    ownerByTransport.set(o.transportId, o.id);
+                  }
+                }
+              }
+            }
+            for (const [trId, targetOpId] of Object.entries(trMap)) {
+              ownerByTransport.set(trId, targetOpId);
+            }
+            const counts = new Map<string, number>();
+            for (const ownerId of ownerByTransport.values()) {
+              counts.set(ownerId, (counts.get(ownerId) ?? 0) + 1);
+            }
+            return counts;
+          };
+
           const validateRearrange = (draft: Readonly<Record<string, unknown>>): string | null => {
             const posMap = draft["possessionAssignments"];
             if (posMap !== undefined) {
@@ -2463,10 +2486,11 @@ export function createIntentKernel(): IntentKernel {
               if (typeof trMap !== "object" || trMap === null || Array.isArray(trMap)) {
                 return "transportAssignments must be a map.";
               }
+              const validatedTrMap: Record<string, string> = {};
               for (const [trId, targetOpId] of Object.entries(trMap as Record<string, unknown>)) {
                 if (typeof targetOpId !== "string") return `Invalid recipient for transport "${trId}".`;
                 const trDef = catalog.transports.find((t) => t.id === trId);
-                if (trDef?.exclusivePilotId !== undefined) {
+                if (trDef?.exclusivePilotId !== undefined && trDef.exclusivePilotId !== targetOpId) {
                   return `Exclusive transport "${trId}" cannot be reassigned.`;
                 }
                 const target = findObservedOperative(view, targetOpId);
@@ -2485,6 +2509,13 @@ export function createIntentKernel(): IntentKernel {
                 );
                 if (!ownerHere) {
                   return `Transport "${trId}" is not owned by a co-located friendly operative.`;
+                }
+                validatedTrMap[trId] = targetOpId;
+              }
+              const effectiveCounts = computeEffectiveTransportCounts(validatedTrMap);
+              for (const [opId, count] of effectiveCounts.entries()) {
+                if (count > 1) {
+                  return `Operative "${opId}" cannot own more than 1 transport.`;
                 }
               }
             }
@@ -2507,6 +2538,7 @@ export function createIntentKernel(): IntentKernel {
                 !Array.isArray(draft["transportAssignments"])
                   ? (draft["transportAssignments"] as Readonly<Record<string, string>>)
                   : {};
+              const effectiveTransportCounts = computeEffectiveTransportCounts(trMap);
               const options: DecisionOptionEntry[] = [];
 
               if (draft["_done"] !== true) {
@@ -2550,7 +2582,12 @@ export function createIntentKernel(): IntentKernel {
                         if (trDef !== undefined && trDef.exclusivePilotId === undefined) {
                           const trName = resolveTransportName(catalog, owner.transportId);
                           for (const recipient of ops) {
-                            if (recipient.id === owner.id || recipient.transportId !== null) continue;
+                            if (
+                              recipient.id === owner.id ||
+                              (effectiveTransportCounts.get(recipient.id) ?? 0) > 0
+                            ) {
+                              continue;
+                            }
                             options.push({
                               id: `xfer_tr_${owner.transportId}_to_${recipient.id}`,
                               label: `Transfer ${trName} from ${resolveOperativeName(catalog, owner.id)} to ${resolveOperativeName(catalog, recipient.id)}`,

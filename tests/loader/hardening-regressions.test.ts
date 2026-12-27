@@ -832,3 +832,128 @@ test("Pre-review P2-2: explicitly empty populationHomeworlds: {} rejects undecla
   });
   assert.equal(omittedOk.ok, true, omittedOk.ok ? undefined : omittedOk.errors.join("; "));
 });
+
+test("PR #9 Codex P2-1 & P2-2: TableOverrideKey permits canonical table-label punctuation and TableOverrides supports bounded flat/nested shapes while rejecting nested prototype keys and unknown fields", () => {
+  const pack = loadValidPack();
+
+  // 1. Positive: canonical table-label punctuation & all runtime-supported flat/nested override shapes
+  const validScenarios = structuredClone(pack.scenarios) as unknown as Record<string, unknown>[];
+  (validScenarios[0]!["ruleset"] as Record<string, unknown>)["tableOverrides"] = {
+    search: {
+      ">=8:1": "-",
+      "<=1:23+": "Found",
+      "2-3": { "4-6": 3, "1": "1", "23+": "Found" },
+    },
+    operativeCrt: {
+      "+2..+3:1": "2/0",
+      "<=-7": { "1": "4/0", "6": "2/1" },
+      "+7..+10": { "3": "0/2*" },
+    },
+    militaryCrt: {
+      "1-6*:1": "8/0",
+      "6-1*": { "6": "0/8" },
+      "1-1:3": { attackerLoss: 2, defenderLoss: 1 },
+    },
+    detection: {
+      "9+:6": "U",
+      "5-6": { "1": "U", "6": "D*" },
+      "1:1": { outcome: "D", specialAttack: true },
+    },
+    defenseBaseDamage: {
+      "0": "none",
+      "2": "flip_down",
+      "3+": "flip_down_and_reduce",
+    },
+    squad: {
+      "1": { combat: 6, endurance: 4 },
+      "12+": "14/8",
+    },
+    operativeBreakOff: {
+      "active:+2..+3": 2,
+      "<=-7": { active: 4, inactive: 6 },
+      ">=+11": { active: 1, inactive: 3 },
+    },
+    planetControl: {
+      "hegemony_controlled:up:hegemony_only": "hegemony",
+      "rebellion:down:insurgent_only": {
+        actualController: "neither",
+        note2InsurgentOddRepair: true,
+      },
+    },
+  };
+  const validRes = validateCampaignPack({
+    manifest: pack.manifest,
+    galaxy: pack.galaxy,
+    factions: pack.factions,
+    characters: { characters: pack.characters },
+    units: { units: pack.units },
+    missions: { missions: pack.missions },
+    events: { actionCards: pack.events },
+    possessions: pack.possessions,
+    scenarios: { scenarios: validScenarios },
+  });
+  assert.equal(validRes.ok, true, validRes.ok ? undefined : validRes.errors.join("\n"));
+
+  // 2. Negative: nested JSON-decoded __proto__ inside search["2-3"] is rejected
+  const nestedProtoScenarios = structuredClone(pack.scenarios) as unknown as Record<string, unknown>[];
+  (nestedProtoScenarios[0]!["ruleset"] as Record<string, unknown>)["tableOverrides"] = JSON.parse(
+    '{"search":{"2-3":{"__proto__":"Found"}}}',
+  );
+  const nestedProtoRes = validateCampaignPack({
+    manifest: pack.manifest,
+    galaxy: pack.galaxy,
+    factions: pack.factions,
+    characters: { characters: pack.characters },
+    units: { units: pack.units },
+    missions: { missions: pack.missions },
+    events: { actionCards: pack.events },
+    possessions: pack.possessions,
+    scenarios: { scenarios: nestedProtoScenarios },
+  });
+  assert.equal(nestedProtoRes.ok, false);
+  if (!nestedProtoRes.ok) {
+    assert.equal(
+      nestedProtoRes.errors.some((e) => e.includes('forbidden prototype key "__proto__"')),
+      true,
+    );
+  }
+
+  // 3. Negative: unknown field inside squad["1"] object is rejected
+  const badSquadScenarios = structuredClone(pack.scenarios) as unknown as Record<string, unknown>[];
+  (badSquadScenarios[0]!["ruleset"] as Record<string, unknown>)["tableOverrides"] = {
+    squad: {
+      "1": { combat: 6, endurance: 4, unknownField: 99 },
+    },
+  };
+  const badSquadRes = validateCampaignPack({
+    manifest: pack.manifest,
+    galaxy: pack.galaxy,
+    factions: pack.factions,
+    characters: { characters: pack.characters },
+    units: { units: pack.units },
+    missions: { missions: pack.missions },
+    events: { actionCards: pack.events },
+    possessions: pack.possessions,
+    scenarios: { scenarios: badSquadScenarios },
+  });
+  assert.equal(badSquadRes.ok, false);
+
+  // 4. Negative: out-of-range search cell and non-die nested key in militaryCrt are rejected
+  const badCellScenarios = structuredClone(pack.scenarios) as unknown as Record<string, unknown>[];
+  (badCellScenarios[0]!["ruleset"] as Record<string, unknown>)["tableOverrides"] = {
+    search: { "2-3": { "4-6": 9 } },
+    militaryCrt: { "1-6*": { "7": "8/0" } },
+  };
+  const badCellRes = validateCampaignPack({
+    manifest: pack.manifest,
+    galaxy: pack.galaxy,
+    factions: pack.factions,
+    characters: { characters: pack.characters },
+    units: { units: pack.units },
+    missions: { missions: pack.missions },
+    events: { actionCards: pack.events },
+    possessions: pack.possessions,
+    scenarios: { scenarios: badCellScenarios },
+  });
+  assert.equal(badCellRes.ok, false);
+});
