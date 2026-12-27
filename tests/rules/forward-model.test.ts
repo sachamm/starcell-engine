@@ -1408,4 +1408,201 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(res.outcome.winner, "insurgent");
     assert.equal(res.outcome.reason, "instant_victory");
   });
+
+  it("5068510475: encodes selected mover z in authoritative ops.move payload fields (originEnvironId, destinationEnvironId, escortUnitIds, cohortIds, mode)", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const { host } = createStarSystemSession(campaign, "scn_flashpoint", "ops-move-payload-seed");
+
+    // Advance setup until an ops.move prompt is active for either role
+    const insSession = host.createPlayerSession("insurgent");
+    const hegSession = host.createPlayerSession("hegemony");
+    let moveRole: "insurgent" | "hegemony" | null = null;
+    for (let i = 0; i < 12; i += 1) {
+      const iReq = await insSession.getActiveDecision();
+      const hReq = await hegSession.getActiveDecision();
+      const req = iReq ?? hReq;
+      const role = iReq !== null ? "insurgent" : hReq !== null ? "hegemony" : null;
+      if (req === null || role === null) break;
+      if (req.kind === "ops.move") {
+        moveRole = role;
+        break;
+      }
+      const sess = role === "insurgent" ? insSession : hegSession;
+      const payload: Record<string, unknown> =
+        req.kind === "setup.placeForces" || req.kind === "setup.assignPossessions"
+          ? {}
+          : { pass: true };
+      const r = await sess.submitDecision({
+        decisionToken: req.decisionToken,
+        action: { kind: req.kind, payload },
+      });
+      if (!r.ok) break;
+    }
+    assert.ok(moveRole !== null, "Expected to reach an ops.move prompt in minimal-sandbox");
+
+    const sess = moveRole === "insurgent" ? insSession : hegSession;
+    const activeReq = await sess.getActiveDecision();
+    assert.ok(activeReq !== null && activeReq.kind === "ops.move");
+
+    const obs = await sess.getSnapshot();
+    const roleView = host.getRoleView(moveRole);
+    const rules: PublicRules = {
+      rulesHash: "live_ops_move_test",
+      ruleset: roleView.catalog.ruleset,
+      catalog: roleView.catalog,
+    };
+
+    const space = buildLegalActionSpace(obs, rules, activeReq);
+    const moveActions = space
+      .enumerate()
+      .filter((a) => a.type === "ops.move" && a.data?.["pass"] !== true);
+    assert.ok(moveActions.length > 0, "Expected at least one mobile unit move action");
+
+    // Pick the LAST unit move (unit z, not unit a) and verify authoritative payload fields
+    const chosen = moveActions[moveActions.length - 1]!;
+    const chosenUnitId = chosen.data?.["unitId"] as string;
+    assert.ok(typeof chosenUnitId === "string");
+    assert.deepEqual(chosen.data?.["escortUnitIds"], [chosenUnitId]);
+    assert.deepEqual(chosen.data?.["cohortIds"], [chosenUnitId]);
+    assert.equal(chosen.data?.["mode"], "military_escort");
+    assert.ok(typeof chosen.data?.["originEnvironId"] === "string");
+    assert.ok(typeof chosen.data?.["destinationEnvironId"] === "string");
+
+    // Submit to live LocalGameHost and verify it executes cleanly without selecting a different unit
+    const submitRes = await sess.submitDecision({
+      decisionToken: activeReq.decisionToken,
+      action: { kind: "ops.move", payload: chosen.data ?? {} },
+    });
+    assert.equal(submitRes.ok, true, `Live ops.move rejected: ${JSON.stringify(submitRes)}`);
+    const afterUnit = host.getStateSnapshot().board?.units[chosenUnitId];
+    assert.ok(afterUnit !== undefined);
+    assert.equal(
+      afterUnit.environId === chosen.data?.["destinationEnvironId"] || afterUnit.movedThisSegment,
+      true,
+      `Expected unit ${chosenUnitId} to have moved to ${String(chosen.data?.["destinationEnvironId"])}`,
+    );
+  });
+
+  it("5068510482: resolves both military combat losses from ONE CRT roll (6 branches, 0 no-casualty branches at 1:1)", () => {
+    const rules = makeRules("star_system", "disabled");
+    const enumerator = new EnumeratingChanceSource();
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "military_combat",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_ins_1",
+                  templateId: "tpl_ins_militia",
+                  role: "insurgent",
+                  environCombat: 1,
+                  mobile: true,
+                },
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_heg_1",
+                  templateId: "tpl_heg_garrison",
+                  role: "hegemony",
+                  environCombat: 1,
+                  mobile: false,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("single-crt-seed", 1, 1));
+    const branches = enumerator.enumerateBranches((ch) =>
+      step(sim, { type: "combat.declare", data: { environId: "env_1_a", attack: true } }, ch),
+    );
+
+    assert.equal(branches.length, 6, "Single CRT roll must yield exactly 6 branches (not 36)");
+    const noCasualtyBranches = branches.filter(
+      (b) => Object.keys(b.result.state.units).length === 2,
+    );
+    assert.equal(
+      noCasualtyBranches.length,
+      0,
+      "Unshifted 1:1 CRT column must have ZERO no-casualty branches",
+    );
+  });
+
+  it("5068510485: tracks movedUnitIds within a movement segment and re-enables movement on the next turn", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      turn: 1,
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      movedUnitIds: [],
+    };
+    const rng = deriveDecisionRng("moved-seg-seed", 1, 1);
+    const chance = new RngChanceSource(rng.fork("m"));
+    let sim = determinize(obs, rules, {}, rng);
+
+    // Move unit A (env_1_a) -> B (env_1_b)
+    sim = step(
+      sim,
+      { type: "ops.move", data: { unitId: "u_insurgent_1", destinationEnvironId: "env_1_b" } },
+      chance,
+    ).state;
+    assert.equal(sim.units["u_insurgent_1"]!.environId, "env_1_b");
+    assert.deepEqual(sim.movedUnitIds, ["u_insurgent_1"]);
+
+    // Within the SAME movement phase, B -> A must be ABSENT from buildLegalActionSpace()
+    const projAfterMove = projectSimStateForSide(sim, "insurgent", rules);
+    const movesAfter = buildLegalActionSpace(projAfterMove, rules)
+      .enumerate()
+      .filter((a) => a.type === "ops.move" && a.data?.["unitId"] === "u_insurgent_1");
+    assert.equal(movesAfter.length, 0, "Already-moved unit must be excluded from LegalActionSpace");
+
+    // And step() MUST reject/no-op attempting B -> A in the same segment
+    const retryRes = step(
+      sim,
+      { type: "ops.move", data: { unitId: "u_insurgent_1", destinationEnvironId: "env_1_a" } },
+      chance,
+    );
+    assert.equal(retryRes.state.units["u_insurgent_1"]!.environId, "env_1_b");
+    assert.equal(retryRes.events.length, 0);
+
+    // Advance past movement phase -> movedUnitIds clears so next turn's movement re-enables it
+    let nextSim = sim;
+    let guard = 0;
+    while ((nextSim.turn === 1 || nextSim.phase !== "movement" || nextSim.activeTurnRole !== "insurgent") && guard < 30) {
+      nextSim = step(nextSim, { type: "advance_phase" }, chance).state;
+      guard += 1;
+    }
+    assert.equal(nextSim.turn, 2);
+    assert.equal(nextSim.phase, "movement");
+    assert.deepEqual(nextSim.movedUnitIds, []);
+    const nextMoves = buildLegalActionSpace(projectSimStateForSide(nextSim, "insurgent", rules), rules)
+      .enumerate()
+      .filter((a) => a.type === "ops.move" && a.data?.["unitId"] === "u_insurgent_1");
+    assert.ok(nextMoves.length > 0, "Unit must be eligible to move again on Turn 2 movement");
+  });
 });

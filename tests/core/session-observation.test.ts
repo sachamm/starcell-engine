@@ -642,4 +642,43 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.equal(hA.decisionToken, hB.decisionToken);
     assert.equal(hA.decisionToken.startsWith("dt_h_1_"), true);
   });
+
+  it("5068510489: notifies BOTH SeatClient.subscribe() and PlayerSession.subscribe() listeners for both roles when a seat concedes", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+    const { host, insurgentClient, hegemonyClient } = createStarSystemSession(
+      campaign,
+      scenarioId,
+      "concede-notify-both-seed",
+    );
+
+    const insSeatUpdates: unknown[] = [];
+    const hegSeatUpdates: unknown[] = [];
+    const insSessionBatches: unknown[] = [];
+    const hegSessionBatches: unknown[] = [];
+
+    const unsubInsSeat = insurgentClient.subscribe((u) => insSeatUpdates.push(u));
+    const unsubHegSeat = hegemonyClient.subscribe((u) => hegSeatUpdates.push(u));
+    const insSession = host.createPlayerSession("insurgent");
+    const hegSession = host.createPlayerSession("hegemony");
+    const unsubInsSess = insSession.subscribe((b) => insSessionBatches.push(b));
+    const unsubHegSess = hegSession.subscribe((b) => hegSessionBatches.push(b));
+
+    const res = await insSession.concede();
+    assert.equal(res.ok, true);
+
+    unsubInsSeat();
+    unsubHegSeat();
+    unsubInsSess();
+    unsubHegSess();
+
+    assert.equal(insSeatUpdates.length, 1, "Insurgent SeatClient must be notified on concede");
+    assert.equal(hegSeatUpdates.length, 1, "Hegemony SeatClient must be notified on concede");
+    assert.equal(insSessionBatches.length, 1, "Insurgent PlayerSession must be notified on concede");
+    assert.equal(hegSessionBatches.length, 1, "Hegemony PlayerSession must be notified on concede");
+  });
 });

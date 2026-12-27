@@ -913,9 +913,18 @@ export function step<S extends RulesState>(
       if (data["pass"] === true) {
         return { state: { ...state, obsSeq: state.obsSeq + 1 } as S, events, terminal: false, outcome: null };
       }
-      const unitId = data["unitId"] as UnitId | undefined;
+      const escortIds = Array.isArray(data["escortUnitIds"])
+        ? (data["escortUnitIds"] as readonly UnitId[])
+        : undefined;
+      const cohortIds = Array.isArray(data["cohortIds"])
+        ? (data["cohortIds"] as readonly UnitId[])
+        : undefined;
+      const unitId = (data["unitId"] ?? escortIds?.[0] ?? cohortIds?.[0]) as UnitId | undefined;
       const toEnvironId = (data["destinationEnvironId"] ?? data["toEnvironId"]) as EnvironId | undefined;
       if (unitId === undefined || toEnvironId === undefined) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      if (state.movedUnitIds?.includes(unitId)) {
         return { state, events, terminal: false, outcome: null };
       }
       const unit = state.units[unitId];
@@ -947,6 +956,7 @@ export function step<S extends RulesState>(
         nextUnits,
         [srcEnv.planetId, dstEnv.planetId],
       );
+      const nextMovedUnitIds = [...(state.movedUnitIds ?? []), unitId];
 
       const nextState = {
         ...state,
@@ -955,6 +965,7 @@ export function step<S extends RulesState>(
         planets: nextPlanets,
         units: nextUnits,
         environs: nextEnvirons,
+        movedUnitIds: nextMovedUnitIds,
       } as S;
 
       events.push({
@@ -1017,17 +1028,11 @@ export function step<S extends RulesState>(
         insurgentHasLeader: false,
       });
 
-      const attackerRoll = chance.resolve(makeDieRollNode(`combat_atk_${environId}`, 6));
-      const defenderRoll = chance.resolve(makeDieRollNode(`combat_def_${environId}`, 6));
-
-      const defenderLossPoints = lookupMilitaryCrtCell(
-        profile.finalColumnIndex,
-        attackerRoll,
-      ).defenderLoss;
-      const attackerLossPoints = lookupMilitaryCrtCell(
-        profile.finalColumnIndex,
-        defenderRoll,
-      ).attackerLoss;
+      // Resolve BOTH attacker and defender losses from a SINGLE CRT roll (5068510482, 6 branches).
+      const combatRoll = chance.resolve(makeDieRollNode(`combat_${environId}`, 6));
+      const crtCell = lookupMilitaryCrtCell(profile.finalColumnIndex, combatRoll);
+      const defenderLossPoints = crtCell.defenderLoss;
+      const attackerLossPoints = crtCell.attackerLoss;
 
       const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
       const removedIds = new Set<UnitId>();
@@ -1077,8 +1082,7 @@ export function step<S extends RulesState>(
         data: {
           environId,
           columnKey: profile.finalColumnKey,
-          attackerRoll,
-          defenderRoll,
+          combatRoll,
           attackerLossPoints,
           defenderLossPoints,
           removedCount: removedIds.size,
@@ -1493,6 +1497,9 @@ export function step<S extends RulesState>(
         environs: nextEnvirons,
         galactic: next.galactic,
         hq: nextHq,
+        ...(state.movedUnitIds !== undefined && next.phase !== state.phase
+          ? { movedUnitIds: [] }
+          : {}),
       } as S;
       events.push({ kind: "phase.advanced", data: { turn: next.turn, phase: next.phase } });
       return { state: nextState, events, terminal: false, outcome: null };

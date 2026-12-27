@@ -150,6 +150,8 @@ export interface ObservedStateV2 {
   readonly intelObjective: Readonly<Record<Role, boolean>>;
   /** Public counts of eliminated operatives by role (for exact turn-limit VP parity). */
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
+  /** Viewer's own unit IDs that have already moved in the current movement segment. */
+  readonly movedUnitIds?: readonly string[];
   readonly planets: readonly ObservedPlanetV2[];
   readonly deckSummary: ObservedDeckSummary | null;
   readonly waitingOn: readonly ObservedPendingOpponentV2[];
@@ -383,6 +385,7 @@ export interface ToObservedStateV2Options {
   readonly turnSlot?: 1 | 2 | 3 | 4;
   readonly playerTurnOrdinal?: number;
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
+  readonly movedUnitIds?: readonly string[];
 }
 
 /**
@@ -534,6 +537,7 @@ export function toObservedStateV2(
           },
         }
       : {}),
+    ...(options.movedUnitIds !== undefined ? { movedUnitIds: [...options.movedUnitIds] } : {}),
     planets: orderedPlanets,
     deckSummary: legacy.deckSummary ? { ...legacy.deckSummary } : null,
     waitingOn,
@@ -709,6 +713,9 @@ export function foldObservations(
           ...(patch.eliminatedOperativesByRole !== undefined
             ? { eliminatedOperativesByRole: deepCloneJson(patch.eliminatedOperativesByRole) }
             : {}),
+          ...(patch.movedUnitIds !== undefined
+            ? { movedUnitIds: [...patch.movedUnitIds] }
+            : {}),
           ...(patch.planets !== undefined ? { planets: deepCloneJson(patch.planets) } : {}),
           ...(patch.deckSummary !== undefined
             ? { deckSummary: patch.deckSummary === null ? null : deepCloneJson(patch.deckSummary) }
@@ -773,6 +780,12 @@ export function createObservationDeltaEvent(
     next.eliminatedOperativesByRole !== undefined
   ) {
     patch["eliminatedOperativesByRole"] = deepCloneJson(next.eliminatedOperativesByRole);
+  }
+  if (
+    JSON.stringify(prev.movedUnitIds) !== JSON.stringify(next.movedUnitIds) &&
+    next.movedUnitIds !== undefined
+  ) {
+    patch["movedUnitIds"] = [...next.movedUnitIds];
   }
   if (JSON.stringify(prev.planets) !== JSON.stringify(next.planets)) {
     patch["planets"] = deepCloneJson(next.planets);

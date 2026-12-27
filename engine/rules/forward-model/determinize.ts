@@ -271,6 +271,7 @@ export function determinize(
           },
         }
       : {}),
+    ...(obs.movedUnitIds !== undefined ? { movedUnitIds: [...obs.movedUnitIds] } : {}),
     planetOrder,
     planets,
     environs,
@@ -580,6 +581,11 @@ export function projectSimStateForSide(
             insurgent: state.eliminatedOperativesByRole.insurgent,
             hegemony: state.eliminatedOperativesByRole.hegemony,
           },
+        }
+      : {}),
+    ...(state.movedUnitIds !== undefined
+      ? {
+          movedUnitIds: state.movedUnitIds.filter((uid) => state.units[uid]?.role === viewerRole),
         }
       : {}),
     planets,

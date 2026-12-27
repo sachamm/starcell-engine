@@ -143,9 +143,19 @@ export function buildLegalActionSpace(
       }
 
       case "ops.move": {
+        const movedSet = new Set<string>(obs.movedUnitIds ?? []);
+        if (Array.isArray(ctx["movedEntityIds"])) {
+          for (const id of ctx["movedEntityIds"]) {
+            if (typeof id === "string") movedSet.add(id);
+          }
+        }
         for (const srcEnv of allEnvirons) {
           const ownUnits = srcEnv.military.filter(
-            (m) => m.kind === "revealed_unit" && m.role === role && m.mobile,
+            (m) =>
+              m.kind === "revealed_unit" &&
+              m.role === role &&
+              m.mobile &&
+              !movedSet.has(m.unitId),
           );
           for (const unit of ownUnits) {
             if (unit.kind !== "revealed_unit") continue;
@@ -155,9 +165,11 @@ export function buildLegalActionSpace(
                 type: "ops.move",
                 data: {
                   unitId: unit.unitId,
-                  fromEnvironId: srcEnv.id,
+                  originEnvironId: srcEnv.id,
                   destinationEnvironId: dstEnv.id,
-                  moverIds: [unit.unitId],
+                  escortUnitIds: [unit.unitId],
+                  cohortIds: [unit.unitId],
+                  mode: "military_escort",
                 },
               });
             }
@@ -274,15 +286,20 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
-  // 1. Movement micro-actions for viewer's own revealed units
+  // 1. Movement micro-actions for viewer's own revealed unmoved mobile units
   if (
     obs.phase === "movement" ||
     obs.phase === "surface_movement_and_landings" ||
     obs.phase === "interplanetary_movement"
   ) {
+    const movedSet = new Set<string>(obs.movedUnitIds ?? []);
     for (const srcEnv of allEnvirons) {
       const ownUnits = srcEnv.military.filter(
-        (m) => m.kind === "revealed_unit" && m.role === role && m.mobile,
+        (m) =>
+          m.kind === "revealed_unit" &&
+          m.role === role &&
+          m.mobile &&
+          !movedSet.has(m.unitId),
       );
       if (ownUnits.length === 0) {
         continue;
@@ -299,9 +316,11 @@ export function buildLegalActionSpace(
             type: "ops.move",
             data: {
               unitId: unit.unitId,
-              fromEnvironId: srcEnv.id,
+              originEnvironId: srcEnv.id,
               destinationEnvironId: dstEnv.id,
-              toEnvironId: dstEnv.id,
+              escortUnitIds: [unit.unitId],
+              cohortIds: [unit.unitId],
+              mode: "military_escort",
             },
           });
         }

@@ -1861,6 +1861,12 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
             { insurgent: 0, hegemony: 0 },
           )
         : undefined;
+    const movedUnitIds =
+      this.#state.board !== undefined
+        ? Object.values(this.#state.board.units)
+            .filter((u) => u.role === role && u.status === "on_map" && u.movedThisSegment)
+            .map((u) => u.id)
+        : undefined;
     const baseV2 = toObservedStateV2(legacy, {
       obsSeq,
       tier: ruleset.tier,
@@ -1871,6 +1877,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       activeDecisionKind: wireReq !== null && outcome === null ? wireReq.kind : null,
       activeDecisionOrdinal: wireReq !== null && outcome === null ? wireReq.promptOrdinal : null,
       ...(eliminatedOperativesByRole !== undefined ? { eliminatedOperativesByRole } : {}),
+      ...(movedUnitIds !== undefined ? { movedUnitIds } : {}),
     });
     if (outcome !== null && baseV2.terminalOutcome === null) {
       return {
@@ -2150,6 +2157,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ...(nextBoard !== undefined ? { board: nextBoard } : {}),
     };
 
+    const beforeEventCursors: Record<Role, number> = {
+      insurgent: countVisibleEventsForRole(this.#state.events, "insurgent"),
+      hegemony: countVisibleEventsForRole(this.#state.events, "hegemony"),
+    };
     const beforeSeq = this.#v2EventsByRole[role].length;
     this.#concessionOutcome = outcome;
     this.#state = nextState;
@@ -2164,6 +2175,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       null,
     );
 
+    this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
     this.#syncV2Streams(CANONICAL_ROLE_ORDER, "game.conceded");
 
     return {
