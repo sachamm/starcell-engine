@@ -870,3 +870,31 @@ test("Phase 2 CLI hardening: SVG stylesheet PI & external hrefs, custom events p
   assert.equal(cleanRoomRes.scannedCount, 0);
   assert.ok(cleanRoomRes.findings.length > 0);
 });
+
+test("loadCampaignPackFromDir validates optional on-disk assets/ui/theme-tokens.json", () => {
+  const dir = copyMinimalSandboxToTemp("starcell-theme-tokens-");
+  try {
+    const uiDir = path.join(dir, "assets", "ui");
+    mkdirSync(uiDir, { recursive: true });
+    const tokensPath = path.join(uiDir, "theme-tokens.json");
+
+    // Valid theme tokens pass
+    writeFileSync(tokensPath, JSON.stringify({ "--sc-surface-canvas": "#0B0F14" }));
+    const validRes = loadCampaignPackFromDir(dir);
+    assert.equal(validRes.ok, true, validRes.ok ? "" : validRes.errors.join("; "));
+
+    // Retired #D64045 rejected
+    writeFileSync(tokensPath, JSON.stringify({ "--sc-danger": "#D64045" }));
+    const retiredRes = loadCampaignPackFromDir(dir);
+    assert.equal(retiredRes.ok, false);
+    assert.ok(!retiredRes.ok && retiredRes.errors.some((e) => e.includes("themeTokens")));
+
+    // Arbitrary non---sc-* property rejected
+    writeFileSync(tokensPath, JSON.stringify({ "--evil-bg": "#0B0F14" }));
+    const arbitraryRes = loadCampaignPackFromDir(dir);
+    assert.equal(arbitraryRes.ok, false);
+    assert.ok(!arbitraryRes.ok && arbitraryRes.errors.some((e) => e.includes("themeTokens")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -355,6 +355,18 @@ test("sanitize-svg decodes CSS escapes on presentation attributes before checkin
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" preserveAspectRatio="xMidYMid meet"><rect width="32" height="32" fill="u\\72l(#valid-grad)"/></svg>';
   const okRes = sanitizeSvgContent("assets/icons/escaped-ok.svg", escapedLocal);
   assert.deepEqual(okRes, []);
+
+  const xmlBaseSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" xml:base="other.svg"><use href="#shape"/></svg>';
+  const xmlBaseRes = sanitizeSvgContent("assets/maps/base.svg", xmlBaseSvg);
+  assert.ok(
+    xmlBaseRes.some((v) => v.includes("forbidden XML base override")),
+    `Expected forbidden XML base override violation, got: ${xmlBaseRes.join("; ")}`,
+  );
+
+  const nonBaseAttrs =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10" baseProfile="full"><filter id="f"><feTurbulence baseFrequency="0.5"/></filter></svg>';
+  assert.deepEqual(sanitizeSvgContent("assets/maps/no-false-positive.svg", nonBaseAttrs), []);
 });
 
 test("check-provenance --check-orphans discovers JSON through manifest domain paths", (t) => {

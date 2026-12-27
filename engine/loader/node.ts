@@ -465,6 +465,20 @@ export function loadCampaignPackFromDir(campaignDir: string): ValidationResult<C
     }
   }
 
+  let themeTokensData: unknown = undefined;
+  const themeTokensRel = `${(manifest.paths.assets ?? "assets").replace(/\/+$/, "")}/ui/theme-tokens.json`;
+  const themeRes = resolveContainedNoSymlinks(resolvedRoot, themeTokensRel);
+  if (themeRes.ok) {
+    const parsedTheme = readJsonFileSafe(themeRes.absPath);
+    if (!parsedTheme.ok) {
+      loadErrors.push(parsedTheme.error);
+    } else {
+      themeTokensData = parsedTheme.data;
+    }
+  } else if (!themeRes.error.startsWith("Path does not exist:")) {
+    loadErrors.push(themeRes.error);
+  }
+
   if (loadErrors.length > 0) {
     return { ok: false, errors: loadErrors };
   }
@@ -479,5 +493,6 @@ export function loadCampaignPackFromDir(campaignDir: string): ValidationResult<C
     events: eventsRes.ok ? eventsRes.data : undefined,
     possessions: possessionsData,
     scenarios: scenariosRes.ok ? scenariosRes.data : undefined,
+    ...(themeTokensData !== undefined ? { themeTokens: themeTokensData } : {}),
   });
 }

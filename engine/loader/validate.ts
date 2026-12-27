@@ -71,6 +71,7 @@ export interface RawCampaignPackInput {
   readonly events: unknown;
   readonly possessions?: unknown;
   readonly scenarios: unknown;
+  readonly themeTokens?: unknown;
 }
 
 /**
@@ -152,6 +153,12 @@ export function validateCampaignPack(input: RawCampaignPackInput): ValidationRes
   errors.push(...validateAgainstSchema("events", input.events, "events"));
   errors.push(...validateAgainstSchema("possessions", possessionsInput, "possessions"));
   errors.push(...validateAgainstSchema("scenarios", input.scenarios, "scenarios"));
+  if (input.themeTokens !== undefined) {
+    const themeRes = validateThemeTokens(input.themeTokens);
+    if (!themeRes.ok) {
+      errors.push(...themeRes.errors);
+    }
+  }
 
   if (errors.length > 0 || !manifestRes.ok) {
     return { ok: false, errors: errors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) };

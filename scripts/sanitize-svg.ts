@@ -472,6 +472,10 @@ export function sanitizeSvgContent(relPath: string, content: string): readonly s
         }
       }
 
+      if (lowerAttr === "xml:base" || attr.localName === "base") {
+        violations.push(`${normalizedPath}: forbidden XML base override attribute "${attr.name}"`);
+      }
+
       if (attr.localName === "href") {
         if (!val.startsWith("#") || val.length <= 1) {
           violations.push(
