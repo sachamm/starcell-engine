@@ -2210,6 +2210,7 @@ function applySingleGalacticEffect(
     }
 
     case "set_intel_objective": {
+      const alreadyAchieved = state.intelObjectiveAchievedByRole?.[actorRole] === true;
       return {
         ok: true,
         state: {
@@ -2219,10 +2220,12 @@ function applySingleGalacticEffect(
             insurgent: state.intelObjectiveAchievedByRole?.insurgent ?? false,
             [actorRole]: true,
           },
-          intelMissionVpByRole: {
-            ...state.intelMissionVpByRole,
-            [actorRole]: (state.intelMissionVpByRole[actorRole] ?? 0) + 1,
-          },
+          intelMissionVpByRole: alreadyAchieved
+            ? state.intelMissionVpByRole
+            : {
+                ...state.intelMissionVpByRole,
+                [actorRole]: (state.intelMissionVpByRole[actorRole] ?? 0) + 1,
+              },
         },
       };
     }

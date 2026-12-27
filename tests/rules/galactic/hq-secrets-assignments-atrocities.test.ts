@@ -31,6 +31,7 @@ import {
   validateGalacticAction,
   validateOperativeAvailableForMission,
 } from "../../../engine/rules/galactic/index.js";
+import { evaluateGalacticVictory } from "../../../engine/rules/galactic/victory.js";
 import { createGalacticTestState } from "./test-fixture.js";
 
 describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & Atrocities", () => {
@@ -5611,5 +5612,93 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     const afterLeavingMissions = advanceGalacticSubPhase(base, "combat").state;
     assert.equal(afterLeavingMissions.atrocityOpportunity.active, false);
     assert.equal(validateGalacticAction(afterLeavingMissions, atrocityAction).valid, false);
+  });
+
+  it("awards intelligence-objective VP only on first achievement per role", () => {
+    const base = {
+      ...createGalacticTestState({ turn: 20, stage: "pt1_insurgent", setupStage: "complete" }),
+      victoryConditionAst: {
+        instantPredicates: [],
+        endOfGameScoring: {
+          id: "turn_deadline_intel",
+          turnDeadline: 20,
+          evaluationWindow: "end_of_game_turn" as const,
+          deadlineScoreThreshold: { role: "insurgent" as const, minScore: 2 },
+          tieBreaker: "hegemony" as const,
+          schedules: [
+            {
+              scoringRole: "insurgent" as const,
+              metric: "intel_mission_vp_capped" as const,
+              subject: { kind: "role" as const, role: "insurgent" as const },
+              weight: 1,
+              cap: 2,
+            },
+          ],
+        },
+        terminalPrecedence: ["turn_deadline_intel"],
+      },
+    };
+
+    const intelSecretA = {
+      id: "sec_intel_a",
+      name: "Intel Dossier A",
+      secretType: "archive_intel" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "set_intel_objective" as const }],
+    };
+    const intelSecretB = {
+      id: "sec_intel_b",
+      name: "Intel Dossier B",
+      secretType: "archive_intel" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [{ kind: "set_intel_objective" as const }],
+    };
+
+    // 1. Insurgent achieves set_intel_objective twice across two separate secrets -> still 1 VP
+    const afterIns1 = executePlanetarySecretEffects(base, intelSecretA, {
+      planetId: "p_05",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterIns1.intelObjectiveAchievedByRole?.insurgent, true);
+    assert.equal(afterIns1.intelMissionVpByRole.insurgent, 1);
+
+    const afterIns2 = executePlanetarySecretEffects(afterIns1, intelSecretB, {
+      planetId: "p_09",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterIns2.intelObjectiveAchievedByRole?.insurgent, true);
+    assert.equal(afterIns2.intelMissionVpByRole.insurgent, 1);
+    assert.equal(afterIns2.intelMissionVpByRole.hegemony, 0);
+
+    // 2. Deadline schedule using intel_mission_vp_capped (cap: 2, minScore: 2) still goes to hegemony
+    const deadlineOutcome = evaluateGalacticVictory(afterIns2, "end_of_game_turn");
+    assert.ok(deadlineOutcome !== null);
+    assert.equal(deadlineOutcome.winner, "hegemony");
+    assert.equal(deadlineOutcome.insurgentTerritorialVp, 1);
+
+    // 3. Hegemony independently earns its own 1 VP once without affecting Insurgent
+    const afterHeg1 = executePlanetarySecretEffects(afterIns2, intelSecretA, {
+      planetId: "p_05",
+      actorRole: "hegemony",
+    }).state;
+    assert.equal(afterHeg1.intelObjectiveAchievedByRole?.hegemony, true);
+    assert.equal(afterHeg1.intelMissionVpByRole.hegemony, 1);
+    assert.equal(afterHeg1.intelMissionVpByRole.insurgent, 1);
+
+    const afterHeg2 = executePlanetarySecretEffects(afterHeg1, intelSecretB, {
+      planetId: "p_09",
+      actorRole: "hegemony",
+    }).state;
+    assert.equal(afterHeg2.intelObjectiveAchievedByRole?.hegemony, true);
+    assert.equal(afterHeg2.intelMissionVpByRole.hegemony, 1);
+    assert.equal(afterHeg2.intelMissionVpByRole.insurgent, 1);
   });
 });
