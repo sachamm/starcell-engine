@@ -610,6 +610,16 @@ test("multi-file 0.2.0 directory loading preserves additive catalogs and rejects
     assert.ok(
       !dupHomeRes.ok && dupHomeRes.errors.some((e) => e.includes('duplicate populationHomeworlds key "pop_alpha"')),
     );
+    rmSync(dupHomePath);
+
+    // __proto__ map key in provincePolygons MUST be preserved and rejected (never silently dropped)
+    const protoPolyPath = path.join(galaxyDir, "z-proto-polygons.json");
+    writeFileSync(
+      protoPolyPath,
+      '{"provincePolygons": {"__proto__": [{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}]}}',
+    );
+    const protoPolyRes = loadCampaignPackFromDir(dir);
+    assert.equal(protoPolyRes.ok, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -699,8 +709,9 @@ test("VictoryConditionAST rejects broken terminalPrecedence bijection, incompati
   assert.ok(!res3.ok && res3.errors.some((e) => e.includes("requires planetClassWeights")));
 });
 
-test("0.2.0 referential integrity rejects unit replacementUnitId role mismatch and duplicate strategicAssignment IDs across galaxy and events", () => {
+test("0.2.0 referential integrity rejects unit replacementUnitId role mismatch, duplicate strategicAssignment IDs, dangling system provinceId, and invalid character sovereignConfig refs", () => {
   const raw = loadMinimalSandboxRaw();
+  (raw.manifest as Record<string, unknown>)["schemaVersion"] = "0.2.0";
   const unitsList = (raw.units as { units: Record<string, unknown>[] }).units;
   const hegUnit = unitsList.find((u) => u["role"] === "hegemony")!;
   const insUnit = unitsList.find((u) => u["role"] === "insurgent")!;
@@ -711,6 +722,7 @@ test("0.2.0 referential integrity rejects unit replacementUnitId role mismatch a
   assert.ok(!resRole.ok && resRole.errors.some((e) => e.includes("replacementUnitId")));
 
   const rawDupSa = loadMinimalSandboxRaw();
+  (rawDupSa.manifest as Record<string, unknown>)["schemaVersion"] = "0.2.0";
   const galaxy = rawDupSa.galaxy as Record<string, unknown>;
   const sys0 = (galaxy["systems"] as Record<string, unknown>[])[0]!;
   const planet0Id = (sys0["planets"] as Record<string, unknown>[])[0]!["id"] as string;
@@ -730,6 +742,32 @@ test("0.2.0 referential integrity rejects unit replacementUnitId role mismatch a
   const resDup = validateCampaignPack(rawDupSa);
   assert.equal(resDup.ok, false);
   assert.ok(!resDup.ok && resDup.errors.some((e) => e.includes('duplicate strategic assignment id "sa_dup"')));
+
+  // Dangling system provinceId when galaxy.provinces is omitted MUST fail
+  const rawDanglingProv = loadMinimalSandboxRaw();
+  (rawDanglingProv.manifest as Record<string, unknown>)["schemaVersion"] = "0.2.0";
+  const danglingSys = ((rawDanglingProv.galaxy as Record<string, unknown>)["systems"] as Record<string, unknown>[])[0]!;
+  danglingSys["provinceId"] = "prov_missing";
+  const resDangling = validateCampaignPack(rawDanglingProv);
+  assert.equal(resDangling.ok, false);
+  assert.ok(!resDangling.ok && resDangling.errors.some((e) => e.includes('unknown province "prov_missing"')));
+
+  // Character sovereignConfig with unknown provinceId and homePlanetId MUST fail
+  const rawBadCharSov = loadMinimalSandboxRaw();
+  (rawBadCharSov.manifest as Record<string, unknown>)["schemaVersion"] = "0.2.0";
+  const char0 = ((rawBadCharSov.characters as Record<string, unknown>)["characters"] as Record<string, unknown>[])[0]!;
+  char0["characterClass"] = "sovereign";
+  char0["sovereignConfig"] = {
+    activationThreshold: 2,
+    alignmentEligibility: ["insurgent"],
+    immobile: true,
+    provinceId: "prov_ghost",
+    homePlanetId: "pl_ghost",
+  };
+  const resBadCharSov = validateCampaignPack(rawBadCharSov);
+  assert.equal(resBadCharSov.ok, false);
+  assert.ok(!resBadCharSov.ok && resBadCharSov.errors.some((e) => e.includes('unknown province "prov_ghost"')));
+  assert.ok(!resBadCharSov.ok && resBadCharSov.errors.some((e) => e.includes('unknown planet "pl_ghost"')));
 });
 
 test("0.2.0 rejects invalid VictoryConditionAST (missing scoringRole) and unsafe assetRefs", () => {

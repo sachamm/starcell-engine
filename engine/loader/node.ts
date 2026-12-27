@@ -263,10 +263,10 @@ function loadGalaxyFiles(
   let hasProvinces = false;
   const provinces: unknown[] = [];
   let hasProvincePolygons = false;
-  const provincePolygons: Record<string, unknown> = {};
+  const provincePolygons = Object.create(null) as Record<string, unknown>;
   const provincePolygonSources = new Map<string, string>();
   let hasPopulationHomeworlds = false;
-  const populationHomeworlds: Record<string, unknown> = {};
+  const populationHomeworlds = Object.create(null) as Record<string, unknown>;
   const populationHomeworldSources = new Map<string, string>();
   let hasStrategicAssignments = false;
   const strategicAssignments: unknown[] = [];

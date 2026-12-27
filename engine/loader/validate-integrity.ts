@@ -291,7 +291,7 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
   // 3. Galaxy integrity
   for (let s = 0; s < pack.galaxy.systems.length; s += 1) {
     const sys = pack.galaxy.systems[s]!;
-    if (sys.provinceId !== undefined && pack.galaxy.provinces !== undefined && !provinceIds.has(sys.provinceId)) {
+    if (sys.provinceId !== undefined && !provinceIds.has(sys.provinceId)) {
       errors.push(`galaxy.systems[${s}].provinceId: unknown province "${sys.provinceId}".`);
     }
     if (sys.spaceRoutes !== undefined) {
@@ -431,6 +431,18 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
     errors.push('factions.factions: must define both "insurgent" and "hegemony" roles.');
   }
 
+  const validateSovereignConfigRefs = (
+    cfg: { readonly provinceId?: string; readonly homePlanetId?: string },
+    cfgPath: string,
+  ): void => {
+    if (cfg.provinceId !== undefined && !provinceIds.has(cfg.provinceId)) {
+      errors.push(`${cfgPath}.provinceId: unknown province "${cfg.provinceId}".`);
+    }
+    if (cfg.homePlanetId !== undefined && !planetIds.has(cfg.homePlanetId)) {
+      errors.push(`${cfgPath}.homePlanetId: unknown planet "${cfg.homePlanetId}".`);
+    }
+  };
+
   // 5. Characters & Sovereigns integrity
   for (let i = 0; i < pack.characters.length; i += 1) {
     const ch = pack.characters[i]!;
@@ -465,6 +477,9 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
         }
       }
     }
+    if (ch.sovereignConfig !== undefined) {
+      validateSovereignConfigRefs(ch.sovereignConfig, `${base}.sovereignConfig`);
+    }
     if (ch.traits !== undefined) {
       const traitIds = new Set<string>();
       for (let t = 0; t < ch.traits.length; t += 1) {
@@ -494,12 +509,7 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
       if (!planetIds.has(sov.homePlanetId)) {
         errors.push(`${base}.homePlanetId: unknown planet "${sov.homePlanetId}".`);
       }
-      if (sov.sovereignConfig.provinceId !== undefined && !provinceIds.has(sov.sovereignConfig.provinceId)) {
-        errors.push(`${base}.sovereignConfig.provinceId: unknown province "${sov.sovereignConfig.provinceId}".`);
-      }
-      if (sov.sovereignConfig.homePlanetId !== undefined && !planetIds.has(sov.sovereignConfig.homePlanetId)) {
-        errors.push(`${base}.sovereignConfig.homePlanetId: unknown planet "${sov.sovereignConfig.homePlanetId}".`);
-      }
+      validateSovereignConfigRefs(sov.sovereignConfig, `${base}.sovereignConfig`);
     }
   }
 
