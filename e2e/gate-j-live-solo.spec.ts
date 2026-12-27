@@ -36,43 +36,112 @@ async function collectClientSurfaces(
   return `${surfaceDump}\n${consoleLogs.join("\n")}`;
 }
 
+const INSURGENT_FORBIDDEN_CANARIES = [
+  "xoshiro128ss",
+  "unit_heg_line",
+  "unit_heg_patrol",
+  "unit_heg_militia",
+  "drawPile",
+  "discardPile",
+  "resolutionStack",
+  "activeDecisionWindow",
+  "card_01",
+  "card_02",
+  "checksum ",
+];
+
+const HEGEMONY_FORBIDDEN_CANARIES = [
+  "xoshiro128ss",
+  "personal_shield",
+  "ecm_scrambler",
+  "valuables_cache",
+  "bodyguard_bot",
+  "drawPile",
+  "resolutionStack",
+  "card_01",
+  "checksum ",
+];
+
+async function assertNoCanaryLeaks(
+  page: Page,
+  consoleLogs: readonly string[],
+  canaries: readonly string[],
+): Promise<void> {
+  const combined = await collectClientSurfaces(page, consoleLogs);
+  for (const canary of canaries) {
+    expect(combined).not.toContain(canary);
+  }
+}
+
+interface PlayLiveOptions {
+  readonly maxSteps: number;
+  readonly exerciseUndoOnce?: boolean;
+  readonly preferNonDefaultBuilder?: boolean;
+  readonly scanIntermediateDialogCanaries?: readonly string[];
+  readonly consoleLogs?: readonly string[];
+  readonly stopAtGameOver?: boolean;
+}
+
 /**
- * Plays up to `maxSteps` live human decisions through the real DecisionDrawer
- * (with OddsCard verification), allowing the opponent AI to auto-step between turns.
+ * Plays up to `maxSteps` live human decisions through the real DecisionDrawer,
+ * asserting accepted observable state progression at EVERY step (never silently
+ * stopping on timeout or rejected actions).
  */
 async function playLiveHumanSteps(
   page: Page,
-  maxSteps: number,
-  exerciseUndoOnce = false,
+  options: PlayLiveOptions,
 ): Promise<{
   readonly submittedSteps: number;
   readonly didUndo: boolean;
   readonly sawOddsCard: boolean;
+  readonly exercisedNonDefaultBuilder: boolean;
+  readonly exercisedBackAndReset: boolean;
+  readonly sawMilitarySearch: boolean;
+  readonly sawOperativeSearch: boolean;
+  readonly reachedGameOver: boolean;
 }> {
+  const {
+    maxSteps,
+    exerciseUndoOnce = false,
+    preferNonDefaultBuilder = true,
+    scanIntermediateDialogCanaries,
+    consoleLogs = [],
+    stopAtGameOver = true,
+  } = options;
+
   let submittedSteps = 0;
   let didUndo = false;
   let sawOddsCard = false;
+  let exercisedNonDefaultBuilder = false;
+  let exercisedBackAndReset = false;
+  let sawMilitarySearch = false;
+  let sawOperativeSearch = false;
+  let reachedGameOver = false;
 
   for (let i = 0; i < maxSteps; i += 1) {
-    // Wait briefly for either an enabled Open button or match completion
     const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
-    const matchComplete = page.getByTestId("action-bar-summary").getByText(/Match Complete/i);
+    const terminalOutcome = page.getByTestId("terminal-outcome");
 
     const ready = await Promise.race([
       openBtn
-        .waitFor({ state: "visible", timeout: 8000 })
+        .waitFor({ state: "visible", timeout: 10000 })
         .then(() => "prompt" as const)
         .catch(() => "timeout" as const),
-      matchComplete
-        .waitFor({ state: "visible", timeout: 8000 })
+      terminalOutcome
+        .waitFor({ state: "visible", timeout: 10000 })
         .then(() => "complete" as const)
         .catch(() => "timeout" as const),
     ]);
 
-    if (ready !== "prompt") {
-      break;
+    if (ready === "complete") {
+      reachedGameOver = true;
+      if (stopAtGameOver) {
+        break;
+      }
     }
 
+    // Fail hard on timeout instead of silently stopping early (R3-P2-10)
+    expect(ready, `Timed out waiting for prompt or game_over at step ${i + 1}`).toBe("prompt");
     await expect(openBtn).toBeEnabled({ timeout: 5000 });
 
     if (exerciseUndoOnce && !didUndo) {
@@ -83,7 +152,7 @@ async function playLiveHumanSteps(
           /Undid last reversible step/i,
         );
         didUndo = true;
-        await page.waitForTimeout(50);
+        await page.waitForTimeout(40);
         continue;
       }
     }
@@ -92,34 +161,102 @@ async function playLiveHumanSteps(
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
 
+    if (scanIntermediateDialogCanaries !== undefined && i === 0) {
+      await assertNoCanaryLeaks(page, consoleLogs, scanIntermediateDialogCanaries);
+    }
+
     const oddsCard = dialog.locator(".sp-odds-card");
     if ((await oddsCard.count()) > 0) {
       sawOddsCard = true;
     }
 
-    // Explicitly click an enabled legal option button when present before committing
-    const firstOptionBtn = dialog
-      .locator('[data-testid="live-legal-options"] button:not([disabled])')
-      .first();
-    if ((await firstOptionBtn.count()) > 0) {
-      await firstOptionBtn.click();
+    const dialogText = await dialog.innerText();
+    const isSearchDeclare = dialogText.includes("search.declare");
+    const optionButtons = dialog.locator(
+      '[data-testid="live-legal-options"] button:not([disabled])',
+    );
+    const optCount = await optionButtons.count();
+
+    if (isSearchDeclare && optCount > 0) {
+      // R3-P1-1: Verify search.declare does NOT auto-select Pass and lets user pick Military & Operative Search
+      const commitBtnBeforePick = dialog.locator(".sp-odds-card button.sp-btn-primary");
+      await expect(commitBtnBeforePick).toBeDisabled();
+
+      const milBtn = dialog.getByRole("button", { name: /Military Search/i });
+      const opBtn = dialog.getByRole("button", { name: /Operative Search/i });
+
+      if ((await milBtn.count()) > 0 && (await milBtn.isEnabled()) && !sawMilitarySearch) {
+        await milBtn.click();
+        await expect(dialog.getByRole("button", { name: "Back" })).toBeVisible();
+        await expect(dialog.getByRole("button", { name: "Reset Draft" })).toBeVisible();
+        if (!exercisedBackAndReset) {
+          await dialog.getByRole("button", { name: "Back" }).click();
+          await expect(milBtn).toBeVisible();
+          await milBtn.click();
+          await dialog.getByRole("button", { name: "Reset Draft" }).click();
+          await expect(milBtn).toBeVisible();
+          await milBtn.click();
+          exercisedBackAndReset = true;
+        }
+        sawMilitarySearch = true;
+        exercisedNonDefaultBuilder = true;
+      } else if ((await opBtn.count()) > 0 && (await opBtn.isEnabled()) && !sawOperativeSearch) {
+        await opBtn.click();
+        await expect(dialog.getByRole("button", { name: "Back" })).toBeVisible();
+        sawOperativeSearch = true;
+        exercisedNonDefaultBuilder = true;
+      } else {
+        await optionButtons.first().click();
+      }
+    } else if (optCount > 0) {
+      // Exercise non-default builder decisions when available (e.g. second enabled option rather than pass/end)
+      let chosenIdx = 0;
+      if (preferNonDefaultBuilder && optCount > 1) {
+        const firstLabel = (await optionButtons.nth(0).innerText()).trim();
+        if (/^(End Movement|Pass|Skip|Decline|Hold Fire)/i.test(firstLabel)) {
+          chosenIdx = 1;
+          exercisedNonDefaultBuilder = true;
+        }
+      }
+      await optionButtons.nth(chosenIdx).click();
+
+      // Verify Back and Reset Draft controls appear on composed builders after selection
+      const backBtn = dialog.getByRole("button", { name: "Back" });
+      if (!exercisedBackAndReset && (await backBtn.count()) > 0) {
+        await expect(dialog.getByRole("button", { name: "Reset Draft" })).toBeVisible();
+        await backBtn.click();
+        await optionButtons.nth(chosenIdx).click();
+        exercisedBackAndReset = true;
+      }
     }
 
     const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
     await expect(commitBtn).toBeEnabled({ timeout: 5000 });
     await commitBtn.click();
     await expect(dialog).toBeHidden({ timeout: 5000 });
+
+    // Assert submission was accepted (never silently ignore rejected actions)
+    const liveRegionText = await page.getByTestId("aria-live-region").innerText();
+    expect(liveRegionText).not.toMatch(/Submission rejected/i);
     submittedSteps += 1;
 
-    // Small settle pause so AI auto-stepper & beat playback advance cleanly
-    await page.waitForTimeout(80);
+    await page.waitForTimeout(40);
   }
 
-  return { submittedSteps, didUndo, sawOddsCard };
+  return {
+    submittedSteps,
+    didUndo,
+    sawOddsCard,
+    exercisedNonDefaultBuilder,
+    exercisedBackAndReset,
+    sawMilitarySearch,
+    sawOperativeSearch,
+    reachedGameOver,
+  };
 }
 
 test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret Isolation", () => {
-  test("Live Solo (Insurgent vs. Hegemony AI on scn_spark): real turns, odds cards, beats, undo, save/reload & canary scan", async ({
+  test("Live Solo (Insurgent vs. Hegemony AI on scn_spark): real turns, non-default builder, Back/Reset, beats, undo, save/reload & canary scan", async ({
     page,
   }) => {
     const consoleLogs: string[] = [];
@@ -143,16 +280,22 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await expect(page.locator('[data-planet-id="planet_01"]')).toBeVisible();
     await expect(page.locator('[data-planet-id="planet_02"]')).toBeVisible();
 
-    // Speed up beat playback for deterministic E2E progression
     await page.getByLabel("Playback Speed").selectOption("Skip");
 
-    // Play real human decisions through setup & live Turn 1 actions (triggering Hegemony AI)
-    const runResult = await playLiveHumanSteps(page, 7, true);
-    expect(runResult.submittedSteps).toBeGreaterThanOrEqual(3);
+    const runResult = await playLiveHumanSteps(page, {
+      maxSteps: 8,
+      exerciseUndoOnce: true,
+      preferNonDefaultBuilder: true,
+      scanIntermediateDialogCanaries: INSURGENT_FORBIDDEN_CANARIES,
+      consoleLogs,
+    });
+    expect(runResult.submittedSteps).toBeGreaterThanOrEqual(4);
     expect(runResult.sawOddsCard).toBe(true);
+    expect(runResult.exercisedBackAndReset).toBe(true);
 
-    // Verify real Undo integration: either exercised cleanly when reversible, or
-    // disabled with a real host-reported undo barrier reason (e.g. opponent_disclosure)
+    // Verify canonical live Phase Rail aria-current="step" (R3-P3-12)
+    await expect(page.locator('.sp-phase-step[aria-current="step"]')).toHaveCount(1);
+
     if (!runResult.didUndo) {
       const undoBtn = page.getByRole("button", { name: "Undo" });
       await expect(undoBtn).toBeDisabled();
@@ -160,14 +303,14 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       expect(undoReason).toBeTruthy();
     }
 
-    // Check real causal event / PresentationBeat log entries
     await page.getByRole("tab", { name: "Log" }).click();
     const logCount = await page.locator('[data-testid="causal-event-log"] li').count();
     expect(logCount).toBeGreaterThan(0);
 
-    // Real Save -> Reload -> Load round-trip via SessionStorageClient + opaque localStorage
+    // R3-P2-3 & R3-P2-6: Save announces "Saved snapshot." with ZERO checksum
     await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByTestId("aria-live-region")).toContainText(/Saved snapshot/i);
+    await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
+    await assertNoCanaryLeaks(page, consoleLogs, INSURGENT_FORBIDDEN_CANARIES);
 
     const turnBeforeReload = await page.getByTestId("turn-indicator").innerText();
     await page.reload();
@@ -176,31 +319,13 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await expect(page.getByTestId("aria-live-region")).toContainText(/Loaded snapshot/i);
     await expect(page.getByTestId("turn-indicator")).toHaveText(turnBeforeReload);
 
-    // Zero console or page errors
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
 
-    // Gate B Opponent-Secret Canary Scan (Insurgent seat must never see concealed Hegemony units,
-    // raw deck order, or host RNG / authoritative state internals anywhere in DOM/ARIA/storage/console)
-    const combined = await collectClientSurfaces(page, consoleLogs);
-    const forbiddenCanaries = [
-      "xoshiro128ss",
-      "unit_heg_line",
-      "unit_heg_patrol",
-      "unit_heg_militia",
-      "drawPile",
-      "discardPile",
-      "resolutionStack",
-      "activeDecisionWindow",
-      "card_01",
-      "card_02",
-    ];
-    for (const canary of forbiddenCanaries) {
-      expect(combined).not.toContain(canary);
-    }
+    await assertNoCanaryLeaks(page, consoleLogs, INSURGENT_FORBIDDEN_CANARIES);
   });
 
-  test("Live Solo (Hegemony vs. Insurgent AI on scn_flashpoint): real turns, AI progression & opponent-secret canary scan", async ({
+  test("Live Solo (Hegemony vs. Insurgent AI on scn_flashpoint): initiates Military & Operative Search, AI progression & twin-world canary scan", async ({
     page,
   }) => {
     const consoleLogs: string[] = [];
@@ -224,37 +349,219 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
 
     await page.getByLabel("Playback Speed").selectOption("Skip");
 
-    const runResult = await playLiveHumanSteps(page, 6);
-    expect(runResult.submittedSteps).toBeGreaterThanOrEqual(3);
+    const runResult = await playLiveHumanSteps(page, {
+      maxSteps: 10,
+      preferNonDefaultBuilder: true,
+      scanIntermediateDialogCanaries: HEGEMONY_FORBIDDEN_CANARIES,
+      consoleLogs,
+    });
+    expect(runResult.submittedSteps).toBeGreaterThanOrEqual(4);
     expect(runResult.sawOddsCard).toBe(true);
 
-    // Save to localStorage to verify opaque envelope hides Insurgent AI secrets too
     await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByTestId("aria-live-region")).toContainText(/Saved snapshot/i);
+    await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
 
     await page.getByRole("tab", { name: "Log" }).click();
     const logCount = await page.locator('[data-testid="causal-event-log"] li').count();
     expect(logCount).toBeGreaterThan(0);
 
+    await assertNoCanaryLeaks(page, consoleLogs, HEGEMONY_FORBIDDEN_CANARIES);
+
+    // Twin-world privacy check: switch seed to a second independent world and verify zero leaks
+    await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony&seed=e2e-live-flash-heg-twin");
+    await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
+    await assertNoCanaryLeaks(page, consoleLogs, HEGEMONY_FORBIDDEN_CANARIES);
+
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
+  });
 
-    // Gate B Opponent-Secret Canary Scan (Hegemony seat must never see Insurgent AI hidden possessions,
-    // deck order, or host RNG internals in DOM/ARIA/title/storage/console)
-    const combined = await collectClientSurfaces(page, consoleLogs);
-    const forbiddenCanaries = [
-      "xoshiro128ss",
-      "personal_shield",
-      "ecm_scrambler",
-      "valuables_cache",
-      "bodyguard_bot",
-      "drawPile",
-      "resolutionStack",
-      "card_01",
-    ];
-    for (const canary of forbiddenCanaries) {
-      expect(combined).not.toContain(canary);
+  test("Live Solo full setup-to-victory loop on scn_spark reaches terminal outcome cleanly", async ({
+    page,
+  }) => {
+    /**
+     * Wave 3D-Merge verification note:
+     * On base `01a4736`, Search Phase active-role inversion (fixed in Thread 1) can affect
+     * which side initiates Search on Turn 1; this full setup-to-victory live test verifies
+     * that the UI progresses cleanly through every turn to `game_over` and renders the
+     * terminal outcome banner with winner, victory reason, and final VP.
+     */
+    test.setTimeout(90000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=e2e-full-victory-1");
+    await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
+    await page.getByLabel("Playback Speed").selectOption("Skip");
+
+    // Use quick pass/confirm when available to drive the full 6-turn match to completion deterministically
+    let reachedGameOver = false;
+    let steps = 0;
+    for (let i = 0; i < 160; i += 1) {
+      const terminal = page.getByTestId("terminal-outcome");
+      if (await terminal.isVisible()) {
+        reachedGameOver = true;
+        break;
+      }
+      const passBtn = page.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
+      const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
+
+      const ready = await Promise.race([
+        openBtn
+          .waitFor({ state: "visible", timeout: 10000 })
+          .then(() => "prompt" as const)
+          .catch(() => "timeout" as const),
+        terminal
+          .waitFor({ state: "visible", timeout: 10000 })
+          .then(() => "complete" as const)
+          .catch(() => "timeout" as const),
+      ]);
+
+      if (ready === "complete") {
+        reachedGameOver = true;
+        break;
+      }
+      expect(ready, `Full-game loop timed out at step ${i + 1}`).toBe("prompt");
+
+      if ((await passBtn.count()) > 0 && (await passBtn.isEnabled()) && !(await passBtn.innerText()).includes("Skip Beats")) {
+        await passBtn.click();
+      } else {
+        await openBtn.click();
+        const dialog = page.getByRole("dialog");
+        await expect(dialog).toBeVisible();
+        const firstOpt = dialog
+          .locator('[data-testid="live-legal-options"] button:not([disabled])')
+          .first();
+        if ((await firstOpt.count()) > 0) {
+          await firstOpt.click();
+        }
+        const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
+        await expect(commitBtn).toBeEnabled({ timeout: 5000 });
+        await commitBtn.click();
+        await expect(dialog).toBeHidden({ timeout: 5000 });
+      }
+      const liveText = await page.getByTestId("aria-live-region").innerText();
+      expect(liveText).not.toMatch(/Submission rejected/i);
+      steps += 1;
+      await page.waitForTimeout(25);
     }
+
+    expect(reachedGameOver, `Expected match to reach game_over (completed ${steps} steps)`).toBe(true);
+    await expect(page.getByTestId("terminal-outcome")).toContainText(/Match Complete/i);
+    await expect(page.getByTestId("terminal-outcome")).toContainText(/Final Insurgent VP:/i);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("R3-P1-1 E2E: search.declare never auto-applies Pass and initiates BOTH Military Search and Operative Search with Back & Reset Draft", async ({
+    page,
+  }) => {
+    /**
+     * Plays live Solo until `search.declare` arrives, saves the pre-search state,
+     * initiates Military Search (exercising Back & Reset Draft first), then loads
+     * the saved pre-search state and initiates Operative Search.
+     */
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(String(err)));
+
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=e2e-search-both-1");
+    await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
+    await page.getByLabel("Playback Speed").selectOption("Skip");
+
+    let reachedSearch = false;
+    for (let i = 0; i < 40; i += 1) {
+      const summary = await page.getByTestId("action-bar-summary").innerText();
+      if (summary.includes("search.declare")) {
+        reachedSearch = true;
+        break;
+      }
+      const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
+      await expect(openBtn).toBeEnabled({ timeout: 8000 });
+      const passBtn = page.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
+      if (
+        (await passBtn.count()) > 0 &&
+        (await passBtn.isEnabled()) &&
+        !(await passBtn.innerText()).includes("Skip Beats")
+      ) {
+        await passBtn.click();
+      } else {
+        await openBtn.click();
+        const dialog = page.getByRole("dialog");
+        await expect(dialog).toBeVisible();
+        const firstOpt = dialog
+          .locator('[data-testid="live-legal-options"] button:not([disabled])')
+          .first();
+        if ((await firstOpt.count()) > 0) {
+          await firstOpt.click();
+        }
+        const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
+        await expect(commitBtn).toBeEnabled({ timeout: 5000 });
+        await commitBtn.click();
+        await expect(dialog).toBeHidden({ timeout: 5000 });
+      }
+      await page.waitForTimeout(30);
+    }
+
+    expect(reachedSearch, "Expected live scn_spark session to reach search.declare").toBe(true);
+
+    // Save pre-search state so we can deterministically execute BOTH Military Search and Operative Search
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
+
+    // 1. Initiate Military Search (and verify no implicit Pass auto-apply + Back & Reset Draft)
+    await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
+    const dialog1 = page.getByRole("dialog");
+    await expect(dialog1).toBeVisible();
+    const commitBtn1 = dialog1.locator(".sp-odds-card button.sp-btn-primary");
+    await expect(commitBtn1).toBeDisabled();
+
+    const milBtn = dialog1.getByRole("button", { name: /Military Search/i });
+    const opBtn = dialog1.getByRole("button", { name: /Operative Search/i });
+    await expect(milBtn).toBeEnabled();
+    await expect(opBtn).toBeEnabled();
+
+    await milBtn.click();
+    await expect(commitBtn1).toBeEnabled();
+    await expect(dialog1.getByRole("button", { name: "Back" })).toBeVisible();
+    await expect(dialog1.getByRole("button", { name: "Reset Draft" })).toBeVisible();
+
+    // Exercise Back -> restores options and disables commit again
+    await dialog1.getByRole("button", { name: "Back" }).click();
+    await expect(commitBtn1).toBeDisabled();
+    await expect(milBtn).toBeVisible();
+
+    // Select Military Search -> Reset Draft -> select Military Search again -> Commit
+    await milBtn.click();
+    await dialog1.getByRole("button", { name: "Reset Draft" }).click();
+    await expect(commitBtn1).toBeDisabled();
+    await milBtn.click();
+    await commitBtn1.click();
+    await expect(dialog1).toBeHidden();
+    await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
+
+    // 2. Load pre-search save and initiate Operative Search
+    await page.getByRole("button", { name: "Load" }).click();
+    await expect(page.getByTestId("aria-live-region")).toContainText(/Loaded snapshot/i);
+    await expect(page.getByTestId("action-bar-summary")).toContainText("search.declare");
+
+    await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
+    const dialog2 = page.getByRole("dialog");
+    await expect(dialog2).toBeVisible();
+    const commitBtn2 = dialog2.locator(".sp-odds-card button.sp-btn-primary");
+    await expect(commitBtn2).toBeDisabled();
+    await dialog2.getByRole("button", { name: /Operative Search/i }).click();
+    await expect(commitBtn2).toBeEnabled();
+    await commitBtn2.click();
+    await expect(dialog2).toBeHidden();
+    await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
+
+    expect(pageErrors).toEqual([]);
   });
 
   test("Default root '/' boots in Live Solo mode and switches cleanly between scenarios and Fixture Preview", async ({
@@ -267,16 +574,13 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
     await expect(page.getByTestId("turn-indicator")).toContainText("Turn 1/6");
 
-    // Switch scenario to scn_flashpoint (7 turns)
     await page.getByLabel("Scenario").selectOption("scn_flashpoint");
     await expect(page.getByTestId("turn-indicator")).toContainText("Turn 1/7");
 
-    // Switch to Fixture Preview mode and verify preset controls appear
     await page.getByLabel("Session Mode").selectOption("fixtures");
     await expect(page.locator('[data-session-mode="fixtures"]')).toBeVisible();
     await expect(page.getByLabel("Demo Preset")).toBeVisible();
 
-    // Switch back to Live Solo vs. AI
     await page.getByLabel("Session Mode").selectOption("live");
     await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
 

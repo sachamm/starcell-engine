@@ -38,3 +38,4 @@ export * from "./list-view.js";
 export * from "./live-decision.js";
 export * from "./odds-card.js";
 export * from "./playback.js";
+export * from "./solo-controller.js";

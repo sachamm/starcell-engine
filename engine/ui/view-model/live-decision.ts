@@ -2,12 +2,14 @@ import type {
   GameAction,
   ObservedState,
   OpaqueSaveBlob,
+  Preview,
   PublicCatalog,
+  Role,
   VisiblePrompt,
 } from "../../core/client.js";
 import type { CombatMode, CombatObjective, MissionCode } from "../../core/ids.js";
-import type { LegalActionSet } from "../../rules/legal/types.js";
-import type { RulesQuerySet } from "../../rules/queries/types.js";
+import type { ActionBuilder, DecisionOptions, LegalActionSet } from "../../rules/legal/types.js";
+import type { RulesQuerySet, VictoryExplanation } from "../../rules/queries/types.js";
 import {
   buildOddsCardFromContinueMission,
   buildOddsCardFromDetection,
@@ -16,6 +18,7 @@ import {
   buildOddsCardFromMissionSummary,
   buildOddsCardFromOperativeCombat,
   buildOddsCardFromSearch,
+  buildUnavailablePreviewCard,
   formatPlanetControlLifecycle,
   type OddsCardModel,
 } from "./odds-card.js";
@@ -176,6 +179,455 @@ export function decodeOpaqueSaveEnvelope(raw: string): OpaqueSaveBlob | null {
   } catch {
     return null;
   }
+}
+
+export interface AiContinuationEnvelope {
+  readonly format: "exportState" | "snapshotMemory";
+  readonly agentId: string;
+  readonly policyVersion: string;
+  readonly state: unknown;
+}
+
+export interface TrustedSoloSaveEnvelope {
+  readonly formatVersion: 1;
+  readonly hostBlob: OpaqueSaveBlob;
+  readonly aiContinuation?: AiContinuationEnvelope;
+}
+
+/**
+ * Encodes a host OpaqueSaveBlob plus optional AI continuation envelope into
+ * a masked base64 string for local browser storage (never exposed to UI text/ARIA).
+ */
+export function encodeTrustedSoloSaveEnvelope(
+  hostBlob: OpaqueSaveBlob,
+  aiContinuation?: AiContinuationEnvelope,
+): string {
+  const envelope: TrustedSoloSaveEnvelope = {
+    formatVersion: 1,
+    hostBlob,
+    ...(aiContinuation !== undefined ? { aiContinuation } : {}),
+  };
+  const masked = xorMask(utf8ToBytes(JSON.stringify(envelope)));
+  return `scv2:${bytesToBase64(masked)}`;
+}
+
+/**
+ * Decodes either a `scv2:` trusted solo envelope or a legacy `scv1:` OpaqueSaveBlob envelope.
+ */
+export function decodeTrustedSoloSaveEnvelope(raw: string): TrustedSoloSaveEnvelope | null {
+  if (raw.startsWith("scv2:")) {
+    const bytes = base64ToBytes(raw.slice(5));
+    if (bytes === null) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(bytesToUtf8(xorMask(bytes))) as Partial<TrustedSoloSaveEnvelope> | null;
+      if (
+        parsed === null ||
+        typeof parsed !== "object" ||
+        parsed.formatVersion !== 1 ||
+        parsed.hostBlob === undefined ||
+        parsed.hostBlob === null ||
+        parsed.hostBlob.formatVersion !== 1 ||
+        typeof parsed.hostBlob.encoded !== "string" ||
+        typeof parsed.hostBlob.checksum !== "string"
+      ) {
+        return null;
+      }
+      return {
+        formatVersion: 1,
+        hostBlob: {
+          formatVersion: 1,
+          encoded: parsed.hostBlob.encoded,
+          checksum: parsed.hostBlob.checksum,
+        },
+        ...(parsed.aiContinuation !== undefined ? { aiContinuation: parsed.aiContinuation } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+  const legacy = decodeOpaqueSaveEnvelope(raw);
+  if (legacy === null) {
+    return null;
+  }
+  return { formatVersion: 1, hostBlob: legacy };
+}
+
+export type PhaseRailStep = "ops" | "search" | "missions" | "interphase";
+
+/**
+ * Maps canonical live engine phases and fixture preview phases to the 4-step Phase Rail.
+ */
+export function mapPhaseToRailStep(phase: string): PhaseRailStep | null {
+  if (phase === "game_over") {
+    return null;
+  }
+  if (
+    phase.startsWith("ops") ||
+    phase === "setup" ||
+    phase === "turn" ||
+    phase === "turn_start_heal" ||
+    phase === "movement" ||
+    phase === "base" ||
+    phase === "reaction" ||
+    phase === "combat" ||
+    phase === "military_combat"
+  ) {
+    return "ops";
+  }
+  if (phase.startsWith("search") || phase === "opcombat") {
+    return "search";
+  }
+  if (
+    phase.startsWith("mission") ||
+    phase === "rebellion" ||
+    phase === "turn_end_heal"
+  ) {
+    return "missions";
+  }
+  if (phase.startsWith("interphase")) {
+    return "interphase";
+  }
+  return null;
+}
+
+export interface DraftStepHistoryEntry {
+  readonly step: string;
+  readonly optionId: string;
+  readonly optionLabel: string;
+  readonly prevDraft: Readonly<Record<string, unknown>>;
+  readonly prevSelectedByStep: Readonly<Record<string, string>>;
+}
+
+export interface ComposedDraftState {
+  readonly draft: Readonly<Record<string, unknown>>;
+  readonly selectedByStep: Readonly<Record<string, string>>;
+  readonly history: readonly DraftStepHistoryEntry[];
+}
+
+export function createEmptyComposedDraftState(): ComposedDraftState {
+  return {
+    draft: {},
+    selectedByStep: {},
+    history: [],
+  };
+}
+
+export function selectComposedOption(
+  state: ComposedDraftState,
+  step: string,
+  optionId: string,
+  optionLabel: string,
+  optionData?: Readonly<Record<string, unknown>>,
+): ComposedDraftState {
+  return {
+    draft: applyComposedOptionStep(state.draft, step, optionId, optionData),
+    selectedByStep: { ...state.selectedByStep, [step]: optionId },
+    history: [
+      ...state.history,
+      {
+        step,
+        optionId,
+        optionLabel,
+        prevDraft: state.draft,
+        prevSelectedByStep: state.selectedByStep,
+      },
+    ],
+  };
+}
+
+export function stepBackComposedDraft(state: ComposedDraftState): ComposedDraftState {
+  if (state.history.length === 0) {
+    return state;
+  }
+  const last = state.history[state.history.length - 1]!;
+  return {
+    draft: last.prevDraft,
+    selectedByStep: last.prevSelectedByStep,
+    history: state.history.slice(0, -1),
+  };
+}
+
+export function resetComposedDraft(): ComposedDraftState {
+  return createEmptyComposedDraftState();
+}
+
+export interface ResolvedComposedBuilderState {
+  readonly desc: DecisionOptions;
+  readonly activeOptionId: string | null;
+  readonly canStepBack: boolean;
+  readonly hasDraftSteps: boolean;
+  readonly action: GameAction | null;
+  readonly canCommit: boolean;
+  readonly commitDisabledReason: string | null;
+  readonly draft: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Resolves a composed ActionBuilder strictly from the user's explicit draft state.
+ * NEVER auto-applies the first enabled option or pre-selects `{ pass: true }`.
+ */
+export function resolveComposedBuilder(
+  builder: ActionBuilder,
+  state: ComposedDraftState,
+  declaredItemIds: readonly string[] = [],
+  includeItems = false,
+): ResolvedComposedBuilderState {
+  const effectiveDraft = attachDeclaredItemsToDraft(state.draft, declaredItemIds, includeItems);
+  const desc = builder.describe(effectiveDraft);
+  const builtAction = desc.canCommit ? builder.build(effectiveDraft) : null;
+  return {
+    desc,
+    activeOptionId: state.selectedByStep[desc.step] ?? null,
+    canStepBack: state.history.length > 0,
+    hasDraftSteps: state.history.length > 0 || Object.keys(state.draft).length > 0,
+    action: builtAction,
+    canCommit: desc.canCommit && builtAction !== null,
+    commitDisabledReason: desc.commitDisabledReason ?? null,
+    draft: effectiveDraft,
+  };
+}
+
+export function attachDeclaredItemsToDraft(
+  draft: Readonly<Record<string, unknown>>,
+  declaredItemIds: readonly string[],
+  includeItems: boolean,
+): Record<string, unknown> {
+  if (!includeItems || declaredItemIds.length === 0) {
+    return { ...draft };
+  }
+  return {
+    ...draft,
+    declaredItemIds: [...declaredItemIds],
+  };
+}
+
+export function attachDeclaredItemsToAction(
+  action: GameAction,
+  declaredItemIds: readonly string[],
+  includeItems: boolean,
+  optOutTriggerId?: string | null,
+): GameAction {
+  const nextPayload: Record<string, unknown> = { ...action.payload };
+  if (includeItems && declaredItemIds.length > 0) {
+    if (action.kind === "item.respond") {
+      if (nextPayload["pass"] !== true) {
+        nextPayload["declaredItemIds"] = [...declaredItemIds];
+      }
+    } else if (action.kind === "search.respond") {
+      nextPayload["declaredItemIds"] = [...declaredItemIds];
+    } else if (nextPayload["pass"] !== true && nextPayload["done"] !== true) {
+      nextPayload["declaredItemIds"] = [...declaredItemIds];
+    }
+  }
+  if (
+    action.kind === "item.respond" &&
+    optOutTriggerId !== undefined &&
+    optOutTriggerId !== null &&
+    nextPayload["pass"] === true
+  ) {
+    nextPayload["optOut"] = true;
+    nextPayload["triggerId"] = optOutTriggerId;
+  }
+  return {
+    kind: action.kind,
+    payload: nextPayload,
+  };
+}
+
+/**
+ * Turn-scoped per-trigger suppression map for `item.respond` ("Don't ask again this turn").
+ */
+export type SuppressedTriggerMap = Readonly<Record<string, number>>;
+
+export function isTriggerSuppressedForTurn(
+  suppressed: SuppressedTriggerMap,
+  triggerId: string,
+  turn: number,
+): boolean {
+  return suppressed[triggerId] === turn;
+}
+
+export function setTriggerSuppressedForTurn(
+  suppressed: SuppressedTriggerMap,
+  triggerId: string,
+  turn: number,
+  enabled: boolean,
+): SuppressedTriggerMap {
+  const next: Record<string, number> = {};
+  for (const [k, t] of Object.entries(suppressed)) {
+    if (t === turn && k !== triggerId) {
+      next[k] = t;
+    }
+  }
+  if (enabled) {
+    next[triggerId] = turn;
+  }
+  return next;
+}
+
+export function pruneSuppressedTriggersForTurn(
+  suppressed: SuppressedTriggerMap,
+  turn: number,
+): SuppressedTriggerMap {
+  const next: Record<string, number> = {};
+  for (const [k, t] of Object.entries(suppressed)) {
+    if (t === turn) {
+      next[k] = t;
+    }
+  }
+  return next;
+}
+
+export interface ProjectedTerminalOutcome {
+  readonly winner?: Role | "draw" | null;
+  readonly reason?: string;
+  readonly victoryReason?: string;
+  readonly summary?: string;
+  readonly insurgentVp?: number;
+  readonly finalVp?: number;
+  readonly vpThreshold?: number;
+  readonly tieBreak?: string;
+}
+
+export interface TerminalOutcomeViewModel {
+  readonly winner: Role | "draw";
+  readonly headline: string;
+  readonly reason: string;
+  readonly finalVp: number;
+  readonly vpThreshold: number;
+  readonly source: "projected" | "explainVictory" | "fallback";
+}
+
+function formatWinnerHeadline(winner: Role | "draw"): string {
+  if (winner === "insurgent") return "Match Complete — Insurgent Victory";
+  if (winner === "hegemony") return "Match Complete — Hegemony Victory";
+  return "Match Complete — Draw";
+}
+
+function hasTriggeredInstantVictory(statuses: readonly string[]): string | null {
+  for (const status of statuses) {
+    const lower = status.toLowerCase();
+    if (
+      lower.includes("achieved") ||
+      lower.includes("triggered") ||
+      lower.includes("met") ||
+      lower.includes("satisfied") ||
+      lower.includes("complete")
+    ) {
+      if (!lower.includes("not ") && !lower.includes("unmet") && !lower.includes("pending")) {
+        return status;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves terminal match outcome strictly from projected authoritative `terminalOutcome`
+ * when present on `ObservedState`, falling back cleanly to `explainVictory` on `01a4736`.
+ */
+export function resolveTerminalOutcome(
+  observed: ObservedState,
+  catalog: PublicCatalog,
+  victoryPreview: Preview<VictoryExplanation> | null,
+  fallbackVp: { readonly vp: number; readonly threshold: number },
+): TerminalOutcomeViewModel {
+  const projected = (
+    observed as ObservedState & { readonly terminalOutcome?: ProjectedTerminalOutcome | null }
+  ).terminalOutcome;
+
+  const explained =
+    victoryPreview !== null && victoryPreview.kind === "exact" ? victoryPreview.value : null;
+
+  if (projected !== undefined && projected !== null && projected.winner !== undefined) {
+    const winner: Role | "draw" =
+      projected.winner === "insurgent" || projected.winner === "hegemony"
+        ? projected.winner
+        : "draw";
+    const baseReason =
+      projected.reason ??
+      projected.victoryReason ??
+      projected.summary ??
+      (winner === "draw" ? "Simultaneous tie-break" : "Authoritative terminal outcome");
+    const reason =
+      projected.tieBreak !== undefined &&
+      projected.tieBreak.length > 0 &&
+      !baseReason.includes(projected.tieBreak)
+        ? `${baseReason} (${projected.tieBreak})`
+        : baseReason;
+    return {
+      winner,
+      headline: formatWinnerHeadline(winner),
+      reason,
+      finalVp: projected.insurgentVp ?? projected.finalVp ?? explained?.insurgentVp ?? fallbackVp.vp,
+      vpThreshold:
+        projected.vpThreshold ?? explained?.vpThreshold ?? catalog.victorySchedule.vpThreshold,
+      source: "projected",
+    };
+  }
+
+  if (explained !== null) {
+    const insInstant = hasTriggeredInstantVictory(explained.insurgentInstantVictoryStatus);
+    const hegInstant = hasTriggeredInstantVictory(explained.hegemonyInstantVictoryStatus);
+    if (insInstant !== null && hegInstant !== null) {
+      const tieWinner: Role = explained.insurgentVp >= explained.vpThreshold ? "insurgent" : "hegemony";
+      return {
+        winner: tieWinner,
+        headline: formatWinnerHeadline(tieWinner),
+        reason: `Simultaneous instant victory tie-break (${insInstant} / ${hegInstant})`,
+        finalVp: explained.insurgentVp,
+        vpThreshold: explained.vpThreshold,
+        source: "explainVictory",
+      };
+    }
+    if (insInstant !== null) {
+      return {
+        winner: "insurgent",
+        headline: formatWinnerHeadline("insurgent"),
+        reason: `Instant victory: ${insInstant}`,
+        finalVp: explained.insurgentVp,
+        vpThreshold: explained.vpThreshold,
+        source: "explainVictory",
+      };
+    }
+    if (hegInstant !== null) {
+      return {
+        winner: "hegemony",
+        headline: formatWinnerHeadline("hegemony"),
+        reason: `Instant victory: ${hegInstant}`,
+        finalVp: explained.insurgentVp,
+        vpThreshold: explained.vpThreshold,
+        source: "explainVictory",
+      };
+    }
+    const vpWinner: Role = explained.insurgentVp >= explained.vpThreshold ? "insurgent" : "hegemony";
+    return {
+      winner: vpWinner,
+      headline: formatWinnerHeadline(vpWinner),
+      reason:
+        vpWinner === "insurgent"
+          ? `Insurgent reached VP threshold (${explained.insurgentVp}/${explained.vpThreshold})`
+          : `Hegemony held Insurgent below VP threshold (${explained.insurgentVp}/${explained.vpThreshold})`,
+      finalVp: explained.insurgentVp,
+      vpThreshold: explained.vpThreshold,
+      source: "explainVictory",
+    };
+  }
+
+  const winner: Role = fallbackVp.vp >= fallbackVp.threshold ? "insurgent" : "hegemony";
+  return {
+    winner,
+    headline: formatWinnerHeadline(winner),
+    reason:
+      winner === "insurgent"
+        ? `Insurgent reached VP threshold (${fallbackVp.vp}/${fallbackVp.threshold})`
+        : `Hegemony held Insurgent below VP threshold (${fallbackVp.vp}/${fallbackVp.threshold})`,
+    finalVp: fallbackVp.vp,
+    vpThreshold: fallbackVp.threshold,
+    source: "fallback",
+  };
 }
 
 function resolveEnvironName(catalog: PublicCatalog, environId: string): string {
@@ -339,8 +791,21 @@ export function findLegalPassAction(legal: LegalActionSet): GameAction | null {
   return null;
 }
 
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function asStringArray(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
 /**
  * Builds a real 5-part OddsCardModel from RulesQuerySet for the active live prompt.
+ * Derives all preview inputs strictly from the live prompt + selected draft/action
+ * (never hardcoding first friendly unit, empty defender IDs, or default Diplomacy).
  */
 export function buildLiveOddsCard(
   prompt: VisiblePrompt,
@@ -354,30 +819,40 @@ export function buildLiveOddsCard(
   disabledReason: string | null,
 ): OddsCardModel {
   const ctx = prompt.context;
-  const firstPlanetId = observed.planets?.[0]?.id ?? "planet_01";
-  const firstEnvironId = observed.planets?.[0]?.environs[0]?.id ?? "env_01";
+  const payload = selectedAction?.payload;
+  const declaredItemIds = asStringArray(draft["declaredItemIds"] ?? payload?.["declaredItemIds"]);
+
   const draftEnvId =
-    typeof draft["destinationEnvironId"] === "string"
-      ? draft["destinationEnvironId"]
-      : typeof draft["environId"] === "string"
-        ? draft["environId"]
-        : typeof selectedAction?.payload["destinationEnvironId"] === "string"
-          ? selectedAction.payload["destinationEnvironId"]
-          : typeof selectedAction?.payload["environId"] === "string"
-            ? selectedAction.payload["environId"]
-            : typeof ctx["environId"] === "string"
-              ? ctx["environId"]
-              : firstEnvironId;
+    asNonEmptyString(draft["destinationEnvironId"]) ??
+    asNonEmptyString(draft["environId"]) ??
+    asNonEmptyString(payload?.["destinationEnvironId"]) ??
+    asNonEmptyString(payload?.["environId"]) ??
+    asNonEmptyString(ctx["environId"]);
 
   const targetPlanetId =
-    (observed.planets ?? []).find((p) => p.environs.some((e) => e.id === draftEnvId))?.id ??
-    (typeof ctx["planetId"] === "string" ? ctx["planetId"] : firstPlanetId);
+    (draftEnvId !== null
+      ? (observed.planets ?? []).find((p) => p.environs.some((e) => e.id === draftEnvId))?.id
+      : undefined) ??
+    asNonEmptyString(draft["planetId"]) ??
+    asNonEmptyString(payload?.["planetId"]) ??
+    asNonEmptyString(ctx["planetId"]);
 
-  if (prompt.kind === "combat.declare" || prompt.kind === "combat.order" || prompt.kind === "combat.nameLeader" || prompt.kind === "rebellion.attack") {
-    const leaderId =
-      typeof selectedAction?.payload["leaderId"] === "string"
-        ? selectedAction.payload["leaderId"]
-        : null;
+  if (
+    prompt.kind === "combat.declare" ||
+    prompt.kind === "combat.order" ||
+    prompt.kind === "combat.nameLeader" ||
+    prompt.kind === "rebellion.attack"
+  ) {
+    if (draftEnvId === null) {
+      return buildUnavailablePreviewCard(
+        "Military Combat",
+        "Preview unavailable: select a combat environ to calculate odds.",
+        commitLabel,
+        enabled,
+        disabledReason,
+      );
+    }
+    const leaderId = asNonEmptyString(payload?.["leaderId"] ?? draft["leaderId"]);
     const preview = queries.previewMilitaryCombat(observed, catalog, {
       environId: draftEnvId,
       attackerRole: prompt.role,
@@ -388,38 +863,85 @@ export function buildLiveOddsCard(
   }
 
   if (prompt.kind === "search.declare" || prompt.kind === "search.respond") {
-    const searchType = draft["searchType"] === "operative" ? "operative" : "military";
-    const searcherIds = Array.isArray(draft["searcherIds"])
-      ? (draft["searcherIds"] as readonly string[])
-      : [];
+    if (draftEnvId === null) {
+      return buildUnavailablePreviewCard(
+        "Search Odds",
+        "Preview unavailable: search environ is not specified.",
+        commitLabel,
+        enabled,
+        disabledReason,
+      );
+    }
+    const rawSearchType = draft["searchType"] ?? payload?.["searchType"] ?? ctx["searchType"];
+    if (rawSearchType !== "military" && rawSearchType !== "operative") {
+      return buildUnavailablePreviewCard(
+        "Search Odds",
+        "Preview unavailable: select Military Search, Operative Search, or Pass to preview odds.",
+        commitLabel,
+        enabled,
+        disabledReason,
+      );
+    }
+    const searcherIds = asStringArray(
+      draft["searcherIds"] ?? payload?.["searcherIds"] ?? ctx["searcherIds"],
+    );
     const preview = queries.previewSearchOdds(observed, catalog, {
       environId: draftEnvId,
-      searchType,
+      searchType: rawSearchType,
       searcherIds,
+      ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
     });
     return buildOddsCardFromSearch(preview, commitLabel, enabled, disabledReason);
   }
 
-  if (prompt.kind === "opcombat.engage" || prompt.kind === "opcombat.posture" || prompt.kind === "opcombat.resolveDisabled") {
-    const mode: CombatMode =
-      selectedAction?.payload["mode"] === "firefight" || draft["mode"] === "firefight"
-        ? "firefight"
-        : "hand_to_hand";
-    const objective: CombatObjective =
-      selectedAction?.payload["objective"] === "capture" || draft["objective"] === "capture"
-        ? "capture"
-        : "kill";
+  if (
+    prompt.kind === "opcombat.engage" ||
+    prompt.kind === "opcombat.posture" ||
+    prompt.kind === "opcombat.resolveDisabled"
+  ) {
+    const rawMode = payload?.["mode"] ?? draft["mode"] ?? ctx["mode"];
+    const rawObjective = payload?.["objective"] ?? draft["objective"] ?? ctx["objective"];
+    const activeDefenderIds = asStringArray(
+      draft["activeDefenderIds"] ??
+        payload?.["activeDefenderIds"] ??
+        ctx["activeDefenderIds"] ??
+        ctx["defenderIds"],
+    );
+    if (
+      draftEnvId === null ||
+      (rawMode !== "firefight" && rawMode !== "hand_to_hand") ||
+      (rawObjective !== "capture" && rawObjective !== "kill") ||
+      activeDefenderIds.length === 0
+    ) {
+      return buildUnavailablePreviewCard(
+        "Operative Combat",
+        "Preview unavailable: combat environ, weapon mode, objective, and active defenders are required.",
+        commitLabel,
+        enabled,
+        disabledReason,
+      );
+    }
     const preview = queries.previewOperativeCombatRound(observed, catalog, {
       environId: draftEnvId,
-      mode,
-      objective,
-      activeDefenderIds: [],
+      mode: rawMode as CombatMode,
+      objective: rawObjective as CombatObjective,
+      activeDefenderIds,
+      ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
     });
     return buildOddsCardFromOperativeCombat(preview, commitLabel, enabled, disabledReason);
   }
 
   if (prompt.kind === "missions.bankOrContinue" || prompt.kind === "missions.drawOrStop") {
-    const groupId = typeof ctx["groupId"] === "string" ? ctx["groupId"] : "group_1";
+    const groupId = asNonEmptyString(ctx["groupId"] ?? draft["groupId"] ?? payload?.["groupId"]);
+    if (draftEnvId === null || groupId === null) {
+      return buildUnavailablePreviewCard(
+        "Mission Banking",
+        "Preview unavailable: active mission group and environ are required.",
+        commitLabel,
+        enabled,
+        disabledReason,
+      );
+    }
     const preview = queries.previewContinueMission(observed, catalog, {
       environId: draftEnvId,
       groupId,
@@ -427,22 +949,49 @@ export function buildLiveOddsCard(
     return buildOddsCardFromContinueMission(preview, commitLabel, enabled, disabledReason);
   }
 
-  if (prompt.kind === "missions.assign" || prompt.kind === "missions.chooseEnviron" || prompt.kind === "missions.bonusOrder") {
-    const rawCode = typeof ctx["missionCode"] === "string" ? (ctx["missionCode"] as MissionCode) : "D";
+  if (
+    prompt.kind === "missions.assign" ||
+    prompt.kind === "missions.chooseEnviron" ||
+    prompt.kind === "missions.bonusOrder"
+  ) {
+    const rawCode = asNonEmptyString(
+      draft["missionCode"] ?? payload?.["missionCode"] ?? ctx["missionCode"],
+    );
+    const memberIds = asStringArray(
+      draft["memberIds"] ?? payload?.["memberIds"] ?? ctx["memberIds"],
+    );
+    if (draftEnvId === null || rawCode === null || memberIds.length === 0) {
+      return buildUnavailablePreviewCard(
+        "Mission Summary",
+        "Preview unavailable: select a mission code, environ, and participating operatives.",
+        commitLabel,
+        enabled,
+        disabledReason,
+      );
+    }
     const preview = queries.previewMissionSummary(observed, catalog, {
       environId: draftEnvId,
-      missionCode: rawCode,
-      memberIds: [],
+      missionCode: rawCode as MissionCode,
+      memberIds,
+      ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
     });
     return buildOddsCardFromMissionSummary(preview, commitLabel, enabled, disabledReason);
   }
 
   if (prompt.kind === "item.respond") {
     const itemId =
-      typeof ctx["possessionId"] === "string"
-        ? ctx["possessionId"]
-        : catalog.possessions[0]?.id ?? "personal_shield";
-    const modeId = typeof ctx["modeId"] === "string" ? ctx["modeId"] : "default";
+      declaredItemIds[0] ??
+      asNonEmptyString(draft["possessionId"] ?? payload?.["possessionId"] ?? ctx["possessionId"]);
+    const modeId = asNonEmptyString(draft["modeId"] ?? payload?.["modeId"] ?? ctx["modeId"]) ?? "default";
+    if (itemId === null) {
+      return buildUnavailablePreviewCard(
+        "Item Declaration",
+        "Preview unavailable: select an item to preview its declaration effects.",
+        commitLabel,
+        enabled,
+        disabledReason,
+      );
+    }
     const preview = queries.previewItemUse(observed, catalog, {
       possessionId: itemId,
       modeId,
@@ -451,80 +1000,76 @@ export function buildLiveOddsCard(
   }
 
   if (prompt.kind === "ops.move" || prompt.kind === "reaction.move" || prompt.kind === "base.detect") {
-    const firstTransportId = catalog.transports.find((t) => t.role === prompt.role)?.id;
-    const firstOpId = (observed.planets ?? [])
-      .flatMap((p) => p.environs.flatMap((e) => e.operatives))
-      .find((o) => o.role === prompt.role)?.id;
-    if (firstTransportId !== undefined && firstOpId !== undefined) {
-      const preview = queries.previewDetectionOdds(observed, catalog, {
-        transportId: firstTransportId,
-        pilotId: firstOpId,
-        planetId: targetPlanetId,
-      });
-      return buildOddsCardFromDetection(preview, commitLabel, enabled, disabledReason);
+    const transportId = asNonEmptyString(
+      draft["transportId"] ?? payload?.["transportId"] ?? ctx["transportId"],
+    );
+    const pilotId = asNonEmptyString(
+      draft["pilotId"] ?? payload?.["pilotId"] ?? ctx["pilotId"],
+    );
+    if (transportId === null || pilotId === null || targetPlanetId === null) {
+      return buildUnavailablePreviewCard(
+        "Detection Check",
+        "Preview unavailable: select a transport, pilot, and destination planet to preview detection odds.",
+        commitLabel,
+        enabled,
+        disabledReason,
+      );
     }
+    const preview = queries.previewDetectionOdds(observed, catalog, {
+      transportId,
+      pilotId,
+      planetId: targetPlanetId,
+      ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
+    });
+    return buildOddsCardFromDetection(preview, commitLabel, enabled, disabledReason);
   }
 
   // Fallback for setup, begin_movement, reorganize, and control-oriented prompts:
-  // drive from real explainPlanetControl query.
-  const controlPreview = queries.explainPlanetControl(observed, catalog, targetPlanetId);
-  if (controlPreview.kind === "exact") {
-    const lc = formatPlanetControlLifecycle(controlPreview.value);
-    return {
-      outcomeBar: {
-        label: `${lc.controlledNowLabel} · ${lc.loyaltyLabel}`,
-        percentage: 100,
-        fractionText: null,
-        segments: [],
-      },
-      consequences: [
-        `Base repair parity: ${lc.nextBaseRepairParityLabel}`,
-        `Estimated rebellion yield: ${lc.rebellionYieldLabel}`,
-        ...lc.nextTransitionChecklist.slice(0, 2),
-      ],
-      working: {
-        title: `Planetary Control (${targetPlanetId})`,
-        baseLabel: lc.controlledNowLabel,
-        orderedSteps: [
-          { label: "Loyalty", deltaText: lc.loyaltyLabel, privateToViewer: false },
-          { label: "Rebellion Yield", deltaText: lc.rebellionYieldLabel, privateToViewer: false },
+  // drive from real explainPlanetControl query when a planetId is known.
+  const fallbackPlanetId = targetPlanetId ?? observed.planets?.[0]?.id ?? null;
+  if (fallbackPlanetId !== null) {
+    const controlPreview = queries.explainPlanetControl(observed, catalog, fallbackPlanetId);
+    if (controlPreview.kind === "exact") {
+      const lc = formatPlanetControlLifecycle(controlPreview.value);
+      return {
+        outcomeBar: {
+          label: `${lc.controlledNowLabel} · ${lc.loyaltyLabel}`,
+          percentage: 100,
+          fractionText: null,
+          segments: [],
+        },
+        consequences: [
+          `Base repair parity: ${lc.nextBaseRepairParityLabel}`,
+          `Estimated rebellion yield: ${lc.rebellionYieldLabel}`,
+          ...lc.nextTransitionChecklist.slice(0, 2),
         ],
-        finalTarget: lc.controlledNowLabel,
-        notes: [],
-      },
-      knowledge: {
-        tier: "exact",
-        label: "Exact observable state",
-        reason: null,
-        hasPersonalPrivateItems: false,
-        personalVisibilityBadge: null,
-      },
-      commitAction: { label: commitLabel, enabled, disabledReason },
-    };
+        working: {
+          title: `Planetary Control (${fallbackPlanetId})`,
+          baseLabel: lc.controlledNowLabel,
+          orderedSteps: [
+            { label: "Loyalty", deltaText: lc.loyaltyLabel, privateToViewer: false },
+            { label: "Rebellion Yield", deltaText: lc.rebellionYieldLabel, privateToViewer: false },
+          ],
+          finalTarget: lc.controlledNowLabel,
+          notes: [],
+        },
+        knowledge: {
+          tier: "exact",
+          label: "Exact observable state",
+          reason: null,
+          hasPersonalPrivateItems: false,
+          personalVisibilityBadge: null,
+        },
+        commitAction: { label: commitLabel, enabled, disabledReason },
+      };
+    }
   }
 
-  return {
-    outcomeBar: {
-      label: "Deterministic Rule Step",
-      percentage: null,
-      fractionText: null,
-      segments: [],
-    },
-    consequences: ["Review options above and commit your decision."],
-    working: {
-      title: prompt.kind,
-      baseLabel: "Observable state",
-      orderedSteps: [],
-      finalTarget: prompt.kind,
-      notes: [],
-    },
-    knowledge: {
-      tier: "exact",
-      label: "Exact observable state",
-      reason: null,
-      hasPersonalPrivateItems: false,
-      personalVisibilityBadge: null,
-    },
-    commitAction: { label: commitLabel, enabled, disabledReason },
-  };
+  return buildUnavailablePreviewCard(
+    prompt.kind,
+    "Review options above and commit your decision.",
+    commitLabel,
+    enabled,
+    disabledReason,
+  );
 }

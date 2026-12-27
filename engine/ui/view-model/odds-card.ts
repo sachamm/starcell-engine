@@ -352,6 +352,43 @@ function unknownReasonLabel(reason: PublicReason): string {
   }
 }
 
+export function buildUnavailablePreviewCard(
+  title: string,
+  message: string,
+  commitLabel: string,
+  enabled = false,
+  disabledReason: string | null = null,
+): OddsCardModel {
+  return {
+    outcomeBar: {
+      label: message,
+      percentage: null,
+      fractionText: null,
+      segments: [],
+    },
+    consequences: [message],
+    working: {
+      title,
+      baseLabel: "Preview unavailable until required inputs are selected",
+      orderedSteps: [],
+      finalTarget: "Unavailable",
+      notes: [message],
+    },
+    knowledge: {
+      tier: "unknown",
+      label: "Preview unavailable",
+      reason: "incomplete_draft",
+      hasPersonalPrivateItems: false,
+      personalVisibilityBadge: null,
+    },
+    commitAction: {
+      label: commitLabel,
+      enabled,
+      disabledReason,
+    },
+  };
+}
+
 function buildUnknownCard(
   title: string,
   reason: PublicReason,
@@ -502,7 +539,55 @@ export function buildOddsCardFromMilitaryCombat(
   if (preview.kind === "unknown") {
     return buildUnknownCard("Military Combat", preview.reason, commitLabel, enabled, disabledReason);
   }
-  const value = preview.kind === "exact" ? preview.value : preview.upper;
+  if (preview.kind === "bounded") {
+    const lowerWorking = mapBreakdownWorking(preview.lower.breakdown);
+    const upperWorking = mapBreakdownWorking(preview.upper.breakdown);
+    const colLabel =
+      lowerWorking.finalTarget === upperWorking.finalTarget
+        ? `Column ${upperWorking.finalTarget}`
+        : `Column ${lowerWorking.finalTarget} – ${upperWorking.finalTarget}`;
+    const consequences: string[] = [
+      `Lower bound: Attacker ${preview.lower.attackerLossRange[0]}–${preview.lower.attackerLossRange[1]} SP, Defender ${preview.lower.defenderLossRange[0]}–${preview.lower.defenderLossRange[1]} SP`,
+      `Upper bound: Attacker ${preview.upper.attackerLossRange[0]}–${preview.upper.attackerLossRange[1]} SP, Defender ${preview.upper.defenderLossRange[0]}–${preview.upper.defenderLossRange[1]} SP`,
+    ];
+    if (preview.lower.postEliminationSquadRisk || preview.upper.postEliminationSquadRisk) {
+      consequences.push(
+        "Warning: Total military elimination triggers an immediate Enemy Squad combat interrupt.",
+      );
+    }
+
+    return {
+      outcomeBar: {
+        label: colLabel,
+        percentage: upperWorking.finalTarget === lowerWorking.finalTarget ? (preview.upper.breakdown.percentage ?? null) : null,
+        fractionText:
+          preview.upper.breakdown.probability !== undefined &&
+          lowerWorking.finalTarget === upperWorking.finalTarget
+            ? formatFraction(preview.upper.breakdown.probability).fractionText
+            : null,
+        segments: [],
+      },
+      consequences,
+      working: {
+        title: upperWorking.title,
+        baseLabel: `${lowerWorking.baseLabel} to ${upperWorking.baseLabel}`,
+        orderedSteps: upperWorking.orderedSteps,
+        finalTarget: `${lowerWorking.finalTarget} – ${upperWorking.finalTarget}`,
+        notes: [
+          `Lower bound column: ${lowerWorking.finalTarget}`,
+          `Upper bound column: ${upperWorking.finalTarget}`,
+          ...upperWorking.notes,
+        ],
+      },
+      knowledge: buildKnowledgeMeta(
+        "bounded",
+        lowerWorking.hasPrivateItems || upperWorking.hasPrivateItems,
+      ),
+      commitAction: { label: commitLabel, enabled, disabledReason },
+    };
+  }
+
+  const value = preview.value;
   const working = mapBreakdownWorking(value.breakdown);
   const consequences: string[] = [
     `Attacker expected losses: ${value.attackerLossRange[0]}–${value.attackerLossRange[1]} SP`,
@@ -530,7 +615,7 @@ export function buildOddsCardFromMilitaryCombat(
       finalTarget: working.finalTarget,
       notes: working.notes,
     },
-    knowledge: buildKnowledgeMeta(preview.kind, working.hasPrivateItems),
+    knowledge: buildKnowledgeMeta("exact", working.hasPrivateItems),
     commitAction: { label: commitLabel, enabled, disabledReason },
   };
 }

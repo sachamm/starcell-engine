@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "preact/hooks";
+import { useRef } from "preact/hooks";
+import { useModalFocusTrap } from "./useModalFocusTrap.js";
 
 export interface ShortcutMap {
   readonly toggleView: string;
@@ -29,27 +30,7 @@ export function HelpDialog({
 }: HelpDialogProps) {
   const modalRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!open) {
-      returnFocusEl?.focus();
-      return;
-    }
-    const container = modalRef.current;
-    if (container === null) return;
-    const focusables = container.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), input:not([disabled]), select:not([disabled])',
-    );
-    focusables[0]?.focus();
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose, returnFocusEl]);
+  useModalFocusTrap(open, modalRef, onClose, returnFocusEl);
 
   if (!open) {
     return null;
