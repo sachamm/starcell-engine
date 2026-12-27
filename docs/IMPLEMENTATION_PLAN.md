@@ -9,27 +9,29 @@ This plan executes **Approach #3**: building **Starcell Engine** as a clean-room
 - [x] **ADR 0002: Select primary implementation stack** — Pure TypeScript (strict ESM) headless engine + Web UI, with PvP-ready `GameHost` / `ObservedState` / `pendingDecisions` / host-side PRNG boundaries.
 - [x] Scaffold TypeScript workspace, manifest schema validator, core PvP-ready contracts, unit tests, clean-room check, and CI pipeline.
 
-## Phase 1 — Base Star System Vertical Slice (Current — Ratified in ADR 0003)
+## Phase 1 — Base Star System Vertical Slice (Complete — Ratified in ADR 0003)
 
-Goal: Deliver a complete, playable, deterministic, fog-of-war-enforced **Base Star System** tier (`star_system`) end-to-end — supporting **Solo vs. AI** (either side) immediately and **Remote Live/Async PvP** cleanly later (no hotseat pass-and-play). See [docs/plans/phase-1-star-system-plan.md](plans/phase-1-star-system-plan.md).
+Delivered a complete, playable, deterministic, fog-of-war-enforced **Base Star System** tier (`star_system`) end-to-end — supporting **Solo vs. AI** (either side) with zero hotseat pass-and-play. See [docs/plans/phase-1-star-system-plan.md](plans/phase-1-star-system-plan.md).
 
-- [ ] **WS-0 (Foundation, CI & Contract Freeze):**
-  - `xoshiro128ss-v1` 128-bit multi-stream PRNG, `tsconfig.sim.json` (`"types": []`), recursive test glob, Vite/Preact/Playwright configs, nightly soak workflow, import-boundary scanner, and hashed-denylist clean-room guard.
-  - Frozen dependency-neutral contracts (`engine/core/*`, `engine/rules/contracts.ts`, `engine/rules/compose.ts`, `RulesetConfig`, 18 query contracts, `SeatClient<R>`, `schemas/common.schema.json`, `schemas/effects.schema.json`), mock kernels, and per-`DecisionKind` fixtures.
-- [ ] **WS-1 (Schemas, Browser/Node Loader & Synthetic Sandbox):**
-  - Complete 11-schema Ajv 2020-12 campaign contract (including optional `paths.possessions`), browser-safe validation split from Node filesystem I/O, and lore-free 30-card `examples/minimal-sandbox/` Star System pack.
-- [ ] **WS-2 (Core Scheduler, Projection & Replay):**
-  - Isolated atomic command transactions, two-scope role concurrency (`ViewVersion<R>`), resumable `ResolutionFrame` + `StabilizationFrame` scheduler, `ObservedState` projection, per-role events/beats, safe local undo, and deterministic replay/save verification.
-- [ ] **WS-3A & WS-3B (Star System Rules Domains & 18 Shared-Formula Queries):**
-  - Movement, detection, planetary defense base fire, enemy reaction, military combat & simultaneous loss allocation, politics/loyalty/rebellion/control matrix, and scenario victory.
-  - Search, operative/squad/creature/hostile-residents combat, declarative effect interpreter, all 12 Star System missions, 30-card action deck interrupts, possessions & transports, unified `IntentKernel`, and all 18 `preview*`/`explain*` queries.
-- [ ] **WS-4 (Dual-Side AI, Independent Table Oracles & Soak Arena):**
-  - `ObservedState`-only `RandomLegalAgent` and `StarSystemHeuristicAgent` (both sides), independent 272-cell table mutation oracles, errata/ruling compliance ledger, observation non-interference traces, and sharded 10,000-game soak arena.
-- [ ] **WS-5 (Playable Star System Web UI):**
-  - Survey-plate SVG orbital star system map, bound `SeatClient<R>` UI, 5-part shared-formula odds cards, step-by-step playback beats, and Playwright E2E + accessibility/privacy verification.
+- [x] **WS-0 (Foundation, CI & Contract Freeze):** `xoshiro128ss-v1`, `tsconfig.sim.json`, boundary/license/clean-room checks, frozen contracts (`ALL_DECISION_KINDS` 39 kinds, 18 pure queries, `SeatClient<R>`).
+- [x] **WS-1 (Schemas, Browser/Node Loader & Synthetic Sandbox):** 11-schema Ajv 2020-12 contract, browser/Node loader split, and lore-free 30-card `examples/minimal-sandbox/` pack.
+- [x] **WS-2 (Core Scheduler, Projection & Replay):** Atomic command transactions, two-scope `ViewVersion<R>`, resumable scheduler, `ObservedState` projection, local undo, and replay/save verification.
+- [x] **WS-3A & WS-3B (Star System Rules Domains & 18 Shared-Formula Queries):** Movement, detection, PDB fire, reaction, military/operative/creature combat, 5-dimension politics/control, declarative effects, all 12 Star System missions, 30-card action deck, possessions/transports, and all 18 `preview*`/`explain*` queries.
+- [x] **WS-4 (Dual-Side AI, Independent Table Oracles & Soak Arena):** `ObservedState`-only `RandomLegalAgent` and `StarSystemHeuristicAgent`, 272-cell table mutation oracles, compliance ledger, noninterference traces, and soak arena.
+- [x] **WS-5 (Playable Star System Web UI):** Survey-plate SVG orbital star system map, bound `SeatClient<R>` UI, 5-part shared-formula odds cards, playback beats, and Playwright E2E + accessibility/privacy suite.
 
-## Phase 2 — Tier Expansions & Optional Variants
+## Phase 2 — Foundation, Tier Expansions & Optional Variants (Active — Ratified in ADR 0004)
 
-- [ ] **Phase 2A — Province Tier (`province`):** Multi-system provinces, space movement & interception, orbital/space combat, force-point economy, provincial garrisons, and expanded mission/event sets.
-- [ ] **Phase 2B — Galactic Tier (`galactic`):** Full multi-province galaxy, hidden insurgent base placement/relocation/discovery, capital mechanics, and full galactic victory conditions.
-- [ ] **Phase 2C — Optional Variants & Multi-Campaign Readiness:** Toggleable `RulesetConfig` variants, remote PvP transport (`RemoteGameHost`), second campaign pack verification (Hegemony perspective), and stable `v1.0.0` engine + schema contract.
+- [x] **Phase 2 Foundation (Specs, Schema `0.2.0` & Reusable CLIs):**
+  - Ratify [ADR 0004](ADR/0004-phase2-schema-v020-agent-v2-and-tiers.md), [OBSERVABILITY_MATRIX.md](OBSERVABILITY_MATRIX.md), [RULES_SPEC_T2.md](RULES_SPEC_T2.md), [RULES_SPEC_T3.md](RULES_SPEC_T3.md), [RULES_SPEC_VARIANTS.md](RULES_SPEC_VARIANTS.md), and [REQUIREMENTS_INVENTORY.json](REQUIREMENTS_INVENTORY.json) with `scripts/check-inventory.ts` wired into `npm run check`.
+  - Add backwards-compatible `schemaVersion: "0.2.0"` extensions across domain schemas + `schemas/theme-tokens.schema.json`.
+  - Upgrade `check-clean-room` (`--mode engine | campaign`, exact repo-relative allowlists) and add `sanitize-svg`, `check-provenance`, and `check-deck-balance` CLIs.
+- [ ] **Milestone 2A — Province Tier (`province`) & `relocatable_extension` Hidden HQ:** Multi-system provinces, hyperjump/drift, exact orbital detection (`5+3k`, scanner double-suppression, interceptor exclusion), orbital interception/space combat/raking/landings/determined assault, Province FP economy, 3-family domino, sovereigns, repair, 11 M2A queries, 27 Tier 2 `DecisionKind`s, and `relocatable_extension` HQ.
+- [ ] **Milestone 2B — Galactic Tier (`galactic`):** 4-player-turn Galactic FSM, Galactic Events, taxation/compulsory upkeep/caps (`99`/`199`)/elite downgrade, `fixed_baseline` HQ, Planetary Secrets, 14-card Strategic Assignments, Atrocities, 5 Tier 3 queries, 18 Tier 3 `DecisionKind`s, and `26 VP` / exposed-HQ conjunction victory.
+- [ ] **Milestone 2C — Typed Variants:** All 19 `optional_balance` (`VAR-OB-01..05`) and `extended_overhaul` (`VAR-EO-01..14`) flags with isolated regression suites.
+
+## Phase 3–5 — Dual-Side Opponent AI, Full Web UI & `v1.0.0` Release
+
+- [ ] **Phase 3 — Opponent AI (`PlayerAgentV2`) & Headless Arena:** Markov Bayesian `BeliefTracker`, 3-layer planner (`MO-ISMCTS`/`SO-ISMCTS`, `EnumeratingChanceSource`, regret matching), `WorkBudget` determinism, 4 difficulty tiers, and `examples/galactic-stress-sandbox/`.
+- [ ] **Phase 4 — Full Multi-Tier Web UI & Web Worker AI:** 4-level zoomable star chart, List View parity, `engine/ui/worker/ai-worker.ts`, fixed public-segment deadline (`workerCutoff`/`releaseAt`), and 11-vector noninterference E2E suite.
+- [ ] **Phase 5 — `v1.0.0` Release & PvP Readiness:** `RemoteGameHost` integration with keyed cryptographic DRBG, `examples/hegemony-default-sandbox/` dual-side UI inversion, and frozen `v1.0.0` data contract.

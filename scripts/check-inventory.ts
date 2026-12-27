@@ -1,0 +1,361 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { ALL_DECISION_KINDS } from "../engine/core/decisions.js";
+
+export type InventoryTier = "star_system" | "province" | "galactic";
+export type VerificationStatus = "verified" | "planned" | "in_progress";
+
+export interface InventoryRuleEntry {
+  readonly requirementId: string;
+  readonly tier: InventoryTier;
+  readonly profile: "standard" | "relocatable_extension" | "fixed_baseline" | "optional_balance" | "extended_overhaul";
+  readonly subsystem: string;
+  readonly summary: string;
+  readonly preconditions: string;
+  readonly transition: string;
+  readonly exceptions: string;
+  readonly observability: string;
+  readonly testIds: readonly string[];
+  readonly verificationStatus: VerificationStatus;
+}
+
+export interface InventoryDecisionKindEntry {
+  readonly requirementId: string;
+  readonly decisionKind: string;
+  readonly tier: InventoryTier;
+  readonly subsystem: string;
+  readonly surface: "map" | "slideover" | "inspect" | "bar";
+  readonly verificationStatus: VerificationStatus;
+}
+
+export interface InventoryQueryEntry {
+  readonly requirementId: string;
+  readonly queryName: string;
+  readonly tier: InventoryTier;
+  readonly subsystem: string;
+  readonly verificationStatus: VerificationStatus;
+}
+
+export interface InventoryVariantEntry {
+  readonly requirementId: string;
+  readonly variantId: string;
+  readonly flag: string;
+  readonly profile: readonly ("optional_balance" | "extended_overhaul")[];
+  readonly applicableTiers: readonly InventoryTier[];
+  readonly summary: string;
+  readonly verificationStatus: VerificationStatus;
+}
+
+export interface InventoryErrataEntry {
+  readonly requirementId: string;
+  readonly errataId: string;
+  readonly applicableTiers: readonly InventoryTier[];
+  readonly summary: string;
+  readonly verificationStatus: VerificationStatus;
+}
+
+export interface RequirementsInventory {
+  readonly schemaVersion: string;
+  readonly generatedForPhase: string;
+  readonly counts: {
+    readonly tier1DecisionKinds: number;
+    readonly tier2DecisionKinds: number;
+    readonly tier3DecisionKinds: number;
+    readonly totalDecisionKinds: number;
+    readonly tier1Queries: number;
+    readonly tier2Queries: number;
+    readonly tier3Queries: number;
+    readonly totalQueries: number;
+    readonly variants: number;
+    readonly errata: number;
+  };
+  readonly rules: readonly InventoryRuleEntry[];
+  readonly decisionKinds: readonly InventoryDecisionKindEntry[];
+  readonly queries: readonly InventoryQueryEntry[];
+  readonly variants: readonly InventoryVariantEntry[];
+  readonly errata: readonly InventoryErrataEntry[];
+}
+
+export interface InventoryCheckResult {
+  readonly ok: boolean;
+  readonly errors: readonly string[];
+  readonly summary: {
+    readonly totalRequirementIds: number;
+    readonly rules: number;
+    readonly decisionKinds: { readonly t1: number; readonly t2: number; readonly t3: number; readonly total: number };
+    readonly queries: { readonly t1: number; readonly t2: number; readonly t3: number; readonly total: number };
+    readonly variants: number;
+    readonly errata: number;
+  };
+}
+
+const VALID_TIERS = new Set<string>(["star_system", "province", "galactic"]);
+const VALID_STATUSES = new Set<string>(["verified", "planned", "in_progress"]);
+const VALID_SURFACES = new Set<string>(["map", "slideover", "inspect", "bar"]);
+
+export function validateRequirementsInventory(data: unknown): InventoryCheckResult {
+  const errors: string[] = [];
+
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    return {
+      ok: false,
+      errors: ["Inventory root must be a JSON object."],
+      summary: {
+        totalRequirementIds: 0,
+        rules: 0,
+        decisionKinds: { t1: 0, t2: 0, t3: 0, total: 0 },
+        queries: { t1: 0, t2: 0, t3: 0, total: 0 },
+        variants: 0,
+        errata: 0,
+      },
+    };
+  }
+
+  const inv = data as Partial<RequirementsInventory>;
+  if (typeof inv.schemaVersion !== "string" || inv.schemaVersion.length === 0) {
+    errors.push("Missing or invalid top-level schemaVersion.");
+  }
+  if (!Array.isArray(inv.rules) || inv.rules.length === 0) {
+    errors.push("rules must be a non-empty array.");
+  }
+  if (!Array.isArray(inv.decisionKinds)) {
+    errors.push("decisionKinds must be an array.");
+  }
+  if (!Array.isArray(inv.queries)) {
+    errors.push("queries must be an array.");
+  }
+  if (!Array.isArray(inv.variants)) {
+    errors.push("variants must be an array.");
+  }
+  if (!Array.isArray(inv.errata)) {
+    errors.push("errata must be an array.");
+  }
+
+  const seenReqIds = new Set<string>();
+  const registerReqId = (id: unknown, label: string): void => {
+    if (typeof id !== "string" || id.trim().length === 0) {
+      errors.push(`${label}: requirementId must be a non-empty string.`);
+      return;
+    }
+    if (seenReqIds.has(id)) {
+      errors.push(`${label}: duplicate requirementId "${id}".`);
+      return;
+    }
+    seenReqIds.add(id);
+  };
+
+  const rules = Array.isArray(inv.rules) ? inv.rules : [];
+  for (let i = 0; i < rules.length; i += 1) {
+    const r = rules[i] as Partial<InventoryRuleEntry>;
+    const label = `rules[${i}]`;
+    registerReqId(r.requirementId, label);
+    if (!VALID_TIERS.has(String(r.tier))) {
+      errors.push(`${label}: invalid tier "${String(r.tier)}".`);
+    }
+    if (typeof r.subsystem !== "string" || r.subsystem.length === 0) {
+      errors.push(`${label}: missing subsystem.`);
+    }
+    if (typeof r.summary !== "string" || r.summary.length === 0) {
+      errors.push(`${label}: missing summary.`);
+    }
+    if (!VALID_STATUSES.has(String(r.verificationStatus))) {
+      errors.push(`${label}: invalid verificationStatus "${String(r.verificationStatus)}".`);
+    }
+  }
+
+  const decisionKinds = Array.isArray(inv.decisionKinds) ? inv.decisionKinds : [];
+  const seenDecisionKinds = new Set<string>();
+  const tier1Decisions: string[] = [];
+  let t1Dec = 0;
+  let t2Dec = 0;
+  let t3Dec = 0;
+  for (let i = 0; i < decisionKinds.length; i += 1) {
+    const d = decisionKinds[i] as Partial<InventoryDecisionKindEntry>;
+    const label = `decisionKinds[${i}]`;
+    registerReqId(d.requirementId, label);
+    if (typeof d.decisionKind !== "string" || d.decisionKind.length === 0) {
+      errors.push(`${label}: missing decisionKind.`);
+    } else if (seenDecisionKinds.has(d.decisionKind)) {
+      errors.push(`${label}: duplicate decisionKind "${d.decisionKind}".`);
+    } else {
+      seenDecisionKinds.add(d.decisionKind);
+    }
+    if (!VALID_SURFACES.has(String(d.surface))) {
+      errors.push(`${label}: invalid surface "${String(d.surface)}".`);
+    }
+    if (!VALID_STATUSES.has(String(d.verificationStatus))) {
+      errors.push(`${label}: invalid verificationStatus "${String(d.verificationStatus)}".`);
+    }
+    if (d.tier === "star_system") {
+      t1Dec += 1;
+      if (typeof d.decisionKind === "string") {
+        tier1Decisions.push(d.decisionKind);
+      }
+    } else if (d.tier === "province") {
+      t2Dec += 1;
+    } else if (d.tier === "galactic") {
+      t3Dec += 1;
+    } else {
+      errors.push(`${label}: invalid tier "${String(d.tier)}".`);
+    }
+  }
+
+  // Exact count checks for DecisionKinds: 39 + 27 + 18 = 84
+  if (t1Dec !== 39) errors.push(`Expected 39 Tier 1 decisionKinds, found ${t1Dec}.`);
+  if (t2Dec !== 27) errors.push(`Expected 27 Tier 2 decisionKinds, found ${t2Dec}.`);
+  if (t3Dec !== 18) errors.push(`Expected 18 Tier 3 decisionKinds, found ${t3Dec}.`);
+  if (decisionKinds.length !== 84) {
+    errors.push(`Expected 84 total decisionKinds, found ${decisionKinds.length}.`);
+  }
+
+  // 1:1 match between Tier 1 decisionKinds and ALL_DECISION_KINDS
+  const engineKindSet = new Set<string>(ALL_DECISION_KINDS);
+  const invTier1Set = new Set<string>(tier1Decisions);
+  for (const k of ALL_DECISION_KINDS) {
+    if (!invTier1Set.has(k)) {
+      errors.push(`Tier 1 decisionKinds is missing engine ALL_DECISION_KINDS entry "${k}".`);
+    }
+  }
+  for (const k of tier1Decisions) {
+    if (!engineKindSet.has(k)) {
+      errors.push(`Tier 1 decisionKinds contains "${k}" which is not in engine ALL_DECISION_KINDS.`);
+    }
+  }
+
+  const queries = Array.isArray(inv.queries) ? inv.queries : [];
+  const seenQueries = new Set<string>();
+  let t1Q = 0;
+  let t2Q = 0;
+  let t3Q = 0;
+  for (let i = 0; i < queries.length; i += 1) {
+    const q = queries[i] as Partial<InventoryQueryEntry>;
+    const label = `queries[${i}]`;
+    registerReqId(q.requirementId, label);
+    if (typeof q.queryName !== "string" || q.queryName.length === 0) {
+      errors.push(`${label}: missing queryName.`);
+    } else if (seenQueries.has(q.queryName)) {
+      errors.push(`${label}: duplicate queryName "${q.queryName}".`);
+    } else {
+      seenQueries.add(q.queryName);
+    }
+    if (!VALID_STATUSES.has(String(q.verificationStatus))) {
+      errors.push(`${label}: invalid verificationStatus "${String(q.verificationStatus)}".`);
+    }
+    if (q.tier === "star_system") t1Q += 1;
+    else if (q.tier === "province") t2Q += 1;
+    else if (q.tier === "galactic") t3Q += 1;
+    else errors.push(`${label}: invalid tier "${String(q.tier)}".`);
+  }
+
+  // Exact count checks for pure queries: 18 + 11 + 5 = 34
+  if (t1Q !== 18) errors.push(`Expected 18 Tier 1 queries, found ${t1Q}.`);
+  if (t2Q !== 11) errors.push(`Expected 11 Tier 2 queries, found ${t2Q}.`);
+  if (t3Q !== 5) errors.push(`Expected 5 Tier 3 queries, found ${t3Q}.`);
+  if (queries.length !== 34) {
+    errors.push(`Expected 34 total queries, found ${queries.length}.`);
+  }
+
+  const variants = Array.isArray(inv.variants) ? inv.variants : [];
+  const seenVariantIds = new Set<string>();
+  const seenVariantFlags = new Set<string>();
+  for (let i = 0; i < variants.length; i += 1) {
+    const v = variants[i] as Partial<InventoryVariantEntry>;
+    const label = `variants[${i}]`;
+    registerReqId(v.requirementId, label);
+    if (typeof v.variantId !== "string" || !/^VAR-(?:OB|EO)-\d{2}$/.test(v.variantId)) {
+      errors.push(`${label}: invalid variantId "${String(v.variantId)}".`);
+    } else if (seenVariantIds.has(v.variantId)) {
+      errors.push(`${label}: duplicate variantId "${v.variantId}".`);
+    } else {
+      seenVariantIds.add(v.variantId);
+    }
+    if (typeof v.flag !== "string" || v.flag.length === 0) {
+      errors.push(`${label}: missing flag.`);
+    } else if (seenVariantFlags.has(v.flag)) {
+      errors.push(`${label}: duplicate variant flag "${v.flag}".`);
+    } else {
+      seenVariantFlags.add(v.flag);
+    }
+    if (!VALID_STATUSES.has(String(v.verificationStatus))) {
+      errors.push(`${label}: invalid verificationStatus "${String(v.verificationStatus)}".`);
+    }
+  }
+  if (variants.length !== 19) {
+    errors.push(`Expected 19 variants, found ${variants.length}.`);
+  }
+
+  const errata = Array.isArray(inv.errata) ? inv.errata : [];
+  const seenErrataIds = new Set<string>();
+  for (let i = 0; i < errata.length; i += 1) {
+    const e = errata[i] as Partial<InventoryErrataEntry>;
+    const label = `errata[${i}]`;
+    registerReqId(e.requirementId, label);
+    if (typeof e.errataId !== "string" || !/^ERR-\d{2}$/.test(e.errataId)) {
+      errors.push(`${label}: invalid errataId "${String(e.errataId)}".`);
+    } else if (seenErrataIds.has(e.errataId)) {
+      errors.push(`${label}: duplicate errataId "${e.errataId}".`);
+    } else {
+      seenErrataIds.add(e.errataId);
+    }
+    if (!VALID_STATUSES.has(String(e.verificationStatus))) {
+      errors.push(`${label}: invalid verificationStatus "${String(e.verificationStatus)}".`);
+    }
+  }
+  if (errata.length !== 22) {
+    errors.push(`Expected 22 errata items, found ${errata.length}.`);
+  }
+
+  // Verify declared counts block matches actuals if present
+  if (inv.counts !== undefined) {
+    if (inv.counts.tier1DecisionKinds !== t1Dec) errors.push("counts.tier1DecisionKinds mismatch.");
+    if (inv.counts.tier2DecisionKinds !== t2Dec) errors.push("counts.tier2DecisionKinds mismatch.");
+    if (inv.counts.tier3DecisionKinds !== t3Dec) errors.push("counts.tier3DecisionKinds mismatch.");
+    if (inv.counts.totalDecisionKinds !== decisionKinds.length) errors.push("counts.totalDecisionKinds mismatch.");
+    if (inv.counts.tier1Queries !== t1Q) errors.push("counts.tier1Queries mismatch.");
+    if (inv.counts.tier2Queries !== t2Q) errors.push("counts.tier2Queries mismatch.");
+    if (inv.counts.tier3Queries !== t3Q) errors.push("counts.tier3Queries mismatch.");
+    if (inv.counts.totalQueries !== queries.length) errors.push("counts.totalQueries mismatch.");
+    if (inv.counts.variants !== variants.length) errors.push("counts.variants mismatch.");
+    if (inv.counts.errata !== errata.length) errors.push("counts.errata mismatch.");
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    summary: {
+      totalRequirementIds: seenReqIds.size,
+      rules: rules.length,
+      decisionKinds: { t1: t1Dec, t2: t2Dec, t3: t3Dec, total: decisionKinds.length },
+      queries: { t1: t1Q, t2: t2Q, t3: t3Q, total: queries.length },
+      variants: variants.length,
+      errata: errata.length,
+    },
+  };
+}
+
+export function runInventoryCheck(rootDir: string): InventoryCheckResult {
+  const inventoryPath = path.resolve(rootDir, "docs", "REQUIREMENTS_INVENTORY.json");
+  const raw = readFileSync(inventoryPath, "utf8");
+  const parsed: unknown = JSON.parse(raw);
+  return validateRequirementsInventory(parsed);
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  const result = runInventoryCheck(process.cwd());
+  if (!result.ok) {
+    console.error("Requirements inventory check FAILED:");
+    for (const err of result.errors) {
+      console.error(`  - ${err}`);
+    }
+    process.exit(1);
+  }
+  const s = result.summary;
+  console.log(
+    `Requirements inventory OK (${s.totalRequirementIds} unique IDs: ${s.rules} rules, ${s.decisionKinds.total} decisionKinds [39+27+18], ${s.queries.total} queries [18+11+5], ${s.variants} variants, ${s.errata} errata).`,
+  );
+}
