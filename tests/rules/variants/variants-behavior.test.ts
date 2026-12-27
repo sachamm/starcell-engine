@@ -235,6 +235,18 @@ test("VAR-OB-04: restrictEmergencyCrossProvinceMove restricts outside-assignment
     "restricted_non_permitted_world",
   );
 
+  // Moving FROM outside province C INTO an ordinary world inside active assignment province A is allowed
+  const intoAssignment = evaluateEmergencyCrossProvinceMove(
+    {
+      ...nonPermitted,
+      originProvinceId: "prov_c",
+      destinationProvinceId: "prov_a",
+    },
+    varOn,
+  );
+  assert.equal(intoAssignment.allowed, true);
+  assert.equal(intoAssignment.reason, "within_active_assignment");
+
   // Permitted strategic worlds (capital / homeworld / central seat) are allowed
   assert.equal(
     evaluateEmergencyCrossProvinceMove(
@@ -296,6 +308,14 @@ test("VAR-OB-05: disableExposedHqInstantDefeat removes predicate and suppresses 
   const supRes = evaluateExposedHqInstantDefeat(exposedZero, superseded);
   assert.equal(supRes.triggered, false);
   assert.equal(supRes.suppressedBy, "VAR-EO-14");
+
+  // Disabled HQ mode independently disables HQ predicate and Permitted Public Inference (b)
+  const disabledHq = resolvedWith("galactic", {}, { hqMode: "disabled" });
+  const disabledRes = evaluateExposedHqInstantDefeat(exposedZero, disabledHq);
+  assert.equal(disabledRes.predicateActive, false);
+  assert.equal(disabledRes.triggered, false);
+  assert.equal(disabledRes.permittedPublicInferenceBEnabled, false);
+  assert.equal(disabledRes.beliefOverlayContributionEnabled, false);
 });
 
 test("VAR-EO-01: permanentOperativeEliminationWithCappedSubs tracks graveyard and caps subs", () => {
@@ -304,10 +324,11 @@ test("VAR-EO-01: permanentOperativeEliminationWithCappedSubs tracks graveyard an
     permanentOperativeEliminationWithCappedSubs: true,
   });
 
+  const callerGraveyard = ["op_prior"];
   const stdRes = resolveOperativeEliminationReplacement(
     {
       eliminatedOperativeId: "op_1",
-      permanentlyEliminatedIds: [],
+      permanentlyEliminatedIds: callerGraveyard,
       availableSubstituteIds: ["sub_b", "sub_a"],
       substitutesUsedSoFar: 0,
       maxSubstitutes: 1,
@@ -316,6 +337,10 @@ test("VAR-EO-01: permanentOperativeEliminationWithCappedSubs tracks graveyard an
   );
   assert.equal(stdRes.permanentlyRemoved, false);
   assert.equal(stdRes.capReached, false);
+  // Purity regression: caller-owned array must remain mutable
+  assert.equal(Object.isFrozen(callerGraveyard), false);
+  callerGraveyard.push("op_caller_mutation");
+  assert.deepEqual(stdRes.nextPermanentlyEliminatedIds, ["op_prior"]);
 
   const firstElim = resolveOperativeEliminationReplacement(
     {
@@ -663,6 +688,31 @@ test("VAR-EO-09: alternateHomeworldPropagation enables bidirectional homeworld c
   );
   assert.equal(varFromHome.homeworldOriginAmplified, true);
   assert.deepEqual(varFromHome.targetPlanetIds, ["planet_colony", "planet_other_colony"]);
+
+  // Unrelated population not present on source planet must return empty in both modes
+  const nodesWithPopB = [
+    ...nodes,
+    {
+      planetId: "planet_pop_b_home",
+      starFaringPopulations: ["pop_b"],
+      isHomeworldForPopulations: ["pop_b"],
+      isProvincialCapital: false,
+    },
+  ];
+  assert.deepEqual(
+    evaluateHomeworldPropagation(
+      { sourcePlanetId: "planet_colony", populationId: "pop_b", nodes: nodesWithPopB },
+      std,
+    ).targetPlanetIds,
+    [],
+  );
+  assert.deepEqual(
+    evaluateHomeworldPropagation(
+      { sourcePlanetId: "planet_colony", populationId: "pop_b", nodes: nodesWithPopB },
+      varOn,
+    ).targetPlanetIds,
+    [],
+  );
 });
 
 test("VAR-EO-10: expandedSovereignActivationAndPolitics expands eligibility without rebellion", () => {
@@ -746,6 +796,27 @@ test("VAR-EO-12: distributedMilitiaRecruitment allows multi-environ placement fo
   );
   assert.equal(overCap.allowed, false);
   assert.equal(overCap.reason, "exceeds_per_environ_cap");
+
+  // Fractional and negative placement counts are rejected explicitly
+  const fractional = evaluateDistributedMilitiaRecruitment(
+    { ...multiInput, placements: [{ environId: "env_1", count: 0.5 }] },
+    varOn,
+  );
+  assert.equal(fractional.allowed, false);
+  assert.equal(fractional.reason, "invalid_placement_count");
+
+  const negative = evaluateDistributedMilitiaRecruitment(
+    {
+      ...multiInput,
+      placements: [
+        { environId: "env_1", count: 1 },
+        { environId: "env_2", count: -1 },
+      ],
+    },
+    varOn,
+  );
+  assert.equal(negative.allowed, false);
+  assert.equal(negative.reason, "invalid_placement_count");
 });
 
 test("VAR-EO-13: revisedAtrocityTargetingAndDestruction protects central seat and scales backlash", () => {
@@ -807,6 +878,15 @@ test("VAR-EO-14: graduatedEndgameWithoutInstantVictory disables instant wins and
   assert.equal(endDraw.gameEnded, true);
   assert.equal(endDraw.winner, "draw");
   assert.equal(endDraw.ladderTier, "draw");
+
+  // Verify disabled hqMode suppresses exposed-HQ instant defeat & inference in evaluateGraduatedEndgame too
+  const disabledHq = resolvedWith("galactic", {}, { hqMode: "disabled" });
+  const hqDisabledEndgame = evaluateGraduatedEndgame(
+    { ...midMatch, allInsurgentOperativesNeutralized: false },
+    disabledHq,
+  );
+  assert.equal(hqDisabledEndgame.gameEnded, false);
+  assert.equal(hqDisabledEndgame.permittedPublicInferenceBEnabled, false);
 
   // Verify all 7 ladder tiers
   assert.equal(classifyGraduatedVpLadder(32).tier, "decisive_insurgent");

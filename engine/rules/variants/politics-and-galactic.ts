@@ -56,7 +56,10 @@ export function evaluateHomeworldPropagation(
 ): HomeworldPropagationResult {
   const alternate = resolved.active["VAR-EO-09"];
   const sourceNode = input.nodes.find((n) => n.planetId === input.sourcePlanetId);
-  if (sourceNode === undefined) {
+  if (
+    sourceNode === undefined ||
+    !sourceNode.starFaringPopulations.includes(input.populationId)
+  ) {
     return Object.freeze({
       mode: alternate ? "alternate_homeworld" : "standard",
       targetPlanetIds: Object.freeze([]),
@@ -193,7 +196,8 @@ export interface DistributedMilitiaResult {
     | "standard_requires_single_designated_environ"
     | "ineligible_environ"
     | "exceeds_per_environ_cap"
-    | "empty_placement";
+    | "empty_placement"
+    | "invalid_placement_count";
 }
 
 /**
@@ -207,6 +211,29 @@ export function evaluateDistributedMilitiaRecruitment(
   resolved: ResolvedVariants,
 ): DistributedMilitiaResult {
   const distributed = resolved.active["VAR-EO-12"];
+
+  if (!Number.isInteger(input.maxPerEnviron) || input.maxPerEnviron < 1) {
+    return Object.freeze({
+      mode: distributed ? "distributed_militia" : "centralized",
+      allowed: false,
+      totalUnitsPlaced: 0,
+      invalidEnvironIds: Object.freeze([]),
+      reason: "invalid_placement_count",
+    });
+  }
+
+  for (const p of input.placements) {
+    if (!Number.isInteger(p.count) || p.count < 0) {
+      return Object.freeze({
+        mode: distributed ? "distributed_militia" : "centralized",
+        allowed: false,
+        totalUnitsPlaced: 0,
+        invalidEnvironIds: Object.freeze([p.environId]),
+        reason: "invalid_placement_count",
+      });
+    }
+  }
+
   const eligibleSet = new Set(input.eligibleFriendlyEnvironIds);
   const nonZero = input.placements.filter((p) => p.count > 0);
   const totalUnitsPlaced = nonZero.reduce((sum, p) => sum + p.count, 0);
@@ -470,8 +497,9 @@ export function evaluateGraduatedEndgame(
     });
   }
 
-  // Standard Galactic precedence (respecting VAR-OB-05 suppression of exposed-HQ conjunction)
-  const inferenceBEnabled = !resolved.suppressions.suppressPermittedPublicInferenceB;
+  // Standard Galactic precedence (respecting hqMode and VAR-OB-05 suppression of exposed-HQ conjunction)
+  const hqEnabled = resolved.hqMode !== "disabled";
+  const inferenceBEnabled = hqEnabled && !resolved.suppressions.suppressPermittedPublicInferenceB;
 
   if (input.allInsurgentOperativesNeutralized) {
     return Object.freeze({
@@ -486,6 +514,7 @@ export function evaluateGraduatedEndgame(
   }
 
   if (
+    hqEnabled &&
     !resolved.suppressions.suppressExposedHqInstantDefeat &&
     input.hqRevealed &&
     input.insurgentControlledPlanetCount === 0

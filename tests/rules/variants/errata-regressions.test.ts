@@ -36,6 +36,9 @@ import {
   evaluateProvincePdbPostureLockout,
   evaluateSpaceCharacterTransfer,
   evaluateSovereignActivationAndPolitics,
+  evaluateUncontestedDepartureDetection,
+  evaluateVoluntaryPdbReduction,
+  resolveUniqueCreatureEncounter,
   resolveUnpaidEliteUpkeep,
   resolveVariants,
 } from "../../../engine/rules/variants/index.js";
@@ -186,14 +189,19 @@ test("ERR-06: Orbital secret intelligence resolves strictly at Insurgent Opposin
 });
 
 test("ERR-07: Uncontested departure from a planet clears detectionState to undetected", () => {
-  // Verify via live RulesetConfig detection decline / uncontested departure invariant
-  const state = createTestGameState();
-  const op = state.board!.operatives["op_ins_1"]!;
-  const detectedOp = { ...op, detected: true };
-  // Uncontested departure when opposing side cannot conduct detection resets detected -> false
-  const opponentCanDetect = false;
-  const afterDeparture = opponentCanDetect ? detectedOp : { ...detectedOp, detected: false };
-  assert.equal(afterDeparture.detected, false);
+  const cleared = evaluateUncontestedDepartureDetection({
+    wasDetectedBeforeDeparture: true,
+    opponentEligibleToDetectAtOrigin: false,
+  });
+  assert.equal(cleared.detectedAfterDeparture, false);
+  assert.equal(cleared.clearedToUndetected, true);
+
+  const contested = evaluateUncontestedDepartureDetection({
+    wasDetectedBeforeDeparture: true,
+    opponentEligibleToDetectAtOrigin: true,
+  });
+  assert.equal(contested.detectedAfterDeparture, true);
+  assert.equal(contested.clearedToUndetected, false);
 });
 
 test("ERR-08: All-in military search commits all friendly units in environ; ambush only on character search", () => {
@@ -323,12 +331,35 @@ test("ERR-12: Personal transports require pilot with navigation >= 1", () => {
 });
 
 test("ERR-13: Owners may voluntarily reduce their own PDB level during movement/admin window", () => {
-  const state = createTestGameState();
-  const planet = state.board!.planets["planet_01"]!;
-  assert.equal(planet.pdbLevel, 1);
-  // Voluntary reduction from level 1 -> 0 is valid when controlling owner chooses to reduce
-  const reducedLevel = Math.max(0, planet.pdbLevel - 1);
-  assert.equal(reducedLevel, 0);
+  const allowed = evaluateVoluntaryPdbReduction({
+    actorRole: "hegemony",
+    planetActualController: "hegemony",
+    currentPdbLevel: 2,
+    targetPdbLevel: 1,
+    inMovementOrAdminWindow: true,
+  });
+  assert.equal(allowed.allowed, true);
+  assert.equal(allowed.resultingPdbLevel, 1);
+
+  const wrongOwner = evaluateVoluntaryPdbReduction({
+    actorRole: "insurgent",
+    planetActualController: "hegemony",
+    currentPdbLevel: 2,
+    targetPdbLevel: 1,
+    inMovementOrAdminWindow: true,
+  });
+  assert.equal(wrongOwner.allowed, false);
+  assert.equal(wrongOwner.reason, "not_controller");
+
+  const wrongPhase = evaluateVoluntaryPdbReduction({
+    actorRole: "hegemony",
+    planetActualController: "hegemony",
+    currentPdbLevel: 2,
+    targetPdbLevel: 1,
+    inMovementOrAdminWindow: false,
+  });
+  assert.equal(wrongPhase.allowed, false);
+  assert.equal(wrongPhase.reason, "wrong_phase_window");
 });
 
 test("ERR-14: Stop Rebellion is legal on both rebellion and insurgent_controlled planets", () => {
@@ -430,6 +461,32 @@ test("ERR-17: Scrambler-class stealth possession grants flat +4 hiding bonus aga
     ctx,
   );
   assert.equal(mod["hidingDelta"], 4);
+
+  // Verify flat +4 hiding bonus applies unchanged in live buildSearchProfile with multiple searchers
+  const baseProfile = buildSearchProfile(
+    state,
+    {
+      environId: "env_urban",
+      searchType: "operative",
+      searchingRole: "hegemony",
+      searcherIds: ["op_heg_1", "op_heg_2"],
+      declaredItemIds: [],
+    },
+    ctx,
+  );
+  const scrambledProfile = buildSearchProfile(
+    state,
+    {
+      environId: "env_urban",
+      searchType: "operative",
+      searchingRole: "hegemony",
+      searcherIds: ["op_heg_1", "op_heg_2"],
+      declaredItemIds: ["synth_scrambler"],
+    },
+    ctx,
+  );
+  assert.equal(scrambledProfile.hidingBonus - baseProfile.hidingBonus, 4);
+  assert.equal(scrambledProfile.hidingValue - baseProfile.hidingValue, 4);
 });
 
 test("ERR-18: Loss of Provincial Capital locks out all PDB posture changes in that province", () => {
@@ -483,13 +540,38 @@ test("ERR-21: Defeated unique creatures (oncePerGame: true) never recur", () => 
   const uniqueCreature = campaign.galaxy.creatures.find((c) => c.oncePerGame === true);
   assert.ok(uniqueCreature !== undefined);
 
+  // Before defeat, unique creature encounters normally
+  const firstEncounter = resolveUniqueCreatureEncounter({
+    creatureId: uniqueCreature.id,
+    oncePerGame: true,
+    defeatedUniqueCreatureIds: [],
+    declaredFallback: { kind: "sentry", sentryProfileId: campaign.galaxy.sentryFallbacks.one },
+  });
+  assert.equal(firstEncounter.encounterKind, "creature");
+  assert.equal(firstEncounter.activeEntityId, uniqueCreature.id);
+
+  // After defeat, unique creature never recurs and executes declared sentry fallback
   const state = createTestGameState({
     oncePerGameCreaturesUsed: [uniqueCreature.id],
   });
-  assert.ok(state.board!.oncePerGameCreaturesUsed.includes(uniqueCreature.id));
-  // Fallback sentry profiles are always declared in galaxy data
-  assert.ok(campaign.galaxy.sentryFallbacks.one.length > 0);
-  assert.ok(campaign.galaxy.sentryFallbacks.two.length > 0);
+  const subsequentSentry = resolveUniqueCreatureEncounter({
+    creatureId: uniqueCreature.id,
+    oncePerGame: true,
+    defeatedUniqueCreatureIds: state.board!.oncePerGameCreaturesUsed,
+    declaredFallback: { kind: "sentry", sentryProfileId: campaign.galaxy.sentryFallbacks.one },
+  });
+  assert.equal(subsequentSentry.encounterKind, "sentry_fallback");
+  assert.equal(subsequentSentry.activeEntityId, campaign.galaxy.sentryFallbacks.one);
+
+  // Or clean no_encounter fallback when declared
+  const subsequentNone = resolveUniqueCreatureEncounter({
+    creatureId: uniqueCreature.id,
+    oncePerGame: true,
+    defeatedUniqueCreatureIds: state.board!.oncePerGameCreaturesUsed,
+    declaredFallback: { kind: "no_encounter" },
+  });
+  assert.equal(subsequentNone.encounterKind, "no_encounter");
+  assert.equal(subsequentNone.activeEntityId, null);
 });
 
 test("ERR-22: Archive-discovered trap Planetary Secrets undergo mandatory total permanent removal", () => {

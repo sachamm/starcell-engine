@@ -370,3 +370,137 @@ export function evaluateArchiveTrapRemoval(
     disposition: "retained",
   });
 }
+
+// ---------------------------------------------------------------------------
+// ERR-07 — Uncontested departure clears detectionState to undetected
+// ---------------------------------------------------------------------------
+
+export interface UncontestedDepartureInput {
+  readonly wasDetectedBeforeDeparture: boolean;
+  readonly opponentEligibleToDetectAtOrigin: boolean;
+}
+
+export interface UncontestedDepartureResult {
+  readonly detectedAfterDeparture: boolean;
+  readonly clearedToUndetected: boolean;
+}
+
+/**
+ * `ERR-07`: Uncontested departure from a planet where the opposing side is
+ * ineligible to conduct detection clears `detectionState` to `undetected`.
+ */
+export function evaluateUncontestedDepartureDetection(
+  input: UncontestedDepartureInput,
+): UncontestedDepartureResult {
+  if (!input.opponentEligibleToDetectAtOrigin) {
+    return Object.freeze({
+      detectedAfterDeparture: false,
+      clearedToUndetected: input.wasDetectedBeforeDeparture,
+    });
+  }
+  return Object.freeze({
+    detectedAfterDeparture: input.wasDetectedBeforeDeparture,
+    clearedToUndetected: false,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ERR-13 — Voluntary PDB level reduction by controlling owner
+// ---------------------------------------------------------------------------
+
+export interface VoluntaryPdbReductionInput {
+  readonly actorRole: Role;
+  readonly planetActualController: Role | "neither";
+  readonly currentPdbLevel: PdbLevel;
+  readonly targetPdbLevel: PdbLevel;
+  readonly inMovementOrAdminWindow: boolean;
+}
+
+export interface VoluntaryPdbReductionResult {
+  readonly allowed: boolean;
+  readonly resultingPdbLevel: PdbLevel;
+  readonly reason:
+    | "reduced"
+    | "not_controller"
+    | "wrong_phase_window"
+    | "target_not_lower_than_current";
+}
+
+/**
+ * `ERR-13`: Owners may voluntarily reduce their own PDB level during their
+ * movement/administration window.
+ */
+export function evaluateVoluntaryPdbReduction(
+  input: VoluntaryPdbReductionInput,
+): VoluntaryPdbReductionResult {
+  if (!input.inMovementOrAdminWindow) {
+    return Object.freeze({
+      allowed: false,
+      resultingPdbLevel: input.currentPdbLevel,
+      reason: "wrong_phase_window",
+    });
+  }
+  if (input.planetActualController !== input.actorRole) {
+    return Object.freeze({
+      allowed: false,
+      resultingPdbLevel: input.currentPdbLevel,
+      reason: "not_controller",
+    });
+  }
+  if (input.targetPdbLevel >= input.currentPdbLevel) {
+    return Object.freeze({
+      allowed: false,
+      resultingPdbLevel: input.currentPdbLevel,
+      reason: "target_not_lower_than_current",
+    });
+  }
+  return Object.freeze({
+    allowed: true,
+    resultingPdbLevel: input.targetPdbLevel,
+    reason: "reduced",
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ERR-21 — Defeated unique creatures never recur and dispatch declared fallback
+// ---------------------------------------------------------------------------
+
+export interface UniqueCreatureEncounterInput {
+  readonly creatureId: EntityId;
+  readonly oncePerGame: boolean;
+  readonly defeatedUniqueCreatureIds: readonly EntityId[];
+  readonly declaredFallback:
+    | { readonly kind: "sentry"; readonly sentryProfileId: EntityId }
+    | { readonly kind: "no_encounter" };
+}
+
+export interface UniqueCreatureEncounterResult {
+  readonly encounterKind: "creature" | "sentry_fallback" | "no_encounter";
+  readonly activeEntityId: EntityId | null;
+}
+
+/**
+ * `ERR-21`: Defeated unique creatures (`oncePerGame: true`) never recur;
+ * subsequent creature encounters in that environ cleanly execute the event's
+ * declared fallback (sentry profile or no-encounter/redraw).
+ */
+export function resolveUniqueCreatureEncounter(
+  input: UniqueCreatureEncounterInput,
+): UniqueCreatureEncounterResult {
+  if (input.oncePerGame && input.defeatedUniqueCreatureIds.includes(input.creatureId)) {
+    if (input.declaredFallback.kind === "sentry") {
+      return Object.freeze({
+        encounterKind: "sentry_fallback",
+        activeEntityId: input.declaredFallback.sentryProfileId,
+      });
+    }
+    return Object.freeze({
+      encounterKind: "no_encounter",
+      activeEntityId: null,
+    });
+  }
+  return Object.freeze({
+    encounterKind: "creature",
+    activeEntityId: input.creatureId,
+  });
+}

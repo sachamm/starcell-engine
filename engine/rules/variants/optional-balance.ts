@@ -303,10 +303,10 @@ export function evaluateEmergencyCrossProvinceMove(
     });
   }
 
-  const inAssignment =
-    input.activeAssignmentProvinceIds.includes(input.originProvinceId) &&
-    input.activeAssignmentProvinceIds.includes(input.destinationProvinceId);
-  if (inAssignment) {
+  const destinationInAssignment = input.activeAssignmentProvinceIds.includes(
+    input.destinationProvinceId,
+  );
+  if (destinationInAssignment) {
     return Object.freeze({
       allowed: true,
       reason: "within_active_assignment",
@@ -366,6 +366,17 @@ export function evaluateExposedHqInstantDefeat(
   input: ExposedHqDefeatInput,
   resolved: ResolvedVariants,
 ): ExposedHqDefeatResult {
+  if (resolved.hqMode === "disabled") {
+    return Object.freeze({
+      predicateActive: false,
+      triggered: false,
+      winner: null,
+      permittedPublicInferenceBEnabled: false,
+      beliefOverlayContributionEnabled: false,
+      suppressedBy: null,
+    });
+  }
+
   if (resolved.suppressions.suppressExposedHqInstantDefeat) {
     const suppressedBy = resolved.active["VAR-EO-14"] ? "VAR-EO-14" : "VAR-OB-05";
     return Object.freeze({

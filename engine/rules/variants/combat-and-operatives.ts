@@ -68,7 +68,7 @@ export function resolveOperativeEliminationReplacement(
     ) ?? null;
     return Object.freeze({
       permanentlyRemoved: false,
-      nextPermanentlyEliminatedIds: Object.freeze(input.permanentlyEliminatedIds),
+      nextPermanentlyEliminatedIds: Object.freeze([...input.permanentlyEliminatedIds]),
       replacementOperativeId: nextSub,
       nextSubstitutesUsed: input.substitutesUsedSoFar,
       substitutesRemaining: Number.POSITIVE_INFINITY,
