@@ -1228,6 +1228,56 @@ const MATCHUP_ROTATION: readonly MatchupSpec[] = [
   },
 ];
 
+export interface ResolvedCreatureEncounterEvidence {
+  readonly frameId: string;
+  readonly creatureId: string;
+  readonly maxResolvedRound: number;
+}
+
+/**
+ * Derives actually executed creature behavior markers strictly from per-encounter
+ * resolved round evidence (never from unrelated combats or unexecuted rounds).
+ */
+export function collectExecutedCreatureBehaviors(
+  encounters: readonly ResolvedCreatureEncounterEvidence[],
+  oncePerGameUsedIds: readonly string[],
+  nonCombatEncounterOccurred: boolean,
+  creaturesById: ReadonlyMap<string, CampaignPack["galaxy"]["creatures"][number]>,
+): readonly string[] {
+  const executed = new Set<string>();
+  if (nonCombatEncounterOccurred) {
+    executed.add("non_combat");
+  }
+  for (const usedId of oncePerGameUsedIds) {
+    const cDef = creaturesById.get(usedId);
+    if (cDef?.oncePerGame === true) {
+      executed.add("oncePerGame");
+    }
+  }
+  for (const enc of encounters) {
+    if (enc.maxResolvedRound < 1) {
+      continue;
+    }
+    const cDef = creaturesById.get(enc.creatureId);
+    if (cDef === undefined) {
+      continue;
+    }
+    if (cDef.growth !== undefined && enc.maxResolvedRound >= cDef.growth.fromRound) {
+      executed.add("growth");
+    }
+    if (cDef.selfWoundColumn !== undefined) {
+      executed.add("selfWoundColumn");
+    }
+    if (cDef.attackWhen !== undefined) {
+      executed.add("attackWhen");
+    }
+    if (cDef.maxRounds !== undefined && enc.maxResolvedRound >= cDef.maxRounds) {
+      executed.add("maxRounds");
+    }
+  }
+  return [...executed].sort();
+}
+
 export async function runLiveSoak(
   options: SoakCliOptions,
   sandboxDir = path.resolve(process.cwd(), "examples/minimal-sandbox"),
@@ -1275,7 +1325,11 @@ export async function runLiveSoak(
       const maxDecisions = 1200;
       let decisions = 0;
       let gameFailed = false;
-      const creatureMaxRoundInGame = new Map<string, number>();
+      // Track actually resolved rounds per distinct creature encounter frameId
+      const resolvedCreatureEncounters = new Map<
+        string,
+        { readonly frameId: string; readonly creatureId: string; maxResolvedRound: number }
+      >();
 
       while (decisions < maxDecisions) {
         const snap = session.host.getStateSnapshot();
@@ -1306,20 +1360,6 @@ export async function runLiveSoak(
             }
           }
         }
-        for (const frame of snap.frameStack ?? []) {
-          if (
-            frame.kind === "operative_combat" &&
-            (frame.source === "creature" || frame.source === "security_drones")
-          ) {
-            const cId = frame.modifiers["creatureId"];
-            if (typeof cId === "string") {
-              const prev = creatureMaxRoundInGame.get(cId) ?? 0;
-              if (frame.round > prev) {
-                creatureMaxRoundInGame.set(cId, frame.round);
-              }
-            }
-          }
-        }
 
         if (snap.board?.outcome !== null && snap.board?.outcome !== undefined) {
           break;
@@ -1342,6 +1382,17 @@ export async function runLiveSoak(
         let submittedAny = false;
 
         for (const role of activeRoles) {
+          const preSnap = session.host.getStateSnapshot();
+          const prevEventCount = preSnap.events?.length ?? 0;
+          const topFrame = preSnap.frameStack?.[preSnap.frameStack.length - 1];
+          const activeCreatureFrame =
+            topFrame !== undefined &&
+            topFrame.kind === "operative_combat" &&
+            (topFrame.source === "creature" || topFrame.source === "security_drones") &&
+            typeof topFrame.modifiers["creatureId"] === "string"
+              ? { frameId: topFrame.frameId, creatureId: topFrame.modifiers["creatureId"] as string }
+              : null;
+
           const rv = await clients[role].getView();
           const prompt = rv.observed.visiblePrompts?.[0];
           if (prompt === undefined) continue;
@@ -1370,6 +1421,32 @@ export async function runLiveSoak(
             }
             break;
           }
+
+          if (activeCreatureFrame !== null) {
+            const postEvents = session.host.getStateSnapshot().events ?? [];
+            for (let ei = prevEventCount; ei < postEvents.length; ei += 1) {
+              const newEvt = postEvents[ei]!;
+              if (
+                newEvt.kind === "opcombat.round_resolved" &&
+                typeof newEvt.payload["round"] === "number" &&
+                Number.isInteger(newEvt.payload["round"]) &&
+                newEvt.payload["round"] >= 1
+              ) {
+                const resolvedRound = newEvt.payload["round"];
+                const existing = resolvedCreatureEncounters.get(activeCreatureFrame.frameId);
+                if (existing === undefined) {
+                  resolvedCreatureEncounters.set(activeCreatureFrame.frameId, {
+                    frameId: activeCreatureFrame.frameId,
+                    creatureId: activeCreatureFrame.creatureId,
+                    maxResolvedRound: resolvedRound,
+                  });
+                } else if (resolvedRound > existing.maxResolvedRound) {
+                  existing.maxResolvedRound = resolvedRound;
+                }
+              }
+            }
+          }
+
           seenDecisionKinds.add(prompt.kind);
           decisions += 1;
           submittedAny = true;
@@ -1387,12 +1464,9 @@ export async function runLiveSoak(
       }
 
       const finalSnap = session.host.getStateSnapshot();
-      let resolvedCombatRoundOccurred = false;
+      let nonCombatEncounterOccurred = false;
       for (const evt of finalSnap.events ?? []) {
         eventsCovered.add(evt.kind);
-        if (evt.kind === "opcombat.round_resolved") {
-          resolvedCombatRoundOccurred = true;
-        }
         if (evt.kind === "planet.control_transition") {
           const from = evt.payload["from"];
           const to = evt.payload["to"];
@@ -1422,36 +1496,18 @@ export async function runLiveSoak(
         } else if (evt.kind.includes("withheld")) {
           withheldUnitsExercised = true;
         } else if (evt.kind === "creature.non_combat_encounter") {
-          creatureBehaviorsExercised.add("non_combat");
+          nonCombatEncounterOccurred = true;
         }
       }
 
-      // L-P2-9: Credit creature behaviors strictly from observed runtime execution
-      for (const usedCreatureId of finalSnap.board?.oncePerGameCreaturesUsed ?? []) {
-        const cDef = creaturesById.get(usedCreatureId);
-        if (cDef?.oncePerGame === true) {
-          creatureBehaviorsExercised.add("oncePerGame");
-        }
-      }
-      if (resolvedCombatRoundOccurred) {
-        for (const [creatureId, maxRound] of creatureMaxRoundInGame.entries()) {
-          const cDef = creaturesById.get(creatureId);
-          if (cDef === undefined || maxRound < 1) {
-            continue;
-          }
-          if (cDef.growth !== undefined && maxRound >= cDef.growth.fromRound) {
-            creatureBehaviorsExercised.add("growth");
-          }
-          if (cDef.selfWoundColumn !== undefined) {
-            creatureBehaviorsExercised.add("selfWoundColumn");
-          }
-          if (cDef.attackWhen !== undefined) {
-            creatureBehaviorsExercised.add("attackWhen");
-          }
-          if (cDef.maxRounds !== undefined && maxRound >= cDef.maxRounds) {
-            creatureBehaviorsExercised.add("maxRounds");
-          }
-        }
+      // L-P2-9: Credit creature behaviors strictly from per-encounter resolved round evidence
+      for (const marker of collectExecutedCreatureBehaviors(
+        [...resolvedCreatureEncounters.values()],
+        finalSnap.board?.oncePerGameCreaturesUsed ?? [],
+        nonCombatEncounterOccurred,
+        creaturesById,
+      )) {
+        creatureBehaviorsExercised.add(marker);
       }
 
       if (!gameFailed) {
@@ -1532,16 +1588,142 @@ export interface SoakAggregateReport {
   readonly seededFixtureCoverageUnion: SeededFixtureLiveCoverage | null;
 }
 
+function isSafeNonNegativeInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+function isStringArray(v: unknown): v is readonly string[] {
+  return Array.isArray(v) && v.every((item) => typeof item === "string");
+}
+
+function isCountRecord(v: unknown): v is Readonly<Record<string, number>> {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) {
+    return false;
+  }
+  for (const val of Object.values(v as Record<string, unknown>)) {
+    if (!isSafeNonNegativeInt(val)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function validateSoakShardReport(
+  raw: unknown,
+  sourceLabel: string,
+): { readonly ok: true; readonly report: SoakCoverageReport } | { readonly ok: false; readonly errors: readonly string[] } {
+  const errors: string[] = [];
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, errors: [`${sourceLabel}: shard report must be a JSON object.`] };
+  }
+  const r = raw as Record<string, unknown>;
+  if (r["mode"] !== "fixture" && r["mode"] !== "live") {
+    errors.push(`${sourceLabel}: invalid "mode" (expected "fixture" or "live").`);
+  }
+  if (r["coverageStatus"] !== "not_measured_fixture_mode" && r["coverageStatus"] !== "measured") {
+    errors.push(`${sourceLabel}: invalid "coverageStatus".`);
+  }
+  if (!isSafeNonNegativeInt(r["shard"])) {
+    errors.push(`${sourceLabel}: "shard" must be a safe non-negative integer.`);
+  }
+  if (!isSafeNonNegativeInt(r["shards"]) || (r["shards"] as number) < 1) {
+    errors.push(`${sourceLabel}: "shards" must be a safe positive integer.`);
+  }
+  if (!isSafeNonNegativeInt(r["gamesCompleted"])) {
+    errors.push(`${sourceLabel}: "gamesCompleted" must be a safe non-negative integer.`);
+  }
+  if (!isSafeNonNegativeInt(r["invariantViolations"])) {
+    errors.push(`${sourceLabel}: "invariantViolations" must be a safe non-negative integer.`);
+  }
+  if (!isSafeNonNegativeInt(r["faults"])) {
+    errors.push(`${sourceLabel}: "faults" must be a safe non-negative integer.`);
+  }
+  if (!isCountRecord(r["scenarioCounts"])) {
+    errors.push(`${sourceLabel}: "scenarioCounts" must be an object of non-negative integers.`);
+  }
+  if (!isCountRecord(r["matchupCounts"])) {
+    errors.push(`${sourceLabel}: "matchupCounts" must be an object of non-negative integers.`);
+  }
+  for (const arrField of [
+    "fullGameDecisionKinds",
+    "eventsCovered",
+    "abortProfilesCovered",
+    "possessionModesCovered",
+    "creatureBehaviorsExercised",
+    "controlTransitionsCovered",
+    "faultMessages",
+  ] as const) {
+    if (!isStringArray(r[arrField])) {
+      errors.push(`${sourceLabel}: "${arrField}" must be an array of strings.`);
+    }
+  }
+  if (r["withheldUnitsExercised"] !== null && typeof r["withheldUnitsExercised"] !== "boolean") {
+    errors.push(`${sourceLabel}: "withheldUnitsExercised" must be a boolean or null.`);
+  }
+
+  const sf = r["seededFixtureCoverage"];
+  if (sf !== null) {
+    if (sf === undefined || typeof sf !== "object" || Array.isArray(sf)) {
+      errors.push(`${sourceLabel}: "seededFixtureCoverage" must be an object or null.`);
+    } else {
+      const s = sf as Record<string, unknown>;
+      if (!isSafeNonNegativeInt(s["fixturesRun"])) {
+        errors.push(`${sourceLabel}: seededFixtureCoverage.fixturesRun must be a non-negative integer.`);
+      }
+      if (!isSafeNonNegativeInt(s["invariantViolations"])) {
+        errors.push(`${sourceLabel}: seededFixtureCoverage.invariantViolations must be a non-negative integer.`);
+      }
+      if (!isSafeNonNegativeInt(s["faults"])) {
+        errors.push(`${sourceLabel}: seededFixtureCoverage.faults must be a non-negative integer.`);
+      }
+      if (typeof s["withheldUnitsExercised"] !== "boolean") {
+        errors.push(`${sourceLabel}: seededFixtureCoverage.withheldUnitsExercised must be a boolean.`);
+      }
+      for (const arrField of [
+        "decisionKindsCovered",
+        "abortProfilesCovered",
+        "possessionModesCovered",
+        "creatureBehaviorsExercised",
+        "controlTransitionsCovered",
+        "faultMessages",
+      ] as const) {
+        if (!isStringArray(s[arrField])) {
+          errors.push(`${sourceLabel}: seededFixtureCoverage.${arrField} must be an array of strings.`);
+        }
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return { ok: true, report: raw as SoakCoverageReport };
+}
+
 export function aggregateSoakShardReports(
   reports: readonly SoakCoverageReport[],
   options: {
     readonly expectedShards?: number;
     readonly expectedGamesPerShard?: number;
+    readonly sourceLabels?: readonly string[];
+    readonly preErrors?: readonly string[];
   } = {},
 ): SoakAggregateReport {
-  const errors: string[] = [];
-  const expectedShards = options.expectedShards ?? (reports[0]?.shards ?? 0);
-  if (reports.length === 0) {
+  const errors: string[] = [...(options.preErrors ?? [])];
+  const validReports: SoakCoverageReport[] = [];
+
+  for (let i = 0; i < reports.length; i += 1) {
+    const label = options.sourceLabels?.[i] ?? `report[${i}]`;
+    const checked = validateSoakShardReport(reports[i], label);
+    if (!checked.ok) {
+      errors.push(...checked.errors);
+    } else {
+      validReports.push(checked.report);
+    }
+  }
+
+  const expectedShards = options.expectedShards ?? (validReports[0]?.shards ?? 0);
+  if (reports.length === 0 && errors.length === 0) {
     errors.push("No soak shard reports provided for aggregation.");
   }
   if (!Number.isInteger(expectedShards) || expectedShards < 1) {
@@ -1575,8 +1757,8 @@ export function aggregateSoakShardReports(
   let seededFaults = 0;
   const seededFaultMessages: string[] = [];
 
-  for (let i = 0; i < reports.length; i += 1) {
-    const r = reports[i]!;
+  for (let i = 0; i < validReports.length; i += 1) {
+    const r = validReports[i]!;
     modes.add(r.mode);
     if (r.shards !== expectedShards) {
       errors.push(
@@ -1737,19 +1919,41 @@ export function loadAndAggregateSoakDir(
   options: {
     readonly expectedShards?: number;
     readonly expectedGamesPerShard?: number;
+    readonly excludeOutPath?: string;
   } = {},
 ): SoakAggregateReport {
   const resolvedDir = path.resolve(dirPath);
   if (!existsSync(resolvedDir) || !statSync(resolvedDir).isDirectory()) {
-    return aggregateSoakShardReports([], options);
+    return aggregateSoakShardReports([], {
+      ...options,
+      preErrors: [`Soak artifact directory does not exist: ${dirPath}`],
+    });
   }
-  const files = collectJsonFilesRecursive(resolvedDir);
+  const resolvedExclude =
+    options.excludeOutPath !== undefined ? path.resolve(options.excludeOutPath) : null;
+  const files = collectJsonFilesRecursive(resolvedDir).filter(
+    (file) => resolvedExclude === null || path.resolve(file) !== resolvedExclude,
+  );
   const reports: SoakCoverageReport[] = [];
+  const sourceLabels: string[] = [];
+  const parseErrors: string[] = [];
   for (const file of files) {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as SoakCoverageReport;
-    reports.push(parsed);
+    const label = path.relative(resolvedDir, file).replaceAll("\\", "/");
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+      reports.push(parsed as SoakCoverageReport);
+      sourceLabels.push(label);
+    } catch (err) {
+      parseErrors.push(
+        `${label}: invalid JSON (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
   }
-  return aggregateSoakShardReports(reports, options);
+  return aggregateSoakShardReports(reports, {
+    ...options,
+    sourceLabels,
+    preErrors: parseErrors,
+  });
 }
 
 function writeJsonReport(outPath: string, payload: unknown): void {
@@ -1777,6 +1981,7 @@ if (isMain) {
       ...(opts.expectedGamesPerShard !== undefined
         ? { expectedGamesPerShard: opts.expectedGamesPerShard }
         : {}),
+      ...(opts.outJson !== undefined ? { excludeOutPath: opts.outJson } : {}),
     });
     if (opts.outJson !== undefined) {
       writeJsonReport(opts.outJson, agg);

@@ -86,6 +86,31 @@ interface ParsedTestFileEvidence {
   readonly testTitles: ReadonlySet<string>;
 }
 
+function isTruthySkipOrTodo(optionsArg: ts.Expression): boolean {
+  if (!ts.isObjectLiteralExpression(optionsArg)) {
+    return false;
+  }
+  for (const prop of optionsArg.properties) {
+    if (!ts.isPropertyAssignment(prop)) {
+      continue;
+    }
+    const propName =
+      ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null;
+    if (propName !== "skip" && propName !== "todo") {
+      continue;
+    }
+    const init = prop.initializer;
+    if (
+      init.kind === ts.SyntaxKind.TrueKeyword ||
+      (ts.isStringLiteral(init) && init.text.length > 0) ||
+      (ts.isNoSubstitutionTemplateLiteral(init) && init.text.length > 0)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function parseTestFileEvidence(absPath: string): ParsedTestFileEvidence {
   const content = readFileSync(absPath, "utf8");
   const sf = ts.createSourceFile(absPath, content, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TS);
@@ -94,14 +119,23 @@ function parseTestFileEvidence(absPath: string): ParsedTestFileEvidence {
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
       const expr = node.expression;
-      const isTestCall =
-        (ts.isIdentifier(expr) && (expr.text === "test" || expr.text === "it")) ||
-        (ts.isPropertyAccessExpression(expr) &&
-          ts.isIdentifier(expr.expression) &&
-          (expr.expression.text === "test" || expr.expression.text === "it"));
-      if (isTestCall && node.arguments.length >= 1) {
+      // L-P2-13: Accept ONLY direct executable test()/it() declarations — never test.skip,
+      // test.todo, test.describe, or test("...", { skip: true | todo: true }, fn).
+      const isDirectTestCall =
+        ts.isIdentifier(expr) && (expr.text === "test" || expr.text === "it");
+      if (isDirectTestCall && node.arguments.length >= 2) {
         const firstArg = node.arguments[0]!;
-        if (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg)) {
+        const secondArg = node.arguments[1]!;
+        const hasTitle =
+          ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg);
+        const skippedViaOptions =
+          node.arguments.length >= 3 && isTruthySkipOrTodo(secondArg);
+        const lastArg = node.arguments[node.arguments.length - 1]!;
+        const hasCallableBody =
+          ts.isArrowFunction(lastArg) ||
+          ts.isFunctionExpression(lastArg) ||
+          ts.isIdentifier(lastArg);
+        if (hasTitle && !skippedViaOptions && hasCallableBody) {
           testTitles.add(firstArg.text);
         }
       }
@@ -353,10 +387,17 @@ export function checkComplianceLedgers(
         }
       } else if (validId && loadedTestFiles.length > 0) {
         const idPattern = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(id)}(?![A-Za-z0-9_-])`);
-        const matched = loadedTestFiles.some((tf) => idPattern.test(tf.evidence.content));
+        const matched = loadedTestFiles.some((tf) => {
+          for (const title of tf.evidence.testTitles) {
+            if (idPattern.test(title)) {
+              return true;
+            }
+          }
+          return false;
+        });
         if (!matched) {
           errors.push(
-            `${entryLabel}: requirement ID "${id}" does not appear in any cited test file (${loadedTestFiles.map((tf) => tf.rel).join(", ")})`,
+            `${entryLabel}: requirement ID "${id}" does not appear in any executable test() title in cited test files (${loadedTestFiles.map((tf) => tf.rel).join(", ")})`,
           );
         }
       }

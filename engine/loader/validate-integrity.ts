@@ -406,7 +406,8 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
     }
   }
   // L-P1-3: Validate starFaringPopulations against populationHomeworlds using prototype-safe Map lookups
-  if (populationHomeworldsMap.size > 0) {
+  // whenever populationHomeworlds is explicitly provided (including an empty `{}` catalog).
+  if (pack.galaxy.populationHomeworlds !== undefined) {
     for (let s = 0; s < pack.galaxy.systems.length; s += 1) {
       const sys = pack.galaxy.systems[s]!;
       for (let p = 0; p < sys.planets.length; p += 1) {

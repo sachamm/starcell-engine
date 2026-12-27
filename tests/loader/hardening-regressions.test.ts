@@ -771,3 +771,64 @@ test("L-P2-6: discoverJsonFilesDeterministic sorts by forward-slash campaign-rel
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Pre-review P2-1: deeply nested JSON (20,000 nested arrays) returns a structured validation error without stack overflow", () => {
+  let nested: unknown = 1;
+  for (let i = 0; i < 20_000; i += 1) {
+    nested = [nested];
+  }
+  const errors = validateAgainstSchema("campaignManifest", { bogus: nested }, "manifest");
+  assert.ok(errors.length > 0);
+  assert.equal(
+    errors.some((e) => e.includes("maximum nesting depth")),
+    true,
+  );
+});
+
+test("Pre-review P2-2: explicitly empty populationHomeworlds: {} rejects undeclared starFaringPopulations while omitted catalog allows non-reserved populations", () => {
+  const pack = loadValidPack();
+
+  // 1. Explicitly empty populationHomeworlds: {} MUST reject undeclared starFaringPopulations
+  const galaxyEmptyCatalog = structuredClone(pack.galaxy) as unknown as Record<string, unknown>;
+  galaxyEmptyCatalog["populationHomeworlds"] = {};
+  ((galaxyEmptyCatalog["systems"] as Record<string, unknown>[])[0]!["planets"] as Record<string, unknown>[])[0]![
+    "starFaringPopulations"
+  ] = ["pop_undeclared"];
+  const emptyRes = validateCampaignPack({
+    manifest: { ...pack.manifest, schemaVersion: "0.2.0" },
+    galaxy: galaxyEmptyCatalog,
+    factions: pack.factions,
+    characters: { characters: pack.characters },
+    units: { units: pack.units },
+    missions: { missions: pack.missions },
+    events: { actionCards: pack.events },
+    possessions: pack.possessions,
+    scenarios: { scenarios: pack.scenarios },
+  });
+  assert.equal(emptyRes.ok, false);
+  if (!emptyRes.ok) {
+    assert.equal(
+      emptyRes.errors.some((e) => e.includes('unknown star-faring population "pop_undeclared"')),
+      true,
+    );
+  }
+
+  // 2. Omitted populationHomeworlds allows valid starFaringPopulations, while still rejecting "constructor"
+  const galaxyOmitted = structuredClone(pack.galaxy) as unknown as Record<string, unknown>;
+  delete galaxyOmitted["populationHomeworlds"];
+  ((galaxyOmitted["systems"] as Record<string, unknown>[])[0]!["planets"] as Record<string, unknown>[])[0]![
+    "starFaringPopulations"
+  ] = ["pop_nomads"];
+  const omittedOk = validateCampaignPack({
+    manifest: { ...pack.manifest, schemaVersion: "0.2.0" },
+    galaxy: galaxyOmitted,
+    factions: pack.factions,
+    characters: { characters: pack.characters },
+    units: { units: pack.units },
+    missions: { missions: pack.missions },
+    events: { actionCards: pack.events },
+    possessions: pack.possessions,
+    scenarios: { scenarios: pack.scenarios },
+  });
+  assert.equal(omittedOk.ok, true, omittedOk.ok ? undefined : omittedOk.errors.join("; "));
+});

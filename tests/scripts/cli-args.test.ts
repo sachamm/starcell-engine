@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,11 +8,33 @@ import { parseBenchmarkArgs } from "../../scripts/benchmark-ai.js";
 import { parseLedgerArgs } from "../../scripts/check-compliance-ledger.js";
 import {
   aggregateSoakShardReports,
+  collectExecutedCreatureBehaviors,
   loadAndAggregateSoakDir,
   parseSoakArgs,
   runLiveSoak,
   type SoakCoverageReport,
 } from "../../scripts/soak-star-system.js";
+import { CREATURE_SOAK_FIXTURES } from "../support/creature-soak-fixtures.js";
+
+function assertCliFails(
+  scriptRel: string,
+  args: readonly string[],
+  expectedStderrFragment: string,
+): void {
+  const res = spawnSync(process.execPath, [path.resolve(scriptRel), ...args], {
+    encoding: "utf8",
+  });
+  assert.equal(res.error, undefined, `Subprocess spawn failed: ${String(res.error)}`);
+  assert.equal(
+    res.status,
+    1,
+    `Expected ${scriptRel} ${args.join(" ")} to exit with status 1, got ${String(res.status)} (stderr=${res.stderr})`,
+  );
+  assert.ok(
+    res.stderr.includes(expectedStderrFragment),
+    `Expected stderr of ${scriptRel} to include "${expectedStderrFragment}", got: ${res.stderr}`,
+  );
+}
 
 test("L-P2-12: parseSoakArgs rejects unknown flags, missing values, conflicting modes, and non-canonical/unsafe integers", () => {
   const validLive = parseSoakArgs([
@@ -146,24 +168,22 @@ test("L-P2-12: parseLedgerArgs rejects unknown flags, missing values, and unexpe
 });
 
 test("L-P2-12: compiled CLI entrypoints exit non-zero on invalid flags, unsafe integers, conflicting modes, and unknown scenarios", () => {
-  const cliCases: readonly [string, readonly string[]][] = [
-    ["dist/scripts/soak-star-system.js", ["--unknown"]],
-    ["dist/scripts/soak-star-system.js", ["--fixture-mode", "--live-mode"]],
-    ["dist/scripts/soak-star-system.js", ["--games", "1e3"]],
-    ["dist/scripts/soak-star-system.js", ["--games", "9007199254740992"]],
-    ["dist/scripts/soak-star-system.js", ["--games"]],
-    ["dist/scripts/benchmark-ai.js", ["--unknown"]],
-    ["dist/scripts/benchmark-ai.js", ["--games", "1.5"]],
-    ["dist/scripts/benchmark-ai.js", ["--scenario", "scn_unknown"]],
-    ["dist/scripts/benchmark-ai.js", ["--seed"]],
-    ["dist/scripts/check-compliance-ledger.js", ["--bogus-flag"]],
-    ["dist/scripts/check-compliance-ledger.js", ["--ledger-dir"]],
+  const cliCases: readonly [string, readonly string[], string][] = [
+    ["dist/scripts/soak-star-system.js", ["--unknown"], "Unknown argument"],
+    ["dist/scripts/soak-star-system.js", ["--fixture-mode", "--live-mode"], "Conflicting modes"],
+    ["dist/scripts/soak-star-system.js", ["--games", "1e3"], "canonical non-negative base-10 integer"],
+    ["dist/scripts/soak-star-system.js", ["--games", "9007199254740992"], "safe integer"],
+    ["dist/scripts/soak-star-system.js", ["--games"], "Missing value"],
+    ["dist/scripts/benchmark-ai.js", ["--unknown"], "Unknown argument"],
+    ["dist/scripts/benchmark-ai.js", ["--games", "1.5"], "canonical positive base-10 integer"],
+    ["dist/scripts/benchmark-ai.js", ["--scenario", "scn_unknown"], "Unknown --scenario"],
+    ["dist/scripts/benchmark-ai.js", ["--seed"], "Missing value"],
+    ["dist/scripts/check-compliance-ledger.js", ["--bogus-flag"], "Unknown argument"],
+    ["dist/scripts/check-compliance-ledger.js", ["--ledger-dir"], "Missing value"],
   ];
 
-  for (const [scriptRel, args] of cliCases) {
-    assert.throws(() => {
-      execFileSync(process.execPath, [path.resolve(scriptRel), ...args], { stdio: "pipe" });
-    }, `Expected ${scriptRel} ${args.join(" ")} to exit non-zero`);
+  for (const [scriptRel, args, expectedMsg] of cliCases) {
+    assertCliFails(scriptRel, args, expectedMsg);
   }
 });
 
@@ -296,23 +316,104 @@ test("L-P2-9 & L-P2-10: soak reports honest coverage (no generic event kinds) an
     expectedShards: 2,
   });
   assert.equal(missingDirAgg.ok, false);
-});
 
-test("L-P2-11: benchmark-ai --enforce exits non-zero when strength gates fail", () => {
-  assert.throws(() => {
+  // Pre-review P2-6: Repeated --aggregate dir --out-json dir/summary.json MUST NOT consume its own previous summary
+  const inDirSummary = path.join(shardsDir, "summary.json");
+  for (let run = 0; run < 2; run += 1) {
     execFileSync(
       process.execPath,
       [
-        path.resolve("dist/scripts/benchmark-ai.js"),
-        "--games",
-        "1",
-        "--seed",
-        "1",
-        "--scenario",
-        "scn_spark",
-        "--enforce",
+        path.resolve("dist/scripts/soak-star-system.js"),
+        "--aggregate",
+        shardsDir,
+        "--expected-shards",
+        "2",
+        "--expected-games-per-shard",
+        "5",
+        "--out-json",
+        inDirSummary,
       ],
       { stdio: "pipe" },
     );
-  });
+    const repeatSummary = JSON.parse(readFileSync(inDirSummary, "utf8")) as {
+      ok: boolean;
+      totalGamesCompleted: number;
+    };
+    assert.equal(repeatSummary.ok, true);
+    assert.equal(repeatSummary.totalGamesCompleted, 10);
+  }
+});
+
+test("Pre-review P2-3 & P2-4: per-encounter creature attribution rejects unrelated/unresolved combats, and malformed shard reports fail aggregation", (t) => {
+  // 1. P2-3: Two encounters in the same game — encounter 1 resolves 2 rounds of cr_swarm_grower (growth fromRound=2),
+  // encounter 2 for cr_armored_behemoth (attackWhen, maxRounds=3) ends with 0 resolved rounds -> MUST NOT be credited!
+  const creaturesById = new Map(CREATURE_SOAK_FIXTURES.map((c) => [c.id, c]));
+  const behaviors = collectExecutedCreatureBehaviors(
+    [
+      { frameId: "f_swarm", creatureId: "cr_swarm_grower", maxResolvedRound: 2 },
+      { frameId: "f_behemoth", creatureId: "cr_armored_behemoth", maxResolvedRound: 0 },
+    ],
+    [],
+    false,
+    creaturesById,
+  );
+  assert.deepEqual(behaviors, ["growth"]);
+
+  // Round 1 of cr_swarm_grower (fromRound=2) MUST NOT credit growth; round 2 of cr_armored_behemoth (maxRounds=3) MUST NOT credit maxRounds
+  const partialBehaviors = collectExecutedCreatureBehaviors(
+    [
+      { frameId: "f_swarm_r1", creatureId: "cr_swarm_grower", maxResolvedRound: 1 },
+      { frameId: "f_behemoth_r2", creatureId: "cr_armored_behemoth", maxResolvedRound: 2 },
+    ],
+    [],
+    false,
+    creaturesById,
+  );
+  assert.deepEqual(partialBehaviors, ["attackWhen"]);
+
+  // 2. P2-4: Malformed shard report missing `faults` or `invariantViolations` MUST fail (never NaN -> ok: true)
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "starcell-soak-malformed-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  writeFileSync(
+    path.join(tmpDir, "bad-shard.json"),
+    JSON.stringify({
+      mode: "fixture",
+      coverageStatus: "not_measured_fixture_mode",
+      shard: 0,
+      shards: 1,
+      gamesCompleted: 5,
+      scenarioCounts: {},
+      matchupCounts: {},
+      seedPrefix: "s",
+      decisionKindsCovered: 1,
+      decisionKindsTotal: 39,
+      fullGameDecisionKinds: [],
+      eventsCovered: [],
+      abortProfilesCovered: [],
+      possessionModesCovered: [],
+      creatureBehaviorsExercised: [],
+      fixtureCreatureBehaviorsDeclared: [],
+      withheldUnitsExercised: null,
+      controlTransitionsCovered: [],
+      // faults and invariantViolations intentionally omitted!
+      faultMessages: [],
+      seededFixtureCoverage: null,
+    }),
+    "utf8",
+  );
+  const badAgg = loadAndAggregateSoakDir(tmpDir, { expectedShards: 1, expectedGamesPerShard: 5 });
+  assert.equal(badAgg.ok, false);
+  assert.ok(badAgg.errors.some((e) => e.includes("bad-shard.json") && e.includes('"faults"')));
+  assert.ok(
+    badAgg.errors.some((e) => e.includes("bad-shard.json") && e.includes('"invariantViolations"')),
+  );
+  assert.equal(Number.isNaN(badAgg.totalFaults), false);
+});
+
+test("L-P2-11: benchmark-ai --enforce exits non-zero with diagnostic when strength gates fail", () => {
+  assertCliFails(
+    "dist/scripts/benchmark-ai.js",
+    ["--games", "1", "--seed", "1", "--scenario", "scn_spark", "--enforce"],
+    "AI strength gate FAILED under --enforce",
+  );
 });

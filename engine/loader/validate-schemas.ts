@@ -108,34 +108,61 @@ export const UNSAFE_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
   "prototype",
 ]);
 
+export const MAX_CAMPAIGN_JSON_DEPTH = 128;
+
 /**
- * Recursively scans a JSON-like value for unsafe own property keys
- * (`__proto__`, `constructor`, `prototype`) that could cause prototype pollution
- * or prototype-chain lookup collisions.
+ * Iteratively scans a JSON-like value for unsafe own property keys
+ * (`__proto__`, `constructor`, `prototype`) and pathological nesting depth,
+ * avoiding call-stack overflow on deeply nested malformed input.
  */
 export function findUnsafePrototypeKeys(value: unknown, prefix = ""): string[] {
   const errors: string[] = [];
   const seen = new WeakSet<object>();
+  let depthExceeded = false;
 
-  const walk = (node: unknown, currentPath: string): void => {
+  const stack: { readonly node: unknown; readonly currentPath: string; readonly depth: number }[] = [
+    { node: value, currentPath: "", depth: 0 },
+  ];
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    const { node, currentPath, depth } = frame;
+
     if (node === null || typeof node !== "object") {
-      return;
+      continue;
+    }
+    if (depth > MAX_CAMPAIGN_JSON_DEPTH) {
+      if (!depthExceeded) {
+        depthExceeded = true;
+        const loc = currentPath.length > 0 ? currentPath : "/";
+        errors.push(
+          prefix.length > 0
+            ? `${prefix}${loc}: maximum nesting depth (${MAX_CAMPAIGN_JSON_DEPTH}) exceeded.`
+            : `${loc}: maximum nesting depth (${MAX_CAMPAIGN_JSON_DEPTH}) exceeded.`,
+        );
+      }
+      continue;
     }
     if (seen.has(node)) {
-      return;
+      continue;
     }
     seen.add(node);
 
     if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i += 1) {
-        walk(node[i], `${currentPath}/${i}`);
+      for (let i = node.length - 1; i >= 0; i -= 1) {
+        stack.push({
+          node: node[i],
+          currentPath: `${currentPath}/${i}`,
+          depth: depth + 1,
+        });
       }
-      return;
+      continue;
     }
 
     const rec = node as Record<string, unknown>;
     const ownKeys = Object.getOwnPropertyNames(rec);
-    for (const key of ownKeys) {
+    for (let i = ownKeys.length - 1; i >= 0; i -= 1) {
+      const key = ownKeys[i]!;
       const nextPath = currentPath.length > 0 ? `${currentPath}/${key}` : `/${key}`;
       if (UNSAFE_PROTOTYPE_KEYS.has(key)) {
         errors.push(
@@ -144,12 +171,15 @@ export function findUnsafePrototypeKeys(value: unknown, prefix = ""): string[] {
             : `${nextPath}: forbidden prototype key "${key}".`,
         );
       }
-      walk(rec[key], nextPath);
+      stack.push({
+        node: rec[key],
+        currentPath: nextPath,
+        depth: depth + 1,
+      });
     }
-  };
+  }
 
-  walk(value, "");
-  return errors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return Array.from(new Set(errors)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 export function validateAgainstSchema(
@@ -157,14 +187,18 @@ export function validateAgainstSchema(
   data: unknown,
   errorPrefix = "",
 ): readonly string[] {
-  const protoErrors = findUnsafePrototypeKeys(data, errorPrefix);
+  const protoAndDepthErrors = findUnsafePrototypeKeys(data, errorPrefix);
+  if (protoAndDepthErrors.some((e) => e.includes("maximum nesting depth"))) {
+    // Skip recursive Ajv traversal when input exceeds safe depth limit
+    return protoAndDepthErrors;
+  }
   const validator = getRegistry().validators[schemaKey];
   const ok = validator(data);
-  if (ok && protoErrors.length === 0) {
+  if (ok && protoAndDepthErrors.length === 0) {
     return [];
   }
   const schemaErrors = ok ? [] : formatAjvErrors(errorPrefix, validator.errors);
-  return Array.from(new Set([...protoErrors, ...schemaErrors])).sort((a, b) =>
+  return Array.from(new Set([...protoAndDepthErrors, ...schemaErrors])).sort((a, b) =>
     a < b ? -1 : a > b ? 1 : 0,
   );
 }
