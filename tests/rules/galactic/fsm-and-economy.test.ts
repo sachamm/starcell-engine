@@ -1556,4 +1556,182 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(resolved.planets["p_05"]?.loyalty, -1);
     assert.equal(resolved.planets["p_05"]?.popularSurgeEnvironId, "env_p_05");
   });
+
+  it("validates and resolves sequential execution-point choose_one and unit casualties for active PT1 Galactic Events via revealAssignment", () => {
+    const dynamicEvent = {
+      id: "ge_dynamic_choice_and_casualty",
+      name: "Escalation Decree",
+      targetPhase: "pt1_insurgent",
+      visibility: "public" as const,
+      duration: "until_game_turn_end" as const,
+      effects: [
+        {
+          kind: "set_loyalty" as const,
+          level: 1 as const,
+          allowTriggerRebellion: false as const,
+        },
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [
+            {
+              id: "opt_l0",
+              feasibleWhen: { kind: "planet_loyalty_in" as const, levels: [0 as const] },
+              effects: [],
+            },
+            {
+              id: "opt_l1a",
+              feasibleWhen: { kind: "planet_loyalty_in" as const, levels: [1 as const] },
+              effects: [{ kind: "set_loyalty" as const, level: 2 as const, allowTriggerRebellion: false as const }],
+            },
+            {
+              id: "opt_l1b",
+              feasibleWhen: { kind: "planet_loyalty_in" as const, levels: [1 as const] },
+              effects: [{ kind: "set_loyalty" as const, level: -1 as const, allowTriggerRebellion: false as const }],
+            },
+          ],
+        },
+        {
+          kind: "eliminate_enemy_units" as const,
+          maxUnits: 1,
+          targetScope: "planet" as const,
+          chooser: "non_phasing" as const,
+        },
+      ],
+    };
+    const base = createGalacticTestState({
+      turn: 2,
+      stage: "strategic_assignment",
+      setupStage: "complete",
+    });
+    const state = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_05: { ...base.planets["p_05"]!, loyalty: 0 as const, controlState: "hegemony_controlled" as const },
+      },
+      units: {
+        u_heg_a: {
+          id: "u_heg_a",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_heg_b: {
+          id: "u_heg_b",
+          templateId: "heg_militia",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+      galacticEvents: {
+        ...base.galacticEvents,
+        catalog: {
+          ...base.galacticEvents.catalog,
+          ge_dynamic_choice_and_casualty: dynamicEvent,
+        },
+        activeEvents: [
+          {
+            eventId: "ge_dynamic_choice_and_casualty",
+            name: dynamicEvent.name,
+            duration: dynamicEvent.duration,
+            drawnOnTurn: 2,
+            targetPhase: dynamicEvent.targetPhase,
+          },
+        ],
+      },
+    };
+
+    // Stale loyalty-0 choice rejected; missing casualty selection rejected
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.revealAssignment",
+        chosenOptionIdByEventId: { ge_dynamic_choice_and_casualty: "opt_l0" },
+        chosenUnitIdsByEventId: { ge_dynamic_choice_and_casualty: ["u_heg_b"] },
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.revealAssignment",
+        chosenOptionIdByEventId: { ge_dynamic_choice_and_casualty: "opt_l1b" },
+      }).valid,
+      false,
+    );
+
+    // Valid execution-point option + explicit non-phasing casualty selection succeed
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.revealAssignment",
+        chosenOptionIdByEventId: { ge_dynamic_choice_and_casualty: "opt_l1b" },
+        chosenUnitIdsByEventId: { ge_dynamic_choice_and_casualty: ["u_heg_b"] },
+      }).valid,
+      true,
+    );
+    const revealed = applyGalacticAction(state, {
+      kind: "galactic.revealAssignment",
+      chosenOptionIdByEventId: { ge_dynamic_choice_and_casualty: "opt_l1b" },
+      chosenUnitIdsByEventId: { ge_dynamic_choice_and_casualty: ["u_heg_b"] },
+    }).state;
+    assert.equal(revealed.planets["p_05"]?.loyalty, -1);
+    assert.equal(revealed.units["u_heg_a"]?.status, "on_map");
+    assert.equal(revealed.units["u_heg_b"]?.status, "eliminated");
+
+    // Also verify resolveGalacticEventStage accepts chosenUnitIdsByEventId for immediate events
+    // (Stage 1 resolves with activeRole "hegemony", so enemy units are Insurgent.)
+    const immCasualtyEvent = {
+      ...dynamicEvent,
+      id: "ge_imm_casualty",
+      targetPhase: "galactic_event",
+      duration: "immediate" as const,
+      effects: [dynamicEvent.effects[2]!],
+    };
+    const immState = {
+      ...state,
+      stage: "galactic_event" as const,
+      units: {
+        u_ins_a: {
+          id: "u_ins_a",
+          templateId: "ins_militia",
+          role: "insurgent" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_ins_b: {
+          id: "u_ins_b",
+          templateId: "ins_militia",
+          role: "insurgent" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+      galacticEvents: {
+        ...state.galacticEvents,
+        catalog: { ...state.galacticEvents.catalog, ge_imm_casualty: immCasualtyEvent },
+        activeEvents: [],
+        drawPile: ["ge_imm_casualty"],
+      },
+    };
+    assert.throws(() => resolveGalacticEventStage(immState));
+    const immResolved = resolveGalacticEventStage(immState, {
+      chosenUnitIdsByEventId: { ge_imm_casualty: ["u_ins_b"] },
+    }).state;
+    assert.equal(immResolved.units["u_ins_a"]?.status, "on_map");
+    assert.equal(immResolved.units["u_ins_b"]?.status, "eliminated");
+  });
 });

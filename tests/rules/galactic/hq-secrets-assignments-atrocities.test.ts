@@ -2133,4 +2133,391 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       false,
     );
   });
+
+  it("validates choose_one against execution-point state after preceding effects modify loyalty", () => {
+    const base = createGalacticTestState({ stage: "pt1_insurgent", setupStage: "complete" });
+    const loyaltyShiftChoiceSecret = {
+      id: "sec_shift_then_choose",
+      name: "Political Realignment",
+      secretType: "archive_intel" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "set_loyalty" as const,
+          level: 1 as const,
+          allowTriggerRebellion: false as const,
+        },
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [
+            {
+              id: "opt_l0",
+              feasibleWhen: { kind: "planet_loyalty_in" as const, levels: [0 as const] },
+              effects: [{ kind: "record_popular_surge" as const }],
+            },
+            {
+              id: "opt_l1a",
+              feasibleWhen: { kind: "planet_loyalty_in" as const, levels: [1 as const] },
+              effects: [{ kind: "set_loyalty" as const, level: 2 as const, allowTriggerRebellion: false as const }],
+            },
+            {
+              id: "opt_l1b",
+              feasibleWhen: { kind: "planet_loyalty_in" as const, levels: [1 as const] },
+              effects: [{ kind: "set_loyalty" as const, level: -1 as const, allowTriggerRebellion: false as const }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const state = {
+      ...base,
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+      planets: {
+        ...base.planets,
+        p_05: { ...base.planets["p_05"]!, loyalty: 0 as const, controlState: "hegemony_controlled" as const },
+      },
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_shift_then_choose: loyaltyShiftChoiceSecret,
+      },
+      planetarySecrets: {
+        p_05: {
+          planetId: "p_05",
+          secretId: "sec_shift_then_choose",
+          secretType: "archive_intel" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+
+    // Preflight evaluates choose_one after set_loyalty(1), so missing selection is rejected
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.revealSecret",
+        planetId: "p_05",
+      }).valid,
+      false,
+    );
+    // Stale loyalty-0 option is also rejected
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.revealSecret",
+        planetId: "p_05",
+        chosenOptionId: "opt_l0",
+      }).valid,
+      false,
+    );
+    // Deferred execution exposes the execution-point feasible options without mutating state
+    const deferred = executePlanetarySecretEffects(state, loyaltyShiftChoiceSecret, {
+      planetId: "p_05",
+      actorRole: "insurgent",
+      deferPlayerChoices: true,
+    });
+    assert.equal(deferred.pendingChoice?.kind, "choose_one");
+    assert.deepEqual(deferred.pendingChoice?.feasibleOptionIds, ["opt_l1a", "opt_l1b"]);
+    assert.equal(deferred.state.planets["p_05"]?.loyalty, 0);
+
+    // Newly feasible option opt_l1b is accepted and executed
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.revealSecret",
+        planetId: "p_05",
+        chosenOptionId: "opt_l1b",
+      }).valid,
+      true,
+    );
+    const applied = applyGalacticAction(state, {
+      kind: "galactic.revealSecret",
+      planetId: "p_05",
+      chosenOptionId: "opt_l1b",
+    }).state;
+    assert.equal(applied.planets["p_05"]?.loyalty, -1);
+  });
+
+  it("honors designated player selections for eliminate_enemy_units, subvert_enemy_units, wound_operative, and kill_operatives", () => {
+    const base = createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" });
+
+    // 1. eliminate_enemy_units (chooser: non_phasing, maxUnits: 1) with two distinct Hegemony templates
+    const elimSecret = {
+      id: "sec_elim_choice",
+      name: "Targeted Strike",
+      secretType: "trap" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "eliminate_enemy_units" as const,
+          maxUnits: 1,
+          targetScope: "planet" as const,
+          chooser: "non_phasing" as const,
+        },
+      ],
+    };
+    const elimState = {
+      ...base,
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+      planetarySecretCatalog: {
+        ...base.planetarySecretCatalog,
+        sec_elim_choice: elimSecret,
+      },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_elim_choice",
+          secretType: "trap" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+      units: {
+        u_a: {
+          id: "u_a",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_b: {
+          id: "u_b",
+          templateId: "heg_militia",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+
+    assert.equal(
+      validateGalacticAction(elimState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(elimState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        chosenUnitIds: ["u_nonexistent"],
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(elimState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        chosenUnitIds: ["u_a", "u_b"],
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(elimState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        chosenUnitIds: ["u_a", "u_a"],
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      executePlanetarySecretEffects(elimState, elimSecret, {
+        planetId: "p_18",
+        actorRole: "insurgent",
+      }),
+    );
+    const deferredElim = executePlanetarySecretEffects(elimState, elimSecret, {
+      planetId: "p_18",
+      actorRole: "insurgent",
+      deferPlayerChoices: true,
+    });
+    assert.equal(deferredElim.pendingChoice?.kind, "eliminate_enemy_units");
+    assert.equal(deferredElim.pendingChoice?.chooserRole, "hegemony");
+    assert.equal(deferredElim.pendingChoice?.requiredCount, 1);
+    assert.deepEqual(deferredElim.pendingChoice?.feasibleOptionIds, ["u_a", "u_b"]);
+    assert.equal(deferredElim.state.units["u_a"]?.status, "on_map");
+    assert.equal(deferredElim.state.units["u_b"]?.status, "on_map");
+
+    const appliedElim = applyGalacticAction(elimState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      chosenUnitIds: ["u_b"],
+    }).state;
+    assert.equal(appliedElim.units["u_a"]?.status, "on_map");
+    assert.equal(appliedElim.units["u_b"]?.status, "eliminated");
+
+    // 2. subvert_enemy_units with 2 eligible militia requires explicit chosenUnitIds
+    const subvertSecret = {
+      id: "sec_subvert_choice",
+      name: "Defection Cell",
+      secretType: "native_ally" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "subvert_enemy_units" as const,
+          chooser: "non_phasing" as const,
+          removeOptions: [{ unitCategory: "militia" as const, count: 1 }],
+          spawnUnitCategory: "insurgent_mobile" as const,
+          matchEnvironType: true as const,
+          onOverStack: "withhold" as const,
+        },
+      ],
+    };
+    const subvertState = {
+      ...base,
+      units: {
+        u_m1: {
+          id: "u_m1",
+          templateId: "heg_militia",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_m2: {
+          id: "u_m2",
+          templateId: "heg_militia",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+    assert.throws(() =>
+      executePlanetarySecretEffects(subvertState, subvertSecret, {
+        planetId: "p_18",
+        environId: "env_p_18",
+        actorRole: "insurgent",
+      }),
+    );
+    const subverted = executePlanetarySecretEffects(subvertState, subvertSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+      chosenUnitIds: ["u_m2"],
+    }).state;
+    assert.equal(subverted.units["u_m1"]?.status, "on_map");
+    assert.equal(subverted.units["u_m2"]?.status, "eliminated");
+
+    // 3. wound_operative (chooser: phasing, 2 eligible operatives)
+    const woundSecret = {
+      id: "sec_wound_choice",
+      name: "Hazard Conduit",
+      secretType: "hazard" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "wound_operative" as const,
+          target: "mission_group" as const,
+          wounds: 1,
+          chooser: "phasing" as const,
+        },
+      ],
+    };
+    const opState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_1: { ...base.operatives["op_ins_1"]!, planetId: "p_18", environId: "env_p_18", wounds: 0, maxEndurance: 3 },
+        op_ins_2: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_2",
+          planetId: "p_18",
+          environId: "env_p_18",
+          wounds: 0,
+          maxEndurance: 3,
+        },
+      },
+    };
+    assert.throws(() =>
+      executePlanetarySecretEffects(opState, woundSecret, {
+        planetId: "p_18",
+        actorRole: "insurgent",
+        missionGroupOperativeIds: ["op_ins_1", "op_ins_2"],
+      }),
+    );
+    const wounded = executePlanetarySecretEffects(opState, woundSecret, {
+      planetId: "p_18",
+      actorRole: "insurgent",
+      missionGroupOperativeIds: ["op_ins_1", "op_ins_2"],
+      chosenOperativeIds: ["op_ins_2"],
+    }).state;
+    assert.equal(wounded.operatives["op_ins_1"]?.wounds, 0);
+    assert.equal(wounded.operatives["op_ins_2"]?.wounds, 1);
+
+    // 4. kill_operatives (chooser: non_phasing, count: 1, 2 eligible operatives)
+    const killSecret = {
+      id: "sec_kill_choice",
+      name: "Purge Snare",
+      secretType: "trap" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "kill_operatives" as const,
+          scope: "mission_group" as const,
+          count: 1,
+          chooser: "non_phasing" as const,
+        },
+      ],
+    };
+    assert.throws(() =>
+      executePlanetarySecretEffects(opState, killSecret, {
+        planetId: "p_18",
+        actorRole: "insurgent",
+        missionGroupOperativeIds: ["op_ins_1", "op_ins_2"],
+      }),
+    );
+    const killed = executePlanetarySecretEffects(opState, killSecret, {
+      planetId: "p_18",
+      actorRole: "insurgent",
+      missionGroupOperativeIds: ["op_ins_1", "op_ins_2"],
+      chosenOperativeIds: ["op_ins_2"],
+    }).state;
+    assert.equal(killed.operatives["op_ins_1"]?.lane, "mission_stack");
+    assert.equal(killed.operatives["op_ins_2"]?.lane, "eliminated");
+  });
 });

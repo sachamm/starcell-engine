@@ -20,9 +20,11 @@ import { appendPresentationBeat, makePatch } from "./beats.js";
 import { getScheduledTaxSlotForTurn, isProvincialCapitalLost } from "./economy.js";
 import {
   applyActiveGalacticEventsForPhase,
+  buildEventChoiceScope,
   clearPhaseDisabledOperatives,
   enforceGalacticCampRemovalForPlanets,
   executeGalacticEventEffects,
+  type GalacticEventSelectionMaps,
   recomputeGalacticPlanetsControl,
 } from "./events.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/planet-control.js";
@@ -45,9 +47,7 @@ export interface RelocationRecheckHook {
   (state: GalacticState): GalacticStepResult;
 }
 
-export interface GalacticEventChoiceOptions {
-  readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string | readonly string[]>>;
-}
+export type GalacticEventChoiceOptions = GalacticEventSelectionMaps;
 
 function finalizeImmediateVictoryIfTriggered(
   state: GalacticState,
@@ -275,17 +275,7 @@ export function resolveGalacticEventStage(
       let appliedEffectKinds: readonly string[] = [];
       if (def.duration === "immediate") {
         // Execute immediate declarative effects BEFORE marking the event resolved.
-        const choice =
-          options?.chosenOptionIdByEventId !== undefined &&
-          Object.hasOwn(options.chosenOptionIdByEventId, def.id)
-            ? options.chosenOptionIdByEventId[def.id]
-            : undefined;
-        const scope =
-          choice === undefined
-            ? undefined
-            : typeof choice === "string"
-              ? { chosenOptionId: choice }
-              : { chosenOptionIds: choice };
+        const scope = buildEventChoiceScope(def.id, options);
         const exec = executeGalacticEventEffects(nextState, def, scope);
         nextState = exec.state;
         appliedEffectKinds = exec.appliedEffectKinds;
@@ -555,7 +545,9 @@ export function runHegemonyCheckpoint(
   options?: {
     readonly relocationRecheckHook?: RelocationRecheckHook;
     readonly relocationArrivalDetected?: boolean;
-    readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string | readonly string[]>>;
+    readonly chosenOptionIdByEventId?: GalacticEventSelectionMaps["chosenOptionIdByEventId"];
+    readonly chosenUnitIdsByEventId?: GalacticEventSelectionMaps["chosenUnitIdsByEventId"];
+    readonly chosenOperativeIdsByEventId?: GalacticEventSelectionMaps["chosenOperativeIdsByEventId"];
   },
 ): GalacticStepResult {
   const isMidTurn = state.stage === "pt2_hegemony" || state.stage === "mid_turn_checkpoint";
@@ -686,8 +678,20 @@ export function runHegemonyCheckpoint(
   executedSubSteps.push("control_and_cleanup");
   current = clearPhaseDisabledOperatives(current);
   const eventChoiceOptions: GalacticEventChoiceOptions | undefined =
-    options?.chosenOptionIdByEventId !== undefined
-      ? { chosenOptionIdByEventId: options.chosenOptionIdByEventId }
+    options?.chosenOptionIdByEventId !== undefined ||
+    options?.chosenUnitIdsByEventId !== undefined ||
+    options?.chosenOperativeIdsByEventId !== undefined
+      ? {
+          ...(options.chosenOptionIdByEventId !== undefined
+            ? { chosenOptionIdByEventId: options.chosenOptionIdByEventId }
+            : {}),
+          ...(options.chosenUnitIdsByEventId !== undefined
+            ? { chosenUnitIdsByEventId: options.chosenUnitIdsByEventId }
+            : {}),
+          ...(options.chosenOperativeIdsByEventId !== undefined
+            ? { chosenOperativeIdsByEventId: options.chosenOperativeIdsByEventId }
+            : {}),
+        }
       : undefined;
   const checkpointEventRes = applyActiveGalacticEventsForPhase(
     current,

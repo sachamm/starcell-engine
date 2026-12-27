@@ -479,6 +479,12 @@ export interface AdjustPdbPostureAction {
 export interface RevealAssignmentAction {
   readonly kind: "galactic.revealAssignment";
   readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string | readonly string[]>>;
+  readonly chosenUnitIdsByEventId?: Readonly<
+    Record<EntityId, readonly UnitId[] | readonly (readonly UnitId[])[]>
+  >;
+  readonly chosenOperativeIdsByEventId?: Readonly<
+    Record<EntityId, readonly OperativeId[] | readonly (readonly OperativeId[])[]>
+  >;
 }
 
 export interface ReconstructAssignmentsAction {
@@ -503,6 +509,10 @@ export interface RevealSecretAction {
   readonly missionGroupOperativeIds?: readonly OperativeId[];
   readonly chosenOptionId?: string;
   readonly chosenOptionIds?: readonly string[];
+  readonly chosenUnitIds?: readonly UnitId[];
+  readonly chosenUnitIdGroups?: readonly (readonly UnitId[])[];
+  readonly chosenOperativeIds?: readonly OperativeId[];
+  readonly chosenOperativeIdGroups?: readonly (readonly OperativeId[])[];
   readonly viaOrbitalIntel?: boolean;
   readonly discoverySource?: "opposing_search" | "archive";
 }
