@@ -317,6 +317,7 @@ export function App({ clientFactory }: AppProps) {
       });
       if (!result.ok) {
         setStatusMessage(`Submission rejected (${result.code}): ${result.message}`);
+        setLastSubmittedKind("");
       } else {
         setStatusMessage(`Submitted ${action.kind}.`);
         setLastSubmittedKind(action.kind);

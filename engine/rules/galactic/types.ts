@@ -116,6 +116,12 @@ export interface GalacticPlanetState {
   readonly suppressedUntilTurn: number | null;
   readonly popularSurgeEnvironId?: EnvironId | null;
   readonly environIds: readonly EnvironId[];
+  readonly sovereign?: {
+    readonly id: EntityId;
+    readonly activationThreshold: number;
+    readonly alignmentEligibility: readonly Role[];
+    readonly activated?: boolean;
+  };
 }
 
 export interface GalacticMissionPhaseFlags {

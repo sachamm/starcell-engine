@@ -1218,6 +1218,9 @@ export function evaluateGalacticCondition(
       if (condition.scope === "environ" && scope?.environId === undefined) {
         return false;
       }
+      if (condition.scope === "planet" && scopedPlanetId === undefined) {
+        return false;
+      }
       const enemyRole: Role = actorRole === "insurgent" ? "hegemony" : "insurgent";
       return Object.values(state.operatives).some((op) => {
         if (op.role !== enemyRole || op.lane !== "prisoner") {
@@ -1226,7 +1229,7 @@ export function evaluateGalacticCondition(
         if (condition.scope === "environ") {
           return op.environId === scope!.environId;
         }
-        return scopedPlanetId === undefined || op.planetId === scopedPlanetId;
+        return op.planetId === scopedPlanetId;
       });
     }
     case "active_operatives_lte_starting_count": {
@@ -3802,12 +3805,31 @@ function applySingleGalacticEffect(
         return { ok: true, state };
       }
       const planet = targetPlanets[0]!;
-      if (planet.politicalState === "destroyed" || isGalacticPlanetLoyaltyLocked(planet)) {
-        appliedKinds.push("summon_sovereign");
+      const sov = planet.sovereign;
+      if (
+        sov === undefined ||
+        sov.activated === true ||
+        !sov.alignmentEligibility.includes(actorRole) ||
+        planet.politicalState === "destroyed"
+      ) {
         return { ok: true, state };
       }
-      const delta = actorRole === "insurgent" ? -1 : 1;
-      const nextLoyalty = clampLoyalty(planet.loyalty + delta);
+      let regionalControlledOrRebelliousCount = 0;
+      for (const p of Object.values(state.planets)) {
+        if (p.provinceId !== planet.provinceId || p.politicalState === "destroyed") continue;
+        if (
+          p.actualController === actorRole ||
+          (actorRole === "insurgent" && p.controlState === "rebellion")
+        ) {
+          regionalControlledOrRebelliousCount += 1;
+        }
+      }
+      if (regionalControlledOrRebelliousCount < sov.activationThreshold) {
+        return { ok: true, state };
+      }
+      const nextLoyalty = isGalacticPlanetLoyaltyLocked(planet)
+        ? planet.loyalty
+        : clampLoyalty(planet.loyalty + (actorRole === "insurgent" ? -1 : 1));
       const nextState = enforceGalacticCampRemovalForPlanets(
         {
           ...state,
@@ -3816,6 +3838,7 @@ function applySingleGalacticEffect(
             [planet.id]: {
               ...planet,
               loyalty: nextLoyalty,
+              sovereign: { ...sov, activated: true },
             },
           },
         },
@@ -3826,6 +3849,15 @@ function applySingleGalacticEffect(
     }
 
     case "adjust_resource": {
+      if (effect.currency !== "resources") {
+        return {
+          ok: false,
+          unsupportedEffect: {
+            kind: "adjust_resource",
+            reason: `Currency "${effect.currency}" in event "${eventId}" is not supported on the Galactic resource treasury (use "resources").`,
+          },
+        };
+      }
       const enemyRole: Role = actorRole === "insurgent" ? "hegemony" : "insurgent";
       const targetRole: Role =
         effect.target === "actor"

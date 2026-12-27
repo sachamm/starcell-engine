@@ -1,0 +1,877 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import test from "node:test";
+import type { CampaignPack, GalacticEventDef } from "../../engine/core/campaign.js";
+import {
+  DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+  type RulesetConfig,
+} from "../../engine/core/config.js";
+import {
+  ALL_DECISION_KINDS,
+  TIER1_DECISION_KINDS,
+  TIER2_DECISION_KINDS,
+  TIER3_DECISION_KINDS,
+} from "../../engine/core/decisions.js";
+import { createRng } from "../../engine/core/rng.js";
+import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
+import { validateCampaignPack } from "../../engine/loader/validate.js";
+import {
+  compileRuleset,
+  galacticRules,
+  hqRules,
+  provinceRules,
+  RulesCompilationError,
+  variantRules,
+} from "../../engine/rules/index.js";
+import { evaluateCondition } from "../../engine/rules/effects/conditions.js";
+import { executeEffects } from "../../engine/rules/effects/interpreter.js";
+import {
+  advanceGalacticSubPhase,
+  applyActiveGalacticEventsForPhase,
+  evaluateGalacticCondition,
+  executeGalacticEventEffects,
+  normalizeGalacticTargetPhase,
+  resolveGalacticEventStage,
+  type GalacticState,
+} from "../../engine/rules/galactic/index.js";
+import * as rulesQueries from "../../engine/rules/queries/index.js";
+import { runTierSmoke } from "../../scripts/smoke-tiers.js";
+import {
+  createTestCampaign,
+  createTestGameState,
+  createTestRuleContext,
+} from "./effects/test-helpers.js";
+
+// ============================================================================
+// 1. Unified 84 DecisionKinds & 34 Pure Queries
+// ============================================================================
+
+test("Phase 2D: ALL_DECISION_KINDS unifies 39 T1 + 27 T2 + 18 T3 = 84 kinds and exports via rules/index", () => {
+  assert.equal(TIER1_DECISION_KINDS.length, 39);
+  assert.equal(TIER2_DECISION_KINDS.length, 27);
+  assert.equal(TIER3_DECISION_KINDS.length, 18);
+  assert.equal(ALL_DECISION_KINDS.length, 84);
+  assert.equal(new Set(ALL_DECISION_KINDS).size, 84);
+
+  assert.equal(provinceRules.TIER2_DECISION_KINDS.length, 27);
+  assert.equal(galacticRules.GALACTIC_DECISION_KINDS.length, 18);
+  assert.equal(hqRules.HQ_DECISION_KINDS.length, 3);
+  assert.equal(variantRules.ALL_VARIANT_IDS.length, 19);
+});
+
+test("Phase 2D: engine/rules/queries/index.ts exports all 34 pure queries (18 T1 + 11 T2 + 5 T3)", () => {
+  assert.equal(rulesQueries.TIER1_QUERY_NAMES.length, 18);
+  assert.equal(rulesQueries.TIER2_QUERY_NAMES.length, 11);
+  assert.equal(rulesQueries.GALACTIC_QUERY_NAMES.length, 5);
+  assert.equal(rulesQueries.ALL_QUERY_NAMES.length, 34);
+  assert.equal(new Set(rulesQueries.ALL_QUERY_NAMES).size, 34);
+
+  const exported = rulesQueries as unknown as Record<string, unknown>;
+  for (const name of rulesQueries.ALL_QUERY_NAMES) {
+    assert.equal(
+      typeof exported[name],
+      "function",
+      `Expected query "${name}" to be exported as a function from engine/rules/queries/index.ts`,
+    );
+  }
+});
+
+// ============================================================================
+// 2. compileRuleset across all 3 tiers + resolveVariants integration
+// ============================================================================
+
+test("Phase 2D: compileRuleset supports star_system, province, and galactic tiers with variants & hqMode", () => {
+  const t1 = compileRuleset(DEFAULT_STAR_SYSTEM_RULESET_CONFIG);
+  assert.equal(t1.hqMode, "disabled");
+  assert.equal(t1.capabilities.spaceMovement, false);
+  assert.equal(t1.variants.profile, "standard");
+  assert.equal(t1.variants.valid, true);
+
+  const t2Config: RulesetConfig = {
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    tier: "province",
+    hqMode: "relocatable_extension",
+    variantProfile: "optional_balance",
+  };
+  const t2 = compileRuleset(t2Config);
+  assert.equal(t2.hqMode, "relocatable_extension");
+  assert.equal(t2.capabilities.spaceMovement, true);
+  assert.equal(t2.capabilities.spaceCombat, true);
+  assert.equal(t2.capabilities.forcePointEconomy, true);
+  assert.equal(t2.capabilities.secretBaseRelocation, true);
+  assert.equal(t2.capabilities.galacticAtrocity, false);
+  assert.equal(t2.variants.activeIds.includes("VAR-OB-03"), true);
+
+  const t3Config: RulesetConfig = {
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    tier: "galactic",
+    variantProfile: "extended_overhaul",
+  };
+  const t3 = compileRuleset(t3Config);
+  assert.equal(t3.hqMode, "fixed_baseline");
+  assert.equal(t3.capabilities.galacticAtrocity, true);
+  assert.equal(t3.capabilities.provincialEvents, true);
+  assert.equal(t3.variants.activeIds.includes("VAR-EO-14"), true);
+
+  // Conflicting variant configuration (VAR-EO-08 + allowStationaryOrbitalInterception) must throw
+  assert.throws(
+    () =>
+      compileRuleset({
+        ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+        tier: "province",
+        allowStationaryOrbitalInterception: true,
+        variantFlags: {
+          ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
+          unifiedOrbitalBattlesAndPdbParticipation: true,
+        },
+      }),
+    (err: unknown) =>
+      err instanceof RulesCompilationError && err.code === "INVALID_VARIANT_CONFIGURATION",
+  );
+});
+
+// ============================================================================
+// 3. Galactic Event targetPhase Alias Normalization
+// ============================================================================
+
+function createSyntheticGalacticState(events: readonly GalacticEventDef[]): GalacticState {
+  const catalog: Record<string, GalacticEventDef> = {};
+  for (const ev of events) {
+    catalog[ev.id] = ev;
+  }
+  return {
+    turn: 2,
+    turnLimit: 6,
+    turnSlot: 1,
+    playerTurnOrdinal: 5,
+    activeRole: "hegemony",
+    setupStage: "complete",
+    stage: "galactic_event",
+    subPhase: "start",
+    resourceAdminSubStage: "taxation",
+    upkeepCompletedThisTurn: false,
+    purchaseCompletedByRole: { hegemony: false, insurgent: false },
+    pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
+    ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic" },
+    resourceCaps: { hegemony: 99, insurgent: 199 },
+    resources: { hegemony: 10, insurgent: 10 },
+    provinces: {
+      prov_1: {
+        id: "prov_1",
+        name: "Alpha Province",
+        capitalPlanetId: "planet_01",
+        taxScheduleSlot: 1,
+        adjacentProvinceIds: [],
+        capitalLost: false,
+        lastTaxedTurn: null,
+      },
+    },
+    systems: {
+      sys_1: {
+        id: "sys_1",
+        provinceId: "prov_1",
+        hqForbidden: false,
+        planetIds: ["planet_01"],
+      },
+    },
+    planets: {
+      planet_01: {
+        id: "planet_01",
+        systemId: "sys_1",
+        provinceId: "prov_1",
+        loyalty: 1,
+        initialLoyalty: 1,
+        controlState: "hegemony_controlled",
+        actualController: "hegemony",
+        politicalState: "active",
+        pdbLevel: 1,
+        pdbStatus: "up",
+        pdbUpkeepCost: 2,
+        taxValue: 2,
+        isProvincialCapital: true,
+        isFirstProvinceCapital: true,
+        isCentralGovernmentSeat: false,
+        isStarFaringHomeworld: false,
+        secretEligible: true,
+        suppressedUntilTurn: null,
+        environIds: ["env_01"],
+      },
+    },
+    environs: {
+      env_01: {
+        id: "env_01",
+        planetId: "planet_01",
+        environType: "urban",
+        size: 3,
+        isHqEligible: false,
+        devastated: false,
+        suppressed: false,
+      },
+    },
+    unitTemplates: {},
+    unitPool: {},
+    units: {},
+    operatives: {
+      op_ins_active: {
+        id: "op_ins_active",
+        role: "insurgent",
+        planetId: "planet_01",
+        environId: "env_01",
+        lane: "mission_stack",
+        detected: false,
+        disabled: false,
+        guardedByOperativeId: null,
+        wounds: 0,
+        maxEndurance: 3,
+        intelligence: 2,
+        spaceLeadership: 1,
+        navigation: 1,
+        disturbedThisTurn: false,
+        questioningPrisonerId: null,
+        suspendedQuestioningHealingPending: false,
+      },
+      op_heg_active: {
+        id: "op_heg_active",
+        role: "hegemony",
+        planetId: "planet_01",
+        environId: "env_01",
+        lane: "mission_stack",
+        detected: false,
+        disabled: false,
+        guardedByOperativeId: null,
+        wounds: 0,
+        maxEndurance: 3,
+        intelligence: 2,
+        spaceLeadership: 1,
+        navigation: 1,
+        disturbedThisTurn: false,
+        questioningPrisonerId: null,
+        suspendedQuestioningHealingPending: false,
+      },
+      op_ins_prisoner: {
+        id: "op_ins_prisoner",
+        role: "insurgent",
+        planetId: "planet_01",
+        environId: "env_01",
+        lane: "prisoner",
+        detected: false,
+        disabled: false,
+        guardedByOperativeId: null,
+        wounds: 0,
+        maxEndurance: 3,
+        intelligence: 2,
+        spaceLeadership: 1,
+        navigation: 1,
+        disturbedThisTurn: false,
+        questioningPrisonerId: null,
+        suspendedQuestioningHealingPending: false,
+      },
+    },
+    galacticEvents: {
+      catalog,
+      drawPile: events.map((e) => e.id),
+      activeEvents: [],
+      resolvedEventIds: [],
+    },
+    strategicAssignments: {
+      catalog: {},
+      queueOrder: [],
+      nextIndex: 0,
+      activeCardId: null,
+      restrictionsLifted: true,
+      reconstructionCount: 0,
+      insurgentPeekedCardId: null,
+      emergencyMoveUsedThisTurn: false,
+    },
+    planetarySecretCatalog: {},
+    planetarySecrets: {},
+    hq: {
+      mode: "fixed_baseline",
+      locationPlanetId: "planet_01",
+      locationEnvironId: "env_01",
+      inTransitDestinationPlanetId: null,
+      inTransitDestinationEnvironId: null,
+      revealed: false,
+      disclosedOnTurn: null,
+      destroyed: false,
+      intelGainCount: 0,
+      excludedPlanetFacts: [],
+      cooldownRemainingPlayerTurns: 0,
+      resourcePurchasesPermanentlyProhibited: false,
+    },
+    atrocityOpportunity: {
+      active: false,
+      triggerRole: null,
+      planetId: null,
+      environId: null,
+      usedThisOpportunity: false,
+    },
+    atrocityHistory: [],
+    questProgress: { completedQuestIds: [], flags: {} },
+    intelMissionVpByRole: { hegemony: 0, insurgent: 0 },
+    pendingArchiveTrapPlanetId: null,
+    pendingIntelRewardRole: null,
+    pendingResourceTheft: null,
+    pendingQuestioningResolution: null,
+    pendingOrbitalStrike: null,
+    pendingSpecialQuest: null,
+    populationHomeworldPlanetIds: [],
+    rng: createRng(42),
+    outcome: null,
+    checkpointLog: [],
+    presentationBeats: [],
+    nextBeatSeq: 1,
+    nextUnitSeq: 1,
+  };
+}
+
+test("Phase 2D: Galactic Event targetPhase aliases normalize and fire reliably for non-immediate events", () => {
+  assert.equal(normalizeGalacticTargetPhase("resource_admin"), "resource_administration");
+  assert.equal(normalizeGalacticTargetPhase("resource_administration"), "resource_administration");
+  assert.equal(normalizeGalacticTargetPhase("galactic_events"), "galactic_event");
+  assert.equal(normalizeGalacticTargetPhase("galactic_event"), "galactic_event");
+  assert.equal(normalizeGalacticTargetPhase("interplanetary_move"), "movement");
+  assert.equal(normalizeGalacticTargetPhase("movement_start"), "movement");
+  assert.equal(normalizeGalacticTargetPhase("movement"), "movement");
+  assert.equal(normalizeGalacticTargetPhase("missions"), "missions");
+  assert.equal(normalizeGalacticTargetPhase("opposing_search"), "opposing_search");
+  assert.equal(normalizeGalacticTargetPhase("strategic_assignment"), "strategic_assignment");
+
+  // Non-immediate event authored with alias "resource_admin" must fire on entering resource_administration
+  const resourceAdminAliasEvent: GalacticEventDef = {
+    id: "gev_syn_res_alias",
+    name: "Synthetic Supply Windfall",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "resource_admin",
+    effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 5 }],
+  };
+  const s0 = createSyntheticGalacticState([resourceAdminAliasEvent]);
+  const s1 = resolveGalacticEventStage(s0);
+  assert.equal(s1.state.stage, "resource_administration");
+  assert.equal(s1.state.resources.hegemony, 15);
+
+  // Non-immediate event authored with alias "interplanetary_move" must fire on advancing subPhase to "movement"
+  const moveAliasEvent: GalacticEventDef = {
+    id: "gev_syn_move_alias",
+    name: "Synthetic Transit Tax",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "interplanetary_move",
+    effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 3 }],
+  };
+  const m0: GalacticState = {
+    ...createSyntheticGalacticState([moveAliasEvent]),
+    stage: "pt1_insurgent",
+    activeRole: "insurgent",
+    galacticEvents: {
+      catalog: { [moveAliasEvent.id]: moveAliasEvent },
+      drawPile: [],
+      activeEvents: [
+        {
+          eventId: moveAliasEvent.id,
+          name: moveAliasEvent.name,
+          duration: "until_game_turn_end",
+          drawnOnTurn: 2,
+          targetPhase: "interplanetary_move",
+        },
+      ],
+      resolvedEventIds: [],
+    },
+  };
+  const m1 = advanceGalacticSubPhase(m0, "movement");
+  assert.equal(m1.state.resources.insurgent, 13);
+
+  // Event authored with "galactic_events" alias fires on "galactic_event"
+  const galAliasEvent: GalacticEventDef = {
+    id: "gev_syn_gal_alias",
+    name: "Synthetic Galactic Levy",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "galactic_events",
+    effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 }],
+  };
+  const g0: GalacticState = {
+    ...createSyntheticGalacticState([galAliasEvent]),
+    galacticEvents: {
+      catalog: { [galAliasEvent.id]: galAliasEvent },
+      drawPile: [],
+      activeEvents: [
+        {
+          eventId: galAliasEvent.id,
+          name: galAliasEvent.name,
+          duration: "until_game_turn_end",
+          drawnOnTurn: 2,
+          targetPhase: "galactic_events",
+        },
+      ],
+      resolvedEventIds: [],
+    },
+  };
+  const g1 = applyActiveGalacticEventsForPhase(g0, "galactic_event");
+  assert.equal(g1.state.resources.hegemony, 12);
+});
+
+// ============================================================================
+// 4. Three New Declarative Mission DSL Primitives (Schema + Execution)
+// ============================================================================
+
+test("Phase 2D: schema validation (positive & negative) for enemy_prisoner_present, summon_sovereign, adjust_resource", () => {
+  const loaded = loadCampaignPackFromDir(path.resolve(process.cwd(), "examples", "minimal-sandbox"));
+  assert.equal(loaded.ok, true, loaded.ok ? "" : loaded.errors.join("\n"));
+  const base = loaded.value;
+  const mission0 = base.missions[0]!;
+
+  // Positive case: all 3 new primitives in a valid Schema 0.2.0 campaign
+  const validPackInput = {
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: base.galaxy,
+    factions: base.factions,
+    characters: { characters: base.characters },
+    units: { units: base.units },
+    missions: {
+      missions: [
+        ...base.missions.slice(1),
+        {
+          ...mission0,
+          assignPrerequisites: [{ kind: "enemy_prisoner_present", scope: "environ" }],
+          outcomesByLetterCount: {
+            ...mission0.outcomesByLetterCount,
+            "1": [
+              { kind: "summon_sovereign" },
+              {
+                kind: "adjust_resource",
+                target: "opponent",
+                currency: "resources",
+                delta: -4,
+              },
+            ],
+          },
+        },
+      ],
+    },
+    events: { actionCards: base.events },
+    possessions: base.possessions,
+    scenarios: { scenarios: base.scenarios },
+  };
+  const okRes = validateCampaignPack(validPackInput);
+  assert.equal(okRes.ok, true, okRes.ok ? "" : okRes.errors.join("\n"));
+
+  // Negative case 1: invalid scope on enemy_prisoner_present
+  const badCond = {
+    ...validPackInput,
+    missions: {
+      missions: [
+        ...base.missions.slice(1),
+        {
+          ...mission0,
+          assignPrerequisites: [{ kind: "enemy_prisoner_present", scope: "galaxy" }],
+        },
+      ],
+    },
+  };
+  assert.equal(validateCampaignPack(badCond).ok, false);
+
+  // Negative case 2: extra property on summon_sovereign
+  const badSov = {
+    ...validPackInput,
+    missions: {
+      missions: [
+        ...base.missions.slice(1),
+        {
+          ...mission0,
+          outcomesByLetterCount: {
+            ...mission0.outcomesByLetterCount,
+            "1": [{ kind: "summon_sovereign", extra: true }],
+          },
+        },
+      ],
+    },
+  };
+  assert.equal(validateCampaignPack(badSov).ok, false);
+
+  // Negative case 3: invalid currency / non-integer delta on adjust_resource
+  const badRes = {
+    ...validPackInput,
+    missions: {
+      missions: [
+        ...base.missions.slice(1),
+        {
+          ...mission0,
+          outcomesByLetterCount: {
+            ...mission0.outcomesByLetterCount,
+            "1": [{ kind: "adjust_resource", target: "actor", currency: "credits", delta: 1.5 }],
+          },
+        },
+      ],
+    },
+  };
+  assert.equal(validateCampaignPack(badRes).ok, false);
+});
+
+test("Phase 2D: execution tests for enemy_prisoner_present, summon_sovereign, adjust_resource (effects + galactic)", () => {
+  const ruleContext = createTestRuleContext();
+  const baseState = createTestGameState();
+  const board = baseState.board!;
+
+  // Mark an insurgent operative as a prisoner in env_01
+  const stateWithPrisoner = {
+    ...baseState,
+    board: {
+      ...board,
+      operatives: {
+        ...board.operatives,
+        op_ins_1: {
+          ...board.operatives["op_ins_1"]!,
+          lane: "prisoner" as const,
+          environId: "env_01",
+        },
+      },
+    },
+  };
+
+  // enemy_prisoner_present: true for hegemony, false for insurgent
+  assert.equal(
+    evaluateCondition(
+      { kind: "enemy_prisoner_present", scope: "environ" },
+      stateWithPrisoner,
+      { ruleContext, actorRole: "hegemony", environId: "env_01", planetId: "planet_01" },
+    ),
+    true,
+  );
+  assert.equal(
+    evaluateCondition(
+      { kind: "enemy_prisoner_present", scope: "planet" },
+      stateWithPrisoner,
+      { ruleContext, actorRole: "insurgent", environId: "env_01", planetId: "planet_01" },
+    ),
+    false,
+  );
+
+  // Galactic condition parity (including missing planetId returning false)
+  const galState = createSyntheticGalacticState([]);
+  assert.equal(
+    evaluateGalacticCondition(
+      galState,
+      { kind: "enemy_prisoner_present", scope: "environ" },
+      { actorRole: "hegemony", environId: "env_01", planetId: "planet_01" },
+    ),
+    true,
+  );
+  assert.equal(
+    evaluateGalacticCondition(
+      galState,
+      { kind: "enemy_prisoner_present", scope: "planet" },
+      { actorRole: "hegemony" },
+    ),
+    false,
+  );
+  assert.equal(
+    evaluateGalacticCondition(
+      galState,
+      { kind: "enemy_prisoner_present", scope: "planet" },
+      { actorRole: "insurgent", environId: "env_01", planetId: "planet_01" },
+    ),
+    false,
+  );
+
+  // summon_sovereign: respects threshold & alignment, shifts loyalty, NEVER triggers rebellion
+  const baseCampaign = ruleContext.campaign;
+  const sovCampaign: CampaignPack = {
+    ...baseCampaign,
+    galaxy: {
+      ...baseCampaign.galaxy,
+      systems: baseCampaign.galaxy.systems.map((s) => ({
+        ...s,
+        planets: s.planets.map((p) =>
+          p.id === "planet_01" ? { ...p, sovereignId: "sov_alpha" } : p,
+        ),
+      })),
+    },
+    sovereigns: [
+      {
+        id: "sov_alpha",
+        name: "Regional Sovereign Alpha",
+        provinceId: "prov_alpha",
+        homePlanetId: "planet_01",
+        sovereignConfig: {
+          activationThreshold: 1,
+          alignmentEligibility: ["hegemony"],
+          immobile: true,
+        },
+      },
+    ],
+  };
+  const sovCtx = { ...ruleContext, campaign: sovCampaign };
+
+  // Wrong alignment (insurgent) -> does not activate
+  const wrongAlign = executeEffects([{ kind: "summon_sovereign" }], baseState, {
+    ruleContext: sovCtx,
+    actorRole: "insurgent",
+    planetId: "planet_01",
+    environId: "env_01",
+  });
+  assert.equal(
+    wrongAlign.sideEffects.some((s) => s.kind === "summon_sovereign" && s.activated === false),
+    true,
+  );
+
+  // Eligible hegemony -> activates, shifts loyalty by +1, never triggers rebellion
+  const stateNeutral = {
+    ...baseState,
+    board: {
+      ...board,
+      planets: {
+        ...board.planets,
+        planet_01: { ...board.planets["planet_01"]!, loyalty: 0 as const },
+      },
+    },
+  };
+  const rightAlign = executeEffects([{ kind: "summon_sovereign" }], stateNeutral, {
+    ruleContext: sovCtx,
+    actorRole: "hegemony",
+    planetId: "planet_01",
+    environId: "env_01",
+  });
+  assert.equal(rightAlign.state.board!.planets["planet_01"]!.loyalty, 1);
+  assert.equal(rightAlign.state.board!.planets["planet_01"]!.controlState, "hegemony_controlled");
+  assert.equal(
+    rightAlign.sideEffects.some(
+      (s) => s.kind === "summon_sovereign" && s.activated === true && s.triggersRebellion === false,
+    ),
+    true,
+  );
+
+  // adjust_resource: cumulative grants/deductions, clamps to [0, cap] (99/199), private visibility under relocatable_extension
+  const adjHeg1 = executeEffects(
+    [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 50 }],
+    baseState,
+    { ruleContext, actorRole: "hegemony", planetId: "planet_01" },
+  );
+  assert.equal(adjHeg1.state.board!.resourcesByRole?.hegemony, 50);
+  const adjHeg2 = executeEffects(
+    [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: -10 }],
+    adjHeg1.state,
+    { ruleContext, actorRole: "hegemony", planetId: "planet_01" },
+  );
+  assert.equal(adjHeg2.state.board!.resourcesByRole?.hegemony, 40);
+  const adjHegCap = executeEffects(
+    [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 500 }],
+    adjHeg2.state,
+    { ruleContext, actorRole: "hegemony", planetId: "planet_01" },
+  );
+  const hegSide = adjHegCap.sideEffects.find((s) => s.kind === "adjust_resource");
+  assert.ok(hegSide !== undefined && hegSide.kind === "adjust_resource");
+  assert.equal(hegSide.cap, 99);
+  assert.equal(hegSide.before, 40);
+  assert.equal(hegSide.after, 99);
+
+  // Under relocatable_extension, Insurgent resource adjustments are private ("insurgent" visibility)
+  const relocRuleCtx = {
+    ...ruleContext,
+    ruleset: {
+      ...ruleContext.ruleset,
+      hqMode: "relocatable_extension" as const,
+      config: { ...ruleContext.ruleset.config, hqMode: "relocatable_extension" as const },
+    },
+  };
+  const adjIns = executeEffects(
+    [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 500 }],
+    baseState,
+    { ruleContext: relocRuleCtx, actorRole: "insurgent", planetId: "planet_01" },
+  );
+  const insSide = adjIns.sideEffects.find((s) => s.kind === "adjust_resource");
+  assert.ok(insSide !== undefined && insSide.kind === "adjust_resource");
+  assert.equal(insSide.cap, 199);
+  assert.equal(insSide.after, 199);
+  assert.equal(adjIns.events[0]?.visibility, "insurgent");
+
+  // Galactic adjust_resource: clamps [0, 99] and [0, 199], rejects force_points on Galactic treasury,
+  // and summon_sovereign enforces existence + alignment + threshold
+  const galWithoutSov = executeGalacticEventEffects(
+    galState,
+    {
+      id: "gev_syn_nosov",
+      name: "Synthetic Missing Sovereign",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "any",
+      effects: [{ kind: "summon_sovereign" }],
+    },
+    { actorRole: "hegemony", planetId: "planet_01", environId: "env_01" },
+  );
+  assert.equal(galWithoutSov.state.planets["planet_01"]!.loyalty, 1);
+
+  assert.throws(() =>
+    executeGalacticEventEffects(
+      galState,
+      {
+        id: "gev_syn_bad_currency",
+        name: "Synthetic Force Points On Galactic",
+        duration: "immediate",
+        visibility: "public",
+        targetPhase: "any",
+        effects: [{ kind: "adjust_resource", target: "hegemony", currency: "force_points", delta: 5 }],
+      },
+      { actorRole: "hegemony", planetId: "planet_01", environId: "env_01" },
+    ),
+  );
+
+  const galWithSov: GalacticState = {
+    ...galState,
+    planets: {
+      ...galState.planets,
+      planet_01: {
+        ...galState.planets["planet_01"]!,
+        loyalty: 0,
+        sovereign: {
+          id: "sov_gal_1",
+          activationThreshold: 1,
+          alignmentEligibility: ["hegemony"],
+        },
+      },
+    },
+  };
+  const galResClamp = executeGalacticEventEffects(
+    galWithSov,
+    {
+      id: "gev_syn_clamp",
+      name: "Synthetic Clamp Test",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "any",
+      effects: [
+        { kind: "adjust_resource", target: "hegemony", currency: "resources", delta: -999 },
+        { kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 999 },
+        { kind: "summon_sovereign" },
+      ],
+    },
+    { actorRole: "hegemony", planetId: "planet_01", environId: "env_01" },
+  );
+  assert.equal(galResClamp.state.resources.hegemony, 0);
+  assert.equal(galResClamp.state.resources.insurgent, 199);
+  assert.equal(galResClamp.state.planets["planet_01"]!.loyalty, 1);
+  assert.equal(galResClamp.state.planets["planet_01"]!.sovereign?.activated, true);
+});
+
+// ============================================================================
+// 5. Synthetic Tier 2 (Province) & Tier 3 (Galactic) Smoke Runs
+// ============================================================================
+
+test("Phase 2D: generic Tier 2 & Tier 3 smoke runner executes synthetic multi-seed deterministic runs", async () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const syntheticCampaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({
+        ...s,
+        provinceId: "prov_alpha",
+        planets: s.planets.map((p) => ({
+          ...p,
+          taxValue: 2,
+          isProvincialCapital: true,
+          secretEligible: true,
+          environs: p.environs.map((e, idx) => ({
+            ...e,
+            hidingCapacity: e.size,
+            isHqEligible: idx === 0,
+          })),
+        })),
+      })),
+    },
+    units: base.units.map((u) => ({
+      ...u,
+      availableTiers: ["star_system", "province", "galactic"],
+    })),
+    galacticEvents: [
+      {
+        id: "gev_syn_01",
+        name: "Synthetic Event One",
+        duration: "immediate",
+        visibility: "public",
+        targetPhase: "any",
+        effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 1 }],
+      },
+      {
+        id: "gev_syn_02",
+        name: "Synthetic Event Two",
+        duration: "until_game_turn_end",
+        visibility: "public",
+        targetPhase: "resource_admin",
+        effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 1 }],
+      },
+    ],
+    strategicAssignments: [
+      {
+        id: "sa_syn_01",
+        name: "Synthetic Patrol Assignment",
+        provinceIds: ["prov_alpha"],
+      },
+    ],
+    planetarySecrets: [
+      {
+        id: "sec_syn_01",
+        name: "Synthetic Cache",
+        secretType: "cache",
+        revealTiming: "insurgent_opposing_search_start",
+        privateToDiscoverer: false,
+        removableByArchive: false,
+        oneShot: true,
+        rebellionResourceExempt: false,
+        effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 2 }],
+      },
+    ],
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_syn_province",
+        turnLimit: 4,
+        activeProvinceIds: ["prov_alpha"],
+        ruleset: {
+          ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+          tier: "province",
+          hqMode: "relocatable_extension",
+        },
+      },
+      {
+        ...baseScn,
+        id: "scn_syn_galactic",
+        turnLimit: 4,
+        activeProvinceIds: ["prov_alpha"],
+        ruleset: {
+          ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+          tier: "galactic",
+          hqMode: "fixed_baseline",
+        },
+      },
+    ],
+  };
+
+  const provReport = await runTierSmoke(syntheticCampaign, "scn_syn_province", { seeds: 10 });
+  assert.equal(provReport.faults, 0, provReport.errors.join("\n"));
+  assert.equal(provReport.infiniteLoops, 0);
+  assert.equal(provReport.invariantViolations, 0);
+  assert.equal(provReport.replayMismatches, 0);
+  assert.equal(provReport.replayParityPercent, 100);
+  assert.equal(provReport.seedsRun, 10);
+
+  const galReport = await runTierSmoke(syntheticCampaign, "scn_syn_galactic", { seeds: 10 });
+  assert.equal(galReport.faults, 0, galReport.errors.join("\n"));
+  assert.equal(galReport.infiniteLoops, 0);
+  assert.equal(galReport.invariantViolations, 0);
+  assert.equal(galReport.replayMismatches, 0);
+  assert.equal(galReport.replayParityPercent, 100);
+  assert.equal(galReport.seedsRun, 10);
+});

@@ -1,0 +1,1526 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { RandomLegalAgent } from "../engine/ai/index.js";
+import type { CampaignPack, Effect, PlanetDef, ScenarioDef } from "../engine/core/campaign.js";
+import { compareOrdinal } from "../engine/core/canonical.js";
+import type { SeatClient } from "../engine/core/client.js";
+import type { HqMode, RulesTier } from "../engine/core/config.js";
+import { LocalGameHost } from "../engine/core/host.js";
+import type { EntityId, EnvironId, PlanetId, Role, SystemId, UnitTemplateId } from "../engine/core/ids.js";
+import { checkStateInvariants } from "../engine/core/invariants.js";
+import { createRng, nextInt, rollDie, type SeededRngState } from "../engine/core/rng.js";
+import { loadCampaignPackFromDir } from "../engine/loader/node.js";
+import { compileRuleset, computeCanonicalFingerprint } from "../engine/rules/compile.js";
+import {
+  advanceGalacticSubPhase,
+  applyGalacticAction,
+  buildGalacticPrompt,
+  finishInsurgentPlayerTurn,
+  finishResourceAdministrationStage,
+  getScheduledTaxSlotForTurn,
+  isPlanetHqEligible,
+  isProvincialCapitalLost,
+  resolveGalacticEventStage,
+  runHegemonyCheckpoint,
+  selectFixedBaselineHq,
+  skipUnavailableTaxation,
+  validateGalacticAction,
+  type GalacticAction,
+  type GalacticEnvironState,
+  type GalacticEventChoiceOptions,
+  type GalacticOperativeState,
+  type GalacticPlanetState,
+  type GalacticPossessionState,
+  type GalacticProvinceState,
+  type GalacticState,
+  type GalacticSystemState,
+  type GalacticUnitTemplate,
+} from "../engine/rules/galactic/index.js";
+import {
+  buildLegalHqRelocations,
+  buildLegalHqSetupSelections,
+  buildLegalHqSweeps,
+  createInitialHqState,
+  decrementHqCooldown,
+  handleHqInitiateRelocation,
+  handleHqSetupSelect,
+  handleHqSweep,
+  resolveEndOfHegemonyTurnCheckpoint,
+  type HqSiteCandidate,
+  type HqState,
+} from "../engine/rules/hq/index.js";
+import {
+  advanceProvinceClock,
+  createInitialProvinceClock,
+  validateTier2DecisionRole,
+  type ProvinceClock,
+} from "../engine/rules/province/index.js";
+import {
+  previewHqRelocation,
+  previewHqSweep,
+  previewHyperjump,
+  type TaxRateChoice,
+} from "../engine/rules/queries/index.js";
+import { createStarSystemGameState } from "../engine/rules/setup.js";
+import { buildPublicCatalog, createStarSystemKernel } from "../engine/rules/star-system.js";
+
+export interface TierSmokeReport {
+  readonly campaignId: string;
+  readonly scenarioId: string;
+  readonly tier: RulesTier;
+  readonly hqMode: HqMode;
+  readonly seedsRun: number;
+  readonly faults: number;
+  readonly infiniteLoops: number;
+  readonly invariantViolations: number;
+  readonly replayMismatches: number;
+  readonly replayParityPercent: number;
+  readonly minTurns: number;
+  readonly maxTurns: number;
+  readonly avgTurns: number;
+  readonly outcomesByWinner: Readonly<Record<string, number>>;
+  readonly sampleHashes: readonly { readonly seed: number; readonly hash: string; readonly turns: number }[];
+  readonly errors: readonly string[];
+}
+
+function deterministicShuffle<T>(
+  items: readonly T[],
+  rng: SeededRngState,
+): { readonly items: readonly T[]; readonly rng: SeededRngState } {
+  const arr = [...items];
+  let curRng = rng;
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const draw = nextInt(curRng, 0, i, "deck");
+    curRng = draw.next;
+    const j = draw.value;
+    const tmp = arr[i]!;
+    arr[i] = arr[j]!;
+    arr[j] = tmp;
+  }
+  return { items: arr, rng: curRng };
+}
+
+function resolveScenarioSystems(campaign: CampaignPack, scenario: ScenarioDef) {
+  const activeSysIds = new Set(scenario.activeSystemIds);
+  const activeProvIds = new Set(scenario.activeProvinceIds ?? []);
+  return campaign.galaxy.systems.filter(
+    (sys) =>
+      activeSysIds.has(sys.id) ||
+      (activeProvIds.size > 0 && sys.provinceId !== undefined && activeProvIds.has(sys.provinceId)),
+  );
+}
+
+// ============================================================================
+// Tier 1 Star System Smoke Runner
+// ============================================================================
+
+async function runStarSystemSingleSeed(
+  campaign: CampaignPack,
+  scenario: ScenarioDef,
+  seed: number,
+): Promise<{
+  readonly turns: number;
+  readonly steps: number;
+  readonly winner: Role | "none";
+  readonly reason: string;
+  readonly hash: string;
+  readonly infiniteLoop: boolean;
+  readonly invariantViolations: readonly string[];
+}> {
+  const initialState = createStarSystemGameState({
+    campaign,
+    scenarioId: scenario.id,
+    seed,
+    rulesetConfig: scenario.ruleset,
+  });
+  const kernel = createStarSystemKernel(campaign, scenario.ruleset);
+  const catalog = buildPublicCatalog(campaign, scenario.id, scenario.ruleset);
+  const host = new LocalGameHost(initialState, {
+    kernel,
+    catalog,
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  const boot = host.bootstrap();
+  if (!boot.ok) {
+    throw new Error(`Star system bootstrap failed (${boot.code}): ${boot.message}`);
+  }
+  const insAgent = new RandomLegalAgent({ role: "insurgent", policy: "uniform", seed: `${seed}:ins` });
+  const hegAgent = new RandomLegalAgent({ role: "hegemony", policy: "uniform", seed: `${seed}:heg` });
+  const clients: Record<Role, SeatClient<Role>> = {
+    insurgent: host.createSeatClient("insurgent") as SeatClient<Role>,
+    hegemony: host.createSeatClient("hegemony") as SeatClient<Role>,
+  };
+
+  const maxSteps = 2000;
+  let steps = 0;
+  let infiniteLoop = false;
+  const invariantViolations: string[] = [];
+  const actionTrace: string[] = [];
+
+  while (steps < maxSteps) {
+    const state = host.getStateSnapshot();
+    if (state.phase === "game_over" || (state.board?.outcome !== null && state.board?.outcome !== undefined)) {
+      break;
+    }
+    const inv = checkStateInvariants(state);
+    if (!inv.ok) {
+      for (const v of inv.violations) {
+        invariantViolations.push(`${v.code}: ${v.message}`);
+      }
+      break;
+    }
+    const win = state.activeDecisionWindow;
+    if (win === null || win === undefined) {
+      infiniteLoop = true;
+      break;
+    }
+    const roles: Role[] = win.mode === "single" ? [win.prompt.role] : win.prompts.map((p) => p.role);
+    for (const role of roles) {
+      const rv = await clients[role].getView();
+      const visiblePrompt = rv.observed.visiblePrompts?.[0];
+      if (visiblePrompt === undefined) continue;
+      const legal = kernel.intents.legalFor(rv.observed, visiblePrompt, rv.catalog);
+      const agent = role === "insurgent" ? insAgent : hegAgent;
+      const action = agent.selectDecision({
+        observed: rv.observed,
+        prompt: visiblePrompt,
+        legal,
+        catalog: rv.catalog,
+      });
+      const res = await clients[role].submit({
+        expectedView: rv.view,
+        promptId: visiblePrompt.promptId,
+        action,
+      });
+      if (!res.ok) {
+        throw new Error(`Star system submit failed (${res.code}): ${res.message}`);
+      }
+      actionTrace.push(`${role}:${action.kind}`);
+      steps += 1;
+    }
+  }
+  if (steps >= maxSteps) {
+    infiniteLoop = true;
+  }
+
+  const finalState = host.getStateSnapshot();
+  const winner = finalState.board?.outcome?.winner ?? "none";
+  const reason = finalState.board?.outcome?.reason ?? "turn_limit";
+  const hash = computeCanonicalFingerprint({
+    turn: finalState.turn,
+    phase: finalState.phase,
+    winner,
+    steps,
+    actionTrace,
+  });
+
+  return {
+    turns: finalState.turn,
+    steps,
+    winner,
+    reason,
+    hash,
+    infiniteLoop,
+    invariantViolations,
+  };
+}
+
+// ============================================================================
+// Tier 2 Province Smoke Runner
+// ============================================================================
+
+function runProvinceSingleSeed(
+  campaign: CampaignPack,
+  scenario: ScenarioDef,
+  seed: number,
+): {
+  readonly turns: number;
+  readonly steps: number;
+  readonly winner: Role | "none";
+  readonly reason: string;
+  readonly hash: string;
+  readonly infiniteLoop: boolean;
+  readonly invariantViolations: readonly string[];
+} {
+  const compiled = compileRuleset(scenario.ruleset);
+  const hqMode = compiled.hqMode;
+  const allowStationary = scenario.ruleset.allowStationaryOrbitalInterception === true;
+  const activeSystems = resolveScenarioSystems(campaign, scenario);
+  const homeworldPlanetIds = new Set<PlanetId>();
+  for (const pids of Object.values(campaign.galaxy.populationHomeworlds ?? {})) {
+    for (const pid of pids) {
+      homeworldPlanetIds.add(pid);
+    }
+  }
+
+  const sites: HqSiteCandidate[] = [];
+  for (const sys of activeSystems) {
+    for (const planet of sys.planets) {
+      for (const env of planet.environs) {
+        sites.push(
+          Object.freeze({
+            environId: env.id,
+            planetId: planet.id,
+            systemId: sys.id,
+            hqForbiddenSystem: sys.hqForbidden === true,
+            isPopulationHomeworld: homeworldPlanetIds.has(planet.id),
+            hasActiveSecret: false,
+            isHqEligible: env.isHqEligible ?? env.environType !== "urban",
+            occupiedByHegemonyMilitary: false,
+            previouslySwept: false,
+            hidingCapacity: env.hidingCapacity ?? env.size,
+            searchModifier: env.searchModifier ?? 0,
+          }),
+        );
+      }
+    }
+  }
+
+  // Fallback synthetic site if campaign data marks none explicitly eligible
+  const effectiveSites: HqSiteCandidate[] =
+    sites.some((s) => s.isHqEligible && !s.hqForbiddenSystem)
+      ? sites
+      : sites.map((s, idx) =>
+          idx < 2 ? Object.freeze({ ...s, isHqEligible: true, hqForbiddenSystem: false }) : s,
+        );
+
+  let rng = createRng(seed);
+  let clock: ProvinceClock = createInitialProvinceClock();
+  let hqState: HqState = createInitialHqState({
+    tier: "province",
+    mode: hqMode,
+    startingPrivateBalance: scenario.startingForcePoints?.insurgent ?? 4,
+    config: {
+      ...(scenario.ruleset.hqConcealmentModifier !== undefined
+        ? { hqConcealmentModifier: scenario.ruleset.hqConcealmentModifier }
+        : {}),
+      ...(scenario.ruleset.hqRelocationCooldownPlayerTurns !== undefined
+        ? { hqRelocationCooldownPlayerTurns: scenario.ruleset.hqRelocationCooldownPlayerTurns }
+        : {}),
+      ...(scenario.ruleset.hqRelocationInterruptionCooldownPlayerTurns !== undefined
+        ? {
+            hqRelocationInterruptionCooldownPlayerTurns:
+              scenario.ruleset.hqRelocationInterruptionCooldownPlayerTurns,
+          }
+        : {}),
+    },
+  });
+
+  // Exercise pure Tier 2 queries deterministically
+  if (activeSystems.length >= 2) {
+    previewHyperjump({
+      systems: activeSystems,
+      fromSystemId: activeSystems[0]!.id,
+      toSystemId: activeSystems[1]!.id,
+      stackNavigationRatings: [3],
+    });
+  }
+
+  const transportId = campaign.possessions.transports[0]?.id ?? "smoke_tr_01";
+  const pilotId =
+    campaign.characters.find((c) => c.role === "insurgent")?.id ??
+    campaign.characters[0]?.id ??
+    "smoke_pilot_01";
+
+  const turnLimit = Math.max(1, scenario.turnLimit);
+  const maxSteps = Math.max(500, turnLimit * 60);
+  let steps = 0;
+  let lastPlayerTurnOrdinal = -1;
+  let infiniteLoop = false;
+  const invariantViolations: string[] = [];
+  const actionLog: string[] = [];
+
+  while (steps < maxSteps && clock.phase !== "game_over") {
+    steps += 1;
+    if (clock.playerTurnOrdinal < lastPlayerTurnOrdinal) {
+      invariantViolations.push(
+        `Non-monotonic playerTurnOrdinal: ${clock.playerTurnOrdinal} < ${lastPlayerTurnOrdinal}`,
+      );
+      break;
+    }
+    lastPlayerTurnOrdinal = clock.playerTurnOrdinal;
+
+    if (hqState.cooldownRemainingPlayerTurns < 0) {
+      invariantViolations.push(`Negative HQ cooldown: ${hqState.cooldownRemainingPlayerTurns}`);
+      break;
+    }
+    if (hqState.insurgentPrivateBalance < 0) {
+      invariantViolations.push(`Negative HQ private balance: ${hqState.insurgentPrivateBalance}`);
+      break;
+    }
+
+    if (clock.phase === "setup_hq_select" && hqMode !== "disabled") {
+      const roleCheck = validateTier2DecisionRole("hq.setupSelect", "insurgent");
+      if (!roleCheck.ok) {
+        invariantViolations.push(roleCheck.message);
+        break;
+      }
+      const legalSetups = buildLegalHqSetupSelections(hqState, { sites: effectiveSites });
+      if (legalSetups.length > 0) {
+        const pick = nextInt(rng, 0, legalSetups.length - 1, "setup");
+        rng = pick.next;
+        const chosen = legalSetups[pick.value]!;
+        const res = handleHqSetupSelect(hqState, chosen, { sites: effectiveSites });
+        if (!res.ok) {
+          invariantViolations.push(`hq.setupSelect failed: ${res.message}`);
+          break;
+        }
+        if (res.state !== undefined) {
+          hqState = res.state;
+        }
+        actionLog.push(`T0:hq.setupSelect:${chosen.environId}`);
+      }
+    } else if (clock.phase === "reinforcements_and_fp") {
+      hqState = Object.freeze({
+        ...hqState,
+        insurgentPrivateBalance: hqState.insurgentPrivateBalance + 2,
+      });
+    } else if (
+      clock.phase === "hq_transit_init" &&
+      hqMode === "relocatable_extension" &&
+      clock.activeRole === "insurgent"
+    ) {
+      const relocCtx = {
+        sites: effectiveSites,
+        transports: [
+          {
+            transportId,
+            pilotId,
+            pilotNavigation: 3,
+            pilotOwnsTransport: true,
+            transportDamaged: false,
+          },
+        ],
+        currentTurn: clock.gameTurn,
+        currentPlayerTurnOrdinal: clock.playerTurnOrdinal,
+        isStartOfInsurgentCharacterMovement: true,
+      };
+      const legalRelocs = buildLegalHqRelocations(hqState, relocCtx);
+      if (legalRelocs.length > 0) {
+        const coin = nextInt(rng, 0, 1, "dice");
+        rng = coin.next;
+        if (coin.value === 1) {
+          const pick = nextInt(rng, 0, legalRelocs.length - 1, "dice");
+          rng = pick.next;
+          const chosen = legalRelocs[pick.value]!;
+          const depRoll = rollDie(rng, 6, "dice");
+          rng = depRoll.next;
+          const depDetected = depRoll.value === 1;
+          const destSite = effectiveSites.find((s) => s.environId === chosen.destinationEnvironId)!;
+          previewHqRelocation({
+            viewerRole: "insurgent",
+            hqMode,
+            tier: "province",
+            hqDestroyed: hqState.destroyed,
+            alreadyInTransit: hqState.inTransit !== null,
+            isStartOfInsurgentCharacterMovement: true,
+            insurgentPrivateBalance: hqState.insurgentPrivateBalance,
+            cooldownRemainingPlayerTurns: hqState.cooldownRemainingPlayerTurns,
+            destinationEligible: destSite.isHqEligible,
+            hasEligibleOwnerTransport: true,
+          });
+          const res = handleHqInitiateRelocation(hqState, chosen, relocCtx, depDetected);
+          if (!res.ok) {
+            invariantViolations.push(`hq.initiateRelocation failed: ${res.message}`);
+            break;
+          }
+          if (res.state !== undefined) {
+            hqState = res.state;
+          }
+          actionLog.push(`T${clock.gameTurn}:hq.relocate:${chosen.destinationEnvironId}:${depDetected}`);
+        }
+      }
+    } else if (
+      clock.phase === "opposing_search" &&
+      clock.activeRole === "hegemony" &&
+      hqMode === "relocatable_extension"
+    ) {
+      const searchGroupsByEnviron: Record<
+        EnvironId,
+        readonly {
+          readonly mode: "military" | "character";
+          readonly searcherIds: readonly EntityId[];
+          readonly rawSearchStrength: number;
+          readonly alreadySearched: boolean;
+        }[]
+      > = {};
+      for (const s of effectiveSites.slice(0, 6)) {
+        searchGroupsByEnviron[s.environId] = [
+          {
+            mode: "military",
+            searcherIds: ["smoke_heg_searcher_1"],
+            rawSearchStrength: 4,
+            alreadySearched: false,
+          },
+        ];
+      }
+      const sweepCtx = {
+        sites: effectiveSites,
+        isHegemonyOpposingSearchPhase: true,
+        searchGroupsByEnviron,
+        currentTurn: clock.gameTurn,
+        currentPlayerTurnOrdinal: clock.playerTurnOrdinal,
+      };
+      const legalSweeps = buildLegalHqSweeps(hqState, sweepCtx);
+      if (legalSweeps.length > 0) {
+        const pick = nextInt(rng, 0, legalSweeps.length - 1, "dice");
+        rng = pick.next;
+        const chosen = legalSweeps[pick.value]!;
+        const sweepDie = rollDie(rng, 6, "dice");
+        rng = sweepDie.next;
+        const targetSite = effectiveSites.find((s) => s.environId === chosen.environId)!;
+        previewHqSweep({
+          environId: chosen.environId,
+          mode: chosen.mode,
+          rawSearchStrength: 4,
+          environHidingCapacity: targetSite.hidingCapacity,
+          environSearchModifier: targetSite.searchModifier,
+          hqConcealmentModifier: hqState.concealmentModifier,
+          isPubliclyHqEligible: targetSite.isHqEligible && !targetSite.hqForbiddenSystem,
+        });
+        const res = handleHqSweep(hqState, chosen, sweepCtx, sweepDie.value);
+        if (!res.ok) {
+          invariantViolations.push(`hq.sweep failed: ${res.message}`);
+          break;
+        }
+        if (res.state !== undefined) {
+          hqState = res.state;
+        }
+        actionLog.push(`T${clock.gameTurn}:hq.sweep:${chosen.environId}:d${sweepDie.value}`);
+      }
+    } else if (clock.phase === "end_of_player_turn" && clock.turnSlot === 1) {
+      hqState = decrementHqCooldown(hqState);
+    } else if (clock.phase === "control_checkpoint_recheck") {
+      const destId = hqState.inTransit?.destinationEnvironId;
+      const destSite =
+        destId !== undefined
+          ? effectiveSites.find((s) => s.environId === destId) ?? null
+          : null;
+      const arrDie = rollDie(rng, 6, "dice");
+      rng = arrDie.next;
+      const cp = resolveEndOfHegemonyTurnCheckpoint(hqState, {
+        currentTurn: clock.gameTurn,
+        currentPlayerTurnOrdinal: clock.playerTurnOrdinal,
+        destinationSite: destSite,
+        rollArrivalDetected: () => arrDie.value === 1,
+        evaluateVictory: () =>
+          clock.gameTurn >= turnLimit
+            ? { winner: "hegemony", reason: "turn_limit_reached" }
+            : null,
+      });
+      hqState = cp.state;
+      actionLog.push(`T${clock.gameTurn}:checkpoint:${cp.stepOrder.join(">")}`);
+      if (cp.victoryResult !== null) {
+        clock = Object.freeze({ ...clock, strategicStage: "game_over", phase: "game_over" });
+        break;
+      }
+    }
+
+    clock = advanceProvinceClock(clock, {
+      hqMode,
+      allowStationaryOrbitalInterception: allowStationary,
+    });
+
+    if (clock.gameTurn > turnLimit) {
+      clock = Object.freeze({ ...clock, strategicStage: "game_over", phase: "game_over" });
+      break;
+    }
+  }
+
+  if (steps >= maxSteps && clock.phase !== "game_over") {
+    infiniteLoop = true;
+  }
+
+  const hash = computeCanonicalFingerprint({
+    turn: clock.gameTurn,
+    playerTurnOrdinal: clock.playerTurnOrdinal,
+    hqLocation: hqState.locationEnvironId,
+    hqRevealed: hqState.hqRevealed,
+    hqCooldown: hqState.cooldownRemainingPlayerTurns,
+    balance: hqState.insurgentPrivateBalance,
+    actionLog,
+  });
+
+  return {
+    turns: Math.min(clock.gameTurn, turnLimit),
+    steps,
+    winner: "hegemony",
+    reason: "turn_limit_reached",
+    hash,
+    infiniteLoop,
+    invariantViolations,
+  };
+}
+
+// ============================================================================
+// Tier 3 Galactic Smoke Runner
+// ============================================================================
+
+function buildInitialGalacticStateFromCampaign(
+  campaign: CampaignPack,
+  scenario: ScenarioDef,
+  seed: number,
+): GalacticState {
+  const compiled = compileRuleset(scenario.ruleset);
+  const activeSystems = resolveScenarioSystems(campaign, scenario);
+
+  const provinces: Record<EntityId, GalacticProvinceState> = {};
+  const systems: Record<SystemId, GalacticSystemState> = {};
+  const planets: Record<PlanetId, GalacticPlanetState> = {};
+  const environs: Record<EnvironId, GalacticEnvironState> = {};
+
+  const campaignProvinces = campaign.galaxy.provinces ?? [];
+  const provinceMap = new Map(campaignProvinces.map((p) => [p.id, p]));
+  const homeworldPlanetIds = new Set<PlanetId>();
+  for (const pids of Object.values(campaign.galaxy.populationHomeworlds ?? {})) {
+    for (const pid of pids) {
+      homeworldPlanetIds.add(pid);
+    }
+  }
+
+  const systemIdsByProvince = new Map<EntityId, SystemId[]>();
+  for (const sys of activeSystems) {
+    const provId = sys.provinceId ?? "prov_default";
+    const list = systemIdsByProvince.get(provId) ?? [];
+    list.push(sys.id);
+    systemIdsByProvince.set(provId, list);
+  }
+
+  const sortedProvIds = [...systemIdsByProvince.keys()].sort(compareOrdinal);
+  for (let i = 0; i < sortedProvIds.length; i += 1) {
+    const provId = sortedProvIds[i]!;
+    const pDef = provinceMap.get(provId);
+    const sysIds = systemIdsByProvince.get(provId) ?? [];
+    let capitalPlanetId: PlanetId = pDef?.capitalPlanetId ?? "";
+    if (capitalPlanetId.length === 0) {
+      for (const sid of sysIds) {
+        const sDef = activeSystems.find((s) => s.id === sid);
+        const cap = sDef?.planets.find((p) => p.isProvincialCapital) ?? sDef?.planets[0];
+        if (cap !== undefined) {
+          capitalPlanetId = cap.id;
+          break;
+        }
+      }
+    }
+    provinces[provId] = {
+      id: provId,
+      name: pDef?.name ?? provId,
+      capitalPlanetId,
+      taxScheduleSlot: pDef?.taxScheduleSlot ?? (i % 5) + 1,
+      adjacentProvinceIds: pDef?.adjacentProvinceIds ?? [],
+      capitalLost: false,
+      lastTaxedTurn: null,
+    };
+  }
+
+  const isLate = scenario.setupMode === "late_uprising";
+  const allPlanetDefs: { readonly def: PlanetDef; readonly sysId: SystemId; readonly provId: EntityId }[] = [];
+
+  for (const sys of activeSystems) {
+    const provId = sys.provinceId ?? "prov_default";
+    systems[sys.id] = {
+      id: sys.id,
+      provinceId: provId,
+      hqForbidden: sys.hqForbidden === true,
+      planetIds: sys.planets.map((p) => p.id),
+    };
+    for (const p of sys.planets) {
+      allPlanetDefs.push({ def: p, sysId: sys.id, provId });
+      const override = scenario.planetOverrides?.[p.id];
+      const baseLoyalty = override?.loyalty ?? (isLate ? p.lateStart : p.earlyStart);
+      const controlState =
+        override?.controlState ??
+        (baseLoyalty <= -2 && isLate ? "insurgent_controlled" : "hegemony_controlled");
+      const actualController: Role | "neither" =
+        controlState === "insurgent_controlled"
+          ? "insurgent"
+          : controlState === "hegemony_controlled"
+            ? "hegemony"
+            : "neither";
+
+      const isProvCap =
+        p.isProvincialCapital === true || provinces[provId]?.capitalPlanetId === p.id;
+      planets[p.id] = {
+        id: p.id,
+        systemId: sys.id,
+        provinceId: provId,
+        loyalty: baseLoyalty,
+        initialLoyalty: baseLoyalty,
+        controlState,
+        actualController,
+        politicalState: "active",
+        pdbLevel: override?.pdbLevel ?? p.defaultPdbLevel,
+        pdbStatus: override?.pdbStatus ?? "up",
+        pdbUpkeepCost: 2,
+        taxValue: p.taxValue ?? 1,
+        isProvincialCapital: isProvCap,
+        isFirstProvinceCapital: isProvCap && provId === sortedProvIds[0],
+        isCentralGovernmentSeat: p.isCentralGovernmentSeat === true,
+        isStarFaringHomeworld: homeworldPlanetIds.has(p.id),
+        secretEligible: p.secretEligible !== false,
+        suppressedUntilTurn: null,
+        environIds: p.environs.map((e) => e.id),
+      };
+      for (const env of p.environs) {
+        environs[env.id] = {
+          id: env.id,
+          planetId: p.id,
+          environType: env.environType,
+          size: env.size,
+          isHqEligible: env.isHqEligible ?? env.environType !== "urban",
+          devastated: false,
+          suppressed: false,
+        };
+      }
+    }
+  }
+
+  // Unit templates & pools
+  const unitTemplates: Record<UnitTemplateId, GalacticUnitTemplate> = {};
+  const unitPool: Record<UnitTemplateId, number> = {};
+  const hegPoolLimits =
+    campaign.factions.factions.find((f) => f.role === "hegemony")?.unitPoolLimits ?? {};
+  const insPoolLimits =
+    campaign.factions.factions.find((f) => f.role === "insurgent")?.unitPoolLimits ?? {};
+
+  for (const u of campaign.units) {
+    if (!u.availableTiers.includes("galactic")) continue;
+    const recCat =
+      u.recruitmentCategory ??
+      (u.category === "militia" || u.category === "insurgent_garrison" ? "urban" : "wild");
+    unitTemplates[u.id] = {
+      id: u.id,
+      role: u.role,
+      category: u.category,
+      recruitmentCategory: recCat,
+      recruitmentSources: ["resource_track"],
+      resourceCost: u.resourceCost ?? Math.max(1, u.forcePointCost),
+      upkeepCost: u.upkeepCost ?? 0,
+      unpaidUpkeepBehavior:
+        u.unpaidUpkeepBehavior === "replace_or_remove" ? "replace_or_remove" : "remove",
+      ...(u.replacementUnitId !== undefined ? { replacementUnitId: u.replacementUnitId } : {}),
+      environCombat: u.environCombat,
+      spaceCombat: u.spaceCombat,
+      mobile: u.mobile,
+      atrocityCapabilities: u.atrocityCapabilities ?? [],
+    };
+    const poolLimit =
+      (u.role === "hegemony" ? hegPoolLimits[u.id] : insPoolLimits[u.id]) ?? 6;
+    unitPool[u.id] = Math.max(2, poolLimit);
+  }
+
+  // Operatives
+  const operatives: Record<EntityId, GalacticOperativeState> = {};
+  const defaultPlanetId = allPlanetDefs[0]?.def.id ?? null;
+  const defaultEnvironId = allPlanetDefs[0]?.def.environs[0]?.id ?? null;
+  for (const ch of campaign.characters) {
+    if (ch.characterClass === "sovereign") continue;
+    operatives[ch.id] = {
+      id: ch.id,
+      role: ch.role,
+      planetId: defaultPlanetId,
+      environId: defaultEnvironId,
+      lane: "mission_stack",
+      detected: false,
+      disabled: false,
+      guardedByOperativeId: null,
+      wounds: 0,
+      maxEndurance: ch.endurance,
+      combat: ch.combat,
+      intelligence: ch.intelligence,
+      leadership: ch.leadership,
+      diplomacy: ch.diplomacy,
+      spaceLeadership: ch.spaceLeadership ?? ch.leadership,
+      navigation: ch.navigation,
+      disturbedThisTurn: false,
+      questioningPrisonerId: null,
+      suspendedQuestioningHealingPending: false,
+    };
+  }
+
+  let rng = createRng(seed);
+
+  // Galactic Events (non-recycling shuffled draw pile)
+  const galacticEventCatalog: Record<EntityId, NonNullable<CampaignPack["galacticEvents"]>[number]> = {};
+  const rawEvents = campaign.galacticEvents ?? [];
+  for (const ev of rawEvents) {
+    galacticEventCatalog[ev.id] = ev;
+  }
+  const shuffledEvents = deterministicShuffle(
+    rawEvents.map((e) => e.id).sort(compareOrdinal),
+    rng,
+  );
+  rng = shuffledEvents.rng;
+
+  // Strategic Assignments (may live at top-level events or galaxy)
+  const assignmentCatalog: Record<EntityId, NonNullable<CampaignPack["strategicAssignments"]>[number]> = {};
+  const sourceAssignments =
+    campaign.strategicAssignments !== undefined && campaign.strategicAssignments.length > 0
+      ? campaign.strategicAssignments
+      : (campaign.galaxy.strategicAssignments ?? []);
+  const rawAssignments = sourceAssignments.filter(
+    (a) =>
+      scenario.activeStrategicAssignmentIds === undefined ||
+      scenario.activeStrategicAssignmentIds.includes(a.id),
+  );
+  for (const a of rawAssignments) {
+    assignmentCatalog[a.id] = a;
+  }
+
+  // Possessions inventory (required when Galactic Events execute acquire_possession / lose_possession)
+  const possessions: Record<EntityId, GalacticPossessionState> = {};
+  for (const pos of campaign.possessions.possessions) {
+    possessions[pos.id] = {
+      id: pos.id,
+      zone: "deck",
+      ownerOperativeId: null,
+    };
+  }
+
+  // Planetary Secrets
+  const secretCatalog: Record<EntityId, NonNullable<CampaignPack["planetarySecrets"]>[number]> = {};
+  const rawSecrets = (campaign.planetarySecrets ?? []).filter(
+    (s) =>
+      scenario.activeSecretIds === undefined || scenario.activeSecretIds.includes(s.id),
+  );
+  for (const s of rawSecrets) {
+    secretCatalog[s.id] = s;
+  }
+
+  const hegCap = campaign.factions.factions.find((f) => f.role === "hegemony")?.resourceCap ?? 99;
+  const insCap = campaign.factions.factions.find((f) => f.role === "insurgent")?.resourceCap ?? 199;
+
+  const populationHomeworldPlanetIds = [...homeworldPlanetIds].filter((pid) =>
+    Object.hasOwn(planets, pid),
+  );
+
+  const startStage =
+    Object.keys(secretCatalog).length > 0
+      ? "setup_place_secrets"
+      : Object.keys(assignmentCatalog).length > 0
+        ? "setup_arrange_assignments"
+        : "setup_select_hq";
+
+  return {
+    turn: 1,
+    turnLimit: Math.max(1, scenario.turnLimit),
+    turnSlot: 1,
+    playerTurnOrdinal: 1,
+    activeRole: startStage === "setup_arrange_assignments" ? "hegemony" : "insurgent",
+    setupStage: startStage,
+    stage: "setup",
+    subPhase: "start",
+    resourceAdminSubStage: "upkeep",
+    upkeepCompletedThisTurn: false,
+    purchaseCompletedByRole: { hegemony: false, insurgent: false },
+    pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
+    ruleset: scenario.ruleset,
+    resourceCaps: { hegemony: hegCap, insurgent: insCap },
+    resources: {
+      hegemony: Math.min(hegCap, scenario.startingForcePoints?.hegemony ?? 12),
+      insurgent: Math.min(insCap, scenario.startingForcePoints?.insurgent ?? 8),
+    },
+    provinces,
+    systems,
+    planets,
+    environs,
+    unitTemplates,
+    unitPool,
+    units: {},
+    operatives,
+    possessions,
+    galacticEvents: {
+      catalog: galacticEventCatalog,
+      drawPile: shuffledEvents.items,
+      activeEvents: [],
+      resolvedEventIds: [],
+    },
+    strategicAssignments: {
+      catalog: assignmentCatalog,
+      queueOrder: [],
+      nextIndex: 0,
+      activeCardId: null,
+      restrictionsLifted: Object.keys(assignmentCatalog).length === 0,
+      reconstructionCount: 0,
+      insurgentPeekedCardId: null,
+      emergencyMoveUsedThisTurn: false,
+    },
+    planetarySecretCatalog: secretCatalog,
+    planetarySecrets: {},
+    hq: {
+      mode: compiled.hqMode === "disabled" ? "fixed_baseline" : compiled.hqMode,
+      locationPlanetId: null,
+      locationEnvironId: null,
+      inTransitDestinationPlanetId: null,
+      inTransitDestinationEnvironId: null,
+      revealed: false,
+      disclosedOnTurn: null,
+      destroyed: false,
+      intelGainCount: 0,
+      excludedPlanetFacts: [],
+      cooldownRemainingPlayerTurns: 0,
+      resourcePurchasesPermanentlyProhibited: false,
+    },
+    atrocityOpportunity: {
+      active: false,
+      triggerRole: null,
+      planetId: null,
+      environId: null,
+      usedThisOpportunity: false,
+    },
+    atrocityHistory: [],
+    questProgress: { completedQuestIds: [], flags: {} },
+    intelMissionVpByRole: { hegemony: 0, insurgent: 0 },
+    pendingArchiveTrapPlanetId: null,
+    pendingIntelRewardRole: null,
+    pendingResourceTheft: null,
+    pendingQuestioningResolution: null,
+    pendingOrbitalStrike: null,
+    pendingSpecialQuest: null,
+    ...(scenario.victoryConditionAst !== undefined
+      ? { victoryConditionAst: scenario.victoryConditionAst }
+      : {}),
+    populationHomeworldPlanetIds,
+    rng,
+    outcome: null,
+    checkpointLog: [],
+    presentationBeats: [],
+    nextBeatSeq: 1,
+    nextUnitSeq: 1,
+  };
+}
+
+function collectChooseOneOptions(effects: readonly Effect[], out: string[]): void {
+  for (const eff of effects) {
+    if (eff.kind === "choose_one" && eff.options.length > 0) {
+      out.push(eff.options[0]!.id);
+      for (const opt of eff.options) {
+        collectChooseOneOptions(opt.effects, out);
+      }
+    } else if (eff.kind === "conditional") {
+      collectChooseOneOptions(eff.then, out);
+      if (eff.else !== undefined) collectChooseOneOptions(eff.else, out);
+    } else if (eff.kind === "roll_table") {
+      for (const row of eff.rows) {
+        collectChooseOneOptions(row.effects, out);
+      }
+    }
+  }
+}
+
+function buildEventOptionsForState(state: GalacticState): GalacticEventChoiceOptions {
+  const chosenOptionIdByEventId: Record<EntityId, string | readonly string[]> = {};
+  const chosenOperativeIdsByEventId: Record<EntityId, readonly EntityId[]> = {};
+  const chosenUnitIdsByEventId: Record<EntityId, readonly EntityId[]> = {};
+  const chosenPossessionIdsByEventId: Record<EntityId, readonly EntityId[]> = {};
+  const chosenStatByEventId: Record<EntityId, "intelligence"> = {};
+
+  const activeOpsForActiveRole = Object.values(state.operatives)
+    .filter(
+      (o) =>
+        o.role === state.activeRole &&
+        o.lane !== "eliminated" &&
+        o.lane !== "prisoner" &&
+        o.lane !== "reserve",
+    )
+    .sort((a, b) => compareOrdinal(a.id, b.id));
+  const allActiveOps = Object.values(state.operatives)
+    .filter((o) => o.lane !== "eliminated" && o.lane !== "prisoner" && o.lane !== "reserve")
+    .sort((a, b) => compareOrdinal(a.id, b.id));
+  const defaultOp = activeOpsForActiveRole[0] ?? allActiveOps[0];
+
+  const onMapUnits = Object.values(state.units)
+    .filter((u) => u.status === "on_map")
+    .sort((a, b) => compareOrdinal(a.id, b.id));
+  const ownedPossessions = Object.values(state.possessions ?? {})
+    .filter((p) => p.zone === "owned")
+    .sort((a, b) => compareOrdinal(a.id, b.id));
+
+  for (const [eid, def] of Object.entries(state.galacticEvents.catalog)) {
+    const opts: string[] = [];
+    collectChooseOneOptions(def.effects, opts);
+    if (opts.length === 1) {
+      chosenOptionIdByEventId[eid] = opts[0]!;
+    } else if (opts.length > 1) {
+      chosenOptionIdByEventId[eid] = opts;
+    }
+    if (defaultOp !== undefined) {
+      chosenOperativeIdsByEventId[eid] = [defaultOp.id];
+    }
+    if (onMapUnits.length > 0) {
+      chosenUnitIdsByEventId[eid] = [onMapUnits[0]!.id];
+    }
+    if (ownedPossessions.length > 0) {
+      chosenPossessionIdsByEventId[eid] = [ownedPossessions[0]!.id];
+    }
+    chosenStatByEventId[eid] = "intelligence";
+  }
+
+  return {
+    chosenOptionIdByEventId,
+    chosenOperativeIdsByEventId,
+    chosenUnitIdsByEventId,
+    chosenPossessionIdsByEventId,
+    chosenStatByEventId,
+  };
+}
+
+function runGalacticSingleSeed(
+  campaign: CampaignPack,
+  scenario: ScenarioDef,
+  seed: number,
+): {
+  readonly turns: number;
+  readonly steps: number;
+  readonly winner: Role | "none";
+  readonly reason: string;
+  readonly hash: string;
+  readonly infiniteLoop: boolean;
+  readonly invariantViolations: readonly string[];
+} {
+  let state = buildInitialGalacticStateFromCampaign(campaign, scenario, seed);
+  let decisionRng = createRng(seed * 97 + 13);
+  const maxSteps = Math.max(800, state.turnLimit * 80);
+  let steps = 0;
+  let lastOrdinal = 0;
+  let infiniteLoop = false;
+  const invariantViolations: string[] = [];
+  const actionLog: string[] = [];
+
+  const checkInvariants = (s: GalacticState): boolean => {
+    if (s.playerTurnOrdinal < lastOrdinal) {
+      invariantViolations.push(
+        `Non-monotonic playerTurnOrdinal: ${s.playerTurnOrdinal} < ${lastOrdinal}`,
+      );
+      return false;
+    }
+    lastOrdinal = s.playerTurnOrdinal;
+    if (s.resources.hegemony < 0 || s.resources.hegemony > s.resourceCaps.hegemony) {
+      invariantViolations.push(
+        `Hegemony resources out of bounds: ${s.resources.hegemony} (cap ${s.resourceCaps.hegemony})`,
+      );
+      return false;
+    }
+    if (s.resources.insurgent < 0 || s.resources.insurgent > s.resourceCaps.insurgent) {
+      invariantViolations.push(
+        `Insurgent resources out of bounds: ${s.resources.insurgent} (cap ${s.resourceCaps.insurgent})`,
+      );
+      return false;
+    }
+    if (s.hq.cooldownRemainingPlayerTurns < 0) {
+      invariantViolations.push(`Negative HQ cooldown: ${s.hq.cooldownRemainingPlayerTurns}`);
+      return false;
+    }
+    for (const entry of s.checkpointLog) {
+      const expected = "relocation_recheck>control_and_cleanup>victory_evaluation>cooldown_decrement";
+      if (entry.subSteps.join(">") !== expected) {
+        invariantViolations.push(`Invalid checkpoint sub-step order: ${entry.subSteps.join(">")}`);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  while (steps < maxSteps && state.stage !== "game_over" && state.outcome === null) {
+    steps += 1;
+    if (!checkInvariants(state)) {
+      break;
+    }
+
+    if (state.stage === "setup" && state.setupStage === "setup_select_hq") {
+      const eligiblePlanets = Object.keys(state.planets)
+        .sort(compareOrdinal)
+        .filter((pid) => isPlanetHqEligible(state, pid));
+      const eligiblePairs: { readonly planetId: PlanetId; readonly environId: EnvironId }[] = [];
+      for (const pid of eligiblePlanets) {
+        const p = state.planets[pid]!;
+        for (const eid of p.environIds) {
+          const env = state.environs[eid];
+          if (env !== undefined && !env.devastated && env.isHqEligible) {
+            eligiblePairs.push({ planetId: pid, environId: eid });
+          }
+        }
+      }
+      if (eligiblePairs.length === 0) {
+        const fallbackPlanet = Object.values(state.planets)[0]!;
+        const fallbackEnv = fallbackPlanet.environIds[0]!;
+        state = {
+          ...state,
+          hq: {
+            ...state.hq,
+            locationPlanetId: fallbackPlanet.id,
+            locationEnvironId: fallbackEnv,
+          },
+          setupStage: "setup_deploy_hegemony",
+          activeRole: "hegemony",
+        };
+        actionLog.push(`setup:hq:${fallbackPlanet.id}/${fallbackEnv}`);
+      } else {
+        const pick = nextInt(decisionRng, 0, eligiblePairs.length - 1, "setup");
+        decisionRng = pick.next;
+        const chosen = eligiblePairs[pick.value]!;
+        if (state.hq.mode === "fixed_baseline") {
+          const res = selectFixedBaselineHq(state, chosen.environId);
+          state = res.state;
+        } else {
+          state = {
+            ...state,
+            hq: {
+              ...state.hq,
+              locationPlanetId: chosen.planetId,
+              locationEnvironId: chosen.environId,
+            },
+            setupStage: "setup_deploy_hegemony",
+            activeRole: "hegemony",
+          };
+        }
+        actionLog.push(`setup:hq:${chosen.planetId}/${chosen.environId}`);
+      }
+      continue;
+    }
+
+    const prompt = buildGalacticPrompt(state, `smoke_p_${steps}`);
+    if (prompt !== null) {
+      let action: GalacticAction | null = null;
+      switch (prompt.kind) {
+        case "galactic.setupPlaceSecrets": {
+          const secretIds = Object.keys(state.planetarySecretCatalog).sort(compareOrdinal);
+          const eligiblePlanetIds = Object.keys(state.planets)
+            .sort(compareOrdinal)
+            .filter((pid) => state.planets[pid]!.secretEligible);
+          const shuffled = deterministicShuffle(eligiblePlanetIds, decisionRng);
+          decisionRng = shuffled.rng;
+          const count = Math.min(secretIds.length, shuffled.items.length);
+          const placements = Array.from({ length: count }, (_, idx) => ({
+            planetId: shuffled.items[idx]!,
+            secretId: secretIds[idx]!,
+          }));
+          action = { kind: "galactic.setupPlaceSecrets", placements };
+          break;
+        }
+        case "galactic.setupArrangeAssignments": {
+          const cardIds = Object.keys(state.strategicAssignments.catalog).sort(compareOrdinal);
+          const shuffled = deterministicShuffle(cardIds, decisionRng);
+          decisionRng = shuffled.rng;
+          action = { kind: "galactic.setupArrangeAssignments", orderedCardIds: shuffled.items };
+          break;
+        }
+        case "galactic.setupDeploy": {
+          const role = prompt.role;
+          const availableTemplates = Object.values(state.unitTemplates)
+            .filter((t) => t.role === role && (state.unitPool[t.id] ?? 0) > 0)
+            .sort((a, b) => compareOrdinal(a.id, b.id));
+          const activeEnvirons = Object.values(state.environs)
+            .filter((e) => !e.devastated && state.planets[e.planetId]?.politicalState === "active")
+            .sort((a, b) => compareOrdinal(a.id, b.id));
+          const unitPlacements: {
+            readonly unitTemplateId: UnitTemplateId;
+            readonly planetId: PlanetId;
+            readonly environId: EnvironId;
+          }[] = [];
+          if (availableTemplates.length > 0 && activeEnvirons.length > 0) {
+            const tpl = availableTemplates[0]!;
+            const env = activeEnvirons[role === "hegemony" ? 0 : activeEnvirons.length - 1]!;
+            unitPlacements.push({
+              unitTemplateId: tpl.id,
+              planetId: env.planetId,
+              environId: env.id,
+            });
+          }
+          const roleOps = Object.values(state.operatives)
+            .filter((o) => o.role === role)
+            .sort((a, b) => compareOrdinal(a.id, b.id));
+          const operativePlacements = roleOps.slice(0, 2).map((op, idx) => {
+            const env = activeEnvirons[idx % activeEnvirons.length]!;
+            return { operativeId: op.id, planetId: env.planetId, environId: env.id };
+          });
+          action = { kind: "galactic.setupDeploy", role, unitPlacements, operativePlacements };
+          break;
+        }
+        case "galactic.declareTaxation": {
+          const scheduledSlot = getScheduledTaxSlotForTurn(state);
+          const taxableProvinces = Object.values(state.provinces)
+            .filter(
+              (p) =>
+                (scheduledSlot === null || p.taxScheduleSlot === scheduledSlot) &&
+                !isProvincialCapitalLost(state, p.id),
+            )
+            .sort((a, b) => compareOrdinal(a.id, b.id));
+          if (taxableProvinces.length === 0) {
+            const skipRes = skipUnavailableTaxation(state);
+            state = skipRes.state;
+            actionLog.push(`T${state.turn}:skipTaxation`);
+            break;
+          }
+          const pickProv = nextInt(decisionRng, 0, taxableProvinces.length - 1, "dice");
+          decisionRng = pickProv.next;
+          const prov = taxableProvinces[pickProv.value]!;
+          const rates: Record<PlanetId, TaxRateChoice> = {};
+          const choices: readonly TaxRateChoice[] = ["full", "reduced", "waived"];
+          for (const p of Object.values(state.planets)) {
+            if (p.provinceId !== prov.id || p.politicalState === "destroyed") continue;
+            if (p.isCentralGovernmentSeat) {
+              rates[p.id] = "waived";
+            } else {
+              const rPick = nextInt(decisionRng, 0, choices.length - 1, "dice");
+              decisionRng = rPick.next;
+              rates[p.id] = choices[rPick.value]!;
+            }
+          }
+          action = {
+            kind: "galactic.declareTaxation",
+            provinceId: prov.id,
+            ratesByPlanetId: rates,
+          };
+          break;
+        }
+        case "galactic.payUpkeep": {
+          let budget = state.resources.hegemony;
+          const paidUnitIds: EntityId[] = [];
+          const paidPdbPlanetIds: PlanetId[] = [];
+          for (const u of Object.values(state.units).sort((a, b) => compareOrdinal(a.id, b.id))) {
+            if (u.status !== "on_map" || u.role !== "hegemony") continue;
+            const tpl = state.unitTemplates[u.templateId];
+            if (tpl !== undefined && tpl.upkeepCost > 0 && budget >= tpl.upkeepCost) {
+              paidUnitIds.push(u.id);
+              budget -= tpl.upkeepCost;
+            }
+          }
+          for (const p of Object.values(state.planets).sort((a, b) => compareOrdinal(a.id, b.id))) {
+            if (
+              p.politicalState === "active" &&
+              p.actualController === "hegemony" &&
+              p.pdbLevel === 2 &&
+              p.pdbStatus === "up" &&
+              budget >= 2
+            ) {
+              paidPdbPlanetIds.push(p.id);
+              budget -= 2;
+            }
+          }
+          action = { kind: "galactic.payUpkeep", paidUnitIds, paidPdbPlanetIds };
+          break;
+        }
+        case "galactic.purchaseUnits": {
+          action = { kind: "galactic.purchaseUnits", role: prompt.role, purchases: [] };
+          break;
+        }
+        case "galactic.adjustPdbPosture": {
+          action = { kind: "galactic.adjustPdbPosture", role: prompt.role, adjustments: [] };
+          break;
+        }
+        case "galactic.revealAssignment": {
+          action = { kind: "galactic.revealAssignment", ...buildEventOptionsForState(state) };
+          break;
+        }
+        case "galactic.reconstructAssignments": {
+          const cardIds = Object.keys(state.strategicAssignments.catalog).sort(compareOrdinal);
+          const shuffled = deterministicShuffle(cardIds, decisionRng);
+          decisionRng = shuffled.rng;
+          action = { kind: "galactic.reconstructAssignments", orderedCardIds: shuffled.items };
+          break;
+        }
+        case "galactic.archiveRemoveTrap": {
+          action = {
+            kind: "galactic.archiveRemoveTrap",
+            planetId: state.pendingArchiveTrapPlanetId!,
+          };
+          break;
+        }
+        case "galactic.chooseIntelReward": {
+          action = {
+            kind: "galactic.chooseIntelReward",
+            reward: { kind: "peek_next_assignment" },
+          };
+          break;
+        }
+        case "galactic.resourceTheft": {
+          action = {
+            kind: "galactic.resourceTheft",
+            operativeId: state.pendingResourceTheft!.operativeId,
+            targetPlanetId: state.pendingResourceTheft!.targetPlanetId,
+            skip: true,
+          };
+          break;
+        }
+        case "galactic.questionPrisoner": {
+          action = {
+            kind: "galactic.questionPrisoner",
+            interrogatorId: state.pendingQuestioningResolution!.interrogatorId,
+            prisonerId: state.pendingQuestioningResolution!.prisonerId,
+            mode: "resolve",
+          };
+          break;
+        }
+        case "galactic.orbitalStrike": {
+          action = {
+            kind: "galactic.orbitalStrike",
+            actorRole: state.pendingOrbitalStrike!.actorRole,
+            operativeId: state.pendingOrbitalStrike!.operativeId,
+            targetPlanetId: state.pendingOrbitalStrike!.targetPlanetId,
+            targetEnvironId: state.pendingOrbitalStrike!.targetEnvironId,
+            attributeUsed: "navigation",
+            abort: true,
+          };
+          break;
+        }
+        case "galactic.specialQuest": {
+          action = {
+            kind: "galactic.specialQuest",
+            questId: state.pendingSpecialQuest!.questId,
+            operativeId: state.pendingSpecialQuest!.operativeId,
+            targetPlanetId: state.pendingSpecialQuest!.targetPlanetId,
+            defer: true,
+          };
+          break;
+        }
+        default:
+          break;
+      }
+
+      if (action !== null) {
+        const check = validateGalacticAction(state, action);
+        if (!check.valid) {
+          throw new Error(
+            `Galactic action "${action.kind}" rejected on T${state.turn}/${state.stage}: ${check.reason}`,
+          );
+        }
+        const res = applyGalacticAction(state, action);
+        state = res.state;
+        actionLog.push(`T${state.turn}:${action.kind}`);
+      }
+      continue;
+    }
+
+    if (state.stage === "galactic_event") {
+      const res = resolveGalacticEventStage(state, buildEventOptionsForState(state));
+      state = res.state;
+      actionLog.push(`T${state.turn}:galactic_event`);
+    } else if (state.stage === "resource_administration") {
+      const res = finishResourceAdministrationStage(state, buildEventOptionsForState(state));
+      state = res.state;
+      actionLog.push(`T${state.turn}:finish_resource_admin`);
+    } else if (state.stage === "pt1_insurgent" || state.stage === "pt3_insurgent") {
+      const m1 = advanceGalacticSubPhase(state, "movement", buildEventOptionsForState(state));
+      state = m1.state;
+      if (state.stage === "game_over") continue;
+      const m2 = advanceGalacticSubPhase(state, "missions", buildEventOptionsForState(state));
+      state = m2.state;
+      if (state.stage === "game_over") continue;
+      const endPt = finishInsurgentPlayerTurn(state, buildEventOptionsForState(state));
+      state = endPt.state;
+      actionLog.push(`T${state.turn}:end_${state.turnSlot}`);
+    } else if (state.stage === "pt2_hegemony" || state.stage === "pt4_hegemony") {
+      const m1 = advanceGalacticSubPhase(state, "movement", buildEventOptionsForState(state));
+      state = m1.state;
+      if (state.stage === "game_over") continue;
+      const m2 = advanceGalacticSubPhase(state, "opposing_search", buildEventOptionsForState(state));
+      state = m2.state;
+      if (state.stage === "game_over") continue;
+      const m3 = advanceGalacticSubPhase(state, "missions", buildEventOptionsForState(state));
+      state = m3.state;
+      if (state.stage === "game_over") continue;
+      const cp = runHegemonyCheckpoint(state, buildEventOptionsForState(state));
+      state = cp.state;
+      actionLog.push(`T${state.turn}:checkpoint_${state.checkpointLog.length}`);
+    } else {
+      infiniteLoop = true;
+      break;
+    }
+  }
+
+  if (steps >= maxSteps && state.stage !== "game_over") {
+    infiniteLoop = true;
+  }
+
+  const hash = computeCanonicalFingerprint({
+    turn: state.turn,
+    playerTurnOrdinal: state.playerTurnOrdinal,
+    outcome: state.outcome,
+    resources: state.resources,
+    checkpoints: state.checkpointLog.length,
+    beats: state.presentationBeats.length,
+    actionLog,
+  });
+
+  return {
+    turns: state.outcome?.turn ?? state.turn,
+    steps,
+    winner: state.outcome?.winner ?? "none",
+    reason: state.outcome?.reason ?? "incomplete",
+    hash,
+    infiniteLoop,
+    invariantViolations,
+  };
+}
+
+// ============================================================================
+// Public Smoke Runner & CLI
+// ============================================================================
+
+export async function runTierSmoke(
+  campaign: CampaignPack,
+  scenarioId: string,
+  options: { readonly seeds: number; readonly seedStart?: number },
+): Promise<TierSmokeReport> {
+  const scenario = campaign.scenarios.find((s) => s.id === scenarioId);
+  if (scenario === undefined) {
+    throw new Error(
+      `Scenario "${scenarioId}" not found in campaign "${campaign.manifest.id}". Available: ${campaign.scenarios.map((s) => s.id).join(", ")}`,
+    );
+  }
+  const compiled = compileRuleset(scenario.ruleset);
+  const seedsCount = Math.max(1, options.seeds);
+  const seedStart = options.seedStart ?? 1;
+
+  let faults = 0;
+  let infiniteLoops = 0;
+  let invariantViolations = 0;
+  let replayMismatches = 0;
+  let totalTurns = 0;
+  let minTurns = Number.POSITIVE_INFINITY;
+  let maxTurns = 0;
+  const outcomesByWinner: Record<string, number> = {};
+  const sampleHashes: { readonly seed: number; readonly hash: string; readonly turns: number }[] = [];
+  const errors: string[] = [];
+
+  for (let i = 0; i < seedsCount; i += 1) {
+    const seed = seedStart + i;
+    try {
+      let run1;
+      let run2;
+      if (compiled.config.tier === "star_system") {
+        run1 = await runStarSystemSingleSeed(campaign, scenario, seed);
+        run2 = await runStarSystemSingleSeed(campaign, scenario, seed);
+      } else if (compiled.config.tier === "province") {
+        run1 = runProvinceSingleSeed(campaign, scenario, seed);
+        run2 = runProvinceSingleSeed(campaign, scenario, seed);
+      } else {
+        run1 = runGalacticSingleSeed(campaign, scenario, seed);
+        run2 = runGalacticSingleSeed(campaign, scenario, seed);
+      }
+
+      if (run1.infiniteLoop) {
+        infiniteLoops += 1;
+        errors.push(`Seed ${seed}: infinite loop detected.`);
+      }
+      if (run1.invariantViolations.length > 0) {
+        invariantViolations += run1.invariantViolations.length;
+        for (const v of run1.invariantViolations) {
+          errors.push(`Seed ${seed} invariant: ${v}`);
+        }
+      }
+      if (run1.hash !== run2.hash) {
+        replayMismatches += 1;
+        errors.push(`Seed ${seed}: replay hash mismatch (${run1.hash} !== ${run2.hash}).`);
+      }
+
+      totalTurns += run1.turns;
+      if (run1.turns < minTurns) minTurns = run1.turns;
+      if (run1.turns > maxTurns) maxTurns = run1.turns;
+      outcomesByWinner[run1.winner] = (outcomesByWinner[run1.winner] ?? 0) + 1;
+      if (sampleHashes.length < 5) {
+        sampleHashes.push({ seed, hash: run1.hash, turns: run1.turns });
+      }
+    } catch (err) {
+      faults += 1;
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`Seed ${seed} fault: ${msg}`);
+    }
+  }
+
+  const replayParityPercent =
+    seedsCount > 0 ? Math.round(((seedsCount - replayMismatches) / seedsCount) * 10000) / 100 : 100;
+
+  return {
+    campaignId: campaign.manifest.id,
+    scenarioId: scenario.id,
+    tier: compiled.config.tier,
+    hqMode: compiled.hqMode,
+    seedsRun: seedsCount,
+    faults,
+    infiniteLoops,
+    invariantViolations,
+    replayMismatches,
+    replayParityPercent,
+    minTurns: minTurns === Number.POSITIVE_INFINITY ? 0 : minTurns,
+    maxTurns,
+    avgTurns: Math.round((totalTurns / seedsCount) * 100) / 100,
+    outcomesByWinner,
+    sampleHashes,
+    errors,
+  };
+}
+
+function parseCliArgs(argv: readonly string[]): {
+  readonly campaignDir: string;
+  readonly scenarioId: string;
+  readonly seeds: number;
+  readonly seedStart: number;
+} {
+  let campaignDir = "";
+  let scenarioId = "";
+  let seeds = 50;
+  let seedStart = 1;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--campaign" && argv[i + 1] !== undefined) {
+      campaignDir = argv[i + 1]!;
+      i += 1;
+    } else if (arg === "--scenario" && argv[i + 1] !== undefined) {
+      scenarioId = argv[i + 1]!;
+      i += 1;
+    } else if (arg === "--seeds" && argv[i + 1] !== undefined) {
+      seeds = Number.parseInt(argv[i + 1]!, 10);
+      i += 1;
+    } else if (arg === "--seed-start" && argv[i + 1] !== undefined) {
+      seedStart = Number.parseInt(argv[i + 1]!, 10);
+      i += 1;
+    }
+  }
+
+  if (campaignDir.length === 0 || scenarioId.length === 0 || !Number.isFinite(seeds) || seeds < 1) {
+    throw new Error(
+      "Usage: node dist/scripts/smoke-tiers.js --campaign <dir> --scenario <id> --seeds <N> [--seed-start <S>]",
+    );
+  }
+  return { campaignDir, scenarioId, seeds, seedStart };
+}
+
+const isMain =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  const args = parseCliArgs(process.argv.slice(2));
+  const loaded = loadCampaignPackFromDir(path.resolve(args.campaignDir));
+  if (!loaded.ok) {
+    console.error(`Campaign validation FAILED (${args.campaignDir}):`);
+    for (const err of loaded.errors) {
+      console.error(`  - ${err}`);
+    }
+    process.exit(1);
+  }
+
+  runTierSmoke(loaded.value, args.scenarioId, {
+    seeds: args.seeds,
+    seedStart: args.seedStart,
+  })
+    .then((report) => {
+      console.log(JSON.stringify(report, null, 2));
+      if (
+        report.faults > 0 ||
+        report.infiniteLoops > 0 ||
+        report.invariantViolations > 0 ||
+        report.replayMismatches > 0
+      ) {
+        process.exit(1);
+      }
+    })
+    .catch((err) => {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    });
+}

@@ -2074,9 +2074,32 @@ function executeSingleEffect(
         typeof configuredCap === "number" && Number.isFinite(configuredCap) && configuredCap >= 0
           ? configuredCap
           : defaultCap;
-      const before = 0;
+      const balances =
+        effect.currency === "force_points"
+          ? (board.forcePointsByRole ?? { insurgent: 0, hegemony: 0 })
+          : (board.resourcesByRole ?? { insurgent: 0, hegemony: 0 });
+      const before = balances[targetRole] ?? 0;
       const after = Math.max(0, Math.min(cap, before + effect.delta));
-      const ev = appendDomainEvent(state, "resource.adjusted", ctx.actorRole, "public", {
+      const updatedBalances = {
+        ...balances,
+        [targetRole]: after,
+      };
+      const nextState: GameState = {
+        ...state,
+        board: {
+          ...board,
+          ...(effect.currency === "force_points"
+            ? { forcePointsByRole: updatedBalances }
+            : { resourcesByRole: updatedBalances }),
+        },
+      };
+      const effectiveHqMode =
+        ctx.ruleContext.ruleset.hqMode ?? ctx.ruleContext.ruleset.config.hqMode ?? "disabled";
+      const visibility =
+        targetRole === "insurgent" && effectiveHqMode === "relocatable_extension"
+          ? "insurgent"
+          : "public";
+      const ev = appendDomainEvent(nextState, "resource.adjusted", ctx.actorRole, visibility, {
         role: targetRole,
         currency: effect.currency,
         delta: effect.delta,

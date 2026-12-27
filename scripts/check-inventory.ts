@@ -173,6 +173,8 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
   const decisionKinds = Array.isArray(inv.decisionKinds) ? inv.decisionKinds : [];
   const seenDecisionKinds = new Set<string>();
   const tier1Decisions: string[] = [];
+  const tier2Decisions: string[] = [];
+  const tier3Decisions: string[] = [];
   let t1Dec = 0;
   let t2Dec = 0;
   let t3Dec = 0;
@@ -200,8 +202,14 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
       }
     } else if (d.tier === "province") {
       t2Dec += 1;
+      if (typeof d.decisionKind === "string") {
+        tier2Decisions.push(d.decisionKind);
+      }
     } else if (d.tier === "galactic") {
       t3Dec += 1;
+      if (typeof d.decisionKind === "string") {
+        tier3Decisions.push(d.decisionKind);
+      }
     } else {
       errors.push(`${label}: invalid tier "${String(d.tier)}".`);
     }
@@ -254,8 +262,37 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     }
   }
 
+  const engineTier2Set = new Set<string>(TIER2_DECISION_KINDS);
+  const invTier2Set = new Set<string>(tier2Decisions);
+  for (const k of TIER2_DECISION_KINDS) {
+    if (!invTier2Set.has(k)) {
+      errors.push(`Tier 2 decisionKinds is missing engine TIER2_DECISION_KINDS entry "${k}".`);
+    }
+  }
+  for (const k of tier2Decisions) {
+    if (!engineTier2Set.has(k)) {
+      errors.push(`Tier 2 decisionKinds contains "${k}" which is not in engine TIER2_DECISION_KINDS.`);
+    }
+  }
+
+  const engineTier3Set = new Set<string>(TIER3_DECISION_KINDS);
+  const invTier3Set = new Set<string>(tier3Decisions);
+  for (const k of TIER3_DECISION_KINDS) {
+    if (!invTier3Set.has(k)) {
+      errors.push(`Tier 3 decisionKinds is missing engine TIER3_DECISION_KINDS entry "${k}".`);
+    }
+  }
+  for (const k of tier3Decisions) {
+    if (!engineTier3Set.has(k)) {
+      errors.push(`Tier 3 decisionKinds contains "${k}" which is not in engine TIER3_DECISION_KINDS.`);
+    }
+  }
+
   const queries = Array.isArray(inv.queries) ? inv.queries : [];
   const seenQueries = new Set<string>();
+  const tier1Queries: string[] = [];
+  const tier2Queries: string[] = [];
+  const tier3Queries: string[] = [];
   let t1Q = 0;
   let t2Q = 0;
   let t3Q = 0;
@@ -273,10 +310,18 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     if (!VALID_STATUSES.has(String(q.verificationStatus))) {
       errors.push(`${label}: invalid verificationStatus "${String(q.verificationStatus)}".`);
     }
-    if (q.tier === "star_system") t1Q += 1;
-    else if (q.tier === "province") t2Q += 1;
-    else if (q.tier === "galactic") t3Q += 1;
-    else errors.push(`${label}: invalid tier "${String(q.tier)}".`);
+    if (q.tier === "star_system") {
+      t1Q += 1;
+      if (typeof q.queryName === "string") tier1Queries.push(q.queryName);
+    } else if (q.tier === "province") {
+      t2Q += 1;
+      if (typeof q.queryName === "string") tier2Queries.push(q.queryName);
+    } else if (q.tier === "galactic") {
+      t3Q += 1;
+      if (typeof q.queryName === "string") tier3Queries.push(q.queryName);
+    } else {
+      errors.push(`${label}: invalid tier "${String(q.tier)}".`);
+    }
   }
 
   // Exact count checks for pure queries: 18 + 11 + 5 = 34
@@ -287,7 +332,7 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     errors.push(`Expected 34 total queries, found ${queries.length}.`);
   }
 
-  // Exact 34/34 1:1 parity between inventory queries and engine/rules/queries/index.ts exports
+  // Exact 34/34 1:1 parity (global + per-tier) between inventory queries and engine/rules/queries/index.ts exports
   const engineQueryNames = rulesQueries.ALL_QUERY_NAMES;
   if (engineQueryNames.length !== 34) {
     errors.push(`Engine ALL_QUERY_NAMES expected 34 entries, found ${engineQueryNames.length}.`);
@@ -310,6 +355,24 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
       errors.push(`engine/rules/queries/index.ts is missing exported query function "${qName}".`);
     }
   }
+
+  const checkTierQueryParity = (
+    tierLabel: string,
+    engineList: readonly string[],
+    invList: readonly string[],
+  ): void => {
+    const eSet = new Set<string>(engineList);
+    const iSet = new Set<string>(invList);
+    for (const qName of engineList) {
+      if (!iSet.has(qName)) errors.push(`${tierLabel} queries is missing engine query "${qName}".`);
+    }
+    for (const qName of invList) {
+      if (!eSet.has(qName)) errors.push(`${tierLabel} queries contains "${qName}" not in engine ${tierLabel} queries.`);
+    }
+  };
+  checkTierQueryParity("Tier 1", rulesQueries.TIER1_QUERY_NAMES, tier1Queries);
+  checkTierQueryParity("Tier 2", rulesQueries.TIER2_QUERY_NAMES, tier2Queries);
+  checkTierQueryParity("Tier 3", rulesQueries.GALACTIC_QUERY_NAMES, tier3Queries);
 
   const variants = Array.isArray(inv.variants) ? inv.variants : [];
   const seenVariantIds = new Set<string>();
