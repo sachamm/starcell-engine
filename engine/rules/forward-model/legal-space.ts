@@ -1,14 +1,15 @@
 /**
  * Phase 3.0 Public-Only `LegalActionSpace` reconstructible strictly from
- * `(ObservedStateV2, PublicRules)` without ever inspecting authoritative `GameState`.
+ * `(ObservedStateV2, PublicRules, activePrompt?)` without ever inspecting authoritative `GameState`.
  *
  * Guarantees V4 noninterference: legal actions, categories, and canonical ordering
  * depend ONLY on publicly observable state and manifest declaration order.
  */
 
-import type { ActionPayload } from "../../core/actions.js";
-import { canonicalStringify } from "../../core/canonical.js";
-import type { LegalActionSet } from "../legal/types.js";
+import type { ActionPayload, GameAction } from "../../core/actions.js";
+import { canonicalStringify, compareOrdinal, deepCloneJson } from "../../core/canonical.js";
+import type { WireDecisionRequest } from "../../core/session.js";
+import type { ActionBuilder, LegalActionSet } from "../legal/types.js";
 import type {
   ActionCategorySummary,
   AgentRng,
@@ -16,6 +17,8 @@ import type {
   ObservedStateV2,
   PublicRules,
 } from "./types.js";
+
+export type ActivePromptHint = Pick<WireDecisionRequest, "kind" | "context">;
 
 /**
  * Constructs a `LegalActionSpace` from an ordered list of canonical `ActionPayload`s.
@@ -75,17 +78,20 @@ export function createLegalActionSpace(actions: readonly ActionPayload[]): Legal
 }
 
 /**
- * Reconstructs the public-only `LegalActionSpace` strictly from `(obs, rules)`.
+ * Reconstructs the public-only `LegalActionSpace` strictly from `(obs, rules, activePrompt?)`.
  *
- * Canonical ordering follows `obs.planets` and `planet.environs` (manifest declaration order),
- * NEVER sorting public entities by ID string (preserving R4 ID-Renaming Invariance).
- *
- * For `hq.sweep` in `relocatable_extension`, enumerates ALL publicly HQ-eligible environs
- * where Hegemony has eligible searchers — completely independent of actual HQ location (V4).
+ * - Canonical ordering follows `obs.planets` and `planet.environs` (manifest declaration order),
+ *   NEVER sorting public entities by ID string (preserving R4 ID-Renaming Invariance).
+ * - When `activePrompt` is supplied (live authoritative decision contract), emits ONLY actions
+ *   matching that `DecisionKind` and authoritative payload contract — NEVER emitting synthetic
+ *   `advance_phase` actions.
+ * - For `hq.sweep` in `relocatable_extension`, enumerates ALL publicly HQ-eligible environs
+ *   where Hegemony has eligible searchers — completely independent of actual HQ location (V4).
  */
 export function buildLegalActionSpace(
   obs: ObservedStateV2,
   rules: PublicRules,
+  activePrompt?: ActivePromptHint | null,
 ): LegalActionSpace {
   if (obs.terminalOutcome !== null) {
     return createLegalActionSpace([]);
@@ -94,12 +100,186 @@ export function buildLegalActionSpace(
   const actions: ActionPayload[] = [];
   const role = obs.viewerRole;
   const hqMode = rules.ruleset.hqMode ?? "disabled";
-
-  // Build manifest-ordered environ list from ObservedStateV2 (already manifest-ordered).
   const allEnvirons = obs.planets.flatMap((p) => p.environs);
 
+  // -------------------------------------------------------------------------
+  // Authoritative Active-Prompt Mode (matches live IntentKernel contracts)
+  // -------------------------------------------------------------------------
+  if (activePrompt !== undefined && activePrompt !== null) {
+    const ctx = activePrompt.context;
+    switch (activePrompt.kind) {
+      case "setup.placeForces": {
+        const controlledPlanetIds = new Set(
+          obs.planets.filter((p) => p.actualController === role).map((p) => p.id),
+        );
+        const eligibleEnvirons =
+          controlledPlanetIds.size > 0
+            ? allEnvirons.filter((e) => controlledPlanetIds.has(e.planetId))
+            : allEnvirons;
+        for (const env of eligibleEnvirons) {
+          actions.push({
+            type: "setup.placeForces",
+            data: {
+              place_starting_forces: env.id,
+              planetId: env.planetId,
+              environId: env.id,
+            },
+          });
+        }
+        if (actions.length === 0) {
+          actions.push({ type: "setup.placeForces", data: {} });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "setup.assignPossessions": {
+        actions.push({ type: "setup.assignPossessions", data: {} });
+        return createLegalActionSpace(actions);
+      }
+
+      case "ops.begin_movement": {
+        actions.push({ type: "ops.begin_movement", data: { pass: true } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "ops.move": {
+        for (const srcEnv of allEnvirons) {
+          const ownUnits = srcEnv.military.filter(
+            (m) => m.kind === "revealed_unit" && m.role === role && m.mobile,
+          );
+          for (const unit of ownUnits) {
+            if (unit.kind !== "revealed_unit") continue;
+            for (const dstEnv of allEnvirons) {
+              if (dstEnv.id === srcEnv.id || dstEnv.planetId !== srcEnv.planetId) continue;
+              actions.push({
+                type: "ops.move",
+                data: {
+                  unitId: unit.unitId,
+                  fromEnvironId: srcEnv.id,
+                  destinationEnvironId: dstEnv.id,
+                  moverIds: [unit.unitId],
+                },
+              });
+            }
+          }
+        }
+        actions.push({ type: "ops.move", data: { pass: true } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "combat.declare": {
+        const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : undefined;
+        actions.push({
+          type: "combat.declare",
+          data: { attack: true, ...(envId !== undefined ? { environId: envId } : {}) },
+        });
+        actions.push({
+          type: "combat.declare",
+          data: { attack: false, ...(envId !== undefined ? { environId: envId } : {}) },
+        });
+        return createLegalActionSpace(actions);
+      }
+
+      case "combat.order": {
+        const eligibleIds = Array.isArray(ctx["eligibleEnvironIds"])
+          ? (ctx["eligibleEnvironIds"] as readonly string[])
+          : Array.isArray(ctx["remainingEnvironIds"])
+            ? (ctx["remainingEnvironIds"] as readonly string[])
+            : allEnvirons.map((e) => e.id);
+        for (const environId of eligibleIds) {
+          actions.push({ type: "combat.order", data: { environId } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "search.declare": {
+        const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : undefined;
+        const remaining = Array.isArray(ctx["remainingSearchTypes"])
+          ? (ctx["remainingSearchTypes"] as readonly string[])
+          : ["operative", "military"];
+        for (const st of remaining) {
+          actions.push({
+            type: "search.declare",
+            data: { searchType: st, ...(envId !== undefined ? { environId: envId } : {}) },
+          });
+        }
+        actions.push({
+          type: "search.declare",
+          data: { pass: true, ...(envId !== undefined ? { environId: envId } : {}) },
+        });
+        return createLegalActionSpace(actions);
+      }
+
+      case "hq.sweep": {
+        if (role === "hegemony" && hqMode === "relocatable_extension") {
+          for (const env of allEnvirons) {
+            const hasOwnMilitary = env.military.some((m) => m.role === "hegemony");
+            const hasOwnOperative = env.operatives.some(
+              (o) => o.role === "hegemony" && o.lane !== "eliminated",
+            );
+            if (hasOwnMilitary || hasOwnOperative) {
+              actions.push({
+                type: "hq.sweep",
+                data: { environId: env.id, mode: hasOwnOperative ? "character" : "military" },
+              });
+            }
+          }
+        }
+        actions.push({ type: "hq.sweep", data: { pass: true } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "hq.initiateRelocation": {
+        if (
+          role === "insurgent" &&
+          hqMode === "relocatable_extension" &&
+          obs.hq.mode === "relocatable_extension" &&
+          obs.hq.role === "insurgent" &&
+          !obs.hq.destroyed &&
+          obs.hq.cooldownRemainingPlayerTurns === 0 &&
+          obs.hq.inTransitDestinationPlanetId === null
+        ) {
+          const cost = obs.tier === "galactic" ? 4 : 2;
+          const balance = obs.hq.privateBalance ?? cost;
+          if (balance >= cost) {
+            for (const env of allEnvirons) {
+              const hasHegemonyMilitary = env.military.some((m) => m.role === "hegemony");
+              if (!hasHegemonyMilitary && env.id !== obs.hq.locationEnvironId) {
+                actions.push({
+                  type: "hq.initiateRelocation",
+                  data: { destinationEnvironId: env.id, destinationPlanetId: env.planetId },
+                });
+              }
+            }
+          }
+        }
+        actions.push({ type: "hq.initiateRelocation", data: { pass: true } });
+        return createLegalActionSpace(actions);
+      }
+
+      case "galactic.declareTaxation": {
+        for (const rate of ["full", "reduced", "waived"] as const) {
+          actions.push({ type: "galactic.declareTaxation", data: { taxRate: rate } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      default: {
+        actions.push({ type: activePrompt.kind, data: { pass: true } });
+        return createLegalActionSpace(actions);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
+  // -------------------------------------------------------------------------
   // 1. Movement micro-actions for viewer's own revealed units
-  if (obs.phase === "movement" || obs.phase === "surface_movement_and_landings" || obs.phase === "interplanetary_movement") {
+  if (
+    obs.phase === "movement" ||
+    obs.phase === "surface_movement_and_landings" ||
+    obs.phase === "interplanetary_movement"
+  ) {
     for (const srcEnv of allEnvirons) {
       const ownUnits = srcEnv.military.filter(
         (m) => m.kind === "revealed_unit" && m.role === role,
@@ -120,6 +300,7 @@ export function buildLegalActionSpace(
             data: {
               unitId: unit.unitId,
               fromEnvironId: srcEnv.id,
+              destinationEnvironId: dstEnv.id,
               toEnvironId: dstEnv.id,
             },
           });
@@ -136,7 +317,7 @@ export function buildLegalActionSpace(
       if (hasOwn && hasEnemy) {
         actions.push({
           type: "combat.declare",
-          data: { environId: env.id },
+          data: { environId: env.id, attack: true },
         });
       }
     }
@@ -209,7 +390,7 @@ export function buildLegalActionSpace(
     }
   }
 
-  // 6. Always allow passing / advancing phase
+  // 6. Phase advancement in headless forward-model rollouts (only when no active authoritative prompt)
   actions.push({
     type: "advance_phase",
     data: { fromPhase: obs.phase },
@@ -219,20 +400,69 @@ export function buildLegalActionSpace(
 }
 
 /**
- * Wraps a Phase 1 `LegalActionSet` into a V2 `LegalActionSpace`.
+ * Wraps a Phase 1 `LegalActionSet` (both `enumerated` and composed `ActionBuilder`)
+ * into a deterministic V2 `LegalActionSpace` using bounded BFS enumeration.
  */
-export function wrapLegacyLegalActionSet(legal: LegalActionSet): LegalActionSpace {
+export function wrapLegacyLegalActionSet(
+  legal: LegalActionSet,
+  maxComposedCandidates = 64,
+  maxVisitedDrafts = 256,
+): LegalActionSpace {
   if (legal.mode === "enumerated") {
     const payloads: ActionPayload[] = legal.actions.map((a) => ({
       type: a.kind,
-      data: a.payload,
+      data: deepCloneJson(a.payload),
     }));
     return createLegalActionSpace(payloads);
   }
-  // For composed builders, provide a minimal commit-only snapshot if immediately committable.
-  const built = legal.builder.build({});
-  if (built !== null) {
-    return createLegalActionSpace([{ type: built.kind, data: built.payload }]);
+
+  const builder: ActionBuilder = legal.builder;
+  const collected: GameAction[] = [];
+  const seen = new Set<string>();
+  const queue: Readonly<Record<string, unknown>>[] = [{}];
+  const visitedDrafts = new Set<string>([canonicalStringify({})]);
+
+  const tryCollect = (draft: Readonly<Record<string, unknown>>): void => {
+    if (collected.length >= maxComposedCandidates) return;
+    const built = builder.build(draft);
+    if (built === null) return;
+    const cloned = deepCloneJson(built);
+    const key = canonicalStringify(cloned);
+    if (!seen.has(key)) {
+      seen.add(key);
+      collected.push(cloned);
+    }
+  };
+
+  while (queue.length > 0 && collected.length < maxComposedCandidates) {
+    const draft = queue.shift()!;
+    const opts = builder.describe(draft);
+    if (opts.canCommit) {
+      tryCollect(draft);
+    }
+    const enabled = [...opts.options]
+      .filter((entry) => entry.enabled)
+      .sort((a, b) => compareOrdinal(a.id, b.id));
+
+    for (const entry of enabled) {
+      if (collected.length >= maxComposedCandidates) break;
+      const nextDraft: Record<string, unknown> = {
+        ...draft,
+        [opts.step]: entry.id,
+        ...(entry.data ?? {}),
+      };
+      const draftKey = canonicalStringify(nextDraft);
+      if (!visitedDrafts.has(draftKey)) {
+        if (visitedDrafts.size >= maxVisitedDrafts) break;
+        visitedDrafts.add(draftKey);
+        queue.push(nextDraft);
+      }
+    }
   }
-  return createLegalActionSpace([]);
+
+  const payloads: ActionPayload[] = collected.map((a) => ({
+    type: a.kind,
+    data: a.payload,
+  }));
+  return createLegalActionSpace(payloads);
 }

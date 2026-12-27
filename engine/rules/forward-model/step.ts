@@ -5,6 +5,10 @@
  *   arbitrary multi-step rollouts (`step(simState, action, chance).state` has type `SimState`).
  * - Copy-on-write structural sharing: touches ONLY modified entities/maps (zero `deepCloneJson`)
  *   so median `step()` runs well under `30 µs` (Tiers 1–2) and `75 µs` (Tier 3).
+ * - Preserves the exact Tier 3 Galactic 4-player-turn cycle (`turnSlot: 1 -> 2 -> 3 -> 4 -> nextTurn slot 1`)
+ *   with monotonic `playerTurnOrdinal` and mid-turn / end-of-turn checkpoints.
+ * - Evaluates terminal rollout outcomes using `state.victorySchedule` matching
+ *   `evaluateTurnLimitVictory()` in `engine/rules/victory.ts`.
  * - Resolves all randomness strictly through `ChanceSource` (supporting both `RngChanceSource`
  *   and `EnumeratingChanceSource`).
  */
@@ -16,7 +20,9 @@ import type {
   ChanceSource,
   ForwardModelEvent,
   ForwardStepResult,
+  ObservedTerminalOutcome,
   RulesEnvironState,
+  RulesGalacticState,
   RulesState,
   RulesUnitState,
 } from "./types.js";
@@ -43,7 +49,7 @@ const T2_PHASE_ORDER = [
   "control_checkpoint_victory",
 ] as const;
 
-const T3_PHASE_ORDER = [
+const T3_PT1_PHASES = [
   "galactic_event",
   "resource_administration",
   "strategic_assignment",
@@ -53,38 +59,242 @@ const T3_PHASE_ORDER = [
   "environ_military_combat",
   "opposing_search",
   "active_missions",
-  "control_checkpoint_victory",
 ] as const;
 
-function nextPhaseForTier(state: RulesState): {
+const T3_PT2_PHASES = [
+  "interplanetary_movement",
+  "character_movement",
+  "surface_movement_and_landings",
+  "environ_military_combat",
+  "opposing_search",
+  "active_missions",
+  "mid_turn_checkpoint",
+] as const;
+
+const T3_PT3_PHASES = [
+  "interplanetary_movement",
+  "character_movement",
+  "surface_movement_and_landings",
+  "environ_military_combat",
+  "opposing_search",
+  "active_missions",
+] as const;
+
+const T3_PT4_PHASES = [
+  "interplanetary_movement",
+  "character_movement",
+  "surface_movement_and_landings",
+  "environ_military_combat",
+  "opposing_search",
+  "active_missions",
+  "end_of_turn_checkpoint",
+] as const;
+
+/**
+ * Evaluates Insurgent VP and terminal outcome strictly from `state.victorySchedule`,
+ * matching `computeInsurgentVp()` / `evaluateTurnLimitVictory()` in `engine/rules/victory.ts`.
+ */
+export function evaluateForwardModelVictory(
+  state: RulesState,
+  reason: "turn_limit_vp" | "instant_victory" = "turn_limit_vp",
+): ObservedTerminalOutcome {
+  const schedule = state.victorySchedule;
+  let insurgentVp = 0;
+
+  for (const planetId of state.planetOrder) {
+    const planet = state.planets[planetId];
+    if (planet === undefined) continue;
+    if (planet.controlState === "insurgent_controlled" || planet.controlState === "insurgent_state") {
+      insurgentVp += schedule.insurgentControlledPlanet;
+    } else if (planet.controlState === "rebellion" || planet.controlState === "in_rebellion") {
+      insurgentVp += schedule.rebellionPlanet;
+    } else if (planet.loyalty === -2) {
+      insurgentVp += schedule.unrestNonRebellionPlanet;
+    } else if (planet.loyalty === 2) {
+      insurgentVp += schedule.patrioticPlanet;
+    }
+  }
+
+  const seenOperatives = new Set<string>();
+  for (const env of Object.values(state.environs)) {
+    for (const op of env.operatives) {
+      if (seenOperatives.has(op.id)) continue;
+      seenOperatives.add(op.id);
+      if (op.lane === "eliminated") {
+        insurgentVp +=
+          op.role === "hegemony"
+            ? schedule.killedEnemyOperative
+            : schedule.killedFriendlyOperative;
+      } else if (op.lane === "prisoner") {
+        insurgentVp +=
+          op.role === "hegemony"
+            ? schedule.capturedEnemyOperative
+            : schedule.capturedFriendlyOperative;
+      }
+    }
+  }
+
+  if (state.intelObjective.insurgent) {
+    insurgentVp += schedule.insurgentIntelObjective;
+  }
+  if (state.intelObjective.hegemony) {
+    insurgentVp += schedule.hegemonyIntelObjective;
+  }
+
+  const winner: Role = insurgentVp >= schedule.vpThreshold ? "insurgent" : "hegemony";
+  return {
+    winner,
+    reason,
+    finalVp: {
+      insurgent: insurgentVp,
+      hegemony: insurgentVp === 0 ? 0 : -insurgentVp,
+    },
+  };
+}
+
+interface NextPhaseTransition {
   readonly phase: string;
   readonly turn: number;
   readonly activeTurnRole: Role;
+  readonly galactic: RulesGalacticState | null;
+  readonly runCheckpoint: boolean;
+  readonly playerTurnEnded: boolean;
   readonly terminal: boolean;
-} {
-  const order =
-    state.tier === "galactic"
-      ? T3_PHASE_ORDER
-      : state.tier === "province"
-        ? T2_PHASE_ORDER
-        : T1_PHASE_ORDER;
+}
 
-  const idx = (order as readonly string[]).indexOf(state.phase);
-  if (idx >= 0 && idx < order.length - 1) {
+function nextPhaseForTier(state: RulesState): NextPhaseTransition {
+  if (state.tier === "galactic") {
+    const curGalactic: RulesGalacticState = state.galactic ?? {
+      turnSlot: state.activeTurnRole === "insurgent" ? 1 : 2,
+      playerTurnOrdinal: Math.max(1, (state.turn - 1) * 4 + (state.activeTurnRole === "insurgent" ? 1 : 2)),
+      activeAssignmentCardId: null,
+      assignmentQueue: [],
+      planetarySecrets: {},
+    };
+    const slot = curGalactic.turnSlot;
+    const slotPhases: readonly string[] =
+      slot === 1
+        ? T3_PT1_PHASES
+        : slot === 2
+          ? T3_PT2_PHASES
+          : slot === 3
+            ? T3_PT3_PHASES
+            : T3_PT4_PHASES;
+
+    const idx = slotPhases.indexOf(state.phase);
+    if (idx >= 0 && idx < slotPhases.length - 1) {
+      const nextPhase = slotPhases[idx + 1]!;
+      return {
+        phase: nextPhase,
+        turn: state.turn,
+        activeTurnRole: state.activeTurnRole,
+        galactic: curGalactic,
+        runCheckpoint: nextPhase === "mid_turn_checkpoint" || nextPhase === "end_of_turn_checkpoint",
+        playerTurnEnded: false,
+        terminal: false,
+      };
+    }
+
+    // End of current player-turn slot -> advance slot 1->2->3->4->(nextTurn, slot 1)
+    if (slot === 1) {
+      return {
+        phase: T3_PT2_PHASES[0],
+        turn: state.turn,
+        activeTurnRole: "hegemony",
+        galactic: {
+          ...curGalactic,
+          turnSlot: 2,
+          playerTurnOrdinal: curGalactic.playerTurnOrdinal + 1,
+        },
+        runCheckpoint: false,
+        playerTurnEnded: true,
+        terminal: false,
+      };
+    }
+    if (slot === 2) {
+      // Mid-turn checkpoint completed -> advance to PT3 (Insurgent) in SAME game turn!
+      return {
+        phase: T3_PT3_PHASES[0],
+        turn: state.turn,
+        activeTurnRole: "insurgent",
+        galactic: {
+          ...curGalactic,
+          turnSlot: 3,
+          playerTurnOrdinal: curGalactic.playerTurnOrdinal + 1,
+        },
+        runCheckpoint: state.phase !== "mid_turn_checkpoint",
+        playerTurnEnded: true,
+        terminal: false,
+      };
+    }
+    if (slot === 3) {
+      return {
+        phase: T3_PT4_PHASES[0],
+        turn: state.turn,
+        activeTurnRole: "hegemony",
+        galactic: {
+          ...curGalactic,
+          turnSlot: 4,
+          playerTurnOrdinal: curGalactic.playerTurnOrdinal + 1,
+        },
+        runCheckpoint: false,
+        playerTurnEnded: true,
+        terminal: false,
+      };
+    }
+
+    // End of slot 4 (end_of_turn_checkpoint) -> check turn limit or advance Game Turn to slot 1
+    const nextTurn = state.turn + 1;
+    if (nextTurn > state.turnLimit) {
+      return {
+        phase: "game_over",
+        turn: state.turn,
+        activeTurnRole: "hegemony",
+        galactic: curGalactic,
+        runCheckpoint: state.phase !== "end_of_turn_checkpoint",
+        playerTurnEnded: true,
+        terminal: true,
+      };
+    }
     return {
-      phase: order[idx + 1]!,
-      turn: state.turn,
-      activeTurnRole: state.activeTurnRole,
+      phase: T3_PT1_PHASES[0],
+      turn: nextTurn,
+      activeTurnRole: "insurgent",
+      galactic: {
+        ...curGalactic,
+        turnSlot: 1,
+        playerTurnOrdinal: curGalactic.playerTurnOrdinal + 1,
+      },
+      runCheckpoint: state.phase !== "end_of_turn_checkpoint",
+      playerTurnEnded: true,
       terminal: false,
     };
   }
 
-  // End of current player's turn sequence -> flip role or advance turn
+  // Tiers 1 & 2 (2 player turns per Game Turn)
+  const order = state.tier === "province" ? T2_PHASE_ORDER : T1_PHASE_ORDER;
+  const idx = (order as readonly string[]).indexOf(state.phase);
+  if (idx >= 0 && idx < order.length - 1) {
+    const nextPhase = order[idx + 1]!;
+    return {
+      phase: nextPhase,
+      turn: state.turn,
+      activeTurnRole: state.activeTurnRole,
+      galactic: null,
+      runCheckpoint: nextPhase === "control_checkpoint_victory",
+      playerTurnEnded: false,
+      terminal: false,
+    };
+  }
+
   if (state.activeTurnRole === "insurgent") {
     return {
       phase: order[0]!,
       turn: state.turn,
       activeTurnRole: "hegemony",
+      galactic: null,
+      runCheckpoint: false,
+      playerTurnEnded: true,
       terminal: false,
     };
   }
@@ -95,6 +305,9 @@ function nextPhaseForTier(state: RulesState): {
       phase: "game_over",
       turn: state.turn,
       activeTurnRole: state.activeTurnRole,
+      galactic: null,
+      runCheckpoint: false,
+      playerTurnEnded: true,
       terminal: true,
     };
   }
@@ -103,6 +316,9 @@ function nextPhaseForTier(state: RulesState): {
     phase: order[0]!,
     turn: nextTurn,
     activeTurnRole: "insurgent",
+    galactic: null,
+    runCheckpoint: false,
+    playerTurnEnded: true,
     terminal: false,
   };
 }
@@ -131,8 +347,11 @@ export function step<S extends RulesState>(
   switch (action.type) {
     case "ops.move":
     case "move_unit": {
+      if (data["pass"] === true) {
+        return { state: { ...state, obsSeq: state.obsSeq + 1 } as S, events, terminal: false, outcome: null };
+      }
       const unitId = data["unitId"] as UnitId | undefined;
-      const toEnvironId = data["toEnvironId"] as EnvironId | undefined;
+      const toEnvironId = (data["destinationEnvironId"] ?? data["toEnvironId"]) as EnvironId | undefined;
       if (unitId === undefined || toEnvironId === undefined) {
         return { state, events, terminal: false, outcome: null };
       }
@@ -173,6 +392,9 @@ export function step<S extends RulesState>(
 
     case "combat.declare":
     case "military_combat": {
+      if (data["attack"] === false) {
+        return { state: { ...state, obsSeq: state.obsSeq + 1 } as S, events, terminal: false, outcome: null };
+      }
       const environId = data["environId"] as EnvironId | undefined;
       if (environId === undefined) {
         return { state, events, terminal: false, outcome: null };
@@ -198,7 +420,6 @@ export function step<S extends RulesState>(
         return { state, events, terminal: false, outcome: null };
       }
 
-      // Reveal participating units and apply 1 casualty to the losing side on decisive roll.
       const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
       const removedIds = new Set<UnitId>();
 
@@ -244,6 +465,9 @@ export function step<S extends RulesState>(
 
     case "search.declare":
     case "hq.sweep": {
+      if (data["pass"] === true) {
+        return { state: { ...state, obsSeq: state.obsSeq + 1 } as S, events, terminal: false, outcome: null };
+      }
       const environId = data["environId"] as EnvironId | undefined;
       if (environId === undefined) {
         return { state, events, terminal: false, outcome: null };
@@ -275,6 +499,9 @@ export function step<S extends RulesState>(
     }
 
     case "hq.initiateRelocation": {
+      if (data["pass"] === true) {
+        return { state: { ...state, obsSeq: state.obsSeq + 1 } as S, events, terminal: false, outcome: null };
+      }
       const dstEnvId = data["destinationEnvironId"] as EnvironId | undefined;
       const dstPlanetId = data["destinationPlanetId"] as PlanetId | undefined;
       if (
@@ -331,7 +558,7 @@ export function step<S extends RulesState>(
     case "concede": {
       const concedingRole = (data["role"] as Role | undefined) ?? state.activeTurnRole;
       const winner: Role = concedingRole === "insurgent" ? "hegemony" : "insurgent";
-      const outcome = {
+      const outcome: ObservedTerminalOutcome = {
         winner,
         reason: "concession",
         finalVp: { insurgent: 0, hegemony: 0 },
@@ -353,8 +580,10 @@ export function step<S extends RulesState>(
     default: {
       const next = nextPhaseForTier(state);
       let nextHq = state.hq;
+
+      // 1. Relocation completion / arrival check strictly BEFORE victory evaluation
       if (
-        next.phase === "control_checkpoint_victory" &&
+        next.runCheckpoint &&
         state.hq.mode === "relocatable_extension" &&
         state.hq.inTransitDestinationEnvironId !== null
       ) {
@@ -371,31 +600,32 @@ export function step<S extends RulesState>(
           departureDetected: false,
           hqRevealed: keepRevealed,
         };
-      } else if (next.activeTurnRole !== state.activeTurnRole && state.hq.cooldownRemainingPlayerTurns > 0) {
+      }
+
+      // 2. End-of-Player-Turn cooldown decrement (strictly AFTER checkpoint completion)
+      if (next.playerTurnEnded && nextHq.cooldownRemainingPlayerTurns > 0) {
         nextHq = {
-          ...state.hq,
-          cooldownRemainingPlayerTurns: Math.max(0, state.hq.cooldownRemainingPlayerTurns - 1),
+          ...nextHq,
+          cooldownRemainingPlayerTurns: Math.max(0, nextHq.cooldownRemainingPlayerTurns - 1),
         };
       }
 
+      // 3. Terminal evaluation using real victorySchedule
       if (next.terminal) {
-        const outcome = {
-          winner: "hegemony" as Role,
-          reason: "turn_limit_vp",
-          finalVp: { insurgent: 0, hegemony: 0 },
-        };
+        const outcome = evaluateForwardModelVictory(state, "turn_limit_vp");
         const nextState = {
           ...state,
           obsSeq: state.obsSeq + 1,
           turn: next.turn,
           phase: "game_over",
           activeTurnRole: next.activeTurnRole,
+          galactic: next.galactic,
           hq: nextHq,
           waitingOn: [],
           hasActiveDecision: false,
           terminalOutcome: outcome,
         } as S;
-        events.push({ kind: "game.ended", data: { reason: "turn_limit_vp" } });
+        events.push({ kind: "game.ended", data: { reason: outcome.reason, winner: outcome.winner } });
         return { state: nextState, events, terminal: true, outcome };
       }
 
@@ -405,6 +635,7 @@ export function step<S extends RulesState>(
         turn: next.turn,
         phase: next.phase,
         activeTurnRole: next.activeTurnRole,
+        galactic: next.galactic,
         hq: nextHq,
       } as S;
       events.push({ kind: "phase.advanced", data: { turn: next.turn, phase: next.phase } });

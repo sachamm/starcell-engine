@@ -11,7 +11,7 @@
  */
 
 import { deepCloneJson } from "../../core/canonical.js";
-import type { UnitTemplateDef } from "../../core/campaign.js";
+import type { UnitTemplateDef, VictoryScheduleDef } from "../../core/campaign.js";
 import type { HqMode } from "../../core/config.js";
 import type { EnvironId, PlanetId, Role, UnitId, UnitTemplateId } from "../../core/ids.js";
 import {
@@ -38,6 +38,30 @@ import type {
   SimState,
 } from "./types.js";
 
+const DEFAULT_VICTORY_SCHEDULE: VictoryScheduleDef = {
+  vpThreshold: 12,
+  insurgentControlledPlanet: 9,
+  rebellionPlanet: 6,
+  unrestNonRebellionPlanet: 3,
+  patrioticPlanet: -2,
+  killedEnemyOperative: 1,
+  killedFriendlyOperative: -1,
+  capturedEnemyOperative: 2,
+  capturedFriendlyOperative: -2,
+  insurgentIntelObjective: 1,
+  hegemonyIntelObjective: -1,
+};
+
+function resolveVictorySchedule(rules: PublicRules): VictoryScheduleDef {
+  const sched = rules.catalog.victorySchedule as Partial<VictoryScheduleDef> | undefined;
+  if (sched !== undefined && typeof sched.vpThreshold === "number") {
+    return deepCloneJson(sched as VictoryScheduleDef);
+  }
+  return {
+    ...DEFAULT_VICTORY_SCHEDULE,
+    ...(rules.ruleset.tier === "galactic" ? { vpThreshold: 26 } : {}),
+  };
+}
 function isObservedStateV2(obs: ObservedState | ObservedStateV2): obs is ObservedStateV2 {
   return "obsSeq" in obs && "hq" in obs && !("actionCount" in obs);
 }
@@ -248,6 +272,7 @@ export function determinize(
       },
     },
     galactic,
+    victorySchedule: resolveVictorySchedule(rules),
     terminalOutcome: obs.terminalOutcome ? deepCloneJson(obs.terminalOutcome) : null,
   };
 
@@ -372,8 +397,9 @@ function buildDeterminizedHq(
 export function projectSimStateForSide(
   state: RulesState,
   viewerRole: Role,
-  _rules?: PublicRules,
+  rules?: PublicRules,
 ): ObservedStateV2 {
+  const possessionCountsVisible = rules?.ruleset.visibility.possessionCountsVisible ?? false;
   const planets: ObservedPlanetV2[] = state.planetOrder.map((planetId) => {
     const planet = state.planets[planetId]!;
     const environs: ObservedEnvironV2[] = planet.environIds.map((envId) => {
@@ -425,11 +451,23 @@ export function projectSimStateForSide(
 
       const military: ObservedMilitaryEntryV2[] = [...revealed, ...concealed];
 
+      const projectedOperatives = env.operatives.map((op) => {
+        const cloned = deepCloneJson(op);
+        if (cloned.role === viewerRole) {
+          return cloned;
+        }
+        return {
+          ...cloned,
+          ownedPossessionIds: null,
+          possessionCount: possessionCountsVisible ? cloned.possessionCount : null,
+        };
+      });
+
       return {
         id: env.id,
         planetId: env.planetId,
         military,
-        operatives: deepCloneJson(env.operatives),
+        operatives: projectedOperatives,
         missionGroups: deepCloneJson(env.missionGroups),
         hasInsurgentCamp: env.hasInsurgentCamp,
         reactionStatus: env.reactionStatus,

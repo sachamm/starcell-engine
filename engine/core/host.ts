@@ -1448,6 +1448,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       return res.ok ? { ok: true } : { ok: false, error: `${res.code}: ${res.message}` };
     }
 
+    if (record.action.type === "session.concede") {
+      const res = this.concede(record.role);
+      return res.ok ? { ok: true } : { ok: false, error: `${res.code}: ${res.message}` };
+    }
+
     if (this.#kernel !== undefined) {
       if (
         record.gameAction === undefined ||

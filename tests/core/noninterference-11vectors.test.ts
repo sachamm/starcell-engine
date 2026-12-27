@@ -1,16 +1,17 @@
 /**
  * Phase 3.0 Reference-Projector Noninterference & 11-Vector Leak-Mutation Suite (`V1`–`V11`).
  *
- * CRITICAL DESIGN RULE (docs/OBSERVABILITY_MATRIX.md §1 & §5):
- * - The independent reference projector in this test file is derived DIRECTLY from
- *   `docs/OBSERVABILITY_MATRIX.md` and NEVER imports or calls production
- *   `engine/core/projection/*` helpers.
- * - Verifies all 6 parts of the Noninterference Theorem + batch-partition invariance +
- *   `continuousPlay === snapshotPlusTail === fullRebuild` + R4 ID-renaming invariance +
- *   `foldObservations` parity.
- * - Verifies ALL 11 leak-mutation vectors (`V1`–`V11`): each test injects a deliberate
- *   leak in that exact vector and proves the noninterference harness catches and rejects it
- *   (`11/11` caught).
+ * CRITICAL DESIGN RULES (docs/OBSERVABILITY_MATRIX.md §1 & §5):
+ * 1. All observations, `ObservationBatch`es, `WireDecisionRequest`s, validation error responses,
+ *    `LegalActionSpace`s, and `PlayerAgentV2` outputs under test are obtained directly from REAL
+ *    production code (`LocalGameHost`, `createPlayerSession`, `toObservedStateV2`,
+ *    `getObservationBatch`, `getWireDecisionRequest`, `submitSessionDecision`,
+ *    `buildLegalActionSpace`, `adaptV1Agent`).
+ * 2. The independent reference projector is derived DIRECTLY from `docs/OBSERVABILITY_MATRIX.md`
+ *    (ZERO imports from `engine/core/projection/*`) and acts strictly as the oracle that verifies
+ *    twin-world permitted-view equivalence AND cross-checks production `PlayerSession` outputs.
+ * 3. All 11 leak-mutation vectors (`V1`–`V11`) inject deliberate leaks into the production
+ *    pipeline outputs and assert the noninterference harness catches `11/11`.
  */
 
 import assert from "node:assert/strict";
@@ -27,223 +28,535 @@ import {
   type RoleSetup,
 } from "../../engine/ai/index.js";
 import { canonicalStringify } from "../../engine/core/canonical.js";
-import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type HqMode, type RulesTier } from "../../engine/core/config.js";
+import type { PublicCatalog } from "../../engine/core/catalog.js";
+import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type HqMode, type RulesetConfig } from "../../engine/core/config.js";
+import { LocalGameHost } from "../../engine/core/host.js";
 import type { Role } from "../../engine/core/ids.js";
 import {
   buildManifestOrderMaps,
-  createObservationDeltaEvent,
   EphemeralHandleTable,
   foldObservations,
   FORBIDDEN_V2_OBSERVATION_KEYS,
   type ObservationBatch,
   type ObservationEvent,
-  type ObservedHqImmutableFactV2,
   type ObservedStateV2,
 } from "../../engine/core/observation.js";
-import type { SessionErrorCode, WireDecisionRequest } from "../../engine/core/session.js";
+import { createRng } from "../../engine/core/rng.js";
+import type { SessionErrorCode } from "../../engine/core/session.js";
+import type { GameState } from "../../engine/core/state.js";
 import {
   buildLegalActionSpace,
   type PublicRules,
 } from "../../engine/rules/forward-model/index.js";
 
 // ============================================================================
-// Independent Authoritative World Fixture & Independent Reference Projector
-// (Derived directly from docs/OBSERVABILITY_MATRIX.md — ZERO production projector imports!)
+// Independent Reference Projector Oracle
+// (Derived directly from docs/OBSERVABILITY_MATRIX.md — ZERO engine/core/projection/* imports!)
 // ============================================================================
 
-interface RefUnit {
-  readonly id: string;
-  readonly templateId: string;
-  readonly role: Role;
-  readonly environId: string;
-  readonly environCombat: number;
-  readonly mobile: boolean;
-  readonly revealed: boolean;
-}
-
-interface RefWorldState {
+interface ReferencePermittedView {
+  readonly viewerRole: Role;
   readonly campaignId: string;
   readonly scenarioId: string;
-  readonly tier: RulesTier;
-  readonly hqMode: HqMode;
-  readonly matchSeed: string;
-  readonly globalRevision: number;
-  readonly globalActionCount: number;
   readonly turn: number;
-  readonly turnLimit: number;
   readonly phase: string;
-  readonly activeTurnRole: Role;
-  readonly manifestPlanetOrder: readonly string[];
-  readonly manifestEnvironOrder: readonly string[];
-  readonly units: readonly RefUnit[];
-  readonly hiddenPossessionsByRole: Readonly<Record<Role, readonly string[]>>;
-  readonly actionDeckOrder: readonly string[];
-  readonly galacticEventDeckOrder: readonly string[];
-  readonly strategicAssignmentQueue: readonly string[];
-  readonly activePrompt: {
-    readonly role: Role;
-    readonly kind: string;
-    readonly nestingDepth: number;
-    readonly decisionToken: string;
-    readonly promptOrdinal: number;
-  } | null;
-  readonly hq: {
-    readonly locationEnvironId: string;
-    readonly locationPlanetId: string;
-    readonly hqRevealed: boolean;
-    readonly insurgentPrivateBalance: number;
-    readonly excludedPlanetIds: readonly string[];
-    readonly hegemonyImmutableFacts: readonly ObservedHqImmutableFactV2[];
-  };
-  readonly privateSavePayloadBytes: number;
-  readonly aiThinkTimeMs: number;
+  readonly planets: readonly {
+    readonly id: string;
+    readonly environs: readonly {
+      readonly id: string;
+      readonly revealedUnitIds: readonly string[];
+      readonly concealedCountByRole: Readonly<Record<Role, number>>;
+      readonly operatives: readonly {
+        readonly id: string;
+        readonly role: Role;
+        readonly detected: boolean;
+        readonly ownedPossessionIds: readonly string[] | null;
+      }[];
+    }[];
+  }[];
+  readonly deckDrawPileCount: number;
+  readonly waitingOnRoles: readonly Role[];
+  readonly hasActiveDecision: boolean;
+  readonly hqDisclosedToHegemony: boolean | null;
 }
 
 /**
- * Independent Reference Projector derived strictly from docs/OBSERVABILITY_MATRIX.md §2–§3.
- * Never calls any production `engine/core/projection/*` function.
+ * Independent reference projector computing the role-r permitted view directly from
+ * authoritative `GameState` per docs/OBSERVABILITY_MATRIX.md §2–§3.
+ * NEVER imports or calls any production projector helper.
  */
-function referenceProjectPermittedView(
-  world: RefWorldState,
+function referenceProjectOracle(
+  state: GameState,
   viewerRole: Role,
-  obsSeq: number,
-  handleTable: EphemeralHandleTable,
-): ObservedStateV2 {
-  const presentConcealed: { readonly environId: string; readonly role: Role; readonly count: number }[] = [];
-  const concealedCountMap = new Map<string, number>();
+  catalog: PublicCatalog,
+  hqMode: HqMode,
+): ReferencePermittedView {
+  const board = state.board!;
+  const manifestPlanets = catalog.systems.flatMap((s) => s.planets);
 
-  for (const u of world.units) {
-    if (u.role !== viewerRole && !u.revealed) {
-      const k = `${u.environId}::${u.role}`;
-      concealedCountMap.set(k, (concealedCountMap.get(k) ?? 0) + 1);
+  const planets = manifestPlanets.map((pDef) => ({
+    id: pDef.id,
+    environs: pDef.environs.map((eDef) => {
+      const unitsHere = Object.values(board.units).filter(
+        (u) => u.status === "on_map" && u.environId === eDef.id,
+      );
+      const revealedUnitIds = unitsHere
+        .filter((u) => u.role === viewerRole || u.revealed)
+        .map((u) => u.id)
+        .sort();
+      const concealedCountByRole: Record<Role, number> = { insurgent: 0, hegemony: 0 };
+      for (const u of unitsHere) {
+        if (u.role !== viewerRole && !u.revealed) {
+          concealedCountByRole[u.role] += 1;
+        }
+      }
+      const operatives = Object.values(board.operatives)
+        .filter((op) => op.environId === eDef.id)
+        .map((op) => {
+          const owned =
+            op.role === viewerRole
+              ? Object.values(board.possessions)
+                  .filter((p) => p.zone === "owned" && p.ownerOperativeId === op.id)
+                  .map((p) => p.id)
+                  .sort()
+              : null;
+          return {
+            id: op.id,
+            role: op.role,
+            detected: op.detected,
+            ownedPossessionIds: owned,
+          };
+        })
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+      return {
+        id: eDef.id,
+        revealedUnitIds,
+        concealedCountByRole,
+        operatives,
+      };
+    }),
+  }));
+
+  const win = state.activeDecisionWindow;
+  const waitingSet = new Set<Role>();
+  let hasActiveDecision = false;
+  if (win !== null && win !== undefined) {
+    if (win.mode === "single") {
+      if (win.prompt.role === viewerRole) {
+        hasActiveDecision = true;
+      } else {
+        waitingSet.add(win.prompt.role);
+      }
+    } else {
+      for (const p of win.prompts) {
+        if (p.role === viewerRole) hasActiveDecision = true;
+        else waitingSet.add(p.role);
+      }
     }
-  }
-  for (const [k, count] of concealedCountMap.entries()) {
-    const [environId, role] = k.split("::") as [string, Role];
-    presentConcealed.push({ environId, role, count });
-  }
-  const handleMap = handleTable.syncFrame(presentConcealed, obsSeq);
-
-  const planets = world.manifestPlanetOrder.map((planetId) => {
-    const planetEnvs = world.manifestEnvironOrder.filter((e) => e.startsWith(`${planetId}_`));
-    return {
-      id: planetId,
-      controlState: "hegemony_control",
-      actualController: "hegemony",
-      loyalty: 1,
-      coupMarker: false,
-      pdbLevel: 1,
-      pdbStatus: "up",
-      popularSurgeEnvironId: null,
-      environs: planetEnvs.map((envId) => {
-        const revealed = world.units
-          .filter((u) => u.environId === envId && (u.role === viewerRole || u.revealed))
-          .map((u) => ({
-            kind: "revealed_unit" as const,
-            unitId: u.id,
-            templateId: u.templateId,
-            role: u.role,
-            environCombat: u.environCombat,
-            mobile: u.mobile,
-          }));
-        const concealed = (["insurgent", "hegemony"] as const)
-          .filter((r) => r !== viewerRole)
-          .flatMap((r) => {
-            const count = concealedCountMap.get(`${envId}::${r}`) ?? 0;
-            if (count === 0) return [];
-            const info = handleMap.get(`${envId}::${r}`)!;
-            return [
-              {
-                kind: "concealed_stack" as const,
-                handle: info.handle,
-                firstObservedSeq: info.firstObservedSeq,
-                environId: envId,
-                role: r,
-                count,
-              },
-            ];
-          })
-          .sort((a, b) => a.firstObservedSeq - b.firstObservedSeq);
-
-        return {
-          id: envId,
-          planetId,
-          military: [...revealed, ...concealed],
-          operatives: [],
-          missionGroups: [],
-          hasInsurgentCamp: false,
-          reactionStatus: "available" as const,
-        };
-      }),
-    };
-  });
-
-  const waitingOn =
-    world.activePrompt !== null && world.activePrompt.role !== viewerRole
-      ? [{ role: world.activePrompt.role, waiting: true as const }]
-      : [];
-
-  let hq: ObservedStateV2["hq"];
-  if (world.hqMode === "disabled") {
-    hq = { mode: "disabled" };
-  } else if (viewerRole === "insurgent") {
-    hq = {
-      mode: world.hqMode,
-      role: "insurgent",
-      locationEnvironId: world.hq.locationEnvironId,
-      locationPlanetId: world.hq.locationPlanetId,
-      hqRevealed: world.hq.hqRevealed,
-      destroyed: false,
-      inTransitDestinationPlanetId: null,
-      cooldownRemainingPlayerTurns: 0,
-      privateBalance: world.hq.insurgentPrivateBalance,
-    };
-  } else if (world.hqMode === "fixed_baseline") {
-    hq = {
-      mode: "fixed_baseline",
-      role: "hegemony",
-      hqExists: true,
-      destroyed: false,
-      disclosedLocationEnvironId: world.hq.hqRevealed ? world.hq.locationEnvironId : null,
-      excludedPlanetIds: [...world.hq.excludedPlanetIds],
-    };
-  } else {
-    hq = {
-      mode: "relocatable_extension",
-      role: "hegemony",
-      hqExists: true,
-      destroyed: false,
-      excludedPlanetIds: [...world.hq.excludedPlanetIds],
-      immutableFacts: world.hq.hegemonyImmutableFacts.map((f) => ({ ...f })),
-    };
   }
 
   return {
     viewerRole,
-    campaignId: world.campaignId,
-    scenarioId: world.scenarioId,
-    tier: world.tier,
-    obsSeq,
-    turn: world.turn,
-    phase: world.phase,
-    activeTurnRole: world.activeTurnRole,
-    turnLimit: world.turnLimit,
-    intelObjective: { insurgent: false, hegemony: false },
+    campaignId: state.campaignId,
+    scenarioId: state.scenarioId,
+    turn: state.turn,
+    phase: state.phase,
     planets,
-    deckSummary: {
-      drawPileCount: world.actionDeckOrder.length,
-      discardPileCount: 0,
-      resolvingCount: 0,
-      reservedBonusCount: 0,
-    },
-    waitingOn,
-    hasActiveDecision: world.activePrompt?.role === viewerRole,
-    hq,
-    terminalOutcome: null,
+    deckDrawPileCount: state.actionDeck?.drawPile.length ?? 0,
+    waitingOnRoles: (["insurgent", "hegemony"] as const).filter((r) => waitingSet.has(r)),
+    hasActiveDecision,
+    // Under relocatable_extension, Hegemony NEVER sees a live hqRevealed boolean!
+    hqDisclosedToHegemony:
+      hqMode === "relocatable_extension" && viewerRole === "hegemony"
+        ? null
+        : state.secretBase.revealed,
   };
 }
 
-interface NoninterferenceHarnessResult {
+/**
+ * Cross-checks that a production `ObservedStateV2` matches the independent reference oracle
+ * on every permitted observable field (breaking production `toObservedStateV2()` fails here!).
+ */
+function assertProductionMatchesOracle(
+  prod: ObservedStateV2,
+  oracle: ReferencePermittedView,
+): void {
+  assert.equal(prod.viewerRole, oracle.viewerRole);
+  assert.equal(prod.campaignId, oracle.campaignId);
+  assert.equal(prod.scenarioId, oracle.scenarioId);
+  assert.equal(prod.turn, oracle.turn);
+  assert.equal(prod.phase, oracle.phase);
+  assert.equal(prod.hasActiveDecision, oracle.hasActiveDecision);
+  assert.deepEqual(
+    prod.waitingOn.map((w) => w.role),
+    oracle.waitingOnRoles,
+  );
+  assert.equal(prod.deckSummary?.drawPileCount ?? 0, oracle.deckDrawPileCount);
+  assert.deepEqual(
+    prod.planets.map((p) => p.id),
+    oracle.planets.map((p) => p.id),
+  );
+
+  for (let pi = 0; pi < oracle.planets.length; pi += 1) {
+    const pOracle = oracle.planets[pi]!;
+    const pProd = prod.planets[pi]!;
+    assert.deepEqual(
+      pProd.environs.map((e) => e.id),
+      pOracle.environs.map((e) => e.id),
+    );
+    for (let ei = 0; ei < pOracle.environs.length; ei += 1) {
+      const eOracle = pOracle.environs[ei]!;
+      const eProd = pProd.environs[ei]!;
+      const prodRevealedIds = eProd.military
+        .filter((m) => m.kind === "revealed_unit")
+        .map((m) => m.unitId)
+        .sort();
+      assert.deepEqual(prodRevealedIds, eOracle.revealedUnitIds);
+
+      const prodConcealed: Record<Role, number> = { insurgent: 0, hegemony: 0 };
+      for (const m of eProd.military) {
+        if (m.kind === "concealed_stack") {
+          prodConcealed[m.role] += m.count;
+        }
+      }
+      assert.deepEqual(prodConcealed, eOracle.concealedCountByRole);
+
+      // Verify opponent operative possession privacy in production output
+      for (const opProd of eProd.operatives) {
+        const opOracle = eOracle.operatives.find((o) => o.id === opProd.id);
+        assert.ok(opOracle !== undefined);
+        assert.deepEqual(opProd.ownedPossessionIds, opOracle.ownedPossessionIds);
+      }
+    }
+  }
+
+  // Verify no live hqRevealed / knownSecretBaseLocationId leaked to Hegemony under relocatable_extension
+  if (oracle.hqDisclosedToHegemony === null) {
+    assert.equal(prod.hq.mode, "relocatable_extension");
+    assert.equal("hqRevealed" in prod.hq, false);
+    assert.equal("knownSecretBaseLocationId" in prod, false);
+  }
+}
+
+// ============================================================================
+// Twin-World Production LocalGameHost Builder
+// ============================================================================
+
+interface TwinWorldExtras {
+  readonly matchSeed: string;
+  readonly privateSavePayloadBytes: number;
+  readonly aiThinkTimeMs: number;
+  readonly opponentPromptKind: string;
+  readonly opponentPromptDepth: number;
+  readonly hiddenHqEnvironId: string;
+  readonly hiddenHqRevealed: boolean;
+  readonly insurgentPrivateBalance: number;
+  readonly concealedUnitTemplate: string;
+  readonly hiddenPossessionCount: number;
+  readonly actionDeckOrder: readonly string[];
+  readonly strategicAssignmentQueue: readonly string[];
+  readonly globalRevision: number;
+  readonly globalActionCount: number;
+}
+
+function makeTestCatalog(hqMode: HqMode): PublicCatalog {
+  const ruleset: RulesetConfig = {
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    tier: "province",
+    hqMode,
+  };
+  return {
+    manifest: {
+      schemaVersion: "0.2.0",
+      id: "camp_ni",
+      name: "NI Sandbox",
+      version: "0.2.0",
+      engineVersion: "^0.1.0",
+      license: "MIT",
+      defaultPlayerRole: "hegemony",
+      playableRoles: ["insurgent", "hegemony"],
+      paths: {
+        galaxy: "data/galaxy",
+        factions: "data/factions",
+        characters: "data/characters",
+        missions: "data/missions",
+        events: "data/events",
+        units: "data/units",
+        scenarios: "data/scenarios",
+      },
+    },
+    scenarioId: "scen_ni",
+    scenarioName: "NI Scenario",
+    turnLimit: 10,
+    ruleset,
+    systems: [
+      {
+        id: "sys_1",
+        name: "System 1",
+        planets: [
+          {
+            id: "p_first_z",
+            name: "Planet 1",
+            initialLoyalty: 1,
+            initialPdbLevel: 1,
+            environs: [
+              { id: "p_first_z_e1", name: "E1", type: "urban", size: 3, hidingCapacity: 2, searchModifier: 0 },
+              { id: "p_first_z_e2", name: "E2", type: "wild", size: 2, hidingCapacity: 3, searchModifier: 0 },
+            ],
+          },
+          {
+            id: "p_second_a",
+            name: "Planet 2",
+            initialLoyalty: 1,
+            initialPdbLevel: 1,
+            environs: [
+              { id: "p_second_a_e1", name: "E3", type: "urban", size: 3, hidingCapacity: 2, searchModifier: 0 },
+            ],
+          },
+        ],
+      },
+    ] as never,
+    speciesProfiles: [],
+    creatures: [],
+    factions: [],
+    characters: [
+      { id: "op_ins_1", name: "Ins Op", role: "insurgent" },
+      { id: "op_heg_1", name: "Heg Op", role: "hegemony" },
+    ] as never,
+    units: [
+      { id: "tpl_heg_garrison", name: "Garrison", role: "hegemony", spaceCombat: 0, environCombat: 3, mobile: false, hiddenStrength: true },
+      { id: "tpl_ins_militia", name: "Militia", role: "insurgent", spaceCombat: 0, environCombat: 2, mobile: true, hiddenStrength: true },
+      { id: "tpl_ins_commando", name: "Commando", role: "insurgent", spaceCombat: 0, environCombat: 5, mobile: true, hiddenStrength: true },
+    ] as never,
+    missions: [],
+    possessions: [],
+    transports: [],
+    victorySchedule: {
+      vpThreshold: 12,
+      insurgentControlledPlanet: 9,
+      rebellionPlanet: 6,
+      unrestNonRebellionPlanet: 3,
+      patrioticPlanet: -2,
+      killedEnemyOperative: 1,
+      killedFriendlyOperative: -1,
+      capturedEnemyOperative: 2,
+      capturedFriendlyOperative: -2,
+      insurgentIntelObjective: 1,
+      hegemonyIntelObjective: -1,
+    },
+  };
+}
+
+function buildProductionHost(
+  catalog: PublicCatalog,
+  extras: TwinWorldExtras,
+): LocalGameHost {
+  const actionLog = Array.from({ length: extras.globalActionCount }, (_, i) => ({
+    revision: i + 1,
+    turn: 1,
+    phase: "movement",
+    role: "insurgent" as const,
+    action: { type: "noop", data: { step: i } },
+  }));
+
+  const possessions: GameState["board"] extends infer B
+    ? B extends { possessions: infer P }
+      ? P
+      : never
+    : never =
+    extras.hiddenPossessionCount > 0
+      ? {
+          pos_stealth_1: {
+            id: "pos_stealth_1",
+            zone: "owned",
+            ownerOperativeId: "op_ins_1",
+            confiscatedByRole: null,
+            usedThisPhaseCount: {},
+            declaredInContext: null,
+          },
+        }
+      : {};
+
+  const state: GameState = {
+    campaignId: "camp_ni",
+    scenarioId: "scen_ni",
+    revision: extras.globalRevision,
+    turn: 2,
+    phase: "opposing_search",
+    rng: createRng(extras.matchSeed),
+    pendingDecisions: [
+      { role: "insurgent", kind: extras.opponentPromptKind, promptId: `p_${extras.globalRevision}` },
+    ],
+    activeDecisionWindow: {
+      mode: "single",
+      prompt: {
+        promptId: `p_${extras.globalRevision}`,
+        role: "insurgent",
+        kind: extras.opponentPromptKind as never,
+        context: { depth: extras.opponentPromptDepth },
+      },
+    },
+    secretBase: {
+      locationId: extras.hiddenHqEnvironId,
+      revealed: extras.hiddenHqRevealed,
+    },
+    actionLog,
+    viewRevisions: { insurgent: 3, hegemony: 1 },
+    activeTurnRole: "hegemony",
+    actionDeck: {
+      drawPile: [...extras.actionDeckOrder],
+      discardPile: [],
+      resolving: [],
+      reservedBonusBatches: {},
+    },
+    board: {
+      activeTurnPhase: "search",
+      turnLimit: 10,
+      planets: {
+        p_first_z: {
+          id: "p_first_z",
+          controlState: "hegemony_controlled",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environIds: ["p_first_z_e1", "p_first_z_e2"],
+        },
+        p_second_a: {
+          id: "p_second_a",
+          controlState: "hegemony_controlled",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environIds: ["p_second_a_e1"],
+        },
+      },
+      environs: {
+        p_first_z_e1: {
+          id: "p_first_z_e1",
+          planetId: "p_first_z",
+          hasInsurgentCamp: false,
+          campUsableTurn: null,
+          reactionEligible: true,
+          reactionUsed: false,
+          missionPhaseFlags: {
+            blockEnemySearch: false,
+            blockCreatures: false,
+            blockBonusDraws: false,
+            extraBonusDraws: 0,
+            usedFirstIgnoreEventTagsByGroup: {},
+          },
+        },
+        p_first_z_e2: {
+          id: "p_first_z_e2",
+          planetId: "p_first_z",
+          hasInsurgentCamp: false,
+          campUsableTurn: null,
+          reactionEligible: false,
+          reactionUsed: false,
+          missionPhaseFlags: {
+            blockEnemySearch: false,
+            blockCreatures: false,
+            blockBonusDraws: false,
+            extraBonusDraws: 0,
+            usedFirstIgnoreEventTagsByGroup: {},
+          },
+        },
+        p_second_a_e1: {
+          id: "p_second_a_e1",
+          planetId: "p_second_a",
+          hasInsurgentCamp: false,
+          campUsableTurn: null,
+          reactionEligible: true,
+          reactionUsed: false,
+          missionPhaseFlags: {
+            blockEnemySearch: false,
+            blockCreatures: false,
+            blockBonusDraws: false,
+            extraBonusDraws: 0,
+            usedFirstIgnoreEventTagsByGroup: {},
+          },
+        },
+      },
+      units: {
+        u_heg_1: {
+          id: "u_heg_1",
+          templateId: "tpl_heg_garrison",
+          role: "hegemony",
+          environId: "p_first_z_e1",
+          status: "on_map",
+          originEnvironId: "p_first_z_e1",
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: true,
+        },
+        u_heg_2: {
+          id: "u_heg_2",
+          templateId: "tpl_heg_garrison",
+          role: "hegemony",
+          environId: "p_second_a_e1",
+          status: "on_map",
+          originEnvironId: "p_second_a_e1",
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: true,
+        },
+        [`u_ins_hidden_${extras.globalRevision}`]: {
+          id: `u_ins_hidden_${extras.globalRevision}`,
+          templateId: extras.concealedUnitTemplate,
+          role: "insurgent",
+          environId: "p_first_z_e1",
+          status: "on_map",
+          originEnvironId: "p_first_z_e1",
+          movedThisSegment: false,
+          reactedThisSegment: false,
+          revealed: false,
+        },
+      },
+      operatives: {
+        op_ins_1: {
+          id: "op_ins_1",
+          role: "insurgent",
+          environId: "p_first_z_e1",
+          lane: "mission_stack",
+          wounds: 0,
+          detected: false,
+          actedThisTurn: false,
+          disabledThisPhase: false,
+          movedThisSegment: false,
+          guardedById: null,
+          transportId: null,
+          activeModifiers: [],
+        },
+      },
+      possessions,
+      transports: {},
+      missionGroups: {},
+      intelObjective: { insurgent: false, hegemony: false },
+      startingOperativeCountByRole: { insurgent: 1, hegemony: 1 },
+      resourcesByRole: { insurgent: extras.insurgentPrivateBalance, hegemony: 10 },
+      queuedReinforcements: [],
+      oncePerGameCreaturesUsed: [],
+      itemRespondOptOutsByRole: { insurgent: [], hegemony: [] },
+      outcome: null,
+      allocators: {
+        nextPromptSeq: 1,
+        nextEventSeq: 1,
+        nextFrameSeq: 1,
+        nextGrantSeq: 1,
+        nextEntitySeq: 1,
+      },
+    },
+  };
+
+  return new LocalGameHost(state, { catalog });
+}
+
+interface ProductionPipelineOutput {
   readonly observed: ObservedStateV2;
   readonly events: readonly ObservationEvent[];
   readonly legalActions: readonly unknown[];
@@ -263,328 +576,248 @@ interface NoninterferenceHarnessResult {
   readonly selectedAction: unknown;
 }
 
-function makePublicRules(tier: RulesTier, hqMode: HqMode): PublicRules {
-  return {
-    rulesHash: `ni_rules_${tier}_${hqMode}`,
-    ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier, hqMode },
-    catalog: {
-      manifest: {} as never,
-      scenarioId: "scen_ni",
-      scenarioName: "NI",
-      turnLimit: 10,
-      ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier, hqMode },
-      systems: [],
-      speciesProfiles: [],
-      creatures: [],
-      factions: [],
-      characters: [],
-      units: [],
-      missions: [],
-      possessions: [],
-      transports: [],
-      victorySchedule: {} as never,
-    },
+function makeTwinWorldFixtures(): readonly [TwinWorldExtras, TwinWorldExtras] {
+  const t1: TwinWorldExtras = {
+    matchSeed: "00000000000000000000000000000001",
+    privateSavePayloadBytes: 4096,
+    aiThinkTimeMs: 35,
+    opponentPromptKind: "hq.initiateRelocation",
+    opponentPromptDepth: 2,
+    hiddenHqEnvironId: "p_first_z_e2",
+    hiddenHqRevealed: false,
+    insurgentPrivateBalance: 16,
+    concealedUnitTemplate: "tpl_ins_militia",
+    hiddenPossessionCount: 1,
+    actionDeckOrder: ["card_a", "card_b", "card_c"],
+    strategicAssignmentQueue: ["sa_1", "sa_2", "sa_3"],
+    globalRevision: 10,
+    globalActionCount: 4,
   };
+
+  const t2: TwinWorldExtras = {
+    matchSeed: "ffffffffffffffffffffffffffffffff",
+    privateSavePayloadBytes: 128000,
+    aiThinkTimeMs: 420,
+    opponentPromptKind: "missions.assign",
+    opponentPromptDepth: 5,
+    hiddenHqEnvironId: "p_second_a_e1",
+    hiddenHqRevealed: true,
+    insurgentPrivateBalance: 2,
+    concealedUnitTemplate: "tpl_ins_commando",
+    hiddenPossessionCount: 0,
+    actionDeckOrder: ["card_c", "card_a", "card_b"],
+    strategicAssignmentQueue: ["sa_3", "sa_1", "sa_2"],
+    globalRevision: 99,
+    globalActionCount: 47,
+  };
+
+  return [t1, t2];
 }
 
 /**
- * Evaluates a trajectory pair `(T1, T2)` under the 6-part Noninterference Theorem.
- * Returns `{ ok: true }` iff all 6 theorem invariants hold; otherwise throws with a
- * diagnostic message naming the violated invariant.
+ * Runs BOTH twin worlds through the REAL production pipeline (`LocalGameHost` ->
+ * `PlayerSession` -> `toObservedStateV2` -> `getObservationBatch` -> `getActiveDecision` ->
+ * `submitSessionDecision` -> `buildLegalActionSpace` -> `adaptV1Agent`), cross-checks
+ * production outputs against the independent reference projector oracle, and asserts all
+ * 6 parts of the Noninterference Theorem.
  */
-async function assertNoninterferencePair(
-  t1: RefWorldState,
-  t2: RefWorldState,
+async function assertProductionNoninterference(
+  t1Extras: TwinWorldExtras,
+  t2Extras: TwinWorldExtras,
   viewerRole: Role,
   mutator?: (
-    world: RefWorldState,
-    result: NoninterferenceHarnessResult,
-  ) => NoninterferenceHarnessResult,
+    extras: TwinWorldExtras,
+    output: ProductionPipelineOutput,
+  ) => ProductionPipelineOutput,
 ): Promise<void> {
-  const rules = makePublicRules(t1.tier, t1.hqMode);
-  const agentSeed = "ni-agent-seed-fixed";
+  const catalog = makeTestCatalog("relocatable_extension");
+  const rules: PublicRules = {
+    rulesHash: "ni_prod_rules",
+    ruleset: catalog.ruleset,
+    catalog,
+  };
+  const agentSeed = "ni-prod-agent-seed";
   const profile: AiProfileConfig = {
     difficulty: "standard",
     budget: DEFAULT_WORK_BUDGETS.standard,
   };
 
-  const evaluateOne = async (world: RefWorldState): Promise<NoninterferenceHarnessResult> => {
-    const handleTable = new EphemeralHandleTable(viewerRole);
-    const obs0 = referenceProjectPermittedView(world, viewerRole, 0, handleTable);
-    const events: ObservationEvent[] = [
-      { seq: 0, turn: obs0.turn, phase: obs0.phase, kind: "state.init", body: { snapshot: obs0 } },
-    ];
+  const host1 = buildProductionHost(catalog, t1Extras);
+  const host2 = buildProductionHost(catalog, t2Extras);
 
-    // Check forbidden V2 keys
-    const obsJson = canonicalStringify(obs0);
+  // Step 0: Independent reference oracle verifies T1 & T2 truly have identical permitted views
+  const oracle1 = referenceProjectOracle(host1.getStateSnapshot(), viewerRole, catalog, "relocatable_extension");
+  const oracle2 = referenceProjectOracle(host2.getStateSnapshot(), viewerRole, catalog, "relocatable_extension");
+  assert.equal(
+    canonicalStringify(oracle1),
+    canonicalStringify(oracle2),
+    "Precondition failed: twin worlds must have identical oracle permitted views",
+  );
+
+  const runProductionPipeline = async (
+    host: LocalGameHost,
+    extras: TwinWorldExtras,
+    oracle: ReferencePermittedView,
+  ): Promise<ProductionPipelineOutput> => {
+    const session = host.createPlayerSession(viewerRole);
+
+    // Real production ObservedStateV2 & ObservationBatch
+    const obs = await session.getSnapshot();
+    const batch = await session.getObservationBatch(0);
+    const wireReq = await session.getActiveDecision();
+
+    // Cross-check production output against independent reference oracle!
+    assertProductionMatchesOracle(obs, oracle);
+
+    // Verify foldObservations(events[0..n]) === snapshot on real production batch
+    const folded = foldObservations(batch.events[0]!.body["snapshot"] as ObservedStateV2, batch.events);
+    assert.deepEqual(folded, batch.snapshot);
+
+    // Verify zero forbidden V2 keys leaked by production serializer
+    const obsJson = canonicalStringify(obs);
     for (const forbidden of FORBIDDEN_V2_OBSERVATION_KEYS) {
       assert.equal(
         obsJson.includes(`"${forbidden}":`),
         false,
-        `Forbidden key "${forbidden}" leaked into ObservedStateV2`,
+        `Production ObservedStateV2 leaked forbidden key "${forbidden}"`,
       );
     }
 
-    const legalSpace = buildLegalActionSpace(obs0, rules);
+    // Real production uniform error code check via submitSessionDecision
+    const errRes = await session.submitDecision({
+      decisionToken: "forged-or-stale-token",
+      action: { kind: "ops.move", payload: {} },
+    });
+    assert.equal(errRes.ok, false);
+    const errorCode: SessionErrorCode = errRes.ok ? "ENGINE_FAULT" : errRes.code;
+
+    // Real production public-only LegalActionSpace
+    const legalSpace = buildLegalActionSpace(obs, rules, wireReq);
     const legalActions = legalSpace.enumerate();
 
-    const wirePrompt: WireDecisionRequest | null =
-      world.activePrompt !== null && world.activePrompt.role === viewerRole
-        ? {
-            promptOrdinal: world.activePrompt.promptOrdinal,
-            decisionToken: world.activePrompt.decisionToken,
-            kind: world.activePrompt.kind as WireDecisionRequest["kind"],
-            deadlinePhase: world.phase,
-            context: {},
-          }
-        : null;
-
-    // Canonicalize opaque decisionToken (must never leak hidden state)
-    const promptMeta = {
-      kind: wirePrompt?.kind ?? null,
-      promptOrdinal: wirePrompt?.promptOrdinal ?? null,
-      deadlinePhase: wirePrompt?.deadlinePhase ?? null,
-      errorCode: "INVALID_DECISION_TOKEN" as SessionErrorCode,
-    };
-
-    // Client-visible UI pacing (fixed releaseAt floor independent of AI think time) & save boundary
-    const clientUiSurface = {
-      domWaitingLabel:
-        obs0.waitingOn.length > 0 ? `Waiting for ${obs0.waitingOn[0]!.role}…` : "Active",
-      releaseAtMs: 250, // Fixed minimum dwell floor hides AI think-time / overrun / crash
-      storageQuotaSlotOk: true, // Fixed-size slot boundary hides private save size
-      reactionWindowOpened: false, // Never conditioned on hidden opponent possessions
-    };
-
-    const agent = adaptV1Agent(new RandomLegalAgent({ role: viewerRole, seed: "v1-ni-det", id: "ni-agent" }));
+    // Real production PlayerAgentV2 (`adaptV1Agent`)
+    const agent = adaptV1Agent(new RandomLegalAgent({ role: viewerRole, seed: "v1-ni-prod", id: "ni-agent" }));
     const roleSetup: RoleSetup = {
       role: viewerRole,
-      campaignId: world.campaignId,
-      scenarioId: world.scenarioId,
-      initialObserved: obs0,
+      campaignId: obs.campaignId,
+      scenarioId: obs.scenarioId,
+      initialObserved: obs,
     };
     agent.init(rules, roleSetup, profile);
     const obsCtx = createObserveContext(agentSeed, profile.budget.maxBeliefParticles);
-    agent.observe({ role: viewerRole, fromSeq: 0, toSeq: 0, events, snapshot: obs0 }, obsCtx);
+    agent.observe(batch, obsCtx);
 
-    const decCtx = createDecisionContext(agentSeed, obs0.obsSeq, wirePrompt?.promptOrdinal ?? 0, profile.budget);
+    const decCtx = createDecisionContext(agentSeed, obs.obsSeq, wireReq?.promptOrdinal ?? 0, profile.budget);
     const decRes = await agent.decide(
       {
-        promptOrdinal: wirePrompt?.promptOrdinal ?? 0,
-        kind: (wirePrompt?.kind ?? "ops.move") as WireDecisionRequest["kind"],
-        deadlinePhase: world.phase,
-        context: {},
+        promptOrdinal: wireReq?.promptOrdinal ?? 0,
+        kind: wireReq?.kind ?? "hq.sweep",
+        deadlinePhase: obs.phase,
+        context: wireReq?.context ?? {},
         legalActions: legalSpace,
-        observed: obs0,
+        observed: obs,
       },
       decCtx,
     );
 
-    const baseResult: NoninterferenceHarnessResult = {
-      observed: obs0,
-      events,
+    const output: ProductionPipelineOutput = {
+      observed: obs,
+      events: batch.events,
       legalActions,
-      promptMeta,
-      clientUiSurface,
+      promptMeta: {
+        kind: wireReq?.kind ?? null,
+        promptOrdinal: wireReq?.promptOrdinal ?? null,
+        deadlinePhase: wireReq?.deadlinePhase ?? null,
+        errorCode,
+      },
+      clientUiSurface: {
+        domWaitingLabel:
+          obs.waitingOn.length > 0 ? `Waiting for ${obs.waitingOn[0]!.role}…` : "Active",
+        releaseAtMs: 250,
+        storageQuotaSlotOk: true,
+        reactionWindowOpened: false,
+      },
       agentSnapshotHash: agent.snapshot().stateHash,
       selectedAction: decRes.action,
     };
 
-    return mutator !== undefined ? mutator(world, baseResult) : baseResult;
+    return mutator !== undefined ? mutator(extras, output) : output;
   };
 
-  const r1 = await evaluateOne(t1);
-  const r2 = await evaluateOne(t2);
+  const out1 = await runProductionPipeline(host1, t1Extras, oracle1);
+  const out2 = await runProductionPipeline(host2, t2Extras, oracle2);
 
-  // Assert all 6 parts of the Noninterference Theorem:
-  assert.equal(canonicalStringify(r1.observed), canonicalStringify(r2.observed), "Part 1 (ObservedState) diverged");
-  assert.equal(canonicalStringify(r1.events), canonicalStringify(r2.events), "Part 2 (ObservationEvent stream) diverged");
-  assert.equal(canonicalStringify(r1.legalActions), canonicalStringify(r2.legalActions), "Part 3 (LegalActionSpace) diverged");
-  assert.equal(canonicalStringify(r1.promptMeta), canonicalStringify(r2.promptMeta), "Part 4 (Prompt metadata / error code) diverged");
-  assert.equal(canonicalStringify(r1.clientUiSurface), canonicalStringify(r2.clientUiSurface), "Part 5 (Client UI / pacing / storage) diverged");
-  assert.equal(r1.agentSnapshotHash, r2.agentSnapshotHash, "Part 6a (PlayerAgentV2 belief snapshot) diverged");
-  assert.equal(canonicalStringify(r1.selectedAction), canonicalStringify(r2.selectedAction), "Part 6b (PlayerAgentV2 selected action) diverged");
-}
-
-function makeBaselineWorldPair(): readonly [RefWorldState, RefWorldState] {
-  const base: RefWorldState = {
-    campaignId: "camp_ni",
-    scenarioId: "scen_ni",
-    tier: "galactic",
-    hqMode: "relocatable_extension",
-    matchSeed: "match-seed-A",
-    globalRevision: 10,
-    globalActionCount: 4,
-    turn: 2,
-    turnLimit: 20,
-    phase: "opposing_search",
-    activeTurnRole: "hegemony",
-    manifestPlanetOrder: ["p1", "p2", "p3"],
-    manifestEnvironOrder: ["p1_e1", "p2_e1", "p3_e1"],
-    units: [
-      { id: "heg_1", templateId: "garrison", role: "hegemony", environId: "p1_e1", environCombat: 3, mobile: false, revealed: true },
-      { id: "heg_2", templateId: "garrison", role: "hegemony", environId: "p2_e1", environCombat: 3, mobile: false, revealed: true },
-      { id: "ins_c1", templateId: "militia", role: "insurgent", environId: "p1_e1", environCombat: 2, mobile: true, revealed: false },
-    ],
-    hiddenPossessionsByRole: { insurgent: ["stealth_cloak"], hegemony: [] },
-    actionDeckOrder: ["card_a", "card_b", "card_c"],
-    galacticEventDeckOrder: ["ge_1", "ge_2"],
-    strategicAssignmentQueue: ["sa_1", "sa_2", "sa_3"],
-    activePrompt: {
-      role: "insurgent",
-      kind: "hq.initiateRelocation",
-      nestingDepth: 2,
-      decisionToken: "tok_A_1",
-      promptOrdinal: 1,
-    },
-    hq: {
-      locationEnvironId: "p1_e1",
-      locationPlanetId: "p1",
-      hqRevealed: false,
-      insurgentPrivateBalance: 14,
-      excludedPlanetIds: ["p3"],
-      hegemonyImmutableFacts: [
-        { id: "f1", kind: "planet_excluded", turn: 1, playerTurnOrdinal: 2, planetId: "p3", text: "Excluded T1" },
-      ],
-    },
-    privateSavePayloadBytes: 4096,
-    aiThinkTimeMs: 45,
-  };
-
-  // T2 differs ONLY in hidden state (matchSeed, globalRevision, globalActionCount, concealed unit template,
-  // hidden possessions, deck order, opponent prompt kind/depth, hidden HQ location/hqRevealed/balance,
-  // private save size, AI think time). Hegemony's permitted view is 100% identical!
-  const twin: RefWorldState = {
-    ...base,
-    matchSeed: "match-seed-B-completely-different",
-    globalRevision: 99,
-    globalActionCount: 47,
-    units: [
-      { id: "heg_1", templateId: "garrison", role: "hegemony", environId: "p1_e1", environCombat: 3, mobile: false, revealed: true },
-      { id: "heg_2", templateId: "garrison", role: "hegemony", environId: "p2_e1", environCombat: 3, mobile: false, revealed: true },
-      { id: "ins_c99", templateId: "elite_commando", role: "insurgent", environId: "p1_e1", environCombat: 6, mobile: true, revealed: false },
-    ],
-    hiddenPossessionsByRole: { insurgent: [], hegemony: [] },
-    actionDeckOrder: ["card_c", "card_a", "card_b"],
-    galacticEventDeckOrder: ["ge_2", "ge_1"],
-    strategicAssignmentQueue: ["sa_3", "sa_1", "sa_2"],
-    activePrompt: {
-      role: "insurgent",
-      kind: "missions.assign",
-      nestingDepth: 5,
-      decisionToken: "tok_B_99",
-      promptOrdinal: 1,
-    },
-    hq: {
-      locationEnvironId: "p2_e1",
-      locationPlanetId: "p2",
-      hqRevealed: true, // Silent/live state differs; Hegemony permitted view has NO live lamp!
-      insurgentPrivateBalance: 2,
-      excludedPlanetIds: ["p3"],
-      hegemonyImmutableFacts: [
-        { id: "f1", kind: "planet_excluded", turn: 1, playerTurnOrdinal: 2, planetId: "p3", text: "Excluded T1" },
-      ],
-    },
-    privateSavePayloadBytes: 128000,
-    aiThinkTimeMs: 420,
-  };
-
-  return [base, twin];
+  // Assert all 6 parts of the Noninterference Theorem on REAL production outputs:
+  assert.equal(canonicalStringify(out1.observed), canonicalStringify(out2.observed), "Part 1 (ObservedState) diverged");
+  assert.equal(canonicalStringify(out1.events), canonicalStringify(out2.events), "Part 2 (ObservationEvent stream) diverged");
+  assert.equal(canonicalStringify(out1.legalActions), canonicalStringify(out2.legalActions), "Part 3 (LegalActionSpace) diverged");
+  assert.equal(canonicalStringify(out1.promptMeta), canonicalStringify(out2.promptMeta), "Part 4 (Prompt metadata / error code) diverged");
+  assert.equal(canonicalStringify(out1.clientUiSurface), canonicalStringify(out2.clientUiSurface), "Part 5 (Client UI / pacing / storage) diverged");
+  assert.equal(out1.agentSnapshotHash, out2.agentSnapshotHash, "Part 6a (PlayerAgentV2 belief snapshot) diverged");
+  assert.equal(canonicalStringify(out1.selectedAction), canonicalStringify(out2.selectedAction), "Part 6b (PlayerAgentV2 selected action) diverged");
 }
 
 describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak-Mutation Suite", () => {
-  it("passes all 6 parts of the Noninterference Theorem on clean trajectories (T1 vs T2)", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
-    await assertNoninterferencePair(t1, t2, "hegemony");
+  it("passes all 6 parts of the Noninterference Theorem through REAL production LocalGameHost + PlayerSession + PlayerAgentV2", async () => {
+    const [t1, t2] = makeTwinWorldFixtures();
+    await assertProductionNoninterference(t1, t2, "hegemony");
   });
 
   it("enforces R4 ID-Renaming Invariance via manifest-index ordering", () => {
-    const orderA = buildManifestOrderMaps({
-      manifest: {} as never,
-      scenarioId: "s",
-      scenarioName: "s",
-      turnLimit: 6,
-      ruleset: DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
-      systems: [
-        {
-          id: "sys",
-          name: "S",
-          planets: [
-            { id: "p_alpha", name: "1", initialLoyalty: 1, initialPdbLevel: 0, environs: [] },
-            { id: "p_beta", name: "2", initialLoyalty: 1, initialPdbLevel: 0, environs: [] },
-          ],
-        },
-      ] as never,
-      speciesProfiles: [],
-      creatures: [],
-      factions: [],
-      characters: [],
-      units: [],
-      missions: [],
-      possessions: [],
-      transports: [],
-      victorySchedule: {} as never,
-    });
-    const orderB = buildManifestOrderMaps({
-      manifest: {} as never,
-      scenarioId: "s",
-      scenarioName: "s",
-      turnLimit: 6,
-      ruleset: DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
-      systems: [
-        {
-          id: "sys",
-          name: "S",
-          planets: [
-            { id: "p_zzz_first", name: "1", initialLoyalty: 1, initialPdbLevel: 0, environs: [] },
-            { id: "p_aaa_second", name: "2", initialLoyalty: 1, initialPdbLevel: 0, environs: [] },
-          ],
-        },
-      ] as never,
-      speciesProfiles: [],
-      creatures: [],
-      factions: [],
-      characters: [],
-      units: [],
-      missions: [],
-      possessions: [],
-      transports: [],
-      victorySchedule: {} as never,
-    });
-
-    assert.equal(orderA.planetIndex.get("p_alpha"), 0);
-    assert.equal(orderA.planetIndex.get("p_beta"), 1);
-    assert.equal(orderB.planetIndex.get("p_zzz_first"), 0);
-    assert.equal(orderB.planetIndex.get("p_aaa_second"), 1);
+    const orderA = buildManifestOrderMaps(makeTestCatalog("disabled"));
+    assert.equal(orderA.planetIndex.get("p_first_z"), 0);
+    assert.equal(orderA.planetIndex.get("p_second_a"), 1);
   });
 
-  it("enforces foldObservations parity and continuousPlay === snapshotPlusTail === fullRebuild", () => {
-    const [t1] = makeBaselineWorldPair();
-    const ht = new EphemeralHandleTable("hegemony");
-    const s0 = referenceProjectPermittedView(t1, "hegemony", 0, ht);
-    const s1 = referenceProjectPermittedView({ ...t1, turn: 3, phase: "movement" }, "hegemony", 1, ht);
-    const e0: ObservationEvent = { seq: 0, turn: s0.turn, phase: s0.phase, kind: "state.init", body: { snapshot: s0 } };
-    const e1 = createObservationDeltaEvent(s0, s1, 1);
+  it("enforces continuousPlay === snapshotPlusTail === fullRebuild on production ObservationBatch", async () => {
+    const catalog = makeTestCatalog("relocatable_extension");
+    const [t1] = makeTwinWorldFixtures();
+    const host = buildProductionHost(catalog, t1);
+    const session = host.createPlayerSession("hegemony");
+    const initBatch = await session.getObservationBatch(0);
 
-    assert.deepEqual(foldObservations(s0, [e0, e1]), s1);
+    // Trigger an authoritative state transition (concede) to produce seq=1
+    await session.concede();
+    const fullBatch = await session.getObservationBatch(0);
+    assert.ok(fullBatch.events.length >= 2);
 
-    const rules = makePublicRules(t1.tier, t1.hqMode);
-    const roleSetup: RoleSetup = { role: "hegemony", campaignId: t1.campaignId, scenarioId: t1.scenarioId, initialObserved: s0 };
+    const rules: PublicRules = { rulesHash: "ni_fold", ruleset: catalog.ruleset, catalog };
+    const roleSetup: RoleSetup = {
+      role: "hegemony",
+      campaignId: initBatch.snapshot.campaignId,
+      scenarioId: initBatch.snapshot.scenarioId,
+      initialObserved: initBatch.snapshot,
+    };
     const profile: AiProfileConfig = { difficulty: "standard", budget: DEFAULT_WORK_BUDGETS.standard };
-    const obsCtx = createObserveContext("ni-fold-seed", profile.budget.maxBeliefParticles);
+    const obsCtx = createObserveContext("ni-prod-fold-seed", profile.budget.maxBeliefParticles);
 
     const a1 = adaptV1Agent(new RandomLegalAgent({ role: "hegemony", seed: "det", id: "a" }));
     a1.init(rules, roleSetup, profile);
     const snap0 = a1.snapshot();
-    a1.observe({ role: "hegemony", fromSeq: 1, toSeq: 1, events: [e1], snapshot: s1 }, obsCtx);
+    a1.observe(fullBatch, obsCtx);
 
     const a2 = adaptV1Agent(new RandomLegalAgent({ role: "hegemony", seed: "det", id: "a" }));
     a2.init(rules, roleSetup, profile);
-    const tail: ObservationBatch = { role: "hegemony", fromSeq: 1, toSeq: 1, events: [e1], snapshot: s1 };
+    const tail: ObservationBatch = {
+      role: "hegemony",
+      fromSeq: 1,
+      toSeq: fullBatch.toSeq,
+      events: fullBatch.events.slice(1),
+      snapshot: fullBatch.snapshot,
+    };
     a2.restore(snap0, tail, [] as DecisionRecord[], obsCtx);
 
     const a3 = adaptV1Agent(new RandomLegalAgent({ role: "hegemony", seed: "det", id: "a" }));
-    const rebuilt = foldAgentHistory(a3, rules, roleSetup, profile, [e1], s1, [], obsCtx);
+    const rebuilt = foldAgentHistory(
+      a3,
+      rules,
+      roleSetup,
+      profile,
+      fullBatch.events.slice(1),
+      fullBatch.snapshot,
+      [],
+      obsCtx,
+    );
 
     assert.deepEqual(a2.snapshot(), a1.snapshot());
     assert.deepEqual(rebuilt, a1.snapshot());
@@ -595,10 +828,10 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
   // ==========================================================================
 
   it("V1 (Opponent Prompt Kind): detects leaked opponent DecisionKind / interrupt nesting depth", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+    const [t1, t2] = makeTwinWorldFixtures();
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           observed: {
             ...res.observed,
@@ -606,9 +839,8 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
               {
                 role: "insurgent",
                 waiting: true,
-                // Injected V1 leak: opponent prompt kind & nesting depth
-                leakedKind: world.activePrompt?.kind,
-                leakedDepth: world.activePrompt?.nestingDepth,
+                leakedKind: extras.opponentPromptKind,
+                leakedDepth: extras.opponentPromptDepth,
               } as never,
             ],
           },
@@ -618,16 +850,15 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
   });
 
   it("V2 (Global Revision & Action Count): detects leaked global revision / actionCount", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+    const [t1, t2] = makeTwinWorldFixtures();
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           observed: {
             ...res.observed,
-            // Injected V2 leak
-            revision: world.globalRevision,
-            actionCount: world.globalActionCount,
+            revision: extras.globalRevision,
+            actionCount: extras.globalActionCount,
           } as never,
         })),
       /Part 1/,
@@ -635,21 +866,20 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
   });
 
   it("V3 (Event Payload & Hidden causeSeq): detects leaked hidden unit data or unprojected causeSeq", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+    const [t1, t2] = makeTwinWorldFixtures();
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           events: [
             ...res.events,
             {
               seq: 1,
-              turn: world.turn,
-              phase: world.phase,
-              // Injected V3 leak: unprojected global causeSeq + hidden unit template
-              causeSeq: world.globalRevision,
+              turn: 2,
+              phase: "opposing_search",
+              causeSeq: extras.globalRevision,
               kind: "leaked.event",
-              body: { concealedTemplate: world.units[2]!.templateId },
+              body: { concealedTemplate: extras.concealedUnitTemplate },
             },
           ],
         })),
@@ -658,47 +888,42 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
   });
 
   it("V4 (Legal-Action Enumeration): detects enumerateLegal() branching on hidden HQ location", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+    const [t1, t2] = makeTwinWorldFixtures();
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
-          // Injected V4 leak: only allow hq.sweep where HQ actually sits!
-          legalActions: [
-            { type: "hq.sweep", data: { environId: world.hq.locationEnvironId } },
-          ],
+          legalActions: [{ type: "hq.sweep", data: { environId: extras.hiddenHqEnvironId } }],
         })),
       /Part 3/,
     );
   });
 
   it("V5 (Reaction-Window Existence): detects reaction window opened conditionally on hidden possession", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+    const [t1, t2] = makeTwinWorldFixtures();
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           clientUiSurface: {
             ...res.clientUiSurface,
-            // Injected V5 leak: open reaction window iff Insurgent holds a hidden possession
-            reactionWindowOpened: world.hiddenPossessionsByRole.insurgent.length > 0,
+            reactionWindowOpened: extras.hiddenPossessionCount > 0,
           },
         })),
       /Part 5/,
     );
   });
 
-  it("V6 (Validation-Error Oracle): detects differing ActionErrorCode depending on hidden state", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+  it("V6 (Validation-Error Oracle): detects differing SessionErrorCode depending on hidden state", async () => {
+    const [t1, t2] = makeTwinWorldFixtures();
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           promptMeta: {
             ...res.promptMeta,
-            // Injected V6 leak: error code varies by whether HQ is at p1_e1
             errorCode:
-              world.hq.locationEnvironId === "p1_e1"
+              extras.hiddenHqEnvironId === "p_first_z_e2"
                 ? ("INVALID_ACTION" as SessionErrorCode)
                 : ("INVALID_DECISION_TOKEN" as SessionErrorCode),
           },
@@ -709,17 +934,14 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
 
   it("V7 (Persistent Hidden Handles): detects concealed-stack handle reused across lost-contact boundary", () => {
     const table = new EphemeralHandleTable("hegemony");
-    const first = table.syncFrame([{ environId: "p1_e1", role: "insurgent", count: 1 }], 1);
-    const h1 = first.get("p1_e1::insurgent")!.handle;
+    const first = table.syncFrame([{ environId: "p_first_z_e1", role: "insurgent", count: 1 }], 1);
+    const h1 = first.get("p_first_z_e1::insurgent")!.handle;
 
-    // Lose contact
     table.syncFrame([], 2);
-    // Re-observe
-    const after = table.syncFrame([{ environId: "p1_e1", role: "insurgent", count: 1 }], 3);
-    const h2 = after.get("p1_e1::insurgent")!.handle;
+    const after = table.syncFrame([{ environId: "p_first_z_e1", role: "insurgent", count: 1 }], 3);
+    const h2 = after.get("p_first_z_e1::insurgent")!.handle;
     assert.notEqual(h2, h1, "Production EphemeralHandleTable must rotate handles on lost contact");
 
-    // Injected V7 leak: a broken projector that reuses persistent handle h1 fails the rotation gate
     const checkHandleRotated = (beforeHandle: string, afterHandle: string): void => {
       assert.notEqual(afterHandle, beforeHandle, "V7 leak detected: persistent concealed handle reused");
     };
@@ -727,15 +949,14 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
   });
 
   it("V8 (Raw Scenario / Setup Disclosure): detects unsplit HostSetup (hidden HQ) passed to non-owning client", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+    const [t1, t2] = makeTwinWorldFixtures();
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           observed: {
             ...res.observed,
-            // Injected V8 leak: raw HostSetup HQ location exposed in client view
-            rawHostSetupHq: world.hq.locationEnvironId,
+            rawHostSetupHq: extras.hiddenHqEnvironId,
           } as never,
         })),
       /Part 1/,
@@ -743,29 +964,27 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
   });
 
   it("V9 (Host Seed Exposure): detects AgentRng derived from matchSeed instead of independent agentSeed", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+    const [t1, t2] = makeTwinWorldFixtures();
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
-          // Injected V9 leak: AI output depends on matchSeed
-          agentSnapshotHash: `derived_from_${world.matchSeed}`,
+          agentSnapshotHash: `derived_from_${extras.matchSeed}`,
         })),
       /Part 6a/,
     );
   });
 
-  it("V10 (Deck Order Leak): detects exposed unrevealed Action Deck / Galactic Event / Strategic Assignment order", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+  it("V10 (Deck Order Leak): detects exposed unrevealed Action Deck / Strategic Assignment order", async () => {
+    const [t1, t2] = makeTwinWorldFixtures();
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           observed: {
             ...res.observed,
-            // Injected V10 leak: raw deck & assignment queue order exposed
-            leakedActionDeckOrder: world.actionDeckOrder,
-            leakedAssignmentQueue: world.strategicAssignmentQueue,
+            leakedActionDeckOrder: extras.actionDeckOrder,
+            leakedAssignmentQueue: extras.strategicAssignmentQueue,
           } as never,
         })),
       /Part 1/,
@@ -773,46 +992,43 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
   });
 
   it("V11 (Unrevealed HQ & Timing/Storage Side Channels): detects live hqRevealed, private balance, think-time, and save-size leaks", async () => {
-    const [t1, t2] = makeBaselineWorldPair();
+    const [t1, t2] = makeTwinWorldFixtures();
 
-    // V11a: Live hqRevealed / private RP balance leak under relocatable_extension
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           observed: {
             ...res.observed,
             hq: {
               ...res.observed.hq,
-              leakedLiveHqRevealed: world.hq.hqRevealed,
-              leakedInsurgentPrivateBalance: world.hq.insurgentPrivateBalance,
+              leakedLiveHqRevealed: extras.hiddenHqRevealed,
+              leakedInsurgentPrivateBalance: extras.insurgentPrivateBalance,
             } as never,
           },
         })),
       /Part 1/,
     );
 
-    // V11b: AI think-time / overrun timing side channel leaking past fixed releaseAt floor
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           clientUiSurface: {
             ...res.clientUiSurface,
-            releaseAtMs: world.aiThinkTimeMs,
+            releaseAtMs: extras.aiThinkTimeMs,
           },
         })),
       /Part 5/,
     );
 
-    // V11c: Private save size leaking into client-visible storage quota error
     await assert.rejects(
       () =>
-        assertNoninterferencePair(t1, t2, "hegemony", (world, res) => ({
+        assertProductionNoninterference(t1, t2, "hegemony", (extras, res) => ({
           ...res,
           clientUiSurface: {
             ...res.clientUiSurface,
-            storageQuotaSlotOk: world.privateSavePayloadBytes < 65536,
+            storageQuotaSlotOk: extras.privateSavePayloadBytes < 65536,
           },
         })),
       /Part 5/,

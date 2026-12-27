@@ -8,6 +8,7 @@ import {
   FORBIDDEN_V2_OBSERVATION_KEYS,
   LocalGameHost,
   toObservedStateV2,
+  verifyReplay,
 } from "../../engine/core/index.js";
 import type { ObservedState } from "../../engine/core/projection/types.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
@@ -288,5 +289,34 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     const insBatch = await ins.getObservationBatch(0);
     const folded = foldObservations(insBatch.events[0]!.body["snapshot"] as never, insBatch.events);
     assert.deepEqual(folded, insBatch.snapshot);
+  });
+
+  it("replays recorded session.concede cleanly through verifyReplay() on a kernel-backed minimal-sandbox host", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+
+    const liveSession = createStarSystemSession(campaign, scenarioId, "replay-concede-seed");
+    const insSession = liveSession.host.createPlayerSession("insurgent");
+    const concedeRes = await insSession.concede();
+    assert.equal(concedeRes.ok, true);
+
+    const replayRecord = liveSession.host.getReplayRecord();
+    const freshSession = createStarSystemSession(campaign, scenarioId, "replay-concede-seed");
+    const verification = verifyReplay(replayRecord, freshSession.host);
+
+    assert.equal(
+      verification.ok,
+      true,
+      `Expected valid replay, got: ${verification.ok ? "ok" : verification.message}`,
+    );
+    assert.equal(freshSession.host.getStateHash(), liveSession.host.getStateHash());
+    const replayedOutcome = freshSession.host.getStateSnapshot().board?.outcome;
+    assert.ok(replayedOutcome !== null && replayedOutcome !== undefined);
+    assert.equal(replayedOutcome.reason, "concession");
+    assert.equal(replayedOutcome.winner, "hegemony");
   });
 });

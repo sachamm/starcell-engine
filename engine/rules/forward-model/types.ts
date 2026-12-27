@@ -9,6 +9,7 @@
  */
 
 import type { ActionPayload } from "../../core/actions.js";
+import type { VictoryScheduleDef } from "../../core/campaign.js";
 import type { PublicCatalog } from "../../core/catalog.js";
 import type { HqMode, RulesetConfig, RulesTier } from "../../core/config.js";
 import type { EnvironId, OperativeId, PlanetId, Role, UnitId, UnitTemplateId } from "../../core/ids.js";
@@ -142,6 +143,7 @@ export interface RulesState {
   readonly hq: RulesHqState;
   readonly economy: RulesEconomyState;
   readonly galactic: RulesGalacticState | null;
+  readonly victorySchedule: VictoryScheduleDef;
   readonly terminalOutcome: ObservedTerminalOutcome | null;
   /** Explicitly forbidden so authoritative `GameState` is structurally unassignable. */
   readonly rng?: never;

@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { describe, it } from "node:test";
 import { deriveDecisionRng } from "../../engine/ai/v2/rng.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type HqMode, type RulesTier } from "../../engine/core/config.js";
 import type { ObservedStateV2 } from "../../engine/core/observation.js";
 import type { GameState } from "../../engine/core/state.js";
+import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
+import { createStarSystemSession } from "../../engine/rules/star-system.js";
+import { evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
+import { compileRuleset } from "../../engine/rules/compile.js";
+import { createIntentKernel } from "../../engine/rules/legal/index.js";
 import {
   buildLegalActionSpace,
   determinize,
@@ -14,6 +20,7 @@ import {
   projectSimStateForSide,
   RngChanceSource,
   step,
+  wrapLegacyLegalActionSet,
   type BeliefParticle,
   type PublicRules,
   type SimState,
@@ -392,5 +399,240 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       t3MedianUs <= 75,
       `Tier 3 step() median ${t3MedianUs.toFixed(2)} µs exceeded 75 µs gate`,
     );
+  });
+
+  it("P1 regression: buildLegalActionSpace() on live minimal-sandbox PlayerSession (setup.placeForces) submits cleanly via submitSessionDecision()", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+    const { host } = createStarSystemSession(campaign, scenarioId, "live-legal-space-seed");
+
+    const hegSession = host.createPlayerSession("hegemony");
+    const activeReq = await hegSession.getActiveDecision();
+    assert.ok(activeReq !== null, "Expected initial Hegemony active decision");
+    assert.equal(activeReq.kind, "setup.placeForces");
+
+    const obs = await hegSession.getSnapshot();
+    const roleView = host.getRoleView("hegemony");
+    const rules: PublicRules = {
+      rulesHash: "live_minimal_sandbox",
+      ruleset: roleView.catalog.ruleset,
+      catalog: roleView.catalog,
+    };
+
+    const space = buildLegalActionSpace(obs, rules, activeReq);
+    const actions = space.enumerate();
+    assert.ok(actions.length > 0);
+    // Must NEVER emit synthetic advance_phase when an authoritative prompt is active
+    assert.equal(actions.some((a) => a.type === "advance_phase"), false);
+    assert.equal(actions[0]!.type, "setup.placeForces");
+
+    const submitRes = await hegSession.submitDecision({
+      decisionToken: activeReq.decisionToken,
+      action: {
+        kind: actions[0]!.type as typeof activeReq.kind,
+        payload: actions[0]!.data ?? {},
+      },
+    });
+    assert.equal(submitRes.ok, true, `Expected authoritative acceptance, got: ${JSON.stringify(submitRes)}`);
+
+    // Also verify wrapLegacyLegalActionSet enumerates composed ActionBuilders cleanly
+    const intentKernel = createIntentKernel();
+    const nextRoleView = host.getRoleView("insurgent");
+    if (nextRoleView.observed.visiblePrompts && nextRoleView.observed.visiblePrompts.length > 0) {
+      const prompt = nextRoleView.observed.visiblePrompts[0]!;
+      const legalSet = intentKernel.legalFor(nextRoleView.observed, prompt, nextRoleView.catalog);
+      const wrapped = wrapLegacyLegalActionSet(legalSet);
+      assert.ok(wrapped.enumerate().length > 0);
+    }
+  });
+
+  it("P2 regression: preserves the 4-player-turn Galactic cycle (slots 1->2->3->4->Turn 2 slot 1) with monotonic playerTurnOrdinal", () => {
+    const rules = makeRules("galactic", "relocatable_extension");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("galactic", "relocatable_extension", "insurgent", 3),
+      turn: 1,
+      phase: "active_missions",
+      activeTurnRole: "insurgent",
+    };
+    const rng = deriveDecisionRng("gal-cycle-seed", 1, 1);
+    let sim: SimState = determinize(obs, rules, {}, rng);
+    const chance = new RngChanceSource(rng.fork("gal"));
+
+    assert.equal(sim.galactic?.turnSlot, 1);
+    assert.equal(sim.galactic?.playerTurnOrdinal, 1);
+    assert.equal(sim.turn, 1);
+    assert.equal(sim.activeTurnRole, "insurgent");
+
+    // End of PT1 (slot 1) -> PT2 (slot 2, hegemony, SAME turn 1)
+    sim = step(sim, { type: "advance_phase" }, chance).state;
+    assert.equal(sim.turn, 1);
+    assert.equal(sim.galactic?.turnSlot, 2);
+    assert.equal(sim.galactic?.playerTurnOrdinal, 2);
+    assert.equal(sim.activeTurnRole, "hegemony");
+
+    // Advance through PT2 phases + mid_turn_checkpoint -> PT3 (slot 3, insurgent, SAME turn 1)
+    let guard = 0;
+    while (sim.galactic?.turnSlot === 2 && guard < 20) {
+      sim = step(sim, { type: "advance_phase" }, chance).state;
+      guard += 1;
+    }
+    assert.equal(sim.turn, 1);
+    assert.equal(sim.galactic?.turnSlot, 3);
+    assert.equal(sim.galactic?.playerTurnOrdinal, 3);
+    assert.equal(sim.activeTurnRole, "insurgent");
+
+    // Advance through PT3 phases -> PT4 (slot 4, hegemony, SAME turn 1)
+    guard = 0;
+    while (sim.galactic?.turnSlot === 3 && guard < 20) {
+      sim = step(sim, { type: "advance_phase" }, chance).state;
+      guard += 1;
+    }
+    assert.equal(sim.turn, 1);
+    assert.equal(sim.galactic?.turnSlot, 4);
+    assert.equal(sim.galactic?.playerTurnOrdinal, 4);
+    assert.equal(sim.activeTurnRole, "hegemony");
+
+    // Advance through PT4 phases + end_of_turn_checkpoint -> Turn 2, slot 1 (insurgent, ordinal 5)
+    guard = 0;
+    while (sim.galactic?.turnSlot === 4 && guard < 20) {
+      sim = step(sim, { type: "advance_phase" }, chance).state;
+      guard += 1;
+    }
+    assert.equal(sim.turn, 2);
+    assert.equal(sim.galactic?.turnSlot, 1);
+    assert.equal(sim.galactic?.playerTurnOrdinal, 5);
+    assert.equal(sim.activeTurnRole, "insurgent");
+  });
+
+  it("P2 regression: evaluates terminal rollout outcome from victorySchedule matching authoritative evaluateTurnLimitVictory()", () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+    const { host } = createStarSystemSession(campaign, scenarioId, "victory-parity-seed");
+
+    const rawState = host.getStateSnapshot();
+    assert.ok(rawState.board !== undefined);
+
+    // Mutate a copy of the authoritative state into a final-turn Insurgent-winning board
+    const winningPlanets: Record<string, typeof rawState.board.planets[string]> = {};
+    for (const [pid, planet] of Object.entries(rawState.board.planets)) {
+      winningPlanets[pid] = {
+        ...planet,
+        controlState: "insurgent_controlled",
+      };
+    }
+    const finalAuthState: GameState = {
+      ...rawState,
+      turn: rawState.board.turnLimit,
+      phase: "interphase",
+      activeTurnRole: "hegemony",
+      board: {
+        ...rawState.board,
+        planets: winningPlanets,
+        intelObjective: { insurgent: true, hegemony: false },
+      },
+    };
+
+    const compiled = compileRuleset(DEFAULT_STAR_SYSTEM_RULESET_CONFIG);
+    const authOutcome = evaluateTurnLimitVictory(finalAuthState, {
+      campaign,
+      ruleset: compiled,
+    });
+    assert.equal(authOutcome.winner, "insurgent");
+
+    // Determinize matching final-turn observation and step past turn limit
+    const roleView = host.getRoleView("insurgent");
+    const rules: PublicRules = {
+      rulesHash: compiled.fingerprint,
+      ruleset: compiled.config,
+      catalog: roleView.catalog,
+    };
+    const obsFinal: ObservedStateV2 = {
+      ...host.getObservedStateV2("insurgent"),
+      turn: rawState.board.turnLimit,
+      turnLimit: rawState.board.turnLimit,
+      phase: "interphase",
+      activeTurnRole: "hegemony",
+      intelObjective: { insurgent: true, hegemony: false },
+      planets: host.getObservedStateV2("insurgent").planets.map((p) => ({
+        ...p,
+        controlState: "insurgent_controlled",
+        actualController: "insurgent",
+      })),
+    };
+
+    const rng = deriveDecisionRng("victory-fm-seed", 1, 1);
+    const sim = determinize(obsFinal, rules, {}, rng);
+    const res = step(sim, { type: "advance_phase" }, new RngChanceSource(rng.fork("v")));
+
+    assert.equal(res.terminal, true);
+    assert.ok(res.outcome !== null);
+    assert.equal(res.outcome.winner, authOutcome.winner);
+    assert.equal(res.outcome.finalVp.insurgent, authOutcome.insurgentVp);
+  });
+
+  it("P2 regression: reapplies operative possession privacy when projecting an Insurgent SimState for Hegemony", () => {
+    const rules = makeRules("star_system", "disabled");
+    const insObs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_ins_1",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: ["secret_cloak_01"],
+                  possessionCount: 1,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "not_eligible",
+            },
+          ],
+        },
+      ],
+    };
+
+    const rng = deriveDecisionRng("privacy-proj-seed", 1, 1);
+    const sim = determinize(insObs, rules, {}, rng);
+
+    // Owner view keeps possessions visible
+    const projIns = projectSimStateForSide(sim, "insurgent", rules);
+    assert.deepEqual(projIns.planets[0]!.environs[0]!.operatives[0]!.ownedPossessionIds, ["secret_cloak_01"]);
+    assert.equal(projIns.planets[0]!.environs[0]!.operatives[0]!.possessionCount, 1);
+
+    // Opponent (Hegemony) view MUST strip ownedPossessionIds and possessionCount
+    const projHeg = projectSimStateForSide(sim, "hegemony", rules);
+    assert.equal(projHeg.planets[0]!.environs[0]!.operatives[0]!.ownedPossessionIds, null);
+    assert.equal(projHeg.planets[0]!.environs[0]!.operatives[0]!.possessionCount, null);
   });
 });
