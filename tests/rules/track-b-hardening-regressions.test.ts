@@ -3499,7 +3499,7 @@ test("Codex P2-3: missions.assign checks actor_min_stat across all remaining ope
     ...baseCatalog,
     characters: [
       {
-        id: "op_low",
+        id: "op_a_low",
         name: "Low Int",
         role: "insurgent" as const,
         combat: 2,
@@ -3510,7 +3510,7 @@ test("Codex P2-3: missions.assign checks actor_min_stat across all remaining ope
         navigation: 1,
       },
       {
-        id: "op_high",
+        id: "op_z_high",
         name: "High Int",
         role: "insurgent" as const,
         combat: 2,
@@ -3550,7 +3550,7 @@ test("Codex P2-3: missions.assign checks actor_min_stat across all remaining ope
               ...e,
               operatives: [
                 {
-                  id: "op_low",
+                  id: "op_a_low",
                   role: "insurgent" as const,
                   environId: "env_01",
                   lane: "mission_stack" as const,
@@ -3564,7 +3564,7 @@ test("Codex P2-3: missions.assign checks actor_min_stat across all remaining ope
                   transportId: null,
                 },
                 {
-                  id: "op_high",
+                  id: "op_z_high",
                   role: "insurgent" as const,
                   environId: "env_01",
                   lane: "mission_stack" as const,
@@ -3588,7 +3588,7 @@ test("Codex P2-3: missions.assign checks actor_min_stat across all remaining ope
     role: "insurgent" as const,
     context: {
       eligibleEnvironIds: ["env_01"],
-      eligibleOperativeIds: ["op_low", "op_high"],
+      eligibleOperativeIds: ["op_a_low", "op_z_high"],
       eligibleMissionCodes: ["I"],
       usableCampEnvironIds: [],
     },
@@ -3611,8 +3611,8 @@ test("Codex P2-3: missions.assign checks actor_min_stat across all remaining ope
   assert.ok(missionOpt?.enabled && missionOpt.data, "mission_I must be enabled when second operative qualifies");
 
   const memberDesc = legal.builder.describe(missionOpt.data);
-  const soloLow = memberDesc.options.find((o) => o.id === "solo_op_low");
-  const soloHigh = memberDesc.options.find((o) => o.id === "solo_op_high");
+  const soloLow = memberDesc.options.find((o) => o.id === "solo_op_a_low");
+  const soloHigh = memberDesc.options.find((o) => o.id === "solo_op_z_high");
   const allRem = memberDesc.options.find((o) => o.id === "all_remaining");
   assert.equal(soloLow?.enabled, false);
   assert.equal(soloHigh?.enabled, true);
@@ -3624,7 +3624,7 @@ test("Codex P2-3: missions.assign checks actor_min_stat across all remaining ope
   assert.ok(soloAction && allAction);
   assert.deepEqual(
     ((allAction.payload["assignments"] as readonly { readonly memberIds: readonly string[] }[])[0]!.memberIds)[0],
-    "op_high",
+    "op_z_high",
   );
   assert.equal(kernel.validateIntent(view, prompt, soloAction, catalog).valid, true);
   assert.equal(kernel.validateIntent(view, prompt, allAction, catalog).valid, true);
@@ -3655,9 +3655,21 @@ test("Codex P2-4: previewBreakOff matches computeCreatureEffectiveStats, returns
     breakOff: "normal" as const,
     strengthReducedByGroupStat: "intelligence" as const,
   };
+  const otherDynamicCreature = {
+    id: "cr_other_dynamic",
+    name: "Other Dynamic Beast",
+    attackStat: "combat" as const,
+    combat: 6,
+    endurance: 5,
+    combatMode: "hand_to_hand" as const,
+    breakOff: "normal" as const,
+    woundsReduceStrength: true,
+    strengthDeltaPerWound: -1,
+    growth: { fromRound: 2, everyRounds: 1, strength: 1, endurance: 0 },
+  };
   const catalog = {
     ...baseCatalog,
-    creatures: [woundedCreature, reducedByStatCreature],
+    creatures: [woundedCreature, reducedByStatCreature, otherDynamicCreature],
     characters: [
       {
         id: "op_ins_1",
@@ -3778,6 +3790,14 @@ test("Codex P2-4: previewBreakOff matches computeCreatureEffectiveStats, returns
     const expected = lookupBreakOffThresholdsBrowser(operativeDiffBaseColumn(-1));
     assert.equal(boMental.value.activeThreshold, expected.active);
   }
+
+  // Pre-review P2: explicit creatureId mismatch MUST NOT inherit another creature's prompt wounds or round
+  const boMismatchedCreature = queries.previewBreakOff(
+    makeView({ creatureId: "cr_wounded", creatureWounds: 3, round: 2 }),
+    catalog,
+    { environId: "env_01", attempt: "all", creatureId: "cr_other_dynamic" },
+  );
+  assert.deepEqual(boMismatchedCreature, { kind: "unknown", reason: "incomplete_draft" });
 
   // projectPrompts preserves creatureId and creatureWounds on opcombat.posture
   const baseState = createTestGameState();

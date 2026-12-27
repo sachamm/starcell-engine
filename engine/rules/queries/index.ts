@@ -1049,14 +1049,23 @@ export function createRulesQuerySet(
           if (creature === undefined) {
             return { kind: "unknown", reason: "incomplete_draft" };
           }
+          const promptCreatureId =
+            typeof promptCtx?.["creatureId"] === "string"
+              ? (promptCtx["creatureId"] as CreatureId)
+              : undefined;
+          const promptMatchesCreature =
+            promptCtx !== undefined && promptCreatureId === resolvedCreatureId;
           const round =
             params.round ??
-            (typeof promptCtx?.["round"] === "number" && Number.isFinite(promptCtx["round"])
+            (promptMatchesCreature &&
+            typeof promptCtx["round"] === "number" &&
+            Number.isFinite(promptCtx["round"])
               ? promptCtx["round"]
               : undefined);
           const creatureWounds =
             params.creatureWounds ??
-            (typeof promptCtx?.["creatureWounds"] === "number" &&
+            (promptMatchesCreature &&
+            typeof promptCtx["creatureWounds"] === "number" &&
             Number.isFinite(promptCtx["creatureWounds"])
               ? promptCtx["creatureWounds"]
               : undefined);
