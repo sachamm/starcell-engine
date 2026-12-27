@@ -132,6 +132,7 @@ export function determinize(
       readonly size?: number;
       readonly hidingCapacity?: number;
       readonly searchModifier?: number;
+      readonly actionSection?: "urban" | "wild" | "special";
       readonly isHqEligible?: boolean;
     }
   >();
@@ -175,6 +176,11 @@ export function determinize(
       });
       for (const eDef of pDef.environs) {
         const eRec = eDef as unknown as Record<string, unknown>;
+        const rawSection = eRec["actionSection"];
+        const actionSection =
+          rawSection === "urban" || rawSection === "wild" || rawSection === "special"
+            ? rawSection
+            : undefined;
         environMetaById.set(eDef.id, {
           ...(typeof eDef.size === "number" ? { size: eDef.size } : {}),
           ...(typeof eDef.hidingCapacity === "number"
@@ -183,6 +189,7 @@ export function determinize(
           ...(typeof eDef.searchModifier === "number"
             ? { searchModifier: eDef.searchModifier }
             : {}),
+          ...(actionSection !== undefined ? { actionSection } : {}),
           ...(typeof eRec["isHqEligible"] === "boolean"
             ? { isHqEligible: eRec["isHqEligible"] }
             : {}),
@@ -193,7 +200,12 @@ export function determinize(
   const operativeIntelligenceById: Record<string, number> = {};
   const operativeStatsById: Record<
     string,
-    { readonly combat: number; readonly endurance: number; readonly intelligence: number }
+    {
+      readonly combat: number;
+      readonly endurance: number;
+      readonly intelligence: number;
+      readonly leadership?: number;
+    }
   > = {};
   for (const ch of rules.catalog.characters) {
     if (typeof ch.intelligence === "number") {
@@ -204,6 +216,7 @@ export function determinize(
         combat: ch.combat,
         endurance: ch.endurance,
         intelligence: typeof ch.intelligence === "number" ? ch.intelligence : 1,
+        ...(typeof ch.leadership === "number" ? { leadership: ch.leadership } : {}),
       };
     }
   }
@@ -288,6 +301,9 @@ export function determinize(
           : {}),
         ...(envMeta?.searchModifier !== undefined
           ? { searchModifier: envMeta.searchModifier }
+          : {}),
+        ...(envMeta?.actionSection !== undefined
+          ? { actionSection: envMeta.actionSection }
           : {}),
         ...(envMeta?.isHqEligible !== undefined ? { isHqEligible: envMeta.isHqEligible } : {}),
       };
@@ -382,6 +398,9 @@ export function determinize(
     ...(obs.movedUnitIds !== undefined ? { movedUnitIds: [...obs.movedUnitIds] } : {}),
     ...(obs.resolvedCombatEnvironIds !== undefined
       ? { resolvedCombatEnvironIds: [...obs.resolvedCombatEnvironIds] }
+      : {}),
+    ...(obs.phasingDeclinedCombatEnvironIds !== undefined
+      ? { phasingDeclinedCombatEnvironIds: [...obs.phasingDeclinedCombatEnvironIds] }
       : {}),
     ...(obs.resolvedSearchKeys !== undefined
       ? { resolvedSearchKeys: [...obs.resolvedSearchKeys] }
@@ -711,6 +730,9 @@ export function projectSimStateForSide(
       : {}),
     ...(state.resolvedCombatEnvironIds !== undefined
       ? { resolvedCombatEnvironIds: [...state.resolvedCombatEnvironIds] }
+      : {}),
+    ...(state.phasingDeclinedCombatEnvironIds !== undefined
+      ? { phasingDeclinedCombatEnvironIds: [...state.phasingDeclinedCombatEnvironIds] }
       : {}),
     ...(state.resolvedSearchKeys !== undefined
       ? { resolvedSearchKeys: [...state.resolvedSearchKeys] }

@@ -2784,4 +2784,324 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(lossRes.state.units["u_loss_1"], undefined);
     assert.equal(lossRes.state.environs[envId]!.unitIds.includes("u_loss_1"), false);
   });
+
+  it("5068790363: evaluates Galactic territorial victory (>= 26 VP) at Turn 3 PT2 mid_turn_checkpoint", () => {
+    const rules = makeRules("galactic", "relocatable_extension");
+    const baseObs = makeObservedFixture("galactic", "relocatable_extension", "hegemony", 26);
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      turn: 3,
+      turnLimit: 20,
+      turnSlot: 2,
+      playerTurnOrdinal: 10,
+      phase: "mid_turn_checkpoint",
+      activeTurnRole: "hegemony",
+      planets: baseObs.planets.map((p) => ({
+        ...p,
+        controlState: "insurgent_controlled",
+        actualController: "insurgent",
+      })),
+    };
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("gal-pt2-vp-seed", 1, 1));
+    const res = step(
+      sim,
+      { type: "advance_phase" },
+      new RngChanceSource(deriveDecisionRng("gal-pt2-vp-seed", 2, 1)),
+    );
+    assert.equal(res.terminal, true);
+    assert.ok(res.outcome !== null);
+    assert.equal(res.outcome.winner, "insurgent");
+    assert.equal(res.outcome.reason, "insurgent_territorial_threshold");
+    assert.equal(res.outcome.finalVp.insurgent, 26);
+  });
+
+  it("5068790368: offers opponent an attack after phasing declines combat.declare, and resolves on non-phasing attack or second decline", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "military_combat",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "neither",
+          loyalty: 0,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_ins_1",
+                  templateId: "tpl_ins_militia",
+                  role: "insurgent",
+                  environCombat: 2,
+                  mobile: true,
+                },
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_heg_1",
+                  templateId: "tpl_heg_trooper",
+                  role: "hegemony",
+                  environCombat: 2,
+                  mobile: true,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("combat-decline-seed", 1, 1));
+
+    // 1. Phasing (insurgent) declines -> NOT resolved; added to phasingDeclinedCombatEnvironIds
+    const afterPhasingDecline = step(
+      sim,
+      { type: "combat.declare", data: { environId: "env_1_a", attack: false } },
+      new RngChanceSource(deriveDecisionRng("combat-decline-seed", 2, 1)),
+    );
+    assert.equal(afterPhasingDecline.state.resolvedCombatEnvironIds?.includes("env_1_a") ?? false, false);
+    assert.equal(afterPhasingDecline.state.phasingDeclinedCombatEnvironIds?.includes("env_1_a"), true);
+
+    // 2. Non-phasing (hegemony) view sees combat.declare offered in LegalActionSpace
+    const hegObs = projectSimStateForSide(afterPhasingDecline.state, "hegemony");
+    const hegSpace = buildLegalActionSpace(hegObs, rules);
+    assert.equal(
+      hegSpace.enumerate().some((a) => a.type === "combat.declare" && a.data?.["attack"] === true && a.data?.["environId"] === "env_1_a"),
+      true,
+      "Non-phasing side must be offered combat.declare after phasing declines",
+    );
+
+    // 3a. Non-phasing attacks -> resolves with hegemony as attackerRole
+    const afterOppAttack = step(
+      afterPhasingDecline.state,
+      { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
+      EnumeratingChanceSource.withFixedChoices([2]),
+    );
+    const resolvedEvt = afterOppAttack.events.find((e) => e.kind === "combat.resolved");
+    assert.ok(resolvedEvt !== undefined);
+    assert.equal(resolvedEvt.data["attackerRole"], "hegemony");
+    assert.equal(afterOppAttack.state.resolvedCombatEnvironIds?.includes("env_1_a"), true);
+    assert.equal(afterOppAttack.state.phasingDeclinedCombatEnvironIds?.includes("env_1_a"), false);
+
+    // 3b. Non-phasing also declines -> marks environ resolved
+    const afterSecondDecline = step(
+      afterPhasingDecline.state,
+      { type: "combat.declare", data: { environId: "env_1_a", attack: false } },
+      new RngChanceSource(deriveDecisionRng("combat-decline-seed", 3, 1)),
+    );
+    assert.equal(afterSecondDecline.state.resolvedCombatEnvironIds?.includes("env_1_a"), true);
+    assert.equal(afterSecondDecline.state.phasingDeclinedCombatEnvironIds?.includes("env_1_a"), false);
+  });
+
+  it("5068790370: restricts operative search strength, auto-detection, and combat strictly to selected searcherIds", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        characters: [
+          { id: "op_a", name: "Op A", role: "hegemony", combat: 1, endurance: 2, intelligence: 1 },
+          { id: "op_b", name: "Op B", role: "hegemony", combat: 9, endurance: 5, intelligence: 5 },
+          { id: "op_target", name: "Target", role: "insurgent", combat: 4, endurance: 4, intelligence: 1 },
+        ] as never,
+      },
+    };
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
+      phase: "search",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_a",
+                  role: "hegemony",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_b",
+                  role: "hegemony",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_target",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: true,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: null,
+                  possessionCount: null,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("selected-searcher-seed", 1, 1));
+    // Select ONLY op_a (int 1, combat 1); op_b (int 5, combat 9) is NOT selected!
+    // Search die index 5 (die 6) on searchValue=1, hidingValue=1 -> found: true;
+    // Combat die index 0 (die 1) with diff = 1 - 4 = -3 (NOT 10 - 4 = +6!) wounds/eliminates op_a, leaves op_b untouched & undetected!
+    const res = step(
+      sim,
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searcherIds: ["op_a"] } },
+      EnumeratingChanceSource.withFixedChoices([5, 0]),
+    );
+    const evt = res.events.find((e) => e.kind === "search.resolved");
+    assert.ok(evt !== undefined);
+    assert.equal(evt.data["searchValue"], 1, "Search value must only count selected op_a (1, not 6)");
+    const opB = res.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_b");
+    assert.ok(opB !== undefined, "Unselected op_b must remain untouched");
+    assert.equal(opB.detected, false, "Unselected op_b must remain undetected");
+    assert.equal(opB.wounds, 0, "Unselected op_b must not take search combat wounds");
+  });
+
+  it("5068790372: preserves environ actionSection terrain modifiers in military combat (special environ shifts 1-1 to 2-1)", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        systems: [
+          {
+            id: "sys_1",
+            name: "Sys 1",
+            planets: [
+              {
+                id: "planet_1",
+                name: "Planet 1",
+                environs: [
+                  {
+                    id: "env_special",
+                    name: "Special Environ",
+                    environType: "wilderness",
+                    actionSection: "special",
+                    size: 4,
+                    hidingCapacity: 2,
+                    searchModifier: 0,
+                  },
+                ],
+              },
+            ],
+          },
+        ] as never,
+      },
+    };
+
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "military_combat",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "neither",
+          loyalty: 0,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_special",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_ins_str3",
+                  templateId: "tpl_ins_heavy",
+                  role: "insurgent",
+                  environCombat: 3,
+                  mobile: true,
+                },
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_heg_str3",
+                  templateId: "tpl_heg_heavy",
+                  role: "hegemony",
+                  environCombat: 3,
+                  mobile: true,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("special-terrain-seed", 1, 1));
+    assert.equal(sim.environs["env_special"]!.actionSection, "special");
+
+    // Equal strength 3 vs 3, Insurgent attacking in "special" environ without Hegemony leader -> shifted +1 to "2-1".
+    // On die 5 (index 4), column "2-1" is "1/3" -> Hegemony strength-3 unit is ELIMINATED!
+    const res = step(
+      sim,
+      { type: "combat.declare", data: { environId: "env_special", attack: true } },
+      EnumeratingChanceSource.withFixedChoices([4]),
+    );
+    const evt = res.events.find((e) => e.kind === "combat.resolved");
+    assert.ok(evt !== undefined);
+    assert.equal(evt.data["columnKey"], "2-1");
+    assert.equal(evt.data["attackerLossPoints"], 1);
+    assert.equal(evt.data["defenderLossPoints"], 3);
+    assert.equal(res.state.units["u_heg_str3"], undefined, "Hegemony strength-3 unit must be eliminated by 1/3 on 2-1");
+    assert.ok(res.state.units["u_ins_str3"] !== undefined, "Insurgent strength-3 unit must survive 1 loss point");
+  });
 });

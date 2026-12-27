@@ -154,6 +154,8 @@ export interface ObservedStateV2 {
   readonly movedUnitIds?: readonly string[];
   /** Environs whose military combat has already been resolved in the current combat phase. */
   readonly resolvedCombatEnvironIds?: readonly string[];
+  /** Environs where the phasing side declined combat and the non-phasing side may now attack. */
+  readonly phasingDeclinedCombatEnvironIds?: readonly string[];
   /** Search keys (`${environId}::${searchType}` / `${environId}::hq_sweep::${mode}`) already resolved this phase. */
   readonly resolvedSearchKeys?: readonly string[];
   /** Whether Tier 3 taxation has already been resolved during the current Game Turn. */

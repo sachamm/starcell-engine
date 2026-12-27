@@ -844,14 +844,22 @@ export function buildLegalActionSpace(
   // 2. Military combat declarations where both sides have presence in an unresolved environ
   if (obs.phase === "military_combat" || obs.phase === "environ_military_combat") {
     const resolvedCombats = new Set<string>(obs.resolvedCombatEnvironIds ?? []);
+    const phasingDeclined = new Set<string>(obs.phasingDeclinedCombatEnvironIds ?? []);
+    const isPhasing = role === obs.activeTurnRole;
     for (const env of allEnvirons) {
       if (resolvedCombats.has(env.id)) continue;
+      if (isPhasing && phasingDeclined.has(env.id)) continue;
+      if (!isPhasing && !phasingDeclined.has(env.id)) continue;
       const hasOwn = env.military.some((m) => m.role === role);
       const hasEnemy = env.military.some((m) => m.role !== role);
       if (hasOwn && hasEnemy) {
         actions.push({
           type: "combat.declare",
           data: { environId: env.id, attack: true },
+        });
+        actions.push({
+          type: "combat.declare",
+          data: { environId: env.id, attack: false },
         });
       }
     }

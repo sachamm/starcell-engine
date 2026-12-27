@@ -343,8 +343,23 @@ export function evaluateForwardModelInstantVictory(
     }
   }
 
-  // Galactic baseline immediate / checkpoint victory checks when scenario predicates are omitted
+  // Galactic normative checkpoint victory precedence:
+  // instant_all_operatives_neutralized > instant_exposed_hq_zero_planets > insurgent_territorial_threshold
   if (state.tier === "galactic") {
+    const allOpsNeutralized = evaluateForwardInstantPredicate(state, {
+      kind: "min_operatives_neutralized",
+      targetRole: "insurgent",
+      count: "all",
+    });
+    if (allOpsNeutralized) {
+      const base = evaluateForwardModelVictory(state, "instant_victory");
+      return {
+        winner: "hegemony",
+        reason: "instant_all_operatives_neutralized",
+        finalVp: base.finalVp,
+      };
+    }
+
     const insControlledCount = state.planetOrder.filter(
       (pid) => state.planets[pid]?.actualController === "insurgent",
     ).length;
@@ -352,9 +367,22 @@ export function evaluateForwardModelInstantVictory(
       const base = evaluateForwardModelVictory(state, "instant_victory");
       return {
         winner: "hegemony",
-        reason: "instant_victory",
+        reason: "instant_exposed_hq_zero_planets",
         finalVp: base.finalVp,
       };
+    }
+
+    // Running Insurgent territorial VP threshold evaluated at PT2 (mid_turn_checkpoint) and PT4 (end_of_turn_checkpoint)
+    if (timing === "interphase") {
+      const threshold = state.galacticVpThreshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
+      const base = evaluateForwardModelVictory(state, "instant_victory");
+      if (base.finalVp.insurgent >= threshold) {
+        return {
+          winner: "insurgent",
+          reason: "insurgent_territorial_threshold",
+          finalVp: base.finalVp,
+        };
+      }
     }
   }
 
@@ -1087,6 +1115,9 @@ function advancePhaseStep<S extends RulesState>(
     ...(state.resolvedCombatEnvironIds !== undefined && next.phase !== state.phase
       ? { resolvedCombatEnvironIds: [] }
       : {}),
+    ...(state.phasingDeclinedCombatEnvironIds !== undefined && next.phase !== state.phase
+      ? { phasingDeclinedCombatEnvironIds: [] }
+      : {}),
     ...(state.resolvedSearchKeys !== undefined && next.phase !== state.phase
       ? { resolvedSearchKeys: [] }
       : {}),
@@ -1370,19 +1401,54 @@ export function step<S extends RulesState>(
       if (data["pass"] === true) {
         return advancePhaseStep(state, chance, events);
       }
+      const opposingRole: Role = state.activeTurnRole === "insurgent" ? "hegemony" : "insurgent";
       if (data["attack"] === false) {
         const declEnvId = data["environId"] as EnvironId | undefined;
         if (declEnvId === undefined) {
           return advancePhaseStep(state, chance, events);
         }
-        const nextResolved = state.resolvedCombatEnvironIds?.includes(declEnvId)
-          ? state.resolvedCombatEnvironIds
-          : [...(state.resolvedCombatEnvironIds ?? []), declEnvId];
+        if (state.resolvedCombatEnvironIds?.includes(declEnvId)) {
+          return { state, events, terminal: false, outcome: null };
+        }
+        const alreadyPhasingDeclined =
+          state.phasingDeclinedCombatEnvironIds?.includes(declEnvId) === true;
+        if (!alreadyPhasingDeclined) {
+          // Phasing side declined -> offer the non-phasing side an opportunity to attack (5068790368)
+          const nextPhasingDeclined = [
+            ...(state.phasingDeclinedCombatEnvironIds ?? []),
+            declEnvId,
+          ];
+          events.push({
+            kind: "combat.declined",
+            data: { environId: declEnvId, role: state.activeTurnRole, opponentOffered: true },
+          });
+          return {
+            state: {
+              ...state,
+              ...clearDecisionMetadata(state),
+              obsSeq: state.obsSeq + 1,
+              phasingDeclinedCombatEnvironIds: nextPhasingDeclined,
+            } as S,
+            events,
+            terminal: false,
+            outcome: null,
+          };
+        }
+        // Non-phasing side also declined -> mark environ resolved
+        const nextPhasingDeclined = (state.phasingDeclinedCombatEnvironIds ?? []).filter(
+          (id) => id !== declEnvId,
+        );
+        const nextResolved = [...(state.resolvedCombatEnvironIds ?? []), declEnvId];
+        events.push({
+          kind: "combat.declined",
+          data: { environId: declEnvId, role: opposingRole, opponentOffered: false },
+        });
         return {
           state: {
             ...state,
             ...clearDecisionMetadata(state),
             obsSeq: state.obsSeq + 1,
+            phasingDeclinedCombatEnvironIds: nextPhasingDeclined,
             resolvedCombatEnvironIds: nextResolved,
           } as S,
           events,
@@ -1415,7 +1481,14 @@ export function step<S extends RulesState>(
         return { state, events, terminal: false, outcome: null };
       }
 
-      const attackerRole: Role = state.activeTurnRole;
+      const wasPhasingDeclined =
+        state.phasingDeclinedCombatEnvironIds?.includes(environId) === true;
+      const explicitAttacker =
+        data["attackerRole"] === "insurgent" || data["attackerRole"] === "hegemony"
+          ? (data["attackerRole"] as Role)
+          : undefined;
+      const attackerRole: Role =
+        explicitAttacker ?? (wasPhasingDeclined ? opposingRole : state.activeTurnRole);
       const attackerUnits = attackerRole === "insurgent" ? insUnits : hegUnits;
       const defenderUnits = attackerRole === "insurgent" ? hegUnits : insUnits;
 
@@ -1428,17 +1501,28 @@ export function step<S extends RulesState>(
         defenderUnits.reduce((sum, u) => sum + Math.max(0, u.environCombat), 0),
       );
 
+      // Compute best military-stack leader rating per role for CRT leadership & terrain checks (5068790372)
+      let insLeaderRating = 0;
+      let hegLeaderRating = 0;
+      for (const op of env.operatives) {
+        if (op.lane !== "military_stack" || op.disabledThisPhase) continue;
+        const rating = state.operativeStatsById?.[op.id]?.leadership ?? 0;
+        if (rating <= 0) continue;
+        if (op.role === "insurgent") insLeaderRating = Math.max(insLeaderRating, rating);
+        else hegLeaderRating = Math.max(hegLeaderRating, rating);
+      }
+
       const profile = buildMilitaryCombatProfile({
         attackerRole,
         attackerStrength,
         defenderStrength,
-        attackerLeaderRating: 0,
-        defenderLeaderRating: 0,
+        attackerLeaderRating: attackerRole === "insurgent" ? insLeaderRating : hegLeaderRating,
+        defenderLeaderRating: attackerRole === "insurgent" ? hegLeaderRating : insLeaderRating,
         insurgentMatchesEnvironType: false,
-        environActionSection: "urban",
-        hegemonyHasLeader: false,
+        environActionSection: env.actionSection ?? "urban",
+        hegemonyHasLeader: hegLeaderRating > 0,
         isRebellionCombat: false,
-        insurgentHasLeader: false,
+        insurgentHasLeader: insLeaderRating > 0,
       });
 
       // Resolve BOTH attacker and defender losses from a SINGLE CRT roll (5068510482, 6 branches).
@@ -1489,12 +1573,20 @@ export function step<S extends RulesState>(
         units: nextUnits,
         environs: nextEnvirons,
         resolvedCombatEnvironIds: [...(state.resolvedCombatEnvironIds ?? []), environId],
+        ...(wasPhasingDeclined
+          ? {
+              phasingDeclinedCombatEnvironIds: (
+                state.phasingDeclinedCombatEnvironIds ?? []
+              ).filter((id) => id !== environId),
+            }
+          : {}),
       } as S;
 
       events.push({
         kind: "combat.resolved",
         data: {
           environId,
+          attackerRole,
           columnKey: profile.finalColumnKey,
           combatRoll,
           attackerLossPoints,
@@ -1540,7 +1632,14 @@ export function step<S extends RulesState>(
           : (explicitSearcherRole ?? (hasDetectedOfActive ? opposingRole : state.activeTurnRole));
 
       // Compute searchValue & hidingValue via shared Search Table (5068566663)
+      // Restrict operative search strength, auto-detection, and combat strictly to selected searcherIds (5068790370)
       const isMilitarySearch = searchType === "military";
+      const selectedSearcherIds =
+        !isMilitarySearch && Array.isArray(data["searcherIds"])
+          ? new Set<string>(
+              data["searcherIds"].filter((id): id is string => typeof id === "string"),
+            )
+          : null;
       let computedSearchValue: number;
       if (typeof data["searchValue"] === "number") {
         computedSearchValue = data["searchValue"];
@@ -1561,7 +1660,8 @@ export function step<S extends RulesState>(
           if (
             op.role === searchingRole &&
             (op.lane === "mission_stack" || op.lane === "military_stack") &&
-            !op.disabledThisPhase
+            !op.disabledThisPhase &&
+            (selectedSearcherIds === null || selectedSearcherIds.has(op.id))
           ) {
             opSum += state.operativeIntelligenceById?.[op.id] ?? 1;
           }
@@ -1667,7 +1767,8 @@ export function step<S extends RulesState>(
           if (
             op.role === searchingRole &&
             !op.detected &&
-            (op.lane === "mission_stack" || op.lane === "military_stack")
+            (op.lane === "mission_stack" || op.lane === "military_stack") &&
+            (selectedSearcherIds === null || selectedSearcherIds.has(op.id))
           ) {
             opsChanged = true;
             return { ...op, detected: true };
@@ -1705,7 +1806,8 @@ export function step<S extends RulesState>(
               if (
                 op.role === searchingRole &&
                 (op.lane === "mission_stack" || op.lane === "military_stack") &&
-                !op.disabledThisPhase
+                !op.disabledThisPhase &&
+                (selectedSearcherIds === null || selectedSearcherIds.has(op.id))
               ) {
                 searcherIndices.push(i);
                 const sStats = state.operativeStatsById?.[op.id];

@@ -69,6 +69,7 @@ export interface RulesEnvironState {
   readonly size?: number;
   readonly hidingCapacity?: number;
   readonly searchModifier?: number;
+  readonly actionSection?: "urban" | "wild" | "special";
   readonly isHqEligible?: boolean;
 }
 
@@ -148,11 +149,20 @@ export interface RulesState {
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly movedUnitIds?: readonly UnitId[];
   readonly resolvedCombatEnvironIds?: readonly EnvironId[];
+  readonly phasingDeclinedCombatEnvironIds?: readonly EnvironId[];
   readonly resolvedSearchKeys?: readonly string[];
   readonly taxationResolvedThisTurn?: boolean;
   readonly operativeIntelligenceById?: Readonly<Record<string, number>>;
   readonly operativeStatsById?: Readonly<
-    Record<string, { readonly combat: number; readonly endurance: number; readonly intelligence: number }>
+    Record<
+      string,
+      {
+        readonly combat: number;
+        readonly endurance: number;
+        readonly intelligence: number;
+        readonly leadership?: number;
+      }
+    >
   >;
   readonly galacticVpThreshold?: number;
   readonly galacticPlanetClassWeights?: PlanetClassWeightsDef;
