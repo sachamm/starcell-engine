@@ -213,19 +213,15 @@ async function transactionalRestoreHostAndAi(
     }
   }
 
-  // Snapshot prior state for rollback if host or AI restoration throws
+  // Snapshot prior state before mutating either component when AI restoration is also required;
+  // abort immediately if backup capture fails so we never leave the match partially restored.
   let prevHostBlob: OpaqueSaveBlob | null = null;
   let prevAiEnvelope: AiContinuationEnvelope | undefined;
-  try {
+  if (aiAgent !== undefined && aiContinuation !== undefined) {
     prevHostBlob = await hostStorage.exportSave();
-  } catch {
-    prevHostBlob = null;
-  }
-  if (aiAgent !== undefined) {
-    try {
-      prevAiEnvelope = exportAiContinuationEnvelope(aiAgent);
-    } catch {
-      prevAiEnvelope = undefined;
+    prevAiEnvelope = exportAiContinuationEnvelope(aiAgent);
+    if (prevAiEnvelope === undefined) {
+      throw new Error("Unable to capture AI rollback state before import.");
     }
   }
 

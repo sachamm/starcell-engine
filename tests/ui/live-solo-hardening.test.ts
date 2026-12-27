@@ -427,26 +427,42 @@ test("Pre-review P2-1 & P3-4: failed import rolls back host & AI state cleanly a
   assert.equal(sub.ok, true);
   const viewBeforeFailedImport = await activeClient.getView();
 
-  // Create a throwing AI agent whose error contains a secret diagnostic canary
+  // Stateful AI mock: mutates internal state and throws on the incoming snapshot,
+  // then succeeds when rolled back to the previous snapshot.
+  let currentAiTag = "original_ai_state";
+  let restoreCalls = 0;
   const failingRestoreAgent: SoloAiAgentLike = {
     id: aiAgent.id,
     role: aiAgent.role,
     policyVersion: aiAgent.policyVersion,
     selectDecision: (i) => aiAgent.selectDecision(i),
-    snapshotMemory: () => aiAgent.snapshotMemory(),
-    restoreMemory: () => {
-      throw new Error("INTERNAL_CANARY_SECRET_DIAGNOSTIC");
+    exportState: () => ({ tag: currentAiTag }),
+    importState: (state) => {
+      restoreCalls += 1;
+      const incoming = state as { readonly tag?: string };
+      if (incoming.tag !== "original_ai_state") {
+        currentAiTag = "corrupted_mid_import";
+        throw new Error("INTERNAL_CANARY_SECRET_DIAGNOSTIC");
+      }
+      currentAiTag = incoming.tag;
     },
   };
 
-  // Export a valid snapshot from an earlier state (different revision)
+  // Export a valid snapshot from an earlier state (different revision & AI tag)
   const otherLive = createStarSystemSession(campaign, "scn_spark", "rollback-seed-other", {
     sessionMode: "solo",
     humanRole: "insurgent",
   });
+  const otherAi: SoloAiAgentLike = {
+    id: aiAgent.id,
+    role: aiAgent.role,
+    policyVersion: aiAgent.policyVersion,
+    selectDecision: (i) => aiAgent.selectDecision(i),
+    exportState: () => ({ tag: "incoming_failing_state" }),
+  };
   const otherPersist = createTrustedLocalPersistence({
     hostStorage: otherLive.storageClient,
-    aiAgent,
+    aiAgent: otherAi,
     getDefaultStorage: () => null,
   });
   const exportedOther = await otherPersist.exportOpaqueDownloadPayload();
@@ -467,8 +483,31 @@ test("Pre-review P2-1 & P3-4: failed import rolls back host & AI state cleanly a
     }
   }
 
-  // Verify the previous running match was preserved (host rolled back to pre-import revision)
+  // Verify BOTH host and AI state were rolled back to pre-import values
   const viewAfterFailedImport = await activeClient.getView();
   assert.equal(viewAfterFailedImport.view.revision, viewBeforeFailedImport.view.revision);
   assert.equal(viewAfterFailedImport.observed.turn, viewBeforeFailedImport.observed.turn);
+  assert.equal(currentAiTag, "original_ai_state");
+  assert.equal(restoreCalls, 2);
+
+  // Also verify that if backup export fails before import, hostStorage.importSave is NEVER called
+  let importSaveCalled = false;
+  const unexportableHostStorage = {
+    exportSave: async () => {
+      throw new Error("Backup export failed");
+    },
+    importSave: async () => {
+      importSaveCalled = true;
+    },
+  };
+  const abortingPersist = createTrustedLocalPersistence({
+    hostStorage: unexportableHostStorage,
+    aiAgent: failingRestoreAgent,
+    getDefaultStorage: () => null,
+  });
+  if (exportedOther.ok) {
+    const aborted = await abortingPersist.importOpaqueDownloadPayload(exportedOther.payload);
+    assert.equal(aborted.ok, false);
+    assert.equal(importSaveCalled, false);
+  }
 });

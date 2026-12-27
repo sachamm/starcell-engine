@@ -522,7 +522,7 @@ function formatWinnerHeadline(winner: Role | "draw"): string {
 }
 
 function hasTriggeredInstantVictory(statuses: readonly string[]): string | null {
-  const positiveRe = /\b(achieved|triggered|met|satisfied|completed)\b/i;
+  const positiveRe = /\b(achieved|triggered|met|satisfied|complete(?:d)?)\b/i;
   const negativeRe = /\b(not|unmet|pending|incomplete|unsatisfied|failed)\b/i;
   for (const status of statuses) {
     if (positiveRe.test(status) && !negativeRe.test(status)) {

@@ -232,13 +232,18 @@ async function playLiveHumanSteps(
 
     const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
     await expect(commitBtn).toBeEnabled({ timeout: 5000 });
+    const prevSubmitSeq = Number(
+      (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
+    );
     await commitBtn.click();
     await expect(dialog).toBeHidden({ timeout: 5000 });
 
-    // Wait for positive acceptance evidence (never count a delayed rejection as success)
-    await expect(page.getByTestId("aria-live-region")).toContainText(/Submitted |Loaded |Undid /i, {
-      timeout: 5000,
-    });
+    // Wait for submission-specific seq transition (impossible to satisfy from stale announcement)
+    await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
+      "data-submit-seq",
+      String(prevSubmitSeq + 1),
+      { timeout: 5000 },
+    );
     const liveRegionText = await page.getByTestId("aria-live-region").innerText();
     expect(liveRegionText).not.toMatch(/Submission rejected/i);
     submittedSteps += 1;
@@ -431,6 +436,9 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       }
       expect(ready, `Full-game loop timed out at step ${i + 1}`).toBe("prompt");
 
+      const prevSubmitSeq = Number(
+        (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
+      );
       if ((await passBtn.count()) > 0 && (await passBtn.isEnabled()) && !(await passBtn.innerText()).includes("Skip Beats")) {
         await passBtn.click();
       } else {
@@ -448,20 +456,11 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
         await commitBtn.click();
         await expect(dialog).toBeHidden({ timeout: 5000 });
       }
-      await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
-      const acceptedOrComplete = await Promise.race([
-        page
-          .getByTestId("aria-live-region")
-          .filter({ hasText: /Submitted /i })
-          .waitFor({ state: "attached", timeout: 5000 })
-          .then(() => true)
-          .catch(() => false),
-        terminal
-          .waitFor({ state: "visible", timeout: 5000 })
-          .then(() => true)
-          .catch(() => false),
-      ]);
-      expect(acceptedOrComplete, `No positive acceptance evidence at full-loop step ${i + 1}`).toBe(true);
+      await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
+        "data-submit-seq",
+        String(prevSubmitSeq + 1),
+        { timeout: 5000 },
+      );
       const liveText = await page.getByTestId("aria-live-region").innerText();
       expect(liveText).not.toMatch(/Submission rejected/i);
       steps += 1;
@@ -557,9 +556,17 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await milBtn.click();
     await dialog1.getByRole("button", { name: "Reset Draft" }).click();
     await expect(commitBtn1).toBeDisabled();
+    const prevSeq1 = Number(
+      (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
+    );
     await milBtn.click();
     await commitBtn1.click();
     await expect(dialog1).toBeHidden();
+    await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
+      "data-submit-seq",
+      String(prevSeq1 + 1),
+      { timeout: 5000 },
+    );
     await expect(page.getByTestId("aria-live-region")).toContainText(/Submitted search\.declare/i);
     await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
 
@@ -573,10 +580,18 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await expect(dialog2).toBeVisible();
     const commitBtn2 = dialog2.locator(".sp-odds-card button.sp-btn-primary");
     await expect(commitBtn2).toBeDisabled();
+    const prevSeq2 = Number(
+      (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
+    );
     await dialog2.getByRole("button", { name: /Operative Search/i }).click();
     await expect(commitBtn2).toBeEnabled();
     await commitBtn2.click();
     await expect(dialog2).toBeHidden();
+    await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
+      "data-submit-seq",
+      String(prevSeq2 + 1),
+      { timeout: 5000 },
+    );
     await expect(page.getByTestId("aria-live-region")).toContainText(/Submitted search\.declare/i);
     await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
 

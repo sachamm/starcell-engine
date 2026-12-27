@@ -151,6 +151,7 @@ export function App({ clientFactory }: AppProps) {
   const [playback, setPlayback] = useState<PlaybackState>(() => createPlaybackState("Normal"));
   const [seededEvents, setSeededEvents] = useState<readonly EventLogEntry[]>([]);
   const [statusMessage, setStatusMessage] = useState<string>("");
+  const [submitSeq, setSubmitSeq] = useState<number>(0);
 
   const [viewMode, setViewMode] = useState<"map" | "list">("map");
   const [rightTab, setRightTab] = useState<RightPanelTab>("inspect");
@@ -313,6 +314,7 @@ export function App({ clientFactory }: AppProps) {
       } else {
         setStatusMessage(`Submitted ${action.kind}.`);
       }
+      setSubmitSeq((n) => n + 1);
     },
     [session, activePrompt, playback.latestView],
   );
@@ -597,7 +599,14 @@ export function App({ clientFactory }: AppProps) {
       data-session-mode={sessionMode}
     >
       {/* Polite ARIA live region for dice / beat / result announcements */}
-      <div class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="aria-live-region">
+      <div
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="aria-live-region"
+        data-submit-seq={String(submitSeq)}
+      >
         {liveAnnouncement}
       </div>
 
