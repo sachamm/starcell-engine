@@ -455,7 +455,7 @@ export function loadCampaignPackFromDir(campaignDir: string): ValidationResult<C
   const scenariosRes = mergeArrayDomainFiles(resolvedRoot, manifest.paths.scenarios, "scenarios");
   if (!scenariosRes.ok) loadErrors.push(...scenariosRes.errors);
 
-  let possessionsData: unknown = { possessions: [], transports: [] };
+  let possessionsData: unknown = undefined;
   if (manifest.paths.possessions !== undefined) {
     const posRes = mergePossessionsFiles(resolvedRoot, manifest.paths.possessions);
     if (!posRes.ok) {
@@ -491,7 +491,7 @@ export function loadCampaignPackFromDir(campaignDir: string): ValidationResult<C
     units: unitsRes.ok ? unitsRes.data : undefined,
     missions: missionsRes.ok ? missionsRes.data : undefined,
     events: eventsRes.ok ? eventsRes.data : undefined,
-    possessions: possessionsData,
+    ...(possessionsData !== undefined ? { possessions: possessionsData } : {}),
     scenarios: scenariosRes.ok ? scenariosRes.data : undefined,
     ...(themeTokensData !== undefined ? { themeTokens: themeTokensData } : {}),
   });

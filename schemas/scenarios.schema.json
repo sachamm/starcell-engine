@@ -114,11 +114,66 @@
         "hqRelocationInterruptionCooldownPlayerTurns": { "type": "integer", "minimum": 1 },
         "allowStationaryOrbitalInterception": { "type": "boolean" },
         "purchaseDeploymentMode": { "type": "string", "enum": ["tier_source_specific", "surface_only"] },
-        "tableOverrides": {
+        "tableOverrides": { "$ref": "#/$defs/TableOverrides" }
+      }
+    },
+    "TableOverrideKey": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_+<=:-]+$",
+      "not": {
+        "enum": ["__proto__", "constructor", "prototype"]
+      }
+    },
+    "StringTableOverrideMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "TableOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "detection": { "$ref": "#/$defs/StringTableOverrideMap" },
+        "militaryCrt": { "$ref": "#/$defs/StringTableOverrideMap" },
+        "defenseBaseDamage": { "$ref": "#/$defs/StringTableOverrideMap" },
+        "search": { "$ref": "#/$defs/StringTableOverrideMap" },
+        "operativeCrt": { "$ref": "#/$defs/StringTableOverrideMap" },
+        "operativeBreakOff": {
           "type": "object",
+          "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
           "additionalProperties": {
-            "type": "object",
-            "additionalProperties": true
+            "oneOf": [
+              { "type": "integer", "minimum": 1, "maximum": 6 },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "active": { "type": "integer", "minimum": 1, "maximum": 6 },
+                  "inactive": { "type": "integer", "minimum": 1, "maximum": 6 }
+                }
+              }
+            ]
+          }
+        },
+        "squad": { "$ref": "#/$defs/StringTableOverrideMap" },
+        "planetControl": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string", "enum": ["hegemony", "insurgent", "neither"] },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "actualController": { "type": "string", "enum": ["hegemony", "insurgent", "neither"] },
+                  "note1InterphaseToInsurgent": { "type": "boolean" },
+                  "note2InsurgentOddRepair": { "type": "boolean" },
+                  "note3InstantHegemonyControl": { "type": "boolean" }
+                }
+              }
+            ]
           }
         }
       }
@@ -129,7 +184,7 @@
       "additionalProperties": false,
       "properties": {
         "unitTemplateId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
-        "count": { "type": "integer", "minimum": 1 }
+        "count": { "type": "integer", "minimum": 1, "maximum": 1000 }
       }
     },
     "PlanetOverride": {
@@ -164,7 +219,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "on_planet_enters_rebellion" },
-            "countPerOccurrence": { "type": "integer", "minimum": 1 }
+            "countPerOccurrence": { "type": "integer", "minimum": 1, "maximum": 1000 }
           }
         }
       ]
@@ -178,7 +233,7 @@
         "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
         "trigger": { "$ref": "#/$defs/ReinforcementTrigger" },
         "unitTemplateId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
-        "count": { "type": "integer", "minimum": 1 },
+        "count": { "type": "integer", "minimum": 1, "maximum": 1000 },
         "alternateIfPdbRepairedUnitTemplateId": {
           "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId"
         }
@@ -364,6 +419,7 @@
                 },
                 "transportIds": {
                   "type": "array",
+                  "uniqueItems": true,
                   "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
                 }
               }
@@ -381,6 +437,7 @@
                 },
                 "transportIds": {
                   "type": "array",
+                  "uniqueItems": true,
                   "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
                 },
                 "possessionIds": {

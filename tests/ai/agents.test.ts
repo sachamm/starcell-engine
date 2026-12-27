@@ -547,3 +547,149 @@ test("Review 3/3 P2-5: RandomLegalAgent and StarSystemHeuristicAgent exportState
   h2.importState(exportedH);
   assert.deepEqual(h2.exportState(), exportedH);
 });
+
+test("L-P2-11: ConcealedStackBeliefTracker excludes zero-capacity hidden templates from prior bounds and mean", () => {
+  const baseCatalog = createSyntheticPublicCatalog();
+  const catalogWithZeroCap = {
+    ...baseCatalog,
+    units: [
+      {
+        id: "u_heg_zero_cap_heavy",
+        name: "Unavailable Heavy",
+        role: "hegemony" as const,
+        category: "line" as const,
+        environCombat: 9,
+        spaceCombat: 0,
+        mobile: true,
+        hiddenStrength: true,
+        forcePointCost: 5,
+        availableTiers: ["star_system" as const],
+      },
+      {
+        id: "u_heg_active_patrol",
+        name: "Active Patrol",
+        role: "hegemony" as const,
+        category: "patrol" as const,
+        environCombat: 2,
+        spaceCombat: 0,
+        mobile: true,
+        hiddenStrength: true,
+        forcePointCost: 2,
+        availableTiers: ["star_system" as const],
+      },
+    ],
+    factions: baseCatalog.factions.map((f) =>
+      f.role === "hegemony"
+        ? {
+            ...f,
+            unitPoolLimits: {
+              u_heg_zero_cap_heavy: 0,
+              u_heg_active_patrol: 4,
+            },
+          }
+        : f,
+    ),
+  };
+
+  const tracker = new ConcealedStackBeliefTracker("insurgent");
+  const fixture = DECISION_FIXTURES["missions.assign"];
+  tracker.update(fixture.observed, catalogWithZeroCap);
+
+  const est = tracker.estimateStackStrength("env_01");
+  assert.notEqual(est, null);
+  assert.equal(est?.minStrength, 2);
+  assert.equal(est?.maxStrength, 2);
+  assert.equal(est?.expectedStrength, 2);
+});
+
+test("L-P2-11: StarSystemHeuristicAgent invokes previewDefenseFire and previewSearchOdds for production base.fire and military search.declare payloads", () => {
+  const catalog = createSyntheticPublicCatalog();
+  const baseFireFixture = DECISION_FIXTURES["base.fire"];
+  const searchFixture = DECISION_FIXTURES["search.declare"];
+
+  let defenseFireCalls = 0;
+  let searchCalls = 0;
+  let capturedLeaderId: string | null | undefined;
+
+  const stubQueries = {
+    previewDefenseFire: (_view: unknown, _cat: unknown, params: { readonly planetId: string; readonly unitIds: readonly string[] }) => {
+      defenseFireCalls += 1;
+      assert.equal(typeof params.planetId, "string");
+      return {
+        kind: "exact" as const,
+        value: {
+          breakdown: {
+            title: "Defense Fire",
+            baseLabel: "3-1",
+            terms: [],
+            finalColumnOrTarget: "3-1",
+            notes: [],
+          },
+          expectedUnitLossRange: [0, 0] as const,
+          baseDownProbability: { numerator: 5, denominator: 6 },
+          baseLevelDropProbability: { numerator: 4, denominator: 6 },
+        },
+      };
+    },
+    previewSearchOdds: (
+      _view: unknown,
+      _cat: unknown,
+      params: { readonly environId: string; readonly searchType: string; readonly leaderId?: string | null },
+    ) => {
+      searchCalls += 1;
+      capturedLeaderId = params.leaderId;
+      return {
+        kind: "exact" as const,
+        value: {
+          breakdown: {
+            title: "Search",
+            baseLabel: "Military",
+            terms: [],
+            finalColumnOrTarget: "5",
+            notes: [],
+          },
+          foundProbability: { numerator: 5, denominator: 6 },
+          consumesRng: true,
+        },
+      };
+    },
+  } as unknown as NonNullable<Parameters<StarSystemHeuristicAgent["selectDecision"]>[0]["queries"]>;
+
+  const agent = new StarSystemHeuristicAgent({ role: "hegemony", seed: "lp2-11-query-test", tieBreakNoise: 0 });
+
+  // Production base.fire payload has `{ fire: true }` / `{ fire: false }` with NO unitIds
+  const fireChoice = agent.selectDecision({
+    observed: baseFireFixture.observed,
+    prompt: { ...baseFireFixture.prompt, context: { ...baseFireFixture.prompt.context, planetId: "planet_01" } },
+    legal: {
+      mode: "enumerated",
+      actions: [
+        { kind: "base.fire", payload: { fire: true } },
+        { kind: "base.fire", payload: { fire: false } },
+      ],
+    },
+    catalog,
+    queries: stubQueries,
+  });
+  assert.equal(defenseFireCalls, 1);
+  // Because stub preview returns high base-down/drop risk and 0 expected unit losses, agent should decline firing
+  assert.equal(fireChoice.payload["fire"], false);
+
+  // Production military search.declare payload has `{ searchType: "military", leaderId }` with NO searcherIds
+  const searchChoice = agent.selectDecision({
+    observed: searchFixture.observed,
+    prompt: { ...searchFixture.prompt, context: { ...searchFixture.prompt.context, environId: "env_01" } },
+    legal: {
+      mode: "enumerated",
+      actions: [
+        { kind: "search.declare", payload: { pass: true } },
+        { kind: "search.declare", payload: { searchType: "military", leaderId: "op_heg_01" } },
+      ],
+    },
+    catalog,
+    queries: stubQueries,
+  });
+  assert.equal(searchCalls, 1);
+  assert.equal(capturedLeaderId, "op_heg_01");
+  assert.equal(searchChoice.payload["searchType"], "military");
+});

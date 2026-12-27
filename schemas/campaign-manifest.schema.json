@@ -88,5 +88,22 @@
         "assets": { "type": "string", "minLength": 1 }
       }
     }
+  },
+  "if": {
+    "properties": {
+      "schemaVersion": { "const": "0.2.0" }
+    },
+    "required": ["schemaVersion"]
+  },
+  "then": {
+    "properties": {
+      "paths": {
+        "type": "object",
+        "required": ["possessions"],
+        "properties": {
+          "possessions": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
   }
 }
