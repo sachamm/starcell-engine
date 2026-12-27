@@ -29,6 +29,7 @@ import type {
 } from "../../core/ids.js";
 import type {
   GameState,
+  MissionGroupState,
   OperativeState,
   PlanetState,
   StarSystemBoardState,
@@ -363,6 +364,76 @@ export function addRevealGrant(
     state: {
       ...alloc.state,
       revealGrants: [...existing, grant],
+    },
+  };
+}
+
+/**
+ * Returns true if at least one member of `group` still occupies `mission_stack` in `group.environId`.
+ */
+export function hasSurvivingMissionGroupMember(
+  board: StarSystemBoardState,
+  group: MissionGroupState,
+): boolean {
+  return group.memberIds.some((id) => {
+    const op = board.operatives[id];
+    return (
+      op !== undefined &&
+      op.role === group.role &&
+      op.environId === group.environId &&
+      op.lane === "mission_stack"
+    );
+  });
+}
+
+/**
+ * Returns true if a mission group is neither aborted nor completed and has a valid active actor
+ * (either an insurgent camp or >=1 surviving member in `mission_stack`).
+ */
+export function isMissionGroupActive(
+  board: StarSystemBoardState,
+  group: MissionGroupState,
+): boolean {
+  if (group.aborted || group.completed) return false;
+  if (group.isCamp) return true;
+  return hasSurvivingMissionGroupMember(board, group);
+}
+
+/**
+ * Prunes operatives that have left `mission_stack` (eliminated, captured, or transferred) from
+ * active non-camp mission groups, marking emptied groups `aborted` (R-P1-1).
+ */
+export function pruneMissionGroupsToActiveMembers(state: GameState): GameState {
+  const board = state.board;
+  if (board === undefined) return state;
+  let changed = false;
+  const nextGroups: Record<EntityId, MissionGroupState> = { ...board.missionGroups };
+  for (const group of Object.values(board.missionGroups)) {
+    if (group.isCamp || group.aborted || group.completed) continue;
+    const survivors = group.memberIds.filter((id) => {
+      const op = board.operatives[id];
+      return (
+        op !== undefined &&
+        op.role === group.role &&
+        op.environId === group.environId &&
+        op.lane === "mission_stack"
+      );
+    });
+    if (survivors.length !== group.memberIds.length || survivors.length === 0) {
+      changed = true;
+      nextGroups[group.id] = {
+        ...group,
+        memberIds: survivors,
+        aborted: survivors.length === 0 ? true : group.aborted,
+      };
+    }
+  }
+  if (!changed) return state;
+  return {
+    ...state,
+    board: {
+      ...board,
+      missionGroups: nextGroups,
     },
   };
 }
