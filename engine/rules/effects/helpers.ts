@@ -1,0 +1,472 @@
+import type {
+  CampaignPack,
+  CharacterDef,
+  CreatureDef,
+  EnvironDef,
+  MissionDef,
+  PlanetDef,
+  PossessionDef,
+  SpeciesProfileDef,
+  StatKey,
+  TransportDef,
+  UnitTemplateDef,
+} from "../../core/campaign.js";
+import { compareOrdinal, deepCloneJson } from "../../core/canonical.js";
+import type { DomainEvent, RevealGrant, RevealGrantExpiry } from "../../core/events.js";
+import type {
+  ActualController,
+  CreatureId,
+  EntityId,
+  EnvironId,
+  MissionCode,
+  OperativeId,
+  PlanetId,
+  PossessionId,
+  Role,
+  SpeciesId,
+  TransportId,
+  UnitTemplateId,
+} from "../../core/ids.js";
+import type {
+  GameState,
+  OperativeState,
+  PlanetState,
+  StarSystemBoardState,
+  UnitState,
+} from "../../core/state.js";
+import { computeActualController, oppositeRole } from "../queries/tables.js";
+
+export function requireBoard(state: GameState): StarSystemBoardState {
+  if (state.board === undefined) {
+    throw new Error("GameState.board is required for Phase 1 Star System rules.");
+  }
+  return state.board;
+}
+
+export function findPlanetDef(campaign: CampaignPack, planetId: PlanetId): PlanetDef | undefined {
+  for (const sys of campaign.galaxy.systems) {
+    for (const p of sys.planets) {
+      if (p.id === planetId) return p;
+    }
+  }
+  return undefined;
+}
+
+export function findEnvironDef(campaign: CampaignPack, environId: EnvironId): EnvironDef | undefined {
+  for (const sys of campaign.galaxy.systems) {
+    for (const p of sys.planets) {
+      for (const e of p.environs) {
+        if (e.id === environId) return e;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function findPlanetIdForEnviron(
+  board: StarSystemBoardState,
+  environId: EnvironId,
+): PlanetId | undefined {
+  return board.environs[environId]?.planetId;
+}
+
+export function findCharacterDef(
+  campaign: CampaignPack,
+  operativeId: OperativeId,
+): CharacterDef | undefined {
+  return campaign.characters.find((c) => c.id === operativeId);
+}
+
+export function findUnitTemplateDef(
+  campaign: CampaignPack,
+  templateId: UnitTemplateId,
+): UnitTemplateDef | undefined {
+  return campaign.units.find((u) => u.id === templateId);
+}
+
+export function findMissionDef(
+  campaign: CampaignPack,
+  code: MissionCode,
+  role: Role,
+): MissionDef | undefined {
+  return campaign.missions.find((m) => m.code === code && m.role === role);
+}
+
+export function findPossessionDef(
+  campaign: CampaignPack,
+  possessionId: PossessionId,
+): PossessionDef | undefined {
+  return campaign.possessions.possessions.find((p) => p.id === possessionId);
+}
+
+export function findTransportDef(
+  campaign: CampaignPack,
+  transportId: TransportId,
+): TransportDef | undefined {
+  return campaign.possessions.transports.find((t) => t.id === transportId);
+}
+
+export function findCreatureDef(
+  campaign: CampaignPack,
+  creatureId: CreatureId,
+): CreatureDef | undefined {
+  return campaign.galaxy.creatures.find((c) => c.id === creatureId);
+}
+
+export function findSpeciesDef(
+  campaign: CampaignPack,
+  speciesId: SpeciesId,
+): SpeciesProfileDef | undefined {
+  return campaign.galaxy.speciesProfiles.find((s) => s.id === speciesId);
+}
+
+export function getPlanetMilitaryCounts(
+  board: StarSystemBoardState,
+  planetId: PlanetId,
+): { readonly hegemony: number; readonly insurgent: number } {
+  const planet = board.planets[planetId];
+  if (planet === undefined) {
+    return { hegemony: 0, insurgent: 0 };
+  }
+  const envSet = new Set(planet.environIds);
+  let hegemony = 0;
+  let insurgent = 0;
+  for (const unit of Object.values(board.units)) {
+    if (unit.status !== "on_map" || unit.environId === null || !envSet.has(unit.environId)) {
+      continue;
+    }
+    if (unit.role === "hegemony") {
+      hegemony += 1;
+    } else {
+      insurgent += 1;
+    }
+  }
+  return { hegemony, insurgent };
+}
+
+export function getActualController(
+  board: StarSystemBoardState,
+  planetId: PlanetId,
+): ActualController {
+  const planet = board.planets[planetId];
+  if (planet === undefined) {
+    return "neither";
+  }
+  const counts = getPlanetMilitaryCounts(board, planetId);
+  return computeActualController(planet.controlState, planet.pdbStatus, counts.hegemony, counts.insurgent);
+}
+
+export function getBaseStat(charDef: CharacterDef, stat: StatKey): number {
+  switch (stat) {
+    case "combat":
+      return charDef.combat;
+    case "endurance":
+      return charDef.endurance;
+    case "intelligence":
+      return charDef.intelligence;
+    case "leadership":
+      return charDef.leadership;
+    case "diplomacy":
+      return charDef.diplomacy;
+    case "navigation":
+      return charDef.navigation;
+    default:
+      return 0;
+  }
+}
+
+export function getEffectiveOperativeStat(
+  op: OperativeState,
+  charDef: CharacterDef,
+  stat: StatKey,
+  options?: {
+    readonly combatSide?: "attacker" | "defender";
+    readonly combatMode?: "hand_to_hand" | "firefight";
+    readonly searcherKind?: "military" | "operative";
+    readonly missionCode?: MissionCode;
+  },
+): number {
+  let base = getBaseStat(charDef, stat);
+  if (stat === "combat") {
+    // Effective Combat Order: Math.max(0, baseCombat - wounds) + possessionCombatBonus
+    base = Math.max(0, base - op.wounds);
+  }
+  let bonus = 0;
+  for (const mod of op.activeModifiers) {
+    if (mod.stat !== stat) continue;
+    if (
+      mod.combatSide !== undefined &&
+      mod.combatSide !== "any" &&
+      options?.combatSide !== undefined &&
+      mod.combatSide !== options.combatSide
+    ) {
+      continue;
+    }
+    if (
+      mod.combatModeFilter !== undefined &&
+      mod.combatModeFilter !== "any" &&
+      options?.combatMode !== undefined &&
+      mod.combatModeFilter !== options.combatMode
+    ) {
+      continue;
+    }
+    if (
+      mod.searcherKinds !== undefined &&
+      options?.searcherKind !== undefined &&
+      !mod.searcherKinds.includes(options.searcherKind)
+    ) {
+      continue;
+    }
+    if (
+      mod.missionCodeFilter !== undefined &&
+      options?.missionCode !== undefined &&
+      !mod.missionCodeFilter.includes(options.missionCode)
+    ) {
+      continue;
+    }
+    bonus += mod.delta;
+  }
+  return Math.max(0, base + bonus);
+}
+
+export function getEffectiveEndurance(op: OperativeState, charDef: CharacterDef): number {
+  return getEffectiveOperativeStat(op, charDef, "endurance");
+}
+
+export function isOperativeDetectedForTargeting(op: OperativeState): boolean {
+  if (op.lane === "military_stack") return true;
+  if (op.lane === "mission_stack") return op.detected;
+  return false;
+}
+
+export function getUnitsInEnviron(
+  board: StarSystemBoardState,
+  environId: EnvironId,
+  role?: Role,
+): UnitState[] {
+  const units: UnitState[] = [];
+  for (const u of Object.values(board.units)) {
+    if (u.status === "on_map" && u.environId === environId && (role === undefined || u.role === role)) {
+      units.push(u);
+    }
+  }
+  return units.sort((a, b) => compareOrdinal(a.id, b.id));
+}
+
+export function getOperativesInEnviron(
+  board: StarSystemBoardState,
+  environId: EnvironId,
+  role?: Role,
+  lane?: OperativeState["lane"],
+): OperativeState[] {
+  const ops: OperativeState[] = [];
+  for (const o of Object.values(board.operatives)) {
+    if (
+      o.environId === environId &&
+      (role === undefined || o.role === role) &&
+      (lane === undefined || o.lane === lane)
+    ) {
+      ops.push(o);
+    }
+  }
+  return ops.sort((a, b) => compareOrdinal(a.id, b.id));
+}
+
+export function allocateId(
+  state: GameState,
+  kind: "prompt" | "event" | "frame" | "grant" | "entity",
+  prefix: string,
+): { readonly id: string; readonly seq: number; readonly state: GameState } {
+  const board = requireBoard(state);
+  const alloc = board.allocators;
+  let seq: number;
+  let nextAlloc = alloc;
+  switch (kind) {
+    case "prompt":
+      seq = alloc.nextPromptSeq;
+      nextAlloc = { ...alloc, nextPromptSeq: seq + 1 };
+      break;
+    case "event":
+      seq = alloc.nextEventSeq;
+      nextAlloc = { ...alloc, nextEventSeq: seq + 1 };
+      break;
+    case "frame":
+      seq = alloc.nextFrameSeq;
+      nextAlloc = { ...alloc, nextFrameSeq: seq + 1 };
+      break;
+    case "grant":
+      seq = alloc.nextGrantSeq;
+      nextAlloc = { ...alloc, nextGrantSeq: seq + 1 };
+      break;
+    case "entity":
+      seq = alloc.nextEntitySeq;
+      nextAlloc = { ...alloc, nextEntitySeq: seq + 1 };
+      break;
+  }
+  return {
+    id: `${prefix}_${seq}`,
+    seq,
+    state: {
+      ...state,
+      board: {
+        ...board,
+        allocators: nextAlloc,
+      },
+    },
+  };
+}
+
+export function appendDomainEvent(
+  state: GameState,
+  kind: string,
+  actorRole: Role | null,
+  visibility: "public" | Role,
+  payload: Readonly<Record<string, unknown>>,
+): { readonly state: GameState; readonly event: DomainEvent } {
+  const alloc = allocateId(state, "event", "evt");
+  const event: DomainEvent = {
+    id: alloc.id,
+    seq: alloc.seq,
+    turn: state.turn,
+    phase: state.phase,
+    kind,
+    actorRole,
+    visibility,
+    payload: deepCloneJson(payload),
+  };
+  const existing = alloc.state.events ?? [];
+  return {
+    event,
+    state: {
+      ...alloc.state,
+      events: [...existing, event],
+    },
+  };
+}
+
+export function addRevealGrant(
+  state: GameState,
+  targetEntityId: EntityId,
+  viewerRole: Role,
+  expiry: RevealGrantExpiry,
+): { readonly state: GameState; readonly grant: RevealGrant } {
+  const alloc = allocateId(state, "grant", "grant");
+  const grant: RevealGrant = {
+    id: alloc.id,
+    targetEntityId,
+    viewerRole,
+    expiry,
+  };
+  const existing = alloc.state.revealGrants ?? [];
+  return {
+    grant,
+    state: {
+      ...alloc.state,
+      revealGrants: [...existing, grant],
+    },
+  };
+}
+
+/**
+ * Applies Environ-wide mission_stack detection contagion (SS-DET-01).
+ */
+export function applyEnvironDetectionContagion(
+  state: GameState,
+  environId: EnvironId,
+  role: Role,
+): GameState {
+  const board = requireBoard(state);
+  const missionOps = getOperativesInEnviron(board, environId, role, "mission_stack");
+  const anyDetected = missionOps.some((o) => o.detected);
+  if (!anyDetected) {
+    return state;
+  }
+  let changed = false;
+  const nextOps = { ...board.operatives };
+  for (const op of missionOps) {
+    if (!op.detected) {
+      nextOps[op.id] = { ...op, detected: true };
+      changed = true;
+    }
+  }
+  if (!changed) return state;
+  return {
+    ...state,
+    board: {
+      ...board,
+      operatives: nextOps,
+    },
+  };
+}
+
+/**
+ * Removes insurgent camps on a planet if loyalty reaches dissent (-1) / unrest (-2) or rebellion.
+ */
+export function enforceCampRemovalForPlanet(state: GameState, planetId: PlanetId): GameState {
+  const board = requireBoard(state);
+  const planet = board.planets[planetId];
+  if (planet === undefined) return state;
+  const shouldRemove =
+    planet.controlState === "rebellion" ||
+    planet.controlState === "insurgent_controlled" ||
+    planet.loyalty <= -1;
+  if (!shouldRemove) return state;
+
+  let changed = false;
+  const nextEnvirons = { ...board.environs };
+  for (const envId of planet.environIds) {
+    const env = nextEnvirons[envId];
+    if (env !== undefined && env.hasInsurgentCamp) {
+      nextEnvirons[envId] = { ...env, hasInsurgentCamp: false, campUsableTurn: null };
+      changed = true;
+    }
+  }
+  if (!changed) return state;
+  return {
+    ...state,
+    board: {
+      ...board,
+      environs: nextEnvirons,
+    },
+  };
+}
+
+/**
+ * Checks Control Matrix Note 3: the instant ONLY Hegemony military occupies a
+ * `rebellion_stopped` planet, it immediately transitions to `hegemony_controlled`.
+ */
+export function checkRebellionStoppedNote3(state: GameState, planetId: PlanetId): GameState {
+  const board = requireBoard(state);
+  const planet = board.planets[planetId];
+  if (planet === undefined || planet.controlState !== "rebellion_stopped") {
+    return state;
+  }
+  const counts = getPlanetMilitaryCounts(board, planetId);
+  if (counts.hegemony > 0 && counts.insurgent === 0) {
+    const updatedPlanet: PlanetState = {
+      ...planet,
+      controlState: "hegemony_controlled",
+    };
+    return {
+      ...state,
+      board: {
+        ...board,
+        planets: {
+          ...board.planets,
+          [planetId]: updatedPlanet,
+        },
+      },
+    };
+  }
+  return state;
+}
+
+export function resolveChooserRole(
+  chooser: "phasing" | "non_phasing" | "owner" | "random",
+  actorRole: Role,
+): Role {
+  if (chooser === "non_phasing") {
+    return oppositeRole(actorRole);
+  }
+  return actorRole;
+}
