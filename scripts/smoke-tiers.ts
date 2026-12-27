@@ -1026,6 +1026,7 @@ interface EventSelectionOutputMaps {
   >;
   readonly chosenPossessionIdsByEventId: Record<EntityId, readonly EntityId[]>;
   readonly chosenStatByEventId: Record<EntityId, StatKey | readonly StatKey[]>;
+  readonly promptEveryChoiceByEventId: Record<EntityId, boolean>;
 }
 
 function decideSeatRedactedEventChoice(
@@ -1089,6 +1090,13 @@ function solveEventChoicesSequentially(
   ) {
     outMaps.chosenStatByEventId[eid] = collected.selections.chosenStatByEventId[eid]!;
   }
+  if (
+    collected.selections.promptEveryChoiceByEventId !== undefined &&
+    Object.hasOwn(collected.selections.promptEveryChoiceByEventId, eid)
+  ) {
+    outMaps.promptEveryChoiceByEventId[eid] =
+      collected.selections.promptEveryChoiceByEventId[eid]!;
+  }
   return collected.state;
 }
 
@@ -1129,6 +1137,7 @@ function createEmptySelectionMaps(): EventSelectionOutputMaps {
     chosenUnitIdsByEventId: {},
     chosenPossessionIdsByEventId: {},
     chosenStatByEventId: {},
+    promptEveryChoiceByEventId: {},
   };
 }
 
@@ -1159,6 +1168,11 @@ function mergeSelectionMapsWithoutOverwrite(
   for (const [k, v] of Object.entries(source.chosenStatByEventId)) {
     if (!Object.hasOwn(target.chosenStatByEventId, k)) {
       target.chosenStatByEventId[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(source.promptEveryChoiceByEventId)) {
+    if (!Object.hasOwn(target.promptEveryChoiceByEventId, k)) {
+      target.promptEveryChoiceByEventId[k] = v;
     }
   }
 }

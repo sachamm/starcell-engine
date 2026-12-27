@@ -99,6 +99,15 @@ function resolveStageEventOptions(
       ...(options.chosenStatByEventId ?? {}),
       ...(stageOverride.chosenStatByEventId ?? {}),
     },
+    ...(options.promptEveryChoiceByEventId !== undefined ||
+    stageOverride.promptEveryChoiceByEventId !== undefined
+      ? {
+          promptEveryChoiceByEventId: {
+            ...(options.promptEveryChoiceByEventId ?? {}),
+            ...(stageOverride.promptEveryChoiceByEventId ?? {}),
+          },
+        }
+      : {}),
   };
 }
 

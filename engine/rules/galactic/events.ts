@@ -329,6 +329,7 @@ export interface GalacticEventSelectionMaps {
   >;
   readonly chosenPossessionIdsByEventId?: Readonly<Record<EntityId, readonly EntityId[]>>;
   readonly chosenStatByEventId?: Readonly<Record<EntityId, StatKey | readonly StatKey[]>>;
+  readonly promptEveryChoiceByEventId?: Readonly<Record<EntityId, boolean>>;
 }
 
 export interface EliminatedUnitDisclosure {
@@ -1814,8 +1815,11 @@ export function buildEventChoiceScope(
   const hasStat =
     options.chosenStatByEventId !== undefined &&
     Object.hasOwn(options.chosenStatByEventId, eventId);
+  const hasPromptMode =
+    options.promptEveryChoiceByEventId !== undefined &&
+    Object.hasOwn(options.promptEveryChoiceByEventId, eventId);
 
-  if (!hasOption && !hasUnits && !hasOps && !hasPossessions && !hasStat) {
+  if (!hasOption && !hasUnits && !hasOps && !hasPossessions && !hasStat && !hasPromptMode) {
     return undefined;
   }
 
@@ -1855,6 +1859,9 @@ export function buildEventChoiceScope(
       ? { chosenPossessionIds: options.chosenPossessionIdsByEventId![eventId]! }
       : {}),
     ...(hasStat ? { chosenStats: [options.chosenStatByEventId![eventId]!].flat() } : {}),
+    ...(hasPromptMode
+      ? { promptEveryChoice: options.promptEveryChoiceByEventId![eventId]! }
+      : {}),
   };
 }
 
@@ -4997,6 +5004,9 @@ export function extractGalacticEventSelectionMaps(
           },
         }
       : {}),
+    promptEveryChoiceByEventId: {
+      [eventId]: true,
+    },
   };
 }
 

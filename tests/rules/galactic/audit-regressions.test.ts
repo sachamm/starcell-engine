@@ -9,12 +9,14 @@ import { createInitialGameState } from "../../../engine/core/host.js";
 import { projectPromptContext, projectPrompts } from "../../../engine/core/projection/prompts.js";
 import {
   advanceGalacticSubPhase,
+  applyActiveGalacticEventsForPhase,
   applyGalacticAction,
   applyLocalUprisingMilitia,
   applyTier3HqDestruction,
   authorizeOrbitalIntelReveal,
   authorizeOrbitalStrikeAttempt,
   beginGalacticEventChoiceSession,
+  buildEventChoiceScope,
   buildGalacticPrompt,
   buildSeatGalacticEventPrompt,
   collectGalacticEventChoicesPerSeat,
@@ -1667,5 +1669,125 @@ describe("Galactic audit — declarative open_atrocity_opportunity & checkpoint 
     assert.equal(after.hq.locationEnvironId, "env_p_06");
     assert.equal(after.hq.inTransitDestinationPlanetId, null);
     assert.equal(after.hq.inTransitDestinationEnvironId, null);
+  });
+
+  it("preserves promptEveryChoice semantics across buildEventChoiceScope, applyActiveGalacticEventsForPhase, and resolveGalacticEventStage", () => {
+    const eventDef: GalacticEventDef = {
+      id: "gev_forced_then_overlap",
+      name: "Forced Then Overlapping Choice",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "galactic_event",
+      effects: [
+        {
+          kind: "choose_one",
+          chooser: "phasing",
+          onNoneFeasible: "skip",
+          options: [
+            {
+              id: "same",
+              effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 1 }],
+            },
+          ],
+        },
+        {
+          kind: "choose_one",
+          chooser: "phasing",
+          onNoneFeasible: "skip",
+          options: [
+            {
+              id: "same",
+              effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 }],
+            },
+            {
+              id: "other",
+              effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 10 }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const activeEventDef: GalacticEventDef = {
+      ...eventDef,
+      id: "gev_forced_then_overlap_active",
+      duration: "until_game_turn_end",
+      targetPhase: "movement",
+    };
+
+    const base = createGalacticTestState({
+      stage: "galactic_event",
+      setupStage: "complete",
+    });
+    const startState: GalacticState = {
+      ...base,
+      resources: { ...base.resources, hegemony: 10 },
+      galacticEvents: {
+        ...base.galacticEvents,
+        catalog: {
+          ...base.galacticEvents.catalog,
+          [eventDef.id]: eventDef,
+          [activeEventDef.id]: activeEventDef,
+        },
+        drawPile: [eventDef.id],
+        activeEvents: [
+          {
+            eventId: activeEventDef.id,
+            name: activeEventDef.name,
+            duration: activeEventDef.duration,
+            drawnOnTurn: base.turn,
+            targetPhase: activeEventDef.targetPhase,
+          },
+        ],
+        firedEventKeysThisStage: [],
+      },
+    };
+
+    // Per-seat collection skips the forced first choose_one and records only one selection for the second
+    const deciders = {
+      insurgent: (prompt: { readonly options: readonly string[] }) => {
+        assert.deepEqual(prompt.options, ["same", "other"]);
+        return ["same"];
+      },
+      hegemony: (prompt: { readonly options: readonly string[] }) => {
+        assert.deepEqual(prompt.options, ["same", "other"]);
+        return ["same"];
+      },
+    };
+    const collected = collectGalacticEventChoicesPerSeat(startState, eventDef, deciders);
+    assert.equal(collected.prompts.length, 1);
+    assert.equal(collected.selections.chosenOptionIdByEventId?.[eventDef.id], "same");
+    assert.equal(collected.selections.promptEveryChoiceByEventId?.[eventDef.id], true);
+    assert.equal(collected.state.resources.hegemony, 13);
+
+    // 1. Direct replay via buildEventChoiceScope + executeGalacticEventEffects matches state and RNG
+    const replayedScope = buildEventChoiceScope(eventDef.id, collected.selections);
+    assert.equal(replayedScope?.promptEveryChoice, true);
+    const replayedDirect = executeGalacticEventEffects(startState, eventDef, replayedScope);
+    assert.equal(replayedDirect.state.resources.hegemony, 13);
+    assert.deepEqual(replayedDirect.state.rng, collected.state.rng);
+
+    // 2. Replay through resolveGalacticEventStage (including byStage override) succeeds without throwing
+    const replayedStage = resolveGalacticEventStage(startState, {
+      byStage: { galactic_event: collected.selections },
+    });
+    assert.equal(replayedStage.state.resources.hegemony, 13);
+    assert.deepEqual(replayedStage.state.rng, collected.state.rng);
+
+    // 3. Replay through applyActiveGalacticEventsForPhase preserves promptEveryChoice too
+    const activeCollected = collectGalacticEventChoicesPerSeat(startState, activeEventDef, deciders);
+    const replayedActive = applyActiveGalacticEventsForPhase(
+      startState,
+      "movement",
+      activeCollected.selections,
+    );
+    assert.equal(replayedActive.state.resources.hegemony, 13);
+
+    // 4. Legacy caller omitting promptEveryChoiceByEventId preserves legacy consumption (throws on unanswered second choice)
+    const legacyScope = buildEventChoiceScope(eventDef.id, {
+      chosenOptionIdByEventId: { [eventDef.id]: "same" },
+    });
+    assert.equal(legacyScope?.promptEveryChoice, undefined);
+    assert.throws(() => executeGalacticEventEffects(startState, eventDef, legacyScope));
   });
 });
