@@ -44,6 +44,81 @@ export interface EffectExecutionScope {
 }
 
 /**
+ * Recomputes a single active planet's `actualController` (and instant Note 3 `rebellion_stopped`
+ * conversion) from the shared Control Matrix without applying interphase-only Note 1.
+ */
+export function recomputeGalacticPlanetControl(
+  planet: GalacticPlanetState,
+  units: Readonly<Record<UnitId, GalacticUnitState>>,
+  ruleset: GalacticState["ruleset"],
+): GalacticPlanetState {
+  if (planet.politicalState === "destroyed") {
+    return planet;
+  }
+  let hasHegemonyMil = false;
+  let hasInsurgentMil = false;
+  for (const unit of Object.values(units)) {
+    if (unit.status !== "on_map" || unit.planetId !== planet.id) {
+      continue;
+    }
+    if (unit.role === "hegemony") hasHegemonyMil = true;
+    if (unit.role === "insurgent") hasInsurgentMil = true;
+  }
+  const presence = classifyMilitaryPresence(hasHegemonyMil, hasInsurgentMil);
+  const cell = lookupPlanetControlCell(
+    planet.controlState,
+    planet.pdbStatus,
+    presence,
+    ruleset,
+  );
+  if (cell.note3InstantHegemonyControl) {
+    const hegCell = lookupPlanetControlCell(
+      "hegemony_controlled",
+      planet.pdbStatus,
+      presence,
+      ruleset,
+    );
+    if (
+      planet.controlState === "hegemony_controlled" &&
+      planet.actualController === hegCell.actualController
+    ) {
+      return planet;
+    }
+    return {
+      ...planet,
+      controlState: "hegemony_controlled",
+      actualController: hegCell.actualController,
+    };
+  }
+  if (planet.actualController === cell.actualController) {
+    return planet;
+  }
+  return {
+    ...planet,
+    actualController: cell.actualController,
+  };
+}
+
+/**
+ * Recomputes `actualController` (and instant Note 3 conversion) for the specified planets
+ * (or all planets if omitted), returning a shallowly updated map only when changed.
+ */
+export function recomputeGalacticPlanetsControl(
+  planets: Readonly<Record<PlanetId, GalacticPlanetState>>,
+  units: Readonly<Record<UnitId, GalacticUnitState>>,
+  ruleset: GalacticState["ruleset"],
+  targetPlanetIds?: Iterable<PlanetId>,
+): Record<PlanetId, GalacticPlanetState> {
+  const next: Record<PlanetId, GalacticPlanetState> = { ...planets };
+  const ids = targetPlanetIds ?? Object.keys(planets);
+  for (const pid of ids) {
+    if (!Object.hasOwn(next, pid)) continue;
+    next[pid] = recomputeGalacticPlanetControl(next[pid]!, units, ruleset);
+  }
+  return next;
+}
+
+/**
  * Syncs `pendingQuestioningResolution` against the latest operatives map so releasing
  * or eliminating either participant also clears any stale questioning completion token.
  */
@@ -628,7 +703,11 @@ function applySingleGalacticEffect(
         if (scopedPlanetId !== undefined && pid !== scopedPlanetId) continue;
         const planet = state.planets[pid]!;
         if (planet.politicalState !== "active" || planet.actualController !== ownerRole) continue;
-        updatedPlanets[pid] = { ...planet, pdbStatus: effect.status };
+        updatedPlanets[pid] = recomputeGalacticPlanetControl(
+          { ...planet, pdbStatus: effect.status },
+          state.units,
+          state.ruleset,
+        );
       }
       return { ...state, planets: updatedPlanets };
     }
@@ -650,13 +729,17 @@ function applySingleGalacticEffect(
       const enemyRole = oppositeRole(actorRole);
       const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
       const candidates: UnitId[] = [];
+      const affectedPlanetIds = new Set<PlanetId>();
       for (const uid of Object.keys(state.units).sort()) {
         const unit = state.units[uid]!;
-        if (
-          unit.status !== "on_map" ||
-          unit.role !== enemyRole ||
-          (scopedPlanetId !== undefined && unit.planetId !== scopedPlanetId)
-        ) {
+        if (unit.status !== "on_map" || unit.role !== enemyRole) {
+          continue;
+        }
+        if (effect.targetScope === "environ" && scope?.environId !== undefined) {
+          if (unit.environId !== scope.environId) {
+            continue;
+          }
+        } else if (scopedPlanetId !== undefined && unit.planetId !== scopedPlanetId) {
           continue;
         }
         if (effect.staticMilitiaOnly === true) {
@@ -681,6 +764,9 @@ function applySingleGalacticEffect(
         }
         const [uid] = pool.splice(idx, 1);
         const unit = updatedUnits[uid!]!;
+        if (unit.planetId !== null) {
+          affectedPlanetIds.add(unit.planetId);
+        }
         updatedUnits[uid!] = {
           ...unit,
           status: "eliminated",
@@ -690,7 +776,11 @@ function applySingleGalacticEffect(
         };
         eliminated += 1;
       }
-      return { ...state, rng: nextRng, units: updatedUnits };
+      const nextPlanets =
+        affectedPlanetIds.size > 0
+          ? recomputeGalacticPlanetsControl(state.planets, updatedUnits, state.ruleset, affectedPlanetIds)
+          : state.planets;
+      return { ...state, rng: nextRng, units: updatedUnits, planets: nextPlanets };
     }
 
     case "reveal_enemy_military": {
@@ -698,14 +788,17 @@ function applySingleGalacticEffect(
       const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
       for (const uid of Object.keys(state.units).sort()) {
         const unit = state.units[uid]!;
-        if (
-          unit.status === "on_map" &&
-          unit.role === enemyRole &&
-          !unit.revealed &&
-          (scopedPlanetId === undefined || unit.planetId === scopedPlanetId)
-        ) {
-          updatedUnits[uid] = { ...unit, revealed: true, revealedUntilTurnEnd: true };
+        if (unit.status !== "on_map" || unit.role !== enemyRole || unit.revealed) {
+          continue;
         }
+        if (effect.scope === "environ" && scope?.environId !== undefined) {
+          if (unit.environId !== scope.environId) {
+            continue;
+          }
+        } else if (scopedPlanetId !== undefined && unit.planetId !== scopedPlanetId) {
+          continue;
+        }
+        updatedUnits[uid] = { ...unit, revealed: true, revealedUntilTurnEnd: true };
       }
       return { ...state, units: updatedUnits };
     }
@@ -716,10 +809,7 @@ function applySingleGalacticEffect(
       for (const oid of Object.keys(state.operatives).sort()) {
         if (freed >= effect.maxCount) break;
         const op = state.operatives[oid]!;
-        if (
-          op.lane !== "prisoner" ||
-          (scopedPlanetId !== undefined && op.planetId !== scopedPlanetId)
-        ) {
+        if (op.lane !== "prisoner" || !matchesLocationScope(op, scope)) {
           continue;
         }
         updatedOps[oid] = {
@@ -883,11 +973,14 @@ function applySingleGalacticEffect(
       const updatedOps = { ...state.operatives };
       for (const oid of Object.keys(state.operatives).sort()) {
         const op = state.operatives[oid]!;
-        if (
-          op.lane === "eliminated" ||
-          op.lane === "reserve" ||
-          (scopedPlanetId !== undefined && op.planetId !== scopedPlanetId)
-        ) {
+        if (op.lane === "eliminated" || op.lane === "reserve") {
+          continue;
+        }
+        const inScope =
+          effect.scope === "enemy_on_planet"
+            ? scopedPlanetId === undefined || op.planetId === scopedPlanetId
+            : matchesLocationScope(op, scope);
+        if (!inScope) {
           continue;
         }
         const matchesRole =

@@ -7,6 +7,7 @@ import {
   applyTier3HqDestruction,
   areStrategicAssignmentRestrictionsActive,
   buildGalacticPrompt,
+  executePlanetarySecretEffects,
   isHegemonySystemMovementAllowedByAssignment,
   selectFixedBaselineHq,
   validateFixedBaselineHqSelection,
@@ -720,5 +721,82 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(res.operatives["op_ins_other_env"]?.wounds, 2);
     assert.equal(res.operatives["op_ins_prisoner"]?.wounds, 2);
     assert.equal(res.operatives["op_heg_enemy"]?.wounds, 2);
+  });
+
+  it("restricts eliminate_enemy_units with targetScope: environ to the discovery environ while planet scope spans the planet", () => {
+    const base = createGalacticTestState({ stage: "pt1_insurgent", setupStage: "complete" });
+    const state = {
+      ...base,
+      environs: {
+        ...base.environs,
+        env_p_18_b: {
+          id: "env_p_18_b",
+          planetId: "p_18",
+          environType: "urban" as const,
+          isHqEligible: false,
+          devastated: false,
+          suppressed: false,
+        },
+      },
+      units: {
+        u_heg_other_env: {
+          id: "u_heg_other_env",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18_b",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+
+    const envScopedSecret = {
+      id: "sec_env_strike",
+      name: "Local Ambush",
+      secretType: "trap" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "eliminate_enemy_units" as const,
+          maxUnits: 1,
+          targetScope: "environ" as const,
+          chooser: "phasing" as const,
+        },
+      ],
+    };
+    const planetScopedSecret = {
+      ...envScopedSecret,
+      id: "sec_planet_strike",
+      effects: [
+        {
+          kind: "eliminate_enemy_units" as const,
+          maxUnits: 1,
+          targetScope: "planet" as const,
+          chooser: "phasing" as const,
+        },
+      ],
+    };
+
+    // Resolving environ-scoped secret in empty env_p_18 spares enemy unit in env_p_18_b
+    const afterEnvScoped = executePlanetarySecretEffects(state, envScopedSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterEnvScoped.units["u_heg_other_env"]?.status, "on_map");
+
+    // Resolving planet-scoped secret from env_p_18 eliminates enemy unit in env_p_18_b
+    const afterPlanetScoped = executePlanetarySecretEffects(state, planetScopedSecret, {
+      planetId: "p_18",
+      environId: "env_p_18",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterPlanetScoped.units["u_heg_other_env"]?.status, "eliminated");
   });
 });

@@ -11,6 +11,7 @@ import type { EntityId, OperativeId, PlanetId, Role, UnitId } from "../../core/i
 import { rollDie } from "../../core/rng.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { clampRoleResources } from "./economy.js";
+import { recomputeGalacticPlanetsControl } from "./events.js";
 import { applyHegemonyHqIntelGain } from "./hq-fixed.js";
 import type {
   ChooseIntelRewardAction,
@@ -20,6 +21,7 @@ import type {
   GalacticValidationResult,
   OrbitalStrikeAction,
   PendingOrbitalStrikeState,
+  PendingSpecialQuestState,
   QuestionPrisonerAction,
   ResourceTheftAction,
   SpecialQuestAction,
@@ -863,10 +865,18 @@ export function resolveOrbitalStrikeWithRoll(
     };
   }
 
+  const nextPlanets =
+    eliminatedUnitId !== null
+      ? recomputeGalacticPlanetsControl(state.planets, updatedUnits, state.ruleset, [
+          action.targetPlanetId,
+        ])
+      : state.planets;
+
   const nextState: GalacticState = {
     ...state,
     pendingOrbitalStrike: null,
     rng: nextRng,
+    planets: nextPlanets,
     units: updatedUnits,
     environs: {
       ...state.environs,
@@ -912,10 +922,72 @@ export function applyOrbitalStrike(
 // 5. Special Quest (`galactic.specialQuest`)
 // ============================================================================
 
+/**
+ * Marks a successful Special Quest mission completion so `galactic.specialQuest` can consume it
+ * once to apply progression flags and rewards.
+ */
+export function resolveSpecialQuestMissionCompletion(
+  state: GalacticState,
+  params: PendingSpecialQuestState,
+): GalacticStepResult {
+  const opCheck = validateOperativeAvailableForMission(state, params.operativeId, "insurgent");
+  if (!opCheck.valid) {
+    throw new Error(opCheck.reason);
+  }
+  const planet = Object.hasOwn(state.planets, params.targetPlanetId)
+    ? state.planets[params.targetPlanetId]
+    : undefined;
+  if (planet === undefined || planet.politicalState === "destroyed") {
+    throw new Error(`Target planet "${params.targetPlanetId}" is invalid or destroyed.`);
+  }
+  const catalog = state.questCatalog;
+  if (catalog === undefined || !Object.hasOwn(catalog, params.questId)) {
+    throw new Error(`Unknown Special Quest "${params.questId}".`);
+  }
+  if (state.questProgress.completedQuestIds.includes(params.questId)) {
+    throw new Error(`Special Quest "${params.questId}" has already been completed.`);
+  }
+  const questDef = catalog[params.questId]!;
+  for (const reqFlag of questDef.requiredFlags ?? []) {
+    if (!state.questProgress.flags[reqFlag]) {
+      throw new Error(
+        `Special Quest "${params.questId}" missing required progression flag "${reqFlag}".`,
+      );
+    }
+  }
+  const nextState: GalacticState = {
+    ...state,
+    pendingSpecialQuest: Object.freeze({ ...params }),
+  };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.special_quest_pending",
+    actorRole: "insurgent",
+    procedureRoot: "galactic.missions",
+    summary: `Special Quest "${params.questId}" mission succeeded on "${params.targetPlanetId}".`,
+    detail: {
+      questId: params.questId,
+      operativeId: params.operativeId,
+      targetPlanetId: params.targetPlanetId,
+    },
+  });
+  return { state: withBeat, beats: [beat] };
+}
+
 export function validateSpecialQuest(
   state: GalacticState,
   action: SpecialQuestAction,
 ): GalacticValidationResult {
+  if (
+    state.pendingSpecialQuest === null ||
+    state.pendingSpecialQuest.questId !== action.questId ||
+    state.pendingSpecialQuest.operativeId !== action.operativeId ||
+    state.pendingSpecialQuest.targetPlanetId !== action.targetPlanetId
+  ) {
+    return {
+      valid: false,
+      reason: "galactic.specialQuest requires a pending successful Special Quest mission completion.",
+    };
+  }
   const opCheck = validateOperativeAvailableForMission(state, action.operativeId, "insurgent");
   if (!opCheck.valid) {
     return opCheck;
@@ -969,6 +1041,7 @@ export function applySpecialQuest(
 
   const nextState: GalacticState = {
     ...state,
+    pendingSpecialQuest: null,
     resources: {
       ...state.resources,
       insurgent: nextInsurgentResources,

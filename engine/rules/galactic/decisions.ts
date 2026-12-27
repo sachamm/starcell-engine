@@ -401,6 +401,20 @@ export function buildGalacticPrompt(
     });
   }
 
+  if (state.pendingSpecialQuest !== null) {
+    return Object.freeze({
+      promptId,
+      role: "insurgent",
+      kind: "galactic.specialQuest",
+      passLabel: "Defer Quest",
+      context: Object.freeze({
+        questId: state.pendingSpecialQuest.questId,
+        operativeId: state.pendingSpecialQuest.operativeId,
+        targetPlanetId: state.pendingSpecialQuest.targetPlanetId,
+      }),
+    });
+  }
+
   if (state.stage === "setup") {
     if (state.setupStage === "setup_place_secrets") {
       return Object.freeze({

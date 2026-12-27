@@ -330,6 +330,12 @@ export interface PendingOrbitalStrikeState {
   readonly targetEnvironId: EnvironId;
 }
 
+export interface PendingSpecialQuestState {
+  readonly questId: EntityId;
+  readonly operativeId: OperativeId;
+  readonly targetPlanetId: PlanetId;
+}
+
 export interface GalacticVictoryOutcome {
   readonly winner: Role;
   readonly reason: string;
@@ -379,6 +385,7 @@ export interface GalacticState {
   readonly pendingResourceTheft: PendingResourceTheftState | null;
   readonly pendingQuestioningResolution: PendingQuestioningResolutionState | null;
   readonly pendingOrbitalStrike: PendingOrbitalStrikeState | null;
+  readonly pendingSpecialQuest: PendingSpecialQuestState | null;
   readonly victoryConditionAst?: VictoryConditionAstDef;
   readonly populationHomeworldPlanetIds: readonly PlanetId[];
   readonly rng: SeededRngState;

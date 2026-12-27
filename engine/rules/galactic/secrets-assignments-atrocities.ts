@@ -11,6 +11,7 @@ import {
   clearDanglingQuestioningReferences,
   clearPhaseDisabledOperatives,
   executePlanetarySecretEffects,
+  recomputeGalacticPlanetsControl,
   syncPendingQuestioningResolution,
 } from "./events.js";
 import { applyTier3HqDestruction } from "./hq-fixed.js";
@@ -702,8 +703,12 @@ export function applyEmergencyMove(
   }
 
   const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
+  const affectedPlanetIds = new Set<PlanetId>([action.destinationPlanetId]);
   for (const unitId of action.unitIds) {
     const unit = updatedUnits[unitId]!;
+    if (unit.planetId !== null) {
+      affectedPlanetIds.add(unit.planetId);
+    }
     updatedUnits[unitId] = {
       ...unit,
       provinceId: action.toProvinceId,
@@ -714,6 +719,12 @@ export function applyEmergencyMove(
 
   const nextState: GalacticState = {
     ...state,
+    planets: recomputeGalacticPlanetsControl(
+      state.planets,
+      updatedUnits,
+      state.ruleset,
+      affectedPlanetIds,
+    ),
     units: updatedUnits,
     strategicAssignments: {
       ...state.strategicAssignments,
@@ -958,9 +969,15 @@ export function applyDeclareAtrocity(
   }
 
   const cleanedOperatives = clearDanglingQuestioningReferences(updatedOperatives);
+  const nextPlanets =
+    action.atrocityKind === "devastate_environ" && eliminatedUnitIds.length > 0
+      ? recomputeGalacticPlanetsControl(updatedPlanets, updatedUnits, state.ruleset, [
+          action.planetId,
+        ])
+      : updatedPlanets;
   let nextState: GalacticState = {
     ...state,
-    planets: updatedPlanets,
+    planets: nextPlanets,
     environs: updatedEnvirons,
     units: updatedUnits,
     operatives: cleanedOperatives,

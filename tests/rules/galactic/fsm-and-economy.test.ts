@@ -1159,4 +1159,56 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(observedDeltas.has(1), true);
     assert.equal(observedDeltas.has(-1), true);
   });
+
+  it("recomputes actualController immediately on PDB posture change and triggers exposed-HQ instant defeat", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "resource_administration",
+      setupStage: "complete",
+    });
+    const state = {
+      ...base,
+      upkeepCompletedThisTurn: true,
+      resourceAdminSubStage: "pdb_posture" as const,
+      hq: {
+        ...base.hq,
+        locationPlanetId: "p_05",
+        locationEnvironId: "env_p_05",
+        revealed: true,
+      },
+      planets: {
+        ...base.planets,
+        p_05: {
+          ...base.planets["p_05"]!,
+          controlState: "insurgent_controlled" as const,
+          actualController: "insurgent" as const,
+          pdbLevel: 1 as const,
+          pdbStatus: "up" as const,
+        },
+      },
+      units: {
+        u_heg_only: {
+          id: "u_heg_only",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_05",
+          environId: "env_p_05",
+          status: "on_map" as const,
+          revealed: true,
+        },
+      },
+    };
+
+    const res = applyGalacticAction(state, {
+      kind: "galactic.adjustPdbPosture",
+      role: "insurgent",
+      adjustments: [{ planetId: "p_05", action: "set_down" }],
+    }).state;
+    assert.equal(res.planets["p_05"]?.pdbStatus, "down");
+    assert.equal(res.planets["p_05"]?.actualController, "neither");
+    assert.equal(res.stage, "game_over");
+    assert.equal(res.outcome?.winner, "hegemony");
+    assert.equal(res.outcome?.reason, "instant_exposed_hq_zero_planets");
+  });
 });

@@ -19,6 +19,7 @@ import {
   INSURGENT_DEFAULT_RESOURCE_CAP,
 } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
+import { recomputeGalacticPlanetsControl } from "./events.js";
 import { recordHqSelfDisclosure } from "./hq-fixed.js";
 import type {
   AdjustPdbPostureAction,
@@ -378,6 +379,13 @@ export function applyPayUpkeep(
 
   const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
   const droppedPdbPlanetIds: PlanetId[] = [];
+  const removedFromPlanetIds = new Set<PlanetId>();
+  for (const uid of removedUnitIds) {
+    const pid = state.units[uid]?.planetId;
+    if (pid !== null && pid !== undefined) {
+      removedFromPlanetIds.add(pid);
+    }
+  }
 
   for (const planet of Object.values(state.planets)) {
     if (!isPlanetEligibleForHegemonyPdbUpkeep(planet)) {
@@ -395,13 +403,18 @@ export function applyPayUpkeep(
     droppedPdbPlanetIds.push(planet.id);
   }
 
+  const nextPlanets =
+    removedFromPlanetIds.size > 0
+      ? recomputeGalacticPlanetsControl(updatedPlanets, updatedUnits, state.ruleset, removedFromPlanetIds)
+      : updatedPlanets;
+
   const nextResources = clampRoleResources(state, "hegemony", state.resources.hegemony - spent);
 
   const nextState: GalacticState = {
     ...state,
     units: updatedUnits,
     unitPool: updatedPool,
-    planets: updatedPlanets,
+    planets: nextPlanets,
     resources: {
       ...state.resources,
       hegemony: nextResources,
@@ -632,8 +645,15 @@ export function applyPurchaseUnits(
   };
   const bothRolesPurchased = nextPurchaseCompleted.hegemony && nextPurchaseCompleted.insurgent;
 
+  const deployedPlanetIds = new Set(action.purchases.map((item) => item.planetId));
+  const nextPlanets =
+    deployedPlanetIds.size > 0
+      ? recomputeGalacticPlanetsControl(state.planets, updatedUnits, state.ruleset, deployedPlanetIds)
+      : state.planets;
+
   let nextState: GalacticState = {
     ...state,
+    planets: nextPlanets,
     units: updatedUnits,
     unitPool: updatedPool,
     nextUnitSeq,
@@ -750,8 +770,16 @@ export function applyLocalUprisingMilitia(
     state.resources.insurgent + appliedCredit,
   );
 
+  const nextPlanets = recomputeGalacticPlanetsControl(
+    state.planets,
+    updatedUnits,
+    state.ruleset,
+    [planet.id],
+  );
+
   const nextState: GalacticState = {
     ...state,
+    planets: nextPlanets,
     units: updatedUnits,
     unitPool: {
       ...state.unitPool,
@@ -932,9 +960,19 @@ export function applyAdjustPdbPosture(
   };
   const bothRolesAdjusted = nextPdbCompleted.hegemony && nextPdbCompleted.insurgent;
 
+  const recomputedPlanets =
+    action.adjustments.length > 0
+      ? recomputeGalacticPlanetsControl(
+          updatedPlanets,
+          state.units,
+          state.ruleset,
+          action.adjustments.map((a) => a.planetId),
+        )
+      : updatedPlanets;
+
   let nextState: GalacticState = {
     ...state,
-    planets: updatedPlanets,
+    planets: recomputedPlanets,
     resources: {
       ...state.resources,
       [action.role]: clampRoleResources(state, action.role, state.resources[action.role] - totalCost),

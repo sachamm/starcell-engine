@@ -400,6 +400,7 @@ function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
     pendingResourceTheft: null,
     pendingQuestioningResolution: null,
     pendingOrbitalStrike: null,
+    pendingSpecialQuest: null,
   };
 }
 

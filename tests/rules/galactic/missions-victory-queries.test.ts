@@ -13,6 +13,7 @@ import {
   resolveOrbitalStrikeWithRoll,
   resolveQuestionPrisonerMissionCompletion,
   resolveResourceTheftMissionCompletion,
+  resolveSpecialQuestMissionCompletion,
   runHegemonyCheckpoint,
   skipUnavailableTaxation,
   validateGalacticAction,
@@ -329,7 +330,47 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(zeroSuccess.state.operatives["op_ins_1"]?.detected, true);
     assert.equal(zeroSuccess.state.operatives["op_ins_1"]?.wounds, 1);
 
-    // 5. Special Quest prerequisites, progression flags, and rewards (resolved from authoritative questCatalog)
+    // 5. Special Quest requires a pending successful mission completion, checks prerequisites/flags,
+    // and consumes the completion when awarding flags & rewards
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.specialQuest",
+        questId: "quest_1",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+      }).valid,
+      false,
+    );
+    assert.equal(
+      validateGalacticAction(createGalacticTestState({ stage: "setup" }), {
+        kind: "galactic.specialQuest",
+        questId: "quest_1",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+      }).valid,
+      false,
+    );
+    assert.throws(() =>
+      resolveSpecialQuestMissionCompletion(state, {
+        questId: "quest_2",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_05",
+      }),
+    );
+    state = resolveSpecialQuestMissionCompletion(state, {
+      questId: "quest_1",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_05",
+    }).state;
+    state = applyGalacticAction(state, {
+      kind: "galactic.specialQuest",
+      questId: "quest_1",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_05",
+    }).state;
+    assert.equal(state.questProgress.flags["quest_1_done"], true);
+    assert.equal(state.pendingSpecialQuest, null);
+    // quest_2 still requires its own successful mission completion
     assert.equal(
       validateGalacticAction(state, {
         kind: "galactic.specialQuest",
@@ -339,13 +380,11 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       }).valid,
       false,
     );
-    state = applyGalacticAction(state, {
-      kind: "galactic.specialQuest",
-      questId: "quest_1",
+    state = resolveSpecialQuestMissionCompletion(state, {
+      questId: "quest_2",
       operativeId: "op_ins_1",
       targetPlanetId: "p_05",
     }).state;
-    assert.equal(state.questProgress.flags["quest_1_done"], true);
     assert.equal(
       validateGalacticAction(state, {
         kind: "galactic.specialQuest",
@@ -355,6 +394,14 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       }).valid,
       true,
     );
+    state = applyGalacticAction(state, {
+      kind: "galactic.specialQuest",
+      questId: "quest_2",
+      operativeId: "op_ins_1",
+      targetPlanetId: "p_05",
+    }).state;
+    assert.equal(state.questProgress.flags["quest_2_done"], true);
+    assert.equal(state.pendingSpecialQuest, null);
 
     // Inherited Object.prototype planetId ("constructor") is rejected without corrupting resources
     assert.throws(() =>
