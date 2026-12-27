@@ -711,7 +711,10 @@ export function applyResourceTheft(
 
 export function computeOrbitalStrikeDifficulty(state: GalacticState, targetPlanetId: string): number {
   const planet = state.planets[targetPlanetId];
-  const pdbDefense = planet !== undefined && planet.pdbStatus === "up" ? planet.pdbLevel : 0;
+  const pdbDefense =
+    planet !== undefined && planet.pdbStatus === "up"
+      ? Math.max(0, Math.min(2, planet.pdbLevel + (planet.effectivePdbLevelDelta ?? 0)))
+      : 0;
   return 6 + pdbDefense;
 }
 

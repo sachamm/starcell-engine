@@ -1287,4 +1287,27 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(res.outcome?.winner, "hegemony");
     assert.equal(res.outcome?.reason, "instant_exposed_hq_zero_planets");
   });
+
+  it("recomputes actualController immediately after Galactic setup deployments", () => {
+    const base = createGalacticTestState({ stage: "setup", setupStage: "setup_deploy_insurgent" });
+    const state = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_05: {
+          ...base.planets["p_05"]!,
+          controlState: "hegemony_controlled" as const,
+          actualController: "hegemony" as const,
+          pdbStatus: "down" as const,
+        },
+      },
+    };
+    const afterDeploy = applyGalacticAction(state, {
+      kind: "galactic.setupDeploy",
+      role: "insurgent",
+      unitPlacements: [{ unitTemplateId: "ins_urban_cell", planetId: "p_05", environId: "env_p_05" }],
+      operativePlacements: [],
+    }).state;
+    assert.equal(afterDeploy.planets["p_05"]?.actualController, "neither");
+  });
 });

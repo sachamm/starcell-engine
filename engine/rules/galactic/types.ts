@@ -127,6 +127,7 @@ export interface GalacticPlanetState {
   readonly pdbLevel: PdbLevel;
   readonly pdbStatus: PdbStatus;
   readonly pdbUpkeepCost: number;
+  readonly effectivePdbLevelDelta?: number;
   readonly isProvincialCapital: boolean;
   readonly isFirstProvinceCapital: boolean;
   readonly isCentralGovernmentSeat: boolean;

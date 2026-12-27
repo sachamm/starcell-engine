@@ -848,6 +848,75 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(deadlineRes.kind, "exact");
     assert.equal(deadlineRes.value.projectedWinnerNow, "hegemony");
     assert.equal(deadlineRes.value.projectedReasonNow, "custom_deadline_eval");
+
+    // Hidden HQ status affecting end-of-game scoring returns `unknown` instead of a false exact win
+    const hqScoreAst = {
+      instantPredicates: [],
+      endOfGameScoring: {
+        id: "hq_score_deadline",
+        turnDeadline: 12,
+        evaluationWindow: "end_of_game_turn" as const,
+        deadlineScoreThreshold: { role: "insurgent" as const, minScore: 1 },
+        tieBreaker: "hegemony" as const,
+        schedules: [
+          {
+            scoringRole: "insurgent" as const,
+            metric: "hq_revealed_status" as const,
+            subject: { kind: "role" as const, role: "insurgent" as const },
+            weight: 1,
+          },
+          {
+            scoringRole: "insurgent" as const,
+            metric: "controlled_planets_weighted" as const,
+            subject: { kind: "all_planets" as const },
+            weight: 1,
+          },
+        ],
+      },
+      terminalPrecedence: ["hq_score_deadline"],
+    };
+    const uncertainRes = explainGalacticVictory({
+      viewerRole: "hegemony",
+      turn: 12,
+      turnLimit: 12,
+      turnSlot: 4,
+      evaluationWindow: "end_of_game_turn",
+      hqMode: "relocatable_extension",
+      knownHqRevealed: null,
+      planets: [],
+      operatives: [{ id: "op_ins_1", role: "insurgent", lane: "mission_stack" }],
+      victoryConditionAst: hqScoreAst,
+    });
+    assert.deepEqual(uncertainRes, { kind: "unknown", reason: "unrevealed_target_state" });
+
+    // When Insurgent already clears the threshold regardless of HQ status, result remains `exact`
+    const certainRes = explainGalacticVictory({
+      viewerRole: "hegemony",
+      turn: 12,
+      turnLimit: 12,
+      turnSlot: 4,
+      evaluationWindow: "end_of_game_turn",
+      hqMode: "relocatable_extension",
+      knownHqRevealed: null,
+      planets: [
+        {
+          planetId: "p_05",
+          isDestroyed: false,
+          controlState: "insurgent_controlled",
+          actualController: "insurgent",
+          loyalty: -2,
+          isCentralGovernmentSeat: false,
+          isFirstProvinceCapital: false,
+          isProvincialCapital: false,
+          isStarFaringHomeworld: false,
+        },
+      ],
+      operatives: [{ id: "op_ins_1", role: "insurgent", lane: "mission_stack" }],
+      victoryConditionAst: hqScoreAst,
+    });
+    assert.equal(certainRes.kind, "exact");
+    assert.equal(certainRes.value.projectedWinnerNow, "insurgent");
+    assert.equal(certainRes.value.projectedReasonNow, "hq_score_deadline");
   });
 
   it("matches previewAtrocityBacklash military loss ranges to applyDeclareAtrocity acting-unit exemption and enemy-only devastation filter", () => {

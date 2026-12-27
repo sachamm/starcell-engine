@@ -910,7 +910,7 @@ function evaluateQueryScoringScheduleEntry(
     readonly planetClassWeights?: PlanetClassWeightsDef;
     readonly cap?: number;
   },
-  hideLiveHq: boolean,
+  hqRevealedValue: boolean,
 ): number {
   let raw = 0;
   const weights = entry.planetClassWeights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
@@ -976,7 +976,7 @@ function evaluateQueryScoringScheduleEntry(
       break;
     }
     case "hq_revealed_status": {
-      raw = !hideLiveHq && input.knownHqRevealed === true ? entry.weight : 0;
+      raw = hqRevealedValue ? entry.weight : 0;
       break;
     }
     case "rebellions_active": {
@@ -1121,6 +1121,7 @@ export function explainGalacticVictory(
 
   let projectedWinnerNow: Role | null = null;
   let projectedReasonNow: string | null = null;
+  let outcomeUncertainDueToHiddenHq = false;
 
   for (const ruleId of terminalPrecedence) {
     // 1. Dynamic instant predicates from AST
@@ -1132,13 +1133,17 @@ export function explainGalacticVictory(
       if (exposedHqDisabledByVariant && queryPredicateUsesHqRevealed(instant.condition)) {
         continue;
       }
-      if (
-        isQueryEvaluationWindowMatching(instant.evaluationWindow, input.evaluationWindow) &&
-        evaluateQueryInstantPredicate(input, instant.condition, hideLiveHq) === true
-      ) {
-        projectedWinnerNow = instant.winner;
-        projectedReasonNow = instant.id;
-        break;
+      if (isQueryEvaluationWindowMatching(instant.evaluationWindow, input.evaluationWindow)) {
+        const instantResult = evaluateQueryInstantPredicate(input, instant.condition, hideLiveHq);
+        if (instantResult === true) {
+          projectedWinnerNow = instant.winner;
+          projectedReasonNow = instant.id;
+          break;
+        }
+        if (instantResult === null) {
+          outcomeUncertainDueToHiddenHq = true;
+          break;
+        }
       }
       continue;
     }
@@ -1167,32 +1172,57 @@ export function explainGalacticVictory(
         isQueryEvaluationWindowMatching(eog.evaluationWindow, input.evaluationWindow) &&
         input.turn >= eog.turnDeadline
       ) {
-        const scoresByRole: Record<Role, number> = { insurgent: 0, hegemony: 0 };
-        for (const entry of eog.schedules) {
-          scoresByRole[entry.scoringRole] += evaluateQueryScoringScheduleEntry(
-            input,
-            entry,
-            hideLiveHq,
-          );
-        }
+        const resolveEogWinner = (hqRevealedValue: boolean): Role => {
+          const scoresByRole: Record<Role, number> = { insurgent: 0, hegemony: 0 };
+          for (const entry of eog.schedules) {
+            scoresByRole[entry.scoringRole] += evaluateQueryScoringScheduleEntry(
+              input,
+              entry,
+              hqRevealedValue,
+            );
+          }
 
-        if (eog.deadlineScoreThreshold !== undefined) {
-          const thresholdRole = eog.deadlineScoreThreshold.role;
-          projectedWinnerNow =
-            scoresByRole[thresholdRole] >= eog.deadlineScoreThreshold.minScore
+          if (eog.deadlineScoreThreshold !== undefined) {
+            const thresholdRole = eog.deadlineScoreThreshold.role;
+            return scoresByRole[thresholdRole] >= eog.deadlineScoreThreshold.minScore
               ? thresholdRole
               : eog.tieBreaker;
-        } else if (scoresByRole.insurgent > scoresByRole.hegemony) {
-          projectedWinnerNow = "insurgent";
-        } else if (scoresByRole.hegemony > scoresByRole.insurgent) {
-          projectedWinnerNow = "hegemony";
+          }
+          if (scoresByRole.insurgent > scoresByRole.hegemony) {
+            return "insurgent";
+          }
+          if (scoresByRole.hegemony > scoresByRole.insurgent) {
+            return "hegemony";
+          }
+          return eog.tieBreaker;
+        };
+
+        const hqStatusUnknown = hideLiveHq || input.knownHqRevealed === null;
+        if (hqStatusUnknown) {
+          const winnerIfHidden = resolveEogWinner(false);
+          const winnerIfRevealed = resolveEogWinner(true);
+          if (winnerIfHidden === winnerIfRevealed) {
+            projectedWinnerNow = winnerIfHidden;
+            projectedReasonNow = eog.id;
+          } else {
+            outcomeUncertainDueToHiddenHq = true;
+            projectedWinnerNow = null;
+            projectedReasonNow = null;
+          }
         } else {
-          projectedWinnerNow = eog.tieBreaker;
+          projectedWinnerNow = resolveEogWinner(input.knownHqRevealed === true);
+          projectedReasonNow = eog.id;
         }
-        projectedReasonNow = eog.id;
         break;
       }
     }
+  }
+
+  if (outcomeUncertainDueToHiddenHq) {
+    return {
+      kind: "unknown",
+      reason: "unrevealed_target_state",
+    };
   }
 
   const notes: string[] = [

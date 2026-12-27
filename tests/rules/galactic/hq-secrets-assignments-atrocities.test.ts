@@ -8,8 +8,10 @@ import {
   areStrategicAssignmentRestrictionsActive,
   buildGalacticPrompt,
   computeGalacticTerritorialVp,
+  computeOrbitalStrikeDifficulty,
   executePlanetarySecretEffects,
   isHegemonySystemMovementAllowedByAssignment,
+  runHegemonyCheckpoint,
   selectFixedBaselineHq,
   validateFixedBaselineHqSelection,
   validateGalacticAction,
@@ -937,5 +939,111 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       }).valid,
       false,
     );
+  });
+
+  it("preserves base PDB level for effectiveOnly modifiers, honors loyalty locks, and scopes kill_operatives strictly", () => {
+    const base = createGalacticTestState({ turn: 2, stage: "pt1_insurgent", setupStage: "complete" });
+    // 1. effectiveOnly modify_pdb_level preserves base pdbLevel (2) & upkeep while lowering Orbital Strike difficulty; expires at PT4
+    const pdbSecret = {
+      id: "sec_jam_pdb",
+      name: "Grid Jammer",
+      secretType: "archive_intel" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        { kind: "modify_pdb_level" as const, owner: "opponent" as const, delta: -1, effectiveOnly: true },
+      ],
+    };
+    const afterJam = executePlanetarySecretEffects(base, pdbSecret, {
+      planetId: "p_01", // base pdbLevel 2 up
+      environId: "env_p_01",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterJam.planets["p_01"]?.pdbLevel, 2);
+    assert.equal(afterJam.planets["p_01"]?.effectivePdbLevelDelta, -1);
+    assert.equal(computeOrbitalStrikeDifficulty(afterJam, "p_01"), 7); // 6 + effective(2-1=1)
+    const afterPt4 = runHegemonyCheckpoint({ ...afterJam, stage: "pt4_hegemony" }).state;
+    assert.equal(afterPt4.planets["p_01"]?.pdbLevel, 2);
+    assert.equal(afterPt4.planets["p_01"]?.effectivePdbLevelDelta, 0);
+    assert.equal(computeOrbitalStrikeDifficulty(afterPt4, "p_01"), 8); // 6 + base 2
+
+    // 2. shift_loyalty & set_loyalty skip loyalty-locked planets (rebellion & insurgent_controlled)
+    const lockedState = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_05: { ...base.planets["p_05"]!, controlState: "rebellion" as const, loyalty: -2 as const },
+        p_06: { ...base.planets["p_06"]!, controlState: "insurgent_controlled" as const, loyalty: -2 as const },
+        p_07: { ...base.planets["p_07"]!, controlState: "hegemony_controlled" as const, loyalty: -1 as const },
+      },
+    };
+    const shiftSecret = {
+      ...pdbSecret,
+      id: "sec_shift_all",
+      effects: [{ kind: "shift_loyalty" as const, delta: 2, direction: "toward_hegemony" as const, allowTriggerRebellion: false }],
+    };
+    const setSecret = {
+      ...pdbSecret,
+      id: "sec_set_all",
+      effects: [{ kind: "set_loyalty" as const, level: 2 as const, allowTriggerRebellion: false as const }],
+    };
+    const afterShift = executePlanetarySecretEffects(lockedState, shiftSecret, {
+      planetId: "p_05",
+      actorRole: "hegemony",
+    }).state;
+    assert.equal(afterShift.planets["p_05"]?.loyalty, -2);
+    const afterShiftIns = executePlanetarySecretEffects(lockedState, shiftSecret, {
+      planetId: "p_06",
+      actorRole: "hegemony",
+    }).state;
+    assert.equal(afterShiftIns.planets["p_06"]?.loyalty, -2);
+    const afterShiftUnlocked = executePlanetarySecretEffects(lockedState, shiftSecret, {
+      planetId: "p_07",
+      actorRole: "hegemony",
+    }).state;
+    assert.equal(afterShiftUnlocked.planets["p_07"]?.loyalty, 1);
+    const afterSetLocked = executePlanetarySecretEffects(lockedState, setSecret, {
+      planetId: "p_06",
+      actorRole: "hegemony",
+    }).state;
+    assert.equal(afterSetLocked.planets["p_06"]?.loyalty, -2);
+
+    // 3. kill_operatives (scope: "mission_group", count: "all") kills only mission-group members,
+    // sparing co-located Hegemony operatives & prisoners, and no-ops without group/actor context.
+    const killSecret = {
+      ...pdbSecret,
+      id: "sec_kill_group",
+      effects: [
+        { kind: "kill_operatives" as const, scope: "mission_group" as const, count: "all" as const, chooser: "random" as const },
+      ],
+    };
+    const killState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_1: { ...base.operatives["op_ins_1"]!, planetId: "p_01", environId: "env_p_01" },
+      },
+    };
+    const afterNoContext = executePlanetarySecretEffects(killState, killSecret, {
+      planetId: "p_01",
+      environId: "env_p_01",
+      actorRole: "insurgent",
+    }).state;
+    assert.equal(afterNoContext.operatives["op_ins_1"]?.lane, "mission_stack");
+    assert.equal(afterNoContext.operatives["op_heg_1"]?.lane, "mission_stack");
+    assert.equal(afterNoContext.operatives["op_ins_prisoner"]?.lane, "prisoner");
+
+    const afterGroupKill = executePlanetarySecretEffects(killState, killSecret, {
+      planetId: "p_01",
+      environId: "env_p_01",
+      actorRole: "insurgent",
+      missionGroupOperativeIds: ["op_ins_1"],
+    }).state;
+    assert.equal(afterGroupKill.operatives["op_ins_1"]?.lane, "eliminated");
+    assert.equal(afterGroupKill.operatives["op_heg_1"]?.lane, "mission_stack");
+    assert.equal(afterGroupKill.operatives["op_ins_prisoner"]?.lane, "prisoner");
   });
 });

@@ -21,6 +21,7 @@ import {
   applyActiveGalacticEventsForPhase,
   clearPhaseDisabledOperatives,
   executeGalacticEventEffects,
+  recomputeGalacticPlanetsControl,
 } from "./events.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/planet-control.js";
 import { isPlanetHqEligible } from "./hq-fixed.js";
@@ -198,8 +199,14 @@ export function applySetupDeploy(
   }
 
   const finishedSetup = action.role === "insurgent";
+  const deployedPlanetIds = new Set(action.unitPlacements.map((u) => u.planetId));
+  const nextPlanets =
+    deployedPlanetIds.size > 0
+      ? recomputeGalacticPlanetsControl(state.planets, updatedUnits, state.ruleset, deployedPlanetIds)
+      : state.planets;
   const nextState: GalacticState = {
     ...state,
+    planets: nextPlanets,
     units: updatedUnits,
     unitPool: updatedPool,
     operatives: updatedOperatives,
@@ -643,6 +650,9 @@ export function runHegemonyCheckpoint(
       controlState: nextControlState,
       actualController: nextActualController,
       suppressedUntilTurn: suppressionExpired ? null : planet.suppressedUntilTurn,
+      ...(isEndOfTurn && (planet.effectivePdbLevelDelta ?? 0) !== 0
+        ? { effectivePdbLevelDelta: 0 }
+        : {}),
     };
   }
 
