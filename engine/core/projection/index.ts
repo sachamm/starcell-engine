@@ -16,11 +16,13 @@ import {
   ALLOWED_PROCEDURE_ROOTS,
   countVisibleEventsForRole,
   extractProcedureRoot,
+  hasTokenBoundaryMatch,
   materializeBeatsForRole,
   materializeSingleEventForRole,
   projectEventsForRole,
   projectLastKnownForRole,
   recordLastKnownSnapshot,
+  validateLastKnownDisclosedFact,
   type EventProjectionOptions,
 } from "./events.js";
 import {
@@ -102,6 +104,8 @@ export function projectStateForSide(
     state.turn,
     state.board,
     state.secretBase,
+    options.unitTemplatesById,
+    state.revealGrants,
   );
 
   let eliminatedOperativeCountsByRole: Readonly<Record<Role, number>> | undefined;
@@ -217,6 +221,7 @@ export {
   expireRevealGrants,
   extractProcedureRoot,
   hasActiveRevealGrant,
+  hasTokenBoundaryMatch,
   isUnitVisibleToViewer,
   materializeBeatsForRole,
   materializeSingleEventForRole,
@@ -230,6 +235,7 @@ export {
   projectPromptContext,
   projectPrompts,
   recordLastKnownSnapshot,
+  validateLastKnownDisclosedFact,
   type EventProjectionOptions,
   type ExpireRevealGrantsOptions,
   type PromptProjectionOptions,

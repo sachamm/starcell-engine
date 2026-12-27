@@ -368,6 +368,10 @@ function executeSingleEffect(
         sideEffects: sub.sideEffects,
         pendingFrames: sub.pendingFrames,
         events: [ev.event, ...sub.events],
+        ...(sub.remainingEffects !== undefined ? { remainingEffects: sub.remainingEffects } : {}),
+        ...(ctx.boundBaseController !== undefined
+          ? { boundBaseController: ctx.boundBaseController }
+          : {}),
       };
     }
 
@@ -637,15 +641,13 @@ function executeSingleEffect(
           const scopeAlloc = allocateId(nextState, "entity", "reveal_target");
           revealScopeId = scopeAlloc.id;
           nextState = scopeAlloc.state;
-          const curBoard = requireBoard(nextState);
-          for (const envId of targetEnvIds) {
-            for (const u of getUnitsInEnviron(curBoard, envId, enemyRole)) {
-              if (u.role !== chooserRole) {
-                nextState = addRevealGrant(nextState, u.id, chooserRole, {
-                  kind: "end_of_combat",
-                  combatId: revealScopeId,
-                }).state;
-              }
+          // Reveal ONLY the eligible candidate units, never unrelated enemy units in the environ.
+          for (const u of candidates) {
+            if (u.role !== chooserRole) {
+              nextState = addRevealGrant(nextState, u.id, chooserRole, {
+                kind: "end_of_combat",
+                combatId: revealScopeId,
+              }).state;
             }
           }
         }
@@ -782,8 +784,10 @@ function executeSingleEffect(
           const scopeAlloc = allocateId(nextState, "entity", "reveal_subvert");
           revealScopeId = scopeAlloc.id;
           nextState = scopeAlloc.state;
+          // Reveal ONLY the eligible subversion candidates, never unrelated enemy units.
+          const candIdSet = new Set(allCandidateUnitIds);
           for (const u of enemyUnits) {
-            if (u.role !== chooserRole) {
+            if (u.role !== chooserRole && candIdSet.has(u.id)) {
               nextState = addRevealGrant(nextState, u.id, chooserRole, {
                 kind: "end_of_combat",
                 combatId: revealScopeId,
@@ -2097,12 +2101,33 @@ function executeEffectsInternal(
   const pendingFrames: ResolutionFrame[] = [];
   const events: DomainEvent[] = [];
 
-  for (const effect of effects) {
+  for (let idx = 0; idx < effects.length; idx += 1) {
+    const effect = effects[idx]!;
     const res = executeSingleEffect(effect, currentState, ctx);
     currentState = res.state;
     sideEffects.push(...res.sideEffects);
     pendingFrames.push(...res.pendingFrames);
     events.push(...res.events);
+    const pausedForPrompt = res.sideEffects.some(
+      (se) => se.kind === "choose_option_prompt" || se.kind === "choose_target_prompt",
+    );
+    if (pausedForPrompt) {
+      const tail = effects.slice(idx + 1);
+      const remainingEffects: readonly Effect[] =
+        res.remainingEffects !== undefined
+          ? [...res.remainingEffects, ...tail]
+          : [effect, ...tail];
+      return {
+        state: currentState,
+        sideEffects,
+        pendingFrames,
+        events,
+        remainingEffects,
+        ...(ctx.boundBaseController !== undefined
+          ? { boundBaseController: ctx.boundBaseController }
+          : {}),
+      };
+    }
   }
 
   return {
@@ -2110,6 +2135,9 @@ function executeEffectsInternal(
     sideEffects,
     pendingFrames,
     events,
+    ...(ctx.boundBaseController !== undefined
+      ? { boundBaseController: ctx.boundBaseController }
+      : {}),
   };
 }
 

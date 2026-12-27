@@ -23,6 +23,10 @@ export interface ObservedMissionAssignmentCandidate {
   readonly isCamp: boolean;
   readonly targetOperativeId?: OperativeId | null;
   readonly coAssignedCodesInEnviron?: readonly MissionCode[];
+  readonly reservePoolNonEmpty?: boolean;
+  readonly possessionDeckNonEmpty?: boolean;
+  readonly activeOperativesLteStartingCount?: boolean;
+  readonly excludedMissionCodes?: readonly MissionCode[];
 }
 
 export interface MissionPrerequisiteEvaluation {
@@ -187,8 +191,10 @@ function evaluateObservedCondition(
     }
 
     case "pool_nonempty": {
-      // Reserve pool is not always projected in full; check if any campaign character of role is not currently on-map
-      const targetRole = cond.role === "actor" ? candidate.role : cond.role;
+      const targetRole: Role = cond.role === "actor" ? candidate.role : cond.role;
+      if (targetRole === candidate.role && candidate.reservePoolNonEmpty !== undefined) {
+        return candidate.reservePoolNonEmpty;
+      }
       const roleChars = catalog.characters.filter((c) => c.role === targetRole);
       if (roleChars.length === 0) return false;
       const activeIds = new Set<string>();
@@ -199,14 +205,20 @@ function evaluateObservedCondition(
           }
         }
       }
-      return roleChars.length > activeIds.size;
+      const eliminatedCount = view.eliminatedOperativeCountsByRole?.[targetRole] ?? 0;
+      return roleChars.length > activeIds.size + eliminatedCount;
     }
 
     case "active_operatives_lte_starting_count":
-      // Starting operative count is not exposed on ObservedState; allow so host authoritative check decides.
+      if (candidate.activeOperativesLteStartingCount !== undefined) {
+        return candidate.activeOperativesLteStartingCount;
+      }
       return true;
 
     case "possession_deck_nonempty":
+      if (candidate.possessionDeckNonEmpty !== undefined) {
+        return candidate.possessionDeckNonEmpty;
+      }
       return catalog.possessions.length > 0;
 
     case "co_assigned_mission_can_reach_loyalty": {
@@ -350,6 +362,9 @@ export function evaluateObservedMissionPrerequisites(
   );
   if (duplicateOnBoard) {
     reasons.push(`Mission "${candidate.missionCode}" is already assigned in this Environ.`);
+  }
+  if (candidate.excludedMissionCodes?.includes(candidate.missionCode)) {
+    reasons.push(`Mission "${candidate.missionCode}" is not eligible for assignment here.`);
   }
 
   if (candidate.isCamp) {

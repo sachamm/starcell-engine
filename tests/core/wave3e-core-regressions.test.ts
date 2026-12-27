@@ -247,7 +247,6 @@ test("RC1-P1-1: immutable per-role projected events never retroactively mutate o
   assert.deepEqual(insBeats[0]?.patches[0]?.entityIds, ["env_01"]);
 
   // 2. Host materializes per-role events at occurrence: later reveal NEVER retroactively mutates historical survivingUnitIds
-  let step = 0;
   const modA = createMockDomainModuleA();
   const modB = createMockDomainModuleB();
   const kernel = composeRulesKernel(
@@ -256,9 +255,8 @@ test("RC1-P1-1: immutable per-role projected events never retroactively mutate o
         ...modA,
         phaseDriver: {
           advance(state) {
-            step += 1;
             const b = state.board!;
-            if (step === 1) {
+            if ((state.events?.length ?? 0) === 0) {
               // Emit movement.escort_landed while u_heg_1 is CONCEALED
               const evt: DomainEvent = {
                 id: "evt_escort_1",

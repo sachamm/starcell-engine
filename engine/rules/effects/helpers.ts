@@ -1,3 +1,4 @@
+import { checkedIncrementSafeInt } from "../../core/allocators.js";
 import type {
   CampaignPack,
   CharacterDef,
@@ -285,27 +286,38 @@ export function allocateId(
   switch (kind) {
     case "prompt":
       seq = alloc.nextPromptSeq;
-      nextAlloc = { ...alloc, nextPromptSeq: seq + 1 };
+      nextAlloc = { ...alloc, nextPromptSeq: checkedIncrementSafeInt(seq, "nextPromptSeq") };
       break;
     case "event":
       seq = alloc.nextEventSeq;
-      nextAlloc = { ...alloc, nextEventSeq: seq + 1 };
+      nextAlloc = { ...alloc, nextEventSeq: checkedIncrementSafeInt(seq, "nextEventSeq") };
       break;
     case "frame":
       seq = alloc.nextFrameSeq;
-      nextAlloc = { ...alloc, nextFrameSeq: seq + 1 };
+      nextAlloc = { ...alloc, nextFrameSeq: checkedIncrementSafeInt(seq, "nextFrameSeq") };
       break;
     case "grant":
       seq = alloc.nextGrantSeq;
-      nextAlloc = { ...alloc, nextGrantSeq: seq + 1 };
+      nextAlloc = { ...alloc, nextGrantSeq: checkedIncrementSafeInt(seq, "nextGrantSeq") };
       break;
     case "entity":
       seq = alloc.nextEntitySeq;
-      nextAlloc = { ...alloc, nextEntitySeq: seq + 1 };
+      nextAlloc = { ...alloc, nextEntitySeq: checkedIncrementSafeInt(seq, "nextEntitySeq") };
       break;
   }
+  const id = `${prefix}_${seq}`;
+  if (
+    kind === "entity" &&
+    (Object.hasOwn(board.units, id) ||
+      Object.hasOwn(board.missionGroups, id) ||
+      Object.hasOwn(board.operatives, id) ||
+      Object.hasOwn(board.possessions, id) ||
+      Object.hasOwn(board.transports, id))
+  ) {
+    throw new Error(`Entity ID collision detected for allocated id "${id}".`);
+  }
   return {
-    id: `${prefix}_${seq}`,
+    id,
     seq,
     state: {
       ...state,

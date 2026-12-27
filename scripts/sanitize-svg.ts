@@ -489,102 +489,224 @@ function parseXmlDocument(xml: string, relPath: string): XmlParseOutput {
   return { elements, styleBlocks, textNodes, errors };
 }
 
-function checkCssContent(relPath: string, rawCss: string, contextLabel: string, violations: string[]): void {
-  const decoded = decodeCssEscapes(rawCss);
-  // Check for unclosed CSS comments before stripping.
-  let commentScan = 0;
-  let stripped = "";
-  while (commentScan < decoded.length) {
-    const start = decoded.indexOf("/*", commentScan);
-    if (start === -1) {
-      stripped += decoded.slice(commentScan);
-      break;
+function stripCssCommentsStringAware(
+  relPath: string,
+  cssInput: string,
+  contextLabel: string,
+  violations: string[],
+): string {
+  // Single-pass CSS tokenizer tracking normal, single-quoted string, double-quoted string, and comment states.
+  // Comments are recognized ONLY outside strings, honoring backslash escapes inside strings.
+  let out = "";
+  let state: "normal" | "single" | "double" | "comment" = "normal";
+  let i = 0;
+
+  while (i < cssInput.length) {
+    const ch = cssInput[i]!;
+    const next = cssInput[i + 1];
+
+    if (state === "normal") {
+      if (ch === "/" && next === "*") {
+        state = "comment";
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        state = "single";
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        state = "double";
+        out += ch;
+        i += 1;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
     }
-    stripped += decoded.slice(commentScan, start);
-    const end = decoded.indexOf("*/", start + 2);
-    if (end === -1) {
-      violations.push(`${relPath} (${contextLabel}): malformed CSS (unclosed comment)`);
-      break;
+
+    if (state === "comment") {
+      if (ch === "*" && next === "/") {
+        state = "normal";
+        out += " ";
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
     }
-    commentScan = end + 2;
+
+    // Inside single- or double-quoted string
+    const quoteChar = state === "single" ? "'" : '"';
+    if (ch === "\\") {
+      if (next !== undefined) {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === quoteChar) {
+      state = "normal";
+      out += ch;
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
   }
 
-  const css = stripped;
-  if (/@import\b/i.test(css)) {
+  if (state === "comment") {
+    violations.push(`${relPath} (${contextLabel}): malformed CSS (unclosed comment)`);
+  } else if (state === "single" || state === "double") {
+    violations.push(`${relPath} (${contextLabel}): malformed CSS (unclosed string)`);
+  }
+  return out;
+}
+
+interface CssSegment {
+  readonly kind: "normal" | "string";
+  readonly raw: string;
+}
+
+function splitCssSegments(commentFreeCss: string): CssSegment[] {
+  const segments: CssSegment[] = [];
+  let i = 0;
+  let normalStart = 0;
+
+  while (i < commentFreeCss.length) {
+    const ch = commentFreeCss[i]!;
+    if (ch === '"' || ch === "'") {
+      if (i > normalStart) {
+        segments.push({ kind: "normal", raw: commentFreeCss.slice(normalStart, i) });
+      }
+      const quote = ch;
+      const strStart = i + 1;
+      i += 1;
+      while (i < commentFreeCss.length) {
+        const sc = commentFreeCss[i]!;
+        if (sc === "\\" && i + 1 < commentFreeCss.length) {
+          i += 2;
+          continue;
+        }
+        if (sc === quote) {
+          break;
+        }
+        i += 1;
+      }
+      const strEnd = i;
+      segments.push({ kind: "string", raw: commentFreeCss.slice(strStart, strEnd) });
+      i += 1;
+      normalStart = i;
+      continue;
+    }
+    i += 1;
+  }
+  if (normalStart < commentFreeCss.length) {
+    segments.push({ kind: "normal", raw: commentFreeCss.slice(normalStart) });
+  }
+  return segments;
+}
+
+function checkCssContent(relPath: string, rawCss: string, contextLabel: string, violations: string[]): void {
+  // Strip comments ONCE on raw CSS (CSS escapes never create comment delimiters per CSS Syntax Level 3).
+  const commentFree = stripCssCommentsStringAware(relPath, rawCss, contextLabel, violations);
+  const segments = splitCssSegments(commentFree);
+
+  // Decode CSS escapes strictly inside each normal/string segment independently so a hex-escaped
+  // quote (e.g. \22) inside a string can NEVER close the string or create comments.
+  const decodedSegments = segments.map((seg) => ({
+    kind: seg.kind,
+    value: decodeCssEscapes(seg.raw),
+  }));
+
+  // Check forbidden CSS constructs on the concatenation of decoded normal segments (plus URI schemes everywhere).
+  const normalCss = decodedSegments
+    .filter((s) => s.kind === "normal")
+    .map((s) => s.value)
+    .join(" ");
+  const allCssDecoded = decodedSegments
+    .map((s) => (s.kind === "string" ? `"${s.value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"` : s.value))
+    .join("");
+
+  if (/@import\b/i.test(normalCss)) {
     violations.push(`${relPath} (${contextLabel}): forbidden CSS @import`);
   }
-  if (/@font-face\b/i.test(css)) {
+  if (/@font-face\b/i.test(normalCss)) {
     violations.push(`${relPath} (${contextLabel}): forbidden CSS @font-face`);
   }
-  if (/\b(?:javascript|vbscript|data)\s*:/i.test(css)) {
+  if (/\b(?:javascript|vbscript|data)\s*:/i.test(allCssDecoded)) {
     violations.push(`${relPath} (${contextLabel}): forbidden URI scheme in CSS`);
   }
-  if (/expression\s*\(/i.test(css)) {
+  if (/expression\s*\(/i.test(normalCss)) {
     violations.push(`${relPath} (${contextLabel}): forbidden CSS expression()`);
   }
-  if (/\b(?:image-set|src)\s*\(/i.test(css)) {
+  if (/\b(?:image-set|src)\s*\(/i.test(normalCss)) {
     violations.push(`${relPath} (${contextLabel}): forbidden CSS image-set()/src()`);
   }
 
-  // Quote-aware parser for every CSS url(...) function call (only same-document url(#id) allowed).
-  const urlStartRe = /\burl\s*\(/gi;
-  let match: RegExpExecArray | null;
-  while ((match = urlStartRe.exec(css)) !== null) {
-    let pos = match.index + match[0].length;
-    while (pos < css.length && /\s/.test(css[pos]!)) {
-      pos += 1;
+  // Segment-aware parser for every CSS url(...) call (only same-document url(#id) allowed).
+  for (let idx = 0; idx < decodedSegments.length; idx += 1) {
+    const seg = decodedSegments[idx]!;
+    if (seg.kind !== "normal") {
+      continue;
     }
-    if (pos >= css.length) {
-      violations.push(`${relPath} (${contextLabel}): malformed unclosed CSS url(`);
-      break;
-    }
-    let rawTarget = "";
-    const ch = css[pos]!;
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      pos += 1;
-      const startVal = pos;
-      const closeQuote = css.indexOf(quote, startVal);
-      if (closeQuote === -1) {
-        violations.push(`${relPath} (${contextLabel}): malformed unclosed quoted CSS url(`);
-        break;
-      }
-      rawTarget = css.slice(startVal, closeQuote).trim();
-      pos = closeQuote + 1;
-      while (pos < css.length && /\s/.test(css[pos]!)) {
+    const urlStartRe = /\burl\s*\(/gi;
+    let match: RegExpExecArray | null;
+    while ((match = urlStartRe.exec(seg.value)) !== null) {
+      let pos = match.index + match[0].length;
+      while (pos < seg.value.length && /\s/.test(seg.value[pos]!)) {
         pos += 1;
       }
-      if (css[pos] !== ")") {
-        violations.push(
-          `${relPath} (${contextLabel}): malformed CSS url() with unexpected trailing content`,
-        );
-        continue;
-      }
-      pos += 1;
-    } else {
-      const startVal = pos;
-      const closeParen = css.indexOf(")", startVal);
-      if (closeParen === -1) {
-        violations.push(`${relPath} (${contextLabel}): malformed unclosed CSS url(`);
-        break;
-      }
-      rawTarget = css.slice(startVal, closeParen).trim();
-      if (/['"(\s]/.test(rawTarget)) {
-        violations.push(
-          `${relPath} (${contextLabel}): malformed unquoted CSS url("${rawTarget}")`,
-        );
-        urlStartRe.lastIndex = closeParen + 1;
-        continue;
-      }
-      pos = closeParen + 1;
-    }
 
-    if (!/^#[A-Za-z_][A-Za-z0-9_.-]*$/.test(rawTarget)) {
-      violations.push(
-        `${relPath} (${contextLabel}): forbidden external or non-fragment CSS url("${rawTarget}") (only same-document url(#id) is allowed)`,
-      );
+      let rawTarget = "";
+      if (pos === seg.value.length) {
+        // Expect quoted string token immediately followed by ")" in next normal segment.
+        const nextStr = decodedSegments[idx + 1];
+        const closeSeg = decodedSegments[idx + 2];
+        if (nextStr?.kind !== "string" || closeSeg?.kind !== "normal") {
+          violations.push(`${relPath} (${contextLabel}): malformed unclosed CSS url(`);
+          break;
+        }
+        rawTarget = nextStr.value.trim();
+        let cPos = 0;
+        while (cPos < closeSeg.value.length && /\s/.test(closeSeg.value[cPos]!)) {
+          cPos += 1;
+        }
+        if (closeSeg.value[cPos] !== ")") {
+          violations.push(
+            `${relPath} (${contextLabel}): malformed CSS url() with unexpected trailing content`,
+          );
+          continue;
+        }
+      } else {
+        const closeParen = seg.value.indexOf(")", pos);
+        if (closeParen === -1) {
+          violations.push(`${relPath} (${contextLabel}): malformed unclosed CSS url(`);
+          break;
+        }
+        rawTarget = seg.value.slice(pos, closeParen).trim();
+        if (/['"(\s]/.test(rawTarget)) {
+          violations.push(
+            `${relPath} (${contextLabel}): malformed unquoted CSS url("${rawTarget}")`,
+          );
+          urlStartRe.lastIndex = closeParen + 1;
+          continue;
+        }
+        urlStartRe.lastIndex = closeParen + 1;
+      }
+
+      if (!/^#[A-Za-z_][A-Za-z0-9_.-]*$/.test(rawTarget)) {
+        violations.push(
+          `${relPath} (${contextLabel}): forbidden external or non-fragment CSS url("${rawTarget}") (only same-document url(#id) is allowed)`,
+        );
+      }
     }
-    urlStartRe.lastIndex = pos;
   }
 }
 

@@ -1524,6 +1524,7 @@ test("R-P2-13, R-P2-15 & R-P2-16: Orbital detection doubly_suppressed restrictio
     count: 1,
     unitForcePointCost: 3,
     deploymentSource: "uprising_militia",
+    unitTemplate: { id: "unit_heg_line", role: "hegemony", category: "line", forcePointCost: 3 },
   });
   assert.equal(hegMilitia.ok, false);
   if (!hegMilitia.ok) assert.equal(hegMilitia.code, "UPRISING_MILITIA_FORBIDDEN");
@@ -1597,6 +1598,7 @@ test("R-P2-13, R-P2-15 & R-P2-16: Orbital detection doubly_suppressed restrictio
     unitForcePointCost: 3,
     deploymentSource: "non_hq_purchase",
     deployAtHq: true,
+    unitTemplate: { id: "unit_ins_mobile", role: "insurgent", category: "insurgent_mobile", forcePointCost: 3 },
   });
   assert.equal(hqSpoof.ok, false);
   if (!hqSpoof.ok) assert.equal(hqSpoof.code, "HQ_ORIGIN_DEPLOYMENT_PROHIBITED");
@@ -1616,4 +1618,485 @@ test("R-P2-13, R-P2-15 & R-P2-16: Orbital detection doubly_suppressed restrictio
     assert.equal(okUp.state.planets["p_heg"]!.pdbLevel, 1);
     assert.equal(okUp.state.economy.forcePointsByRole.hegemony, 8);
   }
+});
+
+test("TB-P1-1: leader-only zero-unit squad combat resolves without RangeError", () => {
+  const campaign = loadSandbox();
+  const kernel = createStarSystemKernel(campaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const base = createStarSystemGameState({ campaign, scenarioId: "scn_spark", seed: "00000000000000000000000000000001" });
+  const board = base.board!;
+  const envId = Object.keys(board.environs)[0]!;
+  const insOp = Object.values(board.operatives).find((o) => o.role === "insurgent")!;
+  const hegOp = Object.values(board.operatives).find((o) => o.role === "hegemony")!;
+  // Put zero military units for insurgent in envId, only a leader in military_stack
+  const clearedUnits = Object.fromEntries(
+    Object.entries(board.units).map(([id, u]) => [
+      id,
+      u.role === "insurgent" && u.environId === envId ? { ...u, status: "pool" as const, environId: null } : u,
+    ]),
+  );
+  const state: GameState = {
+    ...base,
+    phase: "search",
+    board: {
+      ...board,
+      activeTurnPhase: "search",
+      units: clearedUnits,
+      operatives: {
+        ...board.operatives,
+        [insOp.id]: { ...insOp, environId: envId, lane: "military_stack", disabledThisPhase: false },
+        [hegOp.id]: { ...hegOp, environId: envId, lane: "mission_stack", disabledThisPhase: false },
+      },
+    },
+  };
+  const frame: OperativeCombatFrame = {
+    kind: "operative_combat",
+    frameId: "opcombat_zero_mil",
+    source: "squad",
+    environId: envId,
+    attackerRole: "insurgent",
+    defenderRole: "hegemony",
+    attackerIds: [],
+    defenderIds: [hegOp.id],
+    activeDefenderIds: [hegOp.id],
+    inactiveDefenderIds: [],
+    round: 1,
+    weaponMode: "firefight",
+    objective: "kill",
+    posture: { passAllowed: false },
+    modifiers: { hasLeaderBonus: true },
+    rolls: null,
+    pendingWoundAllocations: {},
+    combatCaptiveIds: [],
+    returnStage: "posture",
+  };
+  const res = handleOperativeCombatFrame(state, frame, services, {
+    kind: "action",
+    role: "hegemony",
+    action: { kind: "opcombat.posture", payload: { activeDefenderIds: [hegOp.id] } },
+  });
+  assert.notEqual(res.step.kind, "fault");
+});
+
+test("TB-P1-2 & TB-P2-2: empty reserve excludes G without looping, [R, D] and [D, R] behave identically, and partial invalid batches commit nothing", () => {
+  const campaign = loadSandbox();
+  const kernel = createStarSystemKernel(campaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const base = createStarSystemGameState({ campaign, scenarioId: "scn_spark", seed: "00000000000000000000000000000002" });
+  const board = base.board!;
+  const envId = Object.keys(board.environs)[0]!;
+  const planetId = board.environs[envId]!.planetId;
+  const insOps = Object.values(board.operatives).filter((o) => o.role === "insurgent");
+  assert.ok(insOps.length >= 3);
+  const [op1, op2, op3, ...restIns] = insOps;
+
+  // Put op1 & op2 in envId mission_stack, eliminate ALL other insurgent operatives (empty reserve!)
+  const nextOps = { ...board.operatives };
+  nextOps[op1!.id] = { ...op1!, environId: envId, lane: "mission_stack", disabledThisPhase: false };
+  nextOps[op2!.id] = { ...op2!, environId: envId, lane: "mission_stack", disabledThisPhase: false };
+  for (const extra of [op3!, ...restIns]) {
+    nextOps[extra.id] = { ...extra, environId: null, lane: "eliminated", transportId: null, guardedById: null };
+  }
+  const missionState: GameState = {
+    ...base,
+    phase: "mission",
+    activeTurnRole: "insurgent",
+    board: {
+      ...board,
+      activeTurnPhase: "mission",
+      planets: {
+        ...board.planets,
+        [planetId]: { ...board.planets[planetId]!, controlState: "hegemony_controlled", loyalty: -1 },
+      },
+      operatives: nextOps,
+      selectedMissionEnvironId: envId,
+    } as GameState["board"] & { selectedMissionEnvironId: string },
+  };
+
+  // TB-P1-2: Submitting mission G with empty reserve rejects and excludes G on re-prompt, then loop guard exits cleanly
+  const firstReject = kernel.phaseDriver.advance(missionState, services, {
+    kind: "action",
+    role: "insurgent",
+    action: {
+      kind: "missions.assign",
+      payload: {
+        assignments: [{ environId: envId, missionCode: "G", memberIds: [op1!.id] }],
+      },
+    },
+  });
+  assert.equal(firstReject.step.kind, "await");
+  if (firstReject.step.kind === "await" && firstReject.step.decision.mode === "single") {
+    const ctx = firstReject.step.decision.prompt.context;
+    assert.equal(ctx["reservePoolNonEmpty"], false);
+    assert.ok(Array.isArray(ctx["excludedMissionCodes"]) && (ctx["excludedMissionCodes"] as string[]).includes("G"));
+    const obs = projectStateForSide(firstReject.state, "insurgent", {
+      ruleset: kernel.context.ruleset.config,
+      unitTemplatesById: new Map(campaign.units.map((u) => [u.id, u])),
+    });
+    const legal = kernel.intents.legalFor(obs, {
+      promptId: firstReject.step.decision.prompt.promptId,
+      role: "insurgent",
+      kind: "missions.assign",
+      context: ctx,
+    }, new LocalGameHost(firstReject.state, { kernel }).getRoleView("insurgent").catalog);
+    const valG = kernel.intents.validateIntent(
+      obs,
+      { promptId: firstReject.step.decision.prompt.promptId, role: "insurgent", kind: "missions.assign", context: ctx },
+      { kind: "missions.assign", payload: { assignments: [{ environId: envId, missionCode: "G", memberIds: [op1!.id] }] } },
+      new LocalGameHost(firstReject.state, { kernel }).getRoleView("insurgent").catalog,
+    );
+    assert.equal(valG.valid, false);
+    const describedOpts =
+      legal.mode === "composed"
+        ? legal.builder.describe({ _envId: envId, _stage: "select_mission" }).options
+        : [];
+    assert.ok(describedOpts.every((o) => o.id !== "mission_G" || !o.enabled));
+  }
+
+  // Repeated identical rejections terminate cleanly (never infinite loop)
+  let curState = firstReject.state;
+  let exitedLoop = false;
+  for (let i = 0; i < 6; i += 1) {
+    const step = kernel.phaseDriver.advance(curState, services, {
+      kind: "action",
+      role: "insurgent",
+      action: {
+        kind: "missions.assign",
+        payload: {
+          assignments: [{ environId: envId, missionCode: "G", memberIds: [op1!.id] }],
+        },
+      },
+    });
+    curState = step.state;
+    if (step.step.kind !== "await" || (step.step.decision.mode === "single" && step.step.decision.prompt.kind !== "missions.assign")) {
+      exitedLoop = true;
+      break;
+    }
+  }
+  assert.equal(exitedLoop, true);
+
+  // TB-P2-2: [R(op1), D(op2)] and [D(op2), R(op1)] at loyalty -1 both create BOTH R and D!
+  for (const order of [
+    [
+      { environId: envId, missionCode: "R", memberIds: [op1!.id] },
+      { environId: envId, missionCode: "D", memberIds: [op2!.id] },
+    ],
+    [
+      { environId: envId, missionCode: "D", memberIds: [op2!.id] },
+      { environId: envId, missionCode: "R", memberIds: [op1!.id] },
+    ],
+  ] as const) {
+    const out = kernel.phaseDriver.advance(missionState, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "missions.assign", payload: { assignments: order } },
+    });
+    const codes = Object.values(out.state.board!.missionGroups)
+      .map((g) => g.missionCode)
+      .sort();
+    assert.deepEqual(codes, ["D", "R"]);
+  }
+
+  // TB-P2-2: Partial invalid batch [D(op2), G(op1)] commits ZERO groups atomically!
+  const partialOut = kernel.phaseDriver.advance(missionState, services, {
+    kind: "action",
+    role: "insurgent",
+    action: {
+      kind: "missions.assign",
+      payload: {
+        assignments: [
+          { environId: envId, missionCode: "D", memberIds: [op2!.id] },
+          { environId: envId, missionCode: "G", memberIds: [op1!.id] },
+        ],
+      },
+    },
+  });
+  assert.equal(Object.keys(partialOut.state.board!.missionGroups).length, 0);
+});
+
+test("TB-P1-3: SeatClient.getView() preserves dueReinforcements, eligibleDestinationIds, hasInTransitOperatives, and usableCampEnvironIds", async () => {
+  const campaign = loadSandbox();
+  const kernel = createStarSystemKernel(campaign);
+  const base = createStarSystemGameState({ campaign, scenarioId: "scn_spark", seed: "00000000000000000000000000000003" });
+  const envId = Object.keys(base.board!.environs)[0]!;
+  const planetId = base.board!.environs[envId]!.planetId;
+
+  const beginHost = new LocalGameHost(
+    {
+      ...base,
+      activeTurnRole: "hegemony",
+      activeDecisionWindow: {
+        mode: "single",
+        prompt: {
+          promptId: "p_bm",
+          role: "hegemony",
+          kind: "ops.begin_movement",
+          context: {
+            turn: 2,
+            eligiblePdbPlanetIds: [planetId],
+            queuedReinforcementCount: 1,
+            dueReinforcements: [
+              { id: "reinf_1", unitTemplateId: "unit_heg_patrol", count: 1, source: "turn", secretExtra: "strip_me" },
+            ],
+            eligibleDestinationIds: [envId],
+          },
+        },
+      },
+      pendingDecisions: [{ role: "hegemony", kind: "ops.begin_movement", promptId: "p_bm" }],
+    },
+    { kernel },
+  );
+  const bmCtx = (await beginHost.createSeatClient("hegemony").getView()).observed.visiblePrompts![0]!.context;
+  assert.deepEqual(bmCtx["eligibleDestinationIds"], [envId]);
+  assert.deepEqual(bmCtx["dueReinforcements"], [
+    { id: "reinf_1", unitTemplateId: "unit_heg_patrol", count: 1, source: "turn" },
+  ]);
+
+  const moveHost = new LocalGameHost(
+    {
+      ...base,
+      activeTurnRole: "insurgent",
+      activeDecisionWindow: {
+        mode: "single",
+        prompt: {
+          promptId: "p_mv",
+          role: "insurgent",
+          kind: "ops.move",
+          context: { movedEntityIds: [], hasInTransitOperatives: true },
+        },
+      },
+      pendingDecisions: [{ role: "insurgent", kind: "ops.move", promptId: "p_mv" }],
+    },
+    { kernel },
+  );
+  const mvCtx = (await moveHost.createSeatClient("insurgent").getView()).observed.visiblePrompts![0]!.context;
+  assert.equal(mvCtx["hasInTransitOperatives"], true);
+
+  const assignHost = new LocalGameHost(
+    {
+      ...base,
+      activeTurnRole: "insurgent",
+      activeDecisionWindow: {
+        mode: "single",
+        prompt: {
+          promptId: "p_ma",
+          role: "insurgent",
+          kind: "missions.assign",
+          context: {
+            environId: envId,
+            usableCampEnvironIds: [envId],
+            reservePoolNonEmpty: false,
+            excludedMissionCodes: ["G"],
+          },
+        },
+      },
+      pendingDecisions: [{ role: "insurgent", kind: "missions.assign", promptId: "p_ma" }],
+    },
+    { kernel },
+  );
+  const maCtx = (await assignHost.createSeatClient("insurgent").getView()).observed.visiblePrompts![0]!.context;
+  assert.deepEqual(maCtx["usableCampEnvironIds"], [envId]);
+  assert.equal(maCtx["reservePoolNonEmpty"], false);
+  assert.deepEqual(maCtx["excludedMissionCodes"], ["G"]);
+});
+
+test("TB-P2-1: effects before a deferred target prompt execute exactly once across mission_card resumption", () => {
+  const baseCampaign = loadSandbox();
+  const baseCard = baseCampaign.events[0]!;
+  const multiSectionEvent = {
+    id: "evt_tb_p2_1",
+    tags: [] as const,
+    targetScope: "environ" as const,
+    effects: [
+      { kind: "shift_loyalty" as const, direction: "toward_hegemony" as const, delta: 1, allowTriggerRebellion: false },
+      { kind: "roll_table" as const, die: "d6" as const, rows: [{ from: 1, to: 6, effects: [{ kind: "shift_loyalty" as const, direction: "toward_hegemony" as const, delta: 1, allowTriggerRebellion: false }] }] },
+      { kind: "wound_operative" as const, chooser: "phasing" as const, target: "any_mission_operative_in_environ" as const, wounds: 1 },
+      { kind: "shift_loyalty" as const, direction: "toward_hegemony" as const, delta: 1, allowTriggerRebellion: false },
+    ],
+  };
+  const multiEffectCard = {
+    ...baseCard,
+    urban: { ...baseCard.urban, event: multiSectionEvent },
+    special: { ...baseCard.special, event: multiSectionEvent },
+    wild: { ...baseCard.wild, event: multiSectionEvent },
+  };
+  const patchedCampaign: CampaignPack = {
+    ...baseCampaign,
+    events: [multiEffectCard, ...baseCampaign.events.slice(1)],
+  };
+  const kernel = createStarSystemKernel(patchedCampaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const base = createStarSystemGameState({ campaign: patchedCampaign, scenarioId: "scn_spark", seed: "00000000000000000000000000000004" });
+  const board = base.board!;
+  const envId = Object.keys(board.environs)[0]!;
+  const planetId = board.environs[envId]!.planetId;
+  const insOps = Object.values(board.operatives).filter((o) => o.role === "insurgent");
+  assert.ok(insOps.length >= 2);
+  const nextOps = { ...board.operatives };
+  for (const io of insOps.slice(0, 2)) {
+    nextOps[io.id] = { ...io, environId: envId, lane: "mission_stack", wounds: 0, disabledThisPhase: false };
+  }
+  const state: GameState = {
+    ...base,
+    phase: "mission",
+    activeTurnRole: "insurgent",
+    board: {
+      ...board,
+      activeTurnPhase: "mission",
+      planets: { ...board.planets, [planetId]: { ...board.planets[planetId]!, controlState: "hegemony_controlled", loyalty: -2 } },
+      operatives: nextOps,
+      missionGroups: {
+        grp_tb_p2_1: {
+          id: "grp_tb_p2_1",
+          role: "insurgent",
+          environId: envId,
+          missionCode: "D",
+          memberIds: [insOps[0]!.id, insOps[1]!.id],
+          targetOperativeId: null,
+          isCamp: false,
+          declaredPossessionIds: [],
+          accumulatedLetters: 0,
+          banked: false,
+          aborted: false,
+          completed: false,
+          searchedThisPhase: false,
+        },
+      },
+    },
+  };
+  const cardFrame: MissionCardFrame = {
+    kind: "mission_card",
+    frameId: "mc_tb_p2_1",
+    environId: envId,
+    cardId: multiEffectCard.id,
+    eventCursor: 0,
+    letterCursor: 0,
+    processedTargetIds: [],
+    pendingMultiGroupCompletionIds: [],
+  };
+  const firstStep = handleMissionCardFrame(state, cardFrame, services, { kind: "enter" });
+  assert.equal(firstStep.step.kind, "await");
+  // Before target choice: loyalty shifted -2 -> -1 -> 0 (2 pre-prompt effects), 1 roll_table event emitted
+  assert.equal(firstStep.state.board!.planets[planetId]!.loyalty, 0);
+  const rollEventsBefore = (firstStep.state.events ?? []).filter((e) => e.kind === "effect.roll_table").length;
+  assert.equal(rollEventsBefore, 1);
+
+  if (firstStep.step.kind === "await" && firstStep.step.frame.kind === "mission_card") {
+    const resumed = handleMissionCardFrame(firstStep.state, firstStep.step.frame, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "missions.chooseTarget", payload: { targetId: insOps[0]!.id } },
+    });
+    // After target choice: loyalty shifted ONCE more 0 -> +1 (total +3, NOT +5!), roll_table NOT re-rolled!
+    assert.equal(resumed.state.board!.planets[planetId]!.loyalty, 1);
+    const rollEventsAfter = (resumed.state.events ?? []).filter((e) => e.kind === "effect.roll_table").length;
+    assert.equal(rollEventsAfter, 1);
+    assert.equal(resumed.state.board!.operatives[insOps[0]!.id]!.wounds, 1);
+  }
+});
+
+test("TB-P2-3: ops.reorganize rejects resubmitting env_01 when prompted for env_02", () => {
+  const campaign = loadSandbox();
+  const kernel = createStarSystemKernel(campaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const base = createStarSystemGameState({ campaign, scenarioId: "scn_spark", seed: "00000000000000000000000000000005" });
+  const board = base.board!;
+  const envIds = Object.keys(board.environs).sort();
+  const [env1, env2] = envIds;
+  assert.ok(env1 && env2);
+  const insOpsReorg = Object.values(board.operatives).filter((o) => o.role === "insurgent");
+  const insOp = insOpsReorg[0]!;
+  const insOp2 = insOpsReorg[1]!;
+  const insUnit = Object.values(board.units).find((u) => u.role === "insurgent")!;
+  const state: GameState = {
+    ...base,
+    phase: "movement",
+    activeTurnRole: "insurgent",
+    board: {
+      ...board,
+      activeTurnPhase: "movement",
+      units: {
+        ...board.units,
+        [insUnit.id]: { ...insUnit, status: "on_map", environId: env2 },
+      },
+      operatives: {
+        ...board.operatives,
+        [insOp.id]: { ...insOp, environId: env1, lane: "military_stack", detected: true },
+        [insOp2.id]: { ...insOp2, environId: env2, lane: "mission_stack", detected: false },
+      },
+      reorganizedEnvironIds: [env1],
+      currentReorgEnvironId: env2,
+    } as GameState["board"] & { reorganizedEnvironIds: string[]; currentReorgEnvironId: string },
+  };
+  const catalog = new LocalGameHost(state, { kernel }).getRoleView("insurgent").catalog;
+  const obs = projectStateForSide(state, "insurgent", {
+    ruleset: kernel.context.ruleset.config,
+    unitTemplatesById: new Map(campaign.units.map((u) => [u.id, u])),
+  });
+  const intentCheck = kernel.intents.validateIntent(
+    obs,
+    {
+      promptId: "p_reorg_2",
+      role: "insurgent",
+      kind: "ops.reorganize",
+      context: { environId: env2, eligibleEnvironIds: [env2] },
+    },
+    {
+      kind: "ops.reorganize",
+      payload: { environId: env1, missionStackOperativeIds: [insOp.id], militaryStackOperativeIds: [] },
+    },
+    catalog,
+  );
+  assert.equal(intentCheck.valid, false);
+
+  const handlerRes = kernel.phaseDriver.advance(state, services, {
+    kind: "action",
+    role: "insurgent",
+    action: {
+      kind: "ops.reorganize",
+      payload: { environId: env1, missionStackOperativeIds: [insOp.id], militaryStackOperativeIds: [] },
+    },
+  });
+  assert.equal(handlerRes.state.board!.operatives[insOp.id]!.lane, "military_stack");
+  assert.equal(handlerRes.state.board!.operatives[insOp.id]!.detected, true);
+  assert.equal(handlerRes.step.kind, "await");
+});
+
+test("TB-P2-4: purchaseProvinceUnits rejects omitted template and mismatched template id", () => {
+  const provState: ProvinceState = {
+    clock: createInitialProvinceClock(),
+    hqMode: "relocatable_extension",
+    allowStationaryOrbitalInterception: false,
+    economy: {
+      forcePointsByRole: { insurgent: 10, hegemony: 10 },
+      poolRemainingByTemplate: { elite: 5, cheap: 5 },
+      pendingOffMapReinforcements: [],
+    },
+    planets: {},
+    spaceUnits: {},
+    spaceOperatives: {},
+    sovereigns: {},
+    hq: createInitialHqState({ mode: "relocatable_extension", tier: "province", startingPrivateBalance: 4 }),
+  };
+  const missing = purchaseProvinceUnits(provState, {
+    role: "insurgent",
+    unitTemplateId: "elite",
+    count: 5,
+    unitForcePointCost: 0,
+    deploymentSource: "uprising_militia",
+  });
+  assert.equal(missing.ok, false);
+  if (!missing.ok) assert.equal(missing.code, "UNIT_TEMPLATE_REQUIRED");
+
+  const mismatch = purchaseProvinceUnits(provState, {
+    role: "insurgent",
+    unitTemplateId: "elite",
+    count: 1,
+    unitForcePointCost: 1,
+    deploymentSource: "non_hq_purchase",
+    unitTemplate: { id: "cheap", role: "insurgent", category: "militia", forcePointCost: 1 },
+  });
+  assert.equal(mismatch.ok, false);
+  if (!mismatch.ok) assert.equal(mismatch.code, "TEMPLATE_ID_MISMATCH");
 });

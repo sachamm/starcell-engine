@@ -216,6 +216,7 @@ export interface GameState {
   readonly frameStack?: readonly ResolutionFrame[];
   readonly activeDecisionWindow?: DecisionWindow | null;
   readonly events?: readonly DomainEvent[];
+  readonly eventVisibilityBySeq?: Readonly<Record<number, Readonly<Record<Role, readonly EntityId[]>>>>;
   readonly revealGrants?: readonly RevealGrant[];
   readonly lastKnownByRole?: Readonly<Record<Role, readonly LastKnownSnapshot[]>>;
   readonly actionDeck?: DeckZonesState;

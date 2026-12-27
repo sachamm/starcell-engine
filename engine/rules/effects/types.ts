@@ -1,4 +1,5 @@
 import type { StatKey } from "../../core/campaign.js";
+import type { Effect } from "../../core/campaign.js";
 import type { DomainEvent } from "../../core/events.js";
 import type { ResolutionFrame } from "../../core/frames.js";
 import type {
@@ -36,6 +37,7 @@ export interface EffectEvalContext {
   readonly planetId?: PlanetId;
   readonly groupId?: EntityId;
   readonly memberIds?: readonly OperativeId[];
+  readonly coAssignedCodesInEnviron?: readonly MissionCode[];
   readonly actorOperativeId?: OperativeId;
   readonly missionCode?: MissionCode;
   readonly designatedTargetId?: OperativeId;
@@ -141,4 +143,6 @@ export interface EffectExecutionResult {
   readonly sideEffects: readonly EffectSideEffect[];
   readonly pendingFrames: readonly ResolutionFrame[];
   readonly events: readonly DomainEvent[];
+  readonly remainingEffects?: readonly Effect[];
+  readonly boundBaseController?: ActualController;
 }

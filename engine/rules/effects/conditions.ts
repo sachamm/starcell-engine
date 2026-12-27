@@ -182,8 +182,9 @@ export function evaluateCondition(
       if (planet === undefined || ctx.environId === undefined || isLoyaltyLocked(planet.controlState)) {
         return false;
       }
-      // Combine maximum shifts across all co-assigned non-aborted missions matching condition.codes
-      let maxCombinedShift = 0;
+      // Deduplicate and combine maximum shifts across existing and co-assigned non-aborted missions
+      // matching condition.codes so submission order ([R, D] vs [D, R]) never changes eligibility.
+      const combinedCodes = new Set<string>();
       for (const group of Object.values(board.missionGroups)) {
         if (
           group.environId === ctx.environId &&
@@ -192,10 +193,19 @@ export function evaluateCondition(
           !group.completed &&
           condition.codes.includes(group.missionCode)
         ) {
-          const def = findMissionDef(campaign, group.missionCode, group.role);
-          const maxShift = def !== undefined ? def.maxLetters : 2;
-          maxCombinedShift += maxShift;
+          combinedCodes.add(group.missionCode);
         }
+      }
+      for (const code of ctx.coAssignedCodesInEnviron ?? []) {
+        if (condition.codes.includes(code)) {
+          combinedCodes.add(code);
+        }
+      }
+      let maxCombinedShift = 0;
+      for (const code of combinedCodes) {
+        const def = findMissionDef(campaign, code as typeof condition.codes[number], ctx.actorRole);
+        const maxShift = def !== undefined ? def.maxLetters : 2;
+        maxCombinedShift += maxShift;
       }
       if (maxCombinedShift <= 0) {
         return false;

@@ -852,10 +852,9 @@ test("R1-P2-12: transaction-level cardAccessed flag blocks undo even when final 
   const modB = createMockDomainModuleB();
 
   // Step 1 touches deck (pops c1 into resolving), Step 2 restores deck back to exact initial state!
-  let stepCounter = 0;
+  // Pure state-driven (no closure counter) so deterministic sandbox undo/replay reproduces identical steps.
   const deckTouchHandler: FrameHandler<"stabilization"> = (state, frame) => {
-    stepCounter += 1;
-    if (stepCounter === 1) {
+    if ((state.actionDeck?.resolving.length ?? 0) === 0) {
       return {
         state: {
           ...state,

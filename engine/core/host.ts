@@ -5,8 +5,9 @@ import type {
   GameAction,
   RecordedAction,
 } from "./actions.js";
+import { checkedIncrementSafeInt } from "./allocators.js";
 import type { UnitTemplateDef } from "./campaign.js";
-import { deepCloneJson } from "./canonical.js";
+import { canonicalStringify, compareOrdinal, deepCloneJson } from "./canonical.js";
 import type { PublicCatalog } from "./catalog.js";
 import type {
   DecisionSubmission,
@@ -21,10 +22,11 @@ import type {
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type RulesetConfig } from "./config.js";
 import type { DecisionKind, DecisionWindow, PendingDecision, VisiblePrompt } from "./decisions.js";
 import type { DomainEvent, EventLogEntry } from "./events.js";
-import type { CardId, PromptId, Role, UnitTemplateId } from "./ids.js";
-import { checkStateInvariants } from "./invariants.js";
+import type { CardId, EntityId, PromptId, Role, UnitTemplateId } from "./ids.js";
+import { checkStateInvariants, validateRevealGrants } from "./invariants.js";
 import { LocalSeatClient, LocalSessionStorageClient } from "./local-client.js";
 import {
+  collectConcealedEnemyUnitIds,
   computeCanonicalViewSignature,
   countVisibleEventsForRole,
   materializeSingleEventForRole,
@@ -48,11 +50,13 @@ import {
   ReplayValidationError,
   serializeSaveBlob,
   validateRecordedAction,
+  verifyReplay,
   type AuthoritativeSaveSnapshot,
   type ProjectedRoleHistorySnapshot,
   type ReplayHostDriver,
   type SaveValidationExpectations,
   type SeatPromptTokenSnapshot,
+  type UndoCheckpointVerificationContext,
 } from "./replay.js";
 import { createRng, RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "./rng.js";
 import {
@@ -96,6 +100,7 @@ interface StagedProjectedHistory {
   readonly eventsByRole: Record<Role, EventLogEntry[]>;
   readonly beatsByRole: Record<Role, PresentationBeat[]>;
   readonly globalToLocalSeqByRole: Record<Role, Map<number, number>>;
+  readonly eventVisibilityBySeq: Record<number, Record<Role, EntityId[]>>;
   projectedEventCount: number;
 }
 
@@ -341,7 +346,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     insurgent: new Map(),
     hegemony: new Map(),
   };
+  #eventVisibilityBySeq: Record<number, Record<Role, EntityId[]>> = {};
   #projectedEventCount = 0;
+  #initialGenesisState: GameState;
+  #initialGenesisHash: string;
   #sessionGeneration = 0;
   readonly #notificationQueue: QueuedNotification[] = [];
   #dispatchingNotifications = false;
@@ -404,13 +412,16 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
 
     this.#undoState = createInitialUndoState(this.#sessionMode);
     this.#promptTokens = this.#syncPromptTokens(this.#promptTokens, this.#state, null);
+    const initialHistory = this.#cloneProjectedHistory();
+    this.#stageRemainingEvents(initialHistory, this.#state, true);
+    this.#state = this.#attachEventVisibility(this.#state, initialHistory);
+    this.#commitProjectedHistory(initialHistory);
     this.#stateHashesByRevision[this.#state.revision] = this.#computeCurrentStateHash(
       this.#state,
       this.#barrierCommitments,
     );
-    const initialHistory = this.#cloneProjectedHistory();
-    this.#stageRemainingEvents(initialHistory, this.#state);
-    this.#commitProjectedHistory(initialHistory);
+    this.#initialGenesisState = deepCloneJson(this.#state);
+    this.#initialGenesisHash = this.#stateHashesByRevision[this.#state.revision]!;
   }
 
   #makeViewVersion<R extends Role>(
@@ -432,6 +443,13 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   }
 
   #cloneProjectedHistory(): StagedProjectedHistory {
+    const clonedVis: Record<number, Record<Role, EntityId[]>> = {};
+    for (const [seqKey, entry] of Object.entries(this.#eventVisibilityBySeq)) {
+      clonedVis[Number(seqKey)] = {
+        insurgent: [...entry.insurgent],
+        hegemony: [...entry.hegemony],
+      };
+    }
     return {
       eventsByRole: {
         insurgent: [...this.#projectedEventsByRole.insurgent],
@@ -445,6 +463,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         insurgent: new Map(this.#globalToLocalSeqByRole.insurgent),
         hegemony: new Map(this.#globalToLocalSeqByRole.hegemony),
       },
+      eventVisibilityBySeq: clonedVis,
       projectedEventCount: this.#projectedEventCount,
     };
   }
@@ -453,20 +472,77 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#projectedEventsByRole = staged.eventsByRole;
     this.#projectedBeatsByRole = staged.beatsByRole;
     this.#globalToLocalSeqByRole = staged.globalToLocalSeqByRole;
+    this.#eventVisibilityBySeq = staged.eventVisibilityBySeq;
     this.#projectedEventCount = staged.projectedEventCount;
+  }
+
+  #attachEventVisibility(state: GameState, staged: StagedProjectedHistory): GameState {
+    if (state.board === undefined || state.events === undefined || state.events.length === 0) {
+      return state;
+    }
+    const visMap: Record<number, { readonly insurgent: readonly EntityId[]; readonly hegemony: readonly EntityId[] }> = {};
+    for (const evt of state.events) {
+      const entry = staged.eventVisibilityBySeq[evt.seq];
+      if (entry !== undefined) {
+        visMap[evt.seq] = {
+          insurgent: [...entry.insurgent],
+          hegemony: [...entry.hegemony],
+        };
+      }
+    }
+    return {
+      ...state,
+      eventVisibilityBySeq: visMap,
+    };
   }
 
   #stageEvents(
     staged: StagedProjectedHistory,
     newEvents: readonly DomainEvent[],
     occurrenceState: GameState,
+    useExistingVisibilityMap = false,
   ): void {
     if (newEvents.length === 0) {
       return;
     }
     this.#onFaultTestHook?.("during_event_materialization", occurrenceState);
+    // Validate transient revealGrants BEFORE materializing any event (TA-P1-4).
+    const grantViolations = validateRevealGrants(
+      occurrenceState.revealGrants,
+      occurrenceState.board,
+    );
+    if (grantViolations.length > 0) {
+      throw new Error(
+        `Invalid transient revealGrants: ${grantViolations.map((v) => v.code).join(", ")}.`,
+      );
+    }
     const eventOpts = this.#buildEventProjectionOptions(occurrenceState);
     for (const evt of newEvents) {
+      let visEntry: Record<Role, EntityId[]> | undefined;
+      if (occurrenceState.board !== undefined) {
+        const existing =
+          useExistingVisibilityMap &&
+          occurrenceState.eventVisibilityBySeq !== undefined &&
+          Object.hasOwn(occurrenceState.eventVisibilityBySeq, evt.seq)
+            ? occurrenceState.eventVisibilityBySeq[evt.seq]
+            : undefined;
+        if (existing !== undefined) {
+          visEntry = {
+            insurgent: [...existing.insurgent],
+            hegemony: [...existing.hegemony],
+          };
+        } else {
+          visEntry = {
+            insurgent: [
+              ...collectConcealedEnemyUnitIds(occurrenceState.board, "insurgent", eventOpts),
+            ].sort(compareOrdinal),
+            hegemony: [
+              ...collectConcealedEnemyUnitIds(occurrenceState.board, "hegemony", eventOpts),
+            ].sort(compareOrdinal),
+          };
+        }
+        staged.eventVisibilityBySeq[evt.seq] = visEntry;
+      }
       for (const role of CANONICAL_ROLE_ORDER) {
         if (evt.visibility !== "public" && evt.visibility !== role) {
           continue;
@@ -478,7 +554,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
           role,
           localSeq,
           staged.globalToLocalSeqByRole[role],
-          eventOpts,
+          visEntry !== undefined
+            ? { ...eventOpts, overrideConcealedEnemyUnitIds: new Set(visEntry[role]) }
+            : eventOpts,
         );
         staged.eventsByRole[role].push(entry);
         staged.beatsByRole[role].push(beat);
@@ -487,22 +565,36 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     }
   }
 
-  #stageRemainingEvents(staged: StagedProjectedHistory, state: GameState): void {
+  #stageRemainingEvents(
+    staged: StagedProjectedHistory,
+    state: GameState,
+    useExistingVisibilityMap = false,
+  ): void {
     const events = state.events;
     if (events === undefined || events.length <= staged.projectedEventCount) {
       return;
     }
-    this.#stageEvents(staged, events.slice(staged.projectedEventCount), state);
+    this.#stageEvents(staged, events.slice(staged.projectedEventCount), state, useExistingVisibilityMap);
   }
 
   #stageImportedProjectedHistory(
     state: GameState,
     persisted?: ProjectedRoleHistorySnapshot,
   ): StagedProjectedHistory {
+    const clonedVis: Record<number, Record<Role, EntityId[]>> = {};
+    if (state.eventVisibilityBySeq !== undefined) {
+      for (const [seqKey, entry] of Object.entries(state.eventVisibilityBySeq)) {
+        clonedVis[Number(seqKey)] = {
+          insurgent: [...entry.insurgent],
+          hegemony: [...entry.hegemony],
+        };
+      }
+    }
     const staged: StagedProjectedHistory = {
       eventsByRole: { insurgent: [], hegemony: [] },
       beatsByRole: { insurgent: [], hegemony: [] },
       globalToLocalSeqByRole: { insurgent: new Map(), hegemony: new Map() },
+      eventVisibilityBySeq: clonedVis,
       projectedEventCount: 0,
     };
 
@@ -526,7 +618,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       }
       return staged;
     }
-    this.#stageRemainingEvents(staged, state);
+    this.#stageRemainingEvents(staged, state, true);
     return staged;
   }
 
@@ -648,7 +740,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       if (internalId === null) {
         activeTokenByRole[role] = null;
       } else if (activeTokenByRole[role]?.internalPromptId !== internalId) {
-        nextSeqByRole[role] += 1;
+        nextSeqByRole[role] = checkedIncrementSafeInt(
+          nextSeqByRole[role],
+          `promptTokenState.nextSeqByRole.${role}`,
+        );
         const prefix = role === "insurgent" ? "ins" : "heg";
         activeTokenByRole[role] = {
           internalPromptId: internalId,
@@ -837,15 +932,26 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         const nextObs = this.#projectFor(nextStateBase, role, null, this.#undoState, nextPromptTokens);
         const nextSig = computeCanonicalViewSignature(nextObs);
         if (nextSig !== beforeViewSig[role]) {
-          nextRevs[role] += 1;
+          nextRevs[role] = checkedIncrementSafeInt(nextRevs[role], `viewRevisions.${role}`);
           changedRoles.push(role);
         }
       }
 
-      const committed: GameState = {
-        ...nextStateBase,
-        viewRevisions: nextRevs,
-      };
+      const committed: GameState = this.#attachEventVisibility(
+        {
+          ...nextStateBase,
+          viewRevisions: nextRevs,
+        },
+        stagedHistory,
+      );
+      const postInv = checkStateInvariants(committed, {
+        ...(this.#expectedDeckMultiset !== undefined
+          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
+          : {}),
+      });
+      if (!postInv.ok) {
+        return { ok: false, code: "ENGINE_FAULT", message: STATIC_ERROR_MESSAGES.ENGINE_FAULT };
+      }
       const committedHash = this.#computeCurrentStateHash(committed, null);
       const stagedHashes: Record<number, string> = {
         ...this.#stateHashesByRevision,
@@ -870,6 +976,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#promptTokens = nextPromptTokens;
       this.#stateHashesByRevision = stagedHashes;
       this.#commitProjectedHistory(stagedHistory);
+      if (committed.revision === 0) {
+        this.#initialGenesisState = deepCloneJson(committed);
+        this.#initialGenesisHash = committedHash;
+      }
 
       this.#dispatchNotifications(notifications);
       return { ok: true };
@@ -1054,7 +1164,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#onFaultTestHook?.("after_scheduler", workingState);
 
       // 6. Authoritative revision increment (+1) & command log append
-      const nextRevision = beforeState.revision + 1;
+      const nextRevision = checkedIncrementSafeInt(beforeState.revision, "revision");
       const recorded: RecordedAction = {
         revision: nextRevision,
         turn: beforeState.turn,
@@ -1144,15 +1254,28 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         );
         const candidateSig = computeCanonicalViewSignature(candidateObs);
         if (candidateSig !== beforeSigs[r]) {
-          nextViewRevs[r] += 1;
+          nextViewRevs[r] = checkedIncrementSafeInt(nextViewRevs[r], `viewRevisions.${r}`);
           changedRoles.push(r);
         }
       }
 
-      const committedState: GameState = {
-        ...workingState,
-        viewRevisions: nextViewRevs,
-      };
+      const committedState: GameState = this.#attachEventVisibility(
+        {
+          ...workingState,
+          viewRevisions: nextViewRevs,
+        },
+        stagedHistory,
+      );
+
+      // Re-validate committed state AFTER viewRevision increments and visibility attachment (TA-P2-11).
+      const postInv = checkStateInvariants(committedState, {
+        ...(this.#expectedDeckMultiset !== undefined
+          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
+          : {}),
+      });
+      if (!postInv.ok) {
+        return makeSeatError("ENGINE_FAULT");
+      }
 
       this.#onFaultTestHook?.("before_commit", committedState);
 
@@ -1262,20 +1385,30 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
 
       const stagedHistory = this.#cloneProjectedHistory();
       this.#stageRemainingEvents(stagedHistory, undoneState);
+      const committedUndoneState = this.#attachEventVisibility(undoneState, stagedHistory);
 
-      const nextPromptTokens = this.#syncPromptTokens(this.#promptTokens, undoneState, null);
-      const committedHash = this.#computeCurrentStateHash(undoneState, null);
+      const postInv = checkStateInvariants(committedUndoneState, {
+        ...(this.#expectedDeckMultiset !== undefined
+          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
+          : {}),
+      });
+      if (!postInv.ok) {
+        return makeSeatError("ENGINE_FAULT");
+      }
+
+      const nextPromptTokens = this.#syncPromptTokens(this.#promptTokens, committedUndoneState, null);
+      const committedHash = this.#computeCurrentStateHash(committedUndoneState, null);
       const stagedHashes: Record<number, string> = {
         ...this.#stateHashesByRevision,
-        [undoneState.revision]: committedHash,
+        [committedUndoneState.revision]: committedHash,
       };
-      const nextViewRevs = undoneState.viewRevisions ?? {
-        insurgent: undoneState.revision,
-        hegemony: undoneState.revision,
+      const nextViewRevs = committedUndoneState.viewRevisions ?? {
+        insurgent: committedUndoneState.revision,
+        hegemony: committedUndoneState.revision,
       };
       const stagedObservedByRole: Record<Role, ObservedState> = {
-        insurgent: this.#projectFor(undoneState, "insurgent", null, nextUndoState, nextPromptTokens),
-        hegemony: this.#projectFor(undoneState, "hegemony", null, nextUndoState, nextPromptTokens),
+        insurgent: this.#projectFor(committedUndoneState, "insurgent", null, nextUndoState, nextPromptTokens),
+        hegemony: this.#projectFor(committedUndoneState, "hegemony", null, nextUndoState, nextPromptTokens),
       };
       const { beatsByRole, notifications } = this.#stageNotifications(
         [role],
@@ -1293,7 +1426,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       };
 
       // Atomic commit (zero fallible work between mutations).
-      this.#state = undoneState;
+      this.#state = committedUndoneState;
       this.#barrierCommitments = null;
       this.#undoState = nextUndoState;
       this.#promptTokens = nextPromptTokens;
@@ -1426,6 +1559,12 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ...baseExpectations,
       unitTemplatesById: baseExpectations.unitTemplatesById ?? this.#unitTemplatesById,
       undoAllowlist: baseExpectations.undoAllowlist ?? this.#undoAllowlist,
+      ...(this.#kernel !== undefined
+        ? {
+            verifyUndoCheckpointTransition: (ctx: UndoCheckpointVerificationContext) =>
+              this.#verifyUndoCheckpointInSandbox(ctx),
+          }
+        : {}),
     };
 
     const snapshot = deserializeSaveBlob(blob, expectations);
@@ -1467,11 +1606,88 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       }
     }
 
+    // When the save originates from this host's genesis state, verify full deterministic replay
+    // parity (hashes, occurrence-time visibility, projectedHistory, lastKnown, and undo status).
+    if (
+      this.#kernel !== undefined &&
+      candidateState.revision > 0 &&
+      candidateHashes[0] === this.#initialGenesisHash
+    ) {
+      const genesisSandbox = new LocalGameHost(deepCloneJson(this.#initialGenesisState), {
+        kernel: this.#kernel,
+        catalog: this.#catalog,
+        sessionMode: this.#sessionMode,
+        humanRole: this.#humanRole,
+        undoAllowlist: this.#undoAllowlist,
+        ...(this.#expectedDeckMultiset !== undefined
+          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
+          : {}),
+        ...(this.#replayHeaderOverrides !== undefined
+          ? { replayHeader: this.#replayHeaderOverrides }
+          : {}),
+      });
+      const verified = verifyReplay(
+        {
+          header: snapshot.header,
+          actions: candidateState.actionLog,
+          stateHashesByRevision: candidateHashes,
+        },
+        genesisSandbox,
+      );
+      if (!verified.ok) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          `Save import deterministic replay verification failed: ${verified.code}: ${verified.message}`,
+        );
+      }
+      if (genesisSandbox.getStateHash() !== snapshot.stateHash) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          "Replayed genesis state hash does not match imported snapshot.",
+        );
+      }
+      const replaySnap = genesisSandbox.getStateSnapshot();
+      if (
+        canonicalStringify(replaySnap.eventVisibilityBySeq ?? null) !==
+        canonicalStringify(candidateState.eventVisibilityBySeq ?? null)
+      ) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          "Imported eventVisibilityBySeq diverges from deterministic replay.",
+        );
+      }
+      if (
+        canonicalStringify(replaySnap.lastKnownByRole ?? null) !==
+        canonicalStringify(candidateState.lastKnownByRole ?? null)
+      ) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          "Imported lastKnownByRole diverges from deterministic replay.",
+        );
+      }
+      if (snapshot.projectedHistory !== undefined) {
+        for (const r of CANONICAL_ROLE_ORDER) {
+          if (
+            canonicalStringify(genesisSandbox.getEventsForRole(r, 0)) !==
+            canonicalStringify(snapshot.projectedHistory.eventsByRole[r])
+          ) {
+            throw new ReplayValidationError(
+              "INVALID_CONTINUATION",
+              `Imported projectedHistory events for role "${r}" diverge from deterministic replay.`,
+            );
+          }
+        }
+      }
+    }
+
     const stagedHistory = this.#stageImportedProjectedHistory(
       candidateState,
       snapshot.projectedHistory,
     );
-    const nextSessionGeneration = this.#sessionGeneration + 1;
+    const nextSessionGeneration = checkedIncrementSafeInt(
+      this.#sessionGeneration,
+      "sessionGeneration",
+    );
 
     // Stage BOTH role projections, canonical signatures, and notification payloads BEFORE mutating ANY live field (C-P1-4).
     const stagedObservedByRole: Record<Role, ObservedState> = {
@@ -1611,6 +1827,18 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     }
 
     if (record.action.type === "system.undo") {
+      if (
+        this.#undoState.checkpoint === null ||
+        this.#undoState.checkpoint.role !== record.role ||
+        record.action.data?.["restoredCheckpointRevision"] !==
+          this.#undoState.checkpoint.checkpointAuthoritativeRevision
+      ) {
+        return {
+          ok: false,
+          error:
+            "INVALID_ACTION: Recorded undo restoredCheckpointRevision does not match live checkpoint.",
+        };
+      }
       const viewRev = this.getViewRevision(record.role);
       const res = this.undoForRole(
         record.role,
@@ -1659,6 +1887,73 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       action: record.action,
     });
     return res.ok ? { ok: true } : { ok: false, error: `${res.code}: ${res.message}` };
+  }
+
+  #verifyUndoCheckpointInSandbox(
+    ctx: UndoCheckpointVerificationContext,
+  ): { readonly ok: true } | { readonly ok: false; readonly message: string } {
+    if (this.#kernel === undefined) {
+      return { ok: false, message: "No rules kernel available to verify undo checkpoint." };
+    }
+    if (this.#sessionMode !== "solo" || ctx.checkpointRole !== this.#humanRole) {
+      return { ok: false, message: "Undo checkpoint is not valid for this session mode or role." };
+    }
+    try {
+      const sandbox = new LocalGameHost(deepCloneJson(ctx.checkpointState), {
+        kernel: this.#kernel,
+        catalog: this.#catalog,
+        sessionMode: this.#sessionMode,
+        humanRole: this.#humanRole,
+        undoAllowlist: this.#undoAllowlist,
+        ...(this.#expectedDeckMultiset !== undefined
+          ? { expectedDeckMultiset: this.#expectedDeckMultiset }
+          : {}),
+        ...(this.#replayHeaderOverrides !== undefined
+          ? { replayHeader: this.#replayHeaderOverrides }
+          : {}),
+      });
+      const opponentRole: Role = ctx.checkpointRole === "insurgent" ? "hegemony" : "insurgent";
+      const beforeOppSig = computeCanonicalViewSignature(sandbox.getObservedState(opponentRole));
+      const stepRes = sandbox.replayRecordedAction(ctx.interveningAction);
+      if (!stepRes.ok) {
+        return {
+          ok: false,
+          message: `Intervening command failed sandbox replay: ${stepRes.error ?? "unknown error"}.`,
+        };
+      }
+      if (sandbox.getStateHash() !== ctx.importedStateHash) {
+        return {
+          ok: false,
+          message: "Sandbox replay state hash does not match imported snapshot.",
+        };
+      }
+      const afterOppSig = computeCanonicalViewSignature(sandbox.getObservedState(opponentRole));
+      if (afterOppSig !== beforeOppSig) {
+        return {
+          ok: false,
+          message: "Undo checkpoint is invalid because opponent projection changed in sandbox replay.",
+        };
+      }
+      const undoStatus = sandbox.getUndoStatusForRole(ctx.checkpointRole);
+      if (
+        !undoStatus.available ||
+        undoStatus.checkpointRevision !== ctx.checkpointViewRevision
+      ) {
+        return {
+          ok: false,
+          message: `Undo checkpoint is not reversible per sandbox transaction flags (reason: ${String(undoStatus.blockedReason)}).`,
+        };
+      }
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        message:
+          err instanceof Error
+            ? `Undo checkpoint sandbox verification threw: ${err.message}`
+            : "Undo checkpoint sandbox verification failed.",
+      };
+    }
   }
 
   /**

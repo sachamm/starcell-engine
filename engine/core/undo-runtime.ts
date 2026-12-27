@@ -1,3 +1,4 @@
+import { checkedIncrementSafeInt } from "./allocators.js";
 import type { RecordedAction } from "./actions.js";
 import { canonicalStringify, deepCloneJson } from "./canonical.js";
 import type { DecisionKind, DecisionWindow } from "./decisions.js";
@@ -248,7 +249,7 @@ function reissueDecisionWindowPrompts(
   let seq = startPromptSeq;
   if (window.mode === "single") {
     const allocatedSeq = seq;
-    seq += 1;
+    seq = checkedIncrementSafeInt(seq, "nextPromptSeq");
     const freshPromptId = `prompt_undo_${allocatedSeq}`;
     return {
       window: {
@@ -264,7 +265,7 @@ function reissueDecisionWindowPrompts(
   }
   const freshPrompts = window.prompts.map((prompt) => {
     const allocatedSeq = seq;
-    seq += 1;
+    seq = checkedIncrementSafeInt(seq, "nextPromptSeq");
     return {
       ...prompt,
       promptId: `prompt_undo_${allocatedSeq}`,
@@ -298,19 +299,23 @@ export function applyUndoCheckpoint(
   const role = checkpoint.role;
   const opponentRole: Role = role === "insurgent" ? "hegemony" : "insurgent";
 
-  const nextRevision = currentState.revision + 1;
+  const nextRevision = checkedIncrementSafeInt(currentState.revision, "revision");
   const currentViewRevs = currentState.viewRevisions ?? { insurgent: 0, hegemony: 0 };
   const nextViewRevisions: Readonly<Record<Role, number>> = {
     insurgent:
-      role === "insurgent" ? currentViewRevs.insurgent + 1 : currentViewRevs.insurgent,
+      role === "insurgent"
+        ? checkedIncrementSafeInt(currentViewRevs.insurgent, "viewRevisions.insurgent")
+        : currentViewRevs.insurgent,
     hegemony:
-      role === "hegemony" ? currentViewRevs.hegemony + 1 : currentViewRevs.hegemony,
+      role === "hegemony"
+        ? checkedIncrementSafeInt(currentViewRevs.hegemony, "viewRevisions.hegemony")
+        : currentViewRevs.hegemony,
   };
 
   // Preserve monotonic sequence allocators.
   const currentAllocators: SequenceAllocators = currentState.board?.allocators ?? {
-    nextPromptSeq: currentState.revision + 1,
-    nextEventSeq: (currentState.events?.length ?? 0) + 1,
+    nextPromptSeq: checkedIncrementSafeInt(currentState.revision, "nextPromptSeq"),
+    nextEventSeq: checkedIncrementSafeInt(currentState.events?.length ?? 0, "nextEventSeq"),
     nextFrameSeq: 1,
     nextGrantSeq: 1,
     nextEntitySeq: 1,
@@ -327,12 +332,15 @@ export function applyUndoCheckpoint(
   // preventing duplicate event sequence numbers on subsequent events (R1-P2-7).
   const maxExistingEventSeq =
     currentState.events?.reduce((max, e) => Math.max(max, e.seq), 0) ?? 0;
-  const undoSeq = Math.max(mergedAllocators.nextEventSeq, maxExistingEventSeq + 1);
+  const undoSeq = Math.max(
+    mergedAllocators.nextEventSeq,
+    checkedIncrementSafeInt(maxExistingEventSeq, "maxExistingEventSeq"),
+  );
 
   const finalAllocators: SequenceAllocators = {
     ...mergedAllocators,
     nextPromptSeq: reissued.nextPromptSeq,
-    nextEventSeq: undoSeq + 1,
+    nextEventSeq: checkedIncrementSafeInt(undoSeq, "nextEventSeq"),
   };
 
   // Expose ONLY viewer-local checkpoint view revision in the projected event payload (R1-P2-6).
@@ -387,6 +395,9 @@ export function applyUndoCheckpoint(
     pendingDecisions: syncPendingDecisions(reissued.window),
     events: nextEvents,
     actionLog: nextActionLog,
+    ...(currentState.eventVisibilityBySeq !== undefined
+      ? { eventVisibilityBySeq: deepCloneJson(currentState.eventVisibilityBySeq) }
+      : {}),
     ...(nextBoard !== undefined ? { board: nextBoard } : {}),
   };
 

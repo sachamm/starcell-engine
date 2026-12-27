@@ -100,6 +100,19 @@ export function extractModuleSpecifiersDetailed(
           specifiers.push(arg.text);
         }
         unsupportedModuleLoads.push(node.getText(sf));
+      } else if (
+        ts.isElementAccessExpression(node.expression) &&
+        (ts.isStringLiteral(node.expression.argumentExpression) ||
+          ts.isNoSubstitutionTemplateLiteral(node.expression.argumentExpression)) &&
+        (node.expression.argumentExpression.text === "require" ||
+          node.expression.argumentExpression.text === "getBuiltinModule" ||
+          node.expression.argumentExpression.text === "createRequire")
+      ) {
+        const arg = node.arguments[0];
+        if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
+          specifiers.push(arg.text);
+        }
+        unsupportedModuleLoads.push(node.getText(sf));
       }
     } else if (ts.isImportTypeNode(node)) {
       if (ts.isLiteralTypeNode(node.argument)) {

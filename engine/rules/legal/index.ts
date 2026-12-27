@@ -1652,9 +1652,24 @@ export function createIntentKernel(): IntentKernel {
 
           const validateReorg = (draft: Readonly<Record<string, unknown>>): string | null => {
             if (draft["pass"] === true) return null;
+            const promptedEnvId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+            const eligibleReorgEnvIds = Array.isArray(ctx["eligibleEnvironIds"])
+              ? (ctx["eligibleEnvironIds"] as readonly unknown[]).filter(
+                  (eid): eid is string => typeof eid === "string",
+                )
+              : null;
             const envId = typeof draft["environId"] === "string" ? draft["environId"] : null;
-            if (envId !== null && findObservedEnviron(view, envId) === null) {
+            if (envId === null || envId.length === 0) {
+              return "Reorganize requires the prompted environId or pass: true.";
+            }
+            if (findObservedEnviron(view, envId) === null) {
               return `Unknown environ "${envId}".`;
+            }
+            if (promptedEnvId !== null && envId !== promptedEnvId) {
+              return `Reorganize must target the prompted environ "${promptedEnvId}".`;
+            }
+            if (eligibleReorgEnvIds !== null && !eligibleReorgEnvIds.includes(envId)) {
+              return `Environ "${envId}" is no longer eligible for reorganization.`;
             }
             const mis = Array.isArray(draft["missionStackOperativeIds"])
               ? (draft["missionStackOperativeIds"] as readonly string[])
@@ -1673,7 +1688,7 @@ export function createIntentKernel(): IntentKernel {
               if (found === null || found.op.role !== prompt.role) {
                 return `Operative "${id}" is not a friendly operative.`;
               }
-              if (envId !== null && found.environ.id !== envId) {
+              if (found.environ.id !== envId) {
                 return `Operative "${id}" is not in environ "${envId}".`;
               }
             }
@@ -2583,6 +2598,31 @@ export function createIntentKernel(): IntentKernel {
             : scopedEnvId !== null
               ? [scopedEnvId]
               : null;
+          const hostReservePoolNonEmpty =
+            typeof ctx["reservePoolNonEmpty"] === "boolean" ? ctx["reservePoolNonEmpty"] : undefined;
+          const hostPossessionDeckNonEmpty =
+            typeof ctx["possessionDeckNonEmpty"] === "boolean" ? ctx["possessionDeckNonEmpty"] : undefined;
+          const hostActiveOpsLteStarting =
+            typeof ctx["activeOperativesLteStartingCount"] === "boolean"
+              ? ctx["activeOperativesLteStartingCount"]
+              : undefined;
+          const hostExcludedMissionCodes = Array.isArray(ctx["excludedMissionCodes"])
+            ? (ctx["excludedMissionCodes"] as readonly MissionCode[])
+            : undefined;
+          const hostPrereqFlags = {
+            ...(hostReservePoolNonEmpty !== undefined
+              ? { reservePoolNonEmpty: hostReservePoolNonEmpty }
+              : {}),
+            ...(hostPossessionDeckNonEmpty !== undefined
+              ? { possessionDeckNonEmpty: hostPossessionDeckNonEmpty }
+              : {}),
+            ...(hostActiveOpsLteStarting !== undefined
+              ? { activeOperativesLteStartingCount: hostActiveOpsLteStarting }
+              : {}),
+            ...(hostExcludedMissionCodes !== undefined
+              ? { excludedMissionCodes: hostExcludedMissionCodes }
+              : {}),
+          };
 
           const eligibleEnvEntries: {
             readonly planetId: string;
@@ -2701,6 +2741,7 @@ export function createIntentKernel(): IntentKernel {
               isCamp,
               targetOperativeId: typeof targetOpId === "string" ? targetOpId : null,
               coAssignedCodesInEnviron,
+              ...hostPrereqFlags,
             });
             if (!prereq.eligible) {
               return prereq.reasons[0] ?? `Mission "${code}" prerequisites are not met.`;
@@ -2924,6 +2965,7 @@ export function createIntentKernel(): IntentKernel {
                         memberIds: remainingOpIds,
                         isCamp: false,
                         coAssignedCodesInEnviron: coAssignedCodesHere,
+                        ...hostPrereqFlags,
                       });
 
                   options.push({
@@ -2959,6 +3001,7 @@ export function createIntentKernel(): IntentKernel {
                           memberIds: [],
                           isCamp: true,
                           coAssignedCodesInEnviron: coAssignedCodesHere,
+                          ...hostPrereqFlags,
                         });
                     const campAssignment: MissionAssignmentDraft = {
                       environId: curEnvId,
@@ -3022,6 +3065,7 @@ export function createIntentKernel(): IntentKernel {
                     memberIds: cand.ids,
                     isCamp: false,
                     coAssignedCodesInEnviron: coAssignedCodesHere,
+                    ...hostPrereqFlags,
                   });
                   if (chosenCode === "A") {
                     return {

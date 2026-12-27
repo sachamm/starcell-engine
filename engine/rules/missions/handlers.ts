@@ -1,4 +1,4 @@
-import type { ActionCardDef, ActionEventDef } from "../../core/campaign.js";
+import type { ActionCardDef, ActionEventDef, Effect } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
 import type { DecisionPrompt } from "../../core/decisions.js";
 import type {
@@ -11,7 +11,7 @@ import type {
   ResolutionFrame,
   SearchFrame,
 } from "../../core/frames.js";
-import type { CreatureId, EntityId, EnvironId, LoyaltyLevel, MissionCode, OperativeId, PossessionId, Role, UnitId } from "../../core/ids.js";
+import type { ActualController, CreatureId, EntityId, EnvironId, LoyaltyLevel, MissionCode, OperativeId, PossessionId, Role, UnitId } from "../../core/ids.js";
 import { nextInt } from "../../core/rng.js";
 import type { GameState, MissionGroupState } from "../../core/state.js";
 import type { FrameHandler, RuleContext } from "../contracts.js";
@@ -58,6 +58,8 @@ type ExtendedMissionCardFrame = MissionCardFrame & {
   readonly pendingOptionStage?: "event" | "letter";
   readonly pendingOptionGroupId?: EntityId;
   readonly pendingOptionLetters?: number;
+  readonly pendingRemainingEffects?: readonly Effect[] | undefined;
+  readonly pendingBoundBaseController?: ActualController | undefined;
 };
 
 type ExtendedMissionGroupResolutionFrame = MissionGroupResolutionFrame & {
@@ -65,6 +67,8 @@ type ExtendedMissionGroupResolutionFrame = MissionGroupResolutionFrame & {
   readonly pendingChoiceKind?: "option" | "target" | "reward";
   readonly pendingRewardPossessionId?: PossessionId;
   readonly pendingTargetRevealScopeId?: EntityId | undefined;
+  readonly pendingRemainingEffects?: readonly Effect[] | undefined;
+  readonly pendingBoundBaseController?: ActualController | undefined;
 };
 
 type ExtendedBonusDrawBatchFrame = BonusDrawBatchFrame & {
@@ -73,6 +77,8 @@ type ExtendedBonusDrawBatchFrame = BonusDrawBatchFrame & {
   readonly pendingRewardPossessionId?: PossessionId;
   readonly pendingLetters?: number;
   readonly pendingTargetRevealScopeId?: EntityId | undefined;
+  readonly pendingRemainingEffects?: readonly Effect[] | undefined;
+  readonly pendingBoundBaseController?: ActualController | undefined;
 };
 
 type ExtendedMissionCleanupFrame = MissionCleanupFrame & {
@@ -82,6 +88,8 @@ type ExtendedMissionCleanupFrame = MissionCleanupFrame & {
   readonly pendingChoiceKind?: "hegemony_I" | "option" | "target" | "reward";
   readonly pendingRewardPossessionId?: PossessionId;
   readonly pendingTargetRevealScopeId?: EntityId | undefined;
+  readonly pendingRemainingEffects?: readonly Effect[] | undefined;
+  readonly pendingBoundBaseController?: ActualController | undefined;
 };
 
 function expireTemporaryTargetReveal(
@@ -723,7 +731,10 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       if (group !== undefined) {
         const missionDef = findMissionDef(services.context.campaign, group.missionCode, group.role);
         if (missionDef !== undefined) {
-          const outcomeEffects = missionDef.outcomesByLetterCount[String(letters)] ?? [];
+          const outcomeEffects =
+            extFrame.pendingRemainingEffects ??
+            missionDef.outcomesByLetterCount[String(letters)] ??
+            [];
           const exec = executeEffects(outcomeEffects, nextState, {
             ruleContext: services.context,
             actorRole: group.role,
@@ -734,6 +745,9 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
             missionCode: group.missionCode,
             ...(group.targetOperativeId !== null ? { designatedTargetId: group.targetOperativeId } : {}),
             ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+            ...(extFrame.pendingBoundBaseController !== undefined
+              ? { boundBaseController: extFrame.pendingBoundBaseController }
+              : {}),
             deferPlayerChoices: true,
             ...(chosenOptionId !== undefined ? { choices: { chosenOptionId } } : {}),
           });
@@ -762,6 +776,8 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
                   pendingTargetStage: "letter",
                   pendingTargetGroupId: group.id,
                   pendingTargetLetters: letters,
+                  pendingRemainingEffects: exec.remainingEffects,
+                  pendingBoundBaseController: exec.boundBaseController,
                   ...(targetPrompt.revealScopeId !== undefined
                     ? { pendingTargetRevealScopeId: targetPrompt.revealScopeId }
                     : {}),
@@ -777,7 +793,12 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
               state: nextState,
               step: {
                 kind: "push",
-                parent: { ...extFrame, letterCursor: frame.letterCursor + 1 },
+                parent: {
+                  ...extFrame,
+                  pendingRemainingEffects: undefined,
+                  pendingBoundBaseController: undefined,
+                  letterCursor: frame.letterCursor + 1,
+                },
                 child: spawnFrame,
               },
             };
@@ -786,7 +807,15 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       }
       return {
         state: nextState,
-        step: { kind: "continue", frame: { ...extFrame, letterCursor: frame.letterCursor + 1 } },
+        step: {
+          kind: "continue",
+          frame: {
+            ...extFrame,
+            pendingRemainingEffects: undefined,
+            pendingBoundBaseController: undefined,
+            letterCursor: frame.letterCursor + 1,
+          },
+        },
       };
     }
 
@@ -798,11 +827,14 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       environId: frame.environId,
       planetId: env.planetId,
       ...(targetGroup !== undefined ? { groupId: targetGroup.id, missionCode: targetGroup.missionCode } : {}),
+      ...(extFrame.pendingBoundBaseController !== undefined
+        ? { boundBaseController: extFrame.pendingBoundBaseController }
+        : {}),
       eventTags: eventDef.tags,
       deferPlayerChoices: true,
       ...(chosenOptionId !== undefined ? { choices: { chosenOptionId } } : {}),
     };
-    const res = executeEffects(eventDef.effects, state, evalCtx);
+    const res = executeEffects(extFrame.pendingRemainingEffects ?? eventDef.effects, state, evalCtx);
     const chooseTarget = res.sideEffects.find((se) => se.kind === "choose_target_prompt");
     if (chooseTarget !== undefined && chooseTarget.kind === "choose_target_prompt") {
       const promptAlloc = allocateId(res.state, "prompt", "prm_evt_target");
@@ -824,6 +856,8 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           frame: {
             ...extFrame,
             pendingTargetStage: "event",
+            pendingRemainingEffects: res.remainingEffects,
+            pendingBoundBaseController: res.boundBaseController,
             ...(chooseTarget.revealScopeId !== undefined
               ? { pendingTargetRevealScopeId: chooseTarget.revealScopeId }
               : {}),
@@ -835,7 +869,16 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
     }
     return {
       state: res.state,
-      step: { kind: "continue", frame: { ...extFrame, eventCursor: 1, eventFired: true } },
+      step: {
+        kind: "continue",
+        frame: {
+          ...extFrame,
+          pendingRemainingEffects: undefined,
+          pendingBoundBaseController: undefined,
+          eventCursor: 1,
+          eventFired: true,
+        },
+      },
     };
   }
 
@@ -896,12 +939,15 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         extFrame.pendingEventTargetGroupId !== undefined && extFrame.pendingEventTargetGroupId !== null
           ? board.missionGroups[extFrame.pendingEventTargetGroupId]
           : undefined;
-      const res = executeEffects(eventDef.effects, state, {
+      const res = executeEffects(extFrame.pendingRemainingEffects ?? eventDef.effects, state, {
         ruleContext: services.context,
         actorRole: phasingRole,
         environId: frame.environId,
         planetId: env.planetId,
         ...(targetGroup !== undefined ? { groupId: targetGroup.id, missionCode: targetGroup.missionCode } : {}),
+        ...(extFrame.pendingBoundBaseController !== undefined
+          ? { boundBaseController: extFrame.pendingBoundBaseController }
+          : {}),
         eventTags: eventDef.tags,
         choices,
       });
@@ -918,6 +964,8 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
             ...extFrame,
             chosenOptionId: undefined,
             pendingTargetRevealScopeId: undefined,
+            pendingRemainingEffects: undefined,
+            pendingBoundBaseController: undefined,
             eventCursor: 1,
             eventFired: true,
           },
@@ -932,7 +980,10 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
     if (group !== undefined) {
       const missionDef = findMissionDef(services.context.campaign, group.missionCode, group.role);
       if (missionDef !== undefined) {
-        const outcomeEffects = missionDef.outcomesByLetterCount[String(letters)] ?? [];
+        const outcomeEffects =
+          extFrame.pendingRemainingEffects ??
+          missionDef.outcomesByLetterCount[String(letters)] ??
+          [];
         const exec = executeEffects(outcomeEffects, nextState, {
           ruleContext: services.context,
           actorRole: group.role,
@@ -943,6 +994,9 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           missionCode: group.missionCode,
           ...(group.targetOperativeId !== null ? { designatedTargetId: group.targetOperativeId } : {}),
           ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+          ...(extFrame.pendingBoundBaseController !== undefined
+            ? { boundBaseController: extFrame.pendingBoundBaseController }
+            : {}),
           choices,
         });
         nextState = exec.state;
@@ -961,6 +1015,8 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
           ...extFrame,
           chosenOptionId: undefined,
           pendingTargetRevealScopeId: undefined,
+          pendingRemainingEffects: undefined,
+          pendingBoundBaseController: undefined,
           letterCursor: frame.letterCursor + 1,
         },
       },
@@ -1114,7 +1170,12 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
             state: promptAlloc.state,
             step: {
               kind: "await",
-              frame: { ...extFrame, pendingEventTargetGroupId: targetGroup?.id ?? null },
+              frame: {
+                ...extFrame,
+                pendingEventTargetGroupId: targetGroup?.id ?? null,
+                pendingRemainingEffects: res.remainingEffects,
+                pendingBoundBaseController: res.boundBaseController,
+              },
               decision: { mode: "single", prompt },
             },
           };
@@ -1142,6 +1203,8 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
                 ...extFrame,
                 pendingEventTargetGroupId: targetGroup?.id ?? null,
                 pendingTargetStage: "event",
+                pendingRemainingEffects: res.remainingEffects,
+                pendingBoundBaseController: res.boundBaseController,
                 ...(chooseTarget.revealScopeId !== undefined
                   ? { pendingTargetRevealScopeId: chooseTarget.revealScopeId }
                   : {}),
@@ -1366,6 +1429,8 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
               pendingOptionStage: "letter",
               pendingOptionGroupId: group.id,
               pendingOptionLetters: nextLetters,
+              pendingRemainingEffects: exec.remainingEffects,
+              pendingBoundBaseController: exec.boundBaseController,
             },
             decision: { mode: "single", prompt },
           },
@@ -1425,6 +1490,8 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
               pendingTargetStage: "letter",
               pendingTargetGroupId: group.id,
               pendingTargetLetters: nextLetters,
+              pendingRemainingEffects: exec.remainingEffects,
+              pendingBoundBaseController: exec.boundBaseController,
               ...(targetPrompt.revealScopeId !== undefined
                 ? { pendingTargetRevealScopeId: targetPrompt.revealScopeId }
                 : {}),
@@ -1797,7 +1864,10 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
         : curState;
 
     if (curGroup !== undefined && missionDef !== undefined && env !== undefined) {
-      const effects = missionDef.outcomesByLetterCount[String(frame.accumulatedLetters)] ?? [];
+      const effects =
+        extFrame.pendingRemainingEffects ??
+        missionDef.outcomesByLetterCount[String(frame.accumulatedLetters)] ??
+        [];
       const exec = executeEffects(effects, nextState, {
         ruleContext: services.context,
         actorRole: curGroup.role,
@@ -1807,6 +1877,9 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
         groupId: curGroup.id,
         missionCode: curGroup.missionCode,
         ...(curGroup.memberIds[0] !== undefined ? { actorOperativeId: curGroup.memberIds[0] } : {}),
+        ...(extFrame.pendingBoundBaseController !== undefined
+          ? { boundBaseController: extFrame.pendingBoundBaseController }
+          : {}),
         deferPlayerChoices: true,
         ...(choices !== undefined ? { choices } : {}),
       });
@@ -1831,7 +1904,13 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
           state: promptAlloc.state,
           step: {
             kind: "await",
-            frame: { ...extFrame, bankedState: "banked", pendingChoiceKind: "option" } as ExtendedMissionGroupResolutionFrame,
+            frame: {
+              ...extFrame,
+              bankedState: "banked",
+              pendingChoiceKind: "option",
+              pendingRemainingEffects: exec.remainingEffects,
+              pendingBoundBaseController: exec.boundBaseController,
+            } as ExtendedMissionGroupResolutionFrame,
             decision: { mode: "single", prompt },
           },
         };
@@ -1887,6 +1966,8 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
               ...extFrame,
               bankedState: "banked",
               pendingChoiceKind: "target",
+              pendingRemainingEffects: exec.remainingEffects,
+              pendingBoundBaseController: exec.boundBaseController,
               ...(targetPrompt.revealScopeId !== undefined
                 ? { pendingTargetRevealScopeId: targetPrompt.revealScopeId }
                 : {}),
@@ -2157,7 +2238,10 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
       },
     };
     if (missionDef !== undefined) {
-      const outcomeEffects = missionDef.outcomesByLetterCount[String(totalLetters)] ?? [];
+      const outcomeEffects =
+        extFrame.pendingRemainingEffects ??
+        missionDef.outcomesByLetterCount[String(totalLetters)] ??
+        [];
       const exec = executeEffects(outcomeEffects, nextState, {
         ruleContext: services.context,
         actorRole: group.role,
@@ -2168,6 +2252,9 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
         missionCode: group.missionCode,
         ...(group.targetOperativeId !== null ? { designatedTargetId: group.targetOperativeId } : {}),
         ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+        ...(extFrame.pendingBoundBaseController !== undefined
+          ? { boundBaseController: extFrame.pendingBoundBaseController }
+          : {}),
         deferPlayerChoices: true,
         ...(choices !== undefined ? { choices } : {}),
       });
@@ -2192,7 +2279,14 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
           state: promptAlloc.state,
           step: {
             kind: "await",
-            frame: { ...extFrame, resolvedLetters: totalLetters, pendingLetters: totalLetters, pendingChoiceKind: "option" } as ExtendedBonusDrawBatchFrame,
+            frame: {
+              ...extFrame,
+              resolvedLetters: totalLetters,
+              pendingLetters: totalLetters,
+              pendingChoiceKind: "option",
+              pendingRemainingEffects: exec.remainingEffects,
+              pendingBoundBaseController: exec.boundBaseController,
+            } as ExtendedBonusDrawBatchFrame,
             decision: { mode: "single", prompt },
           },
         };
@@ -2250,6 +2344,8 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
               resolvedLetters: totalLetters,
               pendingLetters: totalLetters,
               pendingChoiceKind: "target",
+              pendingRemainingEffects: exec.remainingEffects,
+              pendingBoundBaseController: exec.boundBaseController,
               ...(targetPrompt.revealScopeId !== undefined
                 ? { pendingTargetRevealScopeId: targetPrompt.revealScopeId }
                 : {}),
@@ -2605,7 +2701,12 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
             state: promptAlloc.state,
             step: {
               kind: "await",
-              frame: { ...extFrame, pendingChoiceKind: "option" },
+              frame: {
+                ...extFrame,
+                pendingChoiceKind: "option",
+                pendingRemainingEffects: exec.remainingEffects,
+                pendingBoundBaseController: exec.boundBaseController,
+              },
               decision: {
                 mode: "single",
                 prompt: {
@@ -2624,14 +2725,23 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         state: nextState,
         step: {
           kind: "continue",
-          frame: { ...extFrame, processedCleanupGroupIds: [...processed], pendingCleanupGroupId: undefined },
+          frame: {
+            ...extFrame,
+            processedCleanupGroupIds: [...processed],
+            pendingCleanupGroupId: undefined,
+            pendingRemainingEffects: undefined,
+            pendingBoundBaseController: undefined,
+          },
         },
       };
     }
 
     if (input.action.kind === "event.chooseOption" && group !== undefined && missionDef !== undefined && env !== undefined) {
       const chosenOptionId = input.action.payload["optionId"] as string | undefined;
-      const effects = missionDef.outcomesByLetterCount[String(letters)] ?? [];
+      const effects =
+        extFrame.pendingRemainingEffects ??
+        missionDef.outcomesByLetterCount[String(letters)] ??
+        [];
       const exec = executeEffects(effects, state, {
         ruleContext: services.context,
         actorRole: group.role,
@@ -2641,6 +2751,9 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         groupId: group.id,
         missionCode: group.missionCode,
         ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+        ...(extFrame.pendingBoundBaseController !== undefined
+          ? { boundBaseController: extFrame.pendingBoundBaseController }
+          : {}),
         deferPlayerChoices: true,
         ...(chosenOptionId !== undefined ? { choices: { chosenOptionId } } : {}),
       });
@@ -2671,6 +2784,8 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
               pendingCleanupGroupId: group.id,
               pendingCleanupLetters: letters,
               pendingChoiceKind: "target",
+              pendingRemainingEffects: exec.remainingEffects,
+              pendingBoundBaseController: exec.boundBaseController,
               ...(targetPrompt.revealScopeId !== undefined
                 ? { pendingTargetRevealScopeId: targetPrompt.revealScopeId }
                 : {}),
@@ -2691,6 +2806,8 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
               ...extFrame,
               processedCleanupGroupIds: [...processed],
               pendingCleanupGroupId: undefined,
+              pendingRemainingEffects: undefined,
+              pendingBoundBaseController: undefined,
               chosenOptionId: undefined,
             },
             child: spawnFrame,
@@ -2712,6 +2829,8 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
             processedCleanupGroupIds: [...processed],
             pendingCleanupGroupId: undefined,
             pendingTargetRevealScopeId: undefined,
+            pendingRemainingEffects: undefined,
+            pendingBoundBaseController: undefined,
             chosenOptionId: undefined,
           },
         },
@@ -2726,7 +2845,10 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
       const operativeIds =
         (input.action.payload["operativeIds"] as readonly OperativeId[] | undefined) ??
         (targetId !== undefined ? [targetId as OperativeId] : undefined);
-      const effects = missionDef.outcomesByLetterCount[String(letters)] ?? [];
+      const effects =
+        extFrame.pendingRemainingEffects ??
+        missionDef.outcomesByLetterCount[String(letters)] ??
+        [];
       const exec = executeEffects(effects, state, {
         ruleContext: services.context,
         actorRole: group.role,
@@ -2736,6 +2858,9 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         groupId: group.id,
         missionCode: group.missionCode,
         ...(group.memberIds[0] !== undefined ? { actorOperativeId: group.memberIds[0] } : {}),
+        ...(extFrame.pendingBoundBaseController !== undefined
+          ? { boundBaseController: extFrame.pendingBoundBaseController }
+          : {}),
         choices: {
           ...(extFrame.chosenOptionId !== undefined ? { chosenOptionId: extFrame.chosenOptionId } : {}),
           ...(unitIds !== undefined ? { chosenUnitIds: unitIds } : {}),
@@ -2757,6 +2882,8 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
             processedCleanupGroupIds: [...processed],
             pendingCleanupGroupId: undefined,
             pendingTargetRevealScopeId: undefined,
+            pendingRemainingEffects: undefined,
+            pendingBoundBaseController: undefined,
             chosenOptionId: undefined,
           },
         },
@@ -2918,6 +3045,8 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
               pendingCleanupGroupId: group.id,
               pendingCleanupLetters: capped,
               pendingChoiceKind: "option",
+              pendingRemainingEffects: exec.remainingEffects,
+              pendingBoundBaseController: exec.boundBaseController,
             },
             decision: {
               mode: "single",
@@ -2976,6 +3105,8 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
               pendingCleanupGroupId: group.id,
               pendingCleanupLetters: capped,
               pendingChoiceKind: "target",
+              pendingRemainingEffects: exec.remainingEffects,
+              pendingBoundBaseController: exec.boundBaseController,
               ...(targetPrompt.revealScopeId !== undefined
                 ? { pendingTargetRevealScopeId: targetPrompt.revealScopeId }
                 : {}),

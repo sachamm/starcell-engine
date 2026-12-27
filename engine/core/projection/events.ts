@@ -6,7 +6,7 @@ import { ALL_FRAME_KINDS } from "../frames.js";
 import type { EntityId, Role, UnitTemplateId } from "../ids.js";
 import type { BoardPatch, PresentationBeat } from "../presentation.js";
 import type { SecretBaseState, StarSystemBoardState } from "../state.js";
-import { collectConcealedEnemyUnitIds } from "./military.js";
+import { collectConcealedEnemyUnitIds, isUnitVisibleToViewer } from "./military.js";
 
 export interface EventProjectionOptions {
   readonly concealedEnemyUnitIds?: ReadonlySet<EntityId>;
@@ -201,17 +201,70 @@ function buildConcealedUnitSets(
   return { concealedUnitIds, concealedTemplateIds };
 }
 
-function isIdentCharCode(code: number): boolean {
+function isAlphaNumCharCode(code: number): boolean {
   return (
     (code >= 48 && code <= 57) || // 0-9
     (code >= 65 && code <= 90) || // A-Z
-    (code >= 97 && code <= 122) || // a-z
-    code === 95 || // _
-    code === 45 // -
+    (code >= 97 && code <= 122) // a-z
   );
 }
 
-function hasTokenBoundaryMatch(text: string, token: string): boolean {
+function buildPreservedVisibleTokens(
+  concealedUnitIds: ReadonlySet<EntityId>,
+  concealedTemplateIds: ReadonlySet<string>,
+  board?: StarSystemBoardState,
+  unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>,
+): readonly string[] {
+  const tokens = new Set<string>();
+  if (board !== undefined) {
+    for (const id of Object.keys(board.units)) {
+      if (id.length > 0 && !concealedUnitIds.has(id)) {
+        tokens.add(id);
+      }
+    }
+    for (const id of Object.keys(board.operatives)) {
+      if (id.length > 0 && !concealedUnitIds.has(id)) tokens.add(id);
+    }
+    for (const id of Object.keys(board.environs)) {
+      if (id.length > 0 && !concealedUnitIds.has(id)) tokens.add(id);
+    }
+    for (const id of Object.keys(board.planets)) {
+      if (id.length > 0 && !concealedUnitIds.has(id)) tokens.add(id);
+    }
+    for (const id of Object.keys(board.possessions)) {
+      if (id.length > 0 && !concealedUnitIds.has(id)) tokens.add(id);
+    }
+    for (const id of Object.keys(board.transports)) {
+      if (id.length > 0 && !concealedUnitIds.has(id)) tokens.add(id);
+    }
+    for (const id of Object.keys(board.missionGroups)) {
+      if (id.length > 0 && !concealedUnitIds.has(id)) tokens.add(id);
+    }
+  }
+  if (unitTemplatesById !== undefined) {
+    for (const tplId of unitTemplatesById.keys()) {
+      if (tplId.length > 0 && !concealedTemplateIds.has(tplId)) {
+        tokens.add(tplId);
+      }
+    }
+  }
+  return [...tokens].sort((a, b) => b.length - a.length);
+}
+
+function matchesAtAlphaNumBoundary(text: string, token: string, pos: number): boolean {
+  if (token.length === 0 || pos + token.length > text.length) {
+    return false;
+  }
+  if (!text.startsWith(token, pos)) {
+    return false;
+  }
+  const end = pos + token.length;
+  const leftOk = pos === 0 || !isAlphaNumCharCode(text.charCodeAt(pos - 1));
+  const rightOk = end === text.length || !isAlphaNumCharCode(text.charCodeAt(end));
+  return leftOk && rightOk;
+}
+
+export function hasTokenBoundaryMatch(text: string, token: string): boolean {
   if (token.length === 0 || text.length < token.length) {
     return false;
   }
@@ -221,10 +274,7 @@ function hasTokenBoundaryMatch(text: string, token: string): boolean {
     if (idx === -1) {
       return false;
     }
-    const end = idx + token.length;
-    const leftOk = idx === 0 || !isIdentCharCode(text.charCodeAt(idx - 1));
-    const rightOk = end === text.length || !isIdentCharCode(text.charCodeAt(end));
-    if (leftOk && rightOk) {
+    if (matchesAtAlphaNumBoundary(text, token, idx)) {
       return true;
     }
     from = idx + 1;
@@ -232,47 +282,34 @@ function hasTokenBoundaryMatch(text: string, token: string): boolean {
   return false;
 }
 
-function replaceTokenBoundaryMatches(
+function containsAnyToken(
   text: string,
-  token: string,
-  replacement: string,
-): string {
-  if (token.length === 0 || text.length < token.length) {
-    return text;
-  }
-  let out = "";
-  let cursor = 0;
-  let searchFrom = 0;
-  while (searchFrom <= text.length - token.length) {
-    const idx = text.indexOf(token, searchFrom);
-    if (idx === -1) {
-      break;
-    }
-    const end = idx + token.length;
-    const leftOk = idx === 0 || !isIdentCharCode(text.charCodeAt(idx - 1));
-    const rightOk = end === text.length || !isIdentCharCode(text.charCodeAt(end));
-    if (leftOk && rightOk) {
-      out += text.slice(cursor, idx) + replacement;
-      cursor = end;
-      searchFrom = end;
-    } else {
-      searchFrom = idx + 1;
-    }
-  }
-  if (cursor === 0) {
-    return text;
-  }
-  return out + text.slice(cursor);
-}
-
-function containsAnyToken(text: string, tokens: ReadonlySet<string>): boolean {
+  tokens: ReadonlySet<string>,
+  preservedVisibleTokens: readonly string[] = [],
+): boolean {
   if (tokens.size === 0 || text.length === 0) {
     return false;
   }
-  for (const token of tokens) {
-    if (hasTokenBoundaryMatch(text, token)) {
-      return true;
+  const sortedSecret = [...tokens].sort((a, b) => b.length - a.length);
+  let pos = 0;
+  while (pos < text.length) {
+    let matchedVisibleLen = 0;
+    for (const vis of preservedVisibleTokens) {
+      if (matchesAtAlphaNumBoundary(text, vis, pos)) {
+        matchedVisibleLen = vis.length;
+        break;
+      }
     }
+    if (matchedVisibleLen > 0) {
+      pos += matchedVisibleLen;
+      continue;
+    }
+    for (const secret of sortedSecret) {
+      if (matchesAtAlphaNumBoundary(text, secret, pos)) {
+        return true;
+      }
+    }
+    pos += 1;
   }
   return false;
 }
@@ -281,19 +318,56 @@ function redactStringSecrets(
   text: string,
   concealedUnitIds: ReadonlySet<EntityId>,
   summaryConcealedTemplates?: ReadonlySet<string>,
+  preservedVisibleTokens: readonly string[] = [],
 ): string {
-  let result = text;
-  const sortedUnits = [...concealedUnitIds].sort((a, b) => b.length - a.length);
-  for (const unitId of sortedUnits) {
-    result = replaceTokenBoundaryMatches(result, unitId, "concealed unit");
+  if (text.length === 0) {
+    return text;
   }
+  const secretTokens = new Set<string>(concealedUnitIds);
   if (summaryConcealedTemplates !== undefined) {
-    const sortedTemplates = [...summaryConcealedTemplates].sort((a, b) => b.length - a.length);
-    for (const tplId of sortedTemplates) {
-      result = replaceTokenBoundaryMatches(result, tplId, "concealed unit");
+    for (const tplId of summaryConcealedTemplates) {
+      secretTokens.add(tplId);
     }
   }
-  return result;
+  if (secretTokens.size === 0) {
+    return text;
+  }
+  const sortedSecrets = [...secretTokens].sort((a, b) => b.length - a.length);
+  let out = "";
+  let pos = 0;
+  let changed = false;
+
+  while (pos < text.length) {
+    let matchedVisible: string | undefined;
+    for (const vis of preservedVisibleTokens) {
+      if (matchesAtAlphaNumBoundary(text, vis, pos)) {
+        matchedVisible = vis;
+        break;
+      }
+    }
+    if (matchedVisible !== undefined) {
+      out += matchedVisible;
+      pos += matchedVisible.length;
+      continue;
+    }
+    let matchedSecret: string | undefined;
+    for (const secret of sortedSecrets) {
+      if (matchesAtAlphaNumBoundary(text, secret, pos)) {
+        matchedSecret = secret;
+        break;
+      }
+    }
+    if (matchedSecret !== undefined) {
+      out += "concealed unit";
+      pos += matchedSecret.length;
+      changed = true;
+      continue;
+    }
+    out += text[pos]!;
+    pos += 1;
+  }
+
+  return changed ? out : text;
 }
 
 function collectSummaryConcealedTemplates(
@@ -325,26 +399,30 @@ function isViewerVisibleStructuredUnitId(
   concealedTemplateIds: ReadonlySet<string>,
   unitTemplatesById: ReadonlyMap<UnitTemplateId, UnitTemplateDef> | undefined,
   board: StarSystemBoardState | undefined,
+  preservedVisibleTokens: readonly string[] = [],
 ): boolean {
   if (id.length === 0) {
     return false;
   }
-  if (concealedUnitIds.has(id) || containsAnyToken(id, concealedUnitIds)) {
+  if (concealedUnitIds.has(id) || containsAnyToken(id, concealedUnitIds, preservedVisibleTokens)) {
     return false;
   }
-  if (concealedTemplateIds.has(id) || containsAnyToken(id, concealedTemplateIds)) {
+  if (
+    concealedTemplateIds.has(id) ||
+    containsAnyToken(id, concealedTemplateIds, preservedVisibleTokens)
+  ) {
     return false;
   }
   if (unitTemplatesById?.has(id)) {
     return false;
   }
   if (board !== undefined) {
-    if (board.units[id] !== undefined) {
+    if (Object.hasOwn(board.units, id)) {
       return !concealedUnitIds.has(id);
     }
     if (
       (fieldKey === "moverId" || fieldKey === "moverIds" || fieldKey === "cohortIds") &&
-      (board.operatives[id] !== undefined || board.transports[id] !== undefined)
+      (Object.hasOwn(board.operatives, id) || Object.hasOwn(board.transports, id))
     ) {
       return true;
     }
@@ -363,6 +441,7 @@ function sanitizeValueRecursive(
   viewerRole?: Role,
   board?: StarSystemBoardState,
   unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>,
+  preservedVisibleTokens: readonly string[] = [],
 ): unknown {
   if (depth > 8) {
     return undefined;
@@ -375,11 +454,14 @@ function sanitizeValueRecursive(
       return undefined;
     }
     const shouldRedactTpls =
-      redactTemplates || stripEnemyUnitFields || containsAnyToken(value, concealedUnitIds);
+      redactTemplates ||
+      stripEnemyUnitFields ||
+      containsAnyToken(value, concealedUnitIds, preservedVisibleTokens);
     return redactStringSecrets(
       value,
       concealedUnitIds,
       shouldRedactTpls ? concealedTemplateIds : undefined,
+      preservedVisibleTokens,
     );
   }
   if (Array.isArray(value)) {
@@ -398,6 +480,7 @@ function sanitizeValueRecursive(
         viewerRole,
         board,
         unitTemplatesById,
+        preservedVisibleTokens,
       );
       if (sanitized !== undefined) {
         out.push(sanitized);
@@ -414,10 +497,13 @@ function sanitizeValueRecursive(
     // and resolve any verified visible unit anchors against the board (exempting ONLY their own templateId).
     const anchoredVisibleTemplates = new Set<string>();
     for (const [k, v] of Object.entries(rec)) {
-      if (concealedUnitIds.has(k) || containsAnyToken(k, concealedUnitIds)) {
+      if (concealedUnitIds.has(k) || containsAnyToken(k, concealedUnitIds, preservedVisibleTokens)) {
         hadConcealedUnitRef = true;
       }
-      if (typeof v === "string" && (concealedUnitIds.has(v) || containsAnyToken(v, concealedUnitIds))) {
+      if (
+        typeof v === "string" &&
+        (concealedUnitIds.has(v) || containsAnyToken(v, concealedUnitIds, preservedVisibleTokens))
+      ) {
         hadConcealedUnitRef = true;
       }
       if (
@@ -425,7 +511,8 @@ function sanitizeValueRecursive(
         typeof v === "string" &&
         v.length > 0 &&
         !concealedUnitIds.has(v) &&
-        board !== undefined
+        board !== undefined &&
+        Object.hasOwn(board.units, v)
       ) {
         const unit = board.units[v];
         if (unit !== undefined && !concealedUnitIds.has(v)) {
@@ -437,7 +524,8 @@ function sanitizeValueRecursive(
         v.some(
           (x) =>
             typeof x === "string" &&
-            (concealedUnitIds.has(x) || containsAnyToken(x, concealedUnitIds)),
+            (concealedUnitIds.has(x) ||
+              containsAnyToken(x, concealedUnitIds, preservedVisibleTokens)),
         )
       ) {
         hadConcealedUnitRef = true;
@@ -461,7 +549,10 @@ function sanitizeValueRecursive(
       if (hadConcealedUnitRef || stripEnemyUnitFields) {
         return false;
       }
-      if (concealedTemplateIds.has(tpl) || containsAnyToken(tpl, concealedTemplateIds)) {
+      if (
+        concealedTemplateIds.has(tpl) ||
+        containsAnyToken(tpl, concealedTemplateIds, preservedVisibleTokens)
+      ) {
         return false;
       }
       if (unitTemplatesById !== undefined) {
@@ -478,8 +569,8 @@ function sanitizeValueRecursive(
       if (
         isInternalKey(key) ||
         concealedUnitIds.has(key) ||
-        containsAnyToken(key, concealedUnitIds) ||
-        (childRedactTemplates && containsAnyToken(key, concealedTemplateIds)) ||
+        containsAnyToken(key, concealedUnitIds, preservedVisibleTokens) ||
+        (childRedactTemplates && containsAnyToken(key, concealedTemplateIds, preservedVisibleTokens)) ||
         child === undefined
       ) {
         continue;
@@ -495,6 +586,7 @@ function sanitizeValueRecursive(
             concealedTemplateIds,
             unitTemplatesById,
             board,
+            preservedVisibleTokens,
           )
         ) {
           continue;
@@ -536,6 +628,7 @@ function sanitizeValueRecursive(
               concealedTemplateIds,
               unitTemplatesById,
               board,
+              preservedVisibleTokens,
             ),
         );
         if (!stripEnemyUnitFields || visibleIds.length > 0) {
@@ -554,6 +647,7 @@ function sanitizeValueRecursive(
         viewerRole,
         board,
         unitTemplatesById,
+        preservedVisibleTokens,
       );
       if (sanitized !== undefined) {
         clean[key] = sanitized;
@@ -585,6 +679,7 @@ function sanitizeEventData(
   concealedTemplateIds: ReadonlySet<string>,
   board?: StarSystemBoardState,
   unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>,
+  preservedVisibleTokens: readonly string[] = [],
 ): Readonly<Record<string, unknown>> {
   const source = selectRolePayloadSource(event, viewerRole);
   const stripEnemyUnitFields = isConcealedSensitiveEnemyEvent(event, viewerRole);
@@ -598,6 +693,7 @@ function sanitizeEventData(
     viewerRole,
     board,
     unitTemplatesById,
+    preservedVisibleTokens,
   );
   if (sanitized !== null && typeof sanitized === "object" && !Array.isArray(sanitized)) {
     return sanitized as Readonly<Record<string, unknown>>;
@@ -611,6 +707,7 @@ function extractSummary(
   concealedUnitIds: ReadonlySet<EntityId>,
   concealedTemplateIds: ReadonlySet<string>,
   board?: StarSystemBoardState,
+  preservedVisibleTokens: readonly string[] = [],
 ): string {
   const roleSummaries = event.payload["roleSummaries"];
   if (roleSummaries !== null && typeof roleSummaries === "object" && !Array.isArray(roleSummaries)) {
@@ -624,7 +721,7 @@ function extractSummary(
         concealedTemplateIds,
         board,
       );
-      return redactStringSecrets(specific, concealedUnitIds, tplSet);
+      return redactStringSecrets(specific, concealedUnitIds, tplSet, preservedVisibleTokens);
     }
   }
 
@@ -639,7 +736,7 @@ function extractSummary(
         concealedTemplateIds,
         board,
       );
-      return redactStringSecrets(actorSummary, concealedUnitIds, tplSet);
+      return redactStringSecrets(actorSummary, concealedUnitIds, tplSet, preservedVisibleTokens);
     }
   } else {
     const publicSummary = event.payload["publicSummary"];
@@ -652,7 +749,7 @@ function extractSummary(
         concealedTemplateIds,
         board,
       );
-      return redactStringSecrets(publicSummary, concealedUnitIds, tplSet);
+      return redactStringSecrets(publicSummary, concealedUnitIds, tplSet, preservedVisibleTokens);
     }
   }
 
@@ -666,7 +763,7 @@ function extractSummary(
       concealedTemplateIds,
       board,
     );
-    return redactStringSecrets(raw, concealedUnitIds, tplSet);
+    return redactStringSecrets(raw, concealedUnitIds, tplSet, preservedVisibleTokens);
   }
   return event.kind;
 }
@@ -686,6 +783,7 @@ function extractPatches(
   concealedTemplateIds: ReadonlySet<string>,
   board?: StarSystemBoardState,
   unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>,
+  preservedVisibleTokens: readonly string[] = [],
 ): readonly BoardPatch[] {
   let raw: unknown = event.payload["patches"];
   const rolePatches = event.payload["rolePatches"];
@@ -716,15 +814,18 @@ function extractPatches(
         typeof detail === "object" &&
         !Array.isArray(detail)
       ) {
-        const filteredEntityIds = (entityIds as EntityId[]).filter(
-          (id) =>
-            id.length > 0 &&
-            !concealedUnitIds.has(id) &&
-            !containsAnyToken(id, concealedUnitIds) &&
-            !concealedTemplateIds.has(id) &&
-            !containsAnyToken(id, concealedTemplateIds) &&
-            !(unitTemplatesById?.has(id) ?? false),
-        );
+        const filteredEntityIds = (entityIds as EntityId[]).filter((id) => {
+          if (id.length === 0) return false;
+          if (concealedUnitIds.has(id) || concealedTemplateIds.has(id)) return false;
+          if (unitTemplatesById?.has(id) ?? false) return false;
+          if (board !== undefined) {
+            return isKnownBoardEntity(board, id);
+          }
+          return (
+            !containsAnyToken(id, concealedUnitIds, preservedVisibleTokens) &&
+            !containsAnyToken(id, concealedTemplateIds, preservedVisibleTokens)
+          );
+        });
         const sanitizedDetail = sanitizeValueRecursive(
           detail,
           concealedUnitIds,
@@ -735,6 +836,7 @@ function extractPatches(
           viewerRole,
           board,
           unitTemplatesById,
+          preservedVisibleTokens,
         );
         out.push({
           kind,
@@ -763,6 +865,12 @@ export function materializeSingleEventForRole(
   options?: EventProjectionOptions,
 ): { readonly entry: EventLogEntry; readonly beat: PresentationBeat } {
   const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(viewerRole, options);
+  const preservedVisibleTokens = buildPreservedVisibleTokens(
+    concealedUnitIds,
+    concealedTemplateIds,
+    options?.board,
+    options?.unitTemplatesById,
+  );
   const parentGlobal = event.payload["causalParentGlobalSeq"];
   const causalParentSeq =
     typeof parentGlobal === "number" ? (globalToLocalSeq.get(parentGlobal) ?? null) : null;
@@ -772,6 +880,7 @@ export function materializeSingleEventForRole(
     concealedUnitIds,
     concealedTemplateIds,
     options?.board,
+    preservedVisibleTokens,
   );
   const data = sanitizeEventData(
     event,
@@ -780,6 +889,7 @@ export function materializeSingleEventForRole(
     concealedTemplateIds,
     options?.board,
     options?.unitTemplatesById,
+    preservedVisibleTokens,
   );
   const patches = extractPatches(
     event,
@@ -788,6 +898,7 @@ export function materializeSingleEventForRole(
     concealedTemplateIds,
     options?.board,
     options?.unitTemplatesById,
+    preservedVisibleTokens,
   );
 
   return {
@@ -824,16 +935,25 @@ export function projectEventsForRole(
   afterViewerSeq = 0,
   options?: EventProjectionOptions,
 ): EventLogEntry[] {
-  if (events === undefined || events.length === 0) {
+  if (!Array.isArray(events) || events.length === 0) {
     return [];
   }
 
   const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(viewerRole, options);
+  const preservedVisibleTokens = buildPreservedVisibleTokens(
+    concealedUnitIds,
+    concealedTemplateIds,
+    options?.board,
+    options?.unitTemplatesById,
+  );
   const globalToLocalSeq = new Map<number, number>();
   const entries: EventLogEntry[] = [];
   let localSeq = 0;
 
   for (const event of events) {
+    if (event === null || typeof event !== "object") {
+      continue;
+    }
     if (event.visibility !== "public" && event.visibility !== viewerRole) {
       continue;
     }
@@ -858,6 +978,7 @@ export function projectEventsForRole(
           concealedUnitIds,
           concealedTemplateIds,
           options?.board,
+          preservedVisibleTokens,
         ),
         data: sanitizeEventData(
           event,
@@ -866,6 +987,7 @@ export function projectEventsForRole(
           concealedTemplateIds,
           options?.board,
           options?.unitTemplatesById,
+          preservedVisibleTokens,
         ),
       });
     }
@@ -881,11 +1003,14 @@ export function countVisibleEventsForRole(
   events: readonly DomainEvent[] | undefined,
   viewerRole: Role,
 ): number {
-  if (events === undefined || events.length === 0) {
+  if (!Array.isArray(events) || events.length === 0) {
     return 0;
   }
   let count = 0;
   for (const event of events) {
+    if (event === null || typeof event !== "object") {
+      continue;
+    }
     if (event.visibility === "public" || event.visibility === viewerRole) {
       count += 1;
     }
@@ -902,16 +1027,25 @@ export function materializeBeatsForRole(
   afterViewerSeq = 0,
   options?: EventProjectionOptions,
 ): PresentationBeat[] {
-  if (events === undefined || events.length === 0) {
+  if (!Array.isArray(events) || events.length === 0) {
     return [];
   }
 
   const { concealedUnitIds, concealedTemplateIds } = buildConcealedUnitSets(viewerRole, options);
+  const preservedVisibleTokens = buildPreservedVisibleTokens(
+    concealedUnitIds,
+    concealedTemplateIds,
+    options?.board,
+    options?.unitTemplatesById,
+  );
   const globalToLocalSeq = new Map<number, number>();
   const beats: PresentationBeat[] = [];
   let localSeq = 0;
 
   for (const event of events) {
+    if (event === null || typeof event !== "object") {
+      continue;
+    }
     if (event.visibility !== "public" && event.visibility !== viewerRole) {
       continue;
     }
@@ -939,6 +1073,7 @@ export function materializeBeatsForRole(
         concealedUnitIds,
         concealedTemplateIds,
         options?.board,
+        preservedVisibleTokens,
       ),
       detail: sanitizeEventData(
         event,
@@ -947,6 +1082,7 @@ export function materializeBeatsForRole(
         concealedTemplateIds,
         options?.board,
         options?.unitTemplatesById,
+        preservedVisibleTokens,
       ),
       patches: extractPatches(
         event,
@@ -955,6 +1091,7 @@ export function materializeBeatsForRole(
         concealedTemplateIds,
         options?.board,
         options?.unitTemplatesById,
+        preservedVisibleTokens,
       ),
     });
   }
@@ -977,19 +1114,151 @@ export function recordLastKnownSnapshot(
 
 function isKnownBoardEntity(board: StarSystemBoardState, entityId: EntityId): boolean {
   return (
-    board.units[entityId] !== undefined ||
-    board.operatives[entityId] !== undefined ||
-    board.transports[entityId] !== undefined ||
-    board.possessions[entityId] !== undefined ||
-    board.missionGroups[entityId] !== undefined ||
-    board.environs[entityId] !== undefined ||
-    board.planets[entityId] !== undefined
+    Object.hasOwn(board.units, entityId) ||
+    Object.hasOwn(board.operatives, entityId) ||
+    Object.hasOwn(board.transports, entityId) ||
+    Object.hasOwn(board.possessions, entityId) ||
+    Object.hasOwn(board.missionGroups, entityId) ||
+    Object.hasOwn(board.environs, entityId) ||
+    Object.hasOwn(board.planets, entityId)
   );
+}
+
+const VALID_LAST_KNOWN_UNIT_STATUSES = new Set([
+  "on_map",
+  "withheld",
+  "in_transit",
+  "eliminated",
+  "pool",
+]);
+const VALID_LAST_KNOWN_OPERATIVE_LANES = new Set([
+  "military_stack",
+  "mission_stack",
+  "prisoner",
+  "in_transit",
+  "eliminated",
+  "reserve",
+]);
+const VALID_LAST_KNOWN_ROLES = new Set(["insurgent", "hegemony"]);
+
+/**
+ * Validates exact runtime type, range, enum membership, and entity-kind applicability
+ * for a single `LastKnownSnapshot.disclosedFacts` entry.
+ */
+export function validateLastKnownDisclosedFact(
+  entityId: EntityId,
+  key: string,
+  value: unknown,
+  board?: StarSystemBoardState,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (!ALLOWED_LAST_KNOWN_FACT_KEYS.has(key)) {
+    return { ok: false, reason: `unauthorized disclosedFact key "${key}"` };
+  }
+  const hasBoard = board !== undefined;
+  const isUnit = hasBoard && Object.hasOwn(board.units, entityId);
+  const isOp = hasBoard && Object.hasOwn(board.operatives, entityId);
+  const isTransport = hasBoard && Object.hasOwn(board.transports, entityId);
+
+  switch (key) {
+    case "templateId":
+      if (typeof value !== "string" || value.length === 0) {
+        return { ok: false, reason: "templateId must be a non-empty string" };
+      }
+      if (hasBoard && (!isUnit || board.units[entityId]!.templateId !== value)) {
+        return { ok: false, reason: "templateId does not match authoritative unit template" };
+      }
+      return { ok: true };
+    case "environCombat":
+    case "spaceCombat":
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 100) {
+        return { ok: false, reason: `${key} must be a safe integer in [0, 100]` };
+      }
+      if (hasBoard && !isUnit) {
+        return { ok: false, reason: `${key} applies only to military units` };
+      }
+      return { ok: true };
+    case "mobile":
+    case "revealed":
+      if (typeof value !== "boolean") {
+        return { ok: false, reason: `${key} must be a boolean` };
+      }
+      if (hasBoard && !isUnit) {
+        return { ok: false, reason: `${key} applies only to military units` };
+      }
+      return { ok: true };
+    case "category":
+      if (typeof value !== "string" || value.length === 0) {
+        return { ok: false, reason: "category must be a non-empty string" };
+      }
+      if (hasBoard && !isUnit) {
+        return { ok: false, reason: "category applies only to military units" };
+      }
+      return { ok: true };
+    case "status":
+      if (typeof value !== "string" || !VALID_LAST_KNOWN_UNIT_STATUSES.has(value)) {
+        return { ok: false, reason: `invalid unit status "${String(value)}"` };
+      }
+      if (hasBoard && !isUnit) {
+        return { ok: false, reason: "status applies only to military units" };
+      }
+      return { ok: true };
+    case "role":
+      if (typeof value !== "string" || !VALID_LAST_KNOWN_ROLES.has(value)) {
+        return { ok: false, reason: `invalid role "${String(value)}"` };
+      }
+      if (hasBoard) {
+        if (isUnit && board.units[entityId]!.role !== value) {
+          return { ok: false, reason: "role does not match unit role" };
+        }
+        if (isOp && board.operatives[entityId]!.role !== value) {
+          return { ok: false, reason: "role does not match operative role" };
+        }
+        if (isTransport && board.transports[entityId]!.role !== value) {
+          return { ok: false, reason: "role does not match transport role" };
+        }
+      }
+      return { ok: true };
+    case "detected":
+      if (typeof value !== "boolean") {
+        return { ok: false, reason: "detected must be a boolean" };
+      }
+      if (hasBoard && !isOp) {
+        return { ok: false, reason: "detected applies only to operatives" };
+      }
+      return { ok: true };
+    case "wounds":
+    case "possessionCount":
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > 100) {
+        return { ok: false, reason: `${key} must be a safe integer in [0, 100]` };
+      }
+      if (hasBoard && !isOp) {
+        return { ok: false, reason: `${key} applies only to operatives` };
+      }
+      return { ok: true };
+    case "lane":
+      if (typeof value !== "string" || !VALID_LAST_KNOWN_OPERATIVE_LANES.has(value)) {
+        return { ok: false, reason: `invalid operative lane "${String(value)}"` };
+      }
+      if (hasBoard && !isOp) {
+        return { ok: false, reason: "lane applies only to operatives" };
+      }
+      return { ok: true };
+    case "damaged":
+      if (typeof value !== "boolean") {
+        return { ok: false, reason: "damaged must be a boolean" };
+      }
+      if (hasBoard && !isTransport) {
+        return { ok: false, reason: "damaged applies only to transports" };
+      }
+      return { ok: true };
+    default:
+      return { ok: false, reason: `unsupported disclosedFact key "${key}"` };
+  }
 }
 
 /**
  * Projects and sanitizes `LastKnownSnapshot[]` for `viewerRole`, enforcing entity validity,
- * viewer-local sequence/turn bounds, and authorized disclosure fact keys.
+ * viewer-local sequence/turn bounds, disclosure basis, and authorized fact types/ranges.
  */
 export function projectLastKnownForRole(
   snapshots: readonly LastKnownSnapshot[] | undefined,
@@ -998,6 +1267,8 @@ export function projectLastKnownForRole(
   currentTurn: number,
   board?: StarSystemBoardState,
   secretBase?: SecretBaseState,
+  unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>,
+  revealGrants?: readonly RevealGrant[],
 ): LastKnownSnapshot[] {
   if (!Array.isArray(snapshots) || snapshots.length === 0) {
     return [];
@@ -1038,11 +1309,28 @@ export function projectLastKnownForRole(
     ) {
       continue;
     }
+    if (
+      snap.observedSeq === 0 &&
+      board !== undefined &&
+      Object.hasOwn(board.units, snap.entityId) &&
+      board.units[snap.entityId]!.role !== viewerRole
+    ) {
+      const unit = board.units[snap.entityId]!;
+      const template = unitTemplatesById?.get(unit.templateId);
+      if (
+        !isUnitVisibleToViewer(unit, viewerRole, template, {
+          ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
+          ...(revealGrants !== undefined ? { revealGrants } : {}),
+        })
+      ) {
+        continue;
+      }
+    }
     if (snap.observedEnviron !== null) {
       if (typeof snap.observedEnviron !== "string" || snap.observedEnviron.length === 0) {
         continue;
       }
-      if (board !== undefined && board.environs[snap.observedEnviron] === undefined) {
+      if (board !== undefined && !Object.hasOwn(board.environs, snap.observedEnviron)) {
         continue;
       }
     }
@@ -1055,18 +1343,7 @@ export function projectLastKnownForRole(
     }
     const cleanFacts: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(snap.disclosedFacts)) {
-      if (!ALLOWED_LAST_KNOWN_FACT_KEYS.has(k)) {
-        continue;
-      }
-      if (
-        v !== null &&
-        typeof v !== "boolean" &&
-        typeof v !== "number" &&
-        typeof v !== "string"
-      ) {
-        continue;
-      }
-      if (typeof v === "number" && !Number.isFinite(v)) {
+      if (!validateLastKnownDisclosedFact(snap.entityId, k, v, board).ok) {
         continue;
       }
       if (
@@ -1075,12 +1352,6 @@ export function projectLastKnownForRole(
         hasTokenBoundaryMatch(v, hiddenSecretBaseLoc)
       ) {
         continue;
-      }
-      if (k === "templateId" && board !== undefined) {
-        const unit = board.units[snap.entityId];
-        if (unit === undefined || v !== unit.templateId) {
-          continue;
-        }
       }
       cleanFacts[k] = v;
     }

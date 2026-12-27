@@ -187,12 +187,26 @@ export function purchaseProvinceUnits(
     };
   }
 
-  // Authoritatively look up unit template if provided
+  // Authoritatively look up unit template (required — never trust caller cost or skip eligibility).
   const resolvedTemplate =
     input.unitTemplate ??
     input.unitCatalog?.find((u) => u.id === input.unitTemplateId);
 
-  if (resolvedTemplate !== undefined && resolvedTemplate.role !== input.role) {
+  if (resolvedTemplate === undefined) {
+    return {
+      ok: false,
+      code: "UNIT_TEMPLATE_REQUIRED",
+      message: `Authoritative unit template is required to purchase "${input.unitTemplateId}".`,
+    };
+  }
+  if (resolvedTemplate.id !== input.unitTemplateId) {
+    return {
+      ok: false,
+      code: "TEMPLATE_ID_MISMATCH",
+      message: `Resolved unit template "${resolvedTemplate.id}" does not match requested "${input.unitTemplateId}".`,
+    };
+  }
+  if (resolvedTemplate.role !== input.role) {
     return {
       ok: false,
       code: "ROLE_TEMPLATE_MISMATCH",
@@ -222,7 +236,7 @@ export function purchaseProvinceUnits(
     };
   }
 
-  // R-P2-15: Restrict uprising_militia strictly by role and template
+  // R-P2-15: Restrict uprising_militia strictly by role and authoritative template
   if (resolvedSource === "uprising_militia") {
     if (input.role !== "insurgent") {
       return {
@@ -231,7 +245,7 @@ export function purchaseProvinceUnits(
         message: "Only Insurgent may deploy local uprising militia.",
       };
     }
-    if (resolvedTemplate !== undefined && !isLocalUprisingMilitiaTemplate(resolvedTemplate)) {
+    if (!isLocalUprisingMilitiaTemplate(resolvedTemplate)) {
       return {
         ok: false,
         code: "UPRISING_MILITIA_TEMPLATE_FORBIDDEN",
@@ -240,8 +254,7 @@ export function purchaseProvinceUnits(
     }
   }
 
-  const authoritativeUnitCost =
-    resolvedTemplate !== undefined ? resolvedTemplate.forcePointCost : input.unitForcePointCost;
+  const authoritativeUnitCost = resolvedTemplate.forcePointCost;
   if (!Number.isSafeInteger(authoritativeUnitCost) || authoritativeUnitCost < 0) {
     return {
       ok: false,

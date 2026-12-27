@@ -22,6 +22,8 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "environId",
     "eligiblePdbPlanetIds",
     "queuedReinforcementCount",
+    "dueReinforcements",
+    "eligibleDestinationIds",
     "turn",
   ]),
   "ops.prisoners": new Set(["environId", "prisonerIds"]),
@@ -33,8 +35,9 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "turn",
     "fromSpace",
     "movedEntityIds",
+    "hasInTransitOperatives",
   ]),
-  "ops.reorganize": new Set(["environId", "planetId", "step"]),
+  "ops.reorganize": new Set(["environId", "planetId", "eligibleEnvironIds", "step"]),
   "stack.overflow": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
   "loss.allocateTransit": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
   "loss.allocate": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
@@ -112,7 +115,19 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "custody.assignGuard": new Set(["environId", "planetId", "prisonerId", "eligibleGuardIds"]),
   "custody.reassignTransport": new Set(["environId", "planetId", "transportId", "eligibleOwnerIds"]),
   "missions.rearrange": new Set(["environId", "planetId"]),
-  "missions.assign": new Set(["environId", "planetId", "eligibleEnvironIds"]),
+  "missions.assign": new Set([
+    "environId",
+    "planetId",
+    "eligibleEnvironIds",
+    "eligibleOperativeIds",
+    "usableCampEnvironIds",
+    "reservePoolNonEmpty",
+    "possessionDeckNonEmpty",
+    "activeOperativesLteStartingCount",
+    "eligibleMissionCodes",
+    "eligibleCampMissionCodes",
+    "excludedMissionCodes",
+  ]),
   "reward.assign": new Set(["environId", "planetId", "rewardKind", "possessionId", "transportId", "eligibleOperativeIds"]),
   "camp.sweep": new Set(["environId", "planetId", "threshold", "eligibleEnvironIds"]),
   "event.chooseForce": new Set(["environId", "planetId", "groupId", "options", "cardId"]),
@@ -161,6 +176,10 @@ const BOOLEAN_PROMPT_KEYS = new Set([
   "isRebellionCombat",
   "passAllowed",
   "canStopEarly",
+  "hasInTransitOperatives",
+  "reservePoolNonEmpty",
+  "possessionDeckNonEmpty",
+  "activeOperativesLteStartingCount",
 ]);
 
 const STRING_ARRAY_PROMPT_KEYS = new Set([
@@ -194,13 +213,66 @@ const STRING_ARRAY_PROMPT_KEYS = new Set([
   "eligibleTargetIds",
   "remainingPlacementEnvironIds",
   "eligibleCombatEnvironIds",
+  "usableCampEnvironIds",
+  "eligibleMissionCodes",
+  "eligibleCampMissionCodes",
+  "excludedMissionCodes",
 ]);
 
 const OPTIONS_ARRAY_PROMPT_KEYS = new Set(["options"]);
 
+const VALID_REINFORCEMENT_SOURCES = new Set(["turn", "rebellion"]);
+
+function sanitizeDueReinforcements(value: unknown): unknown {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const out: Record<string, unknown>[] = [];
+  for (const item of value) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const id = rec["id"];
+    const unitTemplateId = rec["unitTemplateId"];
+    const count = rec["count"];
+    const source = rec["source"];
+    if (
+      typeof id !== "string" ||
+      id.length === 0 ||
+      typeof unitTemplateId !== "string" ||
+      unitTemplateId.length === 0 ||
+      typeof count !== "number" ||
+      !Number.isSafeInteger(count) ||
+      count < 1 ||
+      count > 1000
+    ) {
+      continue;
+    }
+    const clean: Record<string, unknown> = {
+      id,
+      unitTemplateId,
+      count,
+    };
+    const alt = rec["alternateIfPdbRepairedUnitTemplateId"];
+    if (typeof alt === "string" && alt.length > 0) {
+      clean["alternateIfPdbRepairedUnitTemplateId"] = alt;
+    }
+    if (typeof source === "string" && VALID_REINFORCEMENT_SOURCES.has(source)) {
+      clean["source"] = source;
+    }
+    out.push(clean);
+  }
+  return out;
+}
+
 function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unknown {
   if (depth > 4) {
     return undefined;
+  }
+
+  if (key === "dueReinforcements") {
+    return sanitizeDueReinforcements(value);
   }
 
   // Enforce strict expected runtime type per prompt key BEFORE any recursive processing.

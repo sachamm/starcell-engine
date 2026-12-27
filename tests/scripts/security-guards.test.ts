@@ -60,6 +60,19 @@ test("C-P2-10: check-boundaries extracts ImportEqualsDeclaration and rejects uns
     violations.some((v) => v.reason.includes("unsupported module-loading forms")),
     `Expected unsupported module-loading form violation, got: ${JSON.stringify(violations)}`,
   );
+
+  // TA-P3: bracket element-access module loading forms also rejected
+  const bracketParsed = extractModuleSpecifiersDetailed(
+    "engine/core/bracket.ts",
+    [
+      'const a = process["getBuiltinModule"]("node:fs");',
+      'const b = globalThis["require"]("node:path");',
+      'const c = mod[`createRequire`]("node:url");',
+    ].join("\n"),
+  );
+  assert.equal(bracketParsed.unsupportedModuleLoads.length, 3);
+  assert.ok(bracketParsed.specifiers.includes("node:fs"));
+  assert.ok(bracketParsed.specifiers.includes("node:path"));
 });
 
 test("C-P2-11: check-licenses strictly parses complete SPDX expressions and check-clean-room inspects uppercase .JSON files", () => {
@@ -79,6 +92,9 @@ test("C-P2-11: check-licenses strictly parses complete SPDX expressions and chec
   assert.equal(isLicenseExpressionAllowed("MIT OR"), false);
   assert.equal(isLicenseExpressionAllowed("MIT or ISC"), false);
   assert.equal(isLicenseExpressionAllowed("MIT WITH Classpath-exception-2.0"), false);
+  // TA-P3: malformed/invented identifiers in optional OR branches rejected
+  assert.equal(isLicenseExpressionAllowed("MIT OR GPL++"), false);
+  assert.equal(isLicenseExpressionAllowed("MIT OR FakeLicense-99"), false);
 
   // Clean-room scanner must inspect .JSON / .Json case-insensitively
   const denylist = loadHashedDenylist(process.cwd());
@@ -166,6 +182,31 @@ test("C-P2-12: sanitize-svg enforces strict XML/CSS rules and both sanitize-svg 
       v.includes("forbidden CSS image-set"),
     ),
   );
+  // TA-P2-13: quoted comment delimiters and escaped quotes cannot hide external url()
+  const quotedCommentBypass =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>.x{--a:"/*";background:url(evil.svg);--b:"*/"}</style></svg>';
+  assert.ok(
+    sanitizeSvgContent("assets/maps/quoted-comment.svg", quotedCommentBypass).some((v) =>
+      v.includes("forbidden external or non-fragment CSS url"),
+    ),
+  );
+  const escapedQuoteBypass =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>.x{--a:"\\"/*";background:url(https://evil.example/x.svg);--b:"*/"}</style></svg>';
+  assert.ok(
+    sanitizeSvgContent("assets/maps/escaped-quote.svg", escapedQuoteBypass).some((v) =>
+      v.includes("forbidden external or non-fragment CSS url"),
+    ),
+  );
+  const hexEscapedQuoteBypass =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>.x{--a:"\\22 /*";background:url(evil.svg);--b:"*/"}</style></svg>';
+  assert.ok(
+    sanitizeSvgContent("assets/maps/hex-escaped-quote.svg", hexEscapedQuoteBypass).some((v) =>
+      v.includes("forbidden external or non-fragment CSS url"),
+    ),
+  );
+  const validFragmentAndComment =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><style>/* safe comment */.x{fill:url(#grad_1)}</style></svg>';
+  assert.deepEqual(sanitizeSvgContent("assets/maps/valid-css.svg", validFragmentAndComment), []);
 
   // 5. Symbolic links reported as validation failures in BOTH sanitize-svg and check-provenance
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "starcell-symlink-"));

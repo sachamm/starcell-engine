@@ -3,15 +3,16 @@ import type { UnitTemplateDef } from "./campaign.js";
 import { canonicalStringify, deepCloneJson } from "./canonical.js";
 import type { OpaqueSaveBlob } from "./client.js";
 import { ALL_DECISION_KINDS, type DecisionKind } from "./decisions.js";
-import type { EventLogEntry } from "./events.js";
+import type { DomainEvent, EventLogEntry } from "./events.js";
 import type { EntityId, PromptId, Role, UnitTemplateId } from "./ids.js";
 import { checkStateInvariants, type InvariantCheckOptions } from "./invariants.js";
 import type { PresentationBeat } from "./presentation.js";
 import {
   ALLOWED_BOARD_PATCH_KINDS,
-  collectConcealedEnemyUnitIds,
   countVisibleEventsForRole,
   extractProcedureRoot,
+  hasTokenBoundaryMatch,
+  isUnitVisibleToViewer,
   materializeSingleEventForRole,
 } from "./projection/index.js";
 import type {
@@ -126,6 +127,15 @@ export function validateRecordedAction(
         message: `Undo command record at revision ${revision} must not include gameAction or promptId.`,
       };
     }
+    for (const key of Object.keys(action)) {
+      if (key !== "type" && key !== "data") {
+        return {
+          ok: false,
+          code: "INVALID_ACTION",
+          message: `Undo command record at revision ${revision} contains unexpected action field "${key}".`,
+        };
+      }
+    }
     const data = action["data"];
     if (!isPlainRecord(data)) {
       return {
@@ -134,17 +144,26 @@ export function validateRecordedAction(
         message: `Undo command record at revision ${revision} must include action.data object.`,
       };
     }
+    for (const key of Object.keys(data)) {
+      if (key !== "restoredCheckpointRevision") {
+        return {
+          ok: false,
+          code: "INVALID_ACTION",
+          message: `Undo command record at revision ${revision} contains unexpected action.data field "${key}".`,
+        };
+      }
+    }
     const restoredRev = data["restoredCheckpointRevision"];
     if (
+      revision < 2 ||
       typeof restoredRev !== "number" ||
       !Number.isSafeInteger(restoredRev) ||
-      restoredRev < 0 ||
-      restoredRev >= revision
+      restoredRev !== revision - 2
     ) {
       return {
         ok: false,
         code: "INVALID_ACTION",
-        message: `Undo command record at revision ${revision} has invalid restoredCheckpointRevision.`,
+        message: `Undo command record at revision ${revision} has invalid restoredCheckpointRevision "${String(restoredRev)}" (expected ${revision - 2}).`,
       };
     }
     return { ok: true, record: rawRecord as unknown as RecordedAction };
@@ -243,37 +262,6 @@ export function validateRecordedAction(
     }
   }
   return { ok: true, record: rawRecord as unknown as RecordedAction };
-}
-
-function isIdentCharCode(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 ||
-    code === 45
-  );
-}
-
-function hasTokenMatch(text: string, token: string): boolean {
-  if (token.length === 0 || text.length < token.length) {
-    return false;
-  }
-  let from = 0;
-  while (from <= text.length - token.length) {
-    const idx = text.indexOf(token, from);
-    if (idx === -1) {
-      return false;
-    }
-    const end = idx + token.length;
-    const leftOk = idx === 0 || !isIdentCharCode(text.charCodeAt(idx - 1));
-    const rightOk = end === text.length || !isIdentCharCode(text.charCodeAt(end));
-    if (leftOk && rightOk) {
-      return true;
-    }
-    from = idx + 1;
-  }
-  return false;
 }
 
 /**
@@ -489,6 +477,16 @@ export interface AuthoritativeSaveSnapshot {
   readonly agentContinuation?: Readonly<Record<string, unknown>>;
 }
 
+export interface UndoCheckpointVerificationContext {
+  readonly checkpointState: GameState;
+  readonly checkpointRole: Role;
+  readonly checkpointViewRevision: number;
+  readonly checkpointAuthoritativeRevision: number;
+  readonly interveningAction: RecordedAction;
+  readonly importedState: GameState;
+  readonly importedStateHash: string;
+}
+
 export interface SaveValidationExpectations {
   readonly stateSchemaVersion?: number;
   readonly commandSchemaVersion?: number;
@@ -502,6 +500,9 @@ export interface SaveValidationExpectations {
   readonly invariants?: InvariantCheckOptions;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
   readonly undoAllowlist?: ReadonlySet<DecisionKind>;
+  readonly verifyUndoCheckpointTransition?: (
+    ctx: UndoCheckpointVerificationContext,
+  ) => { readonly ok: true } | { readonly ok: false; readonly message: string };
 }
 
 /**
@@ -666,7 +667,15 @@ export function deserializeSaveBlob(
   if (rawState === null || typeof rawState !== "object" || Array.isArray(rawState)) {
     throw new ReplayValidationError("INVALID_STATE", "Save snapshot missing state.");
   }
-  const state = deepCloneJson(rawState as GameState);
+  let state: GameState;
+  try {
+    state = deepCloneJson(rawState as GameState);
+  } catch (err) {
+    throw new ReplayValidationError(
+      "INVALID_STATE",
+      err instanceof Error ? err.message : "Save snapshot state is not valid plain JSON.",
+    );
+  }
 
   // Validate header/state identity consistency (R1-P1-4).
   if (state.campaignId !== header.campaignId) {
@@ -1037,6 +1046,14 @@ export function deserializeSaveBlob(
     if (!isPlainRecord(rawUndo)) {
       throw new ReplayValidationError("INVALID_UNDO_STATE", "Save snapshot undoState must be an object.");
     }
+    for (const key of Object.keys(rawUndo)) {
+      if (key !== "checkpoint" && key !== "blockedReason" && key !== "diagnosticReason") {
+        throw new ReplayValidationError(
+          "INVALID_UNDO_STATE",
+          `Unexpected field "${key}" in undoState.`,
+        );
+      }
+    }
     const rawReason = rawUndo["blockedReason"];
     if (
       rawReason !== null &&
@@ -1044,6 +1061,14 @@ export function deserializeSaveBlob(
       (typeof rawReason !== "string" || !VALID_UNDO_REASONS.has(rawReason as UndoBarrierReason))
     ) {
       throw new ReplayValidationError("INVALID_UNDO_STATE", "Invalid undoState.blockedReason.");
+    }
+    const rawDiagReason = rawUndo["diagnosticReason"];
+    if (
+      rawDiagReason !== null &&
+      rawDiagReason !== undefined &&
+      (typeof rawDiagReason !== "string" || !VALID_UNDO_REASONS.has(rawDiagReason as UndoBarrierReason))
+    ) {
+      throw new ReplayValidationError("INVALID_UNDO_STATE", "Invalid undoState.diagnosticReason.");
     }
     const rawCp = rawUndo["checkpoint"];
     if (rawCp !== null && rawCp !== undefined) {
@@ -1053,8 +1078,23 @@ export function deserializeSaveBlob(
           "Undo state with active checkpoint must have blockedReason === null.",
         );
       }
+      if (!isPlainRecord(rawCp)) {
+        throw new ReplayValidationError("INVALID_UNDO_STATE", "Malformed undoState.checkpoint.");
+      }
+      for (const key of Object.keys(rawCp)) {
+        if (
+          key !== "role" &&
+          key !== "checkpointViewRevision" &&
+          key !== "checkpointAuthoritativeRevision" &&
+          key !== "state"
+        ) {
+          throw new ReplayValidationError(
+            "INVALID_UNDO_STATE",
+            `Unexpected field "${key}" in undoState.checkpoint.`,
+          );
+        }
+      }
       if (
-        !isPlainRecord(rawCp) ||
         typeof rawCp["role"] !== "string" ||
         !VALID_ROLES.has(rawCp["role"]) ||
         typeof rawCp["checkpointViewRevision"] !== "number" ||
@@ -1297,8 +1337,50 @@ export function deserializeSaveBlob(
           }
         }
       }
+
+      // 6. Independently re-execute the intervening command in isolation to verify
+      //    transaction-level flags (e.g. temporary card access / hidden inspection).
+      if (expected?.verifyUndoCheckpointTransition === undefined) {
+        throw new ReplayValidationError(
+          "UNDO_BARRIER_VIOLATION",
+          "Undo checkpoint reversibility cannot be independently verified without an authoritative rules kernel.",
+        );
+      }
+      const transitionCheck = expected.verifyUndoCheckpointTransition({
+        checkpointState: deepCloneJson(cpState),
+        checkpointRole: cpRole,
+        checkpointViewRevision: cpViewRev,
+        checkpointAuthoritativeRevision: cpAuthRev,
+        interveningAction: deepCloneJson(intervening),
+        importedState: deepCloneJson(normalizedState),
+        importedStateHash: actualHash,
+      });
+      if (!transitionCheck.ok) {
+        throw new ReplayValidationError("UNDO_BARRIER_VIOLATION", transitionCheck.message);
+      }
+
+      // Construct returned undo checkpoint from validated, RNG-normalized cpState (TA-P2-7).
+      undoState = {
+        checkpoint: {
+          role: cpRole,
+          checkpointViewRevision: cpViewRev,
+          checkpointAuthoritativeRevision: cpAuthRev,
+          state: cpState,
+        },
+        blockedReason: null,
+        ...(rawDiagReason !== undefined
+          ? { diagnosticReason: rawDiagReason as UndoBarrierReason | null }
+          : {}),
+      };
+    } else {
+      undoState = {
+        checkpoint: null,
+        blockedReason: (rawReason ?? null) as UndoBarrierReason | null,
+        ...(rawDiagReason !== undefined
+          ? { diagnosticReason: rawDiagReason as UndoBarrierReason | null }
+          : {}),
+      };
     }
-    undoState = deepCloneJson(rawUndo as unknown as SerializedUndoState);
   }
 
   // Validate optional promptTokenState (R1-P2-9).
@@ -1382,10 +1464,17 @@ export function deserializeSaveBlob(
       );
     }
 
+    const expectedVisibleByRole: Record<Role, readonly EventLogEntry[] | DomainEvent[]> = {
+      insurgent: authoritativeEvents.filter(
+        (evt) => evt.visibility === "public" || evt.visibility === "insurgent",
+      ),
+      hegemony: authoritativeEvents.filter(
+        (evt) => evt.visibility === "public" || evt.visibility === "hegemony",
+      ),
+    };
+
     for (const r of ["insurgent", "hegemony"] as const) {
-      const expectedVisible = authoritativeEvents.filter(
-        (evt) => evt.visibility === "public" || evt.visibility === r,
-      );
+      const expectedVisible = expectedVisibleByRole[r] as readonly DomainEvent[];
       const persistedEvents = rawPh["eventsByRole"][r] as unknown[];
       const persistedBeats = rawPh["beatsByRole"][r] as unknown[];
       if (
@@ -1400,28 +1489,6 @@ export function deserializeSaveBlob(
 
       const board = normalizedState.board;
       const unitTemplatesById = expected?.unitTemplatesById;
-      const allEnemyUnitIds = new Set<EntityId>();
-      if (board !== undefined) {
-        for (const u of Object.values(board.units)) {
-          if (u.role !== r) {
-            allEnemyUnitIds.add(u.id);
-          }
-        }
-      }
-      const currentlyConcealed =
-        board !== undefined
-          ? collectConcealedEnemyUnitIds(board, r, {
-              ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
-              ...(normalizedState.revealGrants !== undefined
-                ? { revealGrants: normalizedState.revealGrants }
-                : {}),
-            })
-          : new Set<EntityId>();
-
-      const lastKnownByEntity = new Map<EntityId, number>();
-      for (const snapLk of normalizedState.lastKnownByRole?.[r] ?? []) {
-        lastKnownByEntity.set(snapLk.entityId, snapLk.observedSeq);
-      }
 
       const globalToLocal = new Map<number, number>();
       for (let i = 0; i < expectedVisible.length; i += 1) {
@@ -1484,101 +1551,45 @@ export function deserializeSaveBlob(
           }
         }
 
-        // Regenerate & verify projected entry + beat against authoritative event (C-P1-6).
+        // Strict authoritative occurrence-time projection verification (TA-P1-1, TA-P2-6).
+        // Zero final-board, prefix, blanket-revealed, or lastKnown heuristics are allowed.
         const persistedEntryCanon = canonicalStringify(entry);
         const persistedBeatCanon = canonicalStringify(beat);
-        const baseProjOpts = {
-          ...(board !== undefined ? { board } : {}),
-          ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
-          ...(normalizedState.revealGrants !== undefined
-            ? { revealGrants: normalizedState.revealGrants }
-            : {}),
-        };
+        let overrideConcealed: ReadonlySet<EntityId> | undefined;
+        if (board !== undefined) {
+          const visMap = normalizedState.eventVisibilityBySeq;
+          if (visMap === undefined || !Object.hasOwn(visMap, authEvt.seq)) {
+            throw new ReplayValidationError(
+              "INVALID_CONTINUATION",
+              `Missing authoritative occurrence-time eventVisibilityBySeq for event seq ${authEvt.seq}.`,
+            );
+          }
+          overrideConcealed = new Set<EntityId>(visMap[authEvt.seq]![r]);
+        }
 
-        const currentProj = materializeSingleEventForRole(
+        const expectedProj = materializeSingleEventForRole(
           authEvt,
           r,
           localSeq,
           globalToLocal,
-          baseProjOpts,
+          {
+            ...(board !== undefined ? { board } : {}),
+            ...(unitTemplatesById !== undefined ? { unitTemplatesById } : {}),
+            ...(normalizedState.revealGrants !== undefined
+              ? { revealGrants: normalizedState.revealGrants }
+              : {}),
+            ...(overrideConcealed !== undefined
+              ? { overrideConcealedEnemyUnitIds: overrideConcealed }
+              : {}),
+          },
         );
-        let matchedProjection =
-          persistedEntryCanon === canonicalStringify(currentProj.entry) &&
-          persistedBeatCanon === canonicalStringify(currentProj.beat);
-
-        if (!matchedProjection && board !== undefined) {
-          // Check strict all-enemy-concealed occurrence-time visibility (reveal-after-event)
-          const allConcealedProj = materializeSingleEventForRole(
-            authEvt,
-            r,
-            localSeq,
-            globalToLocal,
-            {
-              ...baseProjOpts,
-              overrideConcealedEnemyUnitIds: allEnemyUnitIds,
-            },
-          );
-          if (
-            persistedEntryCanon === canonicalStringify(allConcealedProj.entry) &&
-            persistedBeatCanon === canonicalStringify(allConcealedProj.beat)
-          ) {
-            matchedProjection = true;
-          } else {
-            // Check inferred occurrence-time visibility subset (e.g. temporary reveal-then-hide)
-            const combinedPersisted = `${persistedEntryCanon}\n${persistedBeatCanon}`;
-            const inferredConcealed = new Set<EntityId>();
-            const claimedVisibleWhileNowConcealed: EntityId[] = [];
-            for (const enemyId of allEnemyUnitIds) {
-              if (!hasTokenMatch(combinedPersisted, enemyId)) {
-                inferredConcealed.add(enemyId);
-              } else if (currentlyConcealed.has(enemyId)) {
-                claimedVisibleWhileNowConcealed.push(enemyId);
-              }
-            }
-            const inferredProj = materializeSingleEventForRole(
-              authEvt,
-              r,
-              localSeq,
-              globalToLocal,
-              {
-                ...baseProjOpts,
-                overrideConcealedEnemyUnitIds: inferredConcealed,
-              },
-            );
-            if (
-              persistedEntryCanon === canonicalStringify(inferredProj.entry) &&
-              persistedBeatCanon === canonicalStringify(inferredProj.beat)
-            ) {
-              // Every enemy unit shown in persisted history despite currently being concealed
-              // must have an authorized historical disclosure basis.
-              const allAuthorized = claimedVisibleWhileNowConcealed.every((uid) => {
-                if (authEvt.payload["revealed"] === true) {
-                  return true;
-                }
-                const lkSeq = lastKnownByEntity.get(uid);
-                if (lkSeq !== undefined && lkSeq <= localSeq) {
-                  return true;
-                }
-                if (
-                  authEvt.kind.startsWith("combat.") ||
-                  authEvt.kind.startsWith("search.") ||
-                  authEvt.kind.endsWith(".revealed")
-                ) {
-                  return true;
-                }
-                return false;
-              });
-              if (allAuthorized) {
-                matchedProjection = true;
-              }
-            }
-          }
-        }
-
-        if (!matchedProjection) {
+        if (
+          persistedEntryCanon !== canonicalStringify(expectedProj.entry) ||
+          persistedBeatCanon !== canonicalStringify(expectedProj.beat)
+        ) {
           throw new ReplayValidationError(
             "INVALID_CONTINUATION",
-            `projectedHistory for role "${r}" at seq ${localSeq} does not match authorized event projection.`,
+            `projectedHistory for role "${r}" at seq ${localSeq} does not match authoritative occurrence-time projection.`,
           );
         }
       }
@@ -1592,6 +1603,59 @@ export function deserializeSaveBlob(
       beatsByRole: { insurgent: [], hegemony: [] },
       projectedEventCount: 0,
     };
+  }
+
+  // Verify every lastKnownByRole entry for an enemy unit has a verified disclosure basis (TA-P1-3).
+  if (normalizedState.board !== undefined && normalizedState.lastKnownByRole !== undefined) {
+    const lkBoard = normalizedState.board;
+    const lkTemplates = expected?.unitTemplatesById;
+    for (const r of ["insurgent", "hegemony"] as const) {
+      for (const lkSnap of normalizedState.lastKnownByRole[r]) {
+        if (!Object.hasOwn(lkBoard.units, lkSnap.entityId)) {
+          continue;
+        }
+        const unit = lkBoard.units[lkSnap.entityId]!;
+        if (unit.role === r) {
+          continue;
+        }
+        if (lkSnap.observedSeq === 0) {
+          const visible = isUnitVisibleToViewer(unit, r, lkTemplates?.get(unit.templateId), {
+            ...(lkTemplates !== undefined ? { unitTemplatesById: lkTemplates } : {}),
+            ...(normalizedState.revealGrants !== undefined
+              ? { revealGrants: normalizedState.revealGrants }
+              : {}),
+          });
+          if (!visible) {
+            throw new ReplayValidationError(
+              "INVALID_CONTINUATION",
+              `lastKnownByRole.${r} snapshot at observedSeq 0 lacks initial disclosure basis for unit "${lkSnap.entityId}".`,
+            );
+          }
+        } else {
+          const projEvt = projectedHistory?.eventsByRole[r][lkSnap.observedSeq - 1];
+          const projBeat = projectedHistory?.beatsByRole[r][lkSnap.observedSeq - 1];
+          if (
+            projEvt === undefined ||
+            projBeat === undefined ||
+            projEvt.turn !== lkSnap.observedTurn
+          ) {
+            throw new ReplayValidationError(
+              "INVALID_CONTINUATION",
+              `lastKnownByRole.${r} snapshot at observedSeq ${lkSnap.observedSeq} does not match a verified event.`,
+            );
+          }
+          const disclosesEntity =
+            hasTokenBoundaryMatch(canonicalStringify(projEvt), lkSnap.entityId) ||
+            hasTokenBoundaryMatch(canonicalStringify(projBeat), lkSnap.entityId);
+          if (!disclosesEntity) {
+            throw new ReplayValidationError(
+              "INVALID_CONTINUATION",
+              `lastKnownByRole.${r} snapshot for unit "${lkSnap.entityId}" lacks viewer disclosure at observedSeq ${lkSnap.observedSeq}.`,
+            );
+          }
+        }
+      }
+    }
   }
 
   return {

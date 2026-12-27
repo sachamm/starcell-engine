@@ -39,7 +39,47 @@ type SpdxAst =
   | { readonly kind: "or"; readonly left: SpdxAst; readonly right: SpdxAst }
   | { readonly kind: "and"; readonly left: SpdxAst; readonly right: SpdxAst };
 
-const SPDX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9.+-]*$/;
+const SPDX_ID_RE = /^[A-Za-z0-9][A-Za-z0-9.-]*\+?$/;
+
+function isValidSpdxLeafId(id: string): boolean {
+  if (!SPDX_ID_RE.test(id)) {
+    return false;
+  }
+  if (id.includes("--") || id.endsWith("-") || id.endsWith(".")) {
+    return false;
+  }
+  if (id.startsWith("DocumentRef-") || id.startsWith("LicenseRef-")) {
+    return id.length > id.indexOf("-") + 1;
+  }
+  // Reject invented/unrecognized license identifiers even in optional OR branches.
+  if (
+    ALLOWED_LICENSES.has(id) ||
+    BANNED_LICENSE_RE.test(id)
+  ) {
+    return true;
+  }
+  return KNOWN_OTHER_SPDX_IDS.has(id);
+}
+
+const KNOWN_OTHER_SPDX_IDS: ReadonlySet<string> = new Set([
+  "CC0-1.0",
+  "CC-BY-3.0",
+  "CC-BY-4.0",
+  "CC-BY-SA-4.0",
+  "BlueOak-1.0.0",
+  "Unlicense",
+  "WTFPL",
+  "Zlib",
+  "Python-2.0",
+  "PSF-2.0",
+  "Artistic-2.0",
+  "EPL-1.0",
+  "EPL-2.0",
+  "CDDL-1.0",
+  "BSL-1.0",
+  "BSD-3-Clause-Clear",
+  "Apache-2.0-only",
+]);
 
 function tokenizeSpdxExpression(expression: string): SpdxToken[] | null {
   const tokens: SpdxToken[] = [];
@@ -74,7 +114,7 @@ function tokenizeSpdxExpression(expression: string): SpdxToken[] | null {
     } else if (word === "WITH" || word.toUpperCase() === "OR" || word.toUpperCase() === "AND" || word.toUpperCase() === "WITH") {
       // Lowercase/mixed-case operators and unsupported WITH clauses are rejected strictly.
       return null;
-    } else if (SPDX_ID_RE.test(word)) {
+    } else if (isValidSpdxLeafId(word)) {
       tokens.push({ kind: "id", value: word });
     } else {
       return null;

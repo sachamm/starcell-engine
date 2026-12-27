@@ -38,6 +38,8 @@ export function buildMissionProfile(
   const memberIds = (params["memberIds"] as readonly OperativeId[] | undefined) ?? [];
   const isCamp = params["isCamp"] === true;
   const declaredItemIds = (params["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
+  const coAssignedCodesInEnviron =
+    params["coAssignedCodesInEnviron"] as readonly MissionCode[] | undefined;
 
   const env = board.environs[environId];
   const envDef = findEnvironDef(context.campaign, environId);
@@ -108,6 +110,7 @@ export function buildMissionProfile(
     planetId: env.planetId,
     missionCode,
     memberIds: survivingMemberIds,
+    ...(coAssignedCodesInEnviron !== undefined ? { coAssignedCodesInEnviron } : {}),
     ...(survivingMemberIds[0] !== undefined ? { actorOperativeId: survivingMemberIds[0] } : {}),
   };
 

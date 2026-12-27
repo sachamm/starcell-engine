@@ -121,7 +121,7 @@ test("R2-P1-1: Host rejects cross-planet foot move of enemy operative and missio
     const p = rv.observed.visiblePrompts![0]!;
     const payload =
       kind === "ops.reorganize"
-        ? {}
+        ? { pass: true }
         : kind === "reaction.move"
           ? { pass: true }
           : kind === "missions.rearrange"
@@ -724,8 +724,8 @@ test("R2-P1-7 & R2-P1-9: missions.assign carries targetOperativeId, isCamp, decl
     assert.equal(assignPromptStep.step.decision.prompt.kind, "missions.assign");
   }
 
-  // Assigning Assassination (A) with targetOperativeId + declaredPossessionIds + Camp mission (D) + duplicate A (rejected!)
-  const afterAssign = kernel.phaseDriver.advance(assignPromptStep.state, services, {
+  // TB-P2-2: Batch containing duplicate code A MUST reject atomically (0 groups created, re-prompts)
+  const rejectedDup = kernel.phaseDriver.advance(assignPromptStep.state, services, {
     kind: "action",
     role: "insurgent",
     action: {
@@ -746,11 +746,38 @@ test("R2-P1-7 & R2-P1-9: missions.assign carries targetOperativeId, isCamp, decl
             memberIds: [],
           },
           {
-            // Duplicate code A in env_01 MUST be ignored/rejected!
             environId: "env_01",
             missionCode: "A",
             memberIds: ["op_ins_02"],
             targetOperativeId: "op_heg_01",
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(Object.keys(rejectedDup.state.board!.missionGroups).length, 0);
+  assert.equal(rejectedDup.step.kind, "await");
+
+  // Assigning Assassination (A) with targetOperativeId + declaredPossessionIds + Camp mission (D) succeeds
+  const afterAssign = kernel.phaseDriver.advance(assignPromptStep.state, services, {
+    kind: "action",
+    role: "insurgent",
+    action: {
+      kind: "missions.assign",
+      payload: {
+        assignments: [
+          {
+            environId: "env_01",
+            missionCode: "A",
+            memberIds: ["op_ins_01"],
+            targetOperativeId: "op_heg_01",
+            declaredPossessionIds: ["sniper_weapon"],
+          },
+          {
+            environId: "env_01",
+            missionCode: "D",
+            isCamp: true,
+            memberIds: [],
           },
         ],
       },

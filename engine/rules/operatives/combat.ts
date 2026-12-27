@@ -179,7 +179,7 @@ export function buildOperativeCombatProfile(
       return c !== undefined && getEffectiveOperativeStat(o, c, "leadership") >= 1;
     });
     attackerCombat = lookupSquadProfile(
-      milStr,
+      Math.max(1, milStr),
       hasLeader,
       context.ruleset.config.tableOverrides,
     ).combat;
@@ -1485,7 +1485,7 @@ function finalizeCombatRound(
         return c !== undefined && !o.disabledThisPhase && getEffectiveOperativeStat(o, c, "leadership") >= 1;
       });
     const squadEndurance = lookupSquadProfile(
-      milStr,
+      Math.max(1, milStr),
       hasLeader,
       context.ruleset.config.tableOverrides,
     ).endurance;
