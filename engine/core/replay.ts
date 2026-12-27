@@ -222,7 +222,10 @@ export class ReplayValidationError extends Error {
   }
 }
 
+export const CURRENT_PROJECTION_POLICY_VERSION = 2 as const;
+
 export interface ProjectedRoleHistorySnapshot {
+  readonly projectionVersion: typeof CURRENT_PROJECTION_POLICY_VERSION;
   readonly eventsByRole: Readonly<Record<Role, readonly EventLogEntry[]>>;
   readonly beatsByRole: Readonly<Record<Role, readonly PresentationBeat[]>>;
   readonly projectedEventCount: number;
@@ -933,6 +936,7 @@ export function deserializeSaveBlob(
     const rawPh = snap["projectedHistory"];
     if (
       !isPlainRecord(rawPh) ||
+      rawPh["projectionVersion"] !== CURRENT_PROJECTION_POLICY_VERSION ||
       !isPlainRecord(rawPh["eventsByRole"]) ||
       !isPlainRecord(rawPh["beatsByRole"]) ||
       !Array.isArray(rawPh["eventsByRole"]["insurgent"]) ||
@@ -945,7 +949,7 @@ export function deserializeSaveBlob(
     ) {
       throw new ReplayValidationError(
         "INVALID_CONTINUATION",
-        "Malformed projectedHistory in save snapshot.",
+        "Malformed or incompatible projectedHistory in save snapshot.",
       );
     }
 
@@ -1029,6 +1033,7 @@ export function deserializeSaveBlob(
   } else if (authoritativeEvents.length === 0) {
     // Legacy save with zero events migrates cleanly to v2 with an explicit empty projectedHistory.
     projectedHistory = {
+      projectionVersion: CURRENT_PROJECTION_POLICY_VERSION,
       eventsByRole: { insurgent: [], hegemony: [] },
       beatsByRole: { insurgent: [], hegemony: [] },
       projectedEventCount: 0,

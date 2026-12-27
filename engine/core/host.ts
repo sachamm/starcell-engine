@@ -43,6 +43,7 @@ import type {
 import {
   computeCanonicalHash,
   computeStateHash,
+  CURRENT_PROJECTION_POLICY_VERSION,
   deserializeSaveBlob,
   ReplayValidationError,
   serializeSaveBlob,
@@ -1176,6 +1177,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       stateHashesByRevision,
       promptTokenState: deepCloneJson(this.#promptTokens),
       projectedHistory: {
+        projectionVersion: CURRENT_PROJECTION_POLICY_VERSION,
         eventsByRole: {
           insurgent: deepCloneJson(this.#projectedEventsByRole.insurgent),
           hegemony: deepCloneJson(this.#projectedEventsByRole.hegemony),

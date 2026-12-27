@@ -870,6 +870,19 @@ test("FS1 Wave 3F regressions: save projectedHistory strictness, template-only r
     (err: unknown) => err instanceof ReplayValidationError && err.code === "INVALID_CONTINUATION",
   );
 
+  // Pre-change projectedHistory with outdated/missing projectionVersion rejected
+  const oldProjSnap = {
+    ...parsedSnap,
+    projectedHistory: {
+      ...(parsedSnap["projectedHistory"] as Record<string, unknown>),
+      projectionVersion: 1,
+    },
+  };
+  assert.throws(
+    () => host.importSave(serializeSaveBlob(oldProjSnap as unknown as AuthoritativeSaveSnapshot)),
+    (err: unknown) => err instanceof ReplayValidationError && err.code === "INVALID_CONTINUATION",
+  );
+
   // FS1-P2-3: replay driver omitting getReplayHeader() still rejects tampered rulesVersion or setup
   const replay = host.getReplayRecord();
   const driverNoHeader = {
