@@ -1163,11 +1163,11 @@ export function createFixtureLocalPersistence(
       try {
         await storageClient.importSave(decoded.hostBlob);
         return { ok: true };
-      } catch (err) {
+      } catch {
         return {
           ok: false,
           code: "IMPORT_FAILED",
-          message: `Load failed: ${err instanceof Error ? err.message : "invalid snapshot"}`,
+          message: "Load failed: saved snapshot is invalid or incompatible with this session.",
           offerExport: false,
         };
       }
@@ -1193,11 +1193,11 @@ export function createFixtureLocalPersistence(
       try {
         await storageClient.importSave(decoded.hostBlob);
         return { ok: true };
-      } catch (err) {
+      } catch {
         return {
           ok: false,
           code: "IMPORT_FAILED",
-          message: `Import failed: ${err instanceof Error ? err.message : "invalid snapshot"}`,
+          message: "Import failed: snapshot file is invalid or incompatible with this session.",
           offerExport: false,
         };
       }

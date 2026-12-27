@@ -139,12 +139,51 @@ export function exportAiContinuationEnvelope(
   return undefined;
 }
 
+export function validateAiContinuationCompatibility(
+  agent: SoloAiAgentLike,
+  envelope: AiContinuationEnvelope | undefined,
+): string | null {
+  if (envelope === undefined) {
+    return null;
+  }
+  if (
+    envelope === null ||
+    typeof envelope !== "object" ||
+    (envelope.format !== "exportState" && envelope.format !== "snapshotMemory") ||
+    typeof envelope.agentId !== "string" ||
+    envelope.agentId.length === 0 ||
+    typeof envelope.policyVersion !== "string" ||
+    envelope.policyVersion.length === 0
+  ) {
+    return "Invalid AI continuation envelope.";
+  }
+  if (envelope.agentId !== agent.id) {
+    return "AI continuation agent identity does not match this session.";
+  }
+  if (agent.policyVersion !== undefined && envelope.policyVersion !== agent.policyVersion) {
+    return "AI continuation policy version does not match this session.";
+  }
+  const hasImport = typeof agent.importState === "function";
+  const hasRestore = typeof agent.restoreMemory === "function";
+  if (
+    (envelope.format === "exportState" && !hasImport && !hasRestore) ||
+    (envelope.format === "snapshotMemory" && !hasRestore && !hasImport)
+  ) {
+    return "AI agent does not support restoring this continuation format.";
+  }
+  return null;
+}
+
 export function restoreAiContinuationEnvelope(
   agent: SoloAiAgentLike,
   envelope: AiContinuationEnvelope | undefined,
 ): void {
   if (envelope === undefined) {
     return;
+  }
+  const err = validateAiContinuationCompatibility(agent, envelope);
+  if (err !== null) {
+    throw new Error(err);
   }
   if (envelope.format === "exportState" && typeof agent.importState === "function") {
     agent.importState(envelope.state);
@@ -158,6 +197,60 @@ export function restoreAiContinuationEnvelope(
     agent.importState(envelope.state);
   } else if (typeof agent.restoreMemory === "function") {
     agent.restoreMemory(envelope.state);
+  }
+}
+
+async function transactionalRestoreHostAndAi(
+  hostStorage: SessionStorageClient,
+  hostBlob: OpaqueSaveBlob,
+  aiAgent: SoloAiAgentLike | undefined,
+  aiContinuation: AiContinuationEnvelope | undefined,
+): Promise<void> {
+  if (aiAgent !== undefined && aiContinuation !== undefined) {
+    const compatErr = validateAiContinuationCompatibility(aiAgent, aiContinuation);
+    if (compatErr !== null) {
+      throw new Error(compatErr);
+    }
+  }
+
+  // Snapshot prior state for rollback if host or AI restoration throws
+  let prevHostBlob: OpaqueSaveBlob | null = null;
+  let prevAiEnvelope: AiContinuationEnvelope | undefined;
+  try {
+    prevHostBlob = await hostStorage.exportSave();
+  } catch {
+    prevHostBlob = null;
+  }
+  if (aiAgent !== undefined) {
+    try {
+      prevAiEnvelope = exportAiContinuationEnvelope(aiAgent);
+    } catch {
+      prevAiEnvelope = undefined;
+    }
+  }
+
+  try {
+    await hostStorage.importSave(hostBlob);
+    if (aiAgent !== undefined && aiContinuation !== undefined) {
+      restoreAiContinuationEnvelope(aiAgent, aiContinuation);
+    }
+  } catch (err) {
+    // Roll back both host and AI to pre-import snapshot on any failure
+    if (prevHostBlob !== null) {
+      try {
+        await hostStorage.importSave(prevHostBlob);
+      } catch {
+        // Best-effort rollback
+      }
+    }
+    if (aiAgent !== undefined && prevAiEnvelope !== undefined) {
+      try {
+        restoreAiContinuationEnvelope(aiAgent, prevAiEnvelope);
+      } catch {
+        // Best-effort rollback
+      }
+    }
+    throw err;
   }
 }
 
@@ -193,8 +286,12 @@ export function createSoloSessionStorageWrapper(
           readonly hostBlob: OpaqueSaveBlob;
           readonly aiContinuation?: AiContinuationEnvelope;
         };
-        await hostStorage.importSave(parsed.hostBlob);
-        restoreAiContinuationEnvelope(aiAgent, parsed.aiContinuation);
+        await transactionalRestoreHostAndAi(
+          hostStorage,
+          parsed.hostBlob,
+          aiAgent,
+          parsed.aiContinuation,
+        );
       } else {
         await hostStorage.importSave(blob);
       }
@@ -305,17 +402,19 @@ export function createTrustedLocalPersistence(options: {
         };
       }
       try {
-        await hostStorage.importSave(decoded.hostBlob);
-        if (aiAgent !== undefined) {
-          restoreAiContinuationEnvelope(aiAgent, decoded.aiContinuation);
-        }
+        await transactionalRestoreHostAndAi(
+          hostStorage,
+          decoded.hostBlob,
+          aiAgent,
+          decoded.aiContinuation,
+        );
         onAfterImport?.();
         return { ok: true };
-      } catch (err) {
+      } catch {
         return {
           ok: false,
           code: "IMPORT_FAILED",
-          message: `Load failed: ${err instanceof Error ? err.message : "invalid snapshot"}`,
+          message: "Load failed: saved snapshot is invalid or incompatible with this session.",
           offerExport: false,
         };
       }
@@ -346,17 +445,19 @@ export function createTrustedLocalPersistence(options: {
         };
       }
       try {
-        await hostStorage.importSave(decoded.hostBlob);
-        if (aiAgent !== undefined) {
-          restoreAiContinuationEnvelope(aiAgent, decoded.aiContinuation);
-        }
+        await transactionalRestoreHostAndAi(
+          hostStorage,
+          decoded.hostBlob,
+          aiAgent,
+          decoded.aiContinuation,
+        );
         onAfterImport?.();
         return { ok: true };
-      } catch (err) {
+      } catch {
         return {
           ok: false,
           code: "IMPORT_FAILED",
-          message: `Import failed: ${err instanceof Error ? err.message : "invalid snapshot"}`,
+          message: "Import failed: snapshot file is invalid or incompatible with this session.",
           offerExport: false,
         };
       }

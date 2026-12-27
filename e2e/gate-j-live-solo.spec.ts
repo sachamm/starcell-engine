@@ -235,7 +235,10 @@ async function playLiveHumanSteps(
     await commitBtn.click();
     await expect(dialog).toBeHidden({ timeout: 5000 });
 
-    // Assert submission was accepted (never silently ignore rejected actions)
+    // Wait for positive acceptance evidence (never count a delayed rejection as success)
+    await expect(page.getByTestId("aria-live-region")).toContainText(/Submitted |Loaded |Undid /i, {
+      timeout: 5000,
+    });
     const liveRegionText = await page.getByTestId("aria-live-region").innerText();
     expect(liveRegionText).not.toMatch(/Submission rejected/i);
     submittedSteps += 1;
@@ -308,7 +311,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     expect(logCount).toBeGreaterThan(0);
 
     // R3-P2-3 & R3-P2-6: Save announces "Saved snapshot." with ZERO checksum
-    await page.getByRole("button", { name: "Save" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
     await assertNoCanaryLeaks(page, consoleLogs, INSURGENT_FORBIDDEN_CANARIES);
 
@@ -325,7 +328,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await assertNoCanaryLeaks(page, consoleLogs, INSURGENT_FORBIDDEN_CANARIES);
   });
 
-  test("Live Solo (Hegemony vs. Insurgent AI on scn_flashpoint): initiates Military & Operative Search, AI progression & twin-world canary scan", async ({
+  test("Live Solo (Hegemony vs. Insurgent AI on scn_flashpoint): real turns, AI progression & twin-world canary scan", async ({
     page,
   }) => {
     const consoleLogs: string[] = [];
@@ -358,7 +361,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     expect(runResult.submittedSteps).toBeGreaterThanOrEqual(4);
     expect(runResult.sawOddsCard).toBe(true);
 
-    await page.getByRole("button", { name: "Save" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
 
     await page.getByRole("tab", { name: "Log" }).click();
@@ -445,6 +448,20 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
         await commitBtn.click();
         await expect(dialog).toBeHidden({ timeout: 5000 });
       }
+      await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
+      const acceptedOrComplete = await Promise.race([
+        page
+          .getByTestId("aria-live-region")
+          .filter({ hasText: /Submitted /i })
+          .waitFor({ state: "attached", timeout: 5000 })
+          .then(() => true)
+          .catch(() => false),
+        terminal
+          .waitFor({ state: "visible", timeout: 5000 })
+          .then(() => true)
+          .catch(() => false),
+      ]);
+      expect(acceptedOrComplete, `No positive acceptance evidence at full-loop step ${i + 1}`).toBe(true);
       const liveText = await page.getByTestId("aria-live-region").innerText();
       expect(liveText).not.toMatch(/Submission rejected/i);
       steps += 1;
@@ -511,7 +528,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     expect(reachedSearch, "Expected live scn_spark session to reach search.declare").toBe(true);
 
     // Save pre-search state so we can deterministically execute BOTH Military Search and Operative Search
-    await page.getByRole("button", { name: "Save" }).click();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
     await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
 
     // 1. Initiate Military Search (and verify no implicit Pass auto-apply + Back & Reset Draft)
@@ -543,6 +560,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await milBtn.click();
     await commitBtn1.click();
     await expect(dialog1).toBeHidden();
+    await expect(page.getByTestId("aria-live-region")).toContainText(/Submitted search\.declare/i);
     await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
 
     // 2. Load pre-search save and initiate Operative Search
@@ -559,6 +577,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await expect(commitBtn2).toBeEnabled();
     await commitBtn2.click();
     await expect(dialog2).toBeHidden();
+    await expect(page.getByTestId("aria-live-region")).toContainText(/Submitted search\.declare/i);
     await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
 
     expect(pageErrors).toEqual([]);

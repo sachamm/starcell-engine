@@ -32,6 +32,7 @@ import {
   type PlaybackSpeed,
   type PlaybackState,
 } from "../view-model/playback.js";
+import { createFixtureLocalPersistence } from "./fixture-client.js";
 import { BUNDLED_SCENARIO_OPTIONS } from "./campaign-bundle.js";
 import type {
   AiTurnStatus,
@@ -178,10 +179,24 @@ export function App({ clientFactory }: AppProps) {
 
   const openDrawerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const openHelpTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const lastAutoSuppressedPromptIdRef = useRef<string | null>(null);
   const suppressedEditedPromptIdRef = useRef<string | null>(null);
   const modalOpenRef = useRef<boolean>(false);
   modalOpenRef.current = drawerOpen || helpOpen;
+
+  const effectivePersistence = useMemo(() => {
+    if (session === null) {
+      return null;
+    }
+    if (session.localPersistence !== undefined && session.localPersistence !== null) {
+      return session.localPersistence;
+    }
+    if (session.storage !== null) {
+      return createFixtureLocalPersistence(session.storage);
+    }
+    return null;
+  }, [session]);
 
   // Bind strictly to a single SeatClient<R> session (Live Solo vs. AI or Fixture Preview)
   useEffect(() => {
@@ -366,12 +381,11 @@ export function App({ clientFactory }: AppProps) {
   ]);
 
   const handleExportSave = useCallback(async () => {
-    const persistence = session?.localPersistence ?? null;
-    if (persistence === null) {
+    if (effectivePersistence === null) {
       setStatusMessage("Export unavailable for this session.");
       return;
     }
-    const exported = await persistence.exportOpaqueDownloadPayload();
+    const exported = await effectivePersistence.exportOpaqueDownloadPayload();
     if (!exported.ok) {
       setStatusMessage(exported.message);
       return;
@@ -396,16 +410,15 @@ export function App({ clientFactory }: AppProps) {
       }
     }
     setStatusMessage("Exported save snapshot.");
-  }, [session, scenarioId, seatRole]);
+  }, [effectivePersistence, scenarioId, seatRole]);
 
   const handleSave = useCallback(async () => {
-    const persistence = session?.localPersistence ?? null;
-    if (persistence === null) {
+    if (effectivePersistence === null) {
       setStatusMessage("Local save storage unavailable for this session.");
       return;
     }
     const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
-    const result = await persistence.saveToLocalSlot(key);
+    const result = await effectivePersistence.saveToLocalSlot(key);
     if (!result.ok) {
       setStatusMessage(result.message);
       setStorageRecoveryMessage(result.offerExport ? result.message : null);
@@ -413,36 +426,68 @@ export function App({ clientFactory }: AppProps) {
     }
     setStorageRecoveryMessage(null);
     setStatusMessage("Saved snapshot.");
-  }, [session, sessionMode, scenarioId, seatRole]);
+  }, [effectivePersistence, sessionMode, scenarioId, seatRole]);
 
-  const handleLoad = useCallback(async () => {
-    const persistence = session?.localPersistence ?? null;
-    if (persistence === null) {
-      setStatusMessage("Local save storage unavailable for this session.");
-      return;
-    }
-    const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
-    const result = await persistence.loadFromLocalSlot(key);
-    if (!result.ok) {
-      setStatusMessage(result.message);
-      return;
-    }
-    try {
-      const roleView = await session!.client.getView();
-      const events = await session!.client.getEvents(0);
+  const refreshAfterRestore = useCallback(
+    async (verb: "Loaded" | "Imported") => {
+      if (session === null) {
+        return;
+      }
+      // Clear turn-scoped suppression preferences & prompt refs before restored prompts become actionable
+      setSuppressedItemTriggers({});
+      lastAutoSuppressedPromptIdRef.current = null;
+      suppressedEditedPromptIdRef.current = null;
+      setDrawerOpen(false);
+      const roleView = await session.client.getView();
+      const events = await session.client.getEvents(0);
       setCatalog(roleView.catalog);
       setSeededEvents(events);
       setStorageRecoveryMessage(null);
       setPlayback((prev) =>
         createPlaybackState(prev.speed, roleView.observed, roleView.view),
       );
-      setStatusMessage(`Loaded snapshot (Turn ${roleView.observed.turn}).`);
-    } catch (err) {
-      setStatusMessage(
-        `Load failed: ${err instanceof Error ? err.message : "invalid snapshot"}`,
-      );
+      setStatusMessage(`${verb} snapshot (Turn ${roleView.observed.turn}).`);
+    },
+    [session],
+  );
+
+  const handleLoad = useCallback(async () => {
+    if (effectivePersistence === null) {
+      setStatusMessage("Local save storage unavailable for this session.");
+      return;
     }
-  }, [session, sessionMode, scenarioId, seatRole]);
+    const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
+    const result = await effectivePersistence.loadFromLocalSlot(key);
+    if (!result.ok) {
+      setStatusMessage(result.message);
+      return;
+    }
+    try {
+      await refreshAfterRestore("Loaded");
+    } catch {
+      setStatusMessage("Load failed: unable to refresh session state.");
+    }
+  }, [effectivePersistence, sessionMode, scenarioId, seatRole, refreshAfterRestore]);
+
+  const handleImportSaveText = useCallback(
+    async (raw: string) => {
+      if (effectivePersistence === null) {
+        setStatusMessage("Import unavailable for this session.");
+        return;
+      }
+      const result = await effectivePersistence.importOpaqueDownloadPayload(raw.trim());
+      if (!result.ok) {
+        setStatusMessage(result.message);
+        return;
+      }
+      try {
+        await refreshAfterRestore("Imported");
+      } catch {
+        setStatusMessage("Import failed: unable to refresh session state.");
+      }
+    },
+    [effectivePersistence, refreshAfterRestore],
+  );
 
   const handleCloseDrawer = useCallback(() => setDrawerOpen(false), []);
   const handleCloseHelp = useCallback(() => setHelpOpen(false), []);
@@ -688,9 +733,36 @@ export function App({ clientFactory }: AppProps) {
           </button>
 
           {sessionMode === "live" && (
-            <button type="button" onClick={() => void handleLoad()}>
-              Load
-            </button>
+            <>
+              <button type="button" onClick={() => void handleLoad()}>
+                Load
+              </button>
+              <button
+                type="button"
+                onClick={() => importFileInputRef.current?.click()}
+              >
+                Import Save
+              </button>
+              <input
+                ref={importFileInputRef}
+                type="file"
+                accept=".scsave,text/plain"
+                class="sr-only"
+                aria-label="Import Save File"
+                onChange={(e) => {
+                  const input = e.currentTarget as HTMLInputElement;
+                  const file = input.files?.[0];
+                  input.value = "";
+                  if (file === undefined) {
+                    return;
+                  }
+                  void file
+                    .text()
+                    .then((text) => handleImportSaveText(text))
+                    .catch(() => setStatusMessage("Import failed: unable to read selected file."));
+                }}
+              />
+            </>
           )}
 
           <button

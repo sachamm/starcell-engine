@@ -697,6 +697,26 @@ test("R3-P2-7: resolveTerminalOutcome renders projected instant victory, simulta
   );
   assert.equal(fallbackSimultaneous.winner, "hegemony");
   assert.ok(fallbackSimultaneous.reason.includes("Simultaneous instant victory tie-break"));
+
+  // Negative status words ("incomplete", "unsatisfied") must NOT trigger instant victory
+  const negativeStatus = resolveTerminalOutcome(
+    baseObserved,
+    catalog,
+    {
+      kind: "exact",
+      value: {
+        insurgentVp: 4,
+        vpThreshold: 12,
+        turn: 6,
+        turnLimit: 6,
+        insurgentInstantVictoryStatus: ["All planets controlled: incomplete", "Objective unsatisfied"],
+        hegemonyInstantVictoryStatus: ["Eliminate all insurgent operatives: incomplete"],
+      },
+    },
+    { vp: 4, threshold: 12 },
+  );
+  assert.equal(negativeStatus.winner, "hegemony");
+  assert.ok(negativeStatus.reason.includes("below VP threshold"));
 });
 
 test("R3-P2-8: live odds previews never hardcode missing inputs and display both lower & upper bounds on bounded military combat", () => {

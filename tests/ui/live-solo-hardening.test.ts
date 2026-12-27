@@ -371,4 +371,104 @@ test("R3-P2-6: storage QuotaExceededError and read errors fail cleanly with expo
   if (!loadRes.ok) {
     assert.equal(loadRes.code, "STORAGE_UNAVAILABLE");
   }
+
+  // Fresh session can restore from the exported payload (complete quota -> export -> import flow)
+  const freshLive = createStarSystemSession(campaign, "scn_spark", "quota-seed-different", {
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  const freshPersistence = createTrustedLocalPersistence({
+    hostStorage: freshLive.storageClient,
+    getDefaultStorage: () => null,
+  });
+  assert.equal(exported.ok, true);
+  if (exported.ok) {
+    const importRes = await freshPersistence.importOpaqueDownloadPayload(exported.payload);
+    assert.equal(importRes.ok, true);
+  }
+});
+
+test("Pre-review P2-1 & P3-4: failed import rolls back host & AI state cleanly and never leaks raw exception diagnostics", async () => {
+  const campaign = loadSandboxCampaign();
+  const live = createStarSystemSession(campaign, "scn_spark", "rollback-seed-1", {
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  const aiAgent = new StarSystemHeuristicAgent({
+    id: "heuristic_hegemony",
+    role: "hegemony",
+    seed: "rollback-seed-1:ai:hegemony",
+  });
+
+  // Advance one setup step on whichever role acts first so running match has revision > 1
+  const hegV0 = await live.hegemonyClient.getView();
+  const insV0 = await live.insurgentClient.getView();
+  const activeClient: SeatClient<Role> =
+    (hegV0.observed.visiblePrompts?.length ?? 0) > 0 ? live.hegemonyClient : live.insurgentClient;
+  const v0 = (hegV0.observed.visiblePrompts?.length ?? 0) > 0 ? hegV0 : insV0;
+  const p0 = v0.observed.visiblePrompts![0]!;
+  const legal0 = live.kernel.intents.legalFor(v0.observed, p0, v0.catalog);
+  const firstAction = new StarSystemHeuristicAgent({
+    id: "setup_step",
+    role: p0.role,
+    seed: "setup-step-1",
+  }).selectDecision({
+    observed: v0.observed,
+    prompt: p0,
+    legal: legal0,
+    catalog: v0.catalog,
+    queries: live.queries,
+  });
+  const sub = await activeClient.submit({
+    expectedView: v0.view,
+    promptId: p0.promptId,
+    action: firstAction,
+  });
+  assert.equal(sub.ok, true);
+  const viewBeforeFailedImport = await activeClient.getView();
+
+  // Create a throwing AI agent whose error contains a secret diagnostic canary
+  const failingRestoreAgent: SoloAiAgentLike = {
+    id: aiAgent.id,
+    role: aiAgent.role,
+    policyVersion: aiAgent.policyVersion,
+    selectDecision: (i) => aiAgent.selectDecision(i),
+    snapshotMemory: () => aiAgent.snapshotMemory(),
+    restoreMemory: () => {
+      throw new Error("INTERNAL_CANARY_SECRET_DIAGNOSTIC");
+    },
+  };
+
+  // Export a valid snapshot from an earlier state (different revision)
+  const otherLive = createStarSystemSession(campaign, "scn_spark", "rollback-seed-other", {
+    sessionMode: "solo",
+    humanRole: "insurgent",
+  });
+  const otherPersist = createTrustedLocalPersistence({
+    hostStorage: otherLive.storageClient,
+    aiAgent,
+    getDefaultStorage: () => null,
+  });
+  const exportedOther = await otherPersist.exportOpaqueDownloadPayload();
+  assert.equal(exportedOther.ok, true);
+
+  const runningPersist = createTrustedLocalPersistence({
+    hostStorage: live.storageClient,
+    aiAgent: failingRestoreAgent,
+    getDefaultStorage: () => null,
+  });
+
+  if (exportedOther.ok) {
+    const failedImport = await runningPersist.importOpaqueDownloadPayload(exportedOther.payload);
+    assert.equal(failedImport.ok, false);
+    if (!failedImport.ok) {
+      assert.equal(failedImport.code, "IMPORT_FAILED");
+      assert.equal(failedImport.message.includes("INTERNAL_CANARY_SECRET_DIAGNOSTIC"), false);
+    }
+  }
+
+  // Verify the previous running match was preserved (host rolled back to pre-import revision)
+  const viewAfterFailedImport = await activeClient.getView();
+  assert.equal(viewAfterFailedImport.view.revision, viewBeforeFailedImport.view.revision);
+  assert.equal(viewAfterFailedImport.observed.turn, viewBeforeFailedImport.observed.turn);
 });

@@ -133,14 +133,22 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     await page.getByRole("button", { name: "Commit Move Order" }).click();
     await expect(page.getByRole("dialog")).toBeHidden();
 
-    // Save announces "Saved snapshot." with zero checksum
+    // Save announces "Saved snapshot." with zero checksum; scan immediately after Save
     await page.getByRole("button", { name: "Save" }).click();
     await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
+    const saveDump = await dumpAllSurfaces(page, consoleLogs);
+    for (const canary of SECRET_CANARIES) {
+      expect(saveDump).not.toContain(canary);
+    }
 
     const undoBtn = page.getByRole("button", { name: "Undo" });
     await expect(undoBtn).toBeEnabled();
     await undoBtn.click();
     await expect(page.getByRole("button", { name: /Open Move Units/i })).toBeVisible();
+    const undoDump = await dumpAllSurfaces(page, consoleLogs);
+    for (const canary of SECRET_CANARIES) {
+      expect(undoDump).not.toContain(canary);
+    }
 
     // Navigate away and Back, then reload, scanning at every boundary
     await page.goto("/?mode=fixtures&preset=u1_orbital");

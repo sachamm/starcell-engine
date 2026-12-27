@@ -234,6 +234,21 @@ export function decodeTrustedSoloSaveEnvelope(raw: string): TrustedSoloSaveEnvel
       ) {
         return null;
       }
+      if (parsed.aiContinuation !== undefined) {
+        const ai = parsed.aiContinuation as Partial<AiContinuationEnvelope> | null;
+        if (
+          ai === null ||
+          typeof ai !== "object" ||
+          (ai.format !== "exportState" && ai.format !== "snapshotMemory") ||
+          typeof ai.agentId !== "string" ||
+          ai.agentId.length === 0 ||
+          typeof ai.policyVersion !== "string" ||
+          ai.policyVersion.length === 0 ||
+          !("state" in ai)
+        ) {
+          return null;
+        }
+      }
       return {
         formatVersion: 1,
         hostBlob: {
@@ -507,18 +522,11 @@ function formatWinnerHeadline(winner: Role | "draw"): string {
 }
 
 function hasTriggeredInstantVictory(statuses: readonly string[]): string | null {
+  const positiveRe = /\b(achieved|triggered|met|satisfied|completed)\b/i;
+  const negativeRe = /\b(not|unmet|pending|incomplete|unsatisfied|failed)\b/i;
   for (const status of statuses) {
-    const lower = status.toLowerCase();
-    if (
-      lower.includes("achieved") ||
-      lower.includes("triggered") ||
-      lower.includes("met") ||
-      lower.includes("satisfied") ||
-      lower.includes("complete")
-    ) {
-      if (!lower.includes("not ") && !lower.includes("unmet") && !lower.includes("pending")) {
-        return status;
-      }
+    if (positiveRe.test(status) && !negativeRe.test(status)) {
+      return status;
     }
   }
   return null;
