@@ -18,6 +18,9 @@ import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { validateCampaignPack } from "../../engine/loader/validate.js";
 import {
   compileRuleset,
+  createStarSystemGameState,
+  createStarSystemKernel,
+  createStarSystemSession,
   galacticRules,
   hqRules,
   provinceRules,
@@ -1619,4 +1622,190 @@ test("Phase 2D regression: empty Strategic Assignment catalog bypasses reconstru
   assert.equal(smoke.infiniteLoops, 0);
   assert.equal(smoke.invariantViolations, 0);
   assert.equal(smoke.replayParityPercent, 100);
+});
+
+// ============================================================================
+// 7. Codex PR #8 Review Round 3 Regressions
+// ============================================================================
+
+test("Phase 2D regression: smoke-tiers plans multi-event same-phase choices in execution order", () => {
+  const ev1: GalacticEventDef = {
+    id: "gev_ev1_set_loyalty",
+    name: "Synthetic Mutator Event",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "movement",
+    effects: [{ kind: "set_loyalty", level: 1, allowTriggerRebellion: false }],
+  };
+  const ev2: GalacticEventDef = {
+    id: "gev_ev2_branch_choice",
+    name: "Synthetic Dependent Choice Event",
+    duration: "until_game_turn_end",
+    visibility: "public",
+    targetPhase: "movement",
+    effects: [
+      {
+        kind: "conditional",
+        when: { kind: "planet_loyalty_in", levels: [1] },
+        then: [
+          {
+            kind: "choose_one",
+            chooser: "phasing",
+            onNoneFeasible: "skip",
+            options: [
+              {
+                id: "post_a",
+                effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 1 }],
+              },
+              {
+                id: "post_b",
+                effects: [{ kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 2 }],
+              },
+            ],
+          },
+        ],
+        else: [
+          {
+            kind: "choose_one",
+            chooser: "phasing",
+            onNoneFeasible: "skip",
+            options: [
+              {
+                id: "pre_a",
+                effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 1 }],
+              },
+              {
+                id: "pre_b",
+                effects: [{ kind: "adjust_resource", target: "hegemony", currency: "resources", delta: 2 }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const base = createSyntheticGalacticState([ev1, ev2]);
+  const state: GalacticState = {
+    ...base,
+    stage: "pt1_insurgent",
+    activeRole: "insurgent",
+    planets: {
+      ...base.planets,
+      planet_01: { ...base.planets["planet_01"]!, loyalty: 0 },
+    },
+    galacticEvents: {
+      catalog: { [ev1.id]: ev1, [ev2.id]: ev2 },
+      drawPile: [],
+      activeEvents: [
+        { eventId: ev1.id, name: ev1.name, duration: "until_game_turn_end", drawnOnTurn: 2, targetPhase: "movement" },
+        { eventId: ev2.id, name: ev2.name, duration: "until_game_turn_end", drawnOnTurn: 2, targetPhase: "movement" },
+      ],
+      resolvedEventIds: [],
+    },
+  };
+
+  const opts = buildEventOptionsForState(state, ["movement"]);
+  assert.equal(opts.chosenOptionIdByEventId?.["gev_ev2_branch_choice"], "post_a");
+
+  const moved = advanceGalacticSubPhase(state, "movement", opts);
+  assert.equal(moved.state.planets["planet_01"]!.loyalty, 1);
+  assert.equal(moved.state.resources.insurgent, 11);
+});
+
+test("Phase 2D regression: smoke-tiers preserves active, reserve, and excluded operative rosters", () => {
+  const base = createTestCampaign();
+  const baseScn = base.scenarios[0]!;
+  const hegChar = base.characters.find((c) => c.role === "hegemony")!;
+  const insChar = base.characters.find((c) => c.role === "insurgent")!;
+  const excludedChar = {
+    ...insChar,
+    id: "op_excluded_from_scn",
+    name: "Excluded Operative",
+  };
+  const reserveChar = {
+    ...insChar,
+    id: "op_reserve_only",
+    name: "Reserve Operative",
+  };
+  const rosterCampaign: CampaignPack = {
+    ...base,
+    manifest: { ...base.manifest, schemaVersion: "0.2.0" },
+    characters: [hegChar, insChar, excludedChar, reserveChar],
+    galaxy: {
+      ...base.galaxy,
+      provinces: [
+        {
+          id: "prov_alpha",
+          name: "Alpha Province",
+          capitalPlanetId: "planet_01",
+          taxScheduleSlot: 1,
+          adjacentProvinceIds: [],
+        },
+      ],
+      systems: base.galaxy.systems.map((s) => ({ ...s, provinceId: "prov_alpha" })),
+    },
+    scenarios: [
+      {
+        ...baseScn,
+        id: "scn_roster_split",
+        activeProvinceIds: ["prov_alpha"],
+        reserveOperativeIds: [reserveChar.id],
+        startingForces: {
+          hegemony: { units: [], operativeIds: [hegChar.id], transportIds: [] },
+          insurgent: { units: [], operativeIds: [], transportIds: [], possessionIds: [] },
+        },
+        ruleset: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier: "galactic", hqMode: "fixed_baseline" },
+      },
+    ],
+  };
+
+  const state = buildInitialGalacticStateFromCampaign(rosterCampaign, rosterCampaign.scenarios[0]!, 1);
+  assert.equal(state.operatives[hegChar.id]?.lane, "mission_stack");
+  assert.equal(state.operatives[reserveChar.id]?.lane, "reserve");
+  assert.equal(state.operatives[reserveChar.id]?.planetId, null);
+  assert.equal(state.operatives[reserveChar.id]?.environId, null);
+  assert.equal(state.operatives[insChar.id], undefined);
+  assert.equal(state.operatives[excludedChar.id], undefined);
+  assert.deepEqual(state.startingOperativeCountByRole, { hegemony: 1, insurgent: 0 });
+  assert.equal(
+    evaluateGalacticCondition(state, { kind: "pool_nonempty", role: "insurgent" }, { actorRole: "insurgent" }),
+    true,
+  );
+  const recruited = executeGalacticEventEffects(
+    state,
+    {
+      id: "gev_syn_recruit_reserve",
+      name: "Synthetic Recruit",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "any",
+      effects: [{ kind: "recruit_operative", count: 1 }],
+    },
+    { actorRole: "insurgent", planetId: "planet_01", environId: "env_01" },
+  );
+  assert.equal(recruited.state.operatives[reserveChar.id]?.lane, "mission_stack");
+});
+
+test("Phase 2D regression: Star System entry points reject province and galactic tiers", () => {
+  const campaign = createTestCampaign();
+  const baseScn = campaign.scenarios[0]!;
+  for (const tier of ["province", "galactic"] as const) {
+    const cfg: RulesetConfig = { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG, tier };
+    // Shared compiler remains tier-independent
+    assert.equal(compileRuleset(cfg).config.tier, tier);
+
+    assert.throws(
+      () => createStarSystemKernel(campaign, cfg),
+      (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_TIER",
+    );
+    assert.throws(
+      () => createStarSystemGameState({ campaign, scenarioId: baseScn.id, seed: 1, rulesetConfig: cfg }),
+      (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_TIER",
+    );
+    assert.throws(
+      () => createStarSystemSession(campaign, baseScn.id, 1, { rulesetConfig: cfg }),
+      (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_TIER",
+    );
+  }
 });
