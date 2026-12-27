@@ -7,12 +7,14 @@ import {
   applyLocalUprisingMilitia,
   buildGalacticPrompt,
   computeGalacticTerritorialVp,
+  DEFAULT_LEVEL2_PDB_UPKEEP_COST,
   executeGalacticEventEffects,
   executePlanetarySecretEffects,
   finishInsurgentPlayerTurn,
   finishResourceAdministrationStage,
   type GalacticState,
   isOperativeExcludedByQuestioning,
+  isPlanetEligibleForHegemonyPdbUpkeep,
   resolveGalacticEventStage,
   runHegemonyCheckpoint,
   selectFixedBaselineHq,
@@ -2125,5 +2127,100 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
       }).valid,
       false,
     );
+  });
+
+  it("establishes Level 2 PDB upkeep obligation on upgrade so upgraded bases cannot bypass compulsory maintenance", () => {
+    // 1. Exact Codex repro: upgrading p_05 (pdbLevel: 1, pdbUpkeepCost: 0) via adjustPdbPosture
+    const base = {
+      ...createGalacticTestState({
+        turn: 1,
+        stage: "resource_administration",
+        setupStage: "complete",
+        hegemonyResources: 20,
+      }),
+      activeRole: "hegemony" as const,
+      upkeepCompletedThisTurn: true,
+      resourceAdminSubStage: "pdb_posture" as const,
+      pdbPostureCompletedByRole: { hegemony: false, insurgent: false },
+    };
+    const upgraded = applyGalacticAction(base, {
+      kind: "galactic.adjustPdbPosture",
+      role: "hegemony",
+      adjustments: [{ planetId: "p_05", action: "upgrade_level" }],
+    }).state;
+    assert.equal(upgraded.planets["p_05"]?.pdbLevel, 2);
+    assert.equal(upgraded.planets["p_05"]?.pdbUpkeepCost, DEFAULT_LEVEL2_PDB_UPKEEP_COST);
+    assert.equal(isPlanetEligibleForHegemonyPdbUpkeep(upgraded.planets["p_05"]!), true);
+
+    // Next turn compulsory upkeep: skipping payment downgrades p_05 back to Level 1
+    const nextUpkeepState = {
+      ...upgraded,
+      turn: 2,
+      stage: "resource_administration" as const,
+      resourceAdminSubStage: "upkeep" as const,
+      upkeepCompletedThisTurn: false,
+    };
+    const unpaidRes = applyGalacticAction(nextUpkeepState, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: [],
+    });
+    assert.equal(unpaidRes.state.planets["p_05"]?.pdbLevel, 1);
+    assert.deepEqual(unpaidRes.beats[0]?.detail["droppedPdbPlanetIds"], ["p_01", "p_02", "p_03", "p_05"]);
+
+    // Paying upkeep for p_05 deducts DEFAULT_LEVEL2_PDB_UPKEEP_COST (2) and keeps Level 2
+    const resourcesBefore = nextUpkeepState.resources.hegemony;
+    const paidRes = applyGalacticAction(nextUpkeepState, {
+      kind: "galactic.payUpkeep",
+      paidUnitIds: [],
+      paidPdbPlanetIds: ["p_05"],
+    });
+    assert.equal(paidRes.state.planets["p_05"]?.pdbLevel, 2);
+    assert.equal(
+      paidRes.state.resources.hegemony,
+      resourcesBefore - DEFAULT_LEVEL2_PDB_UPKEEP_COST,
+    );
+
+    // 2. Permanent modify_pdb_level upgrade sets default upkeep when 0, preserves custom positive upkeep
+    const customUpkeepState = {
+      ...base,
+      planets: {
+        ...base.planets,
+        p_06: {
+          ...base.planets["p_06"]!,
+          pdbLevel: 1 as const,
+          pdbUpkeepCost: 3,
+        },
+      },
+    };
+    const upgradeEvent = (planetId: string) => ({
+      id: `ge_pdb_${planetId}`,
+      name: "Fortification Drive",
+      targetPhase: "galactic_event" as const,
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "modify_pdb_level" as const,
+          owner: "actor" as const,
+          delta: 1,
+        },
+      ],
+    });
+    const afterDefaultUpgrade = executeGalacticEventEffects(
+      customUpkeepState,
+      upgradeEvent("p_05"),
+      { planetId: "p_05", actorRole: "hegemony" },
+    ).state;
+    assert.equal(afterDefaultUpgrade.planets["p_05"]?.pdbLevel, 2);
+    assert.equal(afterDefaultUpgrade.planets["p_05"]?.pdbUpkeepCost, DEFAULT_LEVEL2_PDB_UPKEEP_COST);
+
+    const afterCustomUpgrade = executeGalacticEventEffects(
+      customUpkeepState,
+      upgradeEvent("p_06"),
+      { planetId: "p_06", actorRole: "hegemony" },
+    ).state;
+    assert.equal(afterCustomUpgrade.planets["p_06"]?.pdbLevel, 2);
+    assert.equal(afterCustomUpgrade.planets["p_06"]?.pdbUpkeepCost, 3);
   });
 });

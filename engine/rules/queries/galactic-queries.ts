@@ -48,8 +48,13 @@ export const DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS: PlanetClassWeightsDef = Obje
 
 export const HEGEMONY_DEFAULT_RESOURCE_CAP = 99;
 export const INSURGENT_DEFAULT_RESOURCE_CAP = 199;
+export const DEFAULT_LEVEL2_PDB_UPKEEP_COST = 2;
 export const DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD = 26;
 export const DEFAULT_GALACTIC_TURN_DEADLINE = 20;
+
+export function resolveLevel2PdbUpkeepCost(configuredUpkeepCost: number): number {
+  return configuredUpkeepCost > 0 ? configuredUpkeepCost : DEFAULT_LEVEL2_PDB_UPKEEP_COST;
+}
 
 export type TaxRateChoice = "full" | "reduced" | "waived";
 

@@ -21,7 +21,7 @@ import type {
 } from "../../core/ids.js";
 import type { PresentationBeat } from "../../core/presentation.js";
 import { nextInt, rollDie } from "../../core/rng.js";
-import { clampLoyalty } from "../queries/galactic-queries.js";
+import { clampLoyalty, resolveLevel2PdbUpkeepCost } from "../queries/galactic-queries.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/planet-control.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import type {
@@ -1971,7 +1971,13 @@ function applySingleGalacticEffect(
           };
         } else {
           const clamped = Math.max(0, Math.min(2, planet.pdbLevel + effect.delta)) as PdbLevel;
-          updatedPlanets[pid] = { ...planet, pdbLevel: clamped };
+          updatedPlanets[pid] = {
+            ...planet,
+            pdbLevel: clamped,
+            ...(clamped === 2
+              ? { pdbUpkeepCost: resolveLevel2PdbUpkeepCost(planet.pdbUpkeepCost) }
+              : {}),
+          };
         }
       }
       return { ok: true, state: { ...state, planets: updatedPlanets } };

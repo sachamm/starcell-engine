@@ -16,8 +16,10 @@ import type {
 } from "../../core/ids.js";
 import {
   computePlanetTaxation,
+  DEFAULT_LEVEL2_PDB_UPKEEP_COST as QUERIES_DEFAULT_LEVEL2_PDB_UPKEEP_COST,
   HEGEMONY_DEFAULT_RESOURCE_CAP,
   INSURGENT_DEFAULT_RESOURCE_CAP,
+  resolveLevel2PdbUpkeepCost,
 } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import {
@@ -41,6 +43,7 @@ import type {
 
 export const HEGEMONY_RESOURCE_CAP = HEGEMONY_DEFAULT_RESOURCE_CAP;
 export const INSURGENT_RESOURCE_CAP = INSURGENT_DEFAULT_RESOURCE_CAP;
+export const DEFAULT_LEVEL2_PDB_UPKEEP_COST = QUERIES_DEFAULT_LEVEL2_PDB_UPKEEP_COST;
 export const DEFAULT_PDB_UPGRADE_RESOURCE_COST = 4;
 
 /**
@@ -1011,6 +1014,9 @@ export function applyAdjustPdbPosture(
         ...planet,
         pdbLevel: nextLevel,
         pdbStatus: "up",
+        ...(nextLevel === 2
+          ? { pdbUpkeepCost: resolveLevel2PdbUpkeepCost(planet.pdbUpkeepCost) }
+          : {}),
       };
       if (action.role === "insurgent" && state.hq.locationPlanetId === adj.planetId) {
         upgradedHqPdb = true;
