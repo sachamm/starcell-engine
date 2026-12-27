@@ -14,6 +14,7 @@
  */
 
 import type { ActionPayload } from "../../core/actions.js";
+import type { InstantVictoryPredicate } from "../../core/campaign.js";
 import type { EnvironId, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../../core/planet-control.js";
@@ -195,6 +196,114 @@ export function evaluateForwardModelVictory(
       hegemony: insurgentVp === 0 ? 0 : -insurgentVp,
     },
   };
+}
+
+function evaluateForwardInstantPredicate(
+  state: RulesState,
+  predicate: InstantVictoryPredicate,
+): boolean {
+  const controlledBy = (role: Role): string[] =>
+    state.planetOrder.filter((pid) => state.planets[pid]?.actualController === role);
+
+  switch (predicate.kind) {
+    case "all_of":
+      return predicate.predicates.every((p) => evaluateForwardInstantPredicate(state, p));
+    case "any_of":
+      return predicate.predicates.some((p) => evaluateForwardInstantPredicate(state, p));
+    case "any_planet_controlled":
+      return controlledBy(predicate.role).length > 0;
+    case "all_planets_controlled":
+      return (
+        state.planetOrder.length > 0 &&
+        controlledBy(predicate.role).length === state.planetOrder.length
+      );
+    case "specific_planet_plus_others_controlled": {
+      const ctrl = controlledBy(predicate.role);
+      return ctrl.includes(predicate.planetId) && ctrl.length - 1 >= predicate.otherCount;
+    }
+    case "min_operatives_neutralized": {
+      const seen = new Set<string>();
+      let activeCount = 0;
+      let neutralized = state.eliminatedOperativesByRole?.[predicate.targetRole] ?? 0;
+      for (const env of Object.values(state.environs)) {
+        for (const op of env.operatives) {
+          if (op.role !== predicate.targetRole || op.lane === "reserve" || seen.has(op.id)) continue;
+          seen.add(op.id);
+          if (op.lane === "prisoner") {
+            neutralized += 1;
+          } else if (op.lane !== "eliminated") {
+            activeCount += 1;
+          }
+        }
+      }
+      if (predicate.count === "all") {
+        return neutralized > 0 && activeCount === 0;
+      }
+      return neutralized >= predicate.count;
+    }
+    case "hq_revealed":
+      return state.hq.hqRevealed;
+    case "controlled_planet_count": {
+      const count = controlledBy(predicate.role).length;
+      if (predicate.op === "eq") return count === predicate.count;
+      if (predicate.op === "gte") return count >= predicate.count;
+      return count <= predicate.count;
+    }
+  }
+}
+
+/**
+ * Evaluates Instant Victory predicates at checkpoints (matching `evaluateInstantVictory()`
+ * in `engine/rules/victory.ts` and Galactic immediate/checkpoint victory rules).
+ */
+export function evaluateForwardModelInstantVictory(
+  state: RulesState,
+  timing: "active_turn" | "interphase",
+): ObservedTerminalOutcome | null {
+  if (state.instantVictory !== undefined) {
+    const insWin =
+      state.instantVictory.insurgent !== undefined &&
+      evaluateForwardInstantPredicate(state, state.instantVictory.insurgent);
+    const hegWin =
+      state.instantVictory.hegemony !== undefined &&
+      evaluateForwardInstantPredicate(state, state.instantVictory.hegemony);
+
+    if (insWin || hegWin) {
+      const base = evaluateForwardModelVictory(state, "instant_victory");
+      let winner: Role;
+      if (insWin && !hegWin) {
+        winner = "insurgent";
+      } else if (hegWin && !insWin) {
+        winner = "hegemony";
+      } else if (timing === "active_turn") {
+        winner = state.activeTurnRole;
+      } else {
+        winner = base.finalVp.insurgent >= state.victorySchedule.vpThreshold ? "insurgent" : "hegemony";
+      }
+      return {
+        winner,
+        reason: "instant_victory",
+        finalVp: base.finalVp,
+      };
+    }
+  }
+
+  // Galactic baseline immediate / checkpoint victory checks when scenario predicates are omitted
+  if (state.tier === "galactic") {
+    const insControlledCount = state.planetOrder.filter(
+      (pid) => state.planets[pid]?.actualController === "insurgent",
+    ).length;
+    if (state.hq.mode !== "disabled" && state.hq.hqRevealed && insControlledCount === 0) {
+      const base = evaluateForwardModelVictory(state, "instant_victory");
+      return {
+        winner: "hegemony",
+        reason: "instant_victory",
+        finalVp: base.finalVp,
+      };
+    }
+  }
+
+  return null;
 }
 
 interface NextPhaseTransition {
@@ -1293,6 +1402,55 @@ export function step<S extends RulesState>(
             ...nextHq,
             cooldownRemainingPlayerTurns: Math.max(0, nextHq.cooldownRemainingPlayerTurns - 1),
           };
+        }
+      }
+
+      // 2b. Evaluate instant victory at checkpoints (5068456335) BEFORE waiting for turnLimit
+      const shouldCheckInstantVictory =
+        next.runCheckpoint ||
+        state.phase === "turn_end_heal" ||
+        state.phase === "interphase" ||
+        state.phase === "control_checkpoint_victory" ||
+        state.phase === "mid_turn_checkpoint" ||
+        state.phase === "end_of_turn_checkpoint";
+
+      if (shouldCheckInstantVictory) {
+        const evalState: RulesState = {
+          ...state,
+          planets: nextPlanets,
+          environs: nextEnvirons,
+          hq: nextHq,
+        };
+        const timing: "active_turn" | "interphase" =
+          state.phase === "interphase" ||
+          state.phase === "control_checkpoint_victory" ||
+          state.phase === "mid_turn_checkpoint" ||
+          state.phase === "end_of_turn_checkpoint" ||
+          next.runCheckpoint
+            ? "interphase"
+            : "active_turn";
+        const instantOutcome = evaluateForwardModelInstantVictory(evalState, timing);
+        if (instantOutcome !== null) {
+          const nextState = {
+            ...state,
+            ...clearDecisionMetadata(state),
+            obsSeq: state.obsSeq + 1,
+            turn: next.turn,
+            phase: "game_over",
+            activeTurnRole: next.activeTurnRole,
+            planets: nextPlanets,
+            environs: nextEnvirons,
+            galactic: next.galactic,
+            hq: nextHq,
+            waitingOn: [],
+            hasActiveDecision: false,
+            terminalOutcome: instantOutcome,
+          } as S;
+          events.push({
+            kind: "game.ended",
+            data: { reason: instantOutcome.reason, winner: instantOutcome.winner },
+          });
+          return { state: nextState, events, terminal: true, outcome: instantOutcome };
         }
       }
 

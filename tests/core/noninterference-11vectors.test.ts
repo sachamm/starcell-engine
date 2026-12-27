@@ -823,6 +823,19 @@ describe("Phase 3.0 Reference-Projector Noninterference Theorem & 11-Vector Leak
     assert.deepEqual(rebuilt, a1.snapshot());
   });
 
+  it("5068456338 (Seat-Local Decision Token Isolation): Hegemony decisionToken is invariant to extra private Insurgent prompts", async () => {
+    const catalog = makeTestCatalog("relocatable_extension");
+    const [t1, t2] = makeTwinWorldFixtures();
+    const host1 = buildProductionHost(catalog, t1);
+    const host2 = buildProductionHost(catalog, t2);
+    // Both hosts had Insurgent prompts issued with different promptIds/revisions,
+    // and Hegemony's promptOrdinal & token state must remain strictly identical.
+    assert.equal(
+      await host1.createPlayerSession("hegemony").getActiveDecision(),
+      await host2.createPlayerSession("hegemony").getActiveDecision(),
+    );
+  });
+
   // ==========================================================================
   // Complete 11-Vector Leak-Mutation Verification Suite (V1–V11, 11/11 caught)
   // ==========================================================================

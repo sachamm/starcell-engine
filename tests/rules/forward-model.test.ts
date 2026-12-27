@@ -9,7 +9,7 @@ import { computeActualController } from "../../engine/core/projection/board.js";
 import type { GameState } from "../../engine/core/state.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
-import { computeInsurgentVp, evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
+import { computeInsurgentVp, evaluateInstantVictory, evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
 import { compileRuleset } from "../../engine/rules/compile.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
 import {
@@ -1339,5 +1339,73 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const oppRoleProj = projectSimStateForSide(sim, "hegemony", rules);
     assert.equal(oppRoleProj.activeDecisionKind, undefined);
     assert.equal(oppRoleProj.activeDecisionOrdinal, undefined);
+  });
+
+  it("5068456335: evaluates instant victory at rollout checkpoints (scn_spark Insurgent all_planets_controlled at turn_end_heal)", () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const sparkScenario = campaign.scenarios.find((s) => s.id === "scn_spark");
+    assert.ok(sparkScenario !== undefined, "Expected scn_spark in minimal-sandbox");
+
+    const { host } = createStarSystemSession(campaign, "scn_spark", "spark-instant-win-seed");
+    const rawState = host.getStateSnapshot();
+    assert.ok(rawState.board !== undefined);
+
+    // Put ALL planets under insurgent_controlled on Turn 1 (far before turnLimit = 6)
+    const allInsPlanets: Record<string, typeof rawState.board.planets[string]> = {};
+    for (const [pid, planet] of Object.entries(rawState.board.planets)) {
+      allInsPlanets[pid] = { ...planet, controlState: "insurgent_controlled" };
+    }
+    const authState: GameState = {
+      ...rawState,
+      turn: 1,
+      phase: "turn_end_heal",
+      activeTurnRole: "insurgent",
+      board: {
+        ...rawState.board,
+        planets: allInsPlanets,
+      },
+    };
+    const compiled = compileRuleset(DEFAULT_STAR_SYSTEM_RULESET_CONFIG);
+    const authOutcome = evaluateInstantVictory(authState, { campaign, ruleset: compiled }, "active_turn");
+    assert.ok(authOutcome !== null);
+    assert.equal(authOutcome.winner, "insurgent");
+    assert.equal(authOutcome.reason, "instant_victory");
+
+    // Determinize matching Turn 1 observation and step at turn_end_heal -> MUST terminate immediately!
+    const roleView = host.getRoleView("insurgent");
+    const rules: PublicRules = {
+      rulesHash: compiled.fingerprint,
+      ruleset: compiled.config,
+      catalog: roleView.catalog,
+    };
+    assert.ok(rules.catalog.instantVictory !== undefined, "PublicCatalog must carry scenario instantVictory");
+
+    const obs: ObservedStateV2 = {
+      ...host.getObservedStateV2("insurgent"),
+      turn: 1,
+      turnLimit: 6,
+      phase: "turn_end_heal",
+      activeTurnRole: "insurgent",
+      planets: host.getObservedStateV2("insurgent").planets.map((p) => ({
+        ...p,
+        controlState: "insurgent_controlled",
+        actualController: "insurgent",
+      })),
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("spark-fm-seed", 1, 1));
+    const res = step(
+      sim,
+      { type: "advance_phase" },
+      new RngChanceSource(deriveDecisionRng("spark-fm-seed", 2, 1)),
+    );
+    assert.equal(res.terminal, true, "Rollout must terminate immediately on instant victory");
+    assert.ok(res.outcome !== null);
+    assert.equal(res.outcome.winner, "insurgent");
+    assert.equal(res.outcome.reason, "instant_victory");
   });
 });

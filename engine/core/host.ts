@@ -28,6 +28,7 @@ import {
   buildManifestOrderMaps,
   createObservationDeltaEvent,
   EphemeralHandleTable,
+  stripForbiddenV2Keys,
   toObservedStateV2,
   type ManifestOrderMaps,
   type ObservationBatch,
@@ -252,6 +253,9 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
           insurgentIntelObjective: 1,
           hegemonyIntelObjective: -1,
         },
+    ...(scenario?.instantVictory !== undefined
+      ? { instantVictory: deepCloneJson(scenario.instantVictory) }
+      : {}),
   };
 }
 
@@ -399,7 +403,18 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     insurgent: null,
     hegemony: null,
   };
-  #v2TokenCounter = 0;
+  #v2TokenCounterByRole: Record<Role, number> = {
+    insurgent: 0,
+    hegemony: 0,
+  };
+  #v2ForwardedEventCountByRole: Record<Role, number> = {
+    insurgent: 0,
+    hegemony: 0,
+  };
+  #v2DomainSeqToV2SeqByRole: Record<Role, Map<number, number>> = {
+    insurgent: new Map(),
+    hegemony: new Map(),
+  };
   #concessionOutcome: GameOutcome | null = null;
 
   constructor(
@@ -1292,7 +1307,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
               ? { ...this.#v2ActiveDecisionTokensByRole.hegemony }
               : null,
         },
-        tokenCounter: this.#v2TokenCounter,
+        tokenCounterByRole: {
+          insurgent: this.#v2TokenCounterByRole.insurgent,
+          hegemony: this.#v2TokenCounterByRole.hegemony,
+        },
+        forwardedEventCountByRole: {
+          insurgent: this.#v2ForwardedEventCountByRole.insurgent,
+          hegemony: this.#v2ForwardedEventCountByRole.hegemony,
+        },
         concessionOutcome:
           this.#concessionOutcome !== null ? deepCloneJson(this.#concessionOutcome) : null,
       },
@@ -1399,7 +1421,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#v2HandleTables.hegemony = stagedV2.handleTablesByRole.hegemony;
       this.#v2PromptOrdinalsByRole = stagedV2.promptOrdinalsByRole;
       this.#v2ActiveDecisionTokensByRole = stagedV2.activeDecisionTokensByRole;
-      this.#v2TokenCounter = stagedV2.tokenCounter;
+      this.#v2TokenCounterByRole = stagedV2.tokenCounterByRole;
+      this.#v2ForwardedEventCountByRole = stagedV2.forwardedEventCountByRole;
+      this.#v2DomainSeqToV2SeqByRole = { insurgent: new Map(), hegemony: new Map() };
       this.#concessionOutcome = stagedV2.concessionOutcome;
       this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
     } else {
@@ -1422,7 +1446,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         readonly decisionToken: string;
       } | null
     >;
-    readonly tokenCounter: number;
+    readonly tokenCounterByRole: Record<Role, number>;
+    readonly forwardedEventCountByRole: Record<Role, number>;
     readonly concessionOutcome: GameOutcome | null;
   } {
     const isPlain = (v: unknown): v is Record<string, unknown> =>
@@ -1441,17 +1466,18 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       !isPlain(r["handleTablesByRole"]) ||
       !isPlain(r["promptOrdinalsByRole"]) ||
       !isPlain(r["activeDecisionTokensByRole"]) ||
-      typeof r["tokenCounter"] !== "number" ||
-      !Number.isInteger(r["tokenCounter"]) ||
-      r["tokenCounter"] < 0
+      !isPlain(r["tokenCounterByRole"]) ||
+      !isPlain(r["forwardedEventCountByRole"])
     ) {
-      fail("v2SessionState is missing required fields or has invalid tokenCounter.");
+      fail("v2SessionState is missing required fields.");
     }
 
     const eventsByRole = {} as Record<Role, ObservationEvent[]>;
     const latestSnapshotByRole = {} as Record<Role, ObservedStateV2>;
     const handleTablesByRole = {} as Record<Role, EphemeralHandleTable>;
     const promptOrdinalsByRole = {} as Record<Role, number>;
+    const tokenCounterByRole = {} as Record<Role, number>;
+    const forwardedEventCountByRole = {} as Record<Role, number>;
     const activeDecisionTokensByRole = {} as Record<
       Role,
       {
@@ -1522,6 +1548,24 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       }
       promptOrdinalsByRole[role] = ord;
 
+      const tCtr = (r["tokenCounterByRole"] as Record<string, unknown>)[role];
+      if (typeof tCtr !== "number" || !Number.isInteger(tCtr) || tCtr < 0) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          `Invalid tokenCounterByRole.${role} in v2SessionState.`,
+        );
+      }
+      tokenCounterByRole[role] = tCtr;
+
+      const fwdCtr = (r["forwardedEventCountByRole"] as Record<string, unknown>)[role];
+      if (typeof fwdCtr !== "number" || !Number.isInteger(fwdCtr) || fwdCtr < 0) {
+        throw new ReplayValidationError(
+          "INVALID_CONTINUATION",
+          `Invalid forwardedEventCountByRole.${role} in v2SessionState.`,
+        );
+      }
+      forwardedEventCountByRole[role] = fwdCtr;
+
       const tok = (r["activeDecisionTokensByRole"] as Record<string, unknown>)[role];
       if (tok === null) {
         activeDecisionTokensByRole[role] = null;
@@ -1561,7 +1605,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       handleTablesByRole,
       promptOrdinalsByRole,
       activeDecisionTokensByRole,
-      tokenCounter: r["tokenCounter"] as number,
+      tokenCounterByRole,
+      forwardedEventCountByRole,
       concessionOutcome,
     };
   }
@@ -1765,12 +1810,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   // -------------------------------------------------------------------------
 
   #issueOpaqueDecisionToken(role: Role): string {
-    this.#v2TokenCounter += 1;
-    // Deterministic per-seat opaque token strictly independent of hidden state,
-    // authoritative revision, and matchSeed.
+    this.#v2TokenCounterByRole[role] += 1;
+    const seatCounter = this.#v2TokenCounterByRole[role];
+    // Strictly seat-local opaque token independent of peer prompts, hidden state,
+    // authoritative revision, and matchSeed (5068456338).
     const prefix = role === "insurgent" ? "dt_i" : "dt_h";
-    const mixed = ((this.#v2TokenCounter * 0x9e3779b1) ^ 0x5bf03635) >>> 0;
-    return `${prefix}_${this.#v2TokenCounter}_${mixed.toString(16).padStart(8, "0")}`;
+    const roleSalt = role === "insurgent" ? 0x5bf03635 : 0x6c8e9cf5;
+    const mixed = ((seatCounter * 0x9e3779b1) ^ roleSalt) >>> 0;
+    return `${prefix}_${seatCounter}_${mixed.toString(16).padStart(8, "0")}`;
   }
 
   #syncV2DecisionTokens(): void {
@@ -1867,34 +1914,75 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   #syncV2Streams(candidateRoles: readonly Role[], eventKind = "observation.delta"): void {
     this.#syncV2DecisionTokens();
     for (const role of candidateRoles) {
-      const prev = this.#v2LatestSnapshotByRole[role];
+      const appended: ObservationEvent[] = [];
+      let prev = this.#v2LatestSnapshotByRole[role];
+
+      // 1. Forward newly arrived role-projected domain events (5068456332) even when snapshot did not change.
+      const projectedDomainEvents = this.#projectedEventsByRole[role];
+      const alreadyForwarded = this.#v2ForwardedEventCountByRole[role];
+      for (let i = alreadyForwarded; i < projectedDomainEvents.length; i += 1) {
+        const entry = projectedDomainEvents[i]!;
+        const domainV2Seq = this.#v2EventsByRole[role].length;
+        this.#v2DomainSeqToV2SeqByRole[role].set(entry.seq, domainV2Seq);
+        const mappedCauseSeq =
+          entry.causalParentSeq !== null
+            ? this.#v2DomainSeqToV2SeqByRole[role].get(entry.causalParentSeq)
+            : undefined;
+        const cleanData = stripForbiddenV2Keys(deepCloneJson(entry.data));
+        const domainEvt: ObservationEvent = {
+          seq: domainV2Seq,
+          turn: entry.turn,
+          phase: entry.phase,
+          ...(mappedCauseSeq !== undefined ? { causeSeq: mappedCauseSeq } : {}),
+          kind: entry.kind,
+          body: {
+            ...cleanData,
+            actorRole: entry.actorRole,
+            summary: entry.summary,
+          },
+        };
+        this.#v2EventsByRole[role].push(domainEvt);
+        appended.push(domainEvt);
+        prev = {
+          ...prev,
+          obsSeq: domainV2Seq,
+          turn: entry.turn,
+          phase: entry.phase,
+        };
+      }
+      this.#v2ForwardedEventCountByRole[role] = projectedDomainEvents.length;
+
+      // 2. Emit snapshot delta event iff observable state changed (excluding obsSeq) or explicit concession.
       const nextSeq = this.#v2EventsByRole[role].length;
       const next = this.#projectV2Snapshot(role, nextSeq);
 
-      // Emit a new ObservationEvent iff the observable projection changed (excluding obsSeq)
-      // or an explicit terminal event kind was requested.
       const { obsSeq: _pSeq, ...prevComparable } = prev;
       const { obsSeq: _nSeq, ...nextComparable } = next;
       const changed =
         eventKind === "game.conceded" ||
         canonicalStringify(prevComparable) !== canonicalStringify(nextComparable);
 
-      if (!changed) {
-        continue;
+      if (changed) {
+        const deltaEvt = createObservationDeltaEvent(prev, next, nextSeq, eventKind);
+        this.#v2EventsByRole[role].push(deltaEvt);
+        appended.push(deltaEvt);
+        this.#v2LatestSnapshotByRole[role] = next;
+      } else if (appended.length > 0) {
+        this.#v2LatestSnapshotByRole[role] = prev;
       }
 
-      const evt = createObservationDeltaEvent(prev, next, nextSeq, eventKind);
-      this.#v2EventsByRole[role].push(evt);
-      this.#v2LatestSnapshotByRole[role] = next;
+      if (appended.length === 0) {
+        continue;
+      }
 
       const listeners = this.#v2SessionListenersByRole[role];
       if (listeners.size > 0) {
         const batch: ObservationBatch = {
           role,
-          fromSeq: nextSeq,
-          toSeq: nextSeq,
-          events: [deepCloneJson(evt)],
-          snapshot: deepCloneJson(next),
+          fromSeq: appended[0]!.seq,
+          toSeq: appended[appended.length - 1]!.seq,
+          events: deepCloneJson(appended),
+          snapshot: deepCloneJson(this.#v2LatestSnapshotByRole[role]),
         };
         for (const listener of [...listeners]) {
           try {

@@ -5,6 +5,7 @@ import type {
   FactionDef,
   MissionDef,
   PossessionDef,
+  ScenarioDef,
   SpeciesProfileDef,
   StarSystemDef,
   TransportDef,
@@ -35,4 +36,5 @@ export interface PublicCatalog {
   readonly possessions: readonly PossessionDef[];
   readonly transports: readonly TransportDef[];
   readonly victorySchedule: VictoryScheduleDef;
+  readonly instantVictory?: ScenarioDef["instantVictory"];
 }

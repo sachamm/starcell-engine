@@ -680,6 +680,17 @@ export function foldObservations(
       }
       case "observation.delta":
       default: {
+        // Non-delta role-visible domain events (e.g. search.resolved, combat.resolved)
+        // advance `obsSeq` while leaving the folded snapshot state unchanged.
+        if (evt.kind !== "observation.delta" && body["patch"] === undefined) {
+          state = {
+            ...state,
+            obsSeq: evt.seq,
+            turn: evt.turn,
+            phase: evt.phase,
+          };
+          break;
+        }
         const patch = (body["patch"] ?? body) as Partial<ObservedStateV2>;
         state = {
           ...state,

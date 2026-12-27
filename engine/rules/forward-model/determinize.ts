@@ -302,6 +302,9 @@ export function determinize(
     },
     galactic,
     victorySchedule: resolveVictorySchedule(rules),
+    ...(rules.catalog.instantVictory !== undefined
+      ? { instantVictory: deepCloneJson(rules.catalog.instantVictory) }
+      : {}),
     terminalOutcome: obs.terminalOutcome ? deepCloneJson(obs.terminalOutcome) : null,
   };
 

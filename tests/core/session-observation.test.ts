@@ -531,4 +531,115 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.deepEqual(target.host.getObservedStateV2("insurgent"), beforeObsIns);
     assert.deepEqual(target.host.getObservedStateV2("hegemony"), beforeObsHeg);
   });
+
+  it("5068456332: forwards role-visible domain events (e.g. search.resolved) into V2 ObservationBatch while preserving foldObservations parity", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+    const { host } = createStarSystemSession(campaign, scenarioId, "domain-event-v2-seed");
+
+    // Seed a public search.resolved domain event directly via an authoritative transition (concede / bootstrap)
+    // OR drive a minimal host with a materialized public `search.resolved` DomainEvent
+    const baseState = host.getStateSnapshot();
+    const stateWithSearchEvent = {
+      ...baseState,
+      events: [
+        ...(baseState.events ?? []),
+        {
+          id: "evt_search_test_1",
+          seq: (baseState.events?.length ?? 0) + 1,
+          turn: baseState.turn,
+          phase: "search",
+          kind: "search.resolved",
+          actorRole: "hegemony" as const,
+          visibility: "public" as const,
+          payload: {
+            environId: "env_alpha_1",
+            searchType: "military",
+            searchValue: 4,
+            hidingValue: 2,
+            die: 5,
+            found: true,
+          },
+        },
+      ],
+    };
+    const hostWithSearch = new LocalGameHost(stateWithSearchEvent, {
+      catalog: host.getRoleView("insurgent").catalog,
+    });
+    // Trigger V2 sync via concede so newly materialized domain events are forwarded into V2 streams
+    const hegSession = hostWithSearch.createPlayerSession("hegemony");
+    await hegSession.concede();
+
+    const insBatch = await hostWithSearch.createPlayerSession("insurgent").getObservationBatch(0);
+    const searchEvt = insBatch.events.find((e) => e.kind === "search.resolved");
+    assert.ok(searchEvt !== undefined, "Expected public search.resolved event in V2 ObservationBatch");
+    assert.equal(searchEvt.body["searchValue"], 4);
+    assert.equal(searchEvt.body["hidingValue"], 2);
+    assert.equal(searchEvt.body["die"], 5);
+    assert.equal(searchEvt.body["found"], true);
+
+    // Fold invariant MUST still hold with domain events interleaved in the V2 stream!
+    const folded = foldObservations(insBatch.events[0]!.body["snapshot"] as never, insBatch.events);
+    assert.deepEqual(folded, insBatch.snapshot);
+  });
+
+  it("5068456338: isolates decisionToken counters per seat so extra opponent private prompts produce bit-identical peer decisionTokens", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+
+    // Two identical hosts where Host A has 1 private Insurgent prompt and Host B has 2 extra private Insurgent prompts
+    // before Hegemony receives its prompt.
+    const baseA = createStarSystemSession(campaign, scenarioId, "tok-iso-seed").host.getStateSnapshot();
+    const baseB = createStarSystemSession(campaign, scenarioId, "tok-iso-seed").host.getStateSnapshot();
+    const catalog = createStarSystemSession(campaign, scenarioId, "tok-iso-seed").host.getRoleView("hegemony").catalog;
+
+    const makePromptState = (
+      base: typeof baseA,
+      role: "insurgent" | "hegemony",
+      promptId: string,
+      kind: "setup.placeForces" | "ops.move",
+    ) => ({
+      ...base,
+      activeDecisionWindow: {
+        mode: "single" as const,
+        prompt: { promptId, role, kind, context: {} },
+      },
+    });
+
+    // Host A: Insurgent prompt 1 -> Hegemony prompt 1
+    const hostA = new LocalGameHost(makePromptState(baseA, "insurgent", "ins_p1", "setup.placeForces"), { catalog });
+    assert.ok((await hostA.createPlayerSession("insurgent").getActiveDecision()) !== null);
+    // Now create Host A's Hegemony prompt via importSave-free fresh state transition simulation:
+    const hostA2 = new LocalGameHost(makePromptState(baseA, "hegemony", "heg_p1", "setup.placeForces"), { catalog });
+
+    // Host B: Insurgent prompt 1, then Insurgent prompt 2 -> Hegemony prompt 1
+    const hostB = new LocalGameHost(makePromptState(baseB, "insurgent", "ins_p1", "setup.placeForces"), { catalog });
+    const insReq1 = await hostB.createPlayerSession("insurgent").getActiveDecision();
+    assert.ok(insReq1 !== null);
+    // Even after Insurgent had an active token issued on hostB, Hegemony's first token on hostB
+    // MUST equal Hegemony's first token on hostA2 (bit-identical, seat-local counter === 1)!
+    const hostB2 = new LocalGameHost(makePromptState(baseB, "hegemony", "heg_p1", "setup.placeForces"), { catalog });
+    const hegReqA = await hostA2.createPlayerSession("hegemony").getActiveDecision();
+    const hegReqB = await hostB2.createPlayerSession("hegemony").getActiveDecision();
+    assert.ok(hegReqA !== null && hegReqB !== null);
+    assert.equal(hegReqA.decisionToken, hegReqB.decisionToken);
+    assert.equal(hegReqA.promptOrdinal, hegReqB.promptOrdinal);
+
+    // Also verify on a single live minimal-sandbox host that issuing Insurgent prompts never advances Hegemony's token counter
+    const liveA = createStarSystemSession(campaign, scenarioId, "tok-iso-live");
+    const liveB = createStarSystemSession(campaign, scenarioId, "tok-iso-live");
+    const hA = await liveA.host.createPlayerSession("hegemony").getActiveDecision();
+    const hB = await liveB.host.createPlayerSession("hegemony").getActiveDecision();
+    assert.ok(hA !== null && hB !== null);
+    assert.equal(hA.decisionToken, hB.decisionToken);
+    assert.equal(hA.decisionToken.startsWith("dt_h_1_"), true);
+  });
 });

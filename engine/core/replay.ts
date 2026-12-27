@@ -263,7 +263,8 @@ export interface PersistedV2SessionState {
       } | null
     >
   >;
-  readonly tokenCounter: number;
+  readonly tokenCounterByRole: Readonly<Record<Role, number>>;
+  readonly forwardedEventCountByRole: Readonly<Record<Role, number>>;
   readonly concessionOutcome: GameOutcome | null;
 }
 

@@ -32,6 +32,21 @@ function isStarSystemAgent(agent: PlayerAgent | StarSystemAgent): agent is StarS
   );
 }
 
+export interface AdaptV1AgentOptions {
+  /**
+   * Explicitly opt a stateless Phase 0 `PlayerAgent` into deterministic restore without
+   * policy-memory hooks. Stateful Phase 0 agents MUST provide `exportPolicyState`/`importPolicyState`.
+   */
+  readonly stateless?: boolean;
+  readonly exportPolicyState?: () => Readonly<Record<string, unknown>>;
+  readonly importPolicyState?: (state: Readonly<Record<string, unknown>>) => void;
+}
+
+interface Phase0StatefulHooks {
+  readonly exportPolicyState?: () => Readonly<Record<string, unknown>>;
+  readonly importPolicyState?: (state: Readonly<Record<string, unknown>>) => void;
+}
+
 interface V1AdapterState {
   rulesHash: string;
   obsSeq: number;
@@ -39,13 +54,42 @@ interface V1AdapterState {
   decisionCount: number;
   lastDecisionActionHash: string | null;
   v1Memory: AgentMemorySnapshot | null;
+  policyMemory: Readonly<Record<string, unknown>> | null;
 }
 
 /**
  * Adapts a Phase 0 `PlayerAgent` or Phase 1 `StarSystemAgent` into `PlayerAgentV2`.
+ *
+ * Non-`StarSystemAgent` Phase 0 agents MUST either supply `exportPolicyState` /
+ * `importPolicyState` hooks (on the agent or in `options`) OR explicitly opt into
+ * `{ stateless: true }` so stateful Phase 0 agents never silently lose memory on `restore()`.
  */
-export function adaptV1Agent(v1Agent: PlayerAgent | StarSystemAgent): PlayerAgentV2 {
+export function adaptV1Agent(
+  v1Agent: PlayerAgent | StarSystemAgent,
+  options?: AdaptV1AgentOptions,
+): PlayerAgentV2 {
   const starAgent = isStarSystemAgent(v1Agent) ? v1Agent : null;
+  const agentHooks = v1Agent as unknown as Phase0StatefulHooks;
+  const exportPolicyHook =
+    options?.exportPolicyState ??
+    (typeof agentHooks.exportPolicyState === "function"
+      ? () => agentHooks.exportPolicyState!()
+      : undefined);
+  const importPolicyHook =
+    options?.importPolicyState ??
+    (typeof agentHooks.importPolicyState === "function"
+      ? (s: Readonly<Record<string, unknown>>) => agentHooks.importPolicyState!(s)
+      : undefined);
+
+  if (starAgent === null) {
+    const hasBothHooks = exportPolicyHook !== undefined && importPolicyHook !== undefined;
+    if (!hasBothHooks && options?.stateless !== true) {
+      throw new Error(
+        `adaptV1Agent: Phase 0 PlayerAgent "${v1Agent.id}" must provide both exportPolicyState and importPolicyState hooks or explicitly opt into { stateless: true }.`,
+      );
+    }
+  }
+
   const agentVersion =
     starAgent !== null ? `v1-adapter:${starAgent.policyVersion}` : "v1-adapter:phase0";
 
@@ -57,6 +101,7 @@ export function adaptV1Agent(v1Agent: PlayerAgent | StarSystemAgent): PlayerAgen
     decisionCount: 0,
     lastDecisionActionHash: null,
     v1Memory: starAgent !== null ? starAgent.snapshotMemory() : null,
+    policyMemory: exportPolicyHook !== undefined ? deepCloneJson(exportPolicyHook()) : null,
   };
 
   function applySingleEvent(evt: ObservationEvent, ctx: ObserveContext): void {
@@ -82,23 +127,31 @@ export function adaptV1Agent(v1Agent: PlayerAgent | StarSystemAgent): PlayerAgen
 
   function applyDecisionRecord(rec: DecisionRecord): void {
     const recV1Mem = rec.planAfter?.metadata?.["v1Memory"] as AgentMemorySnapshot | undefined;
+    const recPolicyMem = rec.planAfter?.metadata?.["policyMemory"] as
+      | Readonly<Record<string, unknown>>
+      | undefined;
+
+    let nextV1Mem = state.v1Memory;
+    let nextPolicyMem = state.policyMemory;
+
     if (recV1Mem !== undefined) {
-      const clonedMem = deepCloneJson(recV1Mem);
+      nextV1Mem = deepCloneJson(recV1Mem);
       if (starAgent !== null) {
-        starAgent.restoreMemory(clonedMem);
+        starAgent.restoreMemory(nextV1Mem);
       }
-      state = {
-        ...state,
-        decisionCount: state.decisionCount + 1,
-        lastDecisionActionHash: hashCanonicalSha256(rec.action),
-        v1Memory: clonedMem,
-      };
-      return;
+    }
+    if (recPolicyMem !== undefined) {
+      nextPolicyMem = deepCloneJson(recPolicyMem);
+      if (importPolicyHook !== undefined) {
+        importPolicyHook(nextPolicyMem);
+      }
     }
     state = {
       ...state,
       decisionCount: state.decisionCount + 1,
       lastDecisionActionHash: hashCanonicalSha256(rec.action),
+      v1Memory: nextV1Mem,
+      policyMemory: nextPolicyMem,
     };
   }
 
@@ -113,6 +166,7 @@ export function adaptV1Agent(v1Agent: PlayerAgent | StarSystemAgent): PlayerAgen
       decisionCount: s.decisionCount,
       lastDecisionActionHash: s.lastDecisionActionHash,
       v1Memory: s.v1Memory,
+      policyMemory: s.policyMemory,
     });
   }
 
@@ -136,6 +190,7 @@ export function adaptV1Agent(v1Agent: PlayerAgent | StarSystemAgent): PlayerAgen
         decisionCount: 0,
         lastDecisionActionHash: null,
         v1Memory: starAgent !== null ? starAgent.snapshotMemory() : null,
+        policyMemory: exportPolicyHook !== undefined ? deepCloneJson(exportPolicyHook()) : null,
       };
     },
 
@@ -193,12 +248,19 @@ export function adaptV1Agent(v1Agent: PlayerAgent | StarSystemAgent): PlayerAgen
       }
 
       const updatedV1Mem = starAgent !== null ? starAgent.snapshotMemory() : null;
+      const updatedPolicyMem =
+        exportPolicyHook !== undefined ? deepCloneJson(exportPolicyHook()) : null;
       const planAfter =
-        updatedV1Mem !== null
+        updatedV1Mem !== null || updatedPolicyMem !== null
           ? {
               planVersion: 1,
               steps: [] as readonly ActionPayload[],
-              metadata: { v1Memory: deepCloneJson(updatedV1Mem) },
+              metadata: {
+                ...(updatedV1Mem !== null ? { v1Memory: deepCloneJson(updatedV1Mem) } : {}),
+                ...(updatedPolicyMem !== null
+                  ? { policyMemory: deepCloneJson(updatedPolicyMem) }
+                  : {}),
+              },
             }
           : null;
 
@@ -237,6 +299,7 @@ export function adaptV1Agent(v1Agent: PlayerAgent | StarSystemAgent): PlayerAgen
         decisionCount: state.decisionCount,
         lastDecisionActionHash: state.lastDecisionActionHash,
         v1Memory: state.v1Memory,
+        policyMemory: state.policyMemory,
       });
       return {
         agentVersion,
@@ -270,11 +333,18 @@ export function adaptV1Agent(v1Agent: PlayerAgent | StarSystemAgent): PlayerAgen
           p["v1Memory"] !== null && p["v1Memory"] !== undefined
             ? deepCloneJson(p["v1Memory"] as AgentMemorySnapshot)
             : null,
+        policyMemory:
+          p["policyMemory"] !== null && p["policyMemory"] !== undefined
+            ? deepCloneJson(p["policyMemory"] as Readonly<Record<string, unknown>>)
+            : null,
       };
       state = restored;
 
       if (starAgent !== null && restored.v1Memory !== null) {
         starAgent.restoreMemory(deepCloneJson(restored.v1Memory));
+      }
+      if (importPolicyHook !== undefined && restored.policyMemory !== null) {
+        importPolicyHook(deepCloneJson(restored.policyMemory));
       }
 
       // Interleave tail observation events and tail decision records deterministically by obsSeq.

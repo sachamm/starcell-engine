@@ -9,7 +9,7 @@
  */
 
 import type { ActionPayload } from "../../core/actions.js";
-import type { VictoryScheduleDef } from "../../core/campaign.js";
+import type { ScenarioDef, VictoryScheduleDef } from "../../core/campaign.js";
 import type { PublicCatalog } from "../../core/catalog.js";
 import type { HqMode, RulesetConfig, RulesTier } from "../../core/config.js";
 import type { DecisionKind } from "../../core/decisions.js";
@@ -150,6 +150,7 @@ export interface RulesState {
   readonly economy: RulesEconomyState;
   readonly galactic: RulesGalacticState | null;
   readonly victorySchedule: VictoryScheduleDef;
+  readonly instantVictory?: ScenarioDef["instantVictory"];
   readonly terminalOutcome: ObservedTerminalOutcome | null;
   /** Explicitly forbidden so authoritative `GameState` is structurally unassignable. */
   readonly rng?: never;

@@ -100,6 +100,9 @@ export function buildPublicCatalog(
     possessions: deepCloneJson(campaign.possessions.possessions),
     transports: deepCloneJson(campaign.possessions.transports),
     victorySchedule: deepCloneJson(scenario.victorySchedule),
+    ...(scenario.instantVictory !== undefined
+      ? { instantVictory: deepCloneJson(scenario.instantVictory) }
+      : {}),
   };
 }
 

@@ -249,4 +249,113 @@ describe("Phase 3.0 PlayerAgentV2, Keyed AgentRng, adaptV1Agent & Deterministic 
     assert.deepEqual(rB.action, rA.action);
     assert.deepEqual(rC.action, rA.action);
   });
+
+  it("5068456343: rejects unwrapped Phase 0 PlayerAgent lacking memory hooks/stateless opt-in, and preserves stateful Phase 0 memory across restore()", async () => {
+    const makeAlternatingPhase0Agent = (id: string) => {
+      let toggle = 0;
+      return {
+        agent: {
+          id,
+          role: "insurgent" as const,
+          chooseAction(_obs: unknown, legal: readonly import("../../engine/core/actions.js").ActionPayload[]) {
+            const chosen = legal[toggle % legal.length]!;
+            toggle += 1;
+            return chosen;
+          },
+        },
+        exportPolicyState: () => ({ toggle }),
+        importPolicyState: (s: Readonly<Record<string, unknown>>) => {
+          toggle = typeof s["toggle"] === "number" ? s["toggle"] : 0;
+        },
+      };
+    };
+
+    // (a) Unwrapped Phase 0 agent without hooks or { stateless: true } MUST throw
+    const raw = makeAlternatingPhase0Agent("phase0-raw");
+    assert.throws(() => adaptV1Agent(raw.agent), /exportPolicyState/);
+
+    // Stateless opt-in works explicitly
+    const statelessWrapped = adaptV1Agent(raw.agent, { stateless: true });
+    assert.equal(statelessWrapped.contractVersion, 2);
+
+    // (b) With exportPolicyState/importPolicyState hooks, continuous vs restored select identical actions!
+    const rules = makePublicRules();
+    const roleSetup: RoleSetup = {
+      role: "insurgent",
+      campaignId: "camp_test",
+      scenarioId: "scen_test",
+      initialObserved: makeBaseObserved(0),
+    };
+    const profile: AiProfileConfig = {
+      difficulty: "standard",
+      budget: DEFAULT_WORK_BUDGETS.standard,
+    };
+    const legal = createLegalActionSpace([
+      { type: "ops.move", data: { unitId: "u1", destinationEnvironId: "e2" } },
+      { type: "advance_phase", data: { fromPhase: "movement" } },
+    ]);
+    const obsCtx = createObserveContext("phase0-stateful-seed", profile.budget.maxBeliefParticles);
+
+    const a = makeAlternatingPhase0Agent("phase0-alt");
+    const continuous = adaptV1Agent(a.agent, {
+      exportPolicyState: a.exportPolicyState,
+      importPolicyState: a.importPolicyState,
+    });
+    continuous.init(rules, roleSetup, profile);
+    const snap0 = continuous.snapshot();
+
+    const dec1 = await continuous.decide(
+      {
+        promptOrdinal: 1,
+        kind: "ops.move",
+        deadlinePhase: "movement",
+        context: {},
+        legalActions: legal,
+        observed: makeBaseObserved(0),
+      },
+      createDecisionContext("phase0-stateful-seed", 0, 1, profile.budget),
+    );
+    const records: DecisionRecord[] = [
+      {
+        obsSeq: 0,
+        promptOrdinal: 1,
+        action: dec1.action,
+        workConsumed: dec1.workConsumed,
+        aborted: false,
+        planAfter: dec1.planAfter,
+      },
+    ];
+
+    const b = makeAlternatingPhase0Agent("phase0-alt");
+    const restored = adaptV1Agent(b.agent, {
+      exportPolicyState: b.exportPolicyState,
+      importPolicyState: b.importPolicyState,
+    });
+    restored.init(rules, roleSetup, profile);
+    restored.restore(
+      snap0,
+      { role: "insurgent", fromSeq: 0, toSeq: 0, events: [], snapshot: makeBaseObserved(0) },
+      records,
+      obsCtx,
+    );
+
+    const nextReq = {
+      promptOrdinal: 2,
+      kind: "ops.move" as const,
+      deadlinePhase: "movement",
+      context: {},
+      legalActions: legal,
+      observed: makeBaseObserved(0),
+    };
+    const nextCont = await continuous.decide(
+      nextReq,
+      createDecisionContext("phase0-stateful-seed", 0, 2, profile.budget),
+    );
+    const nextRest = await restored.decide(
+      nextReq,
+      createDecisionContext("phase0-stateful-seed", 0, 2, profile.budget),
+    );
+    assert.deepEqual(nextRest.action, nextCont.action);
+    assert.deepEqual(restored.snapshot(), continuous.snapshot());
+  });
 });
