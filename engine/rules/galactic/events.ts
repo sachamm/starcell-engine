@@ -15,6 +15,7 @@ import type {
   PlanetId,
   Role,
   UnitId,
+  UnitTemplateId,
 } from "../../core/ids.js";
 import type { PresentationBeat } from "../../core/presentation.js";
 import { nextInt, rollDie } from "../../core/rng.js";
@@ -59,9 +60,51 @@ export interface GalacticEventSelectionMaps {
   >;
 }
 
+export interface EliminatedUnitDisclosure {
+  readonly unitId: UnitId;
+  readonly templateId: UnitTemplateId;
+  readonly role: Role;
+  readonly environCombat: number | null;
+  readonly spaceCombat: number | null;
+  readonly revealed: true;
+  readonly revealedOnElimination: boolean;
+}
+
+/**
+ * Eliminates a Galactic military unit and permanently discloses its identity (RUL-19).
+ */
+export function eliminateGalacticUnitWithReveal(
+  state: Pick<GalacticState, "unitTemplates">,
+  unit: GalacticUnitState,
+): { readonly unit: GalacticUnitState; readonly disclosure: EliminatedUnitDisclosure } {
+  const tpl = Object.hasOwn(state.unitTemplates, unit.templateId)
+    ? state.unitTemplates[unit.templateId]
+    : undefined;
+  const revealedUnit: GalacticUnitState = {
+    ...unit,
+    status: "eliminated",
+    provinceId: null,
+    planetId: null,
+    environId: null,
+    revealed: true,
+    revealedUntilTurnEnd: false,
+  };
+  const disclosure: EliminatedUnitDisclosure = Object.freeze({
+    unitId: unit.id,
+    templateId: unit.templateId,
+    role: unit.role,
+    environCombat: tpl?.environCombat ?? null,
+    spaceCombat: tpl?.spaceCombat ?? null,
+    revealed: true,
+    revealedOnElimination: !unit.revealed,
+  });
+  return { unit: revealedUnit, disclosure };
+}
+
 export interface GalacticEffectExecutionResult {
   readonly state: GalacticState;
   readonly appliedEffectKinds: readonly Effect["kind"][];
+  readonly eliminatedUnits?: readonly EliminatedUnitDisclosure[];
   readonly pendingChoice?: RequiredPlayerChoice;
 }
 
@@ -717,6 +760,7 @@ type InternalEffectListResult =
       readonly ok: true;
       readonly state: GalacticState;
       readonly appliedEffectKinds: readonly Effect["kind"][];
+      readonly eliminatedUnits: readonly EliminatedUnitDisclosure[];
     }
   | {
       readonly ok: false;
@@ -934,6 +978,7 @@ function applySingleGalacticEffect(
   eventId: EntityId,
   targetPhase: string,
   appliedKinds: Effect["kind"][],
+  eliminatedUnits: EliminatedUnitDisclosure[],
   scope: EffectExecutionScope | undefined,
   cursors: EffectSelectionCursors,
 ): { readonly ok: true; readonly state: GalacticState } | { readonly ok: false; readonly missingChoice: RequiredPlayerChoice } {
@@ -952,6 +997,7 @@ function applySingleGalacticEffect(
         eventId,
         targetPhase,
         appliedKinds,
+        eliminatedUnits,
         scope,
         cursors,
       );
@@ -979,6 +1025,7 @@ function applySingleGalacticEffect(
           eventId,
           targetPhase,
           appliedKinds,
+          eliminatedUnits,
           scope,
           cursors,
         );
@@ -1010,6 +1057,7 @@ function applySingleGalacticEffect(
           eventId,
           targetPhase,
           appliedKinds,
+          eliminatedUnits,
           scope,
           cursors,
         );
@@ -1042,6 +1090,7 @@ function applySingleGalacticEffect(
         eventId,
         targetPhase,
         appliedKinds,
+        eliminatedUnits,
         scope,
         cursors,
       );
@@ -1060,6 +1109,7 @@ function applySingleGalacticEffect(
         eventId,
         targetPhase,
         appliedKinds,
+        eliminatedUnits,
         scope,
         cursors,
       );
@@ -1707,13 +1757,9 @@ function applySingleGalacticEffect(
       const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
       for (const uid of chosenUnitIds) {
         const u = updatedUnits[uid]!;
-        updatedUnits[uid] = {
-          ...u,
-          status: "eliminated",
-          provinceId: null,
-          planetId: null,
-          environId: null,
-        };
+        const eliminated = eliminateGalacticUnitWithReveal(state, u);
+        updatedUnits[uid] = eliminated.unit;
+        eliminatedUnits.push(eliminated.disclosure);
       }
 
       const updatedPool = { ...state.unitPool };
@@ -1886,13 +1932,9 @@ function applySingleGalacticEffect(
         if (unit.planetId !== null) {
           affectedPlanetIds.add(unit.planetId);
         }
-        updatedUnits[uid] = {
-          ...unit,
-          status: "eliminated",
-          provinceId: null,
-          planetId: null,
-          environId: null,
-        };
+        const eliminated = eliminateGalacticUnitWithReveal(state, unit);
+        updatedUnits[uid] = eliminated.unit;
+        eliminatedUnits.push(eliminated.disclosure);
       }
       const nextPlanets =
         affectedPlanetIds.size > 0
@@ -2030,8 +2072,7 @@ function applySingleGalacticEffect(
             ? [scope.actorOperativeId]
             : [];
       } else if (effect.target === "active_actor") {
-        const roleFiltered = activeIds.filter((oid) => state.operatives[oid]!.role === actorRole);
-        pool = roleFiltered.length > 0 ? roleFiltered : activeIds;
+        pool = activeIds.filter((oid) => state.operatives[oid]!.role === actorRole);
       } else if (effect.target === "mission_group") {
         const groupIds =
           scope?.missionGroupOperativeIds ??
@@ -2039,7 +2080,12 @@ function applySingleGalacticEffect(
         pool = [...new Set(groupIds)]
           .filter((oid) => {
             const op = Object.hasOwn(state.operatives, oid) ? state.operatives[oid] : undefined;
-            return op !== undefined && op.lane !== "eliminated" && op.lane !== "reserve";
+            return (
+              op !== undefined &&
+              op.role === actorRole &&
+              op.lane !== "eliminated" &&
+              op.lane !== "reserve"
+            );
           })
           .sort(compareOrdinal);
       } else {
@@ -2048,6 +2094,7 @@ function applySingleGalacticEffect(
             ? []
             : activeIds.filter(
                 (oid) =>
+                  state.operatives[oid]!.role === actorRole &&
                   state.operatives[oid]!.environId === scope.environId &&
                   state.operatives[oid]!.lane === "mission_stack",
               );
@@ -2158,7 +2205,12 @@ function applySingleGalacticEffect(
         candidateIds = [...new Set(groupIds)]
           .filter((oid) => {
             const op = Object.hasOwn(state.operatives, oid) ? state.operatives[oid] : undefined;
-            return op !== undefined && op.lane !== "eliminated" && op.lane !== "reserve";
+            return (
+              op !== undefined &&
+              op.role === actorRole &&
+              op.lane !== "eliminated" &&
+              op.lane !== "reserve"
+            );
           })
           .sort(compareOrdinal);
       }
@@ -2344,6 +2396,7 @@ function applyGalacticEffectList(
   eventId: EntityId,
   targetPhase: string,
   appliedKinds: Effect["kind"][],
+  eliminatedUnits: EliminatedUnitDisclosure[],
   scope: EffectExecutionScope | undefined,
   cursors: EffectSelectionCursors,
 ): { readonly ok: true; readonly state: GalacticState } | { readonly ok: false; readonly missingChoice: RequiredPlayerChoice } {
@@ -2355,6 +2408,7 @@ function applyGalacticEffectList(
       eventId,
       targetPhase,
       appliedKinds,
+      eliminatedUnits,
       scope,
       cursors,
     );
@@ -2374,6 +2428,7 @@ function runGalacticEffectList(
   scope?: EffectExecutionScope,
 ): InternalEffectListResult {
   const appliedKinds: Effect["kind"][] = [];
+  const eliminatedUnits: EliminatedUnitDisclosure[] = [];
   const cursors: EffectSelectionCursors = {
     optionIndex: 0,
     unitGroupIndex: 0,
@@ -2388,6 +2443,7 @@ function runGalacticEffectList(
     eventId,
     targetPhase,
     appliedKinds,
+    eliminatedUnits,
     scope,
     cursors,
   );
@@ -2409,7 +2465,7 @@ function runGalacticEffectList(
   ) {
     return { ok: false, missingChoice: cursors.unmatchedForcedOperativeGroup };
   }
-  return { ok: true, state: res.state, appliedEffectKinds: appliedKinds };
+  return { ok: true, state: res.state, appliedEffectKinds: appliedKinds, eliminatedUnits };
 }
 
 /**
@@ -2421,16 +2477,25 @@ export function executeGalacticEventEffects(
   scope?: EffectExecutionScope,
 ): GalacticEffectExecutionResult {
   if (def.effects.length === 0) {
-    return { state, appliedEffectKinds: [] };
+    return { state, appliedEffectKinds: [], eliminatedUnits: [] };
   }
   const res = runGalacticEffectList(state, def.effects, def.id, def.targetPhase, scope);
   if (!res.ok) {
     if (scope?.deferPlayerChoices === true) {
-      return { state, appliedEffectKinds: [], pendingChoice: res.missingChoice };
+      return {
+        state,
+        appliedEffectKinds: [],
+        eliminatedUnits: [],
+        pendingChoice: res.missingChoice,
+      };
     }
     throw new Error(res.missingChoice.reason);
   }
-  return { state: res.state, appliedEffectKinds: res.appliedEffectKinds };
+  return {
+    state: res.state,
+    appliedEffectKinds: res.appliedEffectKinds,
+    eliminatedUnits: res.eliminatedUnits,
+  };
 }
 
 /**
@@ -2472,7 +2537,7 @@ export function executePlanetarySecretEffects(
   },
 ): GalacticEffectExecutionResult {
   if (def.effects.length === 0) {
-    return { state, appliedEffectKinds: [] };
+    return { state, appliedEffectKinds: [], eliminatedUnits: [] };
   }
   const scope: EffectExecutionScope = {
     planetId: context.planetId,
@@ -2506,11 +2571,20 @@ export function executePlanetarySecretEffects(
   const res = runGalacticEffectList(state, def.effects, def.id, def.revealTiming, scope);
   if (!res.ok) {
     if (context.deferPlayerChoices === true) {
-      return { state, appliedEffectKinds: [], pendingChoice: res.missingChoice };
+      return {
+        state,
+        appliedEffectKinds: [],
+        eliminatedUnits: [],
+        pendingChoice: res.missingChoice,
+      };
     }
     throw new Error(res.missingChoice.reason);
   }
-  return { state: res.state, appliedEffectKinds: res.appliedEffectKinds };
+  return {
+    state: res.state,
+    appliedEffectKinds: res.appliedEffectKinds,
+    eliminatedUnits: res.eliminatedUnits,
+  };
 }
 
 /**
@@ -2559,6 +2633,7 @@ export function applyActiveGalacticEventsForPhase(
         targetPhase: def.targetPhase,
         triggeredPhases: phaseList,
         appliedEffectKinds: exec.appliedEffectKinds,
+        eliminatedUnits: exec.eliminatedUnits ?? [],
       },
       patches: [makePatch("galactic_event_active", [def.id])],
     });

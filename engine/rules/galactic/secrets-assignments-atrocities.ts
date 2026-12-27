@@ -12,6 +12,8 @@ import {
   buildEventChoiceScope,
   clearDanglingQuestioningReferences,
   clearPhaseDisabledOperatives,
+  eliminateGalacticUnitWithReveal,
+  type EliminatedUnitDisclosure,
   enforceGalacticCampRemovalForPlanets,
   executeGalacticEventEffects,
   executePlanetarySecretEffects,
@@ -276,6 +278,7 @@ export function applyRevealSecret(
 
   let workingState = state;
   let appliedEffectKinds: readonly string[] = [];
+  let eliminatedUnitDisclosures: readonly EliminatedUnitDisclosure[] = [];
   const secretDef = state.planetarySecretCatalog[placed.secretId];
   if (secretDef !== undefined && secretDef.effects.length > 0 && !isArchiveTrapDiscovery) {
     const discoverer =
@@ -311,6 +314,7 @@ export function applyRevealSecret(
     });
     workingState = exec.state;
     appliedEffectKinds = exec.appliedEffectKinds;
+    eliminatedUnitDisclosures = exec.eliminatedUnits ?? [];
   }
 
   const updatedSecret: PlacedPlanetarySecretState = Object.freeze({
@@ -345,6 +349,7 @@ export function applyRevealSecret(
       viaOrbitalIntel: Boolean(action.viaOrbitalIntel),
       discoverySource,
       appliedEffectKinds,
+      eliminatedUnits: eliminatedUnitDisclosures,
     },
     patches: [makePatch("secret_revealed", [action.planetId])],
   });
@@ -821,6 +826,21 @@ export function validateEmergencyMove(
   state: GalacticState,
   action: EmergencyMoveAction,
 ): GalacticValidationResult {
+  const isHegemonyTurn =
+    state.activeRole === "hegemony" &&
+    (state.stage === "pt2_hegemony" || state.stage === "pt4_hegemony");
+  const isMovementWindow =
+    state.subPhase === "movement" ||
+    state.subPhase === "interplanetary_move" ||
+    state.subPhase === "military_movement" ||
+    state.subPhase === "movement_start";
+  if (!isHegemonyTurn || !isMovementWindow) {
+    return {
+      valid: false,
+      reason:
+        "Emergency movement is only permitted during Hegemony's movement phase (PT2 or PT4).",
+    };
+  }
   if (action.unitIds.length === 0) {
     return { valid: false, reason: "Emergency move requires at least one Hegemony unit." };
   }
@@ -1037,6 +1057,7 @@ export function applyDeclareAtrocity(
   const updatedOperatives: Record<EntityId, GalacticOperativeState> = { ...state.operatives };
 
   const eliminatedUnitIds: UnitId[] = [];
+  const eliminatedUnitDisclosures: EliminatedUnitDisclosure[] = [];
   const woundedOperativeIds: EntityId[] = [];
   const backlashPlanetIds: PlanetId[] = [];
   let hqHit = false;
@@ -1063,14 +1084,10 @@ export function applyDeclareAtrocity(
     for (const uid of Object.keys(state.units).sort(compareOrdinal)) {
       const unit = state.units[uid]!;
       if (unit.status === "on_map" && unit.planetId === action.planetId && unit.id !== action.unitId) {
-        updatedUnits[unit.id] = {
-          ...unit,
-          status: "eliminated",
-          provinceId: null,
-          planetId: null,
-          environId: null,
-        };
+        const eliminated = eliminateGalacticUnitWithReveal(state, unit);
+        updatedUnits[unit.id] = eliminated.unit;
         eliminatedUnitIds.push(unit.id);
+        eliminatedUnitDisclosures.push(eliminated.disclosure);
       }
     }
     for (const oid of Object.keys(state.operatives).sort(compareOrdinal)) {
@@ -1136,14 +1153,10 @@ export function applyDeclareAtrocity(
         unit.environId === environId &&
         unit.role !== action.actorRole
       ) {
-        updatedUnits[unit.id] = {
-          ...unit,
-          status: "eliminated",
-          provinceId: null,
-          planetId: null,
-          environId: null,
-        };
+        const eliminated = eliminateGalacticUnitWithReveal(state, unit);
+        updatedUnits[unit.id] = eliminated.unit;
         eliminatedUnitIds.push(unit.id);
+        eliminatedUnitDisclosures.push(eliminated.disclosure);
         lossesApplied += 1;
       }
     }
@@ -1290,6 +1303,7 @@ export function applyDeclareAtrocity(
       environId: action.environId,
       missionInterrupted: true,
       eliminatedUnitIds,
+      eliminatedUnits: eliminatedUnitDisclosures,
       woundedOperativeIds,
       backlashPlanetIds,
       irreversibleDestruction: action.atrocityKind === "destroy_planet",

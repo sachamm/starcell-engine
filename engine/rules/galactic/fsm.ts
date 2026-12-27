@@ -273,12 +273,14 @@ export function resolveGalacticEventStage(
     const def = state.galacticEvents.catalog[topId];
     if (def !== undefined) {
       let appliedEffectKinds: readonly string[] = [];
+      let eliminatedUnits: readonly unknown[] = [];
       if (def.duration === "immediate") {
         // Execute immediate declarative effects BEFORE marking the event resolved.
         const scope = buildEventChoiceScope(def.id, options);
         const exec = executeGalacticEventEffects(nextState, def, scope);
         nextState = exec.state;
         appliedEffectKinds = exec.appliedEffectKinds;
+        eliminatedUnits = exec.eliminatedUnits ?? [];
         resolvedEventIds = [...nextState.galacticEvents.resolvedEventIds, def.id];
         activeEvents = nextState.galacticEvents.activeEvents;
       } else {
@@ -316,6 +318,7 @@ export function resolveGalacticEventStage(
           blockingDecision: false,
           remainingDeckCount: restPile.length,
           appliedEffectKinds,
+          eliminatedUnits,
         },
         patches: [makePatch("galactic_event_active", [def.id])],
       });

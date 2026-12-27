@@ -12,7 +12,11 @@ import type { EntityId, OperativeId, PlanetId, Role, UnitId } from "../../core/i
 import { rollDie } from "../../core/rng.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { clampRoleResources } from "./economy.js";
-import { recomputeGalacticPlanetsControl } from "./events.js";
+import {
+  eliminateGalacticUnitWithReveal,
+  type EliminatedUnitDisclosure,
+  recomputeGalacticPlanetsControl,
+} from "./events.js";
 import { applyHegemonyHqIntelGain } from "./hq-fixed.js";
 import type {
   ChooseIntelRewardAction,
@@ -898,6 +902,7 @@ export function resolveOrbitalStrikeWithRoll(
   const updatedUnits: Record<UnitId, GalacticUnitState> = { ...state.units };
   let outcomeBand: "full_success" | "partial_suppression" | "zero_success_counterfire";
   let eliminatedUnitId: UnitId | null = null;
+  let eliminatedUnitDisclosure: EliminatedUnitDisclosure | null = null;
   let updatedOp = op;
   let updatedEnviron = targetEnviron;
 
@@ -916,14 +921,10 @@ export function resolveOrbitalStrikeWithRoll(
       });
     const enemyUnit = enemyUnitId !== undefined ? state.units[enemyUnitId] : undefined;
     if (enemyUnit !== undefined) {
-      updatedUnits[enemyUnit.id] = {
-        ...enemyUnit,
-        status: "eliminated",
-        provinceId: null,
-        planetId: null,
-        environId: null,
-      };
+      const eliminated = eliminateGalacticUnitWithReveal(state, enemyUnit);
+      updatedUnits[enemyUnit.id] = eliminated.unit;
       eliminatedUnitId = enemyUnit.id;
+      eliminatedUnitDisclosure = eliminated.disclosure;
     }
   } else if (total >= difficulty - 2) {
     outcomeBand = "partial_suppression";
@@ -975,12 +976,27 @@ export function resolveOrbitalStrikeWithRoll(
       total,
       difficulty,
       eliminatedUnitId,
+      eliminatedUnit: eliminatedUnitDisclosure,
       operativeExposed: updatedOp.detected,
       operativeWounds: updatedOp.wounds,
     },
+    patches:
+      eliminatedUnitDisclosure !== null
+        ? [makePatch("unit_eliminated", [eliminatedUnitDisclosure.unitId])]
+        : [],
   });
 
-  return { state: withBeat, beats: [beat], detail: { outcomeBand, total, difficulty, eliminatedUnitId } };
+  return {
+    state: withBeat,
+    beats: [beat],
+    detail: {
+      outcomeBand,
+      total,
+      difficulty,
+      eliminatedUnitId,
+      eliminatedUnit: eliminatedUnitDisclosure,
+    },
+  };
 }
 
 /**

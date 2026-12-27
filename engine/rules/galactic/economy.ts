@@ -20,7 +20,12 @@ import {
   INSURGENT_DEFAULT_RESOURCE_CAP,
 } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
-import { enforceGalacticCampRemovalForPlanets, recomputeGalacticPlanetsControl } from "./events.js";
+import {
+  eliminateGalacticUnitWithReveal,
+  type EliminatedUnitDisclosure,
+  enforceGalacticCampRemovalForPlanets,
+  recomputeGalacticPlanetsControl,
+} from "./events.js";
 import { interruptHqRelocationOnHegemonyEntry, recordHqSelfDisclosure } from "./hq-fixed.js";
 import type {
   AdjustPdbPostureAction,
@@ -342,6 +347,7 @@ export function applyPayUpkeep(
   const updatedPool: Record<UnitTemplateId, number> = { ...state.unitPool };
   const downgradedUnitIds: UnitId[] = [];
   const removedUnitIds: UnitId[] = [];
+  const removedUnitDisclosures: EliminatedUnitDisclosure[] = [];
 
   for (const uid of Object.keys(state.units).sort(compareOrdinal)) {
     const unit = state.units[uid]!;
@@ -381,14 +387,10 @@ export function applyPayUpkeep(
       };
       downgradedUnitIds.push(unit.id);
     } else {
-      updatedUnits[unit.id] = {
-        ...unit,
-        status: "eliminated",
-        environId: null,
-        planetId: null,
-        provinceId: null,
-      };
+      const eliminated = eliminateGalacticUnitWithReveal(state, unit);
+      updatedUnits[unit.id] = eliminated.unit;
       removedUnitIds.push(unit.id);
+      removedUnitDisclosures.push(eliminated.disclosure);
     }
   }
 
@@ -452,6 +454,7 @@ export function applyPayUpkeep(
       remainingResources: nextResources,
       downgradedUnitIds,
       removedUnitIds,
+      removedUnits: removedUnitDisclosures,
       droppedPdbPlanetIds,
     },
   });

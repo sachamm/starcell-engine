@@ -1438,4 +1438,74 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(deferred.state.questProgress.flags["flag_opt"], undefined);
     assert.equal(deferred.beats[0]?.kind, "galactic.special_quest_deferred");
   });
+
+  it("discloses concealed unit identity permanently when Orbital Strike eliminates a unit while leaving survivors concealed", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt1_insurgent",
+      setupStage: "complete",
+    });
+    const strikeState = {
+      ...base,
+      operatives: {
+        ...base.operatives,
+        op_ins_1: { ...base.operatives["op_ins_1"]!, spaceLeadership: 2 },
+      },
+      pendingOrbitalStrike: {
+        actorRole: "insurgent" as const,
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+        targetEnvironId: "env_p_01",
+      },
+      units: {
+        a_heg_elite: {
+          id: "a_heg_elite",
+          templateId: "heg_elite",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_01",
+          environId: "env_p_01",
+          status: "on_map" as const,
+          revealed: false,
+        },
+        z_heg_vet: {
+          id: "z_heg_vet",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_01",
+          environId: "env_p_01",
+          status: "on_map" as const,
+          revealed: false,
+        },
+      },
+    };
+    const res = resolveOrbitalStrikeWithRoll(
+      strikeState,
+      {
+        kind: "galactic.orbitalStrike",
+        actorRole: "insurgent",
+        operativeId: "op_ins_1",
+        targetPlanetId: "p_01",
+        targetEnvironId: "env_p_01",
+        attributeUsed: "spaceLeadership",
+      },
+      6,
+    );
+    const expectedDisclosure = {
+      unitId: "a_heg_elite",
+      templateId: "heg_elite",
+      role: "hegemony",
+      environCombat: 4,
+      spaceCombat: 2,
+      revealed: true,
+      revealedOnElimination: true,
+    };
+    assert.equal(res.state.units["a_heg_elite"]?.status, "eliminated");
+    assert.equal(res.state.units["a_heg_elite"]?.revealed, true);
+    assert.equal(res.state.units["a_heg_elite"]?.revealedUntilTurnEnd, false);
+    assert.equal(res.state.units["z_heg_vet"]?.revealed, false);
+    assert.deepEqual(res.beats[0]?.detail["eliminatedUnit"], expectedDisclosure);
+    assert.deepEqual(res.detail?.["eliminatedUnit"], expectedDisclosure);
+  });
 });

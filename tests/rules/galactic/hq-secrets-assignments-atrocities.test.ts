@@ -904,6 +904,8 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
         setupStage: "complete",
         variantFlags: { restrictEmergencyCrossProvinceMove: true },
       }),
+      activeRole: "hegemony" as const,
+      subPhase: "movement",
       strategicAssignments: {
         ...base.strategicAssignments,
         activeCardId: "sa_01", // prov_1, prov_2
@@ -1895,6 +1897,8 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     });
     const inTransitState = {
       ...relocState,
+      activeRole: "hegemony" as const,
+      subPhase: "movement",
       hq: {
         ...relocState.hq,
         locationPlanetId: "p_05",
@@ -2896,5 +2900,257 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       }).state.planets["p_05"]?.popularSurgeEnvironId,
       null,
     );
+  });
+
+  it("restricts wound_operative to acting side, gates emergencyMove to Hegemony movement window, and discloses concealed casualties on elimination", () => {
+    const base = createGalacticTestState({ turn: 3, stage: "pt1_insurgent", setupStage: "complete" });
+
+    // 1. wound_operative (any_mission_operative_in_environ) rejects enemy operative and wounds only acting side
+    const woundEnvSecret = {
+      id: "sec_wound_env_role",
+      name: "Biometric Snare",
+      secretType: "trap" as const,
+      revealTiming: "insurgent_opposing_search_start" as const,
+      privateToDiscoverer: false,
+      removableByArchive: false,
+      oneShot: true,
+      rebellionResourceExempt: false,
+      effects: [
+        {
+          kind: "wound_operative" as const,
+          target: "any_mission_operative_in_environ" as const,
+          wounds: 1,
+          chooser: "phasing" as const,
+        },
+      ],
+    };
+    const woundState = {
+      ...base,
+      activeRole: "insurgent" as const,
+      subPhase: "opposing_search_start",
+      planetarySecretCatalog: { ...base.planetarySecretCatalog, sec_wound_env_role: woundEnvSecret },
+      planetarySecrets: {
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_wound_env_role",
+          secretType: "trap" as const,
+          revealed: false,
+          inspectedByRoles: [],
+          permanentlyRemoved: false,
+          removableByArchive: false,
+          rebellionResourceExempt: false,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+      operatives: {
+        ...base.operatives,
+        op_ins_1: {
+          ...base.operatives["op_ins_1"]!,
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "mission_stack" as const,
+          wounds: 0,
+        },
+        op_heg_1: {
+          ...base.operatives["op_heg_1"]!,
+          planetId: "p_18",
+          environId: "env_p_18",
+          lane: "mission_stack" as const,
+          wounds: 0,
+        },
+      },
+    };
+    assert.equal(
+      validateGalacticAction(woundState, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        environId: "env_p_18",
+        chosenOperativeIds: ["op_heg_1"],
+      }).valid,
+      false,
+    );
+    const afterWound = applyGalacticAction(woundState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      environId: "env_p_18",
+    }).state;
+    assert.equal(afterWound.operatives["op_ins_1"]?.wounds, 1);
+    assert.equal(afterWound.operatives["op_heg_1"]?.wounds, 0);
+
+    // 2. galactic.emergencyMove is gated strictly to Hegemony PT2/PT4 movement windows
+    const moveUnit = {
+      u_heg_src: {
+        id: "u_heg_src",
+        templateId: "heg_vet",
+        role: "hegemony" as const,
+        provinceId: "prov_1",
+        planetId: "p_05",
+        environId: "env_p_05",
+        status: "on_map" as const,
+        revealed: true,
+      },
+    };
+    const moveAction = {
+      kind: "galactic.emergencyMove" as const,
+      unitIds: ["u_heg_src"],
+      fromProvinceId: "prov_1",
+      toProvinceId: "prov_2",
+      destinationPlanetId: "p_09",
+      destinationEnvironId: "env_p_09",
+    };
+    const makeMoveState = (
+      stage: "pt1_insurgent" | "pt3_insurgent" | "resource_administration" | "strategic_assignment" | "pt2_hegemony" | "pt4_hegemony",
+      activeRole: "insurgent" | "hegemony",
+      subPhase: string,
+    ) => ({
+      ...base,
+      stage,
+      activeRole,
+      subPhase,
+      units: moveUnit,
+    });
+    assert.equal(validateGalacticAction(makeMoveState("pt1_insurgent", "insurgent", "movement"), moveAction).valid, false);
+    assert.equal(validateGalacticAction(makeMoveState("pt3_insurgent", "insurgent", "movement"), moveAction).valid, false);
+    assert.equal(validateGalacticAction(makeMoveState("resource_administration", "hegemony", "movement"), moveAction).valid, false);
+    assert.equal(validateGalacticAction(makeMoveState("strategic_assignment", "hegemony", "movement"), moveAction).valid, false);
+    assert.equal(validateGalacticAction(makeMoveState("pt2_hegemony", "hegemony", "start"), moveAction).valid, false);
+    assert.equal(validateGalacticAction(makeMoveState("pt2_hegemony", "hegemony", "missions"), moveAction).valid, false);
+    assert.equal(validateGalacticAction(makeMoveState("pt2_hegemony", "hegemony", "movement"), moveAction).valid, true);
+    assert.equal(validateGalacticAction(makeMoveState("pt4_hegemony", "hegemony", "movement"), moveAction).valid, true);
+
+    // 3. Concealed casualties via eliminate_enemy_units, subvert_enemy_units, and declareAtrocity disclose identity permanently
+    const concealedUnits = {
+      u_heg_1: {
+        id: "u_heg_1",
+        templateId: "heg_militia",
+        role: "hegemony" as const,
+        provinceId: "prov_3",
+        planetId: "p_18",
+        environId: "env_p_18",
+        status: "on_map" as const,
+        revealed: false,
+      },
+      u_heg_2: {
+        id: "u_heg_2",
+        templateId: "heg_vet",
+        role: "hegemony" as const,
+        provinceId: "prov_3",
+        planetId: "p_18",
+        environId: "env_p_18",
+        status: "on_map" as const,
+        revealed: false,
+      },
+    };
+    const elimExec = executePlanetarySecretEffects(
+      { ...base, units: concealedUnits },
+      {
+        ...woundEnvSecret,
+        id: "sec_elim_reveal",
+        effects: [
+          {
+            kind: "eliminate_enemy_units" as const,
+            maxUnits: 1,
+            targetScope: "environ" as const,
+            chooser: "phasing" as const,
+          },
+        ],
+      },
+      { planetId: "p_18", environId: "env_p_18", actorRole: "insurgent", chosenUnitIds: ["u_heg_1"] },
+    );
+    assert.equal(elimExec.state.units["u_heg_1"]?.revealed, true);
+    assert.equal(elimExec.state.units["u_heg_1"]?.revealedUntilTurnEnd, false);
+    assert.equal(elimExec.state.units["u_heg_2"]?.revealed, false);
+    assert.deepEqual(elimExec.eliminatedUnits, [
+      {
+        unitId: "u_heg_1",
+        templateId: "heg_militia",
+        role: "hegemony",
+        environCombat: 1,
+        spaceCombat: 0,
+        revealed: true,
+        revealedOnElimination: true,
+      },
+    ]);
+
+    const subvertExec = executePlanetarySecretEffects(
+      { ...base, units: concealedUnits },
+      {
+        ...woundEnvSecret,
+        id: "sec_subvert_reveal",
+        effects: [
+          {
+            kind: "subvert_enemy_units" as const,
+            chooser: "non_phasing" as const,
+            removeOptions: [{ unitCategory: "militia" as const, count: 1 }],
+            spawnUnitCategory: "insurgent_mobile" as const,
+            matchEnvironType: true as const,
+            onOverStack: "withhold" as const,
+          },
+        ],
+      },
+      { planetId: "p_18", environId: "env_p_18", actorRole: "insurgent" },
+    );
+    assert.equal(subvertExec.state.units["u_heg_1"]?.revealed, true);
+    assert.equal(subvertExec.state.units["u_heg_1"]?.revealedUntilTurnEnd, false);
+    assert.equal(subvertExec.state.units["u_heg_2"]?.revealed, false);
+    assert.equal(subvertExec.eliminatedUnits?.[0]?.unitId, "u_heg_1");
+    assert.equal(subvertExec.eliminatedUnits?.[0]?.revealedOnElimination, true);
+
+    const atrocityState = {
+      ...base,
+      stage: "pt2_hegemony" as const,
+      activeRole: "hegemony" as const,
+      atrocityOpportunity: {
+        active: true,
+        triggerRole: "hegemony" as const,
+        planetId: "p_18",
+        environId: "env_p_18",
+        usedThisOpportunity: false,
+      },
+      units: {
+        u_ins_dread: {
+          id: "u_ins_dread",
+          templateId: "heg_dreadnought",
+          role: "hegemony" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: true,
+        },
+        u_ins_hidden: {
+          id: "u_ins_hidden",
+          templateId: "ins_wild_ranger",
+          role: "insurgent" as const,
+          provinceId: "prov_3",
+          planetId: "p_18",
+          environId: "env_p_18",
+          status: "on_map" as const,
+          revealed: false,
+        },
+      },
+    };
+    const atrocityRes = applyGalacticAction(atrocityState, {
+      kind: "galactic.declareAtrocity",
+      actorRole: "hegemony",
+      unitId: "u_ins_dread",
+      atrocityKind: "devastate_environ",
+      planetId: "p_18",
+      environId: "env_p_18",
+    });
+    assert.equal(atrocityRes.state.units["u_ins_hidden"]?.revealed, true);
+    assert.equal(atrocityRes.state.units["u_ins_hidden"]?.revealedUntilTurnEnd, false);
+    assert.deepEqual(atrocityRes.beats[0]?.detail["eliminatedUnits"], [
+      {
+        unitId: "u_ins_hidden",
+        templateId: "ins_wild_ranger",
+        role: "insurgent",
+        environCombat: 2,
+        spaceCombat: 0,
+        revealed: true,
+        revealedOnElimination: true,
+      },
+    ]);
   });
 });
