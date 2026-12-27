@@ -1,0 +1,84 @@
+import type {
+  DecisionSubmission,
+  EventLogEntry,
+  OpaqueSaveBlob,
+  Role,
+  RoleView,
+  SeatClient,
+  SeatResult,
+  SessionStorageClient,
+  UndoStatus,
+  ViewUpdate,
+  ViewVersion,
+} from "./client.js";
+import type { LocalGameHost } from "./host.js";
+
+/**
+ * Bound-seat client for a single role `R` (Solo vs. AI or local harness).
+ * Strictly enforces role binding: callers can never inspect opponent views,
+ * host saves, authoritative revisions, or raw GameState.
+ */
+export class LocalSeatClient<R extends Role> implements SeatClient<R> {
+  readonly role: R;
+  readonly #host: LocalGameHost;
+
+  constructor(host: LocalGameHost, role: R) {
+    this.#host = host;
+    this.role = role;
+  }
+
+  async getView(): Promise<RoleView<R>> {
+    return this.#host.getRoleView(this.role);
+  }
+
+  async submit(cmd: DecisionSubmission<R>): Promise<SeatResult<R>> {
+    return this.#host.submitDecision(this.role, cmd);
+  }
+
+  async getEvents(afterSeq: number): Promise<readonly EventLogEntry[]> {
+    return this.#host.getEventsForRole(this.role, afterSeq);
+  }
+
+  async getUndoStatus(): Promise<UndoStatus> {
+    return this.#host.getUndoStatusForRole(this.role);
+  }
+
+  async undo(expected: ViewVersion<R>): Promise<SeatResult<R>> {
+    return this.#host.undoForRole(this.role, expected);
+  }
+
+  subscribe(listener: (update: ViewUpdate<R>) => void): () => void {
+    return this.#host.subscribeRole(this.role, listener);
+  }
+}
+
+/**
+ * Local-session persistence client wrapping authoritative save export/import.
+ * Never exposed to AI agents or remote PvP clients.
+ */
+export class LocalSessionStorageClient implements SessionStorageClient {
+  readonly #host: LocalGameHost;
+
+  constructor(host: LocalGameHost) {
+    this.#host = host;
+  }
+
+  async exportSave(): Promise<OpaqueSaveBlob> {
+    return this.#host.exportSave();
+  }
+
+  async importSave(blob: OpaqueSaveBlob): Promise<void> {
+    this.#host.importSave(blob);
+  }
+}
+
+export function createLocalSeatClient<R extends Role>(
+  host: LocalGameHost,
+  role: R,
+): SeatClient<R> {
+  return new LocalSeatClient<R>(host, role);
+}
+
+export function createLocalSessionStorageClient(host: LocalGameHost): SessionStorageClient {
+  return new LocalSessionStorageClient(host);
+}
