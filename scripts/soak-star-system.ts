@@ -26,7 +26,12 @@ import { executeEffects } from "../engine/rules/effects/index.js";
 import { runInterphase } from "../engine/rules/interphase.js";
 import type { LegalActionSet } from "../engine/rules/legal/types.js";
 import { placeWithheldRebellionUnits } from "../engine/rules/movement/begin-movement.js";
-import { activatePossessionMode } from "../engine/rules/possessions/index.js";
+import {
+  activatePossessionMode,
+  detectionPossessionModifier,
+  operativeCombatPossessionModifier,
+  searchPossessionModifier,
+} from "../engine/rules/possessions/index.js";
 import { createStarSystemGameState } from "../engine/rules/setup.js";
 import {
   buildPublicCatalog,
@@ -71,6 +76,7 @@ export interface SoakCoverageReport {
   readonly decisionKindsCovered: number;
   readonly decisionKindsTotal: number;
   readonly fullGameDecisionKinds: readonly DecisionKind[];
+  readonly syntheticDecisionKinds?: readonly DecisionKind[];
   /**
    * Populated strictly from full-game live simulation events in `--live-mode`.
    * Intentionally empty in `--fixture-mode` so fixture smoke runs never report fake rules coverage.
@@ -210,7 +216,8 @@ export function runFixtureSoak(options: SoakCliOptions): SoakCoverageReport {
     seedPrefix: options.seed,
     decisionKindsCovered: seenDecisionKinds.size,
     decisionKindsTotal: ALL_DECISION_KINDS.length,
-    fullGameDecisionKinds: [...seenDecisionKinds].sort(),
+    fullGameDecisionKinds: [],
+    syntheticDecisionKinds: [...seenDecisionKinds].sort(),
     eventsCovered: [],
     abortProfilesCovered: [],
     possessionModesCovered: [],
@@ -253,7 +260,7 @@ async function driveHostSteps(
   seedTag: string,
   onFault: (msg: string) => void,
   onInvariantViolation: (count: number) => void,
-): Promise<void> {
+): Promise<{ readonly ok: boolean; readonly stepsExecuted: number }> {
   const insClient = host.createSeatClient("insurgent");
   const hegClient = host.createSeatClient("hegemony");
   const clients: Record<Role, SeatClient<Role>> = {
@@ -265,6 +272,7 @@ async function driveHostSteps(
     hegemony: new StarSystemHeuristicAgent({ role: "hegemony", seed: `${seedTag}:heg` }),
   };
 
+  let stepsExecuted = 0;
   for (let step = 0; step < maxSteps; step += 1) {
     const snap = host.getStateSnapshot();
     const inv = checkStateInvariants(snap);
@@ -273,14 +281,14 @@ async function driveHostSteps(
       onFault(
         `${seedTag}: INVARIANT ${inv.violations.map((v) => `${v.code}:${v.message}`).join("; ")}`,
       );
-      return;
+      return { ok: false, stepsExecuted };
     }
     if (snap.board?.outcome !== null && snap.board?.outcome !== undefined) {
-      return;
+      return { ok: true, stepsExecuted };
     }
     const win = snap.activeDecisionWindow;
     if (win === null || win === undefined) {
-      return;
+      return { ok: true, stepsExecuted };
     }
     const roles: Role[] = win.mode === "single" ? [win.prompt.role] : win.prompts.map((p) => p.role);
     for (const role of roles) {
@@ -301,11 +309,13 @@ async function driveHostSteps(
       });
       if (!res.ok) {
         onFault(`${seedTag}: submit failed kind=${prompt.kind}: ${res.code}: ${res.message}`);
-        return;
+        return { ok: false, stepsExecuted };
       }
       seenDecisionKinds.add(prompt.kind);
+      stepsExecuted += 1;
     }
   }
+  return { ok: true, stepsExecuted };
 }
 
 /**
@@ -344,7 +354,6 @@ async function runSeededLiveCoverageFixtures(
   };
   const recordInvariant = (count: number) => {
     invariantViolations += count;
-    faults += 1;
   };
   const hexSeed = (label: string) => sha256HexPure(`${seedPrefix}:${label}`).slice(0, 32);
 
@@ -379,7 +388,7 @@ async function runSeededLiveCoverageFixtures(
         rolls: null,
         pendingWoundAllocations: {},
         combatCaptiveIds: [],
-        returnStage: creature.combatMode === "non_combat" ? "engage" : "posture",
+        returnStage: creature.combatMode === "non_combat" || creature.oncePerGame === true ? "engage" : "posture",
       };
       const liveState = {
         ...baseState,
@@ -405,7 +414,7 @@ async function runSeededLiveCoverageFixtures(
       if (!boot.ok) {
         recordFault(`creature:${creature.id} bootstrap failed: ${boot.code}: ${boot.message}`);
       } else {
-        await driveHostSteps(
+        const driveRes = await driveHostSteps(
           host,
           kernel,
           8,
@@ -414,12 +423,23 @@ async function runSeededLiveCoverageFixtures(
           recordFault,
           recordInvariant,
         );
-        if (creature.growth !== undefined) creatureBehaviorsExercised.add("growth");
-        if (creature.selfWoundColumn !== undefined) creatureBehaviorsExercised.add("selfWoundColumn");
-        if (creature.attackWhen !== undefined) creatureBehaviorsExercised.add("attackWhen");
-        if (creature.maxRounds !== undefined) creatureBehaviorsExercised.add("maxRounds");
-        if (creature.combatMode === "non_combat") creatureBehaviorsExercised.add("non_combat");
-        if (creature.oncePerGame === true) creatureBehaviorsExercised.add("oncePerGame");
+        if (driveRes.ok) {
+          const finalSnap = host.getStateSnapshot();
+          const evts = finalSnap.events ?? [];
+          const hasCombatRound = evts.some((e) => e.kind === "opcombat.round_resolved");
+          const hasMultiRound = evts.filter((e) => e.kind === "opcombat.round_resolved").length >= 2;
+          const hasNonCombatEffect =
+            evts.some((e) => e.kind === "transport.damaged" || e.kind === "creature.non_combat_encounter") ||
+            finalSnap.board?.transports["tr_ins_explorer"]?.damaged === true;
+          const hasOncePerGame = finalSnap.board?.oncePerGameCreaturesUsed.includes(creature.id) === true;
+
+          if (creature.growth !== undefined && hasMultiRound) creatureBehaviorsExercised.add("growth");
+          if (creature.selfWoundColumn !== undefined && hasCombatRound) creatureBehaviorsExercised.add("selfWoundColumn");
+          if (creature.attackWhen !== undefined && hasCombatRound) creatureBehaviorsExercised.add("attackWhen");
+          if (creature.maxRounds !== undefined && hasCombatRound) creatureBehaviorsExercised.add("maxRounds");
+          if (creature.combatMode === "non_combat" && hasNonCombatEffect) creatureBehaviorsExercised.add("non_combat");
+          if (creature.oncePerGame === true && hasOncePerGame) creatureBehaviorsExercised.add("oncePerGame");
+        }
       }
     } catch (err) {
       recordFault(`creature:${creature.id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -469,6 +489,7 @@ async function runSeededLiveCoverageFixtures(
             },
           };
 
+          let verified = false;
           if (mode.trigger === "on_activated_use" || mode.trigger === "turn_start") {
             const act = activatePossessionMode(ownedState, posDef.id, mode.id, {
               trigger: mode.trigger,
@@ -483,8 +504,41 @@ async function runSeededLiveCoverageFixtures(
                 choices: { chosenStat: "combat" },
               },
             });
-            if (act.state.board !== undefined) {
-              possessionModesCovered.add(`${posDef.id}:${mode.id}`);
+            verified = act.events.length > 0 || act.state !== ownedState;
+          } else if (mode.trigger === "on_detection_check") {
+            const mods = detectionPossessionModifier.evaluate(
+              ownedState,
+              { declaredItemIds: [posDef.id] },
+              kernel.context,
+            );
+            verified = Number(mods["effectivePdbDelta"] ?? 0) !== 0;
+          } else if (mode.trigger === "on_search_attempt") {
+            const mods = searchPossessionModifier.evaluate(
+              ownedState,
+              { searcherKind: "military", declaredItemIds: [posDef.id] },
+              kernel.context,
+            );
+            verified = Number(mods["hidingDelta"] ?? 0) > 0;
+          } else if (mode.trigger === "on_character_combat") {
+            const mods = operativeCombatPossessionModifier.evaluate(
+              ownedState,
+              { combatSide: "defender", combatMode: "firefight", declaredItemIds: [posDef.id] },
+              kernel.context,
+            );
+            verified =
+              Number(mods["combatBonus"] ?? 0) > 0 ||
+              Number(mods["woundReductionBeforeFirefight"] ?? 0) > 0 ||
+              mods["residentsScaleNumerator"] !== null ||
+              mode.effects.some((e) => e.kind === "absorb_wounds");
+            if (mode.effects.some((e) => e.kind === "absorb_wounds")) {
+              const effRes = executeEffects(mode.effects, ownedState, {
+                ruleContext: kernel.context,
+                actorRole: "insurgent",
+                actorOperativeId: "op_ins_01",
+                environId: "env_01",
+                planetId: "planet_01",
+              });
+              verified = effRes.sideEffects.length > 0 || effRes.events.length > 0;
             }
           } else {
             const res = executeEffects(mode.effects, ownedState, {
@@ -496,9 +550,12 @@ async function runSeededLiveCoverageFixtures(
               eventTags: ["creature", "abort_diplomacy"],
               choices: { chosenStat: "combat" },
             });
-            if (res.state.board !== undefined) {
-              possessionModesCovered.add(`${posDef.id}:${mode.id}`);
-            }
+            verified = res.events.length > 0 || res.sideEffects.length > 0 || res.state !== ownedState;
+          }
+          if (verified) {
+            possessionModesCovered.add(`${posDef.id}:${mode.id}`);
+          } else {
+            recordFault(`possession:${posDef.id}:${mode.id}: mode produced no observable effect`);
           }
         } catch (err) {
           recordFault(`possession:${posDef.id}:${mode.id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1271,7 +1328,8 @@ export async function runLiveSoak(
     seedPrefix: options.seed,
     decisionKindsCovered: seenDecisionKinds.size,
     decisionKindsTotal: ALL_DECISION_KINDS.length,
-    fullGameDecisionKinds: [...seenDecisionKinds].sort(),
+    fullGameDecisionKinds: [],
+    syntheticDecisionKinds: [...seenDecisionKinds].sort(),
     eventsCovered: [...eventsCovered].sort(),
     abortProfilesCovered: [...abortProfilesCovered].sort(),
     possessionModesCovered: [...possessionModesCovered].sort(),

@@ -526,16 +526,122 @@ test("RUL-12: Mission Event search targets 1 random active group; Auto-Found off
   }
   assert.equal(step.state.board!.operatives["op_ins_01"]!.detected, true);
 
-  // Part 2: found_attack("non_phasing_choice") when both Hegemony operatives and military exist -> opens event.chooseForce
-  const autoFoundRes = executeEffects([{ kind: "found_attack", attackers: "non_phasing_choice" }], missionState, {
-    ruleContext: kernel.context,
-    actorRole: "insurgent",
-    environId: "env_01",
-    groupId: "grp_d",
-  });
-  const foundSide = autoFoundRes.sideEffects.find((s) => s.kind === "found_attack");
-  assert.ok(foundSide !== undefined && foundSide.kind === "found_attack");
-  assert.equal(foundSide.attackers, "non_phasing_choice");
+  // Part 2: Auto-Found (found_attack "non_phasing_choice") through live LocalGameHost with both
+  // Hegemony operatives and Hegemony military present -> opens event.chooseForce for Non-Phasing
+  const autoFoundCard = campaign.events.find((c) => c.urban.event.id === "abort_coup_detected_p3")!;
+  const coupState = {
+    ...missionState,
+    board: {
+      ...missionState.board,
+      operatives: {
+        ...missionState.board.operatives,
+        op_ins_01: { ...missionState.board.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" as const },
+      },
+      transports: {
+        ...missionState.board.transports,
+        tr_ins_explorer: {
+          ...missionState.board.transports["tr_ins_explorer"]!,
+          zone: "on_map" as const,
+          environId: "env_01",
+          ownerOperativeId: "op_ins_01",
+        },
+      },
+      missionGroups: {
+        grp_c: {
+          id: "grp_c",
+          role: "insurgent" as const,
+          environId: "env_01",
+          missionCode: "C" as const,
+          memberIds: ["op_ins_01"],
+          isCamp: false,
+          targetOperativeId: null,
+          declaredPossessionIds: [],
+          accumulatedLetters: 0,
+          banked: false,
+          aborted: false,
+          searchedThisPhase: false,
+          completed: false,
+        },
+      },
+    },
+  };
+
+  // Find a deterministic seed where P3 rolls 4..6 (triggering found_attack("non_phasing_choice"))
+  let chooseForceVerified = false;
+  for (let seedNum = 1; seedNum <= 30; seedNum += 1) {
+    const seeded = createLiveEngineHarness("scn_flashpoint", seedNum);
+    const sBoard = seeded.state.board!;
+    const sHegUnit = Object.values(sBoard.units).find((u) => u.role === "hegemony")!;
+    const cfFrame: MissionCardFrame = {
+      kind: "mission_card",
+      frameId: `mc_rul12_cf_${seedNum}`,
+      environId: "env_01",
+      cardId: autoFoundCard.id,
+      eventCursor: 0,
+      letterCursor: 0,
+      processedTargetIds: [],
+      pendingMultiGroupCompletionIds: [],
+    };
+    const cfState = {
+      ...seeded.state,
+      phase: "mission",
+      activeTurnRole: "insurgent" as const,
+      frameStack: [cfFrame],
+      board: {
+        ...sBoard,
+        activeTurnPhase: "mission" as const,
+        units: {
+          ...sBoard.units,
+          [sHegUnit.id]: { ...sHegUnit, status: "on_map" as const, environId: "env_01" },
+        },
+        operatives: {
+          ...sBoard.operatives,
+          op_ins_01: { ...sBoard.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" as const },
+          op_heg_01: { ...sBoard.operatives["op_heg_01"]!, environId: "env_01", lane: "mission_stack" as const },
+        },
+        transports: {
+          ...sBoard.transports,
+          tr_ins_explorer: {
+            ...sBoard.transports["tr_ins_explorer"]!,
+            zone: "on_map" as const,
+            environId: "env_01",
+            ownerOperativeId: "op_ins_01",
+          },
+        },
+        missionGroups: coupState.board.missionGroups,
+      },
+    };
+    const host = createHostedLiveState(campaign, seeded.kernel, cfState);
+    if (!host.bootstrap().ok) continue;
+    const hegClient = host.createSeatClient("hegemony");
+    const view = await hegClient.getView();
+    const prompt = view.observed.visiblePrompts?.[0];
+    if (prompt?.kind !== "event.chooseForce") continue;
+
+    assert.equal(prompt.role, "hegemony");
+    const legal = seeded.kernel.intents.legalFor(view.observed, prompt, view.catalog);
+    assert.equal(legal.mode, "enumerated");
+    if (legal.mode === "enumerated") {
+      const forces = legal.actions.map((a) => a.payload["force"]);
+      assert.ok(forces.includes("squad") && forces.includes("operatives"));
+    }
+
+    const submitRes = await hegClient.submit({
+      expectedView: view.view,
+      promptId: prompt.promptId,
+      action: { kind: "event.chooseForce", payload: { force: "squad" } },
+    });
+    assert.equal(submitRes.ok, true);
+    const afterSnap = host.getStateSnapshot();
+    const topFrame = afterSnap.frameStack?.[afterSnap.frameStack.length - 1];
+    assert.equal(topFrame?.kind, "operative_combat");
+    if (topFrame?.kind === "operative_combat") {
+      assert.equal(topFrame.source, "squad");
+    }
+    chooseForceVerified = true;
+    break;
+  }
+  assert.equal(chooseForceVerified, true, "Must exercise live host event.chooseForce for Auto-Found");
 });
 
 test("RUL-13: Same-card loyalty unlock + Start Rebellion defaults to strictly_subsequent_draw", () => {
@@ -796,13 +902,51 @@ test("RUL-18: stimulant_booster Endurance expiry re-checks wounds >= base Endura
   assert.equal(expired.state.board!.operatives["op_ins_02"]!.lane, "eliminated");
 });
 
-test("RUL-19: Eliminated concealed Hegemony military units reveal in elimination event (live engine)", async () => {
+test("RUL-19: Eliminated concealed Hegemony military units reveal in elimination event outside Combat/Search (live engine)", async () => {
   const { campaign, kernel, state } = createLiveEngineHarness("scn_flashpoint", 219);
   const board = state.board!;
   const hegLine = Object.values(board.units).find(
     (u) => u.role === "hegemony" && u.templateId === "unit_heg_line",
   )!;
 
+  // Part 1: Elimination OUTSIDE Combat and Search (e.g. Sabotage / Locals Raid effect)
+  const isolatedUnits = Object.fromEntries(
+    Object.entries(board.units).map(([id, u]) =>
+      id === hegLine.id
+        ? [id, { ...u, status: "on_map" as const, environId: "env_01", revealed: false }]
+        : u.role === "hegemony" && u.environId === "env_01"
+          ? [id, { ...u, environId: "env_02" }]
+          : [id, u],
+    ),
+  );
+  const outsideCombatState = {
+    ...state,
+    phase: "mission",
+    activeTurnRole: "insurgent" as const,
+    board: {
+      ...board,
+      activeTurnPhase: "mission" as const,
+      units: isolatedUnits,
+    },
+  };
+  const elimRes = executeEffects(
+    [{ kind: "eliminate_enemy_units", maxUnits: 1, targetScope: "environ", chooser: "phasing" }],
+    outsideCombatState,
+    {
+      ruleContext: kernel.context,
+      actorRole: "insurgent",
+      environId: "env_01",
+      planetId: "planet_01",
+    },
+  );
+  assert.equal(elimRes.state.board!.units[hegLine.id]!.status, "eliminated");
+  assert.equal(elimRes.state.board!.units[hegLine.id]!.revealed, true);
+  const outsideEvt = elimRes.events.find(
+    (e) => e.kind === "unit.eliminated" && e.payload["unitId"] === hegLine.id,
+  );
+  assert.equal(outsideEvt?.payload["revealedOnElimination"], true);
+
+  // Part 2: Also verify LossAllocationFrame reveals concealed Hegemony unit on elimination
   const lossFrame: LossAllocationFrame = {
     kind: "loss_allocation",
     frameId: "loss_rul19",

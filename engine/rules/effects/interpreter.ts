@@ -689,6 +689,7 @@ function executeSingleEffect(
           role: u.role,
           environId: u.environId,
           revealed: true,
+          revealedOnElimination: !u.revealed,
         });
         nextState = ev.state;
         events.push(ev.event);

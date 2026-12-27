@@ -16,7 +16,7 @@ import {
 import { canonicalStringify } from "../../engine/core/canonical.js";
 import type { GameAction, Role } from "../../engine/core/client.js";
 import type { ActionBuilder, LegalActionSet } from "../../engine/rules/legal/types.js";
-import { runAiBenchmark } from "../../scripts/benchmark-ai.js";
+import { computeSideBenchmarkSummary, runAiBenchmark, type PairingStats } from "../../scripts/benchmark-ai.js";
 import { createSyntheticPublicCatalog, DECISION_FIXTURES } from "../fixtures/observed/index.js";
 import {
   assertDeepFrozenTree,
@@ -322,15 +322,31 @@ test("Paired-seed live benchmark executes deterministically through LocalGameHos
   assert.deepEqual(reportA.sides, reportB.sides);
   assert.deepEqual(reportA.pairings, reportB.pairings);
 
-  // Also verify gate math directly
-  const gateCheck = evaluatePairedSeedBenchmark(
-    10,
-    (_seed, seatPolicy, role) => (seatPolicy === "heuristic" ? role : role === "insurgent" ? "hegemony" : "insurgent"),
-    "insurgent",
-  );
-  assert.equal(gateCheck.heuristicWinRate, 1);
-  assert.equal(gateCheck.improvementPercentagePoints, 100);
-  assert.equal(gateCheck.meetsStrengthGate, true);
+  // Verify production gate math directly, including threshold boundaries and incomplete-match invalidation
+  const mkPairing = (insWins: number, hegWins: number, incomplete = 0): PairingStats => ({
+    pairing: "test",
+    games: insWins + hegWins + incomplete,
+    completedGames: insWins + hegWins,
+    insurgentWins: insWins,
+    hegemonyWins: hegWins,
+    drawsOrIncomplete: incomplete,
+    incompleteRecords: [],
+    instantVictoryWins: 0,
+    turnLimitWins: insWins + hegWins,
+    insurgentWinRate: insWins / (insWins + hegWins + incomplete),
+    hegemonyWinRate: hegWins / (insWins + hegWins + incomplete),
+    avgInsurgentVp: 10,
+  });
+
+  const exactPass = computeSideBenchmarkSummary("insurgent", mkPairing(80, 20, 0), mkPairing(55, 45, 0));
+  assert.equal(exactPass.meetsWinRateTarget, true);
+  assert.equal(exactPass.meetsImprovementTarget, true);
+  assert.equal(exactPass.meetsStrengthGate, true);
+
+  // Incomplete baseline games MUST invalidate the gate even if raw win rates look >= 80% / >= +25pp
+  const invalidIncomplete = computeSideBenchmarkSummary("insurgent", mkPairing(80, 20, 0), mkPairing(50, 20, 30));
+  assert.equal(invalidIncomplete.incompletePairedGames, 30);
+  assert.equal(invalidIncomplete.meetsStrengthGate, false);
 });
 
 test("ConcealedStackBeliefTracker clears estimates when stacks disappear and rejects cross-role restore", () => {

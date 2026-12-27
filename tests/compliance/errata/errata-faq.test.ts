@@ -469,6 +469,26 @@ test("ERR-11: Insurgent possessions rearrange only at start of Insurgent Mission
     kernel.context,
   );
   assert.equal(hegBad.ok, false);
+
+  // Non-co-located Insurgent operatives cannot rearrange possessions
+  const splitEnvState = {
+    ...missionState,
+    board: {
+      ...missionState.board,
+      operatives: {
+        ...missionState.board.operatives,
+        op_ins_02: { ...missionState.board.operatives["op_ins_02"]!, environId: "env_01" },
+      },
+    },
+  };
+  const nonCoLocated = rearrangePossessionsAndTransports(
+    splitEnvState,
+    "insurgent",
+    { personal_shield: "op_ins_02" },
+    {},
+    kernel.context,
+  );
+  assert.equal(nonCoLocated.ok, false);
 });
 
 test("ERR-12: Companions do not count toward hiding operative count in Hiding Value", () => {
@@ -668,6 +688,15 @@ test("ERR-19: stimulant_booster cannot boost 0-rated stat or non-boostable condi
     choices: { chosenStat: "diplomacy" },
   });
   assert.equal(blocked.state.board!.operatives["op_ins_05"]!.activeModifiers.length, 0);
+
+  // Attempting to boost a non-boostable conditional trait (trait_command_sync) adds 0 modifiers
+  const blockedTrait = executeEffects(boostEffects, state, {
+    ruleContext: kernel.context,
+    actorRole: "insurgent",
+    actorOperativeId: "op_ins_05",
+    choices: { chosenStat: "trait_command_sync" as never },
+  });
+  assert.equal(blockedTrait.state.board!.operatives["op_ins_05"]!.activeModifiers.length, 0);
 
   // Boosting a positive stat (combat: 6) succeeds
   const allowed = executeEffects(boostEffects, state, {

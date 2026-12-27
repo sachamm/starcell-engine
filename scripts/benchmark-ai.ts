@@ -18,12 +18,19 @@ export interface BenchmarkCliOptions {
   readonly json: boolean;
 }
 
+export interface IncompleteMatchRecord {
+  readonly seed: string;
+  readonly reason: string;
+}
+
 export interface PairingStats {
   readonly pairing: string;
   readonly games: number;
+  readonly completedGames: number;
   readonly insurgentWins: number;
   readonly hegemonyWins: number;
   readonly drawsOrIncomplete: number;
+  readonly incompleteRecords: readonly IncompleteMatchRecord[];
   readonly instantVictoryWins: number;
   readonly turnLimitWins: number;
   readonly insurgentWinRate: number;
@@ -36,6 +43,7 @@ export interface SideBenchmarkSummary {
   readonly games: number;
   readonly heuristicWins: number;
   readonly randomBaselineWins: number;
+  readonly incompletePairedGames: number;
   readonly heuristicWinRate: number;
   readonly randomBaselineWinRate: number;
   readonly improvementPp: number;
@@ -90,6 +98,7 @@ interface SingleMatchOutcome {
   readonly winner: Role | null;
   readonly reason: "instant_victory" | "turn_limit_vp" | "incomplete";
   readonly insurgentVp: number;
+  readonly failureDetail?: string;
 }
 
 async function playHeadlessMatch(
@@ -124,7 +133,12 @@ async function playHeadlessMatch(
 
     const win = snap.activeDecisionWindow;
     if (win === null || win === undefined) {
-      return { winner: null, reason: "incomplete", insurgentVp: 0 };
+      return {
+        winner: null,
+        reason: "incomplete",
+        insurgentVp: 0,
+        failureDetail: `stalled without DecisionWindow at turn=${snap.turn}, phase=${snap.phase}`,
+      };
     }
 
     const activeRoles: Role[] =
@@ -150,13 +164,58 @@ async function playHeadlessMatch(
         action,
       });
       if (!res.ok) {
-        return { winner: null, reason: "incomplete", insurgentVp: 0 };
+        return {
+          winner: null,
+          reason: "incomplete",
+          insurgentVp: 0,
+          failureDetail: `submit failed role=${role} kind=${prompt.kind}: ${res.code}: ${res.message}`,
+        };
       }
       decisions += 1;
     }
   }
 
-  return { winner: null, reason: "incomplete", insurgentVp: 0 };
+  return {
+    winner: null,
+    reason: "incomplete",
+    insurgentVp: 0,
+    failureDetail: `exceeded maxDecisions=${maxDecisions}`,
+  };
+}
+
+export function computeSideBenchmarkSummary(
+  role: Role,
+  heuristicPairing: PairingStats,
+  baselinePairing: PairingStats,
+): SideBenchmarkSummary {
+  const heuristicWins =
+    role === "insurgent" ? heuristicPairing.insurgentWins : heuristicPairing.hegemonyWins;
+  const randomBaselineWins =
+    role === "insurgent" ? baselinePairing.insurgentWins : baselinePairing.hegemonyWins;
+  const heuristicWinRate =
+    role === "insurgent" ? heuristicPairing.insurgentWinRate : heuristicPairing.hegemonyWinRate;
+  const randomBaselineWinRate =
+    role === "insurgent" ? baselinePairing.insurgentWinRate : baselinePairing.hegemonyWinRate;
+  const improvementPp = (heuristicWinRate - randomBaselineWinRate) * 100;
+  const incompletePairedGames =
+    heuristicPairing.drawsOrIncomplete + baselinePairing.drawsOrIncomplete;
+  const allComplete = incompletePairedGames === 0;
+  const meetsWinRateTarget = allComplete && heuristicWinRate >= 0.8;
+  const meetsImprovementTarget = allComplete && improvementPp >= 25;
+
+  return {
+    role,
+    games: heuristicPairing.games,
+    heuristicWins,
+    randomBaselineWins,
+    incompletePairedGames,
+    heuristicWinRate,
+    randomBaselineWinRate,
+    improvementPp,
+    meetsWinRateTarget,
+    meetsImprovementTarget,
+    meetsStrengthGate: meetsWinRateTarget && meetsImprovementTarget,
+  };
 }
 
 async function runPairing(
@@ -172,9 +231,11 @@ async function runPairing(
   let insurgentWins = 0;
   let hegemonyWins = 0;
   let drawsOrIncomplete = 0;
+  const incompleteRecords: IncompleteMatchRecord[] = [];
   let instantVictoryWins = 0;
   let turnLimitWins = 0;
   let totalVp = 0;
+  let completedGames = 0;
 
   for (let i = 0; i < options.games; i += 1) {
     const scenarioId = scenarios[i % scenarios.length]!;
@@ -192,13 +253,22 @@ async function runPairing(
         : new RandomLegalAgent({ role: "hegemony", policy: "uniform", seed: hegSeed, freezeInputs: false });
 
     const outcome = await playHeadlessMatch(campaign, scenarioId, gameSeed, insAgent, hegAgent);
-    totalVp += outcome.insurgentVp;
     if (outcome.winner === "insurgent") {
       insurgentWins += 1;
+      completedGames += 1;
+      totalVp += outcome.insurgentVp;
     } else if (outcome.winner === "hegemony") {
       hegemonyWins += 1;
+      completedGames += 1;
+      totalVp += outcome.insurgentVp;
     } else {
       drawsOrIncomplete += 1;
+      if (incompleteRecords.length < 10) {
+        incompleteRecords.push({
+          seed: gameSeed,
+          reason: outcome.failureDetail ?? "incomplete",
+        });
+      }
     }
 
     if (outcome.reason === "instant_victory") {
@@ -211,14 +281,16 @@ async function runPairing(
   return {
     pairing: pairingName,
     games: options.games,
+    completedGames,
     insurgentWins,
     hegemonyWins,
     drawsOrIncomplete,
+    incompleteRecords,
     instantVictoryWins,
     turnLimitWins,
     insurgentWinRate: insurgentWins / options.games,
     hegemonyWinRate: hegemonyWins / options.games,
-    avgInsurgentVp: totalVp / options.games,
+    avgInsurgentVp: completedGames > 0 ? totalVp / completedGames : 0,
   };
 }
 
@@ -255,14 +327,6 @@ export async function runAiBenchmark(
     "heuristic",
   );
 
-  const insHeuristicRate = heuristicInsurgentVsRandomHegemony.insurgentWinRate;
-  const insRandomRate = randomVsRandom.insurgentWinRate;
-  const insGainPp = (insHeuristicRate - insRandomRate) * 100;
-
-  const hegHeuristicRate = randomInsurgentVsHeuristicHegemony.hegemonyWinRate;
-  const hegRandomRate = randomVsRandom.hegemonyWinRate;
-  const hegGainPp = (hegHeuristicRate - hegRandomRate) * 100;
-
   return {
     gamesPerPairing: options.games,
     seedPrefix: options.seed,
@@ -274,30 +338,16 @@ export async function runAiBenchmark(
       randomInsurgentVsHeuristicHegemony,
     },
     sides: {
-      insurgent: {
-        role: "insurgent",
-        games: options.games,
-        heuristicWins: heuristicInsurgentVsRandomHegemony.insurgentWins,
-        randomBaselineWins: randomVsRandom.insurgentWins,
-        heuristicWinRate: insHeuristicRate,
-        randomBaselineWinRate: insRandomRate,
-        improvementPp: insGainPp,
-        meetsWinRateTarget: insHeuristicRate >= 0.8,
-        meetsImprovementTarget: insGainPp >= 25,
-        meetsStrengthGate: insHeuristicRate >= 0.8 && insGainPp >= 25,
-      },
-      hegemony: {
-        role: "hegemony",
-        games: options.games,
-        heuristicWins: randomInsurgentVsHeuristicHegemony.hegemonyWins,
-        randomBaselineWins: randomVsRandom.hegemonyWins,
-        heuristicWinRate: hegHeuristicRate,
-        randomBaselineWinRate: hegRandomRate,
-        improvementPp: hegGainPp,
-        meetsWinRateTarget: hegHeuristicRate >= 0.8,
-        meetsImprovementTarget: hegGainPp >= 25,
-        meetsStrengthGate: hegHeuristicRate >= 0.8 && hegGainPp >= 25,
-      },
+      insurgent: computeSideBenchmarkSummary(
+        "insurgent",
+        heuristicInsurgentVsRandomHegemony,
+        randomVsRandom,
+      ),
+      hegemony: computeSideBenchmarkSummary(
+        "hegemony",
+        randomInsurgentVsHeuristicHegemony,
+        randomVsRandom,
+      ),
     },
   };
 }

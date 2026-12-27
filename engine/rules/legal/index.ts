@@ -416,7 +416,7 @@ export function createIntentKernel(): IntentKernel {
                 ...opt,
                 data: { ...(opt.data ?? {}), destinationEnvironId: opt.id },
               })),
-            ...interPlanetTransportOpts.slice(0, 12),
+            ...interPlanetTransportOpts,
           ]);
         }
 
