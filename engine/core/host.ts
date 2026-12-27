@@ -1658,6 +1658,18 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const ruleset = this.#getRulesetConfig();
     const wireReq = this.getWireDecisionRequest(role);
     const outcome = this.#getAuthoritativeOutcome();
+    const eliminatedOperativesByRole =
+      this.#state.board !== undefined
+        ? Object.values(this.#state.board.operatives).reduce(
+            (acc, op) => {
+              if (op.lane === "eliminated") {
+                acc[op.role] += 1;
+              }
+              return acc;
+            },
+            { insurgent: 0, hegemony: 0 },
+          )
+        : undefined;
     const baseV2 = toObservedStateV2(legacy, {
       obsSeq,
       tier: ruleset.tier,
@@ -1667,6 +1679,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       hasActiveDecision: wireReq !== null && outcome === null,
       activeDecisionKind: wireReq !== null && outcome === null ? wireReq.kind : null,
       activeDecisionOrdinal: wireReq !== null && outcome === null ? wireReq.promptOrdinal : null,
+      ...(eliminatedOperativesByRole !== undefined ? { eliminatedOperativesByRole } : {}),
     });
     if (outcome !== null && baseV2.terminalOutcome === null) {
       return {

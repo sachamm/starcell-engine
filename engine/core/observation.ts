@@ -148,6 +148,8 @@ export interface ObservedStateV2 {
   /** Match-wide monotonic player turn ordinal (`1, 2, 3, ...`; optional in Tiers 1–2). */
   readonly playerTurnOrdinal?: number;
   readonly intelObjective: Readonly<Record<Role, boolean>>;
+  /** Public counts of eliminated operatives by role (for exact turn-limit VP parity). */
+  readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly planets: readonly ObservedPlanetV2[];
   readonly deckSummary: ObservedDeckSummary | null;
   readonly waitingOn: readonly ObservedPendingOpponentV2[];
@@ -380,6 +382,7 @@ export interface ToObservedStateV2Options {
   readonly activeDecisionOrdinal?: number | null;
   readonly turnSlot?: 1 | 2 | 3 | 4;
   readonly playerTurnOrdinal?: number;
+  readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
 }
 
 /**
@@ -523,6 +526,14 @@ export function toObservedStateV2(
           hegemony: legacy.turnContext.intelObjective.hegemony,
         }
       : { insurgent: false, hegemony: false },
+    ...(options.eliminatedOperativesByRole !== undefined
+      ? {
+          eliminatedOperativesByRole: {
+            insurgent: options.eliminatedOperativesByRole.insurgent,
+            hegemony: options.eliminatedOperativesByRole.hegemony,
+          },
+        }
+      : {}),
     planets: orderedPlanets,
     deckSummary: legacy.deckSummary ? { ...legacy.deckSummary } : null,
     waitingOn,
@@ -684,6 +695,9 @@ export function foldObservations(
           ...(patch.intelObjective !== undefined
             ? { intelObjective: deepCloneJson(patch.intelObjective) }
             : {}),
+          ...(patch.eliminatedOperativesByRole !== undefined
+            ? { eliminatedOperativesByRole: deepCloneJson(patch.eliminatedOperativesByRole) }
+            : {}),
           ...(patch.planets !== undefined ? { planets: deepCloneJson(patch.planets) } : {}),
           ...(patch.deckSummary !== undefined
             ? { deckSummary: patch.deckSummary === null ? null : deepCloneJson(patch.deckSummary) }
@@ -741,6 +755,13 @@ export function createObservationDeltaEvent(
   }
   if (JSON.stringify(prev.intelObjective) !== JSON.stringify(next.intelObjective)) {
     patch["intelObjective"] = deepCloneJson(next.intelObjective);
+  }
+  if (
+    JSON.stringify(prev.eliminatedOperativesByRole) !==
+      JSON.stringify(next.eliminatedOperativesByRole) &&
+    next.eliminatedOperativesByRole !== undefined
+  ) {
+    patch["eliminatedOperativesByRole"] = deepCloneJson(next.eliminatedOperativesByRole);
   }
   if (JSON.stringify(prev.planets) !== JSON.stringify(next.planets)) {
     patch["planets"] = deepCloneJson(next.planets);

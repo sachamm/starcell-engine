@@ -282,7 +282,7 @@ export function buildLegalActionSpace(
   ) {
     for (const srcEnv of allEnvirons) {
       const ownUnits = srcEnv.military.filter(
-        (m) => m.kind === "revealed_unit" && m.role === role,
+        (m) => m.kind === "revealed_unit" && m.role === role && m.mobile,
       );
       if (ownUnits.length === 0) {
         continue;

@@ -8,13 +8,14 @@ import type { ObservedStateV2 } from "../../engine/core/observation.js";
 import type { GameState } from "../../engine/core/state.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
-import { evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
+import { computeInsurgentVp, evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
 import { compileRuleset } from "../../engine/rules/compile.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
 import {
   buildLegalActionSpace,
   determinize,
   EnumeratingChanceSource,
+  evaluateForwardModelVictory,
   makeBernoulliNode,
   makeDieRollNode,
   projectSimStateForSide,
@@ -463,7 +464,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       turn: 1,
       turnSlot: 1,
       playerTurnOrdinal: 1,
-      phase: "active_missions",
+      phase: "end_of_player_turn",
       activeTurnRole: "insurgent",
     };
     const rng = deriveDecisionRng("gal-cycle-seed", 1, 1);
@@ -775,7 +776,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       turn: 1,
       turnSlot: 2,
       playerTurnOrdinal: 2,
-      phase: "active_missions",
+      phase: "end_of_player_turn",
       activeTurnRole: "hegemony",
       hq: {
         mode: "relocatable_extension",
@@ -825,5 +826,233 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     // Next step ends PT2 -> end-of-Player-Turn decrement reduces cooldown 4 -> 3
     const resEndPt2 = step(res.state, { type: "advance_phase" }, spyChance);
     assert.equal(resEndPt2.state.hq.cooldownRemainingPlayerTurns, 3);
+  });
+
+  it("5068342925: preserves eliminated-operative VP scoring through determinize() matching authoritative computeInsurgentVp()", () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+    const { host } = createStarSystemSession(campaign, scenarioId, "elim-vp-parity-seed");
+
+    const rawState = host.getStateSnapshot();
+    assert.ok(rawState.board !== undefined);
+
+    // Put 1 planet in insurgent_controlled (9 VP) and eliminate 3 Hegemony operatives (+3 VP = 12 VP >= threshold)
+    const planetEntries = Object.entries(rawState.board.planets);
+    const updatedPlanets: Record<string, typeof rawState.board.planets[string]> = {};
+    for (let i = 0; i < planetEntries.length; i += 1) {
+      const [pid, planet] = planetEntries[i]!;
+      updatedPlanets[pid] = {
+        ...planet,
+        controlState: i === 0 ? "insurgent_controlled" : "hegemony_controlled",
+        loyalty: 0,
+      };
+    }
+
+    let eliminatedCount = 0;
+    const updatedOperatives: Record<string, typeof rawState.board.operatives[string]> = {};
+    for (const [oid, op] of Object.entries(rawState.board.operatives)) {
+      if (op.role === "hegemony" && eliminatedCount < 3) {
+        eliminatedCount += 1;
+        updatedOperatives[oid] = { ...op, environId: null, lane: "eliminated" };
+      } else {
+        updatedOperatives[oid] = op;
+      }
+    }
+    assert.ok(eliminatedCount >= 3, "Expected at least 3 Hegemony operatives in minimal-sandbox");
+
+    const authState: GameState = {
+      ...rawState,
+      turn: rawState.board.turnLimit,
+      phase: "interphase",
+      activeTurnRole: "hegemony",
+      board: {
+        ...rawState.board,
+        planets: updatedPlanets,
+        operatives: updatedOperatives,
+        intelObjective: { insurgent: false, hegemony: false },
+      },
+    };
+
+    const compiled = compileRuleset(DEFAULT_STAR_SYSTEM_RULESET_CONFIG);
+    const expectedVp = computeInsurgentVp(authState, { campaign, ruleset: compiled });
+
+    const roleView = host.getRoleView("insurgent");
+    const rules: PublicRules = {
+      rulesHash: compiled.fingerprint,
+      ruleset: compiled.config,
+      catalog: roleView.catalog,
+    };
+
+    const obs: ObservedStateV2 = {
+      ...host.getObservedStateV2("insurgent"),
+      turn: rawState.board.turnLimit,
+      turnLimit: rawState.board.turnLimit,
+      phase: "interphase",
+      activeTurnRole: "hegemony",
+      intelObjective: { insurgent: false, hegemony: false },
+      eliminatedOperativesByRole: { insurgent: 0, hegemony: eliminatedCount },
+      planets: host.getObservedStateV2("insurgent").planets.map((p, idx) => ({
+        ...p,
+        controlState: idx === 0 ? "insurgent_controlled" : "hegemony_controlled",
+        actualController: idx === 0 ? "insurgent" : "hegemony",
+        loyalty: 0,
+      })),
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("elim-vp-fm-seed", 1, 1));
+    assert.deepEqual(projectSimStateForSide(sim, "insurgent", rules).eliminatedOperativesByRole, {
+      insurgent: 0,
+      hegemony: eliminatedCount,
+    });
+    const outcome = evaluateForwardModelVictory(sim, "turn_limit_vp");
+    assert.equal(outcome.finalVp.insurgent, expectedVp);
+    assert.equal(outcome.winner, expectedVp >= rules.catalog.victorySchedule.vpThreshold ? "insurgent" : "hegemony");
+  });
+
+  it("5068342930: records immutable hq_confirmed fact on successful HQ sweep without leaking live disclosure flag", () => {
+    const rules = makeRules("province", "relocatable_extension");
+    const hegObs: ObservedStateV2 = {
+      ...makeObservedFixture("province", "relocatable_extension", "hegemony", 2),
+      phase: "opposing_search",
+    };
+
+    const sim = determinize(
+      hegObs,
+      rules,
+      { hqLocationEnvironId: "env_2_a", hqLocationPlanetId: "planet_2", hqRevealed: false },
+      deriveDecisionRng("hq-sweep-fact-seed", 1, 1),
+    );
+
+    // Force die roll = 6 (index 5) so HQ sweep succeeds deterministically
+    const forcedSuccessChance = EnumeratingChanceSource.withFixedChoices([5]);
+    const res = step(sim, { type: "hq.sweep", data: { environId: "env_2_a", mode: "military" } }, forcedSuccessChance);
+    assert.equal(res.events[0]!.kind, "hq.swept");
+
+    const projectedHeg = projectSimStateForSide(res.state, "hegemony", rules);
+    assert.equal(projectedHeg.hq.mode, "relocatable_extension");
+    if (projectedHeg.hq.mode === "relocatable_extension" && projectedHeg.hq.role === "hegemony") {
+      assert.equal("hqRevealed" in projectedHeg.hq, false);
+      const confirmed = projectedHeg.hq.immutableFacts.find(
+        (f) => f.kind === "hq_confirmed" && f.environId === "env_2_a",
+      );
+      assert.ok(confirmed !== undefined, "Expected immutable hq_confirmed fact for env_2_a");
+    }
+  });
+
+  it("5068342933: excludes immobile units from buildLegalActionSpace() and leaves them unmoved in step()", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
+      phase: "movement",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_garrison_immobile",
+                  templateId: "tpl_heg_garrison",
+                  role: "hegemony",
+                  environCombat: 3,
+                  mobile: false,
+                },
+              ],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+            {
+              id: "env_1_b",
+              planetId: "planet_1",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "not_eligible",
+            },
+          ],
+        },
+      ],
+    };
+
+    const space = buildLegalActionSpace(obs, rules);
+    const moveActions = space.enumerate().filter((a) => a.type === "ops.move");
+    assert.equal(moveActions.length, 0, "Immobile garrison must produce zero ops.move actions");
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("immobile-step-seed", 1, 1));
+    const res = step(
+      sim,
+      { type: "ops.move", data: { unitId: "u_garrison_immobile", destinationEnvironId: "env_1_b" } },
+      new RngChanceSource(deriveDecisionRng("immobile-step-seed", 2, 1)),
+    );
+    assert.equal(res.state.units["u_garrison_immobile"]!.environId, "env_1_a");
+    assert.equal(res.events.length, 0);
+  });
+
+  it("5068342935: advances authoritative Province phases within the same player turn (active_healing, hq_transit_init, orbit_reorganization)", () => {
+    const rules = makeRules("province", "relocatable_extension");
+    const rng = deriveDecisionRng("prov-fsm-seed", 1, 1);
+    const chance = new RngChanceSource(rng.fork("p"));
+
+    // 1. Insurgent active_healing -> stays Insurgent, advances to interplanetary_movement
+    const simHeal = determinize(
+      {
+        ...makeObservedFixture("province", "relocatable_extension", "insurgent", 1),
+        phase: "active_healing",
+        activeTurnRole: "insurgent",
+      },
+      rules,
+      {},
+      rng,
+    );
+    const afterHeal = step(simHeal, { type: "advance_phase" }, chance).state;
+    assert.equal(afterHeal.activeTurnRole, "insurgent");
+    assert.equal(afterHeal.phase, "interplanetary_movement");
+
+    // 2. Insurgent hq_transit_init -> stays Insurgent, advances to character_movement
+    const simHqInit = determinize(
+      {
+        ...makeObservedFixture("province", "relocatable_extension", "insurgent", 1),
+        phase: "hq_transit_init",
+        activeTurnRole: "insurgent",
+      },
+      rules,
+      {},
+      rng,
+    );
+    const afterHqInit = step(simHqInit, { type: "advance_phase" }, chance).state;
+    assert.equal(afterHqInit.activeTurnRole, "insurgent");
+    assert.equal(afterHqInit.phase, "character_movement");
+
+    // 3. Insurgent orbit_reorganization -> stays Insurgent, advances to opposing_search
+    const simOrbit = determinize(
+      {
+        ...makeObservedFixture("province", "relocatable_extension", "insurgent", 1),
+        phase: "orbit_reorganization",
+        activeTurnRole: "insurgent",
+      },
+      rules,
+      {},
+      rng,
+    );
+    const afterOrbit = step(simOrbit, { type: "advance_phase" }, chance).state;
+    assert.equal(afterOrbit.activeTurnRole, "insurgent");
+    assert.equal(afterOrbit.phase, "opposing_search");
   });
 });

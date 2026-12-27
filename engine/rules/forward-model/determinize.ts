@@ -263,6 +263,14 @@ export function determinize(
       insurgent: obs.intelObjective.insurgent,
       hegemony: obs.intelObjective.hegemony,
     },
+    ...(obs.eliminatedOperativesByRole !== undefined
+      ? {
+          eliminatedOperativesByRole: {
+            insurgent: obs.eliminatedOperativesByRole.insurgent,
+            hegemony: obs.eliminatedOperativesByRole.hegemony,
+          },
+        }
+      : {}),
     planetOrder,
     planets,
     environs,
@@ -552,6 +560,14 @@ export function projectSimStateForSide(
       insurgent: state.intelObjective.insurgent,
       hegemony: state.intelObjective.hegemony,
     },
+    ...(state.eliminatedOperativesByRole !== undefined
+      ? {
+          eliminatedOperativesByRole: {
+            insurgent: state.eliminatedOperativesByRole.insurgent,
+            hegemony: state.eliminatedOperativesByRole.hegemony,
+          },
+        }
+      : {}),
     planets,
     deckSummary:
       state.deck !== null

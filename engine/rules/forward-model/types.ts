@@ -133,6 +133,7 @@ export interface RulesState {
   readonly phase: string;
   readonly activeTurnRole: Role;
   readonly intelObjective: Readonly<Record<Role, boolean>>;
+  readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly planetOrder: readonly PlanetId[];
   readonly planets: Readonly<Record<PlanetId, RulesPlanetState>>;
   readonly environs: Readonly<Record<EnvironId, RulesEnvironState>>;

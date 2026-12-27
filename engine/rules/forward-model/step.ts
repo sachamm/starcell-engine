@@ -15,6 +15,7 @@
 
 import type { ActionPayload } from "../../core/actions.js";
 import type { EnvironId, PlanetId, Role, UnitId } from "../../core/ids.js";
+import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
 import { buildMilitaryCombatProfile, lookupMilitaryCrtCell } from "../tables/military-crt.js";
 import { makeBernoulliNode, makeDieRollNode } from "./chance.js";
 import type {
@@ -29,67 +30,100 @@ import type {
 } from "./types.js";
 
 const T1_PHASE_ORDER = [
+  "turn_start_heal",
   "movement",
   "reaction",
   "military_combat",
   "search",
   "mission",
+  "turn_end_heal",
   "interphase",
-] as const;
-
-const T2_PHASE_ORDER = [
-  "reinforcements_and_fp",
-  "interplanetary_movement",
-  "space_combat",
-  "character_movement",
-  "surface_movement_and_landings",
-  "enemy_reaction",
-  "environ_military_combat",
-  "opposing_search",
-  "active_missions",
-  "control_checkpoint_victory",
 ] as const;
 
 const T3_PT1_PHASES = [
   "galactic_event",
   "resource_administration",
   "strategic_assignment",
+  "active_healing",
   "interplanetary_movement",
+  "stationary_interception",
+  "space_combat",
+  "hq_transit_init",
   "character_movement",
   "surface_movement_and_landings",
+  "enemy_reaction",
   "environ_military_combat",
+  "orbit_reorganization",
   "opposing_search",
   "active_missions",
+  "end_of_player_turn",
 ] as const;
 
 const T3_PT2_PHASES = [
+  "active_healing",
   "interplanetary_movement",
+  "stationary_interception",
+  "space_combat",
   "character_movement",
   "surface_movement_and_landings",
+  "enemy_reaction",
   "environ_military_combat",
+  "orbit_reorganization",
   "opposing_search",
   "active_missions",
+  "end_of_player_turn",
   "mid_turn_checkpoint",
 ] as const;
 
 const T3_PT3_PHASES = [
+  "active_healing",
   "interplanetary_movement",
+  "stationary_interception",
+  "space_combat",
+  "hq_transit_init",
   "character_movement",
   "surface_movement_and_landings",
+  "enemy_reaction",
   "environ_military_combat",
+  "orbit_reorganization",
   "opposing_search",
   "active_missions",
+  "end_of_player_turn",
 ] as const;
 
 const T3_PT4_PHASES = [
+  "active_healing",
   "interplanetary_movement",
+  "stationary_interception",
+  "space_combat",
   "character_movement",
   "surface_movement_and_landings",
+  "enemy_reaction",
   "environ_military_combat",
+  "orbit_reorganization",
   "opposing_search",
   "active_missions",
+  "end_of_player_turn",
   "end_of_turn_checkpoint",
 ] as const;
+
+function appendHqConfirmedFact(
+  state: RulesState,
+  environId: EnvironId,
+  planetId: PlanetId | null,
+): readonly ObservedHqImmutableFactV2[] {
+  const nextIdx = state.hq.immutableFacts.length + 1;
+  const fact: ObservedHqImmutableFactV2 = {
+    id: `fact_hq_confirmed_${state.turn}_${state.obsSeq}_${nextIdx}`,
+    kind: "hq_confirmed",
+    turn: state.turn,
+    playerTurnOrdinal: state.galactic?.playerTurnOrdinal ?? state.turn,
+    ...(planetId !== null ? { planetId } : {}),
+    environId,
+    text: `HQ confirmed at ${environId}, T${state.turn}`,
+  };
+  return [...state.hq.immutableFacts, fact];
+}
 
 /**
  * Evaluates Insurgent VP and terminal outcome strictly from `state.victorySchedule`,
@@ -117,15 +151,13 @@ export function evaluateForwardModelVictory(
   }
 
   const seenOperatives = new Set<string>();
+  const inEnvEliminated: Record<Role, number> = { insurgent: 0, hegemony: 0 };
   for (const env of Object.values(state.environs)) {
     for (const op of env.operatives) {
       if (seenOperatives.has(op.id)) continue;
       seenOperatives.add(op.id);
       if (op.lane === "eliminated") {
-        insurgentVp +=
-          op.role === "hegemony"
-            ? schedule.killedEnemyOperative
-            : schedule.killedFriendlyOperative;
+        inEnvEliminated[op.role] += 1;
       } else if (op.lane === "prisoner") {
         insurgentVp +=
           op.role === "hegemony"
@@ -134,6 +166,17 @@ export function evaluateForwardModelVictory(
       }
     }
   }
+
+  const totalEliminatedHeg = Math.max(
+    inEnvEliminated.hegemony,
+    state.eliminatedOperativesByRole?.hegemony ?? 0,
+  );
+  const totalEliminatedIns = Math.max(
+    inEnvEliminated.insurgent,
+    state.eliminatedOperativesByRole?.insurgent ?? 0,
+  );
+  insurgentVp += totalEliminatedHeg * schedule.killedEnemyOperative;
+  insurgentVp += totalEliminatedIns * schedule.killedFriendlyOperative;
 
   if (state.intelObjective.insurgent) {
     insurgentVp += schedule.insurgentIntelObjective;
@@ -272,8 +315,232 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
     };
   }
 
-  // Tiers 1 & 2 (2 player turns per Game Turn)
-  const order = state.tier === "province" ? T2_PHASE_ORDER : T1_PHASE_ORDER;
+  if (state.tier === "province") {
+    const normalizedPhase =
+      state.phase === "stationary_orbital_interception"
+        ? "stationary_interception"
+        : state.phase === "missions"
+          ? "active_missions"
+          : state.phase === "unspent_fp_expiry"
+            ? "control_checkpoint_cleanup"
+            : state.phase === "cleanup_and_victory"
+              ? "control_checkpoint_victory"
+              : state.phase;
+
+    switch (normalizedPhase) {
+      case "reinforcements_and_fp":
+        return {
+          phase: "active_healing",
+          turn: state.turn,
+          activeTurnRole: "insurgent",
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "active_healing":
+        return {
+          phase: "interplanetary_movement",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "interplanetary_movement":
+        return {
+          phase: "stationary_interception",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "stationary_interception":
+        return {
+          phase: "space_combat",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "space_combat":
+        return {
+          phase:
+            state.activeTurnRole === "insurgent" && state.hq.mode === "relocatable_extension"
+              ? "hq_transit_init"
+              : "character_movement",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "hq_transit_init":
+        return {
+          phase: "character_movement",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "character_movement":
+        return {
+          phase: "surface_movement_and_landings",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "surface_movement_and_landings":
+        return {
+          phase: "enemy_reaction",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "enemy_reaction":
+        return {
+          phase: "environ_military_combat",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "environ_military_combat":
+        return {
+          phase: "orbit_reorganization",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "orbit_reorganization":
+        return {
+          phase: "opposing_search",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "opposing_search":
+        return {
+          phase: "active_missions",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "active_missions":
+        return {
+          phase: "end_of_player_turn",
+          turn: state.turn,
+          activeTurnRole: state.activeTurnRole,
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "end_of_player_turn":
+        if (state.activeTurnRole === "insurgent") {
+          return {
+            phase: "active_healing",
+            turn: state.turn,
+            activeTurnRole: "hegemony",
+            galactic: null,
+            runCheckpoint: false,
+            playerTurnEnded: true,
+            terminal: false,
+          };
+        }
+        return {
+          phase: "control_checkpoint_recheck",
+          turn: state.turn,
+          activeTurnRole: "hegemony",
+          galactic: null,
+          runCheckpoint: true,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "control_checkpoint_recheck":
+        return {
+          phase: "control_checkpoint_cleanup",
+          turn: state.turn,
+          activeTurnRole: "hegemony",
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "control_checkpoint_cleanup":
+        return {
+          phase: "control_checkpoint_victory",
+          turn: state.turn,
+          activeTurnRole: "hegemony",
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      case "control_checkpoint_victory":
+        return {
+          phase: "control_checkpoint_cooldown",
+          turn: state.turn,
+          activeTurnRole: "hegemony",
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: true,
+          terminal: false,
+        };
+      case "control_checkpoint_cooldown":
+      default: {
+        const nextTurn = state.turn + 1;
+        if (nextTurn > state.turnLimit) {
+          return {
+            phase: "game_over",
+            turn: state.turn,
+            activeTurnRole: state.activeTurnRole,
+            galactic: null,
+            runCheckpoint: false,
+            playerTurnEnded: false,
+            terminal: true,
+          };
+        }
+        return {
+          phase: "reinforcements_and_fp",
+          turn: nextTurn,
+          activeTurnRole: "insurgent",
+          galactic: null,
+          runCheckpoint: false,
+          playerTurnEnded: false,
+          terminal: false,
+        };
+      }
+    }
+  }
+
+  // Tier 1 (Star System: 2 player turns per Game Turn)
+  const order = T1_PHASE_ORDER;
   const idx = (order as readonly string[]).indexOf(state.phase);
   if (idx >= 0 && idx < order.length - 1) {
     const nextPhase = order[idx + 1]!;
@@ -282,7 +549,7 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
       turn: state.turn,
       activeTurnRole: state.activeTurnRole,
       galactic: null,
-      runCheckpoint: nextPhase === "control_checkpoint_victory",
+      runCheckpoint: false,
       playerTurnEnded: false,
       terminal: false,
     };
@@ -392,7 +659,7 @@ export function step<S extends RulesState>(
       }
       const unit = state.units[unitId];
       const dstEnv = state.environs[toEnvironId];
-      if (unit === undefined || dstEnv === undefined || unit.environId === toEnvironId) {
+      if (unit === undefined || !unit.mobile || dstEnv === undefined || unit.environId === toEnvironId) {
         return { state, events, terminal: false, outcome: null };
       }
       const srcEnv = state.environs[unit.environId];
@@ -558,12 +825,14 @@ export function step<S extends RulesState>(
         state.hq.mode === "relocatable_extension" &&
         state.hq.locationEnvironId === environId
       ) {
+        const nextFacts = appendHqConfirmedFact(state, environId, state.hq.locationPlanetId);
         const nextState = {
           ...state,
           obsSeq: state.obsSeq + 1,
           hq: {
             ...state.hq,
             hqRevealed: true,
+            immutableFacts: nextFacts,
           },
         } as S;
         events.push({ kind: "hq.swept", data: { environId, roll, found: true } });
@@ -684,6 +953,9 @@ export function step<S extends RulesState>(
         } else {
           const arrivalDetected = chance.resolve(makeBernoulliNode(`hq_arr_${dstEnvId}`, 0.25));
           const keepRevealed = state.hq.hqRevealed && (state.hq.departureDetected || arrivalDetected);
+          const nextFacts = keepRevealed
+            ? appendHqConfirmedFact(state, dstEnvId, state.hq.inTransitDestinationPlanetId)
+            : state.hq.immutableFacts;
           nextHq = {
             ...state.hq,
             locationEnvironId: dstEnvId,
@@ -692,6 +964,7 @@ export function step<S extends RulesState>(
             inTransitDestinationPlanetId: null,
             departureDetected: false,
             hqRevealed: keepRevealed,
+            immutableFacts: nextFacts,
           };
         }
       }
