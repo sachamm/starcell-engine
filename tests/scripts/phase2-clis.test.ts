@@ -552,6 +552,9 @@ test("Pre-review P2-5: checkComplianceLedgers rejects test.skip, test.todo, test
       'test.todo("REQ-TODO-01: todo dot test");',
       'test.describe("REQ-DESC-01: suite only", () => {});',
       'test("REQ-OPT-SKIP: options skip", { skip: true }, () => {});',
+      'describe.skip("disabled suite", () => { test("REQ-SUITE-SKIP-01: nested in describe.skip", () => {}); });',
+      'test.describe.skip("disabled test.describe", () => { test("REQ-SUITE-SKIP-02: nested in test.describe.skip", () => {}); });',
+      'describe("options disabled suite", { skip: true }, () => { test("REQ-SUITE-SKIP-03: nested in describe options skip", () => {}); });',
       'test("REQ-REAL-01: real executable test", () => {});',
     ].join("\n"),
     "utf8",
@@ -612,6 +615,33 @@ test("Pre-review P2-5: checkComplianceLedgers rejects test.skip, test.todo, test
           approvalRef: null,
         },
         {
+          id: "REQ-SUITE-SKIP-01",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-SUITE-SKIP-02",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-SUITE-SKIP-03",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
           id: "REQ-REAL-01",
           status: "verified",
           sourceClass: "official",
@@ -631,6 +661,9 @@ test("Pre-review P2-5: checkComplianceLedgers rejects test.skip, test.todo, test
   assert.ok(res.errors.some((e) => e.includes("REQ-TODO-01")));
   assert.ok(res.errors.some((e) => e.includes("REQ-DESC-01")));
   assert.ok(res.errors.some((e) => e.includes("REQ-OPT-SKIP")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-SUITE-SKIP-01")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-SUITE-SKIP-02")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-SUITE-SKIP-03")));
   assert.equal(res.errors.some((e) => e.includes("REQ-REAL-01")), false);
 });
 
@@ -654,7 +687,7 @@ test("R-P2-14: check-inventory validates required evidence fields and known quer
       {
         requirementId: "REQ-RULE-1",
         tier: "star_system",
-        profile: "invalid_profile",
+        profile: ["standard"],
         subsystem: "combat",
         summary: "Test rule",
         preconditions: "",

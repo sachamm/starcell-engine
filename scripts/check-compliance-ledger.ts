@@ -111,6 +111,35 @@ function isTruthySkipOrTodo(optionsArg: ts.Expression): boolean {
   return false;
 }
 
+function isSkippedOrPendingCall(node: ts.CallExpression): boolean {
+  const expr = node.expression;
+
+  // Match `describe.skip(...)`, `test.skip(...)`, `it.skip(...)`, `test.describe.skip(...)`,
+  // `suite.skip(...)`, and `.todo(...)` equivalents.
+  if (ts.isPropertyAccessExpression(expr)) {
+    const method = expr.name.text;
+    if (method === "skip" || method === "todo") {
+      return true;
+    }
+    if (method === "describe" && node.arguments.length >= 3 && isTruthySkipOrTodo(node.arguments[1]!)) {
+      return true;
+    }
+  }
+
+  // Match `describe("...", { skip: true }, fn)`, `suite("...", { todo: true }, fn)`,
+  // `test("...", { skip: true }, fn)`, `it("...", { todo: true }, fn)`.
+  if (
+    ts.isIdentifier(expr) &&
+    (expr.text === "test" || expr.text === "it" || expr.text === "describe" || expr.text === "suite") &&
+    node.arguments.length >= 3 &&
+    isTruthySkipOrTodo(node.arguments[1]!)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 function parseTestFileEvidence(absPath: string): ParsedTestFileEvidence {
   const content = readFileSync(absPath, "utf8");
   const sf = ts.createSourceFile(absPath, content, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TS);
@@ -118,6 +147,12 @@ function parseTestFileEvidence(absPath: string): ParsedTestFileEvidence {
 
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
+      // Do not recurse into statically skipped or pending suites/tests so nested test()
+      // calls inside `describe.skip(...)` / `test.describe.skip(...)` never count as evidence.
+      if (isSkippedOrPendingCall(node)) {
+        return;
+      }
+
       const expr = node.expression;
       // L-P2-13: Accept ONLY direct executable test()/it() declarations — never test.skip,
       // test.todo, test.describe, or test("...", { skip: true | todo: true }, fn).
@@ -125,17 +160,14 @@ function parseTestFileEvidence(absPath: string): ParsedTestFileEvidence {
         ts.isIdentifier(expr) && (expr.text === "test" || expr.text === "it");
       if (isDirectTestCall && node.arguments.length >= 2) {
         const firstArg = node.arguments[0]!;
-        const secondArg = node.arguments[1]!;
         const hasTitle =
           ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg);
-        const skippedViaOptions =
-          node.arguments.length >= 3 && isTruthySkipOrTodo(secondArg);
         const lastArg = node.arguments[node.arguments.length - 1]!;
         const hasCallableBody =
           ts.isArrowFunction(lastArg) ||
           ts.isFunctionExpression(lastArg) ||
           ts.isIdentifier(lastArg);
-        if (hasTitle && !skippedViaOptions && hasCallableBody) {
+        if (hasTitle && hasCallableBody) {
           testTitles.add(firstArg.text);
         }
       }

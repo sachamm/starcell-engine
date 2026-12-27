@@ -110,13 +110,17 @@ export interface SoakCoverageReport {
   readonly seededFixtureCoverage: SeededFixtureLiveCoverage | null;
 }
 
-function parseStrictInt(raw: string, flagName: string, min: number): number {
+export const MAX_SOAK_SHARDS = 1024;
+const VALID_DECISION_KINDS = new Set<string>(ALL_DECISION_KINDS);
+
+function parseStrictInt(raw: string, flagName: string, min: number, max?: number): number {
   if (!/^(?:0|[1-9][0-9]*)$/.test(raw)) {
     throw new RangeError(`${flagName} must be a canonical non-negative base-10 integer (got "${raw}").`);
   }
   const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < min) {
-    throw new RangeError(`${flagName} must be a safe integer >= ${min} (got "${raw}").`);
+  if (!Number.isSafeInteger(parsed) || parsed < min || (max !== undefined && parsed > max)) {
+    const bound = max !== undefined ? `[${min}, ${max}]` : `>= ${min}`;
+    throw new RangeError(`${flagName} must be a safe integer in ${bound} (got "${raw}").`);
   }
   return parsed;
 }
@@ -161,7 +165,7 @@ export function parseSoakArgs(argv: readonly string[]): SoakCliOptions {
       seenRunOnlyFlag = true;
       i += 1;
     } else if (arg === "--shards") {
-      shards = parseStrictInt(requireFlagValue(i, "--shards"), "--shards", 1);
+      shards = parseStrictInt(requireFlagValue(i, "--shards"), "--shards", 1, MAX_SOAK_SHARDS);
       seenRunOnlyFlag = true;
       i += 1;
     } else if (arg === "--seed") {
@@ -183,7 +187,12 @@ export function parseSoakArgs(argv: readonly string[]): SoakCliOptions {
       aggregateDir = requireFlagValue(i, "--aggregate");
       i += 1;
     } else if (arg === "--expected-shards") {
-      expectedShards = parseStrictInt(requireFlagValue(i, "--expected-shards"), "--expected-shards", 1);
+      expectedShards = parseStrictInt(
+        requireFlagValue(i, "--expected-shards"),
+        "--expected-shards",
+        1,
+        MAX_SOAK_SHARDS,
+      );
       i += 1;
     } else if (arg === "--expected-games-per-shard") {
       expectedGamesPerShard = parseStrictInt(
@@ -1566,6 +1575,7 @@ export interface SoakAggregateReport {
   readonly ok: boolean;
   readonly errors: readonly string[];
   readonly mode: "fixture" | "live" | "mixed";
+  readonly seedPrefix: string | null;
   readonly expectedShards: number;
   readonly shardsPresent: readonly number[];
   readonly missingShards: readonly number[];
@@ -1626,8 +1636,17 @@ export function validateSoakShardReport(
   if (!isSafeNonNegativeInt(r["shard"])) {
     errors.push(`${sourceLabel}: "shard" must be a safe non-negative integer.`);
   }
-  if (!isSafeNonNegativeInt(r["shards"]) || (r["shards"] as number) < 1) {
-    errors.push(`${sourceLabel}: "shards" must be a safe positive integer.`);
+  if (
+    !isSafeNonNegativeInt(r["shards"]) ||
+    (r["shards"] as number) < 1 ||
+    (r["shards"] as number) > MAX_SOAK_SHARDS
+  ) {
+    errors.push(`${sourceLabel}: "shards" must be a safe integer in [1, ${MAX_SOAK_SHARDS}].`);
+  } else if (isSafeNonNegativeInt(r["shard"]) && (r["shard"] as number) >= (r["shards"] as number)) {
+    errors.push(`${sourceLabel}: "shard" (${r["shard"]}) must be < "shards" (${r["shards"]}).`);
+  }
+  if (typeof r["seedPrefix"] !== "string" || r["seedPrefix"].trim().length === 0) {
+    errors.push(`${sourceLabel}: "seedPrefix" must be a non-empty string.`);
   }
   if (!isSafeNonNegativeInt(r["gamesCompleted"])) {
     errors.push(`${sourceLabel}: "gamesCompleted" must be a safe non-negative integer.`);
@@ -1656,6 +1675,30 @@ export function validateSoakShardReport(
     if (!isStringArray(r[arrField])) {
       errors.push(`${sourceLabel}: "${arrField}" must be an array of strings.`);
     }
+  }
+  if (isStringArray(r["fullGameDecisionKinds"])) {
+    for (const dk of r["fullGameDecisionKinds"]) {
+      if (!VALID_DECISION_KINDS.has(dk)) {
+        errors.push(`${sourceLabel}: unknown DecisionKind "${dk}" in fullGameDecisionKinds.`);
+      }
+    }
+    if (
+      r["mode"] === "live" &&
+      isSafeNonNegativeInt(r["decisionKindsCovered"]) &&
+      r["decisionKindsCovered"] !== new Set(r["fullGameDecisionKinds"]).size
+    ) {
+      errors.push(
+        `${sourceLabel}: decisionKindsCovered (${r["decisionKindsCovered"]}) does not match fullGameDecisionKinds count (${new Set(r["fullGameDecisionKinds"]).size}).`,
+      );
+    }
+  }
+  if (
+    r["decisionKindsTotal"] !== undefined &&
+    r["decisionKindsTotal"] !== ALL_DECISION_KINDS.length
+  ) {
+    errors.push(
+      `${sourceLabel}: decisionKindsTotal (${String(r["decisionKindsTotal"])}) must equal ${ALL_DECISION_KINDS.length}.`,
+    );
   }
   if (r["withheldUnitsExercised"] !== null && typeof r["withheldUnitsExercised"] !== "boolean") {
     errors.push(`${sourceLabel}: "withheldUnitsExercised" must be a boolean or null.`);
@@ -1689,6 +1732,15 @@ export function validateSoakShardReport(
       ] as const) {
         if (!isStringArray(s[arrField])) {
           errors.push(`${sourceLabel}: seededFixtureCoverage.${arrField} must be an array of strings.`);
+        }
+      }
+      if (isStringArray(s["decisionKindsCovered"])) {
+        for (const dk of s["decisionKindsCovered"]) {
+          if (!VALID_DECISION_KINDS.has(dk)) {
+            errors.push(
+              `${sourceLabel}: unknown DecisionKind "${dk}" in seededFixtureCoverage.decisionKindsCovered.`,
+            );
+          }
         }
       }
     }
@@ -1726,12 +1778,19 @@ export function aggregateSoakShardReports(
   if (reports.length === 0 && errors.length === 0) {
     errors.push("No soak shard reports provided for aggregation.");
   }
-  if (!Number.isInteger(expectedShards) || expectedShards < 1) {
-    errors.push(`Invalid expected shard count (${expectedShards}).`);
+  const validExpectedShards =
+    Number.isSafeInteger(expectedShards) &&
+    expectedShards >= 1 &&
+    expectedShards <= MAX_SOAK_SHARDS;
+  if (!validExpectedShards) {
+    errors.push(
+      `Invalid expected shard count (${expectedShards}); must be an integer in [1, ${MAX_SOAK_SHARDS}].`,
+    );
   }
 
   const seenShards = new Map<number, number>();
   const modes = new Set<"fixture" | "live">();
+  const seedPrefixes = new Set<string>();
   const scenarioCounts: Record<string, number> = {};
   const matchupCounts: Record<string, number> = {};
   const fullGameDecisionKinds = new Set<DecisionKind>();
@@ -1760,7 +1819,8 @@ export function aggregateSoakShardReports(
   for (let i = 0; i < validReports.length; i += 1) {
     const r = validReports[i]!;
     modes.add(r.mode);
-    if (r.shards !== expectedShards) {
+    seedPrefixes.add(r.seedPrefix);
+    if (validExpectedShards && r.shards !== expectedShards) {
       errors.push(
         `Shard ${r.shard} declares shards=${r.shards}, expected ${expectedShards}.`,
       );
@@ -1815,17 +1875,24 @@ export function aggregateSoakShardReports(
   if (modes.size > 1) {
     errors.push("Shard reports mix fixture and live modes.");
   }
+  if (seedPrefixes.size > 1) {
+    errors.push(
+      `Shard reports mix inconsistent seedPrefix values: ${[...seedPrefixes].sort().join(", ")}.`,
+    );
+  }
 
   const missingShards: number[] = [];
   const duplicateShards: number[] = [];
-  for (let s = 0; s < expectedShards; s += 1) {
-    const count = seenShards.get(s) ?? 0;
-    if (count === 0) missingShards.push(s);
-    if (count > 1) duplicateShards.push(s);
-  }
-  for (const s of seenShards.keys()) {
-    if (s < 0 || s >= expectedShards) {
-      errors.push(`Out-of-range shard index ${s} (expected [0, ${expectedShards - 1}]).`);
+  if (validExpectedShards) {
+    for (let s = 0; s < expectedShards; s += 1) {
+      const count = seenShards.get(s) ?? 0;
+      if (count === 0) missingShards.push(s);
+      if (count > 1) duplicateShards.push(s);
+    }
+    for (const s of seenShards.keys()) {
+      if (s < 0 || s >= expectedShards) {
+        errors.push(`Out-of-range shard index ${s} (expected [0, ${expectedShards - 1}]).`);
+      }
     }
   }
   if (missingShards.length > 0) {
@@ -1836,7 +1903,9 @@ export function aggregateSoakShardReports(
   }
 
   const expectedTotalGames =
-    options.expectedGamesPerShard !== undefined ? expectedShards * options.expectedGamesPerShard : null;
+    validExpectedShards && options.expectedGamesPerShard !== undefined
+      ? expectedShards * options.expectedGamesPerShard
+      : null;
   if (expectedTotalGames !== null && totalGamesCompleted !== expectedTotalGames) {
     errors.push(
       `Total games completed (${totalGamesCompleted}) does not match expected total (${expectedTotalGames}).`,
@@ -1860,6 +1929,7 @@ export function aggregateSoakShardReports(
     ok: errors.length === 0,
     errors,
     mode,
+    seedPrefix: seedPrefixes.size === 1 ? [...seedPrefixes][0]! : null,
     expectedShards,
     shardsPresent: [...seenShards.keys()].sort((a, b) => a - b),
     missingShards,

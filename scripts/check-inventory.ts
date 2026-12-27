@@ -115,6 +115,10 @@ const KNOWN_TIER3_QUERY_NAMES = new Set<string>([
   "explainGalacticVictory",
 ]);
 
+function isValidEnumString(value: unknown, allowed: ReadonlySet<string>): value is string {
+  return typeof value === "string" && allowed.has(value);
+}
+
 function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   const setA = new Set(a);
   const setB = new Set(b);
@@ -187,10 +191,10 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     const r = rules[i] as Partial<InventoryRuleEntry>;
     const label = `rules[${i}]`;
     registerReqId(r.requirementId, label);
-    if (!VALID_TIERS.has(String(r.tier))) {
+    if (!isValidEnumString(r.tier, VALID_TIERS)) {
       errors.push(`${label}: invalid tier "${String(r.tier)}".`);
     }
-    if (!VALID_RULE_PROFILES.has(String(r.profile))) {
+    if (!isValidEnumString(r.profile, VALID_RULE_PROFILES)) {
       errors.push(`${label}: invalid profile "${String(r.profile)}".`);
     }
     if (typeof r.subsystem !== "string" || r.subsystem.trim().length === 0) {
@@ -219,7 +223,7 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     } else if (r.verificationStatus === "verified" && r.testIds.length === 0) {
       errors.push(`${label}: verified rule must list at least one testId.`);
     }
-    if (!VALID_STATUSES.has(String(r.verificationStatus))) {
+    if (!isValidEnumString(r.verificationStatus, VALID_STATUSES)) {
       errors.push(`${label}: invalid verificationStatus "${String(r.verificationStatus)}".`);
     }
   }
@@ -245,10 +249,10 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     if (typeof d.subsystem !== "string" || d.subsystem.trim().length === 0) {
       errors.push(`${label}: missing subsystem.`);
     }
-    if (!VALID_SURFACES.has(String(d.surface))) {
+    if (!isValidEnumString(d.surface, VALID_SURFACES)) {
       errors.push(`${label}: invalid surface "${String(d.surface)}".`);
     }
-    if (!VALID_STATUSES.has(String(d.verificationStatus))) {
+    if (!isValidEnumString(d.verificationStatus, VALID_STATUSES)) {
       errors.push(`${label}: invalid verificationStatus "${String(d.verificationStatus)}".`);
     }
     if (d.tier === "star_system") {
@@ -326,7 +330,7 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     if (typeof q.subsystem !== "string" || q.subsystem.trim().length === 0) {
       errors.push(`${label}: missing subsystem.`);
     }
-    if (!VALID_STATUSES.has(String(q.verificationStatus))) {
+    if (!isValidEnumString(q.verificationStatus, VALID_STATUSES)) {
       errors.push(`${label}: invalid verificationStatus "${String(q.verificationStatus)}".`);
     }
     if (q.tier === "star_system") {
@@ -425,7 +429,7 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     if (typeof v.summary !== "string" || v.summary.trim().length === 0) {
       errors.push(`${label}: missing summary.`);
     }
-    if (!VALID_STATUSES.has(String(v.verificationStatus))) {
+    if (!isValidEnumString(v.verificationStatus, VALID_STATUSES)) {
       errors.push(`${label}: invalid verificationStatus "${String(v.verificationStatus)}".`);
     }
     if (typeof v.variantId === "string" && knownVariantIdSet.has(v.variantId)) {
@@ -473,7 +477,7 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
     if (typeof e.summary !== "string" || e.summary.trim().length === 0) {
       errors.push(`${label}: missing summary.`);
     }
-    if (!VALID_STATUSES.has(String(e.verificationStatus))) {
+    if (!isValidEnumString(e.verificationStatus, VALID_STATUSES)) {
       errors.push(`${label}: invalid verificationStatus "${String(e.verificationStatus)}".`);
     }
   }

@@ -408,6 +408,71 @@ test("Pre-review P2-3 & P2-4: per-encounter creature attribution rejects unrelat
     badAgg.errors.some((e) => e.includes("bad-shard.json") && e.includes('"invariantViolations"')),
   );
   assert.equal(Number.isNaN(badAgg.totalFaults), false);
+
+  // 3. Round-2 pre-review P2s: excessive shard count cap, mixed seedPrefix rejection, and unknown DecisionKind rejection
+  const makeValidShard = (overrides: Partial<SoakCoverageReport>): SoakCoverageReport => ({
+    mode: "live",
+    coverageStatus: "measured",
+    shard: 0,
+    shards: 2,
+    gamesCompleted: 5,
+    scenarioCounts: { scn_spark: 5 },
+    matchupCounts: { heuristic_vs_heuristic: 5 },
+    seedPrefix: "run-A",
+    decisionKindsCovered: 1,
+    decisionKindsTotal: 39,
+    fullGameDecisionKinds: ["setup.placeForces"],
+    eventsCovered: [],
+    abortProfilesCovered: [],
+    possessionModesCovered: [],
+    creatureBehaviorsExercised: [],
+    fixtureCreatureBehaviorsDeclared: [],
+    withheldUnitsExercised: false,
+    controlTransitionsCovered: [],
+    invariantViolations: 0,
+    faults: 0,
+    faultMessages: [],
+    seededFixtureCoverage: null,
+    ...overrides,
+  });
+
+  // Excessive shards (1,000,000,000) fails cleanly without OOM
+  const hugeShardAgg = aggregateSoakShardReports([makeValidShard({ shards: 1_000_000_000 })]);
+  assert.equal(hugeShardAgg.ok, false);
+  assert.ok(hugeShardAgg.errors.some((e) => e.includes("1024")));
+
+  const hugeOptAgg = aggregateSoakShardReports(
+    [makeValidShard({ shard: 0, shards: 1 })],
+    { expectedShards: 1_000_000_000 },
+  );
+  assert.equal(hugeOptAgg.ok, false);
+  assert.ok(hugeOptAgg.errors.some((e) => e.includes("1024")));
+
+  // Mixed seedPrefix across shards fails aggregation
+  const mixedSeedAgg = aggregateSoakShardReports(
+    [
+      makeValidShard({ shard: 0, shards: 2, seedPrefix: "run-A" }),
+      makeValidShard({ shard: 1, shards: 2, seedPrefix: "run-B" }),
+    ],
+    { expectedShards: 2, expectedGamesPerShard: 5 },
+  );
+  assert.equal(mixedSeedAgg.ok, false);
+  assert.equal(mixedSeedAgg.seedPrefix, null);
+  assert.ok(mixedSeedAgg.errors.some((e) => e.includes("inconsistent seedPrefix")));
+
+  // Unknown DecisionKind in fullGameDecisionKinds fails aggregation
+  const badKindAgg = aggregateSoakShardReports(
+    [
+      makeValidShard({
+        shard: 0,
+        shards: 1,
+        fullGameDecisionKinds: ["obsolete.decision" as unknown as "setup.placeForces"],
+      }),
+    ],
+    { expectedShards: 1, expectedGamesPerShard: 5 },
+  );
+  assert.equal(badKindAgg.ok, false);
+  assert.ok(badKindAgg.errors.some((e) => e.includes('unknown DecisionKind "obsolete.decision"')));
 });
 
 test("L-P2-11: benchmark-ai --enforce exits non-zero with diagnostic when strength gates fail", () => {
