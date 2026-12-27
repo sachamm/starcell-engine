@@ -19,7 +19,18 @@ import type {
 import type { ObservedPlanet } from "../../core/projection/types.js";
 import { ALL_DECISION_KINDS } from "../../core/decisions.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../core/config.js";
-import type { DemoPresetId, SeatClientFactoryOptions, SeatSession } from "./client-factory.js";
+import {
+  decodeTrustedSoloSaveEnvelope,
+  encodeTrustedSoloSaveEnvelope,
+} from "../view-model/live-decision.js";
+import type {
+  DemoPresetId,
+  LocalPersistenceClient,
+  LocalPersistenceResult,
+  SeatClientFactoryOptions,
+  SeatSession,
+  StorageLike,
+} from "./client-factory.js";
 
 /**
  * Browser-safe fixture-backed SeatClient<R> & SessionStorageClient for WS-5 U1-U5
@@ -1050,11 +1061,156 @@ export class FixtureSeatClient<R extends Role>
   }
 }
 
+function isQuotaExceededError(err: unknown): boolean {
+  if (err instanceof Error) {
+    return (
+      err.name === "QuotaExceededError" ||
+      err.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+      /quota/i.test(err.message)
+    );
+  }
+  return false;
+}
+
+function resolveBrowserStorage(storage?: StorageLike): StorageLike | null {
+  if (storage !== undefined) {
+    return storage;
+  }
+  try {
+    if (typeof window !== "undefined" && window.localStorage !== undefined) {
+      return window.localStorage;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function createFixtureLocalPersistence(
+  storageClient: SessionStorageClient,
+): LocalPersistenceClient {
+  return {
+    async saveToLocalSlot(slotKey: string, storage?: StorageLike): Promise<LocalPersistenceResult> {
+      const target = resolveBrowserStorage(storage);
+      if (target === null) {
+        return {
+          ok: false,
+          code: "STORAGE_UNAVAILABLE",
+          message: "Browser storage is unavailable. Use Export Save to download your snapshot.",
+          offerExport: true,
+        };
+      }
+      try {
+        const blob = await storageClient.exportSave();
+        target.setItem(slotKey, encodeTrustedSoloSaveEnvelope(blob));
+        return { ok: true };
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          return {
+            ok: false,
+            code: "QUOTA_EXCEEDED",
+            message:
+              "Save failed: browser storage quota exceeded. Use Export Save to download your snapshot.",
+            offerExport: true,
+          };
+        }
+        return {
+          ok: false,
+          code: "STORAGE_UNAVAILABLE",
+          message: "Save failed: unable to write to browser storage. Use Export Save to download your snapshot.",
+          offerExport: true,
+        };
+      }
+    },
+    async loadFromLocalSlot(slotKey: string, storage?: StorageLike): Promise<LocalPersistenceResult> {
+      const target = resolveBrowserStorage(storage);
+      if (target === null) {
+        return {
+          ok: false,
+          code: "STORAGE_UNAVAILABLE",
+          message: "Load failed: browser storage is unavailable.",
+          offerExport: false,
+        };
+      }
+      let raw: string | null = null;
+      try {
+        raw = target.getItem(slotKey);
+      } catch {
+        return {
+          ok: false,
+          code: "STORAGE_UNAVAILABLE",
+          message: "Load failed: unable to read browser storage.",
+          offerExport: false,
+        };
+      }
+      if (raw === null) {
+        return {
+          ok: false,
+          code: "NOT_FOUND",
+          message: "No saved snapshot found for this scenario and seat.",
+          offerExport: false,
+        };
+      }
+      const decoded = decodeTrustedSoloSaveEnvelope(raw);
+      if (decoded === null) {
+        return {
+          ok: false,
+          code: "CORRUPT",
+          message: "Saved snapshot could not be decoded.",
+          offerExport: false,
+        };
+      }
+      try {
+        await storageClient.importSave(decoded.hostBlob);
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          code: "IMPORT_FAILED",
+          message: "Load failed: saved snapshot is invalid or incompatible with this session.",
+          offerExport: false,
+        };
+      }
+    },
+    async exportOpaqueDownloadPayload() {
+      try {
+        const blob = await storageClient.exportSave();
+        return { ok: true as const, payload: encodeTrustedSoloSaveEnvelope(blob) };
+      } catch {
+        return { ok: false as const, message: "Export failed: unable to serialize snapshot." };
+      }
+    },
+    async importOpaqueDownloadPayload(raw: string): Promise<LocalPersistenceResult> {
+      const decoded = decodeTrustedSoloSaveEnvelope(raw);
+      if (decoded === null) {
+        return {
+          ok: false,
+          code: "CORRUPT",
+          message: "Imported snapshot could not be decoded.",
+          offerExport: false,
+        };
+      }
+      try {
+        await storageClient.importSave(decoded.hostBlob);
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          code: "IMPORT_FAILED",
+          message: "Import failed: snapshot file is invalid or incompatible with this session.",
+          offerExport: false,
+        };
+      }
+    },
+  };
+}
+
 export function createFixtureSeatSession(options: SeatClientFactoryOptions): SeatSession<Role> {
   const client = new FixtureSeatClient(options);
   return {
     client,
     storage: client,
+    localPersistence: createFixtureLocalPersistence(client),
     mode: "fixtures",
     modeLabel: "Fixture SeatClient (Decision Preview)",
   };

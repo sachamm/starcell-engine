@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bonus Order", () => {
-  test("U3: inline item declaration, explicit item.respond toggle, focus trap/return, disabled mode reason, ordered shield math", async ({
+  test("U3: inline declaredItemIds submission, explicit item.respond toggle, focus trap/return, shortcut suspension, disabled mode reason, ordered shield math", async ({
     page,
   }) => {
     await page.goto("/?mode=fixtures&preset=u3_search_combat_items");
@@ -13,8 +13,20 @@ test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bo
     const dialog = page.getByRole("dialog", { name: "Item Response Window" });
     await expect(dialog).toBeVisible();
 
+    // Global single-key shortcuts ('l' for list view, '?' for help) MUST be suspended while drawer is open (R3-P2-9)
+    await page.keyboard.press("l");
+    await expect(page.getByRole("table", { name: "Planets table" })).toHaveCount(0);
+    await page.keyboard.press("?");
+    await expect(page.getByRole("dialog", { name: "Help & Keyboard Shortcuts" })).toHaveCount(0);
+
     // Personal-item marker & explicit player-controlled suppression toggle (unchecked by default)
     await expect(dialog.getByText("Only you can see this").first()).toBeVisible();
+    const shieldCheckbox = dialog.getByLabel("Personal Deflector Shield");
+    await expect(shieldCheckbox).toBeChecked();
+    const scannerCheckbox = dialog.getByLabel("Orbital Sensor Scanner");
+    await scannerCheckbox.check();
+    await expect(scannerCheckbox).toBeChecked();
+
     const suppressCheckbox = dialog.getByLabel("Don't ask again this turn");
     await expect(suppressCheckbox).not.toBeChecked();
     await suppressCheckbox.check();
@@ -36,9 +48,12 @@ test.describe("Gate J — U3 Inline Items & Focus Trap + U4 Start Rebellion & Bo
     const focusedText = await page.evaluate(() => document.activeElement?.textContent ?? "");
     expect(focusedText).toContain("Open Item Response Window");
 
-    // Re-open, submit item.respond -> advances to opcombat.engage
+    // Re-open, verify suppression preference persisted for this turn, and submit non-empty declaredItemIds
     await openBtn.click();
+    await expect(dialog.getByLabel("Don't ask again this turn")).toBeChecked();
+    await dialog.getByLabel("Personal Deflector Shield").check();
     await page.getByRole("button", { name: "Declare Selected Item" }).click();
+    await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
     await page.getByLabel("Playback Speed").selectOption("Skip");
 
     // Open opcombat.engage and verify disabled mode reason + ordered shield math

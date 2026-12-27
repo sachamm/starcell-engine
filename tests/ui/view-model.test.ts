@@ -4,20 +4,29 @@ import path from "node:path";
 import test from "node:test";
 import type { PresentationBeat, ViewUpdate } from "../../engine/core/client.js";
 import { ALL_DECISION_KINDS } from "../../engine/core/decisions.js";
+import { createIntentKernel } from "../../engine/rules/legal/index.js";
+import type { RulesQuerySet } from "../../engine/rules/queries/types.js";
 import {
   advancePlaybackBeat,
   applyComposedOptionStep,
+  attachDeclaredItemsToAction,
+  attachDeclaredItemsToDraft,
+  buildLiveOddsCard,
   buildOddsCardFromContinueMission,
   buildOddsCardFromDetection,
   buildOddsCardFromItemUse,
+  buildOddsCardFromMilitaryCombat,
   buildOddsCardFromOperativeCombat,
   buildSeatSummaryViewModel,
   buildStarSystemListView,
+  createEmptyComposedDraftState,
   createPlaybackState,
   DECISION_COPY,
   DECISION_PRESENTATION,
   decodeOpaqueSaveEnvelope,
+  decodeTrustedSoloSaveEnvelope,
   encodeOpaqueSaveEnvelope,
+  encodeTrustedSoloSaveEnvelope,
   enqueueViewUpdate,
   findLegalPassAction,
   formatContinueMissionCopy,
@@ -28,9 +37,18 @@ import {
   formatPlanetControlLifecycle,
   formatStartRebellionAssignmentHint,
   formatWastedRebellionDrawLog,
+  isTriggerSuppressedForTurn,
+  mapPhaseToRailStep,
   partitionEnvironOperativeLanes,
+  pruneSuppressedTriggersForTurn,
+  resetComposedDraft,
+  resolveComposedBuilder,
+  resolveTerminalOutcome,
+  selectComposedOption,
   setPlaybackSpeed,
+  setTriggerSuppressedForTurn,
   skipAllPlaybackBeats,
+  stepBackComposedDraft,
 } from "../../engine/ui/view-model/index.js";
 import { createSyntheticPublicCatalog, DECISION_FIXTURES } from "../fixtures/observed/index.js";
 
@@ -468,4 +486,370 @@ test("live-decision helpers format enumerated labels and find legal pass actions
   assert.equal(draft["unitId"], "unit_1");
   assert.equal(draft["select_destination"], "env_02");
   assert.equal(draft["destinationEnvironId"], "env_02");
+});
+
+test("R3-P1-1: composed builder never auto-applies pass and supports Military & Operative Search with Back and Reset Draft", () => {
+  const kernel = createIntentKernel();
+  const catalog = createSyntheticPublicCatalog();
+  const baseObserved = DECISION_FIXTURES["search.declare"].observed;
+  const prompt = baseObserved.visiblePrompts![0]!;
+  const legal = kernel.legalFor(baseObserved, prompt, catalog);
+  assert.equal(legal.mode, "composed");
+
+  // Initial empty draft MUST NOT auto-apply first enabled option ({ pass: true })
+  const emptyState = createEmptyComposedDraftState();
+  const initial = resolveComposedBuilder(legal.builder, emptyState);
+  assert.equal(initial.canCommit, false);
+  assert.equal(initial.action, null);
+  assert.equal(initial.desc.options.length, 3);
+  assert.deepEqual(
+    initial.desc.options.map((o) => o.id),
+    ["pass", "military", "operative"],
+  );
+
+  // Select Military Search -> submittable, options cleared, Back & Reset Draft still available
+  const milOpt = initial.desc.options.find((o) => o.id === "military")!;
+  const milState = selectComposedOption(
+    emptyState,
+    initial.desc.step,
+    milOpt.id,
+    milOpt.label,
+    milOpt.data,
+  );
+  const milResolved = resolveComposedBuilder(legal.builder, milState);
+  assert.equal(milResolved.canCommit, true);
+  assert.equal(milResolved.canStepBack, true);
+  assert.equal(milResolved.hasDraftSteps, true);
+  assert.equal(milResolved.action?.kind, "search.declare");
+  assert.equal(milResolved.action?.payload["searchType"], "military");
+
+  // Back restores all 3 options cleanly
+  const backState = stepBackComposedDraft(milState);
+  const backResolved = resolveComposedBuilder(legal.builder, backState);
+  assert.equal(backResolved.canCommit, false);
+  assert.equal(backResolved.desc.options.length, 3);
+
+  // Select Operative Search -> submittable with searchType: "operative"
+  const opOpt = backResolved.desc.options.find((o) => o.id === "operative")!;
+  const opState = selectComposedOption(
+    backState,
+    backResolved.desc.step,
+    opOpt.id,
+    opOpt.label,
+    opOpt.data,
+  );
+  const opResolved = resolveComposedBuilder(legal.builder, opState);
+  assert.equal(opResolved.canCommit, true);
+  assert.equal(opResolved.action?.kind, "search.declare");
+  assert.equal(opResolved.action?.payload["searchType"], "operative");
+
+  // Reset Draft returns cleanly to empty non-submittable state
+  const resetState = resetComposedDraft();
+  const resetResolved = resolveComposedBuilder(legal.builder, resetState);
+  assert.equal(resetResolved.canCommit, false);
+  assert.equal(resetResolved.canStepBack, false);
+  assert.equal(resetResolved.desc.options.length, 3);
+});
+
+test("R3-P1-2: declaredItemIds wire into live draft & submitted action; item suppression is turn-scoped per trigger", () => {
+  const draft = attachDeclaredItemsToDraft(
+    { searchType: "operative", environId: "env_01" },
+    ["item_personal_shield", "item_sensor_scanner"],
+    true,
+  );
+  assert.deepEqual(draft["declaredItemIds"], ["item_personal_shield", "item_sensor_scanner"]);
+
+  const submittedSearch = attachDeclaredItemsToAction(
+    { kind: "search.declare", payload: { searchType: "operative", environId: "env_01" } },
+    ["item_sensor_scanner"],
+    true,
+  );
+  assert.deepEqual(submittedSearch.payload["declaredItemIds"], ["item_sensor_scanner"]);
+
+  const submittedItemRespond = attachDeclaredItemsToAction(
+    { kind: "item.respond", payload: {} },
+    ["item_personal_shield"],
+    true,
+  );
+  assert.deepEqual(submittedItemRespond.payload["declaredItemIds"], ["item_personal_shield"]);
+
+  const passedItemRespondWithOptOut = attachDeclaredItemsToAction(
+    { kind: "item.respond", payload: { pass: true } },
+    [],
+    true,
+    "combat_round_gt_1",
+  );
+  assert.equal(passedItemRespondWithOptOut.payload["optOut"], true);
+  assert.equal(passedItemRespondWithOptOut.payload["triggerId"], "combat_round_gt_1");
+
+  // Turn-scoped per-trigger suppression
+  let suppressed = setTriggerSuppressedForTurn({}, "combat_round_gt_1", 2, true);
+  assert.equal(isTriggerSuppressedForTurn(suppressed, "combat_round_gt_1", 2), true);
+  assert.equal(isTriggerSuppressedForTurn(suppressed, "other_trigger", 2), false);
+  assert.equal(isTriggerSuppressedForTurn(suppressed, "combat_round_gt_1", 3), false);
+
+  suppressed = pruneSuppressedTriggersForTurn(suppressed, 3);
+  assert.deepEqual(suppressed, {});
+});
+
+test("R3-P2-3: App.tsx never exposes snapshot checksums or raw localStorage; trusted solo envelope hides secrets", () => {
+  const appSource = readFileSync(
+    path.resolve(process.cwd(), "engine", "ui", "app", "App.tsx"),
+    "utf8",
+  );
+  assert.equal(appSource.includes("blob.checksum"), false);
+  assert.equal(appSource.includes("encodeOpaqueSaveEnvelope"), false);
+  assert.equal(appSource.includes("decodeOpaqueSaveEnvelope"), false);
+  assert.equal(appSource.includes("window.localStorage"), false);
+
+  const raw = encodeTrustedSoloSaveEnvelope(
+    { formatVersion: 1, encoded: '{"secret":"unit_heg_line"}', checksum: "deadbeef1234" },
+    {
+      format: "snapshotMemory",
+      agentId: "heuristic_hegemony",
+      policyVersion: "v1",
+      state: { rng: { s0: 12345 } },
+    },
+  );
+  assert.ok(raw.startsWith("scv2:"));
+  assert.equal(raw.includes("deadbeef1234"), false);
+  assert.equal(raw.includes("unit_heg_line"), false);
+  assert.equal(raw.includes("heuristic_hegemony"), false);
+
+  const decoded = decodeTrustedSoloSaveEnvelope(raw);
+  assert.ok(decoded !== null);
+  assert.equal(decoded.hostBlob.checksum, "deadbeef1234");
+  assert.equal(decoded.aiContinuation?.agentId, "heuristic_hegemony");
+});
+
+test("R3-P2-7: resolveTerminalOutcome renders projected instant victory, simultaneous tie-break, and explainVictory fallback", () => {
+  const catalog = createSyntheticPublicCatalog();
+  const baseObserved = { ...DECISION_FIXTURES["ops.move"].observed, phase: "game_over" };
+
+  // 1. Projected authoritative terminalOutcome: instant victory even when VP < threshold
+  const instantObserved = {
+    ...baseObserved,
+    terminalOutcome: {
+      winner: "insurgent" as const,
+      reason: "Instant victory: all planets in rebellion",
+      insurgentVp: 6,
+      vpThreshold: 12,
+    },
+  };
+  const instantRes = resolveTerminalOutcome(instantObserved, catalog, null, { vp: 6, threshold: 12 });
+  assert.equal(instantRes.source, "projected");
+  assert.equal(instantRes.winner, "insurgent");
+  assert.equal(instantRes.headline, "Match Complete — Insurgent Victory");
+  assert.ok(instantRes.reason.includes("Instant victory"));
+  assert.equal(instantRes.finalVp, 6);
+
+  // 2. Projected simultaneous tie-break / draw
+  const tieObserved = {
+    ...baseObserved,
+    terminalOutcome: {
+      winner: "hegemony" as const,
+      reason: "Simultaneous instant victory",
+      tieBreak: "Hegemony wins tie-break on VP",
+      insurgentVp: 11,
+      vpThreshold: 12,
+    },
+  };
+  const tieRes = resolveTerminalOutcome(tieObserved, catalog, null, { vp: 11, threshold: 12 });
+  assert.equal(tieRes.winner, "hegemony");
+  assert.ok(tieRes.reason.includes("Hegemony wins tie-break"));
+
+  // 3. Fallback to explainVictory on 01a4736 (instant victory & simultaneous tie-break)
+  const fallbackInstant = resolveTerminalOutcome(
+    baseObserved,
+    catalog,
+    {
+      kind: "exact",
+      value: {
+        insurgentVp: 5,
+        vpThreshold: 12,
+        turn: 4,
+        turnLimit: 6,
+        insurgentInstantVictoryStatus: ["All planets controlled: achieved"],
+        hegemonyInstantVictoryStatus: ["Eliminate all insurgent operatives: pending"],
+      },
+    },
+    { vp: 5, threshold: 12 },
+  );
+  assert.equal(fallbackInstant.source, "explainVictory");
+  assert.equal(fallbackInstant.winner, "insurgent");
+  assert.ok(fallbackInstant.reason.includes("Instant victory"));
+
+  const fallbackSimultaneous = resolveTerminalOutcome(
+    baseObserved,
+    catalog,
+    {
+      kind: "exact",
+      value: {
+        insurgentVp: 9,
+        vpThreshold: 12,
+        turn: 4,
+        turnLimit: 6,
+        insurgentInstantVictoryStatus: ["All planets controlled: achieved"],
+        hegemonyInstantVictoryStatus: ["Eliminate all insurgent operatives: achieved"],
+      },
+    },
+    { vp: 9, threshold: 12 },
+  );
+  assert.equal(fallbackSimultaneous.winner, "hegemony");
+  assert.ok(fallbackSimultaneous.reason.includes("Simultaneous instant victory tie-break"));
+
+  // Negative status words ("incomplete", "unsatisfied") must NOT trigger instant victory
+  const negativeStatus = resolveTerminalOutcome(
+    baseObserved,
+    catalog,
+    {
+      kind: "exact",
+      value: {
+        insurgentVp: 4,
+        vpThreshold: 12,
+        turn: 6,
+        turnLimit: 6,
+        insurgentInstantVictoryStatus: ["All planets controlled: incomplete", "Objective unsatisfied"],
+        hegemonyInstantVictoryStatus: ["Eliminate all insurgent operatives: incomplete"],
+      },
+    },
+    { vp: 4, threshold: 12 },
+  );
+  assert.equal(negativeStatus.winner, "hegemony");
+  assert.ok(negativeStatus.reason.includes("below VP threshold"));
+});
+
+test("R3-P2-8: live odds previews never hardcode missing inputs and display both lower & upper bounds on bounded military combat", () => {
+  const catalog = createSyntheticPublicCatalog();
+  const observed = DECISION_FIXTURES["ops.move"].observed;
+
+  let detectionCalled = false;
+  let opCombatCalled = false;
+  let missionCalled = false;
+
+  const stubQueries = {
+    previewDetectionOdds: () => {
+      detectionCalled = true;
+      return { kind: "unknown", reason: "not_applicable" };
+    },
+    previewOperativeCombatRound: () => {
+      opCombatCalled = true;
+      return { kind: "unknown", reason: "not_applicable" };
+    },
+    previewMissionSummary: () => {
+      missionCalled = true;
+      return { kind: "unknown", reason: "not_applicable" };
+    },
+  } as unknown as RulesQuerySet;
+
+  // 1. Detection missing transportId / pilotId -> unavailable preview (never hardcodes first transport/op)
+  const detCard = buildLiveOddsCard(
+    { promptId: "p1", role: "insurgent", kind: "ops.move", context: {} },
+    observed,
+    catalog,
+    stubQueries,
+    {},
+    null,
+    "Move",
+    false,
+    null,
+  );
+  assert.equal(detectionCalled, false);
+  assert.equal(detCard.knowledge.tier, "unknown");
+  assert.ok(detCard.outcomeBar.label.includes("Preview unavailable"));
+
+  // 2. Operative combat missing activeDefenderIds -> unavailable preview (never passes [])
+  const opCard = buildLiveOddsCard(
+    { promptId: "p2", role: "insurgent", kind: "opcombat.engage", context: { environId: "env_01" } },
+    observed,
+    catalog,
+    stubQueries,
+    { mode: "firefight", objective: "kill" },
+    null,
+    "Engage",
+    false,
+    null,
+  );
+  assert.equal(opCombatCalled, false);
+  assert.equal(opCard.knowledge.tier, "unknown");
+  assert.ok(opCard.outcomeBar.label.includes("Preview unavailable"));
+
+  // 3. Mission summary missing missionCode / memberIds -> unavailable preview (never hardcodes "D" / [])
+  const misCard = buildLiveOddsCard(
+    { promptId: "p3", role: "insurgent", kind: "missions.assign", context: { environId: "env_01" } },
+    observed,
+    catalog,
+    stubQueries,
+    {},
+    null,
+    "Assign Mission",
+    false,
+    null,
+  );
+  assert.equal(missionCalled, false);
+  assert.equal(misCard.knowledge.tier, "unknown");
+  assert.ok(misCard.outcomeBar.label.includes("Preview unavailable"));
+
+  // 4. Bounded military combat preview displays BOTH lower and upper bounds
+  const boundedCard = buildOddsCardFromMilitaryCombat(
+    {
+      kind: "bounded",
+      lower: {
+        attackerLossRange: [0, 1],
+        defenderLossRange: [2, 3],
+        postEliminationSquadRisk: false,
+        breakdown: {
+          title: "Military Combat",
+          baseLabel: "Ratio 2:1",
+          terms: [],
+          finalColumnOrTarget: "2:1",
+          notes: [],
+        },
+      },
+      upper: {
+        attackerLossRange: [1, 3],
+        defenderLossRange: [0, 1],
+        postEliminationSquadRisk: true,
+        breakdown: {
+          title: "Military Combat",
+          baseLabel: "Ratio 1:2",
+          terms: [],
+          finalColumnOrTarget: "1:2",
+          notes: ["Concealed units could shift odds."],
+        },
+      },
+    },
+    "Attack",
+  );
+  assert.equal(boundedCard.knowledge.tier, "bounded");
+  assert.ok(boundedCard.outcomeBar.label.includes("2:1"));
+  assert.ok(boundedCard.outcomeBar.label.includes("1:2"));
+  assert.ok(boundedCard.consequences.some((c) => c.includes("Lower bound")));
+  assert.ok(boundedCard.consequences.some((c) => c.includes("Upper bound")));
+  assert.ok(boundedCard.consequences.some((c) => c.includes("Enemy Squad")));
+});
+
+test("R3-P3-12: mapPhaseToRailStep maps all canonical live engine and fixture phase names", () => {
+  assert.equal(mapPhaseToRailStep("setup"), "ops");
+  assert.equal(mapPhaseToRailStep("turn_start_heal"), "ops");
+  assert.equal(mapPhaseToRailStep("movement"), "ops");
+  assert.equal(mapPhaseToRailStep("reaction"), "ops");
+  assert.equal(mapPhaseToRailStep("military_combat"), "ops");
+  assert.equal(mapPhaseToRailStep("search"), "search");
+  assert.equal(mapPhaseToRailStep("opcombat"), "search");
+  assert.equal(mapPhaseToRailStep("mission"), "missions");
+  assert.equal(mapPhaseToRailStep("missions"), "missions");
+  assert.equal(mapPhaseToRailStep("rebellion"), "missions");
+  assert.equal(mapPhaseToRailStep("turn_end_heal"), "missions");
+  assert.equal(mapPhaseToRailStep("interphase"), "interphase");
+  assert.equal(mapPhaseToRailStep("game_over"), null);
+});
+
+test("R3-P2-9: survey-plate.css defines explicit high-contrast hover rules for Insurgent and Hegemony primary buttons", () => {
+  const css = readFileSync(
+    path.resolve(process.cwd(), "engine", "ui", "styles", "survey-plate.css"),
+    "utf8",
+  );
+  assert.match(css, /button\.sp-btn-primary:hover:not\(:disabled\)/);
+  assert.match(css, /button\.sp-btn-primary\[data-role="hegemony"\]:hover:not\(:disabled\)/);
 });

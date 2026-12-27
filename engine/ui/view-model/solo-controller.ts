@@ -1,0 +1,653 @@
+import type {
+  GameAction,
+  ObservedState,
+  OpaqueSaveBlob,
+  PublicCatalog,
+  Role,
+  SeatClient,
+  SessionStorageClient,
+  VisiblePrompt,
+} from "../../core/client.js";
+import type { LegalActionSet } from "../../rules/legal/types.js";
+import type { RulesQuerySet } from "../../rules/queries/types.js";
+import {
+  decodeTrustedSoloSaveEnvelope,
+  encodeTrustedSoloSaveEnvelope,
+  findLegalPassAction,
+  type AiContinuationEnvelope,
+} from "./live-decision.js";
+
+/**
+ * Pure, dependency-injected Solo AI turn-driver and trusted local persistence helpers.
+ * Zero DOM, Preact, Node, or host-module imports (compiles under `tsconfig.sim.json`).
+ */
+
+export interface SoloStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export type SoloPersistenceResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "QUOTA_EXCEEDED"
+        | "STORAGE_UNAVAILABLE"
+        | "NOT_FOUND"
+        | "CORRUPT"
+        | "IMPORT_FAILED";
+      readonly message: string;
+      readonly offerExport: boolean;
+    };
+
+export interface SoloLocalPersistenceClient {
+  saveToLocalSlot(slotKey: string, storage?: SoloStorageLike): Promise<SoloPersistenceResult>;
+  loadFromLocalSlot(slotKey: string, storage?: SoloStorageLike): Promise<SoloPersistenceResult>;
+  exportOpaqueDownloadPayload(): Promise<
+    | { readonly ok: true; readonly payload: string }
+    | { readonly ok: false; readonly message: string }
+  >;
+  importOpaqueDownloadPayload(raw: string): Promise<SoloPersistenceResult>;
+}
+
+export interface SoloAiTurnStatus {
+  readonly state: "idle" | "running" | "failed";
+  readonly message: string | null;
+  readonly failures: number;
+}
+
+export interface SoloAiDecisionInput {
+  readonly observed: ObservedState;
+  readonly prompt: VisiblePrompt;
+  readonly legal: LegalActionSet;
+  readonly catalog: PublicCatalog;
+  readonly queries: RulesQuerySet;
+}
+
+export interface SoloAiAgentLike {
+  readonly id: string;
+  readonly role: Role;
+  readonly policyVersion?: string;
+  selectDecision(input: SoloAiDecisionInput): GameAction;
+  exportState?(): unknown;
+  importState?(state: unknown): void;
+  snapshotMemory?(): unknown;
+  restoreMemory?(snapshot: unknown): void;
+}
+
+export interface SoloTimerScheduler {
+  schedule(callback: () => void, delayMs: number): unknown;
+  cancel(handle: unknown): void;
+}
+
+export interface SoloAiDriverOptions {
+  readonly aiRole: Role;
+  readonly aiClient: SeatClient<Role>;
+  readonly aiAgent: SoloAiAgentLike;
+  readonly legalFor: (
+    view: ObservedState,
+    prompt: VisiblePrompt,
+    catalog: PublicCatalog,
+  ) => LegalActionSet;
+  readonly queries: RulesQuerySet;
+  readonly scheduler: SoloTimerScheduler;
+  readonly baseStepDelayMs?: number;
+  readonly maxStepsPerBurst?: number;
+  readonly maxConsecutiveFailures?: number;
+  readonly maxStaleRevisionsPerBurst?: number;
+  readonly onActionCommitted?: (entry: {
+    readonly promptId: string;
+    readonly action: GameAction;
+  }) => void;
+}
+
+export interface SoloAiDriver {
+  scheduleAiStep(): void;
+  resetRetryBudget(): void;
+  retryAiTurn(): void;
+  onStatusChange(listener: (status: SoloAiTurnStatus) => void): () => void;
+  getStatus(): SoloAiTurnStatus;
+  dispose(): void;
+}
+
+const DEFAULT_BASE_STEP_DELAY_MS = 16;
+const DEFAULT_MAX_STEPS_PER_BURST = 32;
+const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
+const DEFAULT_MAX_STALE_REVISIONS = 4;
+const SOLO_BLOB_PREFIX = "solo_v1:";
+
+export function exportAiContinuationEnvelope(
+  agent: SoloAiAgentLike,
+): AiContinuationEnvelope | undefined {
+  if (typeof agent.exportState === "function") {
+    return {
+      format: "exportState",
+      agentId: agent.id,
+      policyVersion: agent.policyVersion ?? "v1",
+      state: agent.exportState(),
+    };
+  }
+  if (typeof agent.snapshotMemory === "function") {
+    return {
+      format: "snapshotMemory",
+      agentId: agent.id,
+      policyVersion: agent.policyVersion ?? "v1",
+      state: agent.snapshotMemory(),
+    };
+  }
+  return undefined;
+}
+
+export function validateAiContinuationCompatibility(
+  agent: SoloAiAgentLike,
+  envelope: AiContinuationEnvelope | undefined,
+): string | null {
+  if (envelope === undefined) {
+    return null;
+  }
+  if (
+    envelope === null ||
+    typeof envelope !== "object" ||
+    (envelope.format !== "exportState" && envelope.format !== "snapshotMemory") ||
+    typeof envelope.agentId !== "string" ||
+    envelope.agentId.length === 0 ||
+    typeof envelope.policyVersion !== "string" ||
+    envelope.policyVersion.length === 0
+  ) {
+    return "Invalid AI continuation envelope.";
+  }
+  if (envelope.agentId !== agent.id) {
+    return "AI continuation agent identity does not match this session.";
+  }
+  if (agent.policyVersion !== undefined && envelope.policyVersion !== agent.policyVersion) {
+    return "AI continuation policy version does not match this session.";
+  }
+  const hasImport = typeof agent.importState === "function";
+  const hasRestore = typeof agent.restoreMemory === "function";
+  if (
+    (envelope.format === "exportState" && !hasImport && !hasRestore) ||
+    (envelope.format === "snapshotMemory" && !hasRestore && !hasImport)
+  ) {
+    return "AI agent does not support restoring this continuation format.";
+  }
+  return null;
+}
+
+export function restoreAiContinuationEnvelope(
+  agent: SoloAiAgentLike,
+  envelope: AiContinuationEnvelope | undefined,
+): void {
+  if (envelope === undefined) {
+    return;
+  }
+  const err = validateAiContinuationCompatibility(agent, envelope);
+  if (err !== null) {
+    throw new Error(err);
+  }
+  if (envelope.format === "exportState" && typeof agent.importState === "function") {
+    agent.importState(envelope.state);
+    return;
+  }
+  if (envelope.format === "snapshotMemory" && typeof agent.restoreMemory === "function") {
+    agent.restoreMemory(envelope.state);
+    return;
+  }
+  if (typeof agent.importState === "function") {
+    agent.importState(envelope.state);
+  } else if (typeof agent.restoreMemory === "function") {
+    agent.restoreMemory(envelope.state);
+  }
+}
+
+async function transactionalRestoreHostAndAi(
+  hostStorage: SessionStorageClient,
+  hostBlob: OpaqueSaveBlob,
+  aiAgent: SoloAiAgentLike | undefined,
+  aiContinuation: AiContinuationEnvelope | undefined,
+): Promise<void> {
+  if (aiAgent !== undefined && aiContinuation !== undefined) {
+    const compatErr = validateAiContinuationCompatibility(aiAgent, aiContinuation);
+    if (compatErr !== null) {
+      throw new Error(compatErr);
+    }
+  }
+
+  // Snapshot prior state before mutating either component when AI restoration is also required;
+  // abort immediately if backup capture fails so we never leave the match partially restored.
+  let prevHostBlob: OpaqueSaveBlob | null = null;
+  let prevAiEnvelope: AiContinuationEnvelope | undefined;
+  if (aiAgent !== undefined && aiContinuation !== undefined) {
+    prevHostBlob = await hostStorage.exportSave();
+    prevAiEnvelope = exportAiContinuationEnvelope(aiAgent);
+    if (prevAiEnvelope === undefined) {
+      throw new Error("Unable to capture AI rollback state before import.");
+    }
+  }
+
+  try {
+    await hostStorage.importSave(hostBlob);
+    if (aiAgent !== undefined && aiContinuation !== undefined) {
+      restoreAiContinuationEnvelope(aiAgent, aiContinuation);
+    }
+  } catch (err) {
+    // Roll back both host and AI to pre-import snapshot on any failure
+    if (prevHostBlob !== null) {
+      try {
+        await hostStorage.importSave(prevHostBlob);
+      } catch {
+        // Best-effort rollback
+      }
+    }
+    if (aiAgent !== undefined && prevAiEnvelope !== undefined) {
+      try {
+        restoreAiContinuationEnvelope(aiAgent, prevAiEnvelope);
+      } catch {
+        // Best-effort rollback
+      }
+    }
+    throw err;
+  }
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (err instanceof Error) {
+    return (
+      err.name === "QuotaExceededError" ||
+      err.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+      /quota/i.test(err.message)
+    );
+  }
+  return false;
+}
+
+export function createSoloSessionStorageWrapper(
+  hostStorage: SessionStorageClient,
+  aiAgent: SoloAiAgentLike,
+  onAfterImport?: () => void,
+): SessionStorageClient {
+  return {
+    exportSave: async (): Promise<OpaqueSaveBlob> => {
+      const hostBlob = await hostStorage.exportSave();
+      const aiContinuation = exportAiContinuationEnvelope(aiAgent);
+      return {
+        formatVersion: 1,
+        encoded: `${SOLO_BLOB_PREFIX}${JSON.stringify({ hostBlob, aiContinuation })}`,
+        checksum: hostBlob.checksum,
+      };
+    },
+    importSave: async (blob: OpaqueSaveBlob): Promise<void> => {
+      if (blob.encoded.startsWith(SOLO_BLOB_PREFIX)) {
+        const parsed = JSON.parse(blob.encoded.slice(SOLO_BLOB_PREFIX.length)) as {
+          readonly hostBlob: OpaqueSaveBlob;
+          readonly aiContinuation?: AiContinuationEnvelope;
+        };
+        await transactionalRestoreHostAndAi(
+          hostStorage,
+          parsed.hostBlob,
+          aiAgent,
+          parsed.aiContinuation,
+        );
+      } else {
+        await hostStorage.importSave(blob);
+      }
+      onAfterImport?.();
+    },
+  };
+}
+
+export function createTrustedLocalPersistence(options: {
+  readonly hostStorage: SessionStorageClient;
+  readonly aiAgent?: SoloAiAgentLike;
+  readonly getDefaultStorage: () => SoloStorageLike | null;
+  readonly onAfterImport?: () => void;
+}): SoloLocalPersistenceClient {
+  const { hostStorage, aiAgent, getDefaultStorage, onAfterImport } = options;
+
+  const resolveStorage = (override?: SoloStorageLike): SoloStorageLike | null => {
+    if (override !== undefined) {
+      return override;
+    }
+    try {
+      return getDefaultStorage();
+    } catch {
+      return null;
+    }
+  };
+
+  return {
+    async saveToLocalSlot(
+      slotKey: string,
+      storage?: SoloStorageLike,
+    ): Promise<SoloPersistenceResult> {
+      const target = resolveStorage(storage);
+      if (target === null) {
+        return {
+          ok: false,
+          code: "STORAGE_UNAVAILABLE",
+          message: "Browser storage is unavailable. Use Export Save to download your snapshot.",
+          offerExport: true,
+        };
+      }
+      try {
+        const hostBlob = await hostStorage.exportSave();
+        const aiContinuation =
+          aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent) : undefined;
+        const envelope = encodeTrustedSoloSaveEnvelope(hostBlob, aiContinuation);
+        target.setItem(slotKey, envelope);
+        return { ok: true };
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          return {
+            ok: false,
+            code: "QUOTA_EXCEEDED",
+            message:
+              "Save failed: browser storage quota exceeded. Use Export Save to download your snapshot.",
+            offerExport: true,
+          };
+        }
+        return {
+          ok: false,
+          code: "STORAGE_UNAVAILABLE",
+          message:
+            "Save failed: unable to write to browser storage. Use Export Save to download your snapshot.",
+          offerExport: true,
+        };
+      }
+    },
+
+    async loadFromLocalSlot(
+      slotKey: string,
+      storage?: SoloStorageLike,
+    ): Promise<SoloPersistenceResult> {
+      const target = resolveStorage(storage);
+      if (target === null) {
+        return {
+          ok: false,
+          code: "STORAGE_UNAVAILABLE",
+          message: "Load failed: browser storage is unavailable.",
+          offerExport: false,
+        };
+      }
+      let raw: string | null = null;
+      try {
+        raw = target.getItem(slotKey);
+      } catch {
+        return {
+          ok: false,
+          code: "STORAGE_UNAVAILABLE",
+          message: "Load failed: unable to read browser storage.",
+          offerExport: false,
+        };
+      }
+      if (raw === null) {
+        return {
+          ok: false,
+          code: "NOT_FOUND",
+          message: "No saved snapshot found for this scenario and seat.",
+          offerExport: false,
+        };
+      }
+      const decoded = decodeTrustedSoloSaveEnvelope(raw);
+      if (decoded === null) {
+        return {
+          ok: false,
+          code: "CORRUPT",
+          message: "Saved snapshot could not be decoded.",
+          offerExport: false,
+        };
+      }
+      try {
+        await transactionalRestoreHostAndAi(
+          hostStorage,
+          decoded.hostBlob,
+          aiAgent,
+          decoded.aiContinuation,
+        );
+        onAfterImport?.();
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          code: "IMPORT_FAILED",
+          message: "Load failed: saved snapshot is invalid or incompatible with this session.",
+          offerExport: false,
+        };
+      }
+    },
+
+    async exportOpaqueDownloadPayload() {
+      try {
+        const hostBlob = await hostStorage.exportSave();
+        const aiContinuation =
+          aiAgent !== undefined ? exportAiContinuationEnvelope(aiAgent) : undefined;
+        return {
+          ok: true as const,
+          payload: encodeTrustedSoloSaveEnvelope(hostBlob, aiContinuation),
+        };
+      } catch {
+        return { ok: false as const, message: "Export failed: unable to serialize snapshot." };
+      }
+    },
+
+    async importOpaqueDownloadPayload(raw: string): Promise<SoloPersistenceResult> {
+      const decoded = decodeTrustedSoloSaveEnvelope(raw);
+      if (decoded === null) {
+        return {
+          ok: false,
+          code: "CORRUPT",
+          message: "Imported snapshot could not be decoded.",
+          offerExport: false,
+        };
+      }
+      try {
+        await transactionalRestoreHostAndAi(
+          hostStorage,
+          decoded.hostBlob,
+          aiAgent,
+          decoded.aiContinuation,
+        );
+        onAfterImport?.();
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          code: "IMPORT_FAILED",
+          message: "Import failed: snapshot file is invalid or incompatible with this session.",
+          offerExport: false,
+        };
+      }
+    },
+  };
+}
+
+export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
+  const {
+    aiRole,
+    aiClient,
+    aiAgent,
+    legalFor,
+    queries,
+    scheduler,
+    baseStepDelayMs = DEFAULT_BASE_STEP_DELAY_MS,
+    maxStepsPerBurst = DEFAULT_MAX_STEPS_PER_BURST,
+    maxConsecutiveFailures = DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    maxStaleRevisionsPerBurst = DEFAULT_MAX_STALE_REVISIONS,
+    onActionCommitted,
+  } = options;
+
+  let disposed = false;
+  let aiBusy = false;
+  let consecutiveFailures = 0;
+  let pendingTimer: unknown = null;
+  let currentStatus: SoloAiTurnStatus = { state: "idle", message: null, failures: 0 };
+  const listeners = new Set<(status: SoloAiTurnStatus) => void>();
+
+  const emitStatus = (next: SoloAiTurnStatus): void => {
+    currentStatus = next;
+    for (const listener of listeners) {
+      listener(next);
+    }
+  };
+
+  const resetRetryBudget = (): void => {
+    consecutiveFailures = 0;
+    if (currentStatus.state !== "idle" || currentStatus.failures !== 0) {
+      emitStatus({ state: "idle", message: null, failures: 0 });
+    }
+  };
+
+  const runBurst = async (): Promise<void> => {
+    if (disposed || aiBusy || consecutiveFailures >= maxConsecutiveFailures) {
+      return;
+    }
+    aiBusy = true;
+    let shouldReschedule = false;
+    let lastErrorReason: string | null = null;
+    try {
+      let staleCount = 0;
+      for (let step = 0; step < maxStepsPerBurst && !disposed; step += 1) {
+        const aiView = await aiClient.getView();
+        if (disposed || aiView.observed.phase === "game_over") {
+          break;
+        }
+        const prompt = aiView.observed.visiblePrompts?.find((p) => p.role === aiRole);
+        if (prompt === undefined) {
+          break;
+        }
+        const legal = legalFor(aiView.observed, prompt, aiView.catalog);
+        const action = aiAgent.selectDecision({
+          observed: aiView.observed,
+          prompt,
+          legal,
+          catalog: aiView.catalog,
+          queries,
+        });
+        const res = await aiClient.submit({
+          expectedView: aiView.view,
+          promptId: prompt.promptId,
+          action,
+        });
+        if (res.ok) {
+          staleCount = 0;
+          resetRetryBudget();
+          onActionCommitted?.({ promptId: prompt.promptId, action });
+          continue;
+        }
+        if (res.code === "STALE_REVISION") {
+          staleCount += 1;
+          if (staleCount >= maxStaleRevisionsPerBurst) {
+            consecutiveFailures += 1;
+            lastErrorReason = "Opponent AI encountered repeated revision conflicts.";
+            shouldReschedule = consecutiveFailures < maxConsecutiveFailures;
+            break;
+          }
+          continue;
+        }
+        const fallbackPass = findLegalPassAction(legal);
+        if (fallbackPass !== null) {
+          const fallbackRes = await aiClient.submit({
+            expectedView: aiView.view,
+            promptId: prompt.promptId,
+            action: fallbackPass,
+          });
+          if (fallbackRes.ok) {
+            staleCount = 0;
+            resetRetryBudget();
+            onActionCommitted?.({ promptId: prompt.promptId, action: fallbackPass });
+            continue;
+          }
+        }
+        consecutiveFailures += 1;
+        lastErrorReason = "Opponent AI could not submit a legal decision.";
+        shouldReschedule = consecutiveFailures < maxConsecutiveFailures;
+        break;
+      }
+
+      if (!disposed && !shouldReschedule && consecutiveFailures < maxConsecutiveFailures) {
+        const followUp = await aiClient.getView();
+        if (
+          !disposed &&
+          followUp.observed.phase !== "game_over" &&
+          followUp.observed.visiblePrompts?.some((p) => p.role === aiRole)
+        ) {
+          shouldReschedule = true;
+        }
+      }
+    } catch {
+      consecutiveFailures += 1;
+      lastErrorReason = "Opponent AI encountered an unexpected error.";
+      shouldReschedule = consecutiveFailures < maxConsecutiveFailures;
+    } finally {
+      aiBusy = false;
+    }
+
+    if (disposed) {
+      return;
+    }
+
+    if (consecutiveFailures >= maxConsecutiveFailures) {
+      emitStatus({
+        state: "failed",
+        message:
+          lastErrorReason ??
+          "Opponent AI paused after repeated failures. Retry the AI turn or export your save.",
+        failures: consecutiveFailures,
+      });
+      return;
+    }
+
+    if (shouldReschedule) {
+      scheduleAiStep();
+    }
+  };
+
+  const scheduleAiStep = (): void => {
+    if (disposed || pendingTimer !== null || consecutiveFailures >= maxConsecutiveFailures) {
+      return;
+    }
+    const backoffDelay =
+      consecutiveFailures === 0 ? baseStepDelayMs : baseStepDelayMs * (1 << consecutiveFailures);
+    pendingTimer = scheduler.schedule(() => {
+      pendingTimer = null;
+      void runBurst();
+    }, backoffDelay);
+  };
+
+  const unsubscribeAi = aiClient.subscribe((update) => {
+    if (
+      !disposed &&
+      update.observed.phase !== "game_over" &&
+      update.observed.visiblePrompts?.some((p) => p.role === aiRole)
+    ) {
+      scheduleAiStep();
+    }
+  });
+
+  return {
+    scheduleAiStep,
+    resetRetryBudget,
+    retryAiTurn: () => {
+      if (disposed) return;
+      resetRetryBudget();
+      scheduleAiStep();
+    },
+    onStatusChange: (listener) => {
+      listeners.add(listener);
+      listener(currentStatus);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getStatus: () => currentStatus,
+    dispose: () => {
+      disposed = true;
+      unsubscribeAi();
+      listeners.clear();
+      if (pendingTimer !== null) {
+        scheduler.cancel(pendingTimer);
+        pendingTimer = null;
+      }
+    },
+  };
+}

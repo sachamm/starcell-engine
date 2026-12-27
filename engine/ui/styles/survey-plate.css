@@ -89,9 +89,22 @@ button.sp-btn-primary {
   font-weight: 700;
 }
 
+button.sp-btn-primary:hover:not(:disabled) {
+  background-color: #FFB854;
+  color: var(--sp-ink-dark);
+  border-color: var(--sp-text);
+}
+
 button.sp-btn-primary[data-role="hegemony"] {
   background-color: var(--sp-hegemony);
+  color: var(--sp-ink-dark);
   border-color: var(--sp-hegemony);
+}
+
+button.sp-btn-primary[data-role="hegemony"]:hover:not(:disabled) {
+  background-color: #93C7FF;
+  color: var(--sp-ink-dark);
+  border-color: var(--sp-text);
 }
 
 button.sp-btn-alert {
@@ -99,6 +112,12 @@ button.sp-btn-alert {
   color: var(--sp-ink-dark);
   border-color: var(--sp-alert);
   font-weight: 700;
+}
+
+button.sp-btn-alert:hover:not(:disabled) {
+  background-color: #FF8FC0;
+  color: var(--sp-ink-dark);
+  border-color: var(--sp-text);
 }
 
 button.sp-btn-active {

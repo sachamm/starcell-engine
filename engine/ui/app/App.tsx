@@ -13,9 +13,13 @@ import {
   getDecisionPresentation,
 } from "../view-model/decision-presentation.js";
 import {
-  decodeOpaqueSaveEnvelope,
-  encodeOpaqueSaveEnvelope,
   findLegalPassAction,
+  isTriggerSuppressedForTurn,
+  mapPhaseToRailStep,
+  pruneSuppressedTriggersForTurn,
+  resolveTerminalOutcome,
+  setTriggerSuppressedForTurn,
+  type SuppressedTriggerMap,
 } from "../view-model/live-decision.js";
 import {
   advancePlaybackBeat,
@@ -28,8 +32,10 @@ import {
   type PlaybackSpeed,
   type PlaybackState,
 } from "../view-model/playback.js";
+import { createFixtureLocalPersistence } from "./fixture-client.js";
 import { BUNDLED_SCENARIO_OPTIONS } from "./campaign-bundle.js";
 import type {
+  AiTurnStatus,
   DemoPresetId,
   SeatClientFactory,
   SeatSession,
@@ -145,6 +151,7 @@ export function App({ clientFactory }: AppProps) {
   const [playback, setPlayback] = useState<PlaybackState>(() => createPlaybackState("Normal"));
   const [seededEvents, setSeededEvents] = useState<readonly EventLogEntry[]>([]);
   const [statusMessage, setStatusMessage] = useState<string>("");
+  const [submitSeq, setSubmitSeq] = useState<number>(0);
 
   const [viewMode, setViewMode] = useState<"map" | "list">("map");
   const [rightTab, setRightTab] = useState<RightPanelTab>("inspect");
@@ -154,9 +161,13 @@ export function App({ clientFactory }: AppProps) {
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [helpOpen, setHelpOpen] = useState<boolean>(false);
-  const [suppressedItemTriggers, setSuppressedItemTriggers] = useState<ReadonlySet<string>>(
-    () => new Set<string>(),
-  );
+  const [suppressedItemTriggers, setSuppressedItemTriggers] = useState<SuppressedTriggerMap>({});
+  const [aiStatus, setAiStatus] = useState<AiTurnStatus>({
+    state: "idle",
+    message: null,
+    failures: 0,
+  });
+  const [storageRecoveryMessage, setStorageRecoveryMessage] = useState<string | null>(null);
 
   const [shortcutsEnabled, setShortcutsEnabled] = useState<boolean>(true);
   const [shortcuts, setShortcuts] = useState<ShortcutMap>({
@@ -169,6 +180,24 @@ export function App({ clientFactory }: AppProps) {
 
   const openDrawerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const openHelpTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastAutoSuppressedPromptIdRef = useRef<string | null>(null);
+  const suppressedEditedPromptIdRef = useRef<string | null>(null);
+  const modalOpenRef = useRef<boolean>(false);
+  modalOpenRef.current = drawerOpen || helpOpen;
+
+  const effectivePersistence = useMemo(() => {
+    if (session === null) {
+      return null;
+    }
+    if (session.localPersistence !== undefined && session.localPersistence !== null) {
+      return session.localPersistence;
+    }
+    if (session.storage !== null) {
+      return createFixtureLocalPersistence(session.storage);
+    }
+    return null;
+  }, [session]);
 
   // Bind strictly to a single SeatClient<R> session (Live Solo vs. AI or Fixture Preview)
   useEffect(() => {
@@ -183,6 +212,11 @@ export function App({ clientFactory }: AppProps) {
     setSession(created);
     setDrawerOpen(false);
     setStatusMessage("");
+    setStorageRecoveryMessage(null);
+    setSuppressedItemTriggers({});
+    setAiStatus({ state: "idle", message: null, failures: 0 });
+    lastAutoSuppressedPromptIdRef.current = null;
+    suppressedEditedPromptIdRef.current = null;
 
     let cancelled = false;
     void created.client.getView().then(async (roleView) => {
@@ -212,9 +246,16 @@ export function App({ clientFactory }: AppProps) {
       setPlayback((prev) => enqueueViewUpdate(prev, update));
     });
 
+    const unsubscribeAiStatus = created.onAiStatusChange?.((nextStatus) => {
+      if (!cancelled) {
+        setAiStatus(nextStatus);
+      }
+    });
+
     return () => {
       cancelled = true;
       unsubscribe();
+      unsubscribeAiStatus?.();
       created.dispose?.();
     };
   }, [clientFactory, sessionMode, seatRole, scenarioId, seed, presetId, fixtureKind]);
@@ -273,6 +314,7 @@ export function App({ clientFactory }: AppProps) {
       } else {
         setStatusMessage(`Submitted ${action.kind}.`);
       }
+      setSubmitSeq((n) => n + 1);
     },
     [session, activePrompt, playback.latestView],
   );
@@ -289,58 +331,165 @@ export function App({ clientFactory }: AppProps) {
     }
   }, [session, playback.latestView]);
 
-  const handleSave = useCallback(async () => {
-    if (session?.storage === null || session?.storage === undefined) {
-      setStatusMessage("Local save storage unavailable for this session.");
+  // Turn-scoped pruning for "Don't ask again this turn" item.respond suppressions
+  useEffect(() => {
+    if (observed === null) {
       return;
     }
-    const blob = await session.storage.exportSave();
-    if (typeof window !== "undefined") {
+    setSuppressedItemTriggers((prev) => pruneSuppressedTriggersForTurn(prev, observed.turn));
+  }, [observed?.turn]);
+
+  // Auto-pass suppressed item.respond triggers for subsequent prompts in the same turn
+  useEffect(() => {
+    if (
+      session === null ||
+      observed === null ||
+      activePrompt === null ||
+      activePrompt.kind !== "item.respond" ||
+      !playback.inputUnlocked ||
+      drawerOpen
+    ) {
+      return;
+    }
+    const triggerId =
+      typeof activePrompt.context["triggerId"] === "string"
+        ? activePrompt.context["triggerId"]
+        : "default_trigger";
+    if (
+      !isTriggerSuppressedForTurn(suppressedItemTriggers, triggerId, observed.turn) ||
+      lastAutoSuppressedPromptIdRef.current === activePrompt.promptId ||
+      suppressedEditedPromptIdRef.current === activePrompt.promptId
+    ) {
+      return;
+    }
+    lastAutoSuppressedPromptIdRef.current = activePrompt.promptId;
+    void handleSubmitAction({
+      kind: "item.respond",
+      payload: {
+        pass: true,
+        optOut: true,
+        triggerId,
+        summary: "Auto-passed suppressed item response for this turn.",
+      },
+    });
+  }, [
+    session,
+    observed,
+    activePrompt,
+    playback.inputUnlocked,
+    drawerOpen,
+    suppressedItemTriggers,
+    handleSubmitAction,
+  ]);
+
+  const handleExportSave = useCallback(async () => {
+    if (effectivePersistence === null) {
+      setStatusMessage("Export unavailable for this session.");
+      return;
+    }
+    const exported = await effectivePersistence.exportOpaqueDownloadPayload();
+    if (!exported.ok) {
+      setStatusMessage(exported.message);
+      return;
+    }
+    if (typeof window !== "undefined" && typeof document !== "undefined") {
       try {
-        const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
-        window.localStorage.setItem(key, encodeOpaqueSaveEnvelope(blob));
+        const blob = new Blob([exported.payload], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = `starcell-${scenarioId}-${seatRole}.scsave`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        URL.revokeObjectURL(url);
+        setStorageRecoveryMessage(null);
+        setStatusMessage("Exported save snapshot file.");
+        return;
       } catch {
-        // Ignore quota errors in constrained environments
+        setStatusMessage("Export failed: unable to initiate file download.");
+        return;
       }
     }
-    setStatusMessage(`Saved snapshot (checksum ${blob.checksum.slice(0, 12)}).`);
-  }, [session, sessionMode, scenarioId, seatRole]);
+    setStatusMessage("Exported save snapshot.");
+  }, [effectivePersistence, scenarioId, seatRole]);
 
-  const handleLoad = useCallback(async () => {
-    if (session?.storage === null || session?.storage === undefined) {
+  const handleSave = useCallback(async () => {
+    if (effectivePersistence === null) {
       setStatusMessage("Local save storage unavailable for this session.");
-      return;
-    }
-    if (typeof window === "undefined") {
       return;
     }
     const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
-    const raw = window.localStorage.getItem(key);
-    if (raw === null) {
-      setStatusMessage("No saved snapshot found for this scenario and seat.");
+    const result = await effectivePersistence.saveToLocalSlot(key);
+    if (!result.ok) {
+      setStatusMessage(result.message);
+      setStorageRecoveryMessage(result.offerExport ? result.message : null);
       return;
     }
-    const blob = decodeOpaqueSaveEnvelope(raw);
-    if (blob === null) {
-      setStatusMessage("Saved snapshot could not be decoded.");
-      return;
-    }
-    try {
-      await session.storage.importSave(blob);
+    setStorageRecoveryMessage(null);
+    setStatusMessage("Saved snapshot.");
+  }, [effectivePersistence, sessionMode, scenarioId, seatRole]);
+
+  const refreshAfterRestore = useCallback(
+    async (verb: "Loaded" | "Imported") => {
+      if (session === null) {
+        return;
+      }
+      // Clear turn-scoped suppression preferences & prompt refs before restored prompts become actionable
+      setSuppressedItemTriggers({});
+      lastAutoSuppressedPromptIdRef.current = null;
+      suppressedEditedPromptIdRef.current = null;
+      setDrawerOpen(false);
       const roleView = await session.client.getView();
       const events = await session.client.getEvents(0);
       setCatalog(roleView.catalog);
       setSeededEvents(events);
+      setStorageRecoveryMessage(null);
       setPlayback((prev) =>
         createPlaybackState(prev.speed, roleView.observed, roleView.view),
       );
-      setStatusMessage(`Loaded snapshot (Turn ${roleView.observed.turn}, Rev ${roleView.view.revision}).`);
-    } catch (err) {
-      setStatusMessage(
-        `Load failed: ${err instanceof Error ? err.message : "invalid snapshot"}`,
-      );
+      setStatusMessage(`${verb} snapshot (Turn ${roleView.observed.turn}).`);
+    },
+    [session],
+  );
+
+  const handleLoad = useCallback(async () => {
+    if (effectivePersistence === null) {
+      setStatusMessage("Local save storage unavailable for this session.");
+      return;
     }
-  }, [session, sessionMode, scenarioId, seatRole]);
+    const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
+    const result = await effectivePersistence.loadFromLocalSlot(key);
+    if (!result.ok) {
+      setStatusMessage(result.message);
+      return;
+    }
+    try {
+      await refreshAfterRestore("Loaded");
+    } catch {
+      setStatusMessage("Load failed: unable to refresh session state.");
+    }
+  }, [effectivePersistence, sessionMode, scenarioId, seatRole, refreshAfterRestore]);
+
+  const handleImportSaveText = useCallback(
+    async (raw: string) => {
+      if (effectivePersistence === null) {
+        setStatusMessage("Import unavailable for this session.");
+        return;
+      }
+      const result = await effectivePersistence.importOpaqueDownloadPayload(raw.trim());
+      if (!result.ok) {
+        setStatusMessage(result.message);
+        return;
+      }
+      try {
+        await refreshAfterRestore("Imported");
+      } catch {
+        setStatusMessage("Import failed: unable to refresh session state.");
+      }
+    },
+    [effectivePersistence, refreshAfterRestore],
+  );
 
   const handleCloseDrawer = useCallback(() => setDrawerOpen(false), []);
   const handleCloseHelp = useCallback(() => setHelpOpen(false), []);
@@ -349,24 +498,35 @@ export function App({ clientFactory }: AppProps) {
     setPlayback((prev) => setPlaybackSpeed(prev, speed));
   }, []);
 
-  const handleToggleSuppress = useCallback((triggerId: string, suppressed: boolean) => {
-    setSuppressedItemTriggers((prev) => {
-      const next = new Set(prev);
-      if (suppressed) {
-        next.add(triggerId);
-      } else {
-        next.delete(triggerId);
+  const handleToggleSuppress = useCallback(
+    (triggerId: string, suppressed: boolean) => {
+      if (observed === null) {
+        return;
       }
-      return next;
-    });
-  }, []);
+      if (activePrompt !== null) {
+        suppressedEditedPromptIdRef.current = activePrompt.promptId;
+      }
+      setSuppressedItemTriggers((prev) =>
+        setTriggerSuppressedForTurn(prev, triggerId, observed.turn, suppressed),
+      );
+    },
+    [observed, activePrompt],
+  );
 
-  // Remappable & disableable single-key shortcuts (ignored inside text fields)
+  // Remappable & disableable single-key shortcuts (suspended while any modal is open or inside text fields)
   useEffect(() => {
-    if (!shortcutsEnabled) {
+    if (!shortcutsEnabled || drawerOpen || helpOpen) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        modalOpenRef.current ||
+        drawerOpen ||
+        helpOpen ||
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       if (
         target !== null &&
@@ -403,6 +563,8 @@ export function App({ clientFactory }: AppProps) {
   }, [
     shortcutsEnabled,
     shortcuts,
+    drawerOpen,
+    helpOpen,
     activePrompt,
     observed?.undoStatus?.available,
     handleUndo,
@@ -437,7 +599,14 @@ export function App({ clientFactory }: AppProps) {
       data-session-mode={sessionMode}
     >
       {/* Polite ARIA live region for dice / beat / result announcements */}
-      <div class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="aria-live-region">
+      <div
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="aria-live-region"
+        data-submit-seq={String(submitSeq)}
+      >
         {liveAnnouncement}
       </div>
 
@@ -573,9 +742,36 @@ export function App({ clientFactory }: AppProps) {
           </button>
 
           {sessionMode === "live" && (
-            <button type="button" onClick={() => void handleLoad()}>
-              Load
-            </button>
+            <>
+              <button type="button" onClick={() => void handleLoad()}>
+                Load
+              </button>
+              <button
+                type="button"
+                onClick={() => importFileInputRef.current?.click()}
+              >
+                Import Save
+              </button>
+              <input
+                ref={importFileInputRef}
+                type="file"
+                accept=".scsave,text/plain"
+                class="sr-only"
+                aria-label="Import Save File"
+                onChange={(e) => {
+                  const input = e.currentTarget as HTMLInputElement;
+                  const file = input.files?.[0];
+                  input.value = "";
+                  if (file === undefined) {
+                    return;
+                  }
+                  void file
+                    .text()
+                    .then((text) => handleImportSaveText(text))
+                    .catch(() => setStatusMessage("Import failed: unable to read selected file."));
+                }}
+              />
+            </>
           )}
 
           <button
@@ -630,11 +826,7 @@ export function App({ clientFactory }: AppProps) {
 
         <ol class="sp-phase-steps" aria-label="Turn phases">
           {(["ops", "search", "missions", "interphase"] as const).map((ph) => {
-            const current =
-              observed.phase.startsWith(ph) ||
-              (ph === "ops" && (observed.phase === "turn" || observed.phase === "setup" || observed.phase === "base" || observed.phase === "reaction" || observed.phase === "combat")) ||
-              (ph === "search" && observed.phase === "opcombat") ||
-              (ph === "missions" && observed.phase === "rebellion");
+            const current = mapPhaseToRailStep(observed.phase) === ph;
             return (
               <li
                 key={ph}
@@ -739,18 +931,70 @@ export function App({ clientFactory }: AppProps) {
         />
       </main>
 
+      {/* Recoverable AI or Storage Failure Banners */}
+      {aiStatus.state === "failed" && (
+        <div
+          class="sp-alert-banner"
+          role="alert"
+          data-testid="ai-failure-banner"
+          style="margin:0 12px;align-items:center;justify-content:space-between;flex-wrap:wrap;"
+        >
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="sp-alert-icon" aria-hidden="true">!</span>
+            <span>{aiStatus.message ?? "Opponent AI failed to resolve its turn."}</span>
+          </div>
+          <div class="sp-chip-row">
+            <button
+              type="button"
+              class="sp-btn-alert"
+              onClick={() => session?.retryAiTurn?.()}
+            >
+              Retry AI Turn
+            </button>
+            <button type="button" onClick={() => void handleExportSave()}>
+              Export Save
+            </button>
+          </div>
+        </div>
+      )}
+
+      {storageRecoveryMessage !== null && (
+        <div
+          class="sp-alert-banner"
+          role="alert"
+          data-testid="storage-failure-banner"
+          style="margin:0 12px;align-items:center;justify-content:space-between;flex-wrap:wrap;"
+        >
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="sp-alert-icon" aria-hidden="true">!</span>
+            <span>{storageRecoveryMessage}</span>
+          </div>
+          <button type="button" onClick={() => void handleExportSave()}>
+            Export Save
+          </button>
+        </div>
+      )}
+
       {/* 64px Bottom Action Bar */}
       <footer class="sp-action-bar" aria-label="Action bar">
         <div class="sp-action-summary" data-testid="action-bar-summary">
           {observed.phase === "game_over" ? (
-            <>
-              <strong>
-                {`Match Complete — ${
-                  vpInfo.vp >= vpInfo.threshold ? "Insurgent Victory" : "Hegemony Victory"
-                }`}
-              </strong>
-              <span class="sp-muted">{`Final Insurgent VP: ${vpInfo.vp}/${vpInfo.threshold}`}</span>
-            </>
+            (() => {
+              const outcome = resolveTerminalOutcome(
+                observed,
+                catalog,
+                liveVictoryPreview,
+                vpInfo,
+              );
+              return (
+                <div data-testid="terminal-outcome" style="display:flex;flex-direction:column;gap:2px;">
+                  <strong>{outcome.headline}</strong>
+                  <span class="sp-muted">
+                    {`${outcome.reason} · Final Insurgent VP: ${outcome.finalVp}/${outcome.vpThreshold}`}
+                  </span>
+                </div>
+              );
+            })()
           ) : activePrompt !== null && activeCopy !== null ? (
             <>
               <strong>{activeCopy.title}</strong>

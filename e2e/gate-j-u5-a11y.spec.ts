@@ -23,29 +23,55 @@ function contrastRatio(fg: readonly [number, number, number], bg: readonly [numb
 }
 
 test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No axe-core)", () => {
-  test("U5: Skip == Normal playback parity, List View parity, and keyboard-only completion", async ({
+  test("U5: Skip == Normal playback parity, List View parity, genuine keyboard-only completion & HelpDialog focus trap", async ({
     page,
   }) => {
-    // Run 1: Normal speed
+    // Run 1: Normal speed (keyboard-only decision submission)
     await page.goto("/?mode=fixtures&preset=u5_full_loop&role=insurgent");
     await page.getByLabel("Playback Speed").selectOption("Normal");
+    // Move focus out of select so single-key shortcuts are active
+    await page.getByRole("button", { name: "List View" }).focus();
     await page.keyboard.press("d"); // shortcut opens decision drawer
-    await expect(page.getByRole("dialog")).toBeVisible();
-    await page.getByRole("button", { name: "Commit Move Order" }).click();
+    const drawer = page.getByRole("dialog");
+    await expect(drawer).toBeVisible();
+
+    // Tab inside drawer until Commit Move Order is focused, then press Enter (zero mouse clicks!)
+    let reachedCommit = false;
+    for (let i = 0; i < 20; i += 1) {
+      const activeText = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+      if (activeText === "Commit Move Order") {
+        reachedCommit = true;
+        break;
+      }
+      await page.keyboard.press("Tab");
+    }
+    expect(reachedCommit).toBe(true);
+    await page.keyboard.press("Enter");
+    await expect(drawer).toBeHidden();
+
     // Wait until queue drains and next prompt unlocks
     await expect(page.getByRole("button", { name: /Open End-of-Movement Reorganization/i })).toBeEnabled({
       timeout: 5000,
     });
-    await page.getByRole("tab", { name: "Log" }).click();
+    await page.getByRole("tab", { name: "Log" }).focus();
+    await page.keyboard.press("Enter");
     const normalLogTexts = await page.locator('[data-testid="causal-event-log"] li').allInnerTexts();
 
     // Run 2: Skip speed
     await page.goto("/?mode=fixtures&preset=u5_full_loop&role=insurgent");
     await page.getByLabel("Playback Speed").selectOption("Skip");
+    await page.getByRole("button", { name: "List View" }).focus();
     await page.keyboard.press("d");
-    await page.getByRole("button", { name: "Commit Move Order" }).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+    for (let i = 0; i < 20; i += 1) {
+      const activeText = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+      if (activeText === "Commit Move Order") break;
+      await page.keyboard.press("Tab");
+    }
+    await page.keyboard.press("Enter");
     await expect(page.getByRole("button", { name: /Open End-of-Movement Reorganization/i })).toBeEnabled();
-    await page.getByRole("tab", { name: "Log" }).click();
+    await page.getByRole("tab", { name: "Log" }).focus();
+    await page.keyboard.press("Enter");
     const skipLogTexts = await page.locator('[data-testid="causal-event-log"] li').allInnerTexts();
 
     expect(skipLogTexts).toEqual(normalLogTexts);
@@ -57,24 +83,56 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     await expect(page.getByRole("table", { name: "Environs table" })).toBeVisible();
     await expect(page.getByRole("table", { name: "Operatives table" })).toBeVisible();
 
-    // Help dialog: verify shortcuts ignored while typing in text input
-    await page.getByRole("button", { name: "Help and Keyboard Shortcuts" }).click();
+    // Help dialog via keyboard shortcut '?': verify Tab focus trap, shortcut suspension, Escape & focus return (R3-P2-9)
+    const helpTrigger = page.getByRole("button", { name: "Help and Keyboard Shortcuts" });
+    await helpTrigger.focus();
+    await page.keyboard.press("Enter");
     const helpDialog = page.getByRole("dialog", { name: "Help & Keyboard Shortcuts" });
     await expect(helpDialog).toBeVisible();
+
+    // Global shortcut 'u' (undo) and 'l' (toggle view) MUST be suspended while HelpDialog is open
+    await page.keyboard.press("u");
+    await expect(page.getByTestId("aria-live-region")).not.toContainText(/Undid/i);
+    await page.keyboard.press("l");
+    await expect(page.getByRole("table", { name: "Planets table" })).toBeVisible();
+
+    // Tab and Shift+Tab trap focus strictly inside HelpDialog
+    for (let i = 0; i < 10; i += 1) {
+      await page.keyboard.press("Tab");
+      const inside = await page.evaluate(() => {
+        const dlg = document.querySelector('[role="dialog"]');
+        return dlg !== null && dlg.contains(document.activeElement);
+      });
+      expect(inside).toBe(true);
+    }
+    await page.keyboard.press("Shift+Tab");
+    const insideAfterShiftTab = await page.evaluate(() => {
+      const dlg = document.querySelector('[role="dialog"]');
+      return dlg !== null && dlg.contains(document.activeElement);
+    });
+    expect(insideAfterShiftTab).toBe(true);
+
+    // Remap shortcut input ignores global shortcuts while typing
     const toggleKeyInput = helpDialog.getByLabel("Toggle Map / List View shortcut key");
-    await toggleKeyInput.click();
+    await toggleKeyInput.focus();
     await toggleKeyInput.fill("v");
     await expect(toggleKeyInput).toHaveValue("v");
-    // List view should still be visible (typing didn't trigger view toggle)
+
+    // Escape closes HelpDialog and returns focus to the '?' trigger button
     await page.keyboard.press("Escape");
+    await expect(helpDialog).toBeHidden();
+    const returnedLabel = await page.evaluate(
+      () => document.activeElement?.getAttribute("aria-label") ?? "",
+    );
+    expect(returnedLabel).toBe("Help and Keyboard Shortcuts");
     await expect(page.getByRole("table", { name: "Planets table" })).toBeVisible();
   });
 
-  test("U5 A11y: >=32px hit targets, computed WCAG AA contrast, reduced motion, forced colors, and 200% zoom", async ({
+  test("U5 A11y: >=32px hit targets, computed WCAG AA contrast (incl. primary button :hover >= 4.5:1), focus ring, reduced motion, forced colors, and 200% zoom", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/?mode=fixtures&preset=u1_orbital");
+    await page.goto("/?mode=fixtures&preset=u1_orbital&role=insurgent");
     await expect(page.getByText("Starcell Survey")).toBeVisible();
 
     // 1. All visible interactive buttons & selects >= 32px height and width
@@ -91,12 +149,15 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     });
     expect(targetAudit).toEqual([]);
 
-    // 2. Computed contrast ratio checks (>= 4.5:1)
+    // 2. Computed contrast ratio checks (>= 4.5:1), including hovered Insurgent primary button (R3-P2-9)
+    const primaryBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
+    await primaryBtn.hover();
     const colorSamples = await page.evaluate(() => {
       const bodyStyle = getComputedStyle(document.body);
       const headerEl = document.querySelector(".sp-header")!;
       const insChip = document.querySelector(".sp-chip-insurgent")!;
       const hegChip = document.querySelector(".sp-chip-hegemony")!;
+      const primary = document.querySelector("footer.sp-action-bar button.sp-btn-primary")!;
       return {
         bodyFg: bodyStyle.color,
         bodyBg: bodyStyle.backgroundColor,
@@ -106,12 +167,31 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
         insBg: getComputedStyle(insChip).backgroundColor,
         hegFg: getComputedStyle(hegChip).color,
         hegBg: getComputedStyle(hegChip).backgroundColor,
+        primaryHoverFg: getComputedStyle(primary).color,
+        primaryHoverBg: getComputedStyle(primary).backgroundColor,
       };
     });
     expect(contrastRatio(parseRgb(colorSamples.bodyFg), parseRgb(colorSamples.bodyBg))).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(parseRgb(colorSamples.headerFg), parseRgb(colorSamples.headerBg))).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(parseRgb(colorSamples.insFg), parseRgb(colorSamples.insBg))).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(parseRgb(colorSamples.hegFg), parseRgb(colorSamples.hegBg))).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(parseRgb(colorSamples.primaryHoverFg), parseRgb(colorSamples.primaryHoverBg)),
+    ).toBeGreaterThanOrEqual(4.5);
+
+    // Also verify hovered Hegemony primary button contrast >= 4.5:1
+    await page.goto("/?mode=fixtures&preset=u2_movement_privacy&role=hegemony");
+    const hegPrimaryBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
+    await expect(hegPrimaryBtn).toBeVisible();
+    await hegPrimaryBtn.hover();
+    const hegHoverColors = await page.evaluate(() => {
+      const primary = document.querySelector("footer.sp-action-bar button.sp-btn-primary")!;
+      return {
+        fg: getComputedStyle(primary).color,
+        bg: getComputedStyle(primary).backgroundColor,
+      };
+    });
+    expect(contrastRatio(parseRgb(hegHoverColors.fg), parseRgb(hegHoverColors.bg))).toBeGreaterThanOrEqual(4.5);
 
     // 3. Reduced motion emulation
     await page.emulateMedia({ reducedMotion: "reduce" });

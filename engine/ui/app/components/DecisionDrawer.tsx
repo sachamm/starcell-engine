@@ -12,9 +12,18 @@ import {
   getDecisionPresentation,
 } from "../../view-model/decision-presentation.js";
 import {
-  applyComposedOptionStep,
+  attachDeclaredItemsToAction,
+  attachDeclaredItemsToDraft,
   buildLiveOddsCard,
+  createEmptyComposedDraftState,
   formatLegalActionLabel,
+  isTriggerSuppressedForTurn,
+  resetComposedDraft,
+  resolveComposedBuilder,
+  selectComposedOption,
+  stepBackComposedDraft,
+  type ComposedDraftState,
+  type SuppressedTriggerMap,
 } from "../../view-model/live-decision.js";
 import {
   buildOddsCardFromContinueMission,
@@ -26,6 +35,7 @@ import {
   type OddsCardModel,
 } from "../../view-model/odds-card.js";
 import { OddsCard } from "./OddsCard.js";
+import { useModalFocusTrap } from "./useModalFocusTrap.js";
 
 export interface DecisionDrawerProps {
   readonly open: boolean;
@@ -35,7 +45,7 @@ export interface DecisionDrawerProps {
   readonly legal?: LegalActionSet | null;
   readonly queries?: RulesQuerySet | null;
   readonly inputUnlocked: boolean;
-  readonly suppressedItemTriggers: ReadonlySet<string>;
+  readonly suppressedItemTriggers: SuppressedTriggerMap;
   readonly onToggleSuppressItemTrigger: (triggerId: string, suppressed: boolean) => void;
   readonly onSubmitAction: (action: GameAction) => void;
   readonly onClose: () => void;
@@ -166,7 +176,10 @@ export function DecisionDrawer({
   returnFocusEl,
 }: DecisionDrawerProps) {
   const drawerRef = useRef<HTMLDivElement | null>(null);
-  const [selectedItems, setSelectedItems] = useState<string[]>(["item_personal_shield"]);
+  const isLiveMode = legal !== null;
+  const [selectedItems, setSelectedItems] = useState<string[]>(() =>
+    isLiveMode ? [] : ["item_personal_shield"],
+  );
   const [selectedMode, setSelectedMode] = useState<"firefight" | "hand_to_hand">("firefight");
   const [bonusOrder, setBonusOrder] = useState<string[]>(["D", "R"]);
   const [continueVariant, setContinueVariant] = useState<
@@ -175,66 +188,24 @@ export function DecisionDrawer({
 
   // Live legal action selection state (reset whenever promptId changes)
   const [selectedEnumeratedIdx, setSelectedEnumeratedIdx] = useState<number>(0);
-  const [composedDraft, setComposedDraft] = useState<Record<string, unknown>>({});
-  const [selectedByStep, setSelectedByStep] = useState<Readonly<Record<string, string>>>({});
+  const [composedState, setComposedState] = useState<ComposedDraftState>(() =>
+    createEmptyComposedDraftState(),
+  );
 
   useEffect(() => {
     setSelectedEnumeratedIdx(0);
-    setComposedDraft({});
-    setSelectedByStep({});
-  }, [prompt?.promptId]);
+    setComposedState(createEmptyComposedDraftState());
+    setSelectedItems(isLiveMode ? [] : ["item_personal_shield"]);
+  }, [prompt?.promptId, isLiveMode]);
 
-  // Focus trap & return on close (Gate J accessibility)
-  useEffect(() => {
-    if (!open) {
-      if (returnFocusEl !== null) {
-        returnFocusEl.focus();
-      }
-      return;
-    }
-    const container = drawerRef.current;
-    if (container === null) {
-      return;
-    }
-    const focusables = container.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
-    );
-    focusables[0]?.focus();
+  // Shared modal focus trap, Escape close & focus return (Gate J accessibility)
+  useModalFocusTrap(open, drawerRef, onClose, returnFocusEl);
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
-      }
-      if (e.key !== "Tab") {
-        return;
-      }
-      const list = Array.from(
-        container.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
-        ),
-      );
-      if (list.length === 0) {
-        return;
-      }
-      const active = document.activeElement as HTMLElement | null;
-      const idx = active !== null ? list.indexOf(active) : -1;
-      e.preventDefault();
-      if (e.shiftKey) {
-        const prevIdx = idx <= 0 ? list.length - 1 : idx - 1;
-        list[prevIdx]?.focus();
-      } else {
-        const nextIdx = idx < 0 || idx >= list.length - 1 ? 0 : idx + 1;
-        list[nextIdx]?.focus();
-      }
-    };
-
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open, onClose, returnFocusEl]);
+  const includeInlineItems =
+    prompt !== null &&
+    (getDecisionPresentation(prompt.kind).inlineItemPanel ||
+      prompt.kind === "item.respond" ||
+      prompt.kind === "search.respond");
 
   const liveResolution = useMemo(() => {
     if (legal === null || prompt === null) {
@@ -245,45 +216,34 @@ export function DecisionDrawer({
         selectedEnumeratedIdx >= 0 && selectedEnumeratedIdx < legal.actions.length
           ? selectedEnumeratedIdx
           : 0;
-      const action = legal.actions[safeIdx] ?? null;
+      const baseAction = legal.actions[safeIdx] ?? null;
+      const draft = attachDeclaredItemsToDraft(
+        baseAction?.payload ?? {},
+        selectedItems,
+        includeInlineItems,
+      );
       return {
         mode: "enumerated" as const,
         actions: legal.actions,
         selectedIdx: safeIdx,
-        action,
-        canCommit: action !== null,
-        commitDisabledReason: action === null ? "No legal action available." : null,
-        draft: action?.payload ?? {},
+        action: baseAction,
+        canCommit: baseAction !== null,
+        commitDisabledReason: baseAction === null ? "No legal action available." : null,
+        draft,
       };
     }
 
-    const baseDesc = legal.builder.describe(composedDraft);
-    const activeOptionId = selectedByStep[baseDesc.step] ?? null;
-    let effectiveDraft: Record<string, unknown> = composedDraft;
-    if (activeOptionId === null && !baseDesc.canCommit) {
-      const firstEnabled = baseDesc.options.find((o) => o.enabled);
-      if (firstEnabled !== undefined) {
-        effectiveDraft = applyComposedOptionStep(
-          composedDraft,
-          baseDesc.step,
-          firstEnabled.id,
-          firstEnabled.data,
-        );
-      }
-    }
-    const desc = legal.builder.describe(effectiveDraft);
-    const builtAction = desc.canCommit ? legal.builder.build(effectiveDraft) : null;
+    const resolved = resolveComposedBuilder(
+      legal.builder,
+      composedState,
+      selectedItems,
+      includeInlineItems,
+    );
     return {
       mode: "composed" as const,
-      desc,
-      activeOptionId: selectedByStep[desc.step] ?? null,
-      hasDraftSteps: Object.keys(composedDraft).length > 0,
-      action: builtAction,
-      canCommit: desc.canCommit && builtAction !== null,
-      commitDisabledReason: desc.commitDisabledReason ?? null,
-      draft: effectiveDraft,
+      ...resolved,
     };
-  }, [legal, prompt, selectedEnumeratedIdx, composedDraft, selectedByStep]);
+  }, [legal, prompt, selectedEnumeratedIdx, composedState, selectedItems, includeInlineItems]);
 
   if (!open || prompt === null) {
     return null;
@@ -291,12 +251,15 @@ export function DecisionDrawer({
 
   const presentation = getDecisionPresentation(prompt.kind);
   const copy = getDecisionCopy(prompt.kind);
-  const isLiveMode = legal !== null;
   const triggerId =
     typeof prompt.context["triggerId"] === "string"
       ? prompt.context["triggerId"]
       : "default_trigger";
-  const isSuppressed = suppressedItemTriggers.has(triggerId);
+  const isSuppressed = isTriggerSuppressedForTurn(
+    suppressedItemTriggers,
+    triggerId,
+    observed.turn,
+  );
 
   const ownedItems = (observed.planets ?? [])
     .flatMap((p) => p.environs.flatMap((e) => e.operatives))
@@ -342,20 +305,30 @@ export function DecisionDrawer({
       return;
     }
     if (isLiveMode) {
-      const action = liveResolution?.action;
-      if (action === null || action === undefined) {
+      const baseAction = liveResolution?.action;
+      if (baseAction === null || baseAction === undefined) {
         return;
       }
-      onSubmitAction(action);
+      const finalAction = attachDeclaredItemsToAction(
+        baseAction,
+        selectedItems,
+        includeInlineItems,
+        isSuppressed ? triggerId : null,
+      );
+      onSubmitAction(finalAction);
       onClose();
       return;
     }
     onSubmitAction({
       kind: prompt.kind,
       payload: {
-        declaredItems: selectedItems,
+        declaredItemIds: [...selectedItems],
+        declaredItems: [...selectedItems],
         mode: selectedMode,
         bonusOrder,
+        ...(prompt.kind === "item.respond" && isSuppressed
+          ? { optOut: true, triggerId }
+          : {}),
         summary: `${copy.commitLabel} (${prompt.kind})`,
       },
     });
@@ -413,47 +386,72 @@ export function DecisionDrawer({
           </fieldset>
         )}
 
-        {liveResolution !== null && liveResolution.mode === "composed" && liveResolution.desc.options.length > 0 && (
+        {liveResolution !== null && liveResolution.mode === "composed" && (
           <fieldset class="sp-section" aria-label="Legal Options">
             <legend style="font-weight:700;">{`Options (${liveResolution.desc.step})`}</legend>
-            <div style="display:flex;flex-direction:column;gap:6px;" data-testid="live-legal-options">
-              {liveResolution.desc.options.map((opt) => {
-                const isSelected = liveResolution.activeOptionId === opt.id;
-                return (
-                  <div key={opt.id} style="display:flex;flex-direction:column;gap:2px;">
-                    <button
-                      type="button"
-                      class={isSelected ? "sp-btn-active" : ""}
-                      aria-pressed={isSelected}
-                      disabled={!opt.enabled}
-                      onClick={() => {
-                        const step = liveResolution.desc.step;
-                        setSelectedByStep((prev) => ({ ...prev, [step]: opt.id }));
-                        setComposedDraft((prev) =>
-                          applyComposedOptionStep(prev, step, opt.id, opt.data),
-                        );
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                    {!opt.enabled && opt.disabledReason !== undefined && (
-                      <span class="sp-muted">{opt.disabledReason}</span>
-                    )}
-                  </div>
-                );
-              })}
-              {liveResolution.hasDraftSteps && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setComposedDraft({});
-                    setSelectedByStep({});
-                  }}
-                >
-                  Reset Selection
-                </button>
-              )}
-            </div>
+            {composedState.history.length > 0 && (
+              <div class="sp-chip-row" data-testid="composed-draft-summary">
+                {composedState.history.map((entry, idx) => (
+                  <span key={`${entry.step}_${entry.optionId}_${idx}`} class="sp-pill">
+                    {`${idx + 1}. ${entry.optionLabel}`}
+                  </span>
+                ))}
+              </div>
+            )}
+            {liveResolution.desc.options.length > 0 ? (
+              <div style="display:flex;flex-direction:column;gap:6px;" data-testid="live-legal-options">
+                {liveResolution.desc.options.map((opt) => {
+                  const isSelected = liveResolution.activeOptionId === opt.id;
+                  return (
+                    <div key={opt.id} style="display:flex;flex-direction:column;gap:2px;">
+                      <button
+                        type="button"
+                        class={isSelected ? "sp-btn-active" : ""}
+                        aria-pressed={isSelected}
+                        disabled={!opt.enabled}
+                        onClick={() => {
+                          const step = liveResolution.desc.step;
+                          setComposedState((prev) =>
+                            selectComposedOption(prev, step, opt.id, opt.label, opt.data),
+                          );
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                      {!opt.enabled && opt.disabledReason !== undefined && (
+                        <span class="sp-muted">{opt.disabledReason}</span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div class="sp-muted" data-testid="live-legal-ready">
+                {liveResolution.canCommit
+                  ? "Draft ready to commit. Use Back or Reset Draft to change your choice."
+                  : liveResolution.commitDisabledReason ?? "No additional options for this step."}
+              </div>
+            )}
+            {(liveResolution.canStepBack || liveResolution.hasDraftSteps) && (
+              <div class="sp-chip-row" style="margin-top:6px;" data-testid="composed-draft-controls">
+                {liveResolution.canStepBack && (
+                  <button
+                    type="button"
+                    onClick={() => setComposedState((prev) => stepBackComposedDraft(prev))}
+                  >
+                    Back
+                  </button>
+                )}
+                {liveResolution.hasDraftSteps && (
+                  <button
+                    type="button"
+                    onClick={() => setComposedState(resetComposedDraft())}
+                  >
+                    Reset Draft
+                  </button>
+                )}
+              </div>
+            )}
           </fieldset>
         )}
 
