@@ -666,6 +666,15 @@ test("Phase 2D: execution tests for enemy_prisoner_present, summon_sovereign, ad
   assert.equal(hegSide.before, 40);
   assert.equal(hegSide.after, 99);
 
+  // force_points currency is independent of resources currency
+  const adjFp = executeEffects(
+    [{ kind: "adjust_resource", target: "hegemony", currency: "force_points", delta: 7 }],
+    adjHeg2.state,
+    { ruleContext, actorRole: "hegemony", planetId: "planet_01" },
+  );
+  assert.equal(adjFp.state.board!.forcePointsByRole?.hegemony, 7);
+  assert.equal(adjFp.state.board!.resourcesByRole?.hegemony, 40);
+
   // Under relocatable_extension, Insurgent resource adjustments are private ("insurgent" visibility)
   const relocRuleCtx = {
     ...ruleContext,
@@ -778,17 +787,44 @@ test("Phase 2D: generic Tier 2 & Tier 3 smoke runner executes synthetic multi-se
       systems: base.galaxy.systems.map((s) => ({
         ...s,
         provinceId: "prov_alpha",
-        planets: s.planets.map((p) => ({
-          ...p,
-          taxValue: 2,
-          isProvincialCapital: true,
-          secretEligible: true,
-          environs: p.environs.map((e, idx) => ({
-            ...e,
-            hidingCapacity: e.size,
-            isHqEligible: idx === 0,
+        planets: [
+          ...s.planets.map((p) => ({
+            ...p,
+            taxValue: 2,
+            isProvincialCapital: true,
+            secretEligible: true,
+            environs: p.environs.map((e, idx) => ({
+              ...e,
+              hidingCapacity: e.size,
+              isHqEligible: idx === 0,
+            })),
           })),
-        })),
+          {
+            id: "planet_hq_site",
+            name: "Hidden Outpost World",
+            earlyStart: 0 as const,
+            lateStart: -1 as const,
+            defaultPdbLevel: 0 as const,
+            taxValue: 1,
+            isProvincialCapital: false,
+            secretEligible: false,
+            environs: [
+              {
+                id: "env_hq_site",
+                name: "Deep Caverns",
+                environType: "subterranean" as const,
+                actionSection: "special" as const,
+                size: 2,
+                resourceRating: 1,
+                coupRating: null,
+                speciesTags: [],
+                creatureId: null,
+                hidingCapacity: 3,
+                isHqEligible: true,
+              },
+            ],
+          },
+        ],
       })),
     },
     units: base.units.map((u) => ({
@@ -874,4 +910,20 @@ test("Phase 2D: generic Tier 2 & Tier 3 smoke runner executes synthetic multi-se
   assert.equal(galReport.replayMismatches, 0);
   assert.equal(galReport.replayParityPercent, 100);
   assert.equal(galReport.seedsRun, 10);
+
+  // HQ-forbidden scenario must fault (never bypass HQ eligibility) and report 0% replay parity on all-fault runs
+  const forbiddenCampaign: CampaignPack = {
+    ...syntheticCampaign,
+    galaxy: {
+      ...syntheticCampaign.galaxy,
+      systems: syntheticCampaign.galaxy.systems.map((s) => ({
+        ...s,
+        hqForbidden: true,
+      })),
+    },
+  };
+  const faultReport = await runTierSmoke(forbiddenCampaign, "scn_syn_province", { seeds: 3 });
+  assert.equal(faultReport.faults, 3);
+  assert.equal(faultReport.replayParityPercent, 0);
+  assert.equal(faultReport.avgTurns, 0);
 });

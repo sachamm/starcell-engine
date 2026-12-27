@@ -15,6 +15,7 @@ import {
   advanceGalacticSubPhase,
   applyGalacticAction,
   buildGalacticPrompt,
+  evaluateGalacticCondition,
   finishInsurgentPlayerTurn,
   finishResourceAdministrationStage,
   getScheduledTaxSlotForTurn,
@@ -176,6 +177,7 @@ async function runStarSystemSingleSeed(
       break;
     }
     const roles: Role[] = win.mode === "single" ? [win.prompt.role] : win.prompts.map((p) => p.role);
+    let submittedThisIter = false;
     for (const role of roles) {
       const rv = await clients[role].getView();
       const visiblePrompt = rv.observed.visiblePrompts?.[0];
@@ -196,8 +198,13 @@ async function runStarSystemSingleSeed(
       if (!res.ok) {
         throw new Error(`Star system submit failed (${res.code}): ${res.message}`);
       }
-      actionTrace.push(`${role}:${action.kind}`);
+      actionTrace.push(JSON.stringify({ role, kind: action.kind, payload: action.payload }));
       steps += 1;
+      submittedThisIter = true;
+    }
+    if (!submittedThisIter) {
+      infiniteLoop = true;
+      break;
     }
   }
   if (steps >= maxSteps) {
@@ -205,12 +212,20 @@ async function runStarSystemSingleSeed(
   }
 
   const finalState = host.getStateSnapshot();
+  const finalInv = checkStateInvariants(finalState);
+  if (!finalInv.ok) {
+    for (const v of finalInv.violations) {
+      invariantViolations.push(`${v.code}: ${v.message}`);
+    }
+  }
   const winner = finalState.board?.outcome?.winner ?? "none";
   const reason = finalState.board?.outcome?.reason ?? "turn_limit";
   const hash = computeCanonicalFingerprint({
     turn: finalState.turn,
     phase: finalState.phase,
     winner,
+    board: finalState.board,
+    rng: finalState.rng,
     steps,
     actionTrace,
   });
@@ -277,13 +292,7 @@ function runProvinceSingleSeed(
     }
   }
 
-  // Fallback synthetic site if campaign data marks none explicitly eligible
-  const effectiveSites: HqSiteCandidate[] =
-    sites.some((s) => s.isHqEligible && !s.hqForbiddenSystem)
-      ? sites
-      : sites.map((s, idx) =>
-          idx < 2 ? Object.freeze({ ...s, isHqEligible: true, hqForbiddenSystem: false }) : s,
-        );
+  const effectiveSites: HqSiteCandidate[] = sites;
 
   let rng = createRng(seed);
   let clock: ProvinceClock = createInitialProvinceClock();
@@ -328,25 +337,33 @@ function runProvinceSingleSeed(
   let steps = 0;
   let lastPlayerTurnOrdinal = -1;
   let infiniteLoop = false;
+  let finalWinner: Role | "none" = "none";
+  let finalReason = "incomplete";
   const invariantViolations: string[] = [];
   const actionLog: string[] = [];
 
-  while (steps < maxSteps && clock.phase !== "game_over") {
-    steps += 1;
+  const checkProvinceInvariants = (): boolean => {
     if (clock.playerTurnOrdinal < lastPlayerTurnOrdinal) {
       invariantViolations.push(
         `Non-monotonic playerTurnOrdinal: ${clock.playerTurnOrdinal} < ${lastPlayerTurnOrdinal}`,
       );
-      break;
+      return false;
     }
     lastPlayerTurnOrdinal = clock.playerTurnOrdinal;
-
     if (hqState.cooldownRemainingPlayerTurns < 0) {
       invariantViolations.push(`Negative HQ cooldown: ${hqState.cooldownRemainingPlayerTurns}`);
-      break;
+      return false;
     }
     if (hqState.insurgentPrivateBalance < 0) {
       invariantViolations.push(`Negative HQ private balance: ${hqState.insurgentPrivateBalance}`);
+      return false;
+    }
+    return true;
+  };
+
+  while (steps < maxSteps && clock.phase !== "game_over") {
+    steps += 1;
+    if (!checkProvinceInvariants()) {
       break;
     }
 
@@ -357,20 +374,23 @@ function runProvinceSingleSeed(
         break;
       }
       const legalSetups = buildLegalHqSetupSelections(hqState, { sites: effectiveSites });
-      if (legalSetups.length > 0) {
-        const pick = nextInt(rng, 0, legalSetups.length - 1, "setup");
-        rng = pick.next;
-        const chosen = legalSetups[pick.value]!;
-        const res = handleHqSetupSelect(hqState, chosen, { sites: effectiveSites });
-        if (!res.ok) {
-          invariantViolations.push(`hq.setupSelect failed: ${res.message}`);
-          break;
-        }
-        if (res.state !== undefined) {
-          hqState = res.state;
-        }
-        actionLog.push(`T0:hq.setupSelect:${chosen.environId}`);
+      if (legalSetups.length === 0) {
+        throw new Error(
+          `Scenario "${scenario.id}" requires HQ setup (hqMode=${hqMode}) but has 0 legally eligible HQ sites.`,
+        );
       }
+      const pick = nextInt(rng, 0, legalSetups.length - 1, "setup");
+      rng = pick.next;
+      const chosen = legalSetups[pick.value]!;
+      const res = handleHqSetupSelect(hqState, chosen, { sites: effectiveSites });
+      if (!res.ok) {
+        invariantViolations.push(`hq.setupSelect failed: ${res.message}`);
+        break;
+      }
+      if (res.state !== undefined) {
+        hqState = res.state;
+      }
+      actionLog.push(`T0:hq.setupSelect:${chosen.environId}`);
     } else if (clock.phase === "reinforcements_and_fp") {
       hqState = Object.freeze({
         ...hqState,
@@ -512,6 +532,9 @@ function runProvinceSingleSeed(
       hqState = cp.state;
       actionLog.push(`T${clock.gameTurn}:checkpoint:${cp.stepOrder.join(">")}`);
       if (cp.victoryResult !== null) {
+        const vic = cp.victoryResult as { readonly winner: Role; readonly reason: string };
+        finalWinner = vic.winner;
+        finalReason = vic.reason;
         clock = Object.freeze({ ...clock, strategicStage: "game_over", phase: "game_over" });
         break;
       }
@@ -523,30 +546,33 @@ function runProvinceSingleSeed(
     });
 
     if (clock.gameTurn > turnLimit) {
+      finalWinner = "hegemony";
+      finalReason = "turn_limit_reached";
       clock = Object.freeze({ ...clock, strategicStage: "game_over", phase: "game_over" });
       break;
     }
   }
+
+  checkProvinceInvariants();
 
   if (steps >= maxSteps && clock.phase !== "game_over") {
     infiniteLoop = true;
   }
 
   const hash = computeCanonicalFingerprint({
-    turn: clock.gameTurn,
-    playerTurnOrdinal: clock.playerTurnOrdinal,
-    hqLocation: hqState.locationEnvironId,
-    hqRevealed: hqState.hqRevealed,
-    hqCooldown: hqState.cooldownRemainingPlayerTurns,
-    balance: hqState.insurgentPrivateBalance,
+    clock,
+    hqState,
+    rng,
+    finalWinner,
+    finalReason,
     actionLog,
   });
 
   return {
     turns: Math.min(clock.gameTurn, turnLimit),
     steps,
-    winner: "hegemony",
-    reason: "turn_limit_reached",
+    winner: finalWinner,
+    reason: finalReason,
     hash,
     infiniteLoop,
     invariantViolations,
@@ -641,6 +667,11 @@ function buildInitialGalacticStateFromCampaign(
 
       const isProvCap =
         p.isProvincialCapital === true || provinces[provId]?.capitalPlanetId === p.id;
+      const sovDef =
+        p.sovereignId !== undefined
+          ? campaign.sovereigns?.find((s) => s.id === p.sovereignId) ??
+            campaign.characters.find((c) => c.id === p.sovereignId && c.sovereignConfig !== undefined)
+          : undefined;
       planets[p.id] = {
         id: p.id,
         systemId: sys.id,
@@ -661,6 +692,16 @@ function buildInitialGalacticStateFromCampaign(
         secretEligible: p.secretEligible !== false,
         suppressedUntilTurn: null,
         environIds: p.environs.map((e) => e.id),
+        ...(p.sovereignId !== undefined && sovDef?.sovereignConfig !== undefined
+          ? {
+              sovereign: {
+                id: p.sovereignId,
+                activationThreshold: sovDef.sovereignConfig.activationThreshold,
+                alignmentEligibility: sovDef.sovereignConfig.alignmentEligibility,
+                activated: false,
+              },
+            }
+          : {}),
       };
       for (const env of p.environs) {
         environs[env.id] = {
@@ -705,9 +746,8 @@ function buildInitialGalacticStateFromCampaign(
       mobile: u.mobile,
       atrocityCapabilities: u.atrocityCapabilities ?? [],
     };
-    const poolLimit =
-      (u.role === "hegemony" ? hegPoolLimits[u.id] : insPoolLimits[u.id]) ?? 6;
-    unitPool[u.id] = Math.max(2, poolLimit);
+    const configuredLimit = u.role === "hegemony" ? hegPoolLimits[u.id] : insPoolLimits[u.id];
+    unitPool[u.id] = configuredLimit !== undefined ? configuredLimit : 6;
   }
 
   // Operatives
@@ -891,19 +931,28 @@ function buildInitialGalacticStateFromCampaign(
   };
 }
 
-function collectChooseOneOptions(effects: readonly Effect[], out: string[]): void {
+function collectChooseOneOptions(
+  state: GalacticState,
+  effects: readonly Effect[],
+  out: string[],
+): void {
   for (const eff of effects) {
     if (eff.kind === "choose_one" && eff.options.length > 0) {
-      out.push(eff.options[0]!.id);
-      for (const opt of eff.options) {
-        collectChooseOneOptions(opt.effects, out);
-      }
+      const feasible = eff.options.filter(
+        (opt) =>
+          opt.feasibleWhen === undefined ||
+          evaluateGalacticCondition(state, opt.feasibleWhen, { actorRole: state.activeRole }),
+      );
+      const selected = feasible[0] ?? eff.options[0]!;
+      out.push(selected.id);
+      collectChooseOneOptions(state, selected.effects, out);
     } else if (eff.kind === "conditional") {
-      collectChooseOneOptions(eff.then, out);
-      if (eff.else !== undefined) collectChooseOneOptions(eff.else, out);
+      const condHolds = evaluateGalacticCondition(state, eff.when, { actorRole: state.activeRole });
+      collectChooseOneOptions(state, condHolds ? eff.then : (eff.else ?? []), out);
     } else if (eff.kind === "roll_table") {
-      for (const row of eff.rows) {
-        collectChooseOneOptions(row.effects, out);
+      // Collect first row as deterministic fallback if roll_table contains choose_one
+      if (eff.rows.length > 0) {
+        collectChooseOneOptions(state, eff.rows[0]!.effects, out);
       }
     }
   }
@@ -939,7 +988,7 @@ function buildEventOptionsForState(state: GalacticState): GalacticEventChoiceOpt
 
   for (const [eid, def] of Object.entries(state.galacticEvents.catalog)) {
     const opts: string[] = [];
-    collectChooseOneOptions(def.effects, opts);
+    collectChooseOneOptions(state, def.effects, opts);
     if (opts.length === 1) {
       chosenOptionIdByEventId[eid] = opts[0]!;
     } else if (opts.length > 1) {
@@ -1043,40 +1092,29 @@ function runGalacticSingleSeed(
         }
       }
       if (eligiblePairs.length === 0) {
-        const fallbackPlanet = Object.values(state.planets)[0]!;
-        const fallbackEnv = fallbackPlanet.environIds[0]!;
+        throw new Error(
+          `Scenario "${scenario.id}" requires Galactic HQ setup (hqMode=${state.hq.mode}) but has 0 legally eligible HQ sites.`,
+        );
+      }
+      const pick = nextInt(decisionRng, 0, eligiblePairs.length - 1, "setup");
+      decisionRng = pick.next;
+      const chosen = eligiblePairs[pick.value]!;
+      if (state.hq.mode === "fixed_baseline") {
+        const res = selectFixedBaselineHq(state, chosen.environId);
+        state = res.state;
+      } else {
         state = {
           ...state,
           hq: {
             ...state.hq,
-            locationPlanetId: fallbackPlanet.id,
-            locationEnvironId: fallbackEnv,
+            locationPlanetId: chosen.planetId,
+            locationEnvironId: chosen.environId,
           },
           setupStage: "setup_deploy_hegemony",
           activeRole: "hegemony",
         };
-        actionLog.push(`setup:hq:${fallbackPlanet.id}/${fallbackEnv}`);
-      } else {
-        const pick = nextInt(decisionRng, 0, eligiblePairs.length - 1, "setup");
-        decisionRng = pick.next;
-        const chosen = eligiblePairs[pick.value]!;
-        if (state.hq.mode === "fixed_baseline") {
-          const res = selectFixedBaselineHq(state, chosen.environId);
-          state = res.state;
-        } else {
-          state = {
-            ...state,
-            hq: {
-              ...state.hq,
-              locationPlanetId: chosen.planetId,
-              locationEnvironId: chosen.environId,
-            },
-            setupStage: "setup_deploy_hegemony",
-            activeRole: "hegemony",
-          };
-        }
-        actionLog.push(`setup:hq:${chosen.planetId}/${chosen.environId}`);
       }
+      actionLog.push(`setup:hq:${chosen.planetId}/${chosen.environId}`);
       continue;
     }
 
@@ -1330,6 +1368,8 @@ function runGalacticSingleSeed(
     }
   }
 
+  checkInvariants(state);
+
   if (steps >= maxSteps && state.stage !== "game_over") {
     infiniteLoop = true;
   }
@@ -1339,8 +1379,25 @@ function runGalacticSingleSeed(
     playerTurnOrdinal: state.playerTurnOrdinal,
     outcome: state.outcome,
     resources: state.resources,
-    checkpoints: state.checkpointLog.length,
-    beats: state.presentationBeats.length,
+    planets: state.planets,
+    environs: state.environs,
+    units: state.units,
+    operatives: state.operatives,
+    hq: state.hq,
+    galacticEvents: {
+      drawPile: state.galacticEvents.drawPile,
+      activeEvents: state.galacticEvents.activeEvents,
+      resolvedEventIds: state.galacticEvents.resolvedEventIds,
+    },
+    strategicAssignments: {
+      queueOrder: state.strategicAssignments.queueOrder,
+      nextIndex: state.strategicAssignments.nextIndex,
+      activeCardId: state.strategicAssignments.activeCardId,
+      restrictionsLifted: state.strategicAssignments.restrictionsLifted,
+    },
+    planetarySecrets: state.planetarySecrets,
+    checkpointLog: state.checkpointLog,
+    rng: state.rng,
     actionLog,
   });
 
@@ -1378,6 +1435,8 @@ export async function runTierSmoke(
   let infiniteLoops = 0;
   let invariantViolations = 0;
   let replayMismatches = 0;
+  let completedComparisons = 0;
+  let completedSeeds = 0;
   let totalTurns = 0;
   let minTurns = Number.POSITIVE_INFINITY;
   let maxTurns = 0;
@@ -1401,6 +1460,8 @@ export async function runTierSmoke(
         run2 = runGalacticSingleSeed(campaign, scenario, seed);
       }
 
+      completedComparisons += 1;
+      completedSeeds += 1;
       if (run1.infiniteLoop) {
         infiniteLoops += 1;
         errors.push(`Seed ${seed}: infinite loop detected.`);
@@ -1431,7 +1492,9 @@ export async function runTierSmoke(
   }
 
   const replayParityPercent =
-    seedsCount > 0 ? Math.round(((seedsCount - replayMismatches) / seedsCount) * 10000) / 100 : 100;
+    completedComparisons > 0
+      ? Math.round(((completedComparisons - replayMismatches) / completedComparisons) * 10000) / 100
+      : 0;
 
   return {
     campaignId: campaign.manifest.id,
@@ -1446,7 +1509,7 @@ export async function runTierSmoke(
     replayParityPercent,
     minTurns: minTurns === Number.POSITIVE_INFINITY ? 0 : minTurns,
     maxTurns,
-    avgTurns: Math.round((totalTurns / seedsCount) * 100) / 100,
+    avgTurns: completedSeeds > 0 ? Math.round((totalTurns / completedSeeds) * 100) / 100 : 0,
     outcomesByWinner,
     sampleHashes,
     errors,
