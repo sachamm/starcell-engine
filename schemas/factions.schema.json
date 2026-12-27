@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/factions.schema.json",
+  "title": "Starcell Factions Catalog",
+  "description": "Semantic faction definitions for insurgent and hegemony sides.",
+  "type": "object",
+  "required": ["factions"],
+  "additionalProperties": false,
+  "properties": {
+    "factions": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "$ref": "#/$defs/Faction" }
+    }
+  },
+  "$defs": {
+    "Faction": {
+      "type": "object",
+      "required": ["role", "name", "pdbRepairParity", "unitPoolLimits", "theme"],
+      "additionalProperties": false,
+      "properties": {
+        "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+        "name": { "type": "string", "minLength": 1 },
+        "pdbRepairParity": { "type": "string", "enum": ["odd", "even"] },
+        "unitPoolLimits": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "loyaltyLabels": {
+          "type": "object",
+          "propertyNames": {
+            "enum": ["-2", "-1", "0", "1", "2"]
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "rebellionSpawnCostTables": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "theme": {
+          "type": "object",
+          "required": ["primaryHex", "accentHex"],
+          "additionalProperties": false,
+          "properties": {
+            "primaryHex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+            "accentHex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" }
+          }
+        }
+      }
+    }
+  }
+}

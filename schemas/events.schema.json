@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/events.schema.json",
+  "title": "Starcell Action Deck & Events Catalog",
+  "description": "Action cards with urban, special, and wild mission letters and declarative events.",
+  "type": "object",
+  "required": ["actionCards"],
+  "additionalProperties": false,
+  "properties": {
+    "actionCards": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/ActionCard" }
+    }
+  },
+  "$defs": {
+    "ActionEvent": {
+      "type": "object",
+      "required": ["id", "tags", "targetScope", "effects"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "tags": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "fallbackTags": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "when": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Condition" },
+        "conflictGroup": { "type": "string", "minLength": 1 },
+        "repeatableForDistinctGroups": { "type": "boolean" },
+        "onlyIfMissionCodesActive": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/MissionCode" }
+        },
+        "targetScope": {
+          "type": "string",
+          "enum": ["environ", "planet", "random_mission_group", "matching_mission_groups"]
+        },
+        "effects": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+        },
+        "availableTiers": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RulesetTier" }
+        }
+      }
+    },
+    "ActionCardSection": {
+      "type": "object",
+      "required": ["letters", "event"],
+      "additionalProperties": false,
+      "properties": {
+        "letters": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/MissionCode" }
+        },
+        "event": { "$ref": "#/$defs/ActionEvent" }
+      }
+    },
+    "ActionCard": {
+      "type": "object",
+      "required": ["id", "urban", "special", "wild"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "urban": { "$ref": "#/$defs/ActionCardSection" },
+        "special": { "$ref": "#/$defs/ActionCardSection" },
+        "wild": { "$ref": "#/$defs/ActionCardSection" }
+      }
+    }
+  }
+}

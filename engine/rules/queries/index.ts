@@ -1,0 +1,1522 @@
+import type {
+  CharacterDef,
+  EnvironDef,
+  MissionDef,
+  PlanetDef,
+  PossessionDef,
+  StatKey,
+  TransportDef,
+  UnitTemplateDef,
+} from "../../core/campaign.js";
+import type { ObservedState, Preview, PublicCatalog } from "../../core/client.js";
+import type {
+  ActualController,
+  EnvironId,
+  LoyaltyLevel,
+  MissionCode,
+  OperativeId,
+  PdbLevel,
+  PdbStatus,
+  PlanetControlState,
+  PlanetId,
+  PossessionId,
+  Role,
+  TransportId,
+  UnitId,
+} from "../../core/ids.js";
+import type { ObservedEnviron, ObservedOperative, ObservedPlanet } from "../../core/projection/types.js";
+import {
+  applyShieldAndMode,
+  clampMilitaryColumn,
+  clampOpcColumn,
+  computeActualController,
+  computeEvasionRating,
+  DETECTION_COLUMN_LABELS,
+  evaluateBonusDrawFormula,
+  evasionBaseColumn,
+  fractionToPercentage,
+  isLoyaltyLocked,
+  lookupDetectionOutcome,
+  lookupOperativeCrt,
+  lookupSearchTable,
+  lookupSquadProfile,
+  MILITARY_COLUMN_LABELS,
+  MILITARY_CRT,
+  militaryOddsBaseColumn,
+  OPC_BREAK_ACTIVE,
+  OPC_BREAK_INACTIVE,
+  OPC_COLUMN_LABELS,
+  operativeDiffBaseColumn,
+  oppositeRole,
+  makeFraction,
+} from "./tables.js";
+import type {
+  BreakOffPreview,
+  CheckBreakdown,
+  ContinueMissionPreview,
+  ControlChangePreview,
+  DefenseFirePreview,
+  DetectionOddsPreview,
+  ExposurePreview,
+  Fraction,
+  HealingExplanation,
+  ItemUsePreview,
+  LossAllocationPreview,
+  MilitaryCombatPreview,
+  MissionEligibilityExplanation,
+  MissionSummaryPreview,
+  OperativeCombatRoundPreview,
+  PlanetControlExplanation,
+  RebellionPreview,
+  ReorganizationPreview,
+  RulesQuerySet,
+  SearchOddsPreview,
+  Term,
+  VictoryExplanation,
+} from "./types.js";
+
+/**
+ * Browser-safe structural profile provider map.
+ * Structurally compatible with `Readonly<ProfileProviders>` from `engine/rules/contracts.ts`
+ * without importing `GameState` or any authoritative server-side module.
+ */
+export type BrowserSafeProfileProviders = Readonly<Record<string, unknown>>;
+
+// --- Lookup helpers over ObservedState + PublicCatalog (zero GameState) ---
+
+function findPlanet(view: ObservedState, planetId: PlanetId): ObservedPlanet | undefined {
+  return view.planets?.find((p) => p.id === planetId);
+}
+
+function findEnviron(
+  view: ObservedState,
+  environId: EnvironId,
+): { readonly planet: ObservedPlanet; readonly environ: ObservedEnviron } | undefined {
+  for (const p of view.planets ?? []) {
+    for (const e of p.environs) {
+      if (e.id === environId) return { planet: p, environ: e };
+    }
+  }
+  return undefined;
+}
+
+function findPlanetDef(catalog: PublicCatalog, planetId: PlanetId): PlanetDef | undefined {
+  for (const s of catalog.systems) {
+    for (const p of s.planets) {
+      if (p.id === planetId) return p;
+    }
+  }
+  return undefined;
+}
+
+function findEnvironDef(catalog: PublicCatalog, environId: EnvironId): EnvironDef | undefined {
+  for (const s of catalog.systems) {
+    for (const p of s.planets) {
+      for (const e of p.environs) {
+        if (e.id === environId) return e;
+      }
+    }
+  }
+  return undefined;
+}
+
+function findChar(catalog: PublicCatalog, id: OperativeId): CharacterDef | undefined {
+  return catalog.characters.find((c) => c.id === id);
+}
+
+function findTransport(catalog: PublicCatalog, id: TransportId): TransportDef | undefined {
+  return catalog.transports.find((t) => t.id === id);
+}
+
+function findPossession(catalog: PublicCatalog, id: PossessionId): PossessionDef | undefined {
+  return catalog.possessions.find((p) => p.id === id);
+}
+
+function findUnitTemplate(catalog: PublicCatalog, id: string): UnitTemplateDef | undefined {
+  return catalog.units.find((u) => u.id === id);
+}
+
+function findMission(catalog: PublicCatalog, code: MissionCode, role: Role): MissionDef | undefined {
+  return catalog.missions.find((m) => m.code === code && m.role === role);
+}
+
+function findOperative(view: ObservedState, opId: OperativeId): ObservedOperative | undefined {
+  for (const p of view.planets ?? []) {
+    for (const e of p.environs) {
+      const found = e.operatives.find((o) => o.id === opId);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function getBaseStat(charDef: CharacterDef, stat: StatKey): number {
+  switch (stat) {
+    case "combat":
+      return charDef.combat;
+    case "endurance":
+      return charDef.endurance;
+    case "intelligence":
+      return charDef.intelligence;
+    case "leadership":
+      return charDef.leadership;
+    case "diplomacy":
+      return charDef.diplomacy;
+    case "navigation":
+      return charDef.navigation;
+    default:
+      return 0;
+  }
+}
+
+function maxSubsetSumAtMost(weights: readonly number[], ceiling: number): number {
+  if (ceiling <= 0 || weights.length === 0) return 0;
+  const dp = new Array<boolean>(ceiling + 1).fill(false);
+  dp[0] = true;
+  for (const w of weights) {
+    if (w <= 0 || w > ceiling) continue;
+    for (let s = ceiling; s >= w; s -= 1) {
+      if (dp[s - w]) dp[s] = true;
+    }
+  }
+  for (let s = ceiling; s >= 0; s -= 1) {
+    if (dp[s]) return s;
+  }
+  return 0;
+}
+
+function isViewerPersonalItem(
+  view: ObservedState,
+  itemId: PossessionId,
+): boolean {
+  for (const p of view.planets ?? []) {
+    for (const e of p.environs) {
+      for (const op of e.operatives) {
+        if (op.role === view.viewerRole && op.ownedPossessionIds?.includes(itemId)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function computeRebellionEnvironFp(
+  planet: ObservedPlanet,
+  planetDef: PlanetDef | undefined,
+): Record<EnvironId, number> {
+  const result: Record<EnvironId, number> = {};
+  const surgedEnvId = planet.popularSurgeEnvironId;
+  for (const env of planet.environs) {
+    const envDef = planetDef?.environs.find((e) => e.id === env.id);
+    const res = envDef?.resourceRating ?? 0;
+    if (surgedEnvId !== null) {
+      if (planet.controlState === "rebellion_stopped") {
+        // Popular Surge on rebellion_stopped: 1x all Environs!
+        result[env.id] = res;
+      } else {
+        // Popular Surge on hegemony_controlled: 2x surged Environ / 1x others
+        result[env.id] = env.id === surgedEnvId ? res * 2 : res;
+      }
+    } else if (planet.controlState === "rebellion_stopped") {
+      result[env.id] = 0;
+    } else {
+      result[env.id] = res;
+    }
+  }
+  return result;
+}
+
+/**
+ * Factory creating all 18 shared-formula preview & explanation queries (v5 §5.2).
+ * Completely browser-safe: zero `GameState` imports; structurally satisfies `RulesQueryFactory`.
+ */
+export function createRulesQuerySet(
+  _profiles: BrowserSafeProfileProviders = {},
+): RulesQuerySet {
+  return {
+    // 1. previewDetectionOdds
+    previewDetectionOdds(view, catalog, params): Preview<DetectionOddsPreview> {
+      const planet = findPlanet(view, params.planetId);
+      const transport = findTransport(catalog, params.transportId);
+      const pilot = findChar(catalog, params.pilotId);
+      if (planet === undefined || transport === undefined || pilot === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+
+      const pilotOp = findOperative(view, params.pilotId);
+      const declared = params.declaredItemIds ?? [];
+      const terms: Term[] = [];
+      const notes: string[] = [];
+
+      let effectiveBaseLevel: PdbLevel = planet.pdbLevel;
+      let scannerShiftRight2 = false;
+      for (const itemId of declared) {
+        const def = findPossession(catalog, itemId);
+        if (def === undefined) continue;
+        const isPersonal = isViewerPersonalItem(view, itemId);
+        for (const mode of def.modes) {
+          if (mode.trigger !== "on_detection_check" && mode.trigger !== "passive") continue;
+          for (const eff of mode.effects) {
+            if (eff.kind === "modify_pdb_level" && eff.effectiveOnly === true) {
+              if (
+                planet.pdbLevel === 0 &&
+                catalog.ruleset.corrections.scannerVsLevel0Mode === "shift_right_2"
+              ) {
+                scannerShiftRight2 = true;
+                terms.push({
+                  label: `${def.name} (scanner shift)`,
+                  delta: "+2 cols",
+                  sourceId: itemId,
+                  privateToViewer: isPersonal,
+                });
+              } else if (
+                planet.pdbLevel === 0 &&
+                catalog.ruleset.corrections.scannerVsLevel0Mode === "faq_down"
+              ) {
+                if (isPersonal) notes.push("Only you can see this");
+                const breakdown: CheckBreakdown = {
+                  title: "Detection Check",
+                  baseLabel: "Effective Level 0 -> Down",
+                  terms: [
+                    {
+                      label: `${def.name} (neutralizes Level 0 base)`,
+                      delta: "No check",
+                      sourceId: itemId,
+                      privateToViewer: isPersonal,
+                    },
+                  ],
+                  finalColumnOrTarget: "Undetected (No Roll)",
+                  probability: { numerator: 1, denominator: 1 },
+                  percentage: 100,
+                  notes,
+                };
+                return {
+                  kind: "exact",
+                  value: {
+                    breakdown,
+                    outcomes: {
+                      U: { numerator: 1, denominator: 1 },
+                      D: { numerator: 0, denominator: 1 },
+                      Dd: { numerator: 0, denominator: 1 },
+                      E: { numerator: 0, denominator: 1 },
+                    },
+                  },
+                };
+              } else {
+                effectiveBaseLevel = Math.max(0, effectiveBaseLevel + eff.delta) as PdbLevel;
+                terms.push({
+                  label: `${def.name} (effective base level)`,
+                  delta: eff.delta,
+                  sourceId: itemId,
+                  privateToViewer: isPersonal,
+                });
+              }
+              if (isPersonal) notes.push("Only you can see this");
+            }
+          }
+        }
+      }
+
+      const evasion = computeEvasionRating(
+        transport.maneuver,
+        pilot.navigation,
+        transport.ignorePilotNavCap === true,
+      );
+      const baseCol = evasionBaseColumn(evasion);
+      let col = baseCol;
+      if (effectiveBaseLevel === 2) {
+        col -= 2;
+        terms.push({ label: "Level 2 Defense Base", delta: -2 });
+      }
+      if (pilotOp?.detected === true) {
+        col -= 1;
+        terms.push({ label: "Already Detected", delta: -1 });
+      }
+      if (scannerShiftRight2) {
+        col += 2;
+      }
+      col = Math.max(0, Math.min(7, col));
+
+      const counts: Record<"U" | "D" | "Dd" | "E", number> = { U: 0, D: 0, Dd: 0, E: 0 };
+      for (let d = 1; d <= 6; d += 1) {
+        const res = lookupDetectionOutcome(col, d, effectiveBaseLevel);
+        counts[res] += 1;
+      }
+
+      const uFrac = makeFraction(counts.U, 6);
+      const breakdown: CheckBreakdown = {
+        title: "Detection Check",
+        baseLabel: `Evasion ${evasion} (Col ${DETECTION_COLUMN_LABELS[baseCol] ?? "0"})`,
+        terms,
+        finalColumnOrTarget: DETECTION_COLUMN_LABELS[col] ?? "0",
+        probability: uFrac,
+        percentage: fractionToPercentage(uFrac),
+        notes,
+      };
+
+      return {
+        kind: "exact",
+        value: {
+          breakdown,
+          outcomes: {
+            U: uFrac,
+            D: makeFraction(counts.D, 6),
+            Dd: makeFraction(counts.Dd, 6),
+            E: makeFraction(counts.E, 6),
+          },
+        },
+      };
+    },
+
+    // 2. previewDefenseFire
+    previewDefenseFire(view, _catalog, params): Preview<DefenseFirePreview> {
+      const planet = findPlanet(view, params.planetId);
+      if (planet === undefined || planet.pdbStatus !== "up" || planet.pdbLevel === 0) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+
+      const col = planet.pdbLevel === 2 ? 7 : 5; // 3-1 for Level 2, 1-1 for Level 1
+      let minLoss = Number.POSITIVE_INFINITY;
+      let maxLoss = 0;
+      let downCount = 0;
+      let dropCount = 0;
+
+      for (let d = 1; d <= 6; d += 1) {
+        const [baseDmg, unitLoss] = MILITARY_CRT[d - 1]![col]!;
+        if (unitLoss < minLoss) minLoss = unitLoss;
+        if (unitLoss > maxLoss) maxLoss = unitLoss;
+        if (baseDmg >= 2) downCount += 1;
+        if (baseDmg >= 3) dropCount += 1;
+      }
+
+      const breakdown: CheckBreakdown = {
+        title: "Defense Base Fire",
+        baseLabel: `Level ${planet.pdbLevel} Base (${MILITARY_COLUMN_LABELS[col] ?? "1-1"})`,
+        terms: [],
+        finalColumnOrTarget: MILITARY_COLUMN_LABELS[col] ?? "1-1",
+        notes: ["Two-way fire: return fire of 2 flips base Down; 3+ flips Down and reduces level by 1."],
+      };
+
+      return {
+        kind: "exact",
+        value: {
+          breakdown,
+          expectedUnitLossRange: [minLoss === Number.POSITIVE_INFINITY ? 0 : minLoss, maxLoss],
+          baseDownProbability: makeFraction(downCount, 6),
+          baseLevelDropProbability: makeFraction(dropCount, 6),
+        },
+      };
+    },
+
+    // 3. previewSearchOdds
+    previewSearchOdds(view, catalog, params): Preview<SearchOddsPreview> {
+      const loc = findEnviron(view, params.environId);
+      const envDef = findEnvironDef(catalog, params.environId);
+      if (loc === undefined || envDef === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const { environ } = loc;
+      const searchingRole: Role =
+        view.turnContext !== undefined ? oppositeRole(view.turnContext.activeTurnRole) : "hegemony";
+      const hidingRole = oppositeRole(searchingRole);
+
+      const terms: Term[] = [];
+      const notes: string[] = [];
+      let hasConcealedMilitary = false;
+      let searchValue = 0;
+
+      let leaderBonus = 0;
+      if (params.searchType === "military") {
+        for (const entry of environ.military) {
+          if (entry.role !== searchingRole) continue;
+          if (entry.kind === "revealed_unit") {
+            searchValue += entry.environCombat;
+          } else {
+            hasConcealedMilitary = true;
+            searchValue += entry.count; // lower bound 1 per concealed unit
+          }
+        }
+        // RC3-P2-1: Include military search leader's leadership rating to match search.ts resolution
+        if (params.leaderId !== undefined && params.leaderId !== null) {
+          const leaderOp = environ.operatives.find(
+            (o) =>
+              o.id === params.leaderId &&
+              o.role === searchingRole &&
+              (o.lane === "mission_stack" || o.lane === "military_stack") &&
+              !o.disabledThisPhase,
+          );
+          const leaderChar = findChar(catalog, params.leaderId);
+          if (leaderOp !== undefined && leaderChar !== undefined && leaderChar.leadership >= 1) {
+            leaderBonus = leaderChar.leadership;
+            searchValue += leaderBonus;
+            terms.push({
+              label: `Leader: ${leaderChar.name}`,
+              delta: `+${leaderBonus}`,
+              sourceId: leaderChar.id,
+            });
+          }
+        }
+      } else {
+        // RC3-P2-1: Never return fabricated 0% exact odds when operative searcher inputs are missing
+        if (params.searcherIds.length === 0) {
+          return { kind: "unknown", reason: "not_applicable" };
+        }
+        for (const id of params.searcherIds) {
+          const c = findChar(catalog, id);
+          if (c !== undefined) searchValue += c.intelligence;
+        }
+      }
+
+      const allHidingOps = environ.operatives.filter(
+        (o) => o.role === hidingRole && o.lane === "mission_stack",
+      );
+      let hidingOps = allHidingOps;
+      if (params.targetGroupId !== undefined && params.targetGroupId !== null) {
+        const targetGroup = environ.missionGroups.find((g) => g.id === params.targetGroupId);
+        if (targetGroup === undefined || targetGroup.memberIds === null) {
+          return { kind: "unknown", reason: "unrevealed_target_state" };
+        }
+        hidingOps = allHidingOps.filter((o) => targetGroup.memberIds!.includes(o.id));
+      }
+      const hidingItemIds = new Set<string>();
+      for (const op of hidingOps) {
+        if (op.ownedPossessionIds !== null) {
+          for (const pid of op.ownedPossessionIds) {
+            hidingItemIds.add(pid);
+          }
+        }
+      }
+      let maxInt = 0;
+      for (const op of hidingOps) {
+        const c = findChar(catalog, op.id);
+        if (c !== undefined && c.intelligence > maxInt) maxInt = c.intelligence;
+      }
+
+      let hidingBonus = 0;
+      for (const itemId of params.declaredItemIds ?? []) {
+        // FS3-P2-1: Only apply hiding bonuses for items owned by the targeted hiding operatives (never searching-side or unrelated items!)
+        if (view.viewerRole !== hidingRole || !hidingItemIds.has(itemId)) {
+          continue;
+        }
+        const def = findPossession(catalog, itemId);
+        if (def === undefined) continue;
+        const isPersonal = isViewerPersonalItem(view, itemId);
+        for (const mode of def.modes) {
+          if (mode.trigger !== "on_search_attempt" && mode.trigger !== "passive") continue;
+          for (const eff of mode.effects) {
+            if (eff.kind !== "modify_stat") continue;
+            if (eff.searcherKinds !== undefined && !eff.searcherKinds.includes(params.searchType)) {
+              continue;
+            }
+            if (eff.stat === "hiding") {
+              hidingBonus += eff.delta;
+              terms.push({
+                label: def.name,
+                delta: eff.delta,
+                sourceId: itemId,
+                privateToViewer: isPersonal,
+              });
+              if (isPersonal) notes.push("Only you can see this");
+            }
+          }
+        }
+      }
+
+      const hidingValue = maxInt + envDef.size - hidingOps.length + hidingBonus;
+      const lookup = lookupSearchTable(searchValue, hidingValue);
+      const previewVal: SearchOddsPreview = {
+        breakdown: {
+          title: `${params.searchType === "military" ? "Military" : "Operative"} Search`,
+          baseLabel: `Search ${searchValue} vs Hiding ${hidingValue}`,
+          terms,
+          finalColumnOrTarget:
+            lookup.cell === null
+              ? "Impossible (-)"
+              : lookup.cell === "found"
+                ? "Automatic Found"
+                : `Roll <= ${lookup.cell}`,
+          probability: lookup.foundProbability,
+          percentage: fractionToPercentage(lookup.foundProbability),
+          notes,
+        },
+        foundProbability: lookup.foundProbability,
+        consumesRng: lookup.consumesRng,
+      };
+
+      if (hasConcealedMilitary) {
+        // Compute upper bound assuming max 3 combat per concealed unit (+ military leader bonus)
+        let maxSearchVal = leaderBonus;
+        for (const entry of environ.military) {
+          if (entry.role !== searchingRole) continue;
+          maxSearchVal += entry.kind === "revealed_unit" ? entry.environCombat : entry.count * 3;
+        }
+        const upperLookup = lookupSearchTable(maxSearchVal, hidingValue);
+        return {
+          kind: "bounded",
+          lower: previewVal,
+          upper: {
+            breakdown: {
+              ...previewVal.breakdown,
+              baseLabel: `Search ${maxSearchVal} (upper) vs Hiding ${hidingValue}`,
+              probability: upperLookup.foundProbability,
+              percentage: fractionToPercentage(upperLookup.foundProbability),
+            },
+            foundProbability: upperLookup.foundProbability,
+            consumesRng: upperLookup.consumesRng,
+          },
+        };
+      }
+
+      return { kind: "exact", value: previewVal };
+    },
+
+    // 4. previewExposure
+    previewExposure(view, _catalog, params): Preview<ExposurePreview> {
+      const dest = findEnviron(view, params.destinationEnvironId);
+      if (dest === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const { environ } = dest;
+      const moverOps = params.operativeIds
+        .map((id) => findOperative(view, id))
+        .filter((o): o is ObservedOperative => o !== undefined);
+      const role = moverOps[0]?.role ?? view.viewerRole;
+      const anyMoverDetected = moverOps.some((o) => o.detected);
+      const destHasDetectedFriendly = environ.operatives.some(
+        (o) => o.role === role && o.lane === "mission_stack" && o.detected,
+      );
+
+      // Foot move on same planet clears detected unless joining already-detected friendly mission_stack
+      const samePlanet = moverOps.every((op) => {
+        if (op.environId === null) return false;
+        const src = findEnviron(view, op.environId);
+        return src !== undefined && src.planet.id === dest.planet.id;
+      });
+      const clearsDetected = !params.viaTransport && samePlanet && anyMoverDetected && !destHasDetectedFriendly;
+      const contagionRisk =
+        destHasDetectedFriendly || (anyMoverDetected && !clearsDetected && environ.operatives.some((o) => o.role === role && o.lane === "mission_stack" && !o.detected));
+      const becomesDetected = destHasDetectedFriendly || (anyMoverDetected && !clearsDetected);
+      const reactionEligible = becomesDetected || environ.reactionStatus === "available";
+      const notes: string[] = [];
+      if (clearsDetected) notes.push("Foot movement on same planet clears Detected status.");
+      if (contagionRisk) notes.push("Environ-wide contagion: all friendly mission-stack operatives here share Detected status.");
+
+      return {
+        kind: "exact",
+        value: {
+          becomesDetected,
+          clearsDetected,
+          contagionRisk,
+          reactionEligible,
+          notes,
+        },
+      };
+    },
+
+    // 5. previewMilitaryCombat
+    previewMilitaryCombat(view, catalog, params): Preview<MilitaryCombatPreview> {
+      const loc = findEnviron(view, params.environId);
+      const envDef = findEnvironDef(catalog, params.environId);
+      if (loc === undefined || envDef === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const { environ } = loc;
+      const defenderRole = oppositeRole(params.attackerRole);
+      let attMin = 0;
+      let attMax = 0;
+      let defMin = 0;
+      let defMax = 0;
+      let concealed = false;
+      let insHasAffinity = false;
+
+      for (const entry of environ.military) {
+        if (entry.kind === "revealed_unit") {
+          const tmpl = findUnitTemplate(catalog, entry.templateId);
+          if (entry.role === "insurgent" && tmpl?.environAffinity === envDef.environType) {
+            insHasAffinity = true;
+          }
+          if (entry.role === params.attackerRole) {
+            attMin += entry.environCombat;
+            attMax += entry.environCombat;
+          } else {
+            defMin += entry.environCombat;
+            defMax += entry.environCombat;
+          }
+        } else {
+          concealed = true;
+          if (entry.role === params.attackerRole) {
+            attMin += entry.count;
+            attMax += entry.count * 3;
+          } else {
+            defMin += entry.count;
+            defMax += entry.count * 3;
+          }
+        }
+      }
+
+      const attLeader =
+        params.attackerLeaderId !== undefined && params.attackerLeaderId !== null
+          ? (findChar(catalog, params.attackerLeaderId)?.leadership ?? 0)
+          : 0;
+      const defLeader =
+        params.defenderLeaderId !== undefined && params.defenderLeaderId !== null
+          ? (findChar(catalog, params.defenderLeaderId)?.leadership ?? 0)
+          : 0;
+
+      const buildPreviewFor = (attStr: number, defStr: number): MilitaryCombatPreview => {
+        const baseCol = militaryOddsBaseColumn(attStr, defStr);
+        let shift = attLeader - defLeader;
+        const terms: Term[] = [];
+        if (attLeader !== defLeader) {
+          terms.push({ label: "Leadership Differential", delta: attLeader - defLeader });
+        }
+        if (insHasAffinity) {
+          const d = params.attackerRole === "insurgent" ? 1 : -1;
+          shift += d;
+          terms.push({ label: "Insurgent Environ Affinity", delta: d });
+        }
+        if (envDef.actionSection === "special") {
+          const hegHasLeader =
+            (params.attackerRole === "hegemony" && attLeader > 0) ||
+            (defenderRole === "hegemony" && defLeader > 0);
+          if (!hegHasLeader) {
+            const d = params.attackerRole === "insurgent" ? 1 : -1;
+            shift += d;
+            terms.push({ label: "Special Environ (No Hegemony Leader)", delta: d });
+          }
+        }
+        if (params.isRebellionCombat === true && attLeader === 0) {
+          shift += 1;
+          terms.push({ label: "Immediate Rebellion Combat (No Leader)", delta: 1 });
+        }
+
+        const finalCol = clampMilitaryColumn(baseCol + shift);
+        let attLossMin = Number.POSITIVE_INFINITY;
+        let attLossMax = 0;
+        let defLossMin = Number.POSITIVE_INFINITY;
+        let defLossMax = 0;
+        for (let d = 1; d <= 6; d += 1) {
+          const [al, dl] = MILITARY_CRT[d - 1]![finalCol]!;
+          if (al < attLossMin) attLossMin = al;
+          if (al > attLossMax) attLossMax = al;
+          if (dl < defLossMin) defLossMin = dl;
+          if (dl > defLossMax) defLossMax = dl;
+        }
+        const postEliminationSquadRisk = environ.operatives.some((o) => o.lane === "military_stack");
+        return {
+          breakdown: {
+            title: "Military Combat",
+            baseLabel: `${attStr} vs ${defStr} (${MILITARY_COLUMN_LABELS[baseCol] ?? "1-1"})`,
+            terms,
+            finalColumnOrTarget: MILITARY_COLUMN_LABELS[finalCol] ?? "1-1",
+            notes: postEliminationSquadRisk
+              ? ["Operatives stacked with totally eliminated military face an immediate Enemy Squad."]
+              : [],
+          },
+          attackerLossRange: [attLossMin === Number.POSITIVE_INFINITY ? 0 : attLossMin, attLossMax],
+          defenderLossRange: [defLossMin === Number.POSITIVE_INFINITY ? 0 : defLossMin, defLossMax],
+          postEliminationSquadRisk,
+        };
+      };
+
+      if (concealed) {
+        return {
+          kind: "bounded",
+          lower: buildPreviewFor(attMin, defMax),
+          upper: buildPreviewFor(attMax, defMin),
+        };
+      }
+      return { kind: "exact", value: buildPreviewFor(attMin, defMin) };
+    },
+
+    // 6. previewOperativeCombatRound
+    previewOperativeCombatRound(view, catalog, params): Preview<OperativeCombatRoundPreview> {
+      const loc = findEnviron(view, params.environId);
+      if (loc === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+
+      const terms: Term[] = [];
+      const notes: string[] = [];
+      let defenderCombat = 0;
+      for (const id of params.activeDefenderIds) {
+        const op = findOperative(view, id);
+        const c = findChar(catalog, id);
+        if (c !== undefined) {
+          defenderCombat += Math.max(0, c.combat - (op?.wounds ?? 0));
+        }
+      }
+
+      let shieldReduction = 0;
+      let itemCombatBonus = 0;
+      for (const itemId of params.declaredItemIds ?? []) {
+        const def = findPossession(catalog, itemId);
+        if (def === undefined) continue;
+        const isPersonal = isViewerPersonalItem(view, itemId);
+        for (const mode of def.modes) {
+          if (mode.trigger !== "on_character_combat" && mode.trigger !== "passive") continue;
+          for (const eff of mode.effects) {
+            if (eff.kind === "modify_stat") {
+              if (eff.stat === "combat") {
+                itemCombatBonus += eff.delta;
+                terms.push({
+                  label: def.name,
+                  delta: eff.delta,
+                  sourceId: itemId,
+                  privateToViewer: isPersonal,
+                });
+                if (isPersonal) notes.push("Only you can see this");
+              } else if (eff.stat === "wound_reduction") {
+                shieldReduction += eff.delta;
+                terms.push({
+                  label: `${def.name} (shield before firefight x2)`,
+                  delta: -eff.delta,
+                  sourceId: itemId,
+                  privateToViewer: isPersonal,
+                });
+                if (isPersonal) notes.push("Only you can see this");
+              }
+            }
+          }
+        }
+      }
+
+      const defenderRole =
+        params.activeDefenderIds[0] !== undefined
+          ? (findOperative(view, params.activeDefenderIds[0])?.role ?? view.viewerRole)
+          : view.viewerRole;
+      const attackerRole = oppositeRole(defenderRole);
+      let attackerCombat = 0;
+      if (
+        params.source === "creature" ||
+        params.source === "hostile_residents" ||
+        params.source === "security_drones"
+      ) {
+        return { kind: "unknown", reason: "unrevealed_target_state" };
+      }
+      if (params.source === "squad") {
+        let milStr = 0;
+        for (const m of loc.environ.military) {
+          if (m.role !== attackerRole) continue;
+          if (m.kind === "concealed_stack") {
+            return { kind: "unknown", reason: "concealed_enemy_units" };
+          }
+          const tmpl = findUnitTemplate(catalog, m.templateId);
+          milStr += tmpl?.environCombat ?? 0;
+        }
+        const hasLeader = loc.environ.operatives.some((op) => {
+          if (op.role !== attackerRole || op.lane !== "military_stack" || op.disabledThisPhase) {
+            return false;
+          }
+          const c = findChar(catalog, op.id);
+          return c !== undefined && c.leadership >= 1;
+        });
+        attackerCombat = lookupSquadProfile(milStr, hasLeader).combat;
+      } else if (params.attackerIds !== undefined) {
+        if (params.attackerIds.length === 0) {
+          return { kind: "unknown", reason: "incomplete_draft" };
+        }
+        const attackerIdSet = new Set(params.attackerIds);
+        for (const op of loc.environ.operatives) {
+          if (
+            !attackerIdSet.has(op.id) ||
+            op.role !== attackerRole ||
+            op.disabledThisPhase ||
+            (op.lane !== "mission_stack" && op.lane !== "military_stack")
+          ) {
+            continue;
+          }
+          const c = findChar(catalog, op.id);
+          if (c !== undefined) attackerCombat += Math.max(0, c.combat - op.wounds);
+        }
+      } else {
+        for (const op of loc.environ.operatives) {
+          if (
+            op.role === attackerRole &&
+            !op.disabledThisPhase &&
+            (op.lane === "mission_stack" || op.lane === "military_stack")
+          ) {
+            const c = findChar(catalog, op.id);
+            if (c !== undefined) attackerCombat += Math.max(0, c.combat - op.wounds);
+          }
+        }
+      }
+
+      const totalDef = defenderCombat + itemCombatBonus;
+      const diff = attackerCombat - totalDef;
+      const baseCol = operativeDiffBaseColumn(diff);
+      let shift = 0;
+      if (params.objective === "capture") {
+        shift -= 2;
+        terms.push({ label: "Capture Objective", delta: -2 });
+      }
+      const finalCol = clampOpcColumn(baseCol + shift);
+
+      let attMin = Number.POSITIVE_INFINITY;
+      let attMax = 0;
+      let defMin = Number.POSITIVE_INFINITY;
+      let defMax = 0;
+      let captureFaces = 0;
+
+      for (let d = 1; d <= 6; d += 1) {
+        const c = lookupOperativeCrt(finalCol, d);
+        const aw = applyShieldAndMode(c.leftWounds, 0, params.mode).finalWounds;
+        const dw = applyShieldAndMode(c.rightWounds, shieldReduction, params.mode).finalWounds;
+        if (aw < attMin) attMin = aw;
+        if (aw > attMax) attMax = aw;
+        if (dw < defMin) defMin = dw;
+        if (dw > defMax) defMax = dw;
+        if (params.objective === "capture" && (c.leftCapture || c.rightCapture)) {
+          captureFaces += 1;
+        }
+      }
+
+      const orderedShieldMath =
+        shieldReduction > 0
+          ? applyShieldAndMode(3, shieldReduction, params.mode).explanation
+          : null;
+
+      return {
+        kind: "exact",
+        value: {
+          mode: params.mode,
+          objective: params.objective,
+          breakdown: {
+            title: "Operative Combat Round",
+            baseLabel: `Diff ${diff >= 0 ? `+${diff}` : diff} (${OPC_COLUMN_LABELS[baseCol] ?? "0"})`,
+            terms,
+            finalColumnOrTarget: OPC_COLUMN_LABELS[finalCol] ?? "0",
+            notes,
+          },
+          orderedShieldMath,
+          attackerWoundRange: [attMin === Number.POSITIVE_INFINITY ? 0 : attMin, attMax],
+          defenderWoundRange: [defMin === Number.POSITIVE_INFINITY ? 0 : defMin, defMax],
+          captureProbability: makeFraction(captureFaces, 6),
+        },
+      };
+    },
+
+    // 7. previewBreakOff
+    previewBreakOff(view, _catalog, params): Preview<BreakOffPreview> {
+      const loc = findEnviron(view, params.environId);
+      if (loc === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const col = 4; // neutral 0 differential baseline when no explicit combat posture is supplied
+      const activeThreshold = params.attempt === "all" ? (OPC_BREAK_ACTIVE[col] ?? 3) : null;
+      const inactiveThreshold =
+        params.attempt === "none" ? null : (OPC_BREAK_INACTIVE[col] ?? 4);
+      return {
+        kind: "exact",
+        value: {
+          activeThreshold,
+          inactiveThreshold,
+          activeProbability: activeThreshold !== null ? makeFraction(activeThreshold, 6) : null,
+          inactiveProbability: inactiveThreshold !== null ? makeFraction(inactiveThreshold, 6) : null,
+          failedActivePenaltyShift: 1,
+        },
+      };
+    },
+
+    // 8. previewMissionSummary
+    previewMissionSummary(view, catalog, params): Preview<MissionSummaryPreview> {
+      const loc = findEnviron(view, params.environId);
+      const envDef = findEnvironDef(catalog, params.environId);
+      if (loc === undefined || envDef === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const role = view.turnContext?.activeTurnRole ?? view.viewerRole;
+      const missionDef = findMission(catalog, params.missionCode, role);
+      if (missionDef === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+
+      const terms: Term[] = [];
+      const notes: string[] = [];
+      let itemBonus = 0;
+      for (const itemId of params.declaredItemIds ?? []) {
+        const def = findPossession(catalog, itemId);
+        if (def === undefined) continue;
+        const isPersonal = isViewerPersonalItem(view, itemId);
+        for (const mode of def.modes) {
+          if (mode.trigger !== "on_declare_mission" && mode.trigger !== "passive") continue;
+          for (const eff of mode.effects) {
+            if (eff.kind === "modify_bonus_draws") {
+              itemBonus += eff.delta;
+              terms.push({
+                label: def.name,
+                delta: eff.delta,
+                sourceId: itemId,
+                privateToViewer: isPersonal,
+              });
+              if (isPersonal) notes.push("Only you can see this");
+            } else if (
+              eff.kind === "modify_stat" &&
+              eff.stat === "mission_bonus_draws" &&
+              (eff.missionCodeFilter === undefined || eff.missionCodeFilter.includes(params.missionCode))
+            ) {
+              itemBonus += eff.delta;
+              terms.push({
+                label: def.name,
+                delta: eff.delta,
+                sourceId: itemId,
+                privateToViewer: isPersonal,
+              });
+              if (isPersonal) notes.push("Only you can see this");
+            }
+          }
+        }
+      }
+
+      const maxGroupStat = (stat: StatKey): number => {
+        let max = 0;
+        for (const id of params.memberIds) {
+          const c = findChar(catalog, id);
+          if (c !== undefined) {
+            const v = getBaseStat(c, stat);
+            if (v > max) max = v;
+          }
+        }
+        return max;
+      };
+
+      const bonusDraws = evaluateBonusDrawFormula(missionDef.bonusDrawFormula, {
+        role,
+        isCamp: false,
+        groupSize: params.memberIds.length,
+        loyalty: loc.planet.loyalty ?? 0,
+        coupRating: envDef.coupRating,
+        maxGroupStat,
+        extraBonusDraws: itemBonus,
+      });
+
+      const totalDraws = envDef.size + bonusDraws;
+      // Approximate per-card letter probability from 30-card Appendix C baseline (4/30 typical)
+      const pNum = 4;
+      const pDen = 30;
+      const atLeastOneNum = Math.round((1 - Math.pow(1 - pNum / pDen, totalDraws)) * 1000);
+      const probAtLeastOne = makeFraction(atLeastOneNum, 1000);
+
+      return {
+        kind: "exact",
+        value: {
+          missionCode: params.missionCode,
+          bonusDraws,
+          breakdown: {
+            title: `${missionDef.name} (${params.missionCode})`,
+            baseLabel: `${envDef.size} base draw(s) + ${bonusDraws} bonus draw(s)`,
+            terms,
+            finalColumnOrTarget: `${missionDef.minLetters}-${missionDef.maxLetters} ${params.missionCode}`,
+            probability: probAtLeastOne,
+            percentage: fractionToPercentage(probAtLeastOne),
+            notes,
+          },
+          singleLetterProbabilities: [
+            { letters: 1, probability: probAtLeastOne },
+          ],
+        },
+      };
+    },
+
+    // 9. previewContinueMission (v5 §5.2 exact 4 conditional copy branches)
+    previewContinueMission(view, catalog, params): Preview<ContinueMissionPreview> {
+      const loc = findEnviron(view, params.environId);
+      const envDef = findEnvironDef(catalog, params.environId);
+      if (loc === undefined || envDef === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const group = loc.environ.missionGroups.find((g) => g.id === params.groupId);
+      if (group === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+
+      const loyalty = loc.planet.loyalty ?? 0;
+      const stepsToUnrest = Math.max(0, loyalty - -2);
+      const bankedShift = group.accumulatedLetters;
+      const otherUnlockersRemaining = loc.environ.missionGroups.some(
+        (g) =>
+          g.id !== group.id &&
+          g.role === group.role &&
+          !g.aborted &&
+          (g.missionCode === "D" || g.missionCode === "C"),
+      );
+      const hasStartRebellion = loc.environ.missionGroups.some(
+        (g) => g.role === "insurgent" && !g.aborted && g.missionCode === "R",
+      );
+      const drawsRemainingForRebellion = hasStartRebellion ? Math.max(0, envDef.size - 1) : 0;
+
+      const remainingAfterBank = Math.max(0, stepsToUnrest - bankedShift);
+      let summaryNote: string;
+      if (remainingAfterBank === 0 && drawsRemainingForRebellion > 0) {
+        summaryNote =
+          "Bank now to unlock Start Rebellion. Continuing keeps it locked for now.";
+      } else if (remainingAfterBank === 0 && drawsRemainingForRebellion === 0) {
+        summaryNote =
+          "Bank now to reach Unrest (no draws left to complete Start Rebellion this turn).";
+      } else if (otherUnlockersRemaining) {
+        summaryNote = `Still ${remainingAfterBank} step(s) short. Coup/Diplomacy could finish the unlock.`;
+      } else {
+        summaryNote = `Banking now leaves loyalty ${remainingAfterBank} step(s) short. Start Rebellion will stay locked.`;
+      }
+
+      return {
+        kind: "exact",
+        value: {
+          missionCode: group.missionCode,
+          stepsToUnrest,
+          bankedShift,
+          otherUnlockersRemaining,
+          drawsRemainingForRebellion,
+          summaryNote,
+        },
+      };
+    },
+
+    // 10. previewLossAllocation
+    previewLossAllocation(view, _catalog, params): Preview<LossAllocationPreview> {
+      const loc = findEnviron(view, params.environId);
+      if (loc === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const friendlyUnits = loc.environ.military.filter(
+        (m): m is Extract<typeof m, { readonly kind: "revealed_unit" }> =>
+          m.kind === "revealed_unit" && m.role === view.viewerRole,
+      );
+      const weights = friendlyUnits.map((u) => u.environCombat);
+      const maxFeasibleRemoval = maxSubsetSumAtMost(weights, params.lossCeiling);
+      const selectedSet = new Set(params.selectedUnitIds);
+      let selectedStrength = 0;
+      for (const u of friendlyUnits) {
+        if (selectedSet.has(u.unitId)) {
+          selectedStrength += u.environCombat;
+        }
+      }
+
+      let valid = true;
+      let reason: string | null = null;
+      if (selectedStrength > params.lossCeiling) {
+        valid = false;
+        reason = `Selected strength (${selectedStrength}) exceeds loss ceiling (${params.lossCeiling}).`;
+      } else if (selectedStrength < maxFeasibleRemoval) {
+        valid = false;
+        reason = `Must remove maximum feasible strength (${maxFeasibleRemoval}) without exceeding ceiling (${params.lossCeiling}).`;
+      }
+
+      return {
+        kind: "exact",
+        value: {
+          lossCeiling: params.lossCeiling,
+          maxFeasibleRemoval,
+          selectedStrength,
+          valid,
+          reason,
+        },
+      };
+    },
+
+    // 11. explainPlanetControl (accurately reads popular_surge!)
+    explainPlanetControl(view, catalog, planetId): Preview<PlanetControlExplanation> {
+      const planet = findPlanet(view, planetId);
+      const planetDef = findPlanetDef(catalog, planetId);
+      if (planet === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+
+      const loyaltyLocked = isLoyaltyLocked(planet.controlState);
+      const nextTransitionRequirements: string[] = [];
+      if (planet.controlState === "hegemony_controlled") {
+        nextTransitionRequirements.push("Shift loyalty to Unrest (-2) and complete Start Rebellion (R).");
+      } else if (planet.controlState === "rebellion") {
+        nextTransitionRequirements.push(
+          "At Interphase: flip Defense Base Up (or ignore if variant enabled) with 0 Hegemony military to become Insurgent Controlled.",
+        );
+        nextTransitionRequirements.push("Or Hegemony completes Stop Rebellion (2 R).");
+      } else if (planet.controlState === "insurgent_controlled") {
+        nextTransitionRequirements.push("Hegemony must complete Stop Rebellion (2 R) to end Insurgent control.");
+      } else if (planet.controlState === "rebellion_stopped") {
+        nextTransitionRequirements.push(
+          "Instant transition to Hegemony Controlled as soon as ONLY Hegemony military occupies the planet (Note 3).",
+        );
+        nextTransitionRequirements.push("Or Insurgent completes Start Rebellion (R) at Unrest.");
+      }
+
+      const nextBaseRepairParity: "odd" | "even" | null =
+        planet.actualController === "insurgent" || planet.controlState === "rebellion"
+          ? "odd"
+          : planet.actualController === "hegemony"
+            ? "even"
+            : null;
+
+      const yieldByEnv = computeRebellionEnvironFp(planet, planetDef);
+      const estimatedRebellionYieldFp = Object.values(yieldByEnv).reduce((a, b) => a + b, 0);
+
+      return {
+        kind: "exact",
+        value: {
+          planetId,
+          controlState: planet.controlState,
+          actualController: planet.actualController,
+          loyalty: planet.loyalty,
+          loyaltyLocked,
+          nextTransitionRequirements,
+          nextBaseRepairParity,
+          estimatedRebellionYieldFp,
+        },
+      };
+    },
+
+    // 12. previewRebellion
+    previewRebellion(view, catalog, planetId): Preview<RebellionPreview> {
+      const planet = findPlanet(view, planetId);
+      const planetDef = findPlanetDef(catalog, planetId);
+      if (planet === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+
+      const environResourceFp = computeRebellionEnvironFp(planet, planetDef);
+      const immediateCombatEnvironIds: EnvironId[] = [];
+      for (const env of planet.environs) {
+        const yieldFp = environResourceFp[env.id] ?? 0;
+        const hasHegMil = env.military.some((m) => m.role === "hegemony");
+        if (yieldFp > 0 && hasHegMil) {
+          immediateCombatEnvironIds.push(env.id);
+        }
+      }
+
+      return {
+        kind: "exact",
+        value: {
+          planetId,
+          popularSurgeActive: planet.popularSurgeEnvironId !== null,
+          environResourceFp,
+          immediateCombatEnvironIds,
+        },
+      };
+    },
+
+    // 13. previewReorganization
+    previewReorganization(view, catalog, params): Preview<ReorganizationPreview> {
+      const loc = findEnviron(view, params.environId);
+      const envDef = findEnvironDef(catalog, params.environId);
+      if (loc === undefined || envDef === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      let militaryCount = 0;
+      for (const m of loc.environ.military) {
+        if (m.role === view.viewerRole) {
+          militaryCount += m.kind === "revealed_unit" ? 1 : m.count;
+        }
+      }
+      const stackingLimit = envDef.size;
+      const overflowCount = Math.max(0, militaryCount - stackingLimit);
+      const missionOps = params.missionStackOperativeIds
+        .map((id) => findOperative(view, id))
+        .filter((o): o is ObservedOperative => o !== undefined);
+      const contagionTriggered =
+        missionOps.some((o) => o.detected) && missionOps.some((o) => !o.detected);
+
+      return {
+        kind: "exact",
+        value: {
+          environId: params.environId,
+          militaryCount,
+          stackingLimit,
+          overflowCount,
+          contagionTriggered,
+        },
+      };
+    },
+
+    // 14. previewControlChange
+    previewControlChange(view, catalog, params): Preview<ControlChangePreview> {
+      const planet = findPlanet(view, params.planetId);
+      if (planet === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      let hegCount = 0;
+      let insCount = 0;
+      for (const env of planet.environs) {
+        for (const m of env.military) {
+          const n = m.kind === "revealed_unit" ? 1 : m.count;
+          if (m.role === "hegemony") hegCount += n;
+          else insCount += n;
+        }
+      }
+      const beforeController: ActualController = planet.actualController;
+      const nextControlState =
+        (params.actionSummary["controlState"] as PlanetControlState | undefined) ?? planet.controlState;
+      const nextPdbStatus =
+        (params.actionSummary["pdbStatus"] as PdbStatus | undefined) ?? planet.pdbStatus;
+      const nextHeg = hegCount + Number(params.actionSummary["hegemonyMilitaryDelta"] ?? 0);
+      const nextIns = insCount + Number(params.actionSummary["insurgentMilitaryDelta"] ?? 0);
+
+      const afterController = computeActualController(
+        nextControlState,
+        nextPdbStatus,
+        Math.max(0, nextHeg),
+        Math.max(0, nextIns),
+        catalog.ruleset,
+      );
+      const notes: string[] = [];
+      if (beforeController !== afterController) {
+        notes.push(`Planet control changes from ${beforeController} to ${afterController}.`);
+      }
+
+      return {
+        kind: "exact",
+        value: {
+          planetId: params.planetId,
+          beforeController,
+          afterController,
+          notes,
+        },
+      };
+    },
+
+    // 15. previewItemUse
+    previewItemUse(view, catalog, params): Preview<ItemUsePreview> {
+      const def = findPossession(catalog, params.possessionId);
+      if (def === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const mode = def.modes.find((m) => m.id === params.modeId);
+      if (mode === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const privateToViewer = isViewerPersonalItem(view, params.possessionId);
+      const breakdownProbability: Fraction | null =
+        mode.durability.kind === "breakdown"
+          ? makeFraction(mode.durability.failOn.length, 6)
+          : null;
+      const durabilityNote =
+        mode.durability.kind === "single_use"
+          ? "Single use (returns to deck)."
+          : mode.durability.kind === "breakdown"
+            ? `Breaks down on ${mode.durability.failOn.join(",")} (${mode.durability.rollCadence}).`
+            : "Permanent.";
+
+      return {
+        kind: "exact",
+        value: {
+          possessionId: params.possessionId,
+          modeId: params.modeId,
+          privateToViewer,
+          breakdownProbability,
+          summary: `${def.name} — ${mode.label}. ${durabilityNote}${privateToViewer ? " Only you can see this." : ""}`,
+        },
+      };
+    },
+
+    // 16. explainMissionEligibility
+    explainMissionEligibility(view, catalog, params): Preview<MissionEligibilityExplanation> {
+      const loc = findEnviron(view, params.environId);
+      const envDef = findEnvironDef(catalog, params.environId);
+      if (loc === undefined || envDef === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      const role = view.turnContext?.activeTurnRole ?? view.viewerRole;
+      const missionDef = findMission(catalog, params.missionCode, role);
+      const reasons: string[] = [];
+
+      if (missionDef === undefined) {
+        reasons.push(`Mission ${params.missionCode} is not available to ${role}.`);
+      } else {
+        if (!missionDef.availableTiers.includes(catalog.ruleset.tier)) {
+          reasons.push(`Mission ${params.missionCode} is not available in ${catalog.ruleset.tier} tier.`);
+        }
+        if (
+          loc.environ.missionGroups.some(
+            (g) => g.role === role && g.missionCode === params.missionCode && !g.aborted,
+          )
+        ) {
+          reasons.push(`Mission ${params.missionCode} is already assigned in this Environ.`);
+        }
+        if (params.memberIds.length === 0) {
+          reasons.push("Requires at least 1 mission-stack operative.");
+        }
+        for (const id of params.memberIds) {
+          const op = loc.environ.operatives.find((o) => o.id === id);
+          if (op === undefined || op.role !== role || op.lane !== "mission_stack") {
+            reasons.push(`Operative ${id} is not in this Environ's mission stack.`);
+          } else if (op.disabledThisPhase) {
+            reasons.push(`Operative ${id} is disabled this phase.`);
+          }
+        }
+        if (params.missionCode === "C" && envDef.coupRating === null) {
+          reasons.push("Environ has no Coup Rating.");
+        }
+        if (params.missionCode === "C" && loc.planet.coupMarker) {
+          reasons.push("Planet already has a permanent Coup marker.");
+        }
+        if (
+          params.missionCode === "R" &&
+          role === "insurgent" &&
+          (loc.planet.controlState === "rebellion" || loc.planet.controlState === "insurgent_controlled")
+        ) {
+          reasons.push("Planet is already in rebellion or insurgent controlled.");
+        }
+        if (
+          params.missionCode === "R" &&
+          role === "hegemony" &&
+          loc.planet.controlState !== "rebellion" &&
+          loc.planet.controlState !== "insurgent_controlled"
+        ) {
+          reasons.push("Stop Rebellion requires a planet in rebellion or insurgent controlled.");
+        }
+      }
+
+      return {
+        kind: "exact",
+        value: {
+          missionCode: params.missionCode,
+          eligible: reasons.length === 0,
+          reasons,
+        },
+      };
+    },
+
+    // 17. explainHealing (ERR-21 prisoner natural healing + active start-of-turn healing)
+    explainHealing(view, catalog, operativeId): Preview<HealingExplanation> {
+      const op = findOperative(view, operativeId);
+      if (op === undefined) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+      if (op.wounds <= 0) {
+        return {
+          kind: "exact",
+          value: {
+            operativeId,
+            eligibleForNaturalHealing: false,
+            eligibleForActiveHealing: false,
+            reason: "Operative has no wounds.",
+          },
+        };
+      }
+      const eligibleForNaturalHealing =
+        op.lane !== "eliminated" && op.lane !== "reserve" && !op.actedThisTurn;
+
+      let eligibleForActiveHealing = false;
+      if (
+        op.environId !== null &&
+        (op.lane === "military_stack" || op.lane === "mission_stack")
+      ) {
+        const loc = findEnviron(view, op.environId);
+        if (loc !== undefined) {
+          const sameStack = loc.environ.operatives.filter(
+            (o) => o.role === op.role && o.lane === op.lane,
+          );
+          for (const ally of sameStack) {
+            const c = findChar(catalog, ally.id);
+            if (
+              c?.traits?.some(
+                (t) =>
+                  t.trigger === "turn_start" &&
+                  t.effects.some((e) => e.kind === "heal_operatives"),
+              )
+            ) {
+              eligibleForActiveHealing = true;
+              break;
+            }
+            if (
+              ally.ownedPossessionIds?.some((pid) =>
+                findPossession(catalog, pid)?.modes.some(
+                  (m) =>
+                    m.trigger === "turn_start" &&
+                    m.effects.some((e) => e.kind === "heal_operatives"),
+                ),
+              )
+            ) {
+              eligibleForActiveHealing = true;
+              break;
+            }
+          }
+        }
+      }
+
+      const reason =
+        op.lane === "prisoner"
+          ? eligibleForNaturalHealing
+            ? "Wounded prisoner heals naturally at end of owning player's turn (ERR-21)."
+            : "Prisoner acted this turn and cannot heal naturally."
+          : eligibleForNaturalHealing
+            ? "Heals naturally at end of turn if idle."
+            : "Acted this turn: won't heal naturally.";
+
+      return {
+        kind: "exact",
+        value: {
+          operativeId,
+          eligibleForNaturalHealing,
+          eligibleForActiveHealing,
+          reason,
+        },
+      };
+    },
+
+    // 18. explainVictory
+    explainVictory(view, catalog): Preview<VictoryExplanation> {
+      const sched = catalog.victorySchedule;
+      let insurgentVp = 0;
+      const planets = view.planets ?? [];
+      let insControlled = 0;
+      let hegControlled = 0;
+
+      for (const p of planets) {
+        if (p.controlState === "insurgent_controlled") {
+          insurgentVp += sched.insurgentControlledPlanet;
+          insControlled += 1;
+        } else if (p.controlState === "rebellion") {
+          insurgentVp += sched.rebellionPlanet;
+        } else if (p.loyalty === -2) {
+          insurgentVp += sched.unrestNonRebellionPlanet;
+        } else if (p.loyalty === 2) {
+          insurgentVp += sched.patrioticPlanet;
+        }
+        if (p.actualController === "hegemony") hegControlled += 1;
+
+        for (const e of p.environs) {
+          for (const o of e.operatives) {
+            if (o.lane === "prisoner") {
+              insurgentVp +=
+                o.role === "hegemony"
+                  ? sched.capturedEnemyOperative
+                  : sched.capturedFriendlyOperative;
+            } else if (o.lane === "eliminated") {
+              insurgentVp +=
+                o.role === "hegemony"
+                  ? sched.killedEnemyOperative
+                  : sched.killedFriendlyOperative;
+            }
+          }
+        }
+      }
+
+      if (view.turnContext?.intelObjective.insurgent) {
+        insurgentVp += sched.insurgentIntelObjective;
+      }
+      if (view.turnContext?.intelObjective.hegemony) {
+        insurgentVp += sched.hegemonyIntelObjective;
+      }
+
+      return {
+        kind: "exact",
+        value: {
+          insurgentVp,
+          vpThreshold: sched.vpThreshold,
+          turn: view.turnContext?.turn ?? view.turn,
+          turnLimit: view.turnContext?.turnLimit ?? catalog.turnLimit,
+          insurgentInstantVictoryStatus: [
+            `Insurgent-controlled planets: ${insControlled}/${planets.length}`,
+          ],
+          hegemonyInstantVictoryStatus: [
+            `Hegemony-controlled planets: ${hegControlled}/${planets.length}`,
+          ],
+        },
+      };
+    },
+  };
+}
+
+export * from "./tables.js";
+export * from "./types.js";

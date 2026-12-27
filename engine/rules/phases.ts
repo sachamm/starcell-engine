@@ -1,0 +1,2100 @@
+import { compareOrdinal } from "../core/canonical.js";
+import type {
+  MilitaryCombatFrame,
+  MissionEnvironFrame,
+  MovementFrame,
+  ReactionFrame,
+  SearchFrame,
+  StabilizationFrame,
+} from "../core/frames.js";
+import type {
+  EntityId,
+  EnvironId,
+  MissionCode,
+  OperativeId,
+  PlanetId,
+  PossessionId,
+  Role,
+  TransportId,
+  UnitId,
+} from "../core/ids.js";
+import type {
+  EnvironState,
+  GameState,
+  MissionGroupState,
+  OperativeState,
+  PlanetState,
+  TransportState,
+  UnitState,
+} from "../core/state.js";
+import type { FrameStepInput, PhaseDriver, RuleContext } from "./contracts.js";
+import { expireModifiersForPhase } from "./effects/interpreter.js";
+import { runInterphase } from "./interphase.js";
+import { isInsurgentCampUsable, resolveCampSweep } from "./missions/camp-sweep.js";
+import { buildMissionProfile } from "./missions/profiles.js";
+import {
+  applyBeginMovementDecision,
+  applyPrisonerReassignment,
+  type BeginMovementPayload,
+  placeWithheldRebellionUnits,
+} from "./movement/begin-movement.js";
+import { computeEligibleReactionDestinations } from "./movement/reaction.js";
+import {
+  applyStartOfTurnActiveHealing,
+  isEligibleForActiveHealing,
+} from "./operatives/healing.js";
+import {
+  allocateFrameId,
+  appendDomainEvent,
+  applyMissionStackContagion,
+  findCharacterDef,
+  findEnvironDef,
+  findScenarioDef,
+  findTransportDef,
+  findUnitTemplate,
+  getControlledPlanetIds,
+  getOnMapUnitsInEnviron,
+  getOperativesInEnviron,
+  makePrompt,
+  opponentOf,
+  requireBoard,
+} from "./politics/state-helpers.js";
+import { resetPossessionPhaseCounters } from "./possessions/activation.js";
+import {
+  canOperativeHoldPossession,
+  findEligibleEliteOfficerTransportRecipients,
+  grantReplacementStandardTransport,
+  rearrangePossessionsAndTransports,
+} from "./possessions/disposal.js";
+import { evaluateInstantVictory } from "./victory.js";
+
+function findContestedMilitaryEnvirons(state: GameState): readonly EnvironId[] {
+  const board = requireBoard(state);
+  return Object.keys(board.environs)
+    .sort(compareOrdinal)
+    .filter((envId) => {
+      const ins = getOnMapUnitsInEnviron(board, envId, "insurgent");
+      const heg = getOnMapUnitsInEnviron(board, envId, "hegemony");
+      return ins.length > 0 && heg.length > 0;
+    });
+}
+
+function findOverflowEnvirons(state: GameState, context: RuleContext): readonly EnvironId[] {
+  const board = requireBoard(state);
+  return Object.keys(board.environs)
+    .sort(compareOrdinal)
+    .filter((envId) => {
+      const def = findEnvironDef(context.campaign, envId);
+      if (def === undefined) return false;
+      const ins = getOnMapUnitsInEnviron(board, envId, "insurgent").length;
+      const heg = getOnMapUnitsInEnviron(board, envId, "hegemony").length;
+      return ins > def.size || heg > def.size;
+    });
+}
+
+/**
+ * Natural Healing at End-of-Player-Turn (SS-HEAL-01 & ERR-21):
+ * Any wounded operative of `role` (including wounded prisoners of `role`) with
+ * `actedThisTurn === false` erases all wounds.
+ */
+export function applyNaturalHealing(state: GameState, role: Role): GameState {
+  const board = requireBoard(state);
+  const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
+  const healedIds: OperativeId[] = [];
+
+  for (const op of Object.values(board.operatives)) {
+    if (
+      op.role === role &&
+      op.wounds > 0 &&
+      !op.actedThisTurn &&
+      (op.lane === "mission_stack" ||
+        op.lane === "military_stack" ||
+        op.lane === "prisoner")
+    ) {
+      nextOps[op.id] = { ...op, wounds: 0 };
+      healedIds.push(op.id);
+    }
+  }
+
+  if (healedIds.length === 0) {
+    return state;
+  }
+
+  let nextState: GameState = {
+    ...state,
+    board: { ...board, operatives: nextOps },
+  };
+  nextState = appendDomainEvent(nextState, {
+    kind: "turn.natural_healing",
+    actorRole: role,
+    visibility: "public",
+    payload: { role, healedOperativeIds: healedIds.sort(compareOrdinal) },
+  });
+  return nextState;
+}
+
+/**
+ * End-of-Hegemony-Turn Elite Officer Transport Replacement (SS-POS-13 & ERR-20):
+ * If Hegemony transports in play < starting scenario count, an `eliteOfficer` on a
+ * Hegemony-controlled planet receives a standard Hegemony transport from the reusable pool.
+ */
+export function applyEliteOfficerTransportReplacement(
+  state: GameState,
+  context: RuleContext,
+): GameState {
+  const board = requireBoard(state);
+  const scenario = findScenarioDef(context.campaign, state.scenarioId);
+  const startingCount = scenario.startingForces.hegemony.transportIds.length;
+  const activeCount = Object.values(board.transports).filter(
+    (t) => t.role === "hegemony" && t.zone === "on_map",
+  ).length;
+  if (activeCount >= startingCount) {
+    return state;
+  }
+
+  const controlledPlanets = new Set(
+    getControlledPlanetIds(board, "hegemony", context.ruleset.config),
+  );
+  if (controlledPlanets.size === 0) {
+    return state;
+  }
+
+  const eligibleOfficer = Object.values(board.operatives)
+    .sort((a, b) => compareOrdinal(a.id, b.id))
+    .find((op) => {
+      if (op.role !== "hegemony" || op.environId === null || op.transportId !== null) {
+        return false;
+      }
+      if (op.lane !== "mission_stack" && op.lane !== "military_stack") {
+        return false;
+      }
+      const env = board.environs[op.environId];
+      if (env === undefined || !controlledPlanets.has(env.planetId)) {
+        return false;
+      }
+      const def = findCharacterDef(context.campaign, op.id);
+      return def?.eliteOfficer === true;
+    });
+
+  if (eligibleOfficer === undefined || eligibleOfficer.environId === null) {
+    return state;
+  }
+
+  const replacement = Object.values(board.transports)
+    .sort((a, b) => compareOrdinal(a.id, b.id))
+    .find((t) => {
+      if (t.role !== "hegemony" || t.zone !== "deck") return false;
+      const tDef = findTransportDef(context.campaign, t.id);
+      return tDef?.reusableReplacementPool === true;
+    });
+
+  if (replacement === undefined) {
+    return state;
+  }
+
+  const nextTransports: Record<TransportId, TransportState> = {
+    ...board.transports,
+    [replacement.id]: {
+      ...replacement,
+      zone: "on_map",
+      environId: eligibleOfficer.environId,
+      ownerOperativeId: eligibleOfficer.id,
+      damaged: false,
+    },
+  };
+  const nextOps: Record<OperativeId, OperativeState> = {
+    ...board.operatives,
+    [eligibleOfficer.id]: {
+      ...eligibleOfficer,
+      transportId: replacement.id,
+    },
+  };
+
+  let nextState: GameState = {
+    ...state,
+    board: {
+      ...board,
+      transports: nextTransports,
+      operatives: nextOps,
+    },
+  };
+  nextState = appendDomainEvent(nextState, {
+    kind: "turn.elite_officer_transport_replaced",
+    actorRole: "hegemony",
+    visibility: "public",
+    payload: {
+      operativeId: eligibleOfficer.id,
+      transportId: replacement.id,
+      environId: eligibleOfficer.environId,
+    },
+  });
+  return nextState;
+}
+
+function resetPhaseScopedState(
+  state: GameState,
+  context: RuleContext,
+  role: Role,
+): GameState {
+  // R2-P3 & R2-P2-1: Reset possession phase counters, clear disabledThisPhase, and expire phase modifiers
+  let nextState = resetPossessionPhaseCounters(state);
+  const board = requireBoard(nextState);
+  let opsChanged = false;
+  const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
+  for (const [id, op] of Object.entries(board.operatives)) {
+    if (op.disabledThisPhase) {
+      nextOps[id] = { ...op, disabledThisPhase: false };
+      opsChanged = true;
+    }
+  }
+  if (opsChanged) {
+    nextState = {
+      ...nextState,
+      board: { ...board, operatives: nextOps },
+    };
+  }
+  const exp = expireModifiersForPhase(nextState, ["phase", "until_next_same_segment"], {
+    ruleContext: context,
+    actorRole: role,
+  });
+  return exp.state;
+}
+
+function resetPopularSurgeOnAllPlanets(state: GameState): GameState {
+  // R2-P2-4: Reset popular_surge at Mission Phase end
+  const board = requireBoard(state);
+  let changed = false;
+  const nextPlanets: Record<PlanetId, PlanetState> = { ...board.planets };
+  for (const [pid, planet] of Object.entries(board.planets)) {
+    if (planet.popularSurgeEnvironId !== null) {
+      nextPlanets[pid] = { ...planet, popularSurgeEnvironId: null };
+      changed = true;
+    }
+  }
+  if (!changed) return state;
+  return {
+    ...state,
+    board: { ...board, planets: nextPlanets },
+  };
+}
+
+function resetRoleEndOfTurnFlags(state: GameState, role: Role): GameState {
+  let nextState = resetPossessionPhaseCounters(resetPopularSurgeOnAllPlanets(state));
+  const board = requireBoard(nextState);
+  const nextUnits: Record<UnitId, UnitState> = { ...board.units };
+  for (const [id, unit] of Object.entries(board.units)) {
+    if (unit.role === role && (unit.movedThisSegment || unit.reactedThisSegment)) {
+      nextUnits[id] = {
+        ...unit,
+        movedThisSegment: false,
+        reactedThisSegment: false,
+        originEnvironId: null,
+      };
+    }
+  }
+  const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
+  for (const [id, op] of Object.entries(board.operatives)) {
+    if (op.role === role) {
+      nextOps[id] = {
+        ...op,
+        actedThisTurn: false,
+        disabledThisPhase: false,
+        movedThisSegment: false,
+      };
+    }
+  }
+  const nextTransports: Record<TransportId, TransportState> = { ...board.transports };
+  for (const [id, tr] of Object.entries(board.transports)) {
+    if (tr.role === role && tr.movedThisSegment) {
+      nextTransports[id] = { ...tr, movedThisSegment: false };
+    }
+  }
+  const nextEnvirons: Record<EnvironId, EnvironState> = {};
+  for (const [id, env] of Object.entries(board.environs)) {
+    nextEnvirons[id] = {
+      ...env,
+      reactionEligible: false,
+      reactionUsed: false,
+      searchedThisTurn: false,
+      missionPhaseFlags: {
+        blockEnemySearch: false,
+        blockCreatures: false,
+        blockBonusDraws: false,
+        extraBonusDraws: 0,
+        usedFirstIgnoreEventTagsByGroup: {},
+      },
+    };
+  }
+  nextState = {
+    ...nextState,
+    board: {
+      ...board,
+      units: nextUnits,
+      operatives: nextOps,
+      transports: nextTransports,
+      environs: nextEnvirons,
+      missionGroups: {},
+      itemRespondOptOutsByRole: {
+        ...board.itemRespondOptOutsByRole,
+        [role]: [],
+      },
+    },
+  };
+  return nextState;
+}
+
+function findNextSearchableEnviron(
+  state: GameState,
+  searchingRole: Role,
+): { readonly environId: EnvironId; readonly searchTypes: readonly ("military" | "operative")[] } | null {
+  const board = requireBoard(state);
+  const hidingRole = opponentOf(searchingRole);
+  for (const envId of Object.keys(board.environs).sort(compareOrdinal)) {
+    const env = board.environs[envId]!;
+    // R2-P2-6: Check dedicated searchedThisTurn flag instead of missionPhaseFlags.blockEnemySearch!
+    if (env.searchedThisTurn === true) continue;
+    const detectedEnemies = getOperativesInEnviron(board, envId, hidingRole, "mission_stack").filter(
+      (op) => op.detected,
+    );
+    if (detectedEnemies.length === 0) continue;
+
+    const searchTypes: ("military" | "operative")[] = [];
+    if (getOnMapUnitsInEnviron(board, envId, searchingRole).length > 0) {
+      searchTypes.push("military");
+    }
+    const friendlyOps = getOperativesInEnviron(board, envId, searchingRole).filter(
+      (op) =>
+        (op.lane === "mission_stack" || op.lane === "military_stack") && !op.disabledThisPhase,
+    );
+    if (friendlyOps.length > 0) {
+      searchTypes.push("operative");
+    }
+    if (searchTypes.length > 0) {
+      return { environId: envId, searchTypes };
+    }
+  }
+  return null;
+}
+
+function findAllActiveMissionEnvirons(
+  state: GameState,
+  phasingRole: Role,
+): readonly { readonly environId: EnvironId; readonly groupIds: readonly EntityId[] }[] {
+  const board = requireBoard(state);
+  const groupsByEnv = new Map<EnvironId, EntityId[]>();
+  for (const g of Object.values(board.missionGroups).sort((a, b) => compareOrdinal(a.id, b.id))) {
+    if (g.role === phasingRole && !g.aborted && !g.completed) {
+      const list = groupsByEnv.get(g.environId) ?? [];
+      list.push(g.id);
+      groupsByEnv.set(g.environId, list);
+    }
+  }
+  return [...groupsByEnv.keys()]
+    .sort(compareOrdinal)
+    .map((environId) => ({ environId, groupIds: groupsByEnv.get(environId)! }));
+}
+
+function selectDefaultMissionCode(
+  state: GameState,
+  context: RuleContext,
+  environId: EnvironId,
+  role: Role,
+): MissionCode {
+  const board = requireBoard(state);
+  const env = board.environs[environId];
+  const planet = env !== undefined ? board.planets[env.planetId] : undefined;
+  const availableCodes = new Set(
+    context.campaign.missions.filter((m) => m.role === role).map((m) => m.code),
+  );
+  if (role === "insurgent") {
+    if (planet?.loyalty === -2 && planet.controlState !== "rebellion" && availableCodes.has("R")) {
+      return "R";
+    }
+    if (availableCodes.has("D")) return "D";
+    if (availableCodes.has("G")) return "G";
+  } else {
+    if (
+      planet !== undefined &&
+      (planet.controlState === "rebellion" || planet.controlState === "insurgent_controlled") &&
+      availableCodes.has("R")
+    ) {
+      return "R";
+    }
+    if (availableCodes.has("D")) return "D";
+    if (availableCodes.has("P")) return "P";
+  }
+  const first = [...availableCodes].sort(compareOrdinal)[0];
+  return (first ?? "D") as MissionCode;
+}
+
+/**
+ * Full Star System Phase Driver sequencing:
+ * Setup (Hegemony -> Insurgent) -> Insurgent Turn -> Hegemony Turn -> Interphase -> Turn N+1 / Terminal Victory.
+ */
+export function createStarSystemPhaseDriver(): PhaseDriver {
+  return {
+    advance(initialState, services, initialInput) {
+      let state = initialState;
+      let input: FrameStepInput | undefined = initialInput;
+
+      for (let iter = 0; iter < 32; iter += 1) {
+        const board = requireBoard(state);
+        const activeRole: Role = state.activeTurnRole ?? "insurgent";
+
+        if (board.activeTurnPhase === "game_over" && board.outcome !== null) {
+          return {
+            state,
+            step: { kind: "terminal", outcome: board.outcome },
+          };
+        }
+
+        // --- SETUP PHASE ---
+        if (board.activeTurnPhase === "setup") {
+          if (input?.kind === "action" && input.action.kind === "setup.assignPossessions") {
+            const rawMap =
+              (input.action.payload["assignments"] as Readonly<Record<PossessionId, OperativeId>> | undefined) ??
+              {};
+            let nextState = state;
+            const b = requireBoard(nextState);
+            const nextPoss = { ...b.possessions };
+            for (const [posId, targetOpId] of Object.entries(rawMap)) {
+              const pos = nextPoss[posId];
+              const op = b.operatives[targetOpId];
+              if (
+                pos !== undefined &&
+                (pos.zone === "deck" || pos.zone === "owned") &&
+                op !== undefined &&
+                op.role === "insurgent" &&
+                (op.lane === "mission_stack" || op.lane === "in_transit")
+              ) {
+                const candidateState: GameState = {
+                  ...nextState,
+                  board: {
+                    ...b,
+                    possessions: {
+                      ...nextPoss,
+                      [posId]: { ...pos, zone: "owned", ownerOperativeId: targetOpId },
+                    },
+                  },
+                };
+                if (canOperativeHoldPossession(candidateState, targetOpId, posId, services.context)) {
+                  nextPoss[posId] = { ...pos, zone: "owned", ownerOperativeId: targetOpId };
+                }
+              }
+            }
+            state = {
+              ...nextState,
+              phase: "turn_start_heal",
+              activeTurnRole: "insurgent",
+              board: {
+                ...b,
+                activeTurnPhase: "turn_start_heal",
+                possessions: nextPoss,
+              },
+            };
+            input = undefined;
+            continue;
+          }
+
+          if (input?.kind === "action" && input.action.kind === "setup.placeForces") {
+            const payload = input.action.payload;
+            const placements =
+              (payload["unitPlacements"] as
+                | readonly { readonly unitId: UnitId; readonly environId: EnvironId }[]
+                | undefined) ?? [];
+            const preferredEnvId =
+              (payload["operativeEnvironId"] as EnvironId | null | undefined) ??
+              (payload["environId"] as EnvironId | null | undefined) ??
+              null;
+
+            const controlledPlanets = new Set(
+              getControlledPlanetIds(board, activeRole, services.context.ruleset.config),
+            );
+            const isAllowedSetupEnv = (eid: EnvironId): boolean => {
+              const env = board.environs[eid];
+              if (env === undefined) return false;
+              return controlledPlanets.size > 0 && controlledPlanets.has(env.planetId);
+            };
+            const canPlaceUnitInEnv = (
+              unitsMap: Readonly<Record<UnitId, UnitState>>,
+              unit: UnitState,
+              eid: EnvironId,
+            ): boolean => {
+              if (!isAllowedSetupEnv(eid)) return false;
+              const envDef = findEnvironDef(services.context.campaign, eid);
+              if (envDef === undefined) return false;
+              // R2-P2-12: Enforce stacking & environ affinity on BOTH explicit and auto setup placements
+              const tpl = findUnitTemplate(services.context.campaign, unit.templateId);
+              if (
+                tpl !== undefined &&
+                tpl.environAffinity !== undefined &&
+                tpl.environAffinity !== envDef.environType
+              ) {
+                return false;
+              }
+              const currentCount = Object.values(unitsMap).filter(
+                (u) => u.role === activeRole && u.status === "on_map" && u.environId === eid,
+              ).length;
+              return currentCount < envDef.size;
+            };
+
+            const nextUnits: Record<UnitId, UnitState> = { ...board.units };
+            for (const p of placements) {
+              const u = nextUnits[p.unitId];
+              if (u !== undefined && u.role === activeRole && u.status === "pool" && canPlaceUnitInEnv(nextUnits, u, p.environId)) {
+                nextUnits[p.unitId] = { ...u, status: "on_map", environId: p.environId };
+              }
+            }
+
+            // Auto-place remaining pool units strictly within controlled territory respecting stacking & affinity
+            const controlledEnvIds = Object.keys(board.environs)
+              .sort(compareOrdinal)
+              .filter((eid) => isAllowedSetupEnv(eid));
+            const validPreferredEnvId =
+              preferredEnvId !== null && isAllowedSetupEnv(preferredEnvId) ? preferredEnvId : null;
+            const candidateEnvIds = [
+              ...(validPreferredEnvId !== null ? [validPreferredEnvId] : []),
+              ...controlledEnvIds,
+            ].filter((eid, idx, arr) => arr.indexOf(eid) === idx);
+
+            for (const unit of Object.values(nextUnits).sort((a, b) => compareOrdinal(a.id, b.id))) {
+              if (unit.role !== activeRole || unit.status !== "pool") continue;
+              const targetEnv = candidateEnvIds.find((eid) => canPlaceUnitInEnv(nextUnits, unit, eid));
+              if (targetEnv !== undefined) {
+                nextUnits[unit.id] = { ...unit, status: "on_map", environId: targetEnv };
+              }
+            }
+
+            const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
+            const nextTransports: Record<TransportId, TransportState> = { ...board.transports };
+            const resolvedOpEnv = validPreferredEnvId ?? controlledEnvIds[0] ?? null;
+            if (resolvedOpEnv !== null) {
+              for (const op of Object.values(nextOps)) {
+                if (op.role === activeRole && op.lane === "mission_stack") {
+                  nextOps[op.id] = { ...op, environId: resolvedOpEnv };
+                }
+              }
+              for (const t of Object.values(nextTransports)) {
+                if (t.role === activeRole && t.zone === "on_map") {
+                  nextTransports[t.id] = { ...t, environId: resolvedOpEnv };
+                }
+              }
+            }
+
+            if (activeRole === "hegemony") {
+              const nextState: GameState = {
+                ...state,
+                activeTurnRole: "insurgent",
+                board: {
+                  ...board,
+                  units: nextUnits,
+                  operatives: nextOps,
+                  transports: nextTransports,
+                },
+              };
+              const prompted = makePrompt(nextState, "insurgent", "setup.placeForces", {
+                role: "insurgent",
+              });
+              const allocated = makePhasePromptFrame(prompted.state);
+              return {
+                state: allocated.state,
+                step: {
+                  kind: "await",
+                  frame: allocated.frame,
+                  decision: { mode: "single", prompt: prompted.prompt },
+                },
+              };
+            }
+
+            // R2-P1-9: Wire setup.assignPossessions if scenario has unassigned starting possessions in deck
+            const updatedSetupState: GameState = {
+              ...state,
+              board: {
+                ...board,
+                units: nextUnits,
+                operatives: nextOps,
+                transports: nextTransports,
+              },
+            };
+            const scenarioDef = findScenarioDef(services.context.campaign, state.scenarioId);
+            const unassignedStartingPoss = scenarioDef.startingForces.insurgent.possessionIds
+              .filter((pid) => board.possessions[pid]?.zone === "deck")
+              .sort(compareOrdinal);
+            const activeInsurgentOps = Object.values(nextOps)
+              .filter(
+                (o) =>
+                  o.role === "insurgent" &&
+                  (o.lane === "mission_stack" || o.lane === "in_transit"),
+              )
+              .map((o) => o.id)
+              .sort(compareOrdinal);
+            if (unassignedStartingPoss.length > 0 && activeInsurgentOps.length > 0) {
+              const prompted = makePrompt(updatedSetupState, "insurgent", "setup.assignPossessions", {
+                role: "insurgent",
+                possessionIds: unassignedStartingPoss,
+                operativeIds: activeInsurgentOps,
+              });
+              const allocated = makePhasePromptFrame(prompted.state);
+              return {
+                state: allocated.state,
+                step: {
+                  kind: "await",
+                  frame: allocated.frame,
+                  decision: { mode: "single", prompt: prompted.prompt },
+                },
+              };
+            }
+
+            // Insurgent finished placing forces -> Turn 1 Insurgent turn_start_heal
+            state = {
+              ...updatedSetupState,
+              phase: "turn_start_heal",
+              activeTurnRole: "insurgent",
+              board: {
+                ...requireBoard(updatedSetupState),
+                activeTurnPhase: "turn_start_heal",
+              },
+            };
+            input = undefined;
+            continue;
+          }
+
+          const prompted = makePrompt(state, activeRole, "setup.placeForces", {
+            role: activeRole,
+          });
+          const allocated = makePhasePromptFrame(prompted.state);
+          return {
+            state: allocated.state,
+            step: {
+              kind: "await",
+              frame: allocated.frame,
+              decision: { mode: "single", prompt: prompted.prompt },
+            },
+          };
+        }
+
+        // --- TURN START HEAL (R2-P1-9: wire turn.heal + applyStartOfTurnActiveHealing) ---
+        if (board.activeTurnPhase === "turn_start_heal") {
+          let nextState = state;
+          if (input?.kind === "action" && input.action.kind === "turn.heal") {
+            const payload = input.action.payload;
+            if (payload["pass"] !== true) {
+              const medicId = payload["medicOperativeId"] as OperativeId | undefined;
+              const posId = payload["possessionId"] as PossessionId | undefined;
+              if (medicId !== undefined) {
+                nextState = applyStartOfTurnActiveHealing(
+                  nextState,
+                  activeRole,
+                  { kind: "medic", operativeId: medicId },
+                  services.context,
+                ).state;
+              } else if (posId !== undefined) {
+                const posDef = services.context.campaign.possessions.possessions.find((p) => p.id === posId);
+                const modeId =
+                  (payload["modeId"] as string | undefined) ??
+                  posDef?.modes.find((m) => m.trigger === "turn_start")?.id;
+                if (modeId !== undefined) {
+                  nextState = applyStartOfTurnActiveHealing(
+                    nextState,
+                    activeRole,
+                    { kind: "possession", possessionId: posId, modeId },
+                    services.context,
+                  ).state;
+                }
+              }
+            }
+          } else {
+            // Check if any wounded friendly operative is eligible for start-of-turn active healing
+            const eligibleTargets = Object.values(board.operatives)
+              .filter(
+                (o) =>
+                  o.role === activeRole &&
+                  o.wounds > 0 &&
+                  isEligibleForActiveHealing(state, o.id, services.context),
+              )
+              .map((o) => o.id)
+              .sort(compareOrdinal);
+            if (eligibleTargets.length > 0) {
+              const prompted = makePrompt(state, activeRole, "turn.heal", {
+                role: activeRole,
+                eligibleTargetOperativeIds: eligibleTargets,
+              });
+              const allocated = makePhasePromptFrame(prompted.state);
+              return {
+                state: allocated.state,
+                step: {
+                  kind: "await",
+                  frame: allocated.frame,
+                  decision: { mode: "single", prompt: prompted.prompt },
+                },
+              };
+            }
+          }
+
+          nextState = placeWithheldRebellionUnits(nextState, services.context, activeRole);
+          const b2 = requireBoard(nextState);
+          nextState = resetPhaseScopedState(
+            {
+              ...nextState,
+              phase: "movement",
+              board: { ...b2, activeTurnPhase: "movement" },
+            },
+            services.context,
+            activeRole,
+          );
+          const prompted = makePrompt(nextState, activeRole, "ops.begin_movement", {
+            role: activeRole,
+            turn: nextState.turn,
+          });
+          const allocated = makePhasePromptFrame(prompted.state);
+          return {
+            state: allocated.state,
+            step: {
+              kind: "await",
+              frame: allocated.frame,
+              decision: { mode: "single", prompt: prompted.prompt },
+            },
+          };
+        }
+
+        // --- MOVEMENT PHASE ---
+        if (board.activeTurnPhase === "movement") {
+          const listMovedIds = (st: GameState): readonly EntityId[] => {
+            const bCur = requireBoard(st);
+            const ids: EntityId[] = [];
+            for (const o of Object.values(bCur.operatives)) {
+              if (o.role === activeRole && o.movedThisSegment) ids.push(o.id);
+            }
+            for (const u of Object.values(bCur.units)) {
+              if (u.role === activeRole && u.movedThisSegment) ids.push(u.id);
+            }
+            return ids.sort(compareOrdinal);
+          };
+
+          if (input?.kind === "child_complete") {
+            const prompted = makePrompt(state, activeRole, "ops.move", {
+              role: activeRole,
+              movedEntityIds: listMovedIds(state),
+            });
+            const allocated = makePhasePromptFrame(prompted.state);
+            return {
+              state: allocated.state,
+              step: {
+                kind: "await",
+                frame: allocated.frame,
+                decision: { mode: "single", prompt: prompted.prompt },
+              },
+            };
+          }
+
+          if (input?.kind === "action") {
+            if (input.action.kind === "ops.begin_movement") {
+              const nextState = applyBeginMovementDecision(
+                state,
+                services.context,
+                activeRole,
+                input.action.payload as BeginMovementPayload,
+              );
+              // R2-P1-9: Wire ops.prisoners when activeRole guards enemy prisoners with >=2 guard options
+              const bAfter = requireBoard(nextState);
+              const guardedPrisoners = Object.values(bAfter.operatives)
+                .filter((o) => {
+                  if (o.lane !== "prisoner" || o.role === activeRole || o.environId === null) {
+                    return false;
+                  }
+                  const friendlyGuardCount =
+                    getOperativesInEnviron(bAfter, o.environId, activeRole).filter(
+                      (g) => g.lane === "mission_stack" || g.lane === "military_stack",
+                    ).length + getOnMapUnitsInEnviron(bAfter, o.environId, activeRole).length;
+                  return friendlyGuardCount >= 2;
+                })
+                .map((o) => o.id)
+                .sort(compareOrdinal);
+              if (guardedPrisoners.length > 0) {
+                const prompted = makePrompt(nextState, activeRole, "ops.prisoners", {
+                  role: activeRole,
+                  prisonerIds: guardedPrisoners,
+                });
+                const allocated = makePhasePromptFrame(prompted.state);
+                return {
+                  state: allocated.state,
+                  step: {
+                    kind: "await",
+                    frame: allocated.frame,
+                    decision: { mode: "single", prompt: prompted.prompt },
+                  },
+                };
+              }
+              const prompted = makePrompt(nextState, activeRole, "ops.move", {
+                role: activeRole,
+                movedEntityIds: listMovedIds(nextState),
+              });
+              const allocated = makePhasePromptFrame(prompted.state);
+              return {
+                state: allocated.state,
+                step: {
+                  kind: "await",
+                  frame: allocated.frame,
+                  decision: { mode: "single", prompt: prompted.prompt },
+                },
+              };
+            }
+
+            if (input.action.kind === "ops.prisoners") {
+              const assignments =
+                (input.action.payload["assignments"] as
+                  | readonly { readonly prisonerId: OperativeId; readonly guardId: string }[]
+                  | undefined) ?? [];
+              const nextState = applyPrisonerReassignment(state, activeRole, assignments);
+              const prompted = makePrompt(nextState, activeRole, "ops.move", {
+                role: activeRole,
+                movedEntityIds: listMovedIds(nextState),
+              });
+              const allocated = makePhasePromptFrame(prompted.state);
+              return {
+                state: allocated.state,
+                step: {
+                  kind: "await",
+                  frame: allocated.frame,
+                  decision: { mode: "single", prompt: prompted.prompt },
+                },
+              };
+            }
+
+            if (input.action.kind === "ops.move") {
+              const payload = input.action.payload;
+              const destEnvId =
+                (payload["destinationEnvironId"] as EnvironId | undefined) ??
+                (payload["environId"] as EnvironId | undefined);
+              const explicitDone =
+                payload["done"] === true ||
+                payload["pass"] === true ||
+                payload["select_move"] === "end_movement";
+
+              const buildInTransitFrame = (
+                targetEnvId: EnvironId,
+                declaredItemIds: readonly PossessionId[] = [],
+              ): { readonly state: GameState; readonly frame: MovementFrame } | null => {
+                const inTransitOps = Object.values(board.operatives)
+                  .filter((o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment)
+                  .sort((a, b) => compareOrdinal(a.id, b.id));
+                if (inTransitOps.length === 0) return null;
+
+                let trId: TransportId | null = null;
+                let paxIds: OperativeId[] = [];
+                let mvMode: "foot" | "transport" = "foot";
+
+                const pilot = inTransitOps.find((o) => {
+                  const c = findCharacterDef(services.context.campaign, o.id);
+                  return o.transportId !== null && c !== undefined && c.navigation >= 1;
+                });
+                if (pilot !== undefined && pilot.transportId !== null) {
+                  trId = pilot.transportId;
+                  const tDef = findTransportDef(services.context.campaign, trId);
+                  // RC2-P2-5: Total party size (pilot + passengers) <= transportDef.passengers
+                  const maxSeats = tDef?.passengers ?? 2;
+                  const others = inTransitOps.filter(
+                    (o) =>
+                      o.id !== pilot.id &&
+                      (o.transportId === null || o.transportId === trId),
+                  );
+                  paxIds = [pilot.id, ...others.slice(0, Math.max(0, maxSeats - 1)).map((o) => o.id)];
+                  mvMode = "transport";
+                } else {
+                  paxIds = [inTransitOps[0]!.id];
+                  mvMode = "foot";
+                }
+
+                const b2 = requireBoard(state);
+                const { frameId, allocators } = allocateFrameId(b2, "move");
+                return {
+                  state: { ...state, board: { ...b2, allocators } },
+                  frame: {
+                    kind: "movement",
+                    frameId,
+                    role: activeRole,
+                    originEnvironId: null,
+                    destinationEnvironId: targetEnvId,
+                    cohortIds: [],
+                    passengerIds: paxIds,
+                    escortUnitIds: [],
+                    transportId: trId,
+                    mode: mvMode,
+                    stage: "in_transit",
+                    consumedMovementEntityIds: [],
+                    declaredItemIds,
+                  },
+                };
+              };
+
+              if (!explicitDone) {
+                if (destEnvId === undefined || board.environs[destEnvId] === undefined) {
+                  const prompted = makePrompt(state, activeRole, "ops.move", {
+                    role: activeRole,
+                    movedEntityIds: listMovedIds(state),
+                  });
+                  const allocated = makePhasePromptFrame(prompted.state);
+                  return {
+                    state: allocated.state,
+                    step: {
+                      kind: "await",
+                      frame: allocated.frame,
+                      decision: { mode: "single", prompt: prompted.prompt },
+                    },
+                  };
+                }
+
+                let originEnvironId =
+                  (payload["originEnvironId"] as EnvironId | null | undefined) ?? null;
+                let cohortIds = (payload["cohortIds"] as readonly string[] | undefined) ?? [];
+                let passengerIds =
+                  (payload["passengerIds"] as readonly OperativeId[] | undefined) ?? [];
+                let escortUnitIds =
+                  (payload["escortUnitIds"] as readonly UnitId[] | undefined) ?? [];
+                let transportId =
+                  (payload["transportId"] as TransportId | null | undefined) ?? null;
+                let mode =
+                  (payload["mode"] as "foot" | "transport" | "military_escort" | undefined) ??
+                  "foot";
+                const declaredItemIds =
+                  (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
+
+                // If caller supplied only a destination environ, pick a legal unmoved mover automatically
+                if (
+                  cohortIds.length === 0 &&
+                  passengerIds.length === 0 &&
+                  escortUnitIds.length === 0
+                ) {
+                  if (state.turn === 1) {
+                    const inTransitBuilt = buildInTransitFrame(destEnvId, declaredItemIds);
+                    if (inTransitBuilt !== null) {
+                      return {
+                        state: inTransitBuilt.state,
+                        step: { kind: "continue", frame: inTransitBuilt.frame },
+                      };
+                    }
+                  }
+
+                  const destPlanetId = board.environs[destEnvId]!.planetId;
+                  const destDef = findEnvironDef(services.context.campaign, destEnvId);
+                  const destUnitCount = getOnMapUnitsInEnviron(board, destEnvId, activeRole).length;
+
+                  const movableUnit =
+                    destDef !== undefined && destUnitCount < destDef.size
+                      ? Object.values(board.units)
+                          .filter((u) => {
+                            if (
+                              u.role !== activeRole ||
+                              u.status !== "on_map" ||
+                              u.movedThisSegment ||
+                              u.environId === null ||
+                              u.environId === destEnvId ||
+                              board.environs[u.environId]?.planetId !== destPlanetId
+                            ) {
+                              return false;
+                            }
+                            // R2-P2-10: Enforce template mobile flag in movement!
+                            const tpl = findUnitTemplate(services.context.campaign, u.templateId);
+                            return tpl?.mobile === true;
+                          })
+                          .sort((a, b) => compareOrdinal(a.id, b.id))[0]
+                      : undefined;
+                  if (movableUnit !== undefined) {
+                    originEnvironId = movableUnit.environId;
+                    escortUnitIds = [movableUnit.id];
+                    cohortIds = [movableUnit.id];
+                    mode = "military_escort";
+                  } else {
+                    const movableOp = Object.values(board.operatives)
+                      .filter(
+                        (o) =>
+                          o.role === activeRole &&
+                          o.lane === "mission_stack" &&
+                          !o.disabledThisPhase &&
+                          !o.movedThisSegment &&
+                          o.environId !== null &&
+                          o.environId !== destEnvId &&
+                          board.environs[o.environId]?.planetId === destPlanetId,
+                      )
+                      .sort((a, b) => compareOrdinal(a.id, b.id))[0];
+                    if (movableOp !== undefined) {
+                      originEnvironId = movableOp.environId;
+                      passengerIds = [movableOp.id];
+                      mode = "foot";
+                    }
+                  }
+                }
+
+                if (
+                  cohortIds.length > 0 ||
+                  passengerIds.length > 0 ||
+                  escortUnitIds.length > 0
+                ) {
+                  const b2 = requireBoard(state);
+                  const { frameId, allocators } = allocateFrameId(b2, "move");
+                  const moveFrame: MovementFrame = {
+                    kind: "movement",
+                    frameId,
+                    role: activeRole,
+                    originEnvironId,
+                    destinationEnvironId: destEnvId,
+                    cohortIds,
+                    passengerIds,
+                    escortUnitIds,
+                    transportId,
+                    mode,
+                    stage: "in_transit",
+                    consumedMovementEntityIds: [],
+                    declaredItemIds,
+                  };
+                  return {
+                    state: { ...state, board: { ...b2, allocators } },
+                    step: { kind: "continue", frame: moveFrame },
+                  };
+                }
+
+                // No feasible mover for the chosen destination: re-prompt ops.move instead of ending movement
+                const prompted = makePrompt(state, activeRole, "ops.move", {
+                  role: activeRole,
+                  movedEntityIds: listMovedIds(state),
+                });
+                const allocated = makePhasePromptFrame(prompted.state);
+                return {
+                  state: allocated.state,
+                  step: {
+                    kind: "await",
+                    frame: allocated.frame,
+                    decision: { mode: "single", prompt: prompted.prompt },
+                  },
+                };
+              }
+
+              // On Turn 1 only, route any remaining from-space in_transit operatives through MovementFrame
+              if (state.turn === 1) {
+                const controlledPlanets = new Set(
+                  getControlledPlanetIds(board, activeRole, services.context.ruleset.config),
+                );
+                const enemyRole = opponentOf(activeRole);
+                const sortedEnvs = Object.keys(board.environs).sort(compareOrdinal);
+                const landingEnvId =
+                  sortedEnvs.find((eid) => controlledPlanets.has(board.environs[eid]!.planetId)) ??
+                  sortedEnvs.find((eid) => getOnMapUnitsInEnviron(board, eid, enemyRole).length === 0) ??
+                  sortedEnvs[0];
+                if (landingEnvId !== undefined) {
+                  const inTransitBuilt = buildInTransitFrame(landingEnvId);
+                  if (inTransitBuilt !== null) {
+                    return {
+                      state: inTransitBuilt.state,
+                      step: { kind: "continue", frame: inTransitBuilt.frame },
+                    };
+                  }
+                }
+              }
+
+              // Reconcile any remaining unowned Turn-1 in_transit transports to owner's environ or deck
+              let endMoveBoard = board;
+              if (state.turn === 1) {
+                let reconciled = false;
+                const nextTransports: Record<TransportId, TransportState> = { ...board.transports };
+                for (const tr of Object.values(nextTransports)) {
+                  if (tr.role === activeRole && tr.zone === "in_transit") {
+                    const owner = tr.ownerOperativeId !== null ? board.operatives[tr.ownerOperativeId] : undefined;
+                    if (owner !== undefined && owner.environId !== null) {
+                      nextTransports[tr.id] = { ...tr, zone: "on_map", environId: owner.environId };
+                    } else {
+                      nextTransports[tr.id] = {
+                        ...tr,
+                        zone: "deck",
+                        environId: null,
+                        ownerOperativeId: null,
+                      };
+                    }
+                    reconciled = true;
+                  }
+                }
+                if (reconciled) {
+                  endMoveBoard = { ...board, transports: nextTransports };
+                }
+              }
+
+              // R2-P1-9: Wire ops.reorganize when activeRole has an Environ with both operatives & military units
+              const reorgEnvs = Object.keys(endMoveBoard.environs)
+                .sort(compareOrdinal)
+                .filter((eid) => {
+                  const hasMil = getOnMapUnitsInEnviron(endMoveBoard, eid, activeRole).length > 0;
+                  const hasOps = getOperativesInEnviron(endMoveBoard, eid, activeRole).some(
+                    (o) => o.lane === "mission_stack" || o.lane === "military_stack",
+                  );
+                  return hasMil && hasOps;
+                });
+              if (reorgEnvs.length > 0) {
+                const stateBeforeReorg: GameState = { ...state, board: endMoveBoard };
+                const prompted = makePrompt(stateBeforeReorg, activeRole, "ops.reorganize", {
+                  role: activeRole,
+                  eligibleEnvironIds: reorgEnvs,
+                });
+                const allocated = makePhasePromptFrame(prompted.state);
+                return {
+                  state: allocated.state,
+                  step: {
+                    kind: "await",
+                    frame: allocated.frame,
+                    decision: { mode: "single", prompt: prompted.prompt },
+                  },
+                };
+              }
+
+              // Done moving -> stabilize stacking overflow & custody -> Reaction phase
+              const stabilizedBase: GameState = resetPhaseScopedState(
+                {
+                  ...state,
+                  phase: "reaction",
+                  board: { ...endMoveBoard, activeTurnPhase: "reaction" },
+                },
+                services.context,
+                activeRole,
+              );
+              const stabBuilt = buildLiveStabilizationFrame(stabilizedBase, services.context);
+              return {
+                state: stabBuilt.state,
+                step: { kind: "continue", frame: stabBuilt.frame },
+              };
+            }
+
+            if (input.action.kind === "ops.reorganize") {
+              const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
+              const envId = input.action.payload["environId"] as EnvironId | undefined;
+              const missionStackIds =
+                (input.action.payload["missionStackOperativeIds"] as readonly OperativeId[] | undefined) ??
+                [];
+              const militaryStackIds =
+                (input.action.payload["militaryStackOperativeIds"] as readonly OperativeId[] | undefined) ??
+                [];
+              for (const opId of missionStackIds) {
+                const op = nextOps[opId];
+                if (
+                  op !== undefined &&
+                  op.role === activeRole &&
+                  (envId === undefined || op.environId === envId) &&
+                  (op.lane === "military_stack" || op.lane === "mission_stack")
+                ) {
+                  nextOps[opId] = { ...op, lane: "mission_stack", detected: false };
+                }
+              }
+              for (const opId of militaryStackIds) {
+                const op = nextOps[opId];
+                if (
+                  op !== undefined &&
+                  op.role === activeRole &&
+                  (envId === undefined || op.environId === envId) &&
+                  (op.lane === "military_stack" || op.lane === "mission_stack")
+                ) {
+                  nextOps[opId] = { ...op, lane: "military_stack" };
+                }
+              }
+              let updatedBoard = { ...board, operatives: nextOps };
+              if (envId !== undefined) {
+                updatedBoard = applyMissionStackContagion(updatedBoard, envId, activeRole);
+              }
+              const nextState: GameState = resetPhaseScopedState(
+                {
+                  ...state,
+                  phase: "reaction",
+                  board: { ...updatedBoard, activeTurnPhase: "reaction" },
+                },
+                services.context,
+                activeRole,
+              );
+              const stabBuilt = buildLiveStabilizationFrame(nextState, services.context);
+              return {
+                state: stabBuilt.state,
+                step: {
+                  kind: "continue",
+                  frame: stabBuilt.frame,
+                },
+              };
+            }
+          }
+
+          // Default: prompt ops.move if entered without action
+          const prompted = makePrompt(state, activeRole, "ops.move", {
+            role: activeRole,
+            movedEntityIds: listMovedIds(state),
+          });
+          const allocated = makePhasePromptFrame(prompted.state);
+          return {
+            state: allocated.state,
+            step: {
+              kind: "await",
+              frame: allocated.frame,
+              decision: { mode: "single", prompt: prompted.prompt },
+            },
+          };
+        }
+
+        // --- REACTION PHASE ---
+        if (board.activeTurnPhase === "reaction") {
+          const eligibleDestinations = computeEligibleReactionDestinations(state, activeRole);
+          const nextState: GameState = resetPhaseScopedState(
+            {
+              ...state,
+              phase: "military_combat",
+              board: { ...board, activeTurnPhase: "military_combat" },
+            },
+            services.context,
+            activeRole,
+          );
+          const justFinishedReaction =
+            input?.kind === "child_complete" && input.result.kind === "reaction";
+          if (eligibleDestinations.length > 0 && !justFinishedReaction) {
+            const { frameId, allocators } = allocateFrameId(requireBoard(nextState), "reaction");
+            const reactionFrame: ReactionFrame = {
+              kind: "reaction",
+              frameId,
+              reactingRole: opponentOf(activeRole),
+              eligibleDestinationIds: eligibleDestinations,
+              consumedDestinationIds: [],
+              currentDestinationId: null,
+              usedMoverIds: [],
+              reactionAllowed: false,
+            };
+            return {
+              state: { ...nextState, board: { ...requireBoard(nextState), allocators } },
+              step: { kind: "continue", frame: reactionFrame },
+            };
+          }
+          state = nextState;
+          input = undefined;
+          continue;
+        }
+
+        // --- MILITARY COMBAT PHASE ---
+        if (board.activeTurnPhase === "military_combat") {
+          // R2-P1-8: Run stabilization after military_combat before entering search
+          if (input?.kind === "child_complete" && input.result.kind === "military_combat") {
+            const stabBuilt = buildLiveStabilizationFrame(state, services.context);
+            return {
+              state: stabBuilt.state,
+              step: { kind: "continue", frame: stabBuilt.frame },
+            };
+          }
+          if (input?.kind === "child_complete" && input.result.kind === "stabilization") {
+            const nextState = resetPhaseScopedState(
+              {
+                ...state,
+                phase: "search",
+                board: { ...board, activeTurnPhase: "search" },
+              },
+              services.context,
+              activeRole,
+            );
+            state = nextState;
+            input = undefined;
+            continue;
+          }
+
+          const contested = findContestedMilitaryEnvirons(state);
+          if (contested.length > 0) {
+            const { frameId, allocators } = allocateFrameId(board, "mil_combat");
+            const combatFrame: MilitaryCombatFrame = {
+              kind: "military_combat",
+              frameId,
+              phasingRole: activeRole,
+              remainingEnvironIds: contested,
+              currentEnvironId: null,
+              declarationStage: "select_environ",
+              attackerRole: null,
+              attackerLeaderId: null,
+              defenderLeaderId: null,
+              revealGrantIds: [],
+              frozenInputs: null,
+              rolledLosses: null,
+            };
+            return {
+              state: { ...state, board: { ...board, allocators } },
+              step: { kind: "continue", frame: combatFrame },
+            };
+          }
+
+          state = resetPhaseScopedState(
+            {
+              ...state,
+              phase: "search",
+              board: { ...board, activeTurnPhase: "search" },
+            },
+            services.context,
+            activeRole,
+          );
+          input = undefined;
+          continue;
+        }
+
+        // --- SEARCH PHASE (R2-P1-4: Non-phasing side searches! R2-P2-6: searchedThisTurn; R2-P1-8: stabilize after every search!) ---
+        if (board.activeTurnPhase === "search") {
+          const searchingRole = opponentOf(activeRole);
+          if (input?.kind === "child_complete" && input.result.kind === "search") {
+            let searchState = state;
+            const doneEnvId = input.result.payload["environId"] as EnvironId | undefined;
+            if (doneEnvId !== undefined && board.environs[doneEnvId] !== undefined) {
+              const doneEnv = board.environs[doneEnvId]!;
+              const updatedDoneEnv: EnvironState = {
+                ...doneEnv,
+                searchedThisTurn: true,
+              };
+              searchState = {
+                ...state,
+                board: {
+                  ...board,
+                  environs: {
+                    ...board.environs,
+                    [doneEnvId]: updatedDoneEnv,
+                  },
+                },
+              };
+            }
+            const stabBuilt = buildLiveStabilizationFrame(searchState, services.context);
+            return {
+              state: stabBuilt.state,
+              step: { kind: "continue", frame: stabBuilt.frame },
+            };
+          }
+
+          const searchable = findNextSearchableEnviron(state, searchingRole);
+          if (searchable !== null) {
+            const b2 = requireBoard(state);
+            const { frameId, allocators } = allocateFrameId(b2, "search");
+            const searchFrame: SearchFrame = {
+              kind: "search",
+              frameId,
+              searchingRole,
+              targetEnvironId: searchable.environId,
+              targetGroupId: null,
+              remainingSearchTypes: searchable.searchTypes,
+              chosenOrder: [],
+              detachedOperativeIds: [],
+              revealedMilitaryGrantIds: [],
+              consumedSearcherIds: [],
+              returnStage: "choose_order",
+            };
+            return {
+              state: { ...state, board: { ...b2, allocators } },
+              step: { kind: "continue", frame: searchFrame },
+            };
+          }
+
+          state = resetPhaseScopedState(
+            {
+              ...state,
+              phase: "mission",
+              board: { ...requireBoard(state), activeTurnPhase: "mission" },
+            },
+            services.context,
+            activeRole,
+          );
+          input = undefined;
+          continue;
+        }
+
+        // --- MISSION PHASE (R2-P1-7, R2-P1-8, R2-P1-9: rearrange -> camp.sweep -> assign -> chooseEnviron -> stabilize -> reset popular_surge) ---
+        if (board.activeTurnPhase === "mission") {
+          const finishMissionPhase = (curState: GameState): GameState => {
+            const clearedSurge = resetPopularSurgeOnAllPlanets(curState);
+            const clearedBoard = requireBoard(clearedSurge);
+            const { attemptedCampSweepEnvironIds: _clearedSweeps, ...restBoard } = clearedBoard;
+            return resetPhaseScopedState(
+              {
+                ...clearedSurge,
+                phase: "turn_end_heal",
+                board: { ...restBoard, activeTurnPhase: "turn_end_heal" },
+              },
+              services.context,
+              activeRole,
+            );
+          };
+
+          const promptCampSweepOrAssignOrFinish = (
+            curState: GameState,
+            afterRearrange: boolean,
+            afterCampSweep: boolean,
+          ): ReturnType<PhaseDriver["advance"]> | null => {
+            const curBoard = requireBoard(curState);
+
+            // 1. missions.rearrange (start of mission phase)
+            if (!afterRearrange) {
+              const hasRearrangeable = Object.keys(curBoard.environs).some((eid) => {
+                const ops = getOperativesInEnviron(curBoard, eid, activeRole).filter(
+                  (o) => o.lane === "mission_stack" || o.lane === "military_stack",
+                );
+                if (ops.length < 2) return false;
+                if (activeRole === "insurgent") {
+                  const hasPoss = ops.some((o) =>
+                    Object.values(curBoard.possessions).some(
+                      (p) => p.zone === "owned" && p.ownerOperativeId === o.id,
+                    ),
+                  );
+                  if (hasPoss) return true;
+                }
+                const hasReassignableTransport = ops.some((o) => {
+                  if (o.transportId === null) return false;
+                  const tDef = findTransportDef(services.context.campaign, o.transportId);
+                  return tDef?.exclusivePilotId === undefined;
+                });
+                return hasReassignableTransport;
+              });
+              if (hasRearrangeable) {
+                const prompted = makePrompt(curState, activeRole, "missions.rearrange", {
+                  role: activeRole,
+                });
+                const allocated = makePhasePromptFrame(prompted.state);
+                return {
+                  state: allocated.state,
+                  step: {
+                    kind: "await",
+                    frame: allocated.frame,
+                    decision: { mode: "single", prompt: prompted.prompt },
+                  },
+                };
+              }
+            }
+
+            // 2. camp.sweep (strictly AFTER missions.rearrange and BEFORE missions.assign on Insurgent turn)
+            if (!afterCampSweep && activeRole === "insurgent") {
+              const attemptedSet = new Set(curBoard.attemptedCampSweepEnvironIds ?? []);
+              const sweepableCampEnvIds = Object.keys(curBoard.environs)
+                .sort(compareOrdinal)
+                .filter((eid) => {
+                  if (attemptedSet.has(eid)) return false;
+                  const env = curBoard.environs[eid]!;
+                  return env.hasInsurgentCamp && getOnMapUnitsInEnviron(curBoard, eid, "hegemony").length > 0;
+                });
+              if (sweepableCampEnvIds.length > 0) {
+                const prompted = makePrompt(curState, "hegemony", "camp.sweep", {
+                  eligibleEnvironIds: sweepableCampEnvIds,
+                });
+                const allocated = makePhasePromptFrame(prompted.state);
+                return {
+                  state: allocated.state,
+                  step: {
+                    kind: "await",
+                    frame: allocated.frame,
+                    decision: { mode: "single", prompt: prompted.prompt },
+                  },
+                };
+              }
+            }
+
+            // 3. missions.assign (eligible mission_stack operatives OR usable insurgent_camp)
+            const eligibleMissionOps = Object.values(curBoard.operatives).filter(
+              (op) =>
+                op.role === activeRole &&
+                op.lane === "mission_stack" &&
+                op.environId !== null &&
+                !op.disabledThisPhase,
+            );
+            const usableCampEnvIds =
+              activeRole === "insurgent"
+                ? Object.keys(curBoard.environs)
+                    .sort(compareOrdinal)
+                    .filter((eid) => isInsurgentCampUsable(curState, eid))
+                : [];
+            if (eligibleMissionOps.length > 0 || usableCampEnvIds.length > 0) {
+              const prompted = makePrompt(curState, activeRole, "missions.assign", {
+                role: activeRole,
+                eligibleOperativeIds: eligibleMissionOps.map((o) => o.id).sort(compareOrdinal),
+                usableCampEnvironIds: usableCampEnvIds,
+              });
+              const allocated = makePhasePromptFrame(prompted.state);
+              return {
+                state: allocated.state,
+                step: {
+                  kind: "await",
+                  frame: allocated.frame,
+                  decision: { mode: "single", prompt: prompted.prompt },
+                },
+              };
+            }
+
+            return null;
+          };
+
+          const launchNextMissionEnviron = (
+            curState: GameState,
+            chosenEnvId?: EnvironId,
+          ): ReturnType<PhaseDriver["advance"]> | null => {
+            const activeEnvs = findAllActiveMissionEnvirons(curState, activeRole);
+            if (activeEnvs.length === 0) return null;
+            if (chosenEnvId === undefined && activeEnvs.length >= 2) {
+              const prompted = makePrompt(curState, activeRole, "missions.chooseEnviron", {
+                role: activeRole,
+                eligibleEnvironIds: activeEnvs.map((e) => e.environId),
+              });
+              const allocated = makePhasePromptFrame(prompted.state);
+              return {
+                state: allocated.state,
+                step: {
+                  kind: "await",
+                  frame: allocated.frame,
+                  decision: { mode: "single", prompt: prompted.prompt },
+                },
+              };
+            }
+            const target =
+              chosenEnvId !== undefined
+                ? (activeEnvs.find((e) => e.environId === chosenEnvId) ?? activeEnvs[0]!)
+                : activeEnvs[0]!;
+            const b2 = requireBoard(curState);
+            const { frameId, allocators } = allocateFrameId(b2, "mission_env");
+            const envDef = findEnvironDef(services.context.campaign, target.environId);
+            const missionEnvFrame: MissionEnvironFrame = {
+              kind: "mission_environ",
+              frameId,
+              phasingRole: activeRole,
+              environId: target.environId,
+              remainingGroupIds: target.groupIds,
+              drawLimit: envDef?.size ?? 1,
+              drawCount: 0,
+              stopReason: null,
+              bonusEligible: true,
+              seenEventIds: [],
+              resolvedConflictGroups: [],
+            };
+            return {
+              state: { ...curState, board: { ...b2, allocators } },
+              step: { kind: "continue", frame: missionEnvFrame },
+            };
+          };
+
+          // R2-P1-8: Run stabilization after EVERY mission_environ frame!
+          if (input?.kind === "child_complete" && input.result.kind === "mission_environ") {
+            const stabBuilt = buildLiveStabilizationFrame(state, services.context);
+            return {
+              state: stabBuilt.state,
+              step: { kind: "continue", frame: stabBuilt.frame },
+            };
+          }
+
+          if (input?.kind === "child_complete" && input.result.kind === "stabilization") {
+            const nextStep = launchNextMissionEnviron(state);
+            if (nextStep !== null) return nextStep;
+            state = finishMissionPhase(state);
+            input = undefined;
+            continue;
+          }
+
+          if (input?.kind === "action" && input.action.kind === "missions.rearrange") {
+            const posMap =
+              (input.action.payload["possessionAssignments"] as
+                | Readonly<Record<PossessionId, OperativeId>>
+                | undefined) ?? {};
+            const trMap =
+              (input.action.payload["transportAssignments"] as
+                | Readonly<Record<TransportId, OperativeId>>
+                | undefined) ?? {};
+            let nextState = state;
+            if (Object.keys(posMap).length > 0 || Object.keys(trMap).length > 0) {
+              const rearranged = rearrangePossessionsAndTransports(
+                state,
+                activeRole,
+                posMap,
+                trMap,
+                services.context,
+              );
+              if (rearranged.ok) {
+                nextState = rearranged.state;
+              }
+            }
+            const nextPrompt = promptCampSweepOrAssignOrFinish(nextState, true, false);
+            if (nextPrompt !== null) return nextPrompt;
+            state = finishMissionPhase(nextState);
+            input = undefined;
+            continue;
+          }
+
+          if (input?.kind === "action" && input.action.kind === "camp.sweep") {
+            let nextState = state;
+            const payload = input.action.payload;
+            const sweepEnvId = payload["environId"] as EnvironId | undefined;
+            const isExplicitOrEmptyPass = payload["pass"] === true || sweepEnvId === undefined;
+            if (!isExplicitOrEmptyPass) {
+              const revealedUnitIds = (payload["revealedUnitIds"] as readonly UnitId[] | undefined) ?? [];
+              if (revealedUnitIds.length > 0) {
+                nextState = resolveCampSweep(nextState, sweepEnvId, revealedUnitIds, services.context).state;
+              }
+              const b2 = requireBoard(nextState);
+              const prevAttempted = b2.attemptedCampSweepEnvironIds ?? [];
+              if (!prevAttempted.includes(sweepEnvId)) {
+                nextState = {
+                  ...nextState,
+                  board: {
+                    ...b2,
+                    attemptedCampSweepEnvironIds: [...prevAttempted, sweepEnvId],
+                  },
+                };
+              }
+            }
+            // FS2-P2-B: Allow sweeping additional camps across remaining unattempted Environs until Hegemony passes or none remain
+            const nextPrompt = promptCampSweepOrAssignOrFinish(
+              nextState,
+              true,
+              isExplicitOrEmptyPass,
+            );
+            if (nextPrompt !== null) return nextPrompt;
+            state = finishMissionPhase(nextState);
+            input = undefined;
+            continue;
+          }
+
+          if (input?.kind === "action" && input.action.kind === "missions.chooseEnviron") {
+            const chosenEnvId = input.action.payload["environId"] as EnvironId | undefined;
+            const nextStep = launchNextMissionEnviron(state, chosenEnvId);
+            if (nextStep !== null) return nextStep;
+            state = finishMissionPhase(state);
+            input = undefined;
+            continue;
+          }
+
+          if (input?.kind === "action" && input.action.kind === "missions.assign") {
+            const payload = input.action.payload;
+            const rawAssignments = payload["assignments"] as
+              | readonly {
+                  readonly environId: EnvironId;
+                  readonly missionCode: MissionCode;
+                  readonly memberIds?: readonly OperativeId[];
+                  readonly isCamp?: boolean;
+                  readonly targetOperativeId?: OperativeId | null;
+                  readonly declaredPossessionIds?: readonly PossessionId[];
+                }[]
+              | undefined;
+
+            let workingState = state;
+            const nextGroups: Record<EntityId, MissionGroupState> = { ...board.missionGroups };
+            let nextEntitySeq = board.allocators.nextEntitySeq;
+
+            const validMissionCodes = new Set(
+              services.context.campaign.missions
+                .filter((m) => m.role === activeRole)
+                .map((m) => m.code),
+            );
+            const assignedOpIds = new Set<OperativeId>();
+            const usedCodePerEnv = new Set<string>();
+            const usedCampPerEnv = new Set<EnvironId>();
+
+            if (Array.isArray(rawAssignments)) {
+              for (const asgn of rawAssignments) {
+                if (!validMissionCodes.has(asgn.missionCode)) continue;
+                const envCodeKey = `${asgn.environId}:${asgn.missionCode}`;
+                // R2-P1-7: Enforce one-code-per-environ limit!
+                if (usedCodePerEnv.has(envCodeKey)) continue;
+
+                const isCamp = asgn.isCamp === true;
+                let validMembers: readonly OperativeId[] = [];
+                if (isCamp) {
+                  if (activeRole !== "insurgent" || usedCampPerEnv.has(asgn.environId)) continue;
+                } else {
+                  validMembers = (asgn.memberIds ?? []).filter((id: OperativeId) => {
+                    if (assignedOpIds.has(id)) return false;
+                    const op = board.operatives[id];
+                    return (
+                      op !== undefined &&
+                      op.role === activeRole &&
+                      op.lane === "mission_stack" &&
+                      op.environId === asgn.environId &&
+                      !op.disabledThisPhase
+                    );
+                  });
+                  if (validMembers.length === 0) continue;
+                }
+
+                // Filter declaredPossessionIds / declaredItemIds to unique owned possessions of group members
+                const memberSet = new Set(validMembers);
+                const rawAsgnItems =
+                  (asgn as { readonly declaredItemIds?: readonly PossessionId[] }).declaredItemIds ??
+                  asgn.declaredPossessionIds ??
+                  [];
+                const validDeclaredPoss = isCamp
+                  ? []
+                  : [...new Set<PossessionId>(rawAsgnItems)].filter((pid: PossessionId) => {
+                      const pos = board.possessions[pid];
+                      return (
+                        pos !== undefined &&
+                        pos.zone === "owned" &&
+                        pos.ownerOperativeId !== null &&
+                        memberSet.has(pos.ownerOperativeId)
+                      );
+                    });
+
+                // Validate targetOperativeId for Assassination (A)
+                let targetOpId: OperativeId | null = asgn.targetOperativeId ?? null;
+                if (asgn.missionCode === "A") {
+                  const enemyRole = opponentOf(activeRole);
+                  const detectedEnemies = getOperativesInEnviron(board, asgn.environId, enemyRole).filter(
+                    (o) =>
+                      (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected)),
+                  );
+                  if (targetOpId !== null) {
+                    if (!detectedEnemies.some((e) => e.id === targetOpId)) {
+                      continue;
+                    }
+                  } else if (detectedEnemies.length > 0) {
+                    targetOpId = detectedEnemies[0]!.id;
+                  } else {
+                    continue;
+                  }
+                }
+
+                // R2-P1-7: Enforce buildMissionProfile prerequisites!
+                workingState = {
+                  ...workingState,
+                  board: {
+                    ...requireBoard(workingState),
+                    missionGroups: nextGroups,
+                  },
+                };
+                const profile = buildMissionProfile(
+                  workingState,
+                  {
+                    environId: asgn.environId,
+                    missionCode: asgn.missionCode,
+                    role: activeRole,
+                    memberIds: validMembers,
+                    isCamp,
+                    declaredItemIds: validDeclaredPoss,
+                  },
+                  services.context,
+                );
+                if (!profile.eligible) continue;
+
+                for (const id of validMembers) assignedOpIds.add(id);
+                usedCodePerEnv.add(envCodeKey);
+                if (isCamp) usedCampPerEnv.add(asgn.environId);
+
+                const gid = `grp_${activeRole}_${nextEntitySeq}`;
+                nextEntitySeq += 1;
+                nextGroups[gid] = {
+                  id: gid,
+                  role: activeRole,
+                  environId: asgn.environId,
+                  missionCode: asgn.missionCode,
+                  memberIds: validMembers,
+                  targetOperativeId: targetOpId,
+                  isCamp,
+                  declaredPossessionIds: validDeclaredPoss,
+                  accumulatedLetters: 0,
+                  banked: false,
+                  aborted: false,
+                  completed: false,
+                  searchedThisPhase: false,
+                };
+              }
+            } else {
+              const targetEnvId = payload["environId"] as EnvironId | undefined;
+              if (targetEnvId !== undefined && board.environs[targetEnvId] !== undefined) {
+                const envOps = getOperativesInEnviron(board, targetEnvId, activeRole, "mission_stack").filter(
+                  (o) => !o.disabledThisPhase,
+                );
+                const isCamp = payload["isCamp"] === true;
+                const requestedCode = payload["missionCode"] as MissionCode | undefined;
+                const code =
+                  requestedCode !== undefined && validMissionCodes.has(requestedCode)
+                    ? requestedCode
+                    : selectDefaultMissionCode(state, services.context, targetEnvId, activeRole);
+                const requestedMembers = payload["memberIds"] as readonly OperativeId[] | undefined;
+                const memberIds: readonly OperativeId[] = isCamp
+                  ? []
+                  : Array.isArray(requestedMembers) && requestedMembers.length > 0
+                    ? [...new Set<OperativeId>(requestedMembers)].filter((id) => envOps.some((o) => o.id === id))
+                    : envOps.map((o) => o.id);
+                const memberSet = new Set(memberIds);
+                // RC2-P2-7 & RC3-P1-1: Harmonize declaredItemIds / declaredPossessionIds & filter to group members
+                const rawFallbackItems =
+                  (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ??
+                  (payload["declaredPossessionIds"] as readonly PossessionId[] | undefined) ??
+                  [];
+                const declaredPoss = isCamp
+                  ? []
+                  : [...new Set<PossessionId>(rawFallbackItems)].filter((pid) => {
+                      const pos = board.possessions[pid];
+                      return (
+                        pos !== undefined &&
+                        pos.zone === "owned" &&
+                        pos.ownerOperativeId !== null &&
+                        memberSet.has(pos.ownerOperativeId)
+                      );
+                    });
+                // RC2-P2-7: Validate Assassination targetOperativeId in fallback path (reject remote targets!)
+                let targetOpId = (payload["targetOperativeId"] as OperativeId | null | undefined) ?? null;
+                let targetValid = true;
+                if (code === "A") {
+                  const enemyRole = opponentOf(activeRole);
+                  const detectedEnemies = getOperativesInEnviron(board, targetEnvId, enemyRole).filter(
+                    (o) => o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected),
+                  );
+                  if (targetOpId !== null) {
+                    if (!detectedEnemies.some((e) => e.id === targetOpId)) {
+                      targetValid = false;
+                    }
+                  } else if (detectedEnemies.length > 0) {
+                    targetOpId = detectedEnemies[0]!.id;
+                  } else {
+                    targetValid = false;
+                  }
+                }
+
+                if (targetValid && (isCamp || memberIds.length > 0)) {
+                  const profile = buildMissionProfile(
+                    state,
+                    {
+                      environId: targetEnvId,
+                      missionCode: code,
+                      role: activeRole,
+                      memberIds,
+                      isCamp,
+                      declaredItemIds: declaredPoss,
+                    },
+                    services.context,
+                  );
+                  if (profile.eligible) {
+                    const gid = `grp_${activeRole}_${nextEntitySeq}`;
+                    nextEntitySeq += 1;
+                    nextGroups[gid] = {
+                      id: gid,
+                      role: activeRole,
+                      environId: targetEnvId,
+                      missionCode: code,
+                      memberIds,
+                      targetOperativeId: targetOpId,
+                      isCamp,
+                      declaredPossessionIds: declaredPoss,
+                      accumulatedLetters: 0,
+                      banked: false,
+                      aborted: false,
+                      completed: false,
+                      searchedThisPhase: false,
+                    };
+                  }
+                }
+              }
+            }
+
+            const updatedState: GameState = {
+              ...state,
+              board: {
+                ...board,
+                missionGroups: nextGroups,
+                allocators: { ...board.allocators, nextEntitySeq },
+              },
+            };
+            const nextStep = launchNextMissionEnviron(updatedState);
+            if (nextStep !== null) return nextStep;
+
+            state = finishMissionPhase(updatedState);
+            input = undefined;
+            continue;
+          }
+
+          // Entering mission phase: rearrange -> camp.sweep -> missions.assign
+          const entryPrompt = promptCampSweepOrAssignOrFinish(state, false, false);
+          if (entryPrompt !== null) return entryPrompt;
+
+          state = finishMissionPhase(state);
+          input = undefined;
+          continue;
+        }
+
+        // --- TURN END HEAL (R2-P1-9: wire turn.replaceTransport for Hegemony elite officers) ---
+        if (board.activeTurnPhase === "turn_end_heal") {
+          let nextState = state;
+          if (input?.kind === "action" && input.action.kind === "turn.replaceTransport") {
+            const chosenOpId = (input.action.payload["operativeId"] as OperativeId | null | undefined) ?? null;
+            if (chosenOpId !== null) {
+              nextState = grantReplacementStandardTransport(nextState, chosenOpId, services.context).state;
+            }
+          } else {
+            nextState = applyNaturalHealing(state, activeRole);
+            if (activeRole === "hegemony") {
+              const eligibleOfficers = findEligibleEliteOfficerTransportRecipients(nextState, services.context);
+              const hasReusableDeckShip = Object.values(requireBoard(nextState).transports).some((t) => {
+                if (t.role !== "hegemony" || t.zone !== "deck") return false;
+                return findTransportDef(services.context.campaign, t.id)?.reusableReplacementPool === true;
+              });
+              if (eligibleOfficers.length > 0 && hasReusableDeckShip) {
+                const prompted = makePrompt(nextState, "hegemony", "turn.replaceTransport", {
+                  eligibleOperativeIds: eligibleOfficers.map((o) => o.id),
+                });
+                const allocated = makePhasePromptFrame(prompted.state);
+                return {
+                  state: allocated.state,
+                  step: {
+                    kind: "await",
+                    frame: allocated.frame,
+                    decision: { mode: "single", prompt: prompted.prompt },
+                  },
+                };
+              }
+            }
+          }
+
+          const instantOutcome = evaluateInstantVictory(nextState, services.context, "active_turn");
+          if (instantOutcome !== null) {
+            const b2 = requireBoard(nextState);
+            nextState = {
+              ...nextState,
+              phase: "game_over",
+              frameStack: [],
+              activeDecisionWindow: null,
+              board: { ...b2, activeTurnPhase: "game_over", outcome: instantOutcome },
+            };
+            return { state: nextState, step: { kind: "terminal", outcome: instantOutcome } };
+          }
+
+          nextState = resetRoleEndOfTurnFlags(nextState, activeRole);
+          // RC2-P2-4: Expire phase-scoped modifiers at turn end too
+          nextState = expireModifiersForPhase(nextState, ["phase", "until_next_same_segment"], {
+            ruleContext: services.context,
+            actorRole: activeRole,
+          }).state;
+          const b2 = requireBoard(nextState);
+          if (activeRole === "insurgent") {
+            state = {
+              ...nextState,
+              phase: "turn_start_heal",
+              activeTurnRole: "hegemony",
+              board: { ...b2, activeTurnPhase: "turn_start_heal" },
+            };
+          } else {
+            state = {
+              ...nextState,
+              phase: "interphase",
+              board: { ...b2, activeTurnPhase: "interphase" },
+            };
+          }
+          input = undefined;
+          continue;
+        }
+
+        // --- INTERPHASE ---
+        if (board.activeTurnPhase === "interphase") {
+          const res = runInterphase(state, services.context);
+          if (res.outcome !== null) {
+            return {
+              state: res.state,
+              step: { kind: "terminal", outcome: res.outcome },
+            };
+          }
+          state = res.state;
+          input = undefined;
+          continue;
+        }
+
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      }
+
+      return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+    },
+  };
+}
+
+function makePhasePromptFrame(state: GameState): {
+  readonly state: GameState;
+  readonly frame: StabilizationFrame;
+} {
+  const board = requireBoard(state);
+  const { frameId, allocators } = allocateFrameId(board, "phase_prompt");
+  return {
+    state: { ...state, board: { ...board, allocators } },
+    frame: {
+      kind: "stabilization",
+      frameId,
+      pendingCustodyIds: [],
+      pendingTransportReassignments: [],
+      pendingStackOverflowEnvironIds: [],
+      controlFixpointPending: false,
+      instantVictoryCheckPending: false,
+    },
+  };
+}
+
+/**
+ * R2-P1-8: Derives pendingCustodyIds, pendingTransportReassignments, and pendingStackOverflowEnvironIds
+ * from live board state so stabilization reconciles custody, transports, stacking, Note 3, and victory.
+ */
+function buildLiveStabilizationFrame(
+  state: GameState,
+  context: RuleContext,
+): { readonly state: GameState; readonly frame: StabilizationFrame } {
+  const board = requireBoard(state);
+  const { frameId, allocators } = allocateFrameId(board, "stab");
+
+  const pendingCustodyIds: OperativeId[] = [];
+  for (const op of Object.values(board.operatives).sort((a, b) => compareOrdinal(a.id, b.id))) {
+    if (op.lane !== "prisoner" || op.environId === null) continue;
+    const captorRole = opponentOf(op.role);
+    const guardId = op.guardedById;
+    let guardValid = false;
+    if (guardId !== null) {
+      const gOp = board.operatives[guardId];
+      const gUnit = board.units[guardId];
+      guardValid =
+        (gOp !== undefined &&
+          gOp.role === captorRole &&
+          gOp.environId === op.environId &&
+          (gOp.lane === "mission_stack" || gOp.lane === "military_stack")) ||
+        (gUnit !== undefined &&
+          gUnit.role === captorRole &&
+          gUnit.status === "on_map" &&
+          gUnit.environId === op.environId);
+    }
+    if (!guardValid) {
+      pendingCustodyIds.push(op.id);
+    }
+  }
+
+  const pendingTransportReassignments: TransportId[] = [];
+  for (const tr of Object.values(board.transports).sort((a, b) => compareOrdinal(a.id, b.id))) {
+    if (tr.zone !== "on_map" || tr.environId === null) continue;
+    const tDef = findTransportDef(context.campaign, tr.id);
+    if (tDef?.exclusivePilotId !== undefined) {
+      const pilot = board.operatives[tDef.exclusivePilotId];
+      const stackedWithPilot =
+        pilot !== undefined &&
+        pilot.environId === tr.environId &&
+        (pilot.lane === "mission_stack" || pilot.lane === "military_stack");
+      if (!stackedWithPilot) {
+        pendingTransportReassignments.push(tr.id);
+        continue;
+      }
+    }
+    const owner = tr.ownerOperativeId !== null ? board.operatives[tr.ownerOperativeId] : undefined;
+    const ownerValid =
+      owner !== undefined &&
+      owner.environId === tr.environId &&
+      (owner.lane === "mission_stack" || owner.lane === "military_stack");
+    if (!ownerValid) {
+      const hasFriendlyOps = getOperativesInEnviron(board, tr.environId, tr.role).some(
+        (o) =>
+          (o.lane === "mission_stack" || o.lane === "military_stack") &&
+          o.transportId === null,
+      );
+      const hasFriendlyUnits = getOnMapUnitsInEnviron(board, tr.environId, tr.role).length > 0;
+      if (hasFriendlyOps || !hasFriendlyUnits) {
+        pendingTransportReassignments.push(tr.id);
+      }
+    }
+  }
+
+  const overflowEnvs = findOverflowEnvirons(state, context);
+  return {
+    state: { ...state, board: { ...board, allocators } },
+    frame: {
+      kind: "stabilization",
+      frameId,
+      pendingCustodyIds,
+      pendingTransportReassignments,
+      pendingStackOverflowEnvironIds: overflowEnvs,
+      controlFixpointPending: true,
+      instantVictoryCheckPending: true,
+    },
+  };
+}
+
+export const starSystemPhaseDriver: PhaseDriver = createStarSystemPhaseDriver();

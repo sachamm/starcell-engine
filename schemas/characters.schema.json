@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/characters.schema.json",
+  "title": "Starcell Characters Catalog",
+  "description": "Operative definitions, ratings, elite officer flags, signature transports, and declarative traits.",
+  "type": "object",
+  "required": ["characters"],
+  "additionalProperties": false,
+  "properties": {
+    "characters": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/Character" }
+    }
+  },
+  "$defs": {
+    "OperativeTrait": {
+      "type": "object",
+      "required": ["id", "label", "boostable", "trigger", "effects"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "label": { "type": "string", "minLength": 1 },
+        "boostable": { "type": "boolean" },
+        "trigger": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/TriggerTiming" },
+        "when": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Condition" },
+        "effects": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+        }
+      }
+    },
+    "Character": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "role",
+        "combat",
+        "endurance",
+        "intelligence",
+        "leadership",
+        "diplomacy",
+        "navigation"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+        "combat": { "type": "integer", "minimum": 0 },
+        "endurance": { "type": "integer", "minimum": 1 },
+        "intelligence": { "type": "integer", "minimum": 0 },
+        "leadership": { "type": "integer", "minimum": 0 },
+        "diplomacy": { "type": "integer", "minimum": 0 },
+        "navigation": { "type": "integer", "minimum": 0 },
+        "eliteOfficer": { "type": "boolean" },
+        "signatureTransportId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "tags": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "traits": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/OperativeTrait" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,38 @@
+import type {
+  CampaignManifest,
+  CharacterDef,
+  CreatureDef,
+  FactionDef,
+  MissionDef,
+  PossessionDef,
+  SpeciesProfileDef,
+  StarSystemDef,
+  TransportDef,
+  UnitTemplateDef,
+  VictoryScheduleDef,
+} from "./campaign.js";
+import type { RulesetConfig } from "./config.js";
+import type { ScenarioId } from "./ids.js";
+
+/**
+ * Public campaign catalog safe to share with SeatClient<R>, UI, and AI.
+ * Strictly excludes undisclosed scenario placements, private deck order,
+ * and hidden reinforcement pools.
+ */
+export interface PublicCatalog {
+  readonly manifest: CampaignManifest;
+  readonly scenarioId: ScenarioId;
+  readonly scenarioName: string;
+  readonly turnLimit: number;
+  readonly ruleset: RulesetConfig;
+  readonly systems: readonly StarSystemDef[];
+  readonly speciesProfiles: readonly SpeciesProfileDef[];
+  readonly creatures: readonly CreatureDef[];
+  readonly factions: readonly FactionDef[];
+  readonly characters: readonly CharacterDef[];
+  readonly units: readonly UnitTemplateDef[];
+  readonly missions: readonly MissionDef[];
+  readonly possessions: readonly PossessionDef[];
+  readonly transports: readonly TransportDef[];
+  readonly victorySchedule: VictoryScheduleDef;
+}

@@ -1,0 +1,208 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/galaxy.schema.json",
+  "title": "Starcell Galaxy Catalog",
+  "description": "Star systems, planets, environs, species profiles, creatures, and sentry fallbacks.",
+  "type": "object",
+  "required": ["systems", "speciesProfiles", "creatures", "sentryFallbacks"],
+  "additionalProperties": false,
+  "properties": {
+    "systems": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/StarSystem" }
+    },
+    "speciesProfiles": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/SpeciesProfile" }
+    },
+    "creatures": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Creature" }
+    },
+    "sentryFallbacks": {
+      "type": "object",
+      "required": ["one", "two"],
+      "additionalProperties": false,
+      "properties": {
+        "one": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "two": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+      }
+    }
+  },
+  "$defs": {
+    "StarSystem": {
+      "type": "object",
+      "required": ["id", "name", "planets"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "planets": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/Planet" }
+        }
+      }
+    },
+    "Planet": {
+      "type": "object",
+      "required": ["id", "name", "earlyStart", "lateStart", "defaultPdbLevel", "environs"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "earlyStart": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" },
+        "lateStart": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" },
+        "lateStartInsurgentControlled": { "type": "boolean" },
+        "defaultPdbLevel": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PdbLevel" },
+        "environs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/Environ" }
+        }
+      }
+    },
+    "Environ": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "environType",
+        "actionSection",
+        "size",
+        "resourceRating",
+        "coupRating",
+        "speciesTags",
+        "creatureId"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "environType": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EnvironType" },
+        "actionSection": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/ActionDeckSection" },
+        "size": { "type": "integer", "minimum": 1 },
+        "resourceRating": { "type": "integer", "minimum": 0 },
+        "coupRating": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
+        },
+        "speciesTags": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "creatureId": {
+          "oneOf": [
+            { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "SpeciesProfile": {
+      "type": "object",
+      "required": ["id", "name", "combat", "endurance", "combatMode"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "combat": { "type": "integer", "minimum": 0 },
+        "endurance": { "type": "integer", "minimum": 1 },
+        "combatMode": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/CombatMode" },
+        "environTypes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EnvironType" }
+        }
+      }
+    },
+    "CreatureGrowth": {
+      "type": "object",
+      "required": ["fromRound", "everyRounds", "strength", "endurance"],
+      "additionalProperties": false,
+      "properties": {
+        "fromRound": { "type": "integer", "minimum": 1 },
+        "everyRounds": { "type": "integer", "minimum": 1 },
+        "strength": { "type": "integer" },
+        "endurance": { "type": "integer" }
+      }
+    },
+    "CreatureSurvivesRound": {
+      "type": "object",
+      "required": ["round", "effects"],
+      "additionalProperties": false,
+      "properties": {
+        "round": { "type": "integer", "minimum": 1 },
+        "effects": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+        }
+      }
+    },
+    "Creature": {
+      "type": "object",
+      "required": ["id", "name", "attackStat", "combat", "endurance", "combatMode", "breakOff"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "attackStat": { "type": "string", "enum": ["combat", "intelligence"] },
+        "combat": { "type": "integer", "minimum": 0 },
+        "endurance": { "type": "integer", "minimum": 1 },
+        "combatMode": { "type": "string", "enum": ["hand_to_hand", "firefight", "non_combat"] },
+        "attackWhen": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Condition" },
+        "attackDicePerRound": { "type": "integer", "enum": [1, 2] },
+        "surpriseShift": { "type": "integer" },
+        "breakOff": { "type": "string", "enum": ["normal", "not_first_round", "never"] },
+        "breakOffModifier": { "type": "integer" },
+        "maxRounds": { "type": "integer", "minimum": 1 },
+        "fixedColumn": { "type": "integer" },
+        "defendersCanFightBack": { "type": "boolean" },
+        "autoWoundsPerRound": { "type": "integer", "minimum": 0 },
+        "woundsReduceStrength": { "type": "boolean" },
+        "strengthDeltaPerWound": { "type": "integer" },
+        "woundsIgnoredForStrength": { "type": "integer", "minimum": 0 },
+        "strengthReducedByGroupStat": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/StatKey" },
+        "selfWoundColumn": { "type": "integer" },
+        "growth": { "$ref": "#/$defs/CreatureGrowth" },
+        "target": { "type": "string", "enum": ["operatives", "transport", "seize_random_one"] },
+        "onEncounter": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+        },
+        "onDefeated": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json#/$defs/Effect" }
+        },
+        "onSurvivesRound": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CreatureSurvivesRound" }
+        },
+        "oncePerGame": { "type": "boolean" }
+      },
+      "if": {
+        "properties": {
+          "combatMode": { "const": "non_combat" }
+        },
+        "required": ["combatMode"]
+      },
+      "then": {
+        "required": ["onEncounter"],
+        "properties": {
+          "combat": { "const": 0 },
+          "endurance": { "const": 1 },
+          "onEncounter": {
+            "type": "array",
+            "minItems": 1
+          }
+        }
+      }
+    }
+  }
+}

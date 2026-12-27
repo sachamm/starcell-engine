@@ -40,10 +40,12 @@
     },
     "engineVersion": {
       "type": "string",
+      "minLength": 1,
       "description": "Compatible Starcell Engine SemVer range."
     },
     "license": {
       "type": "string",
+      "minLength": 1,
       "description": "SPDX license identifier for this campaign pack (e.g., MIT)."
     },
     "description": {
@@ -75,14 +77,15 @@
       ],
       "additionalProperties": false,
       "properties": {
-        "galaxy": { "type": "string" },
-        "factions": { "type": "string" },
-        "characters": { "type": "string" },
-        "missions": { "type": "string" },
-        "events": { "type": "string" },
-        "units": { "type": "string" },
-        "scenarios": { "type": "string" },
-        "assets": { "type": "string" }
+        "galaxy": { "type": "string", "minLength": 1 },
+        "factions": { "type": "string", "minLength": 1 },
+        "characters": { "type": "string", "minLength": 1 },
+        "missions": { "type": "string", "minLength": 1 },
+        "events": { "type": "string", "minLength": 1 },
+        "units": { "type": "string", "minLength": 1 },
+        "scenarios": { "type": "string", "minLength": 1 },
+        "possessions": { "type": "string", "minLength": 1 },
+        "assets": { "type": "string", "minLength": 1 }
       }
     }
   }

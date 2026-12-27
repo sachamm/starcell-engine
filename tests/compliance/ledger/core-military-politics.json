@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 1,
+  "area": "core-military-politics",
+  "entries": [
+    {
+      "id": "SS-TBL-DET",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-TBL-MIL",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-TBL-SRC",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-TBL-OPC",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-TBL-SQD",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-TBL-CTL",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-SETUP-01",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-PDB-04",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/movement-and-reaction.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-PDB-05",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/movement-and-reaction.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-MOV-01",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/movement-and-reaction.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-RCT-01",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/movement-and-reaction.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-MIL-01",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/military/military-combat.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-POL-06",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-POL-07",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/movement/movement-and-reaction.test.ts",
+        "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-POL-08",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    },
+    {
+      "id": "SS-SCN-04",
+      "status": "verified",
+      "sourceClass": "official",
+      "tests": [
+        "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "approvedBy": "owner",
+      "approvalRef": "phase-1-plan-v5"
+    }
+  ]
+}

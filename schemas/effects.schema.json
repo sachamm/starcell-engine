@@ -1,0 +1,980 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/effects.schema.json",
+  "title": "Starcell Engine Declarative Condition, Effect & Formula DSL",
+  "description": "Normative Appendix A declarative rules DSL. Zero executable code is permitted.",
+  "$defs": {
+    "TriggerTiming": {
+      "type": "string",
+      "enum": [
+        "passive",
+        "turn_start",
+        "on_declare_mission",
+        "on_mission_success",
+        "on_mission_abort",
+        "on_opponent_mission_success",
+        "on_action_card_drawn",
+        "on_detection_check",
+        "on_search_attempt",
+        "on_character_combat",
+        "on_military_combat",
+        "on_activated_use"
+      ]
+    },
+    "ActivationWindow": {
+      "type": "object",
+      "required": ["turn", "phase"],
+      "additionalProperties": false,
+      "properties": {
+        "turn": { "type": "string", "enum": ["actor", "opponent", "any"] },
+        "phase": { "type": "string", "enum": ["movement", "search", "mission"] }
+      }
+    },
+    "ModeDurability": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "permanent" },
+            "usesPerPhase": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "returnToDeck"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "single_use" },
+            "returnToDeck": { "type": "boolean" },
+            "usesPerPhase": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "failOn", "rollCadence", "effectStillApplies", "returnToDeck"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "breakdown" },
+            "failOn": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 6,
+              "uniqueItems": true,
+              "items": { "type": "integer", "minimum": 1, "maximum": 6 }
+            },
+            "rollCadence": { "type": "string", "enum": ["per_use", "per_combat"] },
+            "effectStillApplies": { "const": true },
+            "returnToDeck": { "type": "boolean" },
+            "usesPerPhase": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
+    },
+    "Chooser": {
+      "type": "string",
+      "enum": ["phasing", "non_phasing", "owner", "random"]
+    },
+    "StatKey": {
+      "type": "string",
+      "enum": [
+        "combat",
+        "endurance",
+        "intelligence",
+        "leadership",
+        "diplomacy",
+        "navigation",
+        "hiding",
+        "search",
+        "evasion",
+        "mission_bonus_draws",
+        "military_combat_shift",
+        "character_combat_shift",
+        "wound_reduction"
+      ]
+    },
+    "BonusTerm": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "value"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "constant" },
+            "value": { "type": "integer" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "stat", "coefficient"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "max_group_stat" },
+            "stat": { "$ref": "#/$defs/StatKey" },
+            "coefficient": { "type": "integer" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "coefficient"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "extra_operatives" },
+            "coefficient": { "type": "integer" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "coefficient"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "actor_relative_loyalty" },
+            "coefficient": { "type": "integer" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "coefficient"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "environ_coup_rating" },
+            "coefficient": { "type": "integer", "enum": [1, -1] }
+          }
+        }
+      ]
+    },
+    "BonusDrawFormula": {
+      "type": "object",
+      "required": ["terms"],
+      "additionalProperties": false,
+      "properties": {
+        "terms": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BonusTerm" }
+        }
+      }
+    },
+    "Condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "role"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "actor_role" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "is"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "actor_kind" },
+            "is": { "type": "string", "enum": ["operative_group", "camp"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "states"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "planet_control_state" },
+            "states": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PlanetControlState" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "controller"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "planet_controlled_by" },
+            "controller": { "type": "string", "enum": ["actor", "opponent", "none", "insurgent", "hegemony"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "levels"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "planet_loyalty_in" },
+            "levels": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "side"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "loyalty_favors" },
+            "side": { "type": "string", "enum": ["phasing", "non_phasing", "insurgent", "hegemony"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "types"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "environ_type_in" },
+            "types": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EnvironType" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "expected"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "has_coup_rating" },
+            "expected": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "expected"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "has_coup_marker" },
+            "expected": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "expected"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "friendly_camp_in_environ" },
+            "expected": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "unitKind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "enemy_present_in_environ" },
+            "unitKind": { "type": "string", "enum": ["any", "military", "operative"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "scope"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "detected_enemy_operative_present" },
+            "scope": { "type": "string", "enum": ["environ", "planet"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "scope"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "enemy_leader_with_military" },
+            "scope": { "const": "environ" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "owner", "status"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "base_state" },
+            "owner": { "type": "string", "enum": ["actor", "opponent"] },
+            "status": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PdbStatus" },
+            "minLevel": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PdbLevel" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "scope"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "friendly_prisoner_present" },
+            "scope": { "type": "string", "enum": ["environ", "planet"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "role"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "pool_nonempty" },
+            "role": { "type": "string", "enum": ["actor", "insurgent", "hegemony"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "active_operatives_lte_starting_count" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "possession_deck_nonempty" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "codes", "level"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "co_assigned_mission_can_reach_loyalty" },
+            "codes": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/MissionCode" }
+            },
+            "level": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "stat", "min"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "actor_min_stat" },
+            "stat": { "$ref": "#/$defs/StatKey" },
+            "min": { "type": "integer" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "stat", "min", "useEffective"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "group_any_min_stat" },
+            "stat": { "$ref": "#/$defs/StatKey" },
+            "min": { "type": "integer" },
+            "useEffective": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "tag"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "actor_has_tag" },
+            "tag": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "operativeId"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "co_located_with" },
+            "operativeId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "codes"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "mission_code_in" },
+            "codes": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/MissionCode" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "conditions"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "all_of" },
+            "conditions": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/Condition" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "conditions"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "any_of" },
+            "conditions": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/Condition" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "condition"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "not" },
+            "condition": { "$ref": "#/$defs/Condition" }
+          }
+        }
+      ]
+    },
+    "RollTableRow": {
+      "type": "object",
+      "required": ["from", "to", "effects"],
+      "additionalProperties": false,
+      "properties": {
+        "from": { "type": "integer", "minimum": 1, "maximum": 6 },
+        "to": { "type": "integer", "minimum": 1, "maximum": 6 },
+        "effects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Effect" }
+        }
+      }
+    },
+    "ChooseOneOption": {
+      "type": "object",
+      "required": ["id", "effects"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "feasibleWhen": { "$ref": "#/$defs/Condition" },
+        "effects": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Effect" }
+        }
+      }
+    },
+    "Effect": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "when", "then"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "conditional" },
+            "when": { "$ref": "#/$defs/Condition" },
+            "then": { "type": "array", "items": { "$ref": "#/$defs/Effect" } },
+            "else": { "type": "array", "items": { "$ref": "#/$defs/Effect" } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "chooser", "onNoneFeasible", "options"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "choose_one" },
+            "chooser": { "$ref": "#/$defs/Chooser" },
+            "onNoneFeasible": { "const": "skip" },
+            "options": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/ChooseOneOption" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "die", "rows"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "roll_table" },
+            "die": { "const": "d6" },
+            "rows": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 6,
+              "items": { "$ref": "#/$defs/RollTableRow" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "delta", "direction", "allowTriggerRebellion"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "shift_loyalty" },
+            "delta": { "type": "integer", "minimum": 1, "maximum": 4 },
+            "direction": {
+              "type": "string",
+              "enum": ["toward_actor", "toward_opponent", "toward_insurgent", "toward_hegemony"]
+            },
+            "allowTriggerRebellion": { "type": "boolean" },
+            "placeCoupMarker": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "level", "allowTriggerRebellion"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "set_loyalty" },
+            "level": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" },
+            "allowTriggerRebellion": { "const": false }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": { "kind": { "const": "start_rebellion" } }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": { "kind": { "const": "stop_rebellion" } }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "owner", "status"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "set_pdb_status" },
+            "owner": { "type": "string", "enum": ["actor", "opponent"] },
+            "status": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PdbStatus" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "owner", "delta"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "modify_pdb_level" },
+            "owner": { "type": "string", "enum": ["actor", "opponent"] },
+            "delta": { "type": "integer" },
+            "effectiveOnly": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": { "kind": { "const": "establish_camp" } }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "maxUnits", "targetScope", "chooser"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "eliminate_enemy_units" },
+            "maxUnits": { "type": "integer", "minimum": 1 },
+            "staticMilitiaOnly": { "type": "boolean" },
+            "targetScope": { "type": "string", "enum": ["environ", "planet"] },
+            "chooser": { "$ref": "#/$defs/Chooser" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "chooser", "removeOptions", "spawnUnitCategory", "matchEnvironType", "onOverStack"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "subvert_enemy_units" },
+            "chooser": { "const": "non_phasing" },
+            "removeOptions": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": ["unitCategory", "count"],
+                "additionalProperties": false,
+                "properties": {
+                  "unitCategory": { "type": "string", "enum": ["militia", "patrol", "line"] },
+                  "count": { "type": "integer", "minimum": 1 }
+                }
+              }
+            },
+            "spawnUnitCategory": { "type": "string", "enum": ["insurgent_garrison", "insurgent_mobile"] },
+            "matchEnvironType": { "const": true },
+            "onOverStack": { "const": "withhold" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "scope", "duration"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "reveal_enemy_military" },
+            "scope": { "type": "string", "enum": ["environ", "planet"] },
+            "duration": { "const": "turn" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": { "kind": { "const": "record_popular_surge" } }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "scope", "flag", "value"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "set_mission_phase_flag" },
+            "scope": { "const": "environ" },
+            "flag": {
+              "type": "string",
+              "enum": ["block_enemy_search", "block_creatures", "block_bonus_draws", "grant_extra_bonus_draw"]
+            },
+            "value": {
+              "oneOf": [{ "type": "boolean" }, { "type": "integer" }]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "delta", "target"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "modify_bonus_draws" },
+            "delta": { "type": "integer" },
+            "target": { "const": "mission_group" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind"],
+          "additionalProperties": false,
+          "properties": { "kind": { "const": "set_intel_objective" } }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "count"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "recruit_operative" },
+            "count": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "count"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "acquire_possession" },
+            "count": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "target", "count", "chooser", "disposal"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "lose_possession" },
+            "target": { "const": "mission_group" },
+            "count": { "type": "integer", "minimum": 1 },
+            "chooser": { "$ref": "#/$defs/Chooser" },
+            "disposal": { "type": "string", "enum": ["return_to_deck", "destroy"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "excludeTags"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "claim_transport" },
+            "excludeTags": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "target", "severity"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "damage_transport" },
+            "target": { "const": "mission_group_transport" },
+            "severity": { "type": "string", "enum": ["damaged", "destroyed"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "maxCount", "scope"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "free_prisoners" },
+            "maxCount": { "type": "integer", "minimum": 1 },
+            "scope": { "const": "environ" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "scope", "count", "chooser"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "kill_operatives" },
+            "scope": { "type": "string", "enum": ["designated_target", "mission_group"] },
+            "count": {
+              "oneOf": [{ "type": "integer", "minimum": 1 }, { "const": "all" }]
+            },
+            "chooser": { "$ref": "#/$defs/Chooser" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "scope", "amount"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "heal_operatives" },
+            "scope": { "const": "same_stack" },
+            "amount": {
+              "oneOf": [{ "const": "all" }, { "type": "integer", "minimum": 1 }]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "target", "wounds", "chooser"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "wound_operative" },
+            "target": { "type": "string", "enum": ["any_mission_operative_in_environ", "mission_group", "active_actor"] },
+            "wounds": { "type": "integer", "minimum": 1 },
+            "chooser": { "$ref": "#/$defs/Chooser" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "count", "thenDiscardSource"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "absorb_wounds" },
+            "count": { "type": "integer", "minimum": 1 },
+            "thenDiscardSource": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "requireEnemyPresenceInEnviron"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "capture_mission_group" },
+            "requireEnemyPresenceInEnviron": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "targetFilter", "duration", "soleCombatantRule"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "disable_enemy_operative" },
+            "targetFilter": {
+              "type": "object",
+              "required": ["detected", "samePlanet"],
+              "additionalProperties": false,
+              "properties": {
+                "detected": { "type": "boolean" },
+                "samePlanet": { "type": "boolean" }
+              }
+            },
+            "duration": { "const": "phase" },
+            "soleCombatantRule": { "const": "victor_choice_capture_or_kill" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "scope"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "detect_operatives" },
+            "scope": {
+              "type": "string",
+              "enum": ["mission_group", "phasing_in_environ", "enemy_in_environ", "enemy_on_planet"]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "onlyUnsearchedGroup", "allowTwoSearches"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "trigger_search" },
+            "onlyUnsearchedGroup": { "type": "boolean" },
+            "allowTwoSearches": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "attackers"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "found_attack" },
+            "attackers": { "type": "string", "enum": ["squad", "operatives", "non_phasing_choice"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "fallbackDroneCount", "fallbackRequiresOpponentControl"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "trigger_creature_encounter" },
+            "fallbackDroneCount": { "type": "integer", "enum": [0, 1, 2] },
+            "fallbackRequiresOpponentControl": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "ignoreIfInsurgentOnRebelliousPlanet"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "trigger_residents_encounter" },
+            "ignoreIfInsurgentOnRebelliousPlanet": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "targetMissionCodes"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "abort_mission" },
+            "targetMissionCodes": {
+              "oneOf": [
+                { "const": "all_in_group" },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/MissionCode" }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "codes", "scope"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "negate_mission" },
+            "codes": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/MissionCode" }
+            },
+            "scope": { "const": "same_environ" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "eventTags", "uses"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "ignore_event" },
+            "eventTags": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+            "uses": { "type": "string", "enum": ["first", "all"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "stat", "delta", "appliesTo", "duration"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "modify_stat" },
+            "stat": {
+              "oneOf": [{ "$ref": "#/$defs/StatKey" }, { "const": "owner_choice" }]
+            },
+            "delta": { "type": "integer" },
+            "includeBoostableTraits": { "type": "boolean" },
+            "requireBasePositive": { "type": "boolean" },
+            "combatSide": { "type": "string", "enum": ["attacker", "defender", "any"] },
+            "combatModeFilter": {
+              "oneOf": [
+                { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/CombatMode" },
+                { "const": "any" }
+              ]
+            },
+            "searcherKinds": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "enum": ["military", "operative"] }
+            },
+            "missionCodeFilter": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/MissionCode" }
+            },
+            "appliesAgainstMultipleSearchers": { "type": "boolean" },
+            "appliesTo": { "type": "string", "enum": ["owner", "owner_force"] },
+            "stage": { "const": "before_firefight_multiplier" },
+            "duration": {
+              "type": "string",
+              "enum": ["passive", "combat_round", "combat", "phase", "until_next_same_segment"]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "target", "numerator", "denominator", "rounding"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "scale_stat" },
+            "target": { "const": "hostile_residents_combat" },
+            "numerator": { "type": "integer", "minimum": 1 },
+            "denominator": { "type": "integer", "minimum": 1 },
+            "rounding": { "type": "string", "enum": ["down", "up"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "flag"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "override_rule_flag" },
+            "flag": {
+              "type": "string",
+              "enum": [
+                "ignore_pilot_nav_maneuver_cap",
+                "immune_to_mental_creatures",
+                "negate_creature_surprise"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "PossessionMode": {
+      "type": "object",
+      "required": ["id", "label", "trigger", "durability", "effects"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "label": { "type": "string", "minLength": 1 },
+        "trigger": { "$ref": "#/$defs/TriggerTiming" },
+        "activationWindows": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ActivationWindow" }
+        },
+        "when": { "$ref": "#/$defs/Condition" },
+        "durability": { "$ref": "#/$defs/ModeDurability" },
+        "effects": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/Effect" }
+        }
+      }
+    }
+  }
+}

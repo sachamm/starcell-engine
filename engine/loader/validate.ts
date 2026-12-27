@@ -1,0 +1,154 @@
+import type {
+  ActionCardDef,
+  CampaignManifest,
+  CampaignPack,
+  CharacterDef,
+  FactionsDef,
+  GalaxyDef,
+  MissionDef,
+  PossessionsCatalogDef,
+  RollTableRow,
+  ScenarioDef,
+  UnitTemplateDef,
+} from "../core/campaign.js";
+import {
+  checkRollTablePartition,
+  filterActionCardLettersForTier,
+  validateCampaignReferentialIntegrity,
+} from "./validate-integrity.js";
+import { SCHEMA_IDS, validateAgainstSchema } from "./validate-schemas.js";
+
+/**
+ * Browser-safe campaign validation entry point (exported via `./loader/validate`).
+ * Compiles and validates all 11 Starcell JSON Schema Draft 2020-12 contracts plus
+ * referential integrity, roll_table 1..6 partitioning, ignore_event tag checks,
+ * and tier filtering.
+ *
+ * Must remain 100% free of `node:*` imports (verified by tsconfig.sim.json and check:boundaries).
+ */
+
+export { filterActionCardLettersForTier, SCHEMA_IDS, validateAgainstSchema };
+
+export interface ValidationSuccess<T> {
+  readonly ok: true;
+  readonly value: T;
+}
+
+export interface ValidationFailure {
+  readonly ok: false;
+  readonly errors: readonly string[];
+}
+
+export type ValidationResult<T> = ValidationSuccess<T> | ValidationFailure;
+
+export interface RawCampaignPackInput {
+  readonly manifest: unknown;
+  readonly galaxy: unknown;
+  readonly factions: unknown;
+  readonly characters: unknown;
+  readonly units: unknown;
+  readonly missions: unknown;
+  readonly events: unknown;
+  readonly possessions?: unknown;
+  readonly scenarios: unknown;
+}
+
+/**
+ * Validates that a d6 `roll_table` partitions faces 1..6 exactly once with no gaps or overlaps.
+ */
+export function validateRollTablePartition(rows: readonly RollTableRow[]): ValidationResult<readonly RollTableRow[]> {
+  const result = checkRollTablePartition(rows);
+  return result.ok ? { ok: true, value: rows } : { ok: false, errors: result.errors };
+}
+
+export function isSafeCampaignRelativePath(relPath: string): boolean {
+  if (relPath.length === 0 || relPath.startsWith("/") || relPath.includes("\\")) {
+    return false;
+  }
+  if (/^[a-zA-Z]:/.test(relPath)) {
+    return false;
+  }
+  const segments = relPath.split("/");
+  return segments.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
+/**
+ * Browser-safe full Ajv 2020-12 manifest validation + semantic path & role checks.
+ */
+export function validateCampaignManifestShape(data: unknown): ValidationResult<CampaignManifest> {
+  const schemaErrors = validateAgainstSchema("campaignManifest", data);
+  if (schemaErrors.length > 0) {
+    return { ok: false, errors: schemaErrors };
+  }
+
+  const manifest = data as CampaignManifest;
+  const semanticErrors: string[] = [];
+
+  if (!manifest.playableRoles.includes(manifest.defaultPlayerRole)) {
+    semanticErrors.push(
+      `/defaultPlayerRole: "${manifest.defaultPlayerRole}" must be listed in playableRoles.`,
+    );
+  }
+
+  for (const [key, value] of Object.entries(manifest.paths)) {
+    if (typeof value === "string" && !isSafeCampaignRelativePath(value)) {
+      semanticErrors.push(
+        `/paths/${key}: "${value}" must be a safe, forward-slash relative path inside the campaign root.`,
+      );
+    }
+  }
+
+  if (semanticErrors.length > 0) {
+    return { ok: false, errors: semanticErrors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) };
+  }
+
+  return { ok: true, value: manifest };
+}
+
+/**
+ * Browser-safe end-to-end validation of a complete campaign pack (schema + referential integrity).
+ */
+export function validateCampaignPack(input: RawCampaignPackInput): ValidationResult<CampaignPack> {
+  const errors: string[] = [];
+
+  const manifestRes = validateCampaignManifestShape(input.manifest);
+  if (!manifestRes.ok) {
+    for (const err of manifestRes.errors) {
+      errors.push(`manifest${err}`);
+    }
+  }
+
+  const possessionsInput = input.possessions ?? { possessions: [], transports: [] };
+
+  errors.push(...validateAgainstSchema("galaxy", input.galaxy, "galaxy"));
+  errors.push(...validateAgainstSchema("factions", input.factions, "factions"));
+  errors.push(...validateAgainstSchema("characters", input.characters, "characters"));
+  errors.push(...validateAgainstSchema("units", input.units, "units"));
+  errors.push(...validateAgainstSchema("missions", input.missions, "missions"));
+  errors.push(...validateAgainstSchema("events", input.events, "events"));
+  errors.push(...validateAgainstSchema("possessions", possessionsInput, "possessions"));
+  errors.push(...validateAgainstSchema("scenarios", input.scenarios, "scenarios"));
+
+  if (errors.length > 0 || !manifestRes.ok) {
+    return { ok: false, errors: errors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) };
+  }
+
+  const pack: CampaignPack = {
+    manifest: manifestRes.value,
+    galaxy: input.galaxy as GalaxyDef,
+    factions: input.factions as FactionsDef,
+    characters: (input.characters as { readonly characters: readonly CharacterDef[] }).characters,
+    units: (input.units as { readonly units: readonly UnitTemplateDef[] }).units,
+    missions: (input.missions as { readonly missions: readonly MissionDef[] }).missions,
+    events: (input.events as { readonly actionCards: readonly ActionCardDef[] }).actionCards,
+    possessions: possessionsInput as PossessionsCatalogDef,
+    scenarios: (input.scenarios as { readonly scenarios: readonly ScenarioDef[] }).scenarios,
+  };
+
+  const integrityErrors = validateCampaignReferentialIntegrity(pack);
+  if (integrityErrors.length > 0) {
+    return { ok: false, errors: integrityErrors };
+  }
+
+  return { ok: true, value: pack };
+}

@@ -1,0 +1,366 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/scenarios.schema.json",
+  "title": "Starcell Scenarios Catalog",
+  "description": "Scenario setup, ruleset config, starting forces, reinforcements, victory schedule, and instant victory predicates.",
+  "type": "object",
+  "required": ["scenarios"],
+  "additionalProperties": false,
+  "properties": {
+    "scenarios": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/Scenario" }
+    }
+  },
+  "$defs": {
+    "RulesCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "spaceMovement": { "type": "boolean" },
+        "spaceCombat": { "type": "boolean" },
+        "forcePointEconomy": { "type": "boolean" },
+        "secretBaseRelocation": { "type": "boolean" },
+        "provincialEvents": { "type": "boolean" },
+        "galacticAtrocity": { "type": "boolean" }
+      }
+    },
+    "RulesetConfig": {
+      "type": "object",
+      "required": ["schemaVersion", "tier", "baseline", "corrections", "visibility", "variantFlags"],
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "tier": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RulesetTier" },
+        "baseline": { "const": "official_2e" },
+        "corrections": {
+          "type": "object",
+          "required": [
+            "officialErrata",
+            "officialFaq",
+            "scannerVsLevel0Mode",
+            "possessionClassification",
+            "detectionDeclineMode",
+            "sameCardLoyaltyAndRebellion"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "officialErrata": { "type": "boolean" },
+            "officialFaq": { "type": "boolean" },
+            "scannerVsLevel0Mode": { "type": "string", "enum": ["faq_down", "shift_right_2"] },
+            "possessionClassification": { "type": "string", "enum": ["faq", "as_printed"] },
+            "detectionDeclineMode": {
+              "type": "string",
+              "enum": ["mandatory_when_eligible", "optional_decline_clears_on_departure"]
+            },
+            "sameCardLoyaltyAndRebellion": {
+              "type": "string",
+              "enum": ["strictly_subsequent_draw", "same_card_allowed"]
+            }
+          }
+        },
+        "visibility": {
+          "type": "object",
+          "required": [
+            "undetectedOperativeVisibility",
+            "possessionCountsVisible",
+            "missionAssignmentsVisible"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "undetectedOperativeVisibility": {
+              "type": "string",
+              "enum": ["public_untargetable", "hidden_from_opponent"]
+            },
+            "possessionCountsVisible": { "type": "boolean" },
+            "missionAssignmentsVisible": { "type": "boolean" }
+          }
+        },
+        "variantFlags": {
+          "type": "object",
+          "required": ["keepMobileRevealed", "rebellionControlIgnoresPdb", "actionResolutionMode"],
+          "additionalProperties": false,
+          "properties": {
+            "keepMobileRevealed": { "type": "boolean" },
+            "rebellionControlIgnoresPdb": { "type": "boolean" },
+            "actionResolutionMode": { "type": "string", "enum": ["card_deck", "dice_table"] }
+          }
+        },
+        "capabilities": { "$ref": "#/$defs/RulesCapabilities" },
+        "tableOverrides": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "UnitCount": {
+      "type": "object",
+      "required": ["unitTemplateId", "count"],
+      "additionalProperties": false,
+      "properties": {
+        "unitTemplateId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "count": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "PlanetOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "loyalty": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" },
+        "controlState": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PlanetControlState" },
+        "pdbLevel": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PdbLevel" },
+        "pdbStatus": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PdbStatus" }
+      }
+    },
+    "ReinforcementTrigger": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "turns"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "on_turns" },
+            "turns": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "countPerOccurrence"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "on_planet_enters_rebellion" },
+            "countPerOccurrence": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
+    },
+    "Reinforcement": {
+      "type": "object",
+      "required": ["id", "role", "trigger", "unitTemplateId", "count"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+        "trigger": { "$ref": "#/$defs/ReinforcementTrigger" },
+        "unitTemplateId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "count": { "type": "integer", "minimum": 1 },
+        "alternateIfPdbRepairedUnitTemplateId": {
+          "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId"
+        }
+      }
+    },
+    "VictorySchedule": {
+      "type": "object",
+      "required": [
+        "vpThreshold",
+        "insurgentControlledPlanet",
+        "rebellionPlanet",
+        "unrestNonRebellionPlanet",
+        "patrioticPlanet",
+        "killedEnemyOperative",
+        "killedFriendlyOperative",
+        "capturedEnemyOperative",
+        "capturedFriendlyOperative",
+        "insurgentIntelObjective",
+        "hegemonyIntelObjective"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "vpThreshold": { "type": "integer" },
+        "insurgentControlledPlanet": { "type": "integer" },
+        "rebellionPlanet": { "type": "integer" },
+        "unrestNonRebellionPlanet": { "type": "integer" },
+        "patrioticPlanet": { "type": "integer" },
+        "killedEnemyOperative": { "type": "integer" },
+        "killedFriendlyOperative": { "type": "integer" },
+        "capturedEnemyOperative": { "type": "integer" },
+        "capturedFriendlyOperative": { "type": "integer" },
+        "insurgentIntelObjective": { "type": "integer" },
+        "hegemonyIntelObjective": { "type": "integer" }
+      }
+    },
+    "InstantVictoryPredicate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "predicates"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "all_of" },
+            "predicates": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/InstantVictoryPredicate" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "predicates"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "any_of" },
+            "predicates": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/InstantVictoryPredicate" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "role"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "any_planet_controlled" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "role", "planetId", "otherCount"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "specific_planet_plus_others_controlled" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+            "planetId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+            "otherCount": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "role"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "all_planets_controlled" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "targetRole", "count"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "min_operatives_neutralized" },
+            "targetRole": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+            "count": {
+              "oneOf": [
+                { "type": "integer", "minimum": 1 },
+                { "const": "all" }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Scenario": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "setupMode",
+        "ruleset",
+        "turnLimit",
+        "activeSystemIds",
+        "startingForces",
+        "reinforcements",
+        "victorySchedule",
+        "instantVictory"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "name": { "type": "string", "minLength": 1 },
+        "setupMode": { "type": "string", "enum": ["early_uprising", "late_uprising"] },
+        "ruleset": { "$ref": "#/$defs/RulesetConfig" },
+        "turnLimit": { "type": "integer", "minimum": 1 },
+        "activeSystemIds": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "planetOverrides": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId"
+          },
+          "additionalProperties": { "$ref": "#/$defs/PlanetOverride" }
+        },
+        "reserveOperativeIds": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+        },
+        "startingForces": {
+          "type": "object",
+          "required": ["hegemony", "insurgent"],
+          "additionalProperties": false,
+          "properties": {
+            "hegemony": {
+              "type": "object",
+              "required": ["units", "operativeIds", "transportIds"],
+              "additionalProperties": false,
+              "properties": {
+                "units": { "type": "array", "items": { "$ref": "#/$defs/UnitCount" } },
+                "operativeIds": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+                },
+                "transportIds": {
+                  "type": "array",
+                  "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+                }
+              }
+            },
+            "insurgent": {
+              "type": "object",
+              "required": ["units", "operativeIds", "transportIds", "possessionIds"],
+              "additionalProperties": false,
+              "properties": {
+                "units": { "type": "array", "items": { "$ref": "#/$defs/UnitCount" } },
+                "operativeIds": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+                },
+                "transportIds": {
+                  "type": "array",
+                  "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+                },
+                "possessionIds": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
+                }
+              }
+            }
+          }
+        },
+        "reinforcements": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Reinforcement" }
+        },
+        "victorySchedule": { "$ref": "#/$defs/VictorySchedule" },
+        "instantVictory": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "insurgent": { "$ref": "#/$defs/InstantVictoryPredicate" },
+            "hegemony": { "$ref": "#/$defs/InstantVictoryPredicate" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,365 @@
+import type { ObservedState, Preview, PublicCatalog } from "../../core/client.js";
+import type {
+  ActualController,
+  CombatMode,
+  CombatObjective,
+  EntityId,
+  EnvironId,
+  LoyaltyLevel,
+  MissionCode,
+  OperativeId,
+  PlanetControlState,
+  PlanetId,
+  PossessionId,
+  Role,
+  TransportId,
+  UnitId,
+} from "../../core/ids.js";
+
+export interface Fraction {
+  readonly numerator: number;
+  readonly denominator: number;
+}
+
+export interface Term {
+  readonly label: string;
+  readonly delta: number | string;
+  readonly sourceId?: EntityId;
+  readonly privateToViewer?: boolean;
+}
+
+export interface CheckBreakdown {
+  readonly title: string;
+  readonly baseLabel: string;
+  readonly terms: readonly Term[];
+  readonly finalColumnOrTarget: string;
+  readonly probability?: Fraction;
+  readonly percentage?: number;
+  readonly notes: readonly string[];
+}
+
+export type PreviewKind =
+  | "previewDetectionOdds"
+  | "previewDefenseFire"
+  | "previewSearchOdds"
+  | "previewExposure"
+  | "previewMilitaryCombat"
+  | "previewOperativeCombatRound"
+  | "previewBreakOff"
+  | "previewMissionSummary"
+  | "previewContinueMission"
+  | "previewLossAllocation"
+  | "explainPlanetControl"
+  | "previewRebellion"
+  | "previewReorganization"
+  | "previewControlChange"
+  | "previewItemUse"
+  | "explainMissionEligibility"
+  | "explainHealing"
+  | "explainVictory";
+
+export interface DetectionOddsPreview {
+  readonly breakdown: CheckBreakdown;
+  readonly outcomes: Readonly<Record<"U" | "D" | "Dd" | "E", Fraction>>;
+}
+
+export interface DefenseFirePreview {
+  readonly breakdown: CheckBreakdown;
+  readonly expectedUnitLossRange: readonly [number, number];
+  readonly baseDownProbability: Fraction;
+  readonly baseLevelDropProbability: Fraction;
+}
+
+export interface SearchOddsPreview {
+  readonly breakdown: CheckBreakdown;
+  readonly foundProbability: Fraction;
+  readonly consumesRng: boolean;
+}
+
+export interface ExposurePreview {
+  readonly becomesDetected: boolean;
+  readonly clearsDetected: boolean;
+  readonly contagionRisk: boolean;
+  readonly reactionEligible: boolean;
+  readonly notes: readonly string[];
+}
+
+export interface MilitaryCombatPreview {
+  readonly breakdown: CheckBreakdown;
+  readonly attackerLossRange: readonly [number, number];
+  readonly defenderLossRange: readonly [number, number];
+  readonly postEliminationSquadRisk: boolean;
+}
+
+export interface OperativeCombatRoundPreview {
+  readonly mode: CombatMode;
+  readonly objective: CombatObjective;
+  readonly breakdown: CheckBreakdown;
+  readonly orderedShieldMath: string | null;
+  readonly attackerWoundRange: readonly [number, number];
+  readonly defenderWoundRange: readonly [number, number];
+  readonly captureProbability: Fraction;
+}
+
+export interface BreakOffPreview {
+  readonly activeThreshold: number | null;
+  readonly inactiveThreshold: number | null;
+  readonly activeProbability: Fraction | null;
+  readonly inactiveProbability: Fraction | null;
+  readonly failedActivePenaltyShift: number;
+}
+
+export interface MissionSummaryPreview {
+  readonly missionCode: MissionCode;
+  readonly bonusDraws: number;
+  readonly breakdown: CheckBreakdown;
+  readonly singleLetterProbabilities: readonly { readonly letters: number; readonly probability: Fraction }[];
+}
+
+export interface ContinueMissionPreview {
+  readonly missionCode: MissionCode;
+  readonly stepsToUnrest: number;
+  readonly bankedShift: number;
+  readonly otherUnlockersRemaining: boolean;
+  readonly drawsRemainingForRebellion: number;
+  readonly summaryNote: string;
+}
+
+export interface LossAllocationPreview {
+  readonly lossCeiling: number;
+  readonly maxFeasibleRemoval: number;
+  readonly selectedStrength: number;
+  readonly valid: boolean;
+  readonly reason: string | null;
+}
+
+export interface PlanetControlExplanation {
+  readonly planetId: PlanetId;
+  readonly controlState: PlanetControlState;
+  readonly actualController: ActualController;
+  readonly loyalty: LoyaltyLevel | null;
+  readonly loyaltyLocked: boolean;
+  readonly nextTransitionRequirements: readonly string[];
+  readonly nextBaseRepairParity: "odd" | "even" | null;
+  readonly estimatedRebellionYieldFp: number;
+}
+
+export interface RebellionPreview {
+  readonly planetId: PlanetId;
+  readonly popularSurgeActive: boolean;
+  readonly environResourceFp: Readonly<Record<EnvironId, number>>;
+  readonly immediateCombatEnvironIds: readonly EnvironId[];
+}
+
+export interface ReorganizationPreview {
+  readonly environId: EnvironId;
+  readonly militaryCount: number;
+  readonly stackingLimit: number;
+  readonly overflowCount: number;
+  readonly contagionTriggered: boolean;
+}
+
+export interface ControlChangePreview {
+  readonly planetId: PlanetId;
+  readonly beforeController: ActualController;
+  readonly afterController: ActualController;
+  readonly notes: readonly string[];
+}
+
+export interface ItemUsePreview {
+  readonly possessionId: PossessionId;
+  readonly modeId: string;
+  readonly privateToViewer: boolean;
+  readonly breakdownProbability: Fraction | null;
+  readonly summary: string;
+}
+
+export interface MissionEligibilityExplanation {
+  readonly missionCode: MissionCode;
+  readonly eligible: boolean;
+  readonly reasons: readonly string[];
+}
+
+export interface HealingExplanation {
+  readonly operativeId: OperativeId;
+  readonly eligibleForNaturalHealing: boolean;
+  readonly eligibleForActiveHealing: boolean;
+  readonly reason: string;
+}
+
+export interface VictoryExplanation {
+  readonly insurgentVp: number;
+  readonly vpThreshold: number;
+  readonly turn: number;
+  readonly turnLimit: number;
+  readonly insurgentInstantVictoryStatus: readonly string[];
+  readonly hegemonyInstantVictoryStatus: readonly string[];
+}
+
+/**
+ * Frozen contract for all 18 shared-formula preview and explanation queries (v5 §5.2).
+ */
+export interface RulesQuerySet {
+  previewDetectionOdds(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly planetId: PlanetId;
+      readonly transportId: TransportId;
+      readonly pilotId: OperativeId;
+      readonly declaredItemIds?: readonly PossessionId[];
+    },
+  ): Preview<DetectionOddsPreview>;
+
+  previewDefenseFire(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: { readonly planetId: PlanetId; readonly unitIds: readonly UnitId[] },
+  ): Preview<DefenseFirePreview>;
+
+  previewSearchOdds(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly environId: EnvironId;
+      readonly searchType: "military" | "operative";
+      readonly searcherIds: readonly EntityId[];
+      readonly leaderId?: OperativeId | null;
+      readonly declaredItemIds?: readonly PossessionId[];
+      readonly targetGroupId?: EntityId | null;
+    },
+  ): Preview<SearchOddsPreview>;
+
+  previewExposure(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly operativeIds: readonly OperativeId[];
+      readonly destinationEnvironId: EnvironId;
+      readonly viaTransport: boolean;
+    },
+  ): Preview<ExposurePreview>;
+
+  previewMilitaryCombat(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly environId: EnvironId;
+      readonly attackerRole: Role;
+      readonly attackerLeaderId?: OperativeId | null;
+      readonly defenderLeaderId?: OperativeId | null;
+      readonly isRebellionCombat?: boolean;
+    },
+  ): Preview<MilitaryCombatPreview>;
+
+  previewOperativeCombatRound(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly environId: EnvironId;
+      readonly mode: CombatMode;
+      readonly objective: CombatObjective;
+      readonly activeDefenderIds: readonly OperativeId[];
+      readonly declaredItemIds?: readonly PossessionId[];
+      readonly attackerIds?: readonly OperativeId[];
+      readonly source?: "operatives" | "squad" | "creature" | "hostile_residents" | "security_drones";
+    },
+  ): Preview<OperativeCombatRoundPreview>;
+
+  previewBreakOff(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly environId: EnvironId;
+      readonly attempt: "none" | "inactive_only" | "all";
+    },
+  ): Preview<BreakOffPreview>;
+
+  previewMissionSummary(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly environId: EnvironId;
+      readonly missionCode: MissionCode;
+      readonly memberIds: readonly OperativeId[];
+      readonly declaredItemIds?: readonly PossessionId[];
+    },
+  ): Preview<MissionSummaryPreview>;
+
+  previewContinueMission(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly environId: EnvironId;
+      readonly groupId: EntityId;
+    },
+  ): Preview<ContinueMissionPreview>;
+
+  previewLossAllocation(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly environId: EnvironId;
+      readonly selectedUnitIds: readonly UnitId[];
+      readonly lossCeiling: number;
+    },
+  ): Preview<LossAllocationPreview>;
+
+  explainPlanetControl(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    planetId: PlanetId,
+  ): Preview<PlanetControlExplanation>;
+
+  previewRebellion(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    planetId: PlanetId,
+  ): Preview<RebellionPreview>;
+
+  previewReorganization(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly environId: EnvironId;
+      readonly militaryStackOperativeIds: readonly OperativeId[];
+      readonly missionStackOperativeIds: readonly OperativeId[];
+    },
+  ): Preview<ReorganizationPreview>;
+
+  previewControlChange(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly planetId: PlanetId;
+      readonly actionSummary: Readonly<Record<string, unknown>>;
+    },
+  ): Preview<ControlChangePreview>;
+
+  previewItemUse(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly possessionId: PossessionId;
+      readonly modeId: string;
+    },
+  ): Preview<ItemUsePreview>;
+
+  explainMissionEligibility(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    params: {
+      readonly environId: EnvironId;
+      readonly missionCode: MissionCode;
+      readonly memberIds: readonly OperativeId[];
+    },
+  ): Preview<MissionEligibilityExplanation>;
+
+  explainHealing(
+    view: ObservedState,
+    catalog: PublicCatalog,
+    operativeId: OperativeId,
+  ): Preview<HealingExplanation>;
+
+  explainVictory(view: ObservedState, catalog: PublicCatalog): Preview<VictoryExplanation>;
+}

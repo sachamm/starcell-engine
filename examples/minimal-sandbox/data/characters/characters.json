@@ -1,0 +1,181 @@
+{
+  "characters": [
+    {
+      "id": "op_ins_01",
+      "name": "Commander Vega",
+      "role": "insurgent",
+      "combat": 5,
+      "endurance": 4,
+      "intelligence": 3,
+      "leadership": 3,
+      "diplomacy": 2,
+      "navigation": 3,
+      "signatureTransportId": "tr_ins_explorer",
+      "tags": ["commander"]
+    },
+    {
+      "id": "op_ins_02",
+      "name": "Envoy Solis",
+      "role": "insurgent",
+      "combat": 2,
+      "endurance": 3,
+      "intelligence": 3,
+      "leadership": 1,
+      "diplomacy": 4,
+      "navigation": 0,
+      "tags": ["diplomat"]
+    },
+    {
+      "id": "op_ins_03",
+      "name": "Doctor Kael",
+      "role": "insurgent",
+      "combat": 3,
+      "endurance": 4,
+      "intelligence": 4,
+      "leadership": 1,
+      "diplomacy": 2,
+      "navigation": 1,
+      "tags": ["medic"],
+      "traits": [
+        {
+          "id": "trait_field_medic",
+          "label": "Field Trauma Care",
+          "boostable": false,
+          "trigger": "turn_start",
+          "effects": [
+            {
+              "kind": "heal_operatives",
+              "scope": "same_stack",
+              "amount": "all"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "op_ins_04",
+      "name": "Scout Lyra",
+      "role": "insurgent",
+      "combat": 4,
+      "endurance": 3,
+      "intelligence": 4,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 3,
+      "tags": ["scout"],
+      "traits": [
+        {
+          "id": "trait_shadow_craft",
+          "label": "Shadow Craft",
+          "boostable": true,
+          "trigger": "on_search_attempt",
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "hiding",
+              "delta": 1,
+              "appliesTo": "owner",
+              "duration": "phase"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "op_ins_05",
+      "name": "Striker Orin",
+      "role": "insurgent",
+      "combat": 6,
+      "endurance": 5,
+      "intelligence": 2,
+      "leadership": 2,
+      "diplomacy": 0,
+      "navigation": 2,
+      "tags": ["vanguard"],
+      "traits": [
+        {
+          "id": "trait_command_sync",
+          "label": "Command Sync",
+          "boostable": false,
+          "trigger": "on_character_combat",
+          "when": {
+            "kind": "co_located_with",
+            "operativeId": "op_ins_01"
+          },
+          "effects": [
+            {
+              "kind": "modify_stat",
+              "stat": "combat",
+              "delta": 1,
+              "appliesTo": "owner",
+              "duration": "combat"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "op_ins_06",
+      "name": "Agitator Taro",
+      "role": "insurgent",
+      "combat": 3,
+      "endurance": 3,
+      "intelligence": 3,
+      "leadership": 2,
+      "diplomacy": 3,
+      "navigation": 2,
+      "tags": ["agitator"]
+    },
+    {
+      "id": "op_heg_01",
+      "name": "Marshal Vane",
+      "role": "hegemony",
+      "combat": 5,
+      "endurance": 5,
+      "intelligence": 3,
+      "leadership": 4,
+      "diplomacy": 2,
+      "navigation": 3,
+      "eliteOfficer": true,
+      "signatureTransportId": "tr_heg_exclusive",
+      "tags": ["officer"]
+    },
+    {
+      "id": "op_heg_02",
+      "name": "Prefect Corvus",
+      "role": "hegemony",
+      "combat": 4,
+      "endurance": 4,
+      "intelligence": 4,
+      "leadership": 3,
+      "diplomacy": 3,
+      "navigation": 2,
+      "eliteOfficer": true,
+      "tags": ["officer"]
+    },
+    {
+      "id": "op_heg_03",
+      "name": "Inquisitor Sela",
+      "role": "hegemony",
+      "combat": 5,
+      "endurance": 4,
+      "intelligence": 4,
+      "leadership": 2,
+      "diplomacy": 1,
+      "navigation": 2,
+      "tags": ["agent"]
+    },
+    {
+      "id": "op_heg_04",
+      "name": "Warden Drax",
+      "role": "hegemony",
+      "combat": 4,
+      "endurance": 4,
+      "intelligence": 2,
+      "leadership": 2,
+      "diplomacy": 1,
+      "navigation": 1,
+      "tags": ["warden"]
+    }
+  ]
+}

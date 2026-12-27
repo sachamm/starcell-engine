@@ -1,0 +1,237 @@
+{
+  "schemaVersion": 1,
+  "ledger": "errata-faq",
+  "entries": [
+    {
+      "id": "ERR-01",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "Detected friendly transport leaving a planet where opponent is ineligible for Detection clears detected before arrival checks.",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-02",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "oracle",
+      "summary": "Detection Table cell (Evasion 1, Die 1) preserves the special-attack star flag (D*).",
+      "tests": [
+        "tests/compliance/oracles/oracles.test.ts",
+        "tests/compliance/errata/errata-faq.test.ts"
+      ],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-03",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "oracle",
+      "summary": "Operative CRT column +7..+10 carries exact capture marks across rows 1..6: 1/1*, 1*/2, 0/2*, 0/3, 0/3*, 0/3.",
+      "tests": [
+        "tests/compliance/oracles/oracles.test.ts",
+        "tests/compliance/errata/errata-faq.test.ts"
+      ],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-04",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "oracle",
+      "summary": "Hostile Residents schema supports all species combat profiles including wild firefight profiles.",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-05",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "Stop Rebellion (R) is legal on both rebellion and insurgent_controlled planets.",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-06",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "oracle",
+      "summary": "insurgent_controlled transition occurs strictly via Planet Control Matrix Note 1 at Interphase or scenario setup.",
+      "tests": [
+        "tests/compliance/oracles/oracles.test.ts",
+        "tests/compliance/errata/errata-faq.test.ts"
+      ],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-07",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "valuables_cache is strictly single_use and returns to the Possession Deck after first use.",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-08",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "mind_disruptor_bot disables only a detected enemy operative on the same planet (max 1/phase; passive intelligence never breaks).",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-09",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "Military Search in an Environ must commit and reveal all friendly military units present.",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-10",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "Aborted Diplomacy or Coup loyalty shifts can never trigger a planet into rebellion.",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-11",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "Insurgent possessions rearrange only at the start of the Insurgent Mission Phase (aside from acquisition and owner death/capture transport transfer).",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-12",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "oracle",
+      "summary": "Companions do not count toward hiding operative count in Hiding Value (only toward transport passenger capacity).",
+      "tests": [
+        "tests/compliance/oracles/oracles.test.ts",
+        "tests/compliance/errata/errata-faq.test.ts"
+      ],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-13",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "oracle",
+      "summary": "Only the current transport owner may pilot it, and Navigation >= 1 is required even for uncapped prototypes.",
+      "tests": [
+        "tests/compliance/oracles/oracles.test.ts",
+        "tests/compliance/errata/errata-faq.test.ts"
+      ],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-14",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "Owning planet controller may voluntarily reduce a planetary defense base level.",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-15",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "oracle",
+      "summary": "ecm_scrambler adds +4 Hiding Value even against multiple searching operatives.",
+      "tests": [
+        "tests/compliance/oracles/oracles.test.ts",
+        "tests/compliance/errata/errata-faq.test.ts"
+      ],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-16",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "oracle",
+      "summary": "sensor_scanner renders a Level 0 Up planetary defense base effectively Down under default faq_down mode.",
+      "tests": [
+        "tests/compliance/oracles/oracles.test.ts",
+        "tests/compliance/errata/errata-faq.test.ts"
+      ],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-17",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "Disabling the sole operative on one side of Operative Combat yields automatic capture or death (victor choice).",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-18",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "oracle",
+      "summary": "diplomatic_droid classifies as an object under default faq profile (0 companion slots, 0 transport seats).",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-19",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "stimulant_booster cannot boost a 0-rated stat and cannot modify a non-boostable conditional trait.",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-20",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "Hegemony eliteOfficer status grants transport replacement eligibility only (never planetary royalty).",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    },
+    {
+      "id": "ERR-21",
+      "status": "verified",
+      "sourceClass": "official",
+      "coverage": "engine",
+      "summary": "Wounded prisoners heal naturally at the end of their owning Player Turn when not subjected to interrogation.",
+      "tests": ["tests/compliance/errata/errata-faq.test.ts"],
+      "approvedBy": null,
+      "approvalRef": null
+    }
+  ]
+}

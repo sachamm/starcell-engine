@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json",
+  "title": "Starcell Engine Common Definitions",
+  "description": "Shared clean-room identifier and enum definitions for all Starcell campaign schemas.",
+  "$defs": {
+    "EntityId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "SemVer": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?$"
+    },
+    "Role": {
+      "type": "string",
+      "enum": ["insurgent", "hegemony"]
+    },
+    "RulesetTier": {
+      "type": "string",
+      "enum": ["star_system", "province", "galactic"]
+    },
+    "EnvironType": {
+      "type": "string",
+      "enum": ["urban", "wild", "liquid", "subterranean", "fire", "air"]
+    },
+    "ActionDeckSection": {
+      "type": "string",
+      "enum": ["urban", "wild", "special"]
+    },
+    "LoyaltyLevel": {
+      "type": "integer",
+      "enum": [-2, -1, 0, 1, 2]
+    },
+    "PlanetControlState": {
+      "type": "string",
+      "enum": [
+        "hegemony_controlled",
+        "rebellion",
+        "insurgent_controlled",
+        "rebellion_stopped"
+      ]
+    },
+    "PdbLevel": {
+      "type": "integer",
+      "enum": [0, 1, 2]
+    },
+    "PdbStatus": {
+      "type": "string",
+      "enum": ["up", "down"]
+    },
+    "CombatMode": {
+      "type": "string",
+      "enum": ["hand_to_hand", "firefight"]
+    },
+    "MissionCode": {
+      "type": "string",
+      "enum": ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "P", "Q", "R", "S", "T"]
+    }
+  }
+}

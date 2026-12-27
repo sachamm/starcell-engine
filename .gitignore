@@ -10,8 +10,10 @@ dist/
 build/
 out/
 coverage/
+playwright-report/
+test-results/
 
-# Dependencies (language-agnostic defaults until ADR 0002 picks stack)
+# Dependencies
 node_modules/
 .venv/
 __pycache__/
@@ -23,3 +25,13 @@ target/
 .env
 .env.local
 tmp/
+
+# External reference material (must stay out of the repo)
+reference/
+references/
+*.pdf
+*.doc
+*.docx
+*.epub
+*.zip
+*.bmp
