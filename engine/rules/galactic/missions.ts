@@ -394,7 +394,10 @@ export function hasAvailableInsurgentIntelReward(state: GalacticState): boolean 
   if (hasNextAssignment) return true;
 
   const hasHiddenHegemonyStack = Object.values(state.units).some(
-    (u) => u.role === "hegemony" && u.status === "on_map" && !u.revealed,
+    (u) =>
+      u.role === "hegemony" &&
+      u.status === "on_map" &&
+      (!u.revealed || u.revealedUntilTurnEnd === true),
   );
   return hasHiddenHegemonyStack;
 }
@@ -481,7 +484,7 @@ export function validateChooseIntelReward(
       u.role === "hegemony" &&
       u.status === "on_map" &&
       u.environId === rewardEnvironId &&
-      !u.revealed,
+      (!u.revealed || u.revealedUntilTurnEnd === true),
   );
   if (hiddenUnits.length === 0) {
     return {
@@ -561,7 +564,7 @@ export function applyChooseIntelReward(
       unit.role === "hegemony" &&
       unit.status === "on_map" &&
       unit.environId === action.reward.environId &&
-      !unit.revealed
+      (!unit.revealed || unit.revealedUntilTurnEnd === true)
     ) {
       updatedUnits[unit.id] = { ...unit, revealed: true, revealedUntilTurnEnd: false };
       revealedIds.push(unit.id);

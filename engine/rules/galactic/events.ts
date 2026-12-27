@@ -1715,12 +1715,20 @@ function applyGalacticEffectList(
 export function executeGalacticEventEffects(
   state: GalacticState,
   def: GalacticEventDef,
+  scope?: EffectExecutionScope,
 ): { readonly state: GalacticState; readonly appliedEffectKinds: readonly Effect["kind"][] } {
   if (def.effects.length === 0) {
     return { state, appliedEffectKinds: [] };
   }
   const appliedKinds: Effect["kind"][] = [];
-  const nextState = applyGalacticEffectList(state, def.effects, def.id, def.targetPhase, appliedKinds);
+  const nextState = applyGalacticEffectList(
+    state,
+    def.effects,
+    def.id,
+    def.targetPhase,
+    appliedKinds,
+    scope,
+  );
   return { state: nextState, appliedEffectKinds: appliedKinds };
 }
 
@@ -1839,6 +1847,7 @@ function doesEventTargetPhaseMatch(targetPhase: string, phases: readonly string[
 export function applyActiveGalacticEventsForPhase(
   state: GalacticState,
   phases: string | readonly string[],
+  options?: { readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string>> },
 ): GalacticStepResult {
   const phaseList = typeof phases === "string" ? [phases] : phases;
   let current = state;
@@ -1853,7 +1862,16 @@ export function applyActiveGalacticEventsForPhase(
       continue;
     }
 
-    const exec = executeGalacticEventEffects(current, def);
+    const chosenOptionId =
+      options?.chosenOptionIdByEventId !== undefined &&
+      Object.hasOwn(options.chosenOptionIdByEventId, def.id)
+        ? options.chosenOptionIdByEventId[def.id]
+        : undefined;
+    const exec = executeGalacticEventEffects(
+      current,
+      def,
+      chosenOptionId !== undefined ? { chosenOptionId } : undefined,
+    );
     current = exec.state;
 
     const beatRes = appendPresentationBeat(current, {

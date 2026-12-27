@@ -331,6 +331,7 @@ export function applyTier3HqDestruction(state: GalacticState): GalacticStepResul
       resourcePurchasesPermanentlyProhibited: true,
       inTransitDestinationEnvironId: null,
       inTransitDestinationPlanetId: null,
+      relocationDepartureDetected: false,
     },
   };
 
@@ -389,6 +390,7 @@ export function interruptHqRelocationOnHegemonyEntry(
       ...state.hq,
       inTransitDestinationEnvironId: null,
       inTransitDestinationPlanetId: null,
+      relocationDepartureDetected: false,
       cooldownRemainingPlayerTurns: interruptionCooldown,
     },
   };

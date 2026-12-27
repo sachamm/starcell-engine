@@ -1351,4 +1351,158 @@ describe("Milestone 2B — Galactic Setup, 4-Player-Turn FSM & Economy", () => {
     assert.equal(rtRes.units["a_elite"]?.status, "on_map");
     assert.equal(rtRes.units["z_elite"]?.status, "eliminated");
   });
+
+  it("supports player-chosen choose_one Galactic Events and resolves 2x4 HQ relocation disclosure at default checkpoint completion", () => {
+    const choiceImmediateEvent = {
+      id: "ge_player_choice_imm",
+      name: "Assembly Mandate",
+      targetPhase: "galactic_event",
+      visibility: "public" as const,
+      duration: "immediate" as const,
+      effects: [
+        {
+          kind: "choose_one" as const,
+          chooser: "phasing" as const,
+          onNoneFeasible: "skip" as const,
+          options: [
+            {
+              id: "opt_first",
+              effects: [{ kind: "set_loyalty" as const, level: 2 as const, allowTriggerRebellion: false as const }],
+            },
+            {
+              id: "opt_second",
+              effects: [{ kind: "set_loyalty" as const, level: -1 as const, allowTriggerRebellion: false as const }],
+            },
+          ],
+        },
+      ],
+    };
+    const choiceActiveEvent = {
+      ...choiceImmediateEvent,
+      id: "ge_player_choice_turn",
+      targetPhase: "movement",
+      duration: "until_game_turn_end" as const,
+    };
+
+    const eventBase = createGalacticTestState({
+      turn: 2,
+      stage: "galactic_event",
+      setupStage: "complete",
+    });
+    const eventState = {
+      ...eventBase,
+      galacticEvents: {
+        ...eventBase.galacticEvents,
+        catalog: {
+          ...eventBase.galacticEvents.catalog,
+          ge_player_choice_imm: choiceImmediateEvent,
+          ge_player_choice_turn: choiceActiveEvent,
+        },
+        drawPile: ["ge_player_choice_imm", "ge_player_choice_turn"],
+      },
+    };
+    assert.throws(() => resolveGalacticEventStage(eventState));
+    const afterImmediate = resolveGalacticEventStage(eventState, {
+      chosenOptionIdByEventId: { ge_player_choice_imm: "opt_second" },
+    }).state;
+    assert.equal(afterImmediate.stage, "resource_administration");
+    assert.equal(afterImmediate.planets["p_05"]?.loyalty, -1);
+
+    // Phase-targeted active event uses chosenOptionIdByEventId on revealAssignment & finishInsurgentPlayerTurn
+    const activeChoiceState = {
+      ...afterImmediate,
+      stage: "strategic_assignment" as const,
+      planets: {
+        ...afterImmediate.planets,
+        p_05: { ...afterImmediate.planets["p_05"]!, loyalty: 0 as const },
+      },
+      galacticEvents: {
+        ...afterImmediate.galacticEvents,
+        activeEvents: [
+          {
+            eventId: "ge_player_choice_turn",
+            name: "Assembly Mandate",
+            duration: "until_game_turn_end" as const,
+            drawnOnTurn: 2,
+            targetPhase: "movement",
+          },
+        ],
+      },
+    };
+    assert.equal(
+      validateGalacticAction(activeChoiceState, { kind: "galactic.revealAssignment" }).valid,
+      false,
+    );
+    const afterReveal = applyGalacticAction(activeChoiceState, {
+      kind: "galactic.revealAssignment",
+      chosenOptionIdByEventId: { ge_player_choice_turn: "opt_second" },
+    }).state;
+    assert.equal(afterReveal.planets["p_05"]?.loyalty, -1);
+
+    // 2. Default runHegemonyCheckpoint HQ relocation 2x4 disclosure matrix
+    const relocBase = createGalacticTestState({
+      turn: 3,
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+      hqMode: "relocatable_extension",
+    });
+    const inTransitRevealed = {
+      ...relocBase,
+      hq: {
+        ...relocBase.hq,
+        locationPlanetId: "p_05",
+        locationEnvironId: "env_p_05",
+        inTransitDestinationPlanetId: "p_06",
+        inTransitDestinationEnvironId: "env_p_06",
+        revealed: true,
+        relocationDepartureDetected: false,
+      },
+    };
+
+    // Previously revealed + neither detected -> silent clear BEFORE victory eval (no instant defeat!)
+    const undetectedRes = runHegemonyCheckpoint(inTransitRevealed, {
+      relocationArrivalDetected: false,
+    });
+    assert.equal(undetectedRes.state.hq.locationEnvironId, "env_p_06");
+    assert.equal(undetectedRes.state.hq.revealed, false);
+    assert.equal(undetectedRes.state.outcome, null);
+    assert.equal(
+      undetectedRes.beats.some((b) => b.kind === "hq.relocation_confirmed"),
+      false,
+    );
+
+    // Previously revealed + arrival detected -> stays revealed -> triggers instant_exposed_hq_zero_planets defeat
+    const arrivalDetectedRes = runHegemonyCheckpoint(inTransitRevealed, {
+      relocationArrivalDetected: true,
+    });
+    assert.equal(arrivalDetectedRes.state.hq.locationEnvironId, "env_p_06");
+    assert.equal(arrivalDetectedRes.state.hq.revealed, true);
+    assert.equal(arrivalDetectedRes.state.outcome?.reason, "instant_exposed_hq_zero_planets");
+    assert.equal(
+      arrivalDetectedRes.beats.some((b) => b.kind === "hq.relocation_confirmed"),
+      true,
+    );
+
+    // Previously revealed + departure detected -> stays revealed
+    const depDetectedRes = runHegemonyCheckpoint(
+      {
+        ...inTransitRevealed,
+        hq: { ...inTransitRevealed.hq, relocationDepartureDetected: true },
+      },
+      { relocationArrivalDetected: false },
+    );
+    assert.equal(depDetectedRes.state.hq.revealed, true);
+    assert.equal(depDetectedRes.state.outcome?.reason, "instant_exposed_hq_zero_planets");
+
+    // Previously unrevealed + arrival detected -> remains unrevealed
+    const unrevealedArrivalRes = runHegemonyCheckpoint(
+      {
+        ...inTransitRevealed,
+        hq: { ...inTransitRevealed.hq, revealed: false },
+      },
+      { relocationArrivalDetected: true },
+    );
+    assert.equal(unrevealedArrivalRes.state.hq.revealed, false);
+    assert.equal(unrevealedArrivalRes.state.outcome, null);
+  });
 });

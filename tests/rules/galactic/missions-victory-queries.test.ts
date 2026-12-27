@@ -1321,4 +1321,53 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     assert.equal(namedProv.kind, "exact");
     assert.equal(namedProv.value.emergencyMovePermitted, true);
   });
+
+  it("upgrades temporarily revealed units in the selected stack to non-turn-limited visibility on reveal_hegemony_stack", () => {
+    const base = createGalacticTestState({
+      turn: 3,
+      stage: "pt4_hegemony",
+      setupStage: "complete",
+    });
+    const state = {
+      ...base,
+      pendingIntelRewardRole: "insurgent" as const,
+      units: {
+        u_concealed: {
+          id: "u_concealed",
+          templateId: "heg_vet",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_06",
+          environId: "env_p_06",
+          status: "on_map" as const,
+          revealed: false,
+          revealedUntilTurnEnd: false,
+        },
+        u_temp_revealed: {
+          id: "u_temp_revealed",
+          templateId: "heg_elite",
+          role: "hegemony" as const,
+          provinceId: "prov_1",
+          planetId: "p_06",
+          environId: "env_p_06",
+          status: "on_map" as const,
+          revealed: true,
+          revealedUntilTurnEnd: true,
+        },
+      },
+    };
+    const afterIntel = applyGalacticAction(state, {
+      kind: "galactic.chooseIntelReward",
+      reward: { kind: "reveal_hegemony_stack", environId: "env_p_06" },
+    }).state;
+    assert.equal(afterIntel.units["u_concealed"]?.revealed, true);
+    assert.equal(afterIntel.units["u_concealed"]?.revealedUntilTurnEnd, false);
+    assert.equal(afterIntel.units["u_temp_revealed"]?.revealed, true);
+    assert.equal(afterIntel.units["u_temp_revealed"]?.revealedUntilTurnEnd, false);
+
+    // PT4 end-of-turn cleanup must preserve visibility for BOTH units
+    const afterPt4 = runHegemonyCheckpoint(afterIntel).state;
+    assert.equal(afterPt4.units["u_concealed"]?.revealed, true);
+    assert.equal(afterPt4.units["u_temp_revealed"]?.revealed, true);
+  });
 });

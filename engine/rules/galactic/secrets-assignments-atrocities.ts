@@ -494,7 +494,7 @@ export function areStrategicAssignmentRestrictionsActive(state: GalacticState): 
 
 export function validateRevealAssignment(
   state: GalacticState,
-  _action: RevealAssignmentAction,
+  action: RevealAssignmentAction,
 ): GalacticValidationResult {
   if (state.stage !== "strategic_assignment") {
     return {
@@ -509,6 +509,33 @@ export function validateRevealAssignment(
       valid: false,
       reason: "14-card Strategic Assignment deck is exhausted; reconstructAssignments is required first.",
     };
+  }
+  const pt1Phases = ["pt1_insurgent", "player_turn", "movement"];
+  for (const active of state.galacticEvents.activeEvents) {
+    const def = state.galacticEvents.catalog[active.eventId];
+    if (
+      def === undefined ||
+      def.effects.length === 0 ||
+      (def.targetPhase !== "any" && !pt1Phases.includes(def.targetPhase))
+    ) {
+      continue;
+    }
+    const chosenOptionId =
+      action.chosenOptionIdByEventId !== undefined &&
+      Object.hasOwn(action.chosenOptionIdByEventId, def.id)
+        ? action.chosenOptionIdByEventId[def.id]
+        : undefined;
+    const missingChoice = findRequiredPlayerChoiceOptions(
+      state,
+      def.effects,
+      chosenOptionId !== undefined ? { chosenOptionId } : undefined,
+    );
+    if (missingChoice !== null) {
+      return {
+        valid: false,
+        reason: `Active Galactic Event "${def.id}" requires an explicit chosenOptionIdByEventId["${def.id}"] (${missingChoice.chooser}) among: ${missingChoice.feasibleOptionIds.join(", ")}.`,
+      };
+    }
   }
   return { valid: true };
 }
@@ -550,11 +577,13 @@ export function applyRevealAssignment(
         liftedOnTurn: state.turn,
       },
     });
-    const pt1Events = applyActiveGalacticEventsForPhase(clearPhaseDisabledOperatives(withBeat), [
-      "pt1_insurgent",
-      "player_turn",
-      "movement",
-    ]);
+    const pt1Events = applyActiveGalacticEventsForPhase(
+      clearPhaseDisabledOperatives(withBeat),
+      ["pt1_insurgent", "player_turn", "movement"],
+      action.chosenOptionIdByEventId !== undefined
+        ? { chosenOptionIdByEventId: action.chosenOptionIdByEventId }
+        : undefined,
+    );
     return { state: pt1Events.state, beats: [beat, ...pt1Events.beats] };
   }
 
@@ -592,11 +621,13 @@ export function applyRevealAssignment(
     },
   });
 
-  const pt1Events = applyActiveGalacticEventsForPhase(clearPhaseDisabledOperatives(withBeat), [
-    "pt1_insurgent",
-    "player_turn",
-    "movement",
-  ]);
+  const pt1Events = applyActiveGalacticEventsForPhase(
+    clearPhaseDisabledOperatives(withBeat),
+    ["pt1_insurgent", "player_turn", "movement"],
+    action.chosenOptionIdByEventId !== undefined
+      ? { chosenOptionIdByEventId: action.chosenOptionIdByEventId }
+      : undefined,
+  );
   return { state: pt1Events.state, beats: [beat, ...pt1Events.beats] };
 }
 

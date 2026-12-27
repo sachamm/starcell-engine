@@ -15,6 +15,7 @@
 
 import type { EntityId, EnvironId, PlanetId, UnitId, UnitTemplateId } from "../../core/ids.js";
 import type { PresentationBeat } from "../../core/presentation.js";
+import { rollDie } from "../../core/rng.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { getScheduledTaxSlotForTurn, isProvincialCapitalLost } from "./economy.js";
 import {
@@ -42,6 +43,10 @@ import { evaluateGalacticVictory } from "./victory.js";
 
 export interface RelocationRecheckHook {
   (state: GalacticState): GalacticStepResult;
+}
+
+export interface GalacticEventChoiceOptions {
+  readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string>>;
 }
 
 function finalizeImmediateVictoryIfTriggered(
@@ -240,7 +245,10 @@ export function applySetupDeploy(
  * `PresentationBeat` (NEVER opens a blocking `DecisionKind`).
  * Advances FSM into Stage 2 (`resource_administration`), skipping taxation on Turn 1.
  */
-export function resolveGalacticEventStage(state: GalacticState): GalacticStepResult {
+export function resolveGalacticEventStage(
+  state: GalacticState,
+  options?: GalacticEventChoiceOptions,
+): GalacticStepResult {
   if (state.stage !== "galactic_event") {
     throw new Error(`Cannot resolve Galactic Event stage from stage "${state.stage}".`);
   }
@@ -267,7 +275,16 @@ export function resolveGalacticEventStage(state: GalacticState): GalacticStepRes
       let appliedEffectKinds: readonly string[] = [];
       if (def.duration === "immediate") {
         // Execute immediate declarative effects BEFORE marking the event resolved.
-        const exec = executeGalacticEventEffects(nextState, def);
+        const chosenOptionId =
+          options?.chosenOptionIdByEventId !== undefined &&
+          Object.hasOwn(options.chosenOptionIdByEventId, def.id)
+            ? options.chosenOptionIdByEventId[def.id]
+            : undefined;
+        const exec = executeGalacticEventEffects(
+          nextState,
+          def,
+          chosenOptionId !== undefined ? { chosenOptionId } : undefined,
+        );
         nextState = exec.state;
         appliedEffectKinds = exec.appliedEffectKinds;
         resolvedEventIds = [...nextState.galacticEvents.resolvedEventIds, def.id];
@@ -334,6 +351,7 @@ export function resolveGalacticEventStage(state: GalacticState): GalacticStepRes
   const adminEventRes = applyActiveGalacticEventsForPhase(
     immediateWinCheck.state,
     "resource_administration",
+    options,
   );
   return finalizeImmediateVictoryIfTriggered(adminEventRes.state, [
     ...immediateWinCheck.beats,
@@ -379,7 +397,10 @@ export function skipUnavailableTaxation(state: GalacticState): GalacticStepResul
 /**
  * Transitions from Resource Administration into Stage 3 (Strategic Assignment Stage).
  */
-export function finishResourceAdministrationStage(state: GalacticState): GalacticStepResult {
+export function finishResourceAdministrationStage(
+  state: GalacticState,
+  options?: GalacticEventChoiceOptions,
+): GalacticStepResult {
   if (state.stage !== "resource_administration") {
     throw new Error(`Cannot finish Resource Administration from stage "${state.stage}".`);
   }
@@ -403,6 +424,7 @@ export function finishResourceAdministrationStage(state: GalacticState): Galacti
   const phaseEvents = applyActiveGalacticEventsForPhase(
     clearPhaseDisabledOperatives(withBeat),
     "strategic_assignment",
+    options,
   );
   return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [beat, ...phaseEvents.beats]);
 }
@@ -475,7 +497,10 @@ function clearPlayerTurnTransientFlags(state: GalacticState): GalacticState {
  * - Decrements HQ cooldown by 1 at end of Player Turn.
  * - Advances `turnSlot` (`1 -> 2` or `3 -> 4`) and switches `activeRole` to `"hegemony"`.
  */
-export function finishInsurgentPlayerTurn(state: GalacticState): GalacticStepResult {
+export function finishInsurgentPlayerTurn(
+  state: GalacticState,
+  options?: GalacticEventChoiceOptions,
+): GalacticStepResult {
   if (state.stage !== "pt1_insurgent" && state.stage !== "pt3_insurgent") {
     throw new Error(`Cannot finish Insurgent Player Turn from stage "${state.stage}".`);
   }
@@ -506,11 +531,11 @@ export function finishInsurgentPlayerTurn(state: GalacticState): GalacticStepRes
     },
   });
 
-  const phaseEvents = applyActiveGalacticEventsForPhase(withBeat, [
-    nextStage,
-    "player_turn",
-    "movement",
-  ]);
+  const phaseEvents = applyActiveGalacticEventsForPhase(
+    withBeat,
+    [nextStage, "player_turn", "movement"],
+    options,
+  );
   return finalizeImmediateVictoryIfTriggered(phaseEvents.state, [beat, ...phaseEvents.beats]);
 }
 
@@ -527,6 +552,8 @@ export function runHegemonyCheckpoint(
   state: GalacticState,
   options?: {
     readonly relocationRecheckHook?: RelocationRecheckHook;
+    readonly relocationArrivalDetected?: boolean;
+    readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string>>;
   },
 ): GalacticStepResult {
   const isMidTurn = state.stage === "pt2_hegemony" || state.stage === "mid_turn_checkpoint";
@@ -576,6 +603,35 @@ export function runHegemonyCheckpoint(
       !destinationOccupiedByHegemony;
 
     if (destinationValid) {
+      const departureDetected = Boolean(current.hq.relocationDepartureDetected);
+      let arrivalDetected: boolean;
+      if (options?.relocationArrivalDetected !== undefined) {
+        arrivalDetected = options.relocationArrivalDetected;
+      } else {
+        const hasHegemonyOnPlanet =
+          Object.values(current.units).some(
+            (unit) =>
+              unit.status === "on_map" &&
+              unit.role === "hegemony" &&
+              unit.planetId === destPlanetId,
+          ) ||
+          Object.values(current.operatives).some(
+            (op) =>
+              op.role === "hegemony" &&
+              (op.lane === "military_stack" || op.lane === "mission_stack") &&
+              op.planetId === destPlanetId,
+          );
+        if (hasHegemonyOnPlanet) {
+          const draw = rollDie(current.rng, 6, "dice");
+          current = { ...current, rng: draw.next };
+          arrivalDetected = draw.value === 1;
+        } else {
+          arrivalDetected = false;
+        }
+      }
+      const wasRevealed = current.hq.revealed;
+      const anyDetection = departureDetected || arrivalDetected;
+      const nextRevealed = wasRevealed && anyDetection;
       current = {
         ...current,
         hq: {
@@ -584,8 +640,27 @@ export function runHegemonyCheckpoint(
           locationPlanetId: destPlanetId,
           inTransitDestinationEnvironId: null,
           inTransitDestinationPlanetId: null,
+          relocationDepartureDetected: false,
+          revealed: nextRevealed,
         },
       };
+      if (wasRevealed && anyDetection) {
+        const confirmBeat = appendPresentationBeat(current, {
+          kind: "hq.relocation_confirmed",
+          actorRole: "hegemony",
+          procedureRoot: "galactic.checkpoint",
+          summary: `HQ confirmed at ${destEnvironId}, T${current.turn}`,
+          detail: {
+            environId: destEnvironId,
+            planetId: destPlanetId,
+            departureDetected,
+            arrivalDetected,
+          },
+          patches: [makePatch("hq_revealed", [destPlanetId])],
+        });
+        current = confirmBeat.state;
+        beats.push(confirmBeat.beat);
+      }
     } else {
       // Failed destination recheck retains origin, cancels transit, and replaces remaining
       // cooldown with the Tier 3 interruption cooldown (4 Player Turns or override) strictly
@@ -598,6 +673,7 @@ export function runHegemonyCheckpoint(
           ...current.hq,
           inTransitDestinationEnvironId: null,
           inTransitDestinationPlanetId: null,
+          relocationDepartureDetected: false,
           cooldownRemainingPlayerTurns: interruptionCooldown,
         },
       };
@@ -607,10 +683,15 @@ export function runHegemonyCheckpoint(
   // Sub-step 2: `control_and_cleanup`
   executedSubSteps.push("control_and_cleanup");
   current = clearPhaseDisabledOperatives(current);
-  const checkpointEventRes = applyActiveGalacticEventsForPhase(current, [
-    isMidTurn ? "mid_turn_checkpoint" : "end_of_turn_checkpoint",
-    "checkpoint",
-  ]);
+  const eventChoiceOptions: GalacticEventChoiceOptions | undefined =
+    options?.chosenOptionIdByEventId !== undefined
+      ? { chosenOptionIdByEventId: options.chosenOptionIdByEventId }
+      : undefined;
+  const checkpointEventRes = applyActiveGalacticEventsForPhase(
+    current,
+    [isMidTurn ? "mid_turn_checkpoint" : "end_of_turn_checkpoint", "checkpoint"],
+    eventChoiceOptions,
+  );
   current = checkpointEventRes.state;
   beats.push(...checkpointEventRes.beats);
 
@@ -805,11 +886,11 @@ export function runHegemonyCheckpoint(
         subSteps: executedSubSteps,
       },
     });
-    const pt3Events = applyActiveGalacticEventsForPhase(beatRes.state, [
-      "pt3_insurgent",
-      "player_turn",
-      "movement",
-    ]);
+    const pt3Events = applyActiveGalacticEventsForPhase(
+      beatRes.state,
+      ["pt3_insurgent", "player_turn", "movement"],
+      eventChoiceOptions,
+    );
     return finalizeImmediateVictoryIfTriggered(pt3Events.state, [
       ...beats,
       beatRes.beat,

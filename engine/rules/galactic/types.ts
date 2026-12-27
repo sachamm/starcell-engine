@@ -293,6 +293,7 @@ export interface GalacticHqState {
    */
   readonly inTransitDestinationEnvironId: EnvironId | null;
   readonly inTransitDestinationPlanetId: PlanetId | null;
+  readonly relocationDepartureDetected?: boolean;
   readonly cooldownRemainingPlayerTurns: number;
 }
 
@@ -477,6 +478,7 @@ export interface AdjustPdbPostureAction {
 
 export interface RevealAssignmentAction {
   readonly kind: "galactic.revealAssignment";
+  readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string>>;
 }
 
 export interface ReconstructAssignmentsAction {
