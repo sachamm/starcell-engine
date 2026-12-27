@@ -1,0 +1,143 @@
+import type { UnitTemplateDef } from "../campaign.js";
+import { compareOrdinal } from "../canonical.js";
+import type { RevealGrant, RevealGrantExpiry } from "../events.js";
+import type { EntityId, EnvironId, Role, UnitId, UnitTemplateId } from "../ids.js";
+import type { StarSystemBoardState, UnitState } from "../state.js";
+import type {
+  ObservedConcealedStack,
+  ObservedMilitaryEntry,
+  ObservedRevealedUnit,
+} from "./types.js";
+
+export interface MilitaryProjectionOptions {
+  readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
+  readonly keepMobileRevealed?: boolean;
+  readonly revealGrants?: readonly RevealGrant[];
+}
+
+export type RevealExpiryTrigger =
+  | { readonly kind: "end_of_combat"; readonly combatId: EntityId }
+  | { readonly kind: "end_of_search"; readonly searchId: EntityId }
+  | { readonly kind: "end_of_turn"; readonly turn: number };
+
+/**
+ * Returns true iff at least one active RevealGrant authorizes `viewerRole` to inspect `entityId`.
+ */
+export function hasActiveRevealGrant(
+  grants: readonly RevealGrant[] | undefined,
+  entityId: EntityId,
+  viewerRole: Role,
+): boolean {
+  if (grants === undefined || grants.length === 0) {
+    return false;
+  }
+  return grants.some((g) => g.targetEntityId === entityId && g.viewerRole === viewerRole);
+}
+
+/**
+ * Expires only the grants matching `trigger`. Overlapping grants (e.g., combat + end_of_turn)
+ * remain active independently so reconcealment occurs only after the final applicable grant expires.
+ */
+export function expireRevealGrants(
+  grants: readonly RevealGrant[],
+  trigger: RevealExpiryTrigger,
+): RevealGrant[] {
+  return grants.filter((grant) => !doesExpiryMatch(grant.expiry, trigger));
+}
+
+function doesExpiryMatch(expiry: RevealGrantExpiry, trigger: RevealExpiryTrigger): boolean {
+  if (expiry.kind === "permanent") {
+    return false;
+  }
+  if (expiry.kind === "end_of_combat" && trigger.kind === "end_of_combat") {
+    return expiry.combatId === trigger.combatId;
+  }
+  if (expiry.kind === "end_of_search" && trigger.kind === "end_of_search") {
+    return expiry.searchId === trigger.searchId;
+  }
+  if (expiry.kind === "end_of_turn" && trigger.kind === "end_of_turn") {
+    return expiry.turn <= trigger.turn;
+  }
+  return false;
+}
+
+function isUnitVisibleToViewer(
+  unit: UnitState,
+  viewerRole: Role,
+  template: UnitTemplateDef | undefined,
+  options: MilitaryProjectionOptions,
+): boolean {
+  if (unit.role === viewerRole) {
+    return true;
+  }
+  if (unit.revealed) {
+    return true;
+  }
+  if (options.keepMobileRevealed === true) {
+    return true;
+  }
+  if (hasActiveRevealGrant(options.revealGrants, unit.id, viewerRole)) {
+    return true;
+  }
+  // If template explicitly marks hiddenStrength: false, unit is publicly visible.
+  // If template is omitted in minimal test fixtures, default to concealed for enemy units.
+  if (template !== undefined && !template.hiddenStrength) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Projects on-map military units in `environId` for `viewerRole`:
+ * - Friendly units and revealed enemy units project as `revealed_unit` sorted by ordinal unitId.
+ * - Unrevealed enemy units aggregate into a single `concealed_stack` per role without leaking
+ *   individual unit IDs, templates, or strengths.
+ */
+export function projectEnvironMilitary(
+  board: StarSystemBoardState,
+  environId: EnvironId,
+  viewerRole: Role,
+  options: MilitaryProjectionOptions = {},
+): ObservedMilitaryEntry[] {
+  const revealed: ObservedRevealedUnit[] = [];
+  const concealedCounts = new Map<Role, number>();
+
+  const unitsInEnviron: UnitState[] = [];
+  for (const unit of Object.values(board.units)) {
+    if (unit.status === "on_map" && unit.environId === environId) {
+      unitsInEnviron.push(unit);
+    }
+  }
+  unitsInEnviron.sort((a, b) => compareOrdinal(a.id, b.id));
+
+  for (const unit of unitsInEnviron) {
+    const template = options.unitTemplatesById?.get(unit.templateId);
+    if (isUnitVisibleToViewer(unit, viewerRole, template, options)) {
+      revealed.push({
+        kind: "revealed_unit",
+        unitId: unit.id,
+        templateId: unit.templateId,
+        role: unit.role,
+        environCombat: template?.environCombat ?? 0,
+        mobile: template?.mobile ?? false,
+      });
+    } else {
+      concealedCounts.set(unit.role, (concealedCounts.get(unit.role) ?? 0) + 1);
+    }
+  }
+
+  const concealed: ObservedConcealedStack[] = [];
+  for (const role of ["insurgent", "hegemony"] as const) {
+    const count = concealedCounts.get(role);
+    if (count !== undefined && count > 0) {
+      concealed.push({
+        kind: "concealed_stack",
+        environId,
+        role,
+        count,
+      });
+    }
+  }
+
+  return [...revealed, ...concealed];
+}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createInitialGameState, LocalGameHost } from "../engine/core/host.js";
-import { projectStateForSide } from "../engine/core/projection.js";
+import { projectStateForSide } from "../engine/core/projection/index.js";
 
 test("projectStateForSide hides unrevealed secret base and masks opponent pendingDecisions", () => {
   const state = createInitialGameState({

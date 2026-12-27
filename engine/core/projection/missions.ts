@@ -1,0 +1,29 @@
+import { compareOrdinal } from "../canonical.js";
+import type { EnvironId, Role } from "../ids.js";
+import type { StarSystemBoardState } from "../state.js";
+import type { ObservedMissionGroup } from "./types.js";
+
+/**
+ * Projects active mission groups in `environId` for `viewerRole`.
+ * Phase 1 enforces `missionAssignmentsVisible: true`; member lists and groups are sorted
+ * deterministically by ordinal ID. Never exposes undeclared possessions.
+ */
+export function projectEnvironMissionGroups(
+  board: StarSystemBoardState,
+  environId: EnvironId,
+  _viewerRole: Role,
+): ObservedMissionGroup[] {
+  return Object.values(board.missionGroups)
+    .filter((group) => group.environId === environId && !group.completed)
+    .sort((a, b) => compareOrdinal(a.id, b.id))
+    .map((group) => ({
+      id: group.id,
+      role: group.role,
+      environId: group.environId,
+      missionCode: group.missionCode,
+      memberIds: [...group.memberIds].sort(compareOrdinal),
+      isCamp: group.isCamp,
+      accumulatedLetters: group.accumulatedLetters,
+      aborted: group.aborted,
+    }));
+}
