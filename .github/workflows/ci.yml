@@ -29,6 +29,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - name: Build production UI bundle
+        run: npx vite build
       - name: Run 100-game live soak smoke
         run: node dist/scripts/soak-star-system.js --live-mode --games 100 --shard 0 --shards 1 --seed 1
 

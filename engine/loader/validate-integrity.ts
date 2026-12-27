@@ -6,9 +6,13 @@ import type {
   InstantVictoryPredicate,
   MissionDef,
   RollTableRow,
+  TransportDef,
 } from "../core/campaign.js";
 import type { RulesTier } from "../core/config.js";
 import type { MissionCode, Role } from "../core/ids.js";
+import { findUnsafePrototypeKeys, UNSAFE_PROTOTYPE_KEYS } from "./validate-schemas.js";
+
+const MAX_UNIT_COUNT = 1000;
 
 /**
  * Browser-safe referential integrity, roll_table partition, ignore_event tag,
@@ -215,6 +219,7 @@ export function filterActionCardLettersForTier(
 
 export function validateCampaignReferentialIntegrity(pack: CampaignPack): readonly string[] {
   const errors: string[] = [];
+  errors.push(...findUnsafePrototypeKeys(pack, ""));
 
   // 1. Collect all unique entity IDs
   const systemIds = checkUniqueIds(pack.galaxy.systems, "galaxy.systems", errors);
@@ -269,8 +274,10 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
     unitTiersById.set(u.id, u.availableTiers);
   }
   const transportRoleById = new Map<string, Role>();
+  const transportById = new Map<string, TransportDef>();
   for (const t of pack.possessions.transports) {
     transportRoleById.set(t.id, t.role);
+    transportById.set(t.id, t);
   }
 
   // 2. Collect static tags U fallbackTags across all action card events
@@ -318,6 +325,15 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
         errors.push(
           `galaxy.systems[${s}].planets[${p}].sovereignId: unknown sovereign "${planet.sovereignId}".`,
         );
+      }
+      if (planet.starFaringPopulations !== undefined) {
+        for (const popId of planet.starFaringPopulations) {
+          if (UNSAFE_PROTOTYPE_KEYS.has(popId)) {
+            errors.push(
+              `galaxy.systems[${s}].planets[${p}].starFaringPopulations: forbidden prototype key "${popId}".`,
+            );
+          }
+        }
       }
 
       for (let e = 0; e < planet.environs.length; e += 1) {
@@ -367,11 +383,47 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
     }
   }
 
+  const populationHomeworldsMap = new Map<string, readonly string[]>();
   if (pack.galaxy.populationHomeworlds !== undefined) {
-    for (const [popId, homePlanetIds] of Object.entries(pack.galaxy.populationHomeworlds)) {
+    for (const popId of Object.getOwnPropertyNames(pack.galaxy.populationHomeworlds)) {
+      if (!Object.hasOwn(pack.galaxy.populationHomeworlds, popId)) {
+        continue;
+      }
+      if (UNSAFE_PROTOTYPE_KEYS.has(popId)) {
+        errors.push(`galaxy.populationHomeworlds.${popId}: forbidden prototype key "${popId}".`);
+        continue;
+      }
+      const homePlanetIds = pack.galaxy.populationHomeworlds[popId];
+      if (!Array.isArray(homePlanetIds)) {
+        continue;
+      }
+      populationHomeworldsMap.set(popId, homePlanetIds);
       for (const pId of homePlanetIds) {
         if (!planetIds.has(pId)) {
           errors.push(`galaxy.populationHomeworlds.${popId}: unknown planet "${pId}".`);
+        }
+      }
+    }
+  }
+  // L-P1-3: Validate starFaringPopulations against populationHomeworlds using prototype-safe Map lookups
+  if (populationHomeworldsMap.size > 0) {
+    for (let s = 0; s < pack.galaxy.systems.length; s += 1) {
+      const sys = pack.galaxy.systems[s]!;
+      for (let p = 0; p < sys.planets.length; p += 1) {
+        const planet = sys.planets[p]!;
+        if (planet.starFaringPopulations === undefined) {
+          continue;
+        }
+        for (const popId of planet.starFaringPopulations) {
+          if (UNSAFE_PROTOTYPE_KEYS.has(popId)) {
+            continue;
+          }
+          const declaredHomeworlds = populationHomeworldsMap.get(popId);
+          if (declaredHomeworlds === undefined) {
+            errors.push(
+              `galaxy.systems[${s}].planets[${p}].starFaringPopulations: unknown star-faring population "${popId}" not declared in galaxy.populationHomeworlds.`,
+            );
+          }
         }
       }
     }
@@ -411,13 +463,26 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
 
   // 4. Factions integrity
   const factionRoles = new Set<Role>();
+  const factionUnitPoolLimitsByRole = new Map<Role, ReadonlyMap<string, number>>();
   for (let f = 0; f < pack.factions.factions.length; f += 1) {
     const faction = pack.factions.factions[f]!;
     if (factionRoles.has(faction.role)) {
       errors.push(`factions.factions[${f}]: duplicate faction role "${faction.role}".`);
     }
     factionRoles.add(faction.role);
+    const roleLimits = new Map<string, number>();
     for (const unitId of Object.keys(faction.unitPoolLimits)) {
+      if (!Object.hasOwn(faction.unitPoolLimits, unitId)) {
+        continue;
+      }
+      const limit = faction.unitPoolLimits[unitId]!;
+      if (!Number.isSafeInteger(limit) || limit < 0 || limit > MAX_UNIT_COUNT) {
+        errors.push(
+          `factions.factions[${f}].unitPoolLimits.${unitId}: limit (${String(limit)}) must be a safe integer in [0, ${MAX_UNIT_COUNT}].`,
+        );
+      } else {
+        roleLimits.set(unitId, limit);
+      }
       if (!unitIds.has(unitId)) {
         errors.push(`factions.factions[${f}].unitPoolLimits.${unitId}: unknown unitTemplateId.`);
       } else if (unitRoleById.get(unitId) !== faction.role) {
@@ -426,6 +491,7 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
         );
       }
     }
+    factionUnitPoolLimitsByRole.set(faction.role, roleLimits);
   }
   if (!factionRoles.has("insurgent") || !factionRoles.has("hegemony")) {
     errors.push('factions.factions: must define both "insurgent" and "hegemony" roles.');
@@ -561,6 +627,15 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
       } else if (characterRoleById.get(tr.exclusivePilotId) !== tr.role) {
         errors.push(`${base}.exclusivePilotId: operative "${tr.exclusivePilotId}" role mismatch.`);
       }
+    }
+    if (
+      tr.ownerOperativeId !== undefined &&
+      tr.exclusivePilotId !== undefined &&
+      tr.ownerOperativeId !== tr.exclusivePilotId
+    ) {
+      errors.push(
+        `${base}: ownerOperativeId "${tr.ownerOperativeId}" is incompatible with exclusivePilotId "${tr.exclusivePilotId}".`,
+      );
     }
   }
 
@@ -755,8 +830,24 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
     const startingOps = new Set<string>();
     for (const role of ["hegemony", "insurgent"] as const) {
       const side = scn.startingForces[role];
+      const roleStartingOps = new Set<string>(side.operativeIds);
+      const rolePoolLimits = factionUnitPoolLimitsByRole.get(role);
+      const aggregateStartingUnits = new Map<string, number>();
+
       for (let u = 0; u < side.units.length; u += 1) {
-        const unitId = side.units[u]!.unitTemplateId;
+        const entry = side.units[u]!;
+        const unitId = entry.unitTemplateId;
+        if (
+          !Number.isSafeInteger(entry.count) ||
+          entry.count < 1 ||
+          entry.count > MAX_UNIT_COUNT
+        ) {
+          errors.push(
+            `${base}.startingForces.${role}.units[${u}].count: count (${String(entry.count)}) must be a safe integer in [1, ${MAX_UNIT_COUNT}].`,
+          );
+        } else {
+          aggregateStartingUnits.set(unitId, (aggregateStartingUnits.get(unitId) ?? 0) + entry.count);
+        }
         if (!unitIds.has(unitId)) {
           errors.push(`${base}.startingForces.${role}.units[${u}]: unknown unitTemplateId "${unitId}".`);
         } else if (unitRoleById.get(unitId) !== role) {
@@ -767,6 +858,18 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
           );
         }
       }
+
+      if (rolePoolLimits !== undefined) {
+        for (const [unitId, totalCount] of aggregateStartingUnits.entries()) {
+          const limit = rolePoolLimits.get(unitId);
+          if (limit !== undefined && totalCount > limit) {
+            errors.push(
+              `${base}.startingForces.${role}.units: aggregate count (${totalCount}) for unit "${unitId}" exceeds faction unitPoolLimits (${limit}).`,
+            );
+          }
+        }
+      }
+
       for (const opId of side.operativeIds) {
         if (!characterIds.has(opId)) {
           errors.push(`${base}.startingForces.${role}.operativeIds: unknown operative "${opId}".`);
@@ -775,11 +878,79 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
         }
         startingOps.add(opId);
       }
+
+      const seenRoleTransports = new Set<string>();
+      const ownerToTransport = new Map<string, string>();
+      const exclusivePilotToTransport = new Map<string, string>();
       for (const trId of side.transportIds) {
+        if (seenRoleTransports.has(trId)) {
+          errors.push(
+            `${base}.startingForces.${role}.transportIds: duplicate starting transport "${trId}".`,
+          );
+          continue;
+        }
+        seenRoleTransports.add(trId);
         if (!transportIds.has(trId)) {
           errors.push(`${base}.startingForces.${role}.transportIds: unknown transport "${trId}".`);
-        } else if (transportRoleById.get(trId) !== role) {
+          continue;
+        }
+        if (transportRoleById.get(trId) !== role) {
           errors.push(`${base}.startingForces.${role}.transportIds: transport "${trId}" role mismatch.`);
+          continue;
+        }
+        const trDef = transportById.get(trId);
+        if (trDef === undefined) {
+          continue;
+        }
+        if (trDef.ownerOperativeId !== undefined) {
+          if (!roleStartingOps.has(trDef.ownerOperativeId)) {
+            errors.push(
+              `${base}.startingForces.${role}.transportIds: transport "${trId}" ownerOperativeId "${trDef.ownerOperativeId}" is not an active starting ${role} operative.`,
+            );
+          }
+          const existingOwned = ownerToTransport.get(trDef.ownerOperativeId);
+          if (existingOwned !== undefined) {
+            errors.push(
+              `${base}.startingForces.${role}.transportIds: operative "${trDef.ownerOperativeId}" cannot own multiple starting transports ("${existingOwned}" and "${trId}").`,
+            );
+          } else {
+            ownerToTransport.set(trDef.ownerOperativeId, trId);
+          }
+          const existingExclusive = exclusivePilotToTransport.get(trDef.ownerOperativeId);
+          if (existingExclusive !== undefined && existingExclusive !== trId) {
+            errors.push(
+              `${base}.startingForces.${role}.transportIds: operative "${trDef.ownerOperativeId}" has conflicting starting transport ownership ("${trId}") and exclusive pilot assignment ("${existingExclusive}").`,
+            );
+          }
+        }
+        if (trDef.exclusivePilotId !== undefined) {
+          if (!roleStartingOps.has(trDef.exclusivePilotId)) {
+            errors.push(
+              `${base}.startingForces.${role}.transportIds: transport "${trId}" exclusivePilotId "${trDef.exclusivePilotId}" is not an active starting ${role} operative.`,
+            );
+          }
+          if (
+            trDef.ownerOperativeId !== undefined &&
+            trDef.ownerOperativeId !== trDef.exclusivePilotId
+          ) {
+            errors.push(
+              `${base}.startingForces.${role}.transportIds: transport "${trId}" ownerOperativeId "${trDef.ownerOperativeId}" is incompatible with exclusivePilotId "${trDef.exclusivePilotId}".`,
+            );
+          }
+          const existingExcl = exclusivePilotToTransport.get(trDef.exclusivePilotId);
+          if (existingExcl !== undefined) {
+            errors.push(
+              `${base}.startingForces.${role}.transportIds: operative "${trDef.exclusivePilotId}" cannot be exclusive pilot of multiple starting transports ("${existingExcl}" and "${trId}").`,
+            );
+          } else {
+            exclusivePilotToTransport.set(trDef.exclusivePilotId, trId);
+          }
+          const existingOwned = ownerToTransport.get(trDef.exclusivePilotId);
+          if (existingOwned !== undefined && existingOwned !== trId) {
+            errors.push(
+              `${base}.startingForces.${role}.transportIds: operative "${trDef.exclusivePilotId}" has conflicting exclusive pilot assignment ("${trId}") and starting transport ownership ("${existingOwned}").`,
+            );
+          }
         }
       }
     }
@@ -816,6 +987,25 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
         errors.push(`${rBase}: duplicate reinforcement id "${reinf.id}".`);
       }
       reinforcementIds.add(reinf.id);
+      if (
+        !Number.isSafeInteger(reinf.count) ||
+        reinf.count < 1 ||
+        reinf.count > MAX_UNIT_COUNT
+      ) {
+        errors.push(
+          `${rBase}.count: count (${String(reinf.count)}) must be a safe integer in [1, ${MAX_UNIT_COUNT}].`,
+        );
+      }
+      if (
+        reinf.trigger.kind === "on_planet_enters_rebellion" &&
+        (!Number.isSafeInteger(reinf.trigger.countPerOccurrence) ||
+          reinf.trigger.countPerOccurrence < 1 ||
+          reinf.trigger.countPerOccurrence > MAX_UNIT_COUNT)
+      ) {
+        errors.push(
+          `${rBase}.trigger.countPerOccurrence: count (${String(reinf.trigger.countPerOccurrence)}) must be a safe integer in [1, ${MAX_UNIT_COUNT}].`,
+        );
+      }
       if (!unitIds.has(reinf.unitTemplateId)) {
         errors.push(`${rBase}.unitTemplateId: unknown unitTemplateId "${reinf.unitTemplateId}".`);
       } else if (unitRoleById.get(reinf.unitTemplateId) !== reinf.role) {

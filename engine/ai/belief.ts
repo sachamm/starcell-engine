@@ -49,22 +49,36 @@ function computeHiddenStrengthPrior(observerRole: Role, catalog: PublicCatalog):
   const opponentFaction = catalog.factions.find((f) => f.role === opponentRole);
 
   for (const tpl of hiddenTemplates) {
+    const hasExplicitLimit =
+      opponentFaction !== undefined && Object.hasOwn(opponentFaction.unitPoolLimits, tpl.id);
+    const poolLimit = hasExplicitLimit ? opponentFaction.unitPoolLimits[tpl.id] : undefined;
+    // L-P2-11: Exclude zero-capacity templates from hidden-strength prior min/max/mean
+    if (poolLimit !== undefined && poolLimit <= 0) {
+      continue;
+    }
     if (tpl.environCombat < minUnitStrength) {
       minUnitStrength = tpl.environCombat;
     }
     if (tpl.environCombat > maxUnitStrength) {
       maxUnitStrength = tpl.environCombat;
     }
-    const poolWeight = opponentFaction?.unitPoolLimits[tpl.id] ?? 1;
-    const weight = poolWeight > 0 ? poolWeight : 1;
+    const weight = poolLimit !== undefined ? poolLimit : 1;
     totalStrength += tpl.environCombat * weight;
     totalWeight += weight;
+  }
+
+  if (totalWeight === 0) {
+    return {
+      minUnitStrength: 1,
+      maxUnitStrength: 3,
+      meanUnitStrength: 2,
+    };
   }
 
   return {
     minUnitStrength: Number.isFinite(minUnitStrength) ? minUnitStrength : 1,
     maxUnitStrength: Number.isFinite(maxUnitStrength) ? maxUnitStrength : 3,
-    meanUnitStrength: totalWeight > 0 ? totalStrength / totalWeight : 2,
+    meanUnitStrength: totalStrength / totalWeight,
   };
 }
 

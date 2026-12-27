@@ -68,12 +68,12 @@ test("manifest accepts 0.1.0 without paths.possessions, requires paths.possessio
 
   assert.equal(validateCampaignManifestShape(base).ok, true);
 
-  // 0.2.0 requires paths.possessions
+  // 0.2.0 requires paths.possessions (enforced directly in campaign-manifest.schema.json via if/then)
   const v020MissingPossessions = validateCampaignManifestShape({ ...base, schemaVersion: "0.2.0" });
   assert.equal(v020MissingPossessions.ok, false);
   assert.ok(
     !v020MissingPossessions.ok &&
-      v020MissingPossessions.errors.some((e) => e.includes("/paths/possessions")),
+      v020MissingPossessions.errors.some((e) => e.includes("possessions")),
   );
 
   // 0.2.0 with paths.possessions succeeds

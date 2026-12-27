@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 export type LedgerStatus = "verified" | "ruling" | "source_missing";
 export type LedgerSourceClass = "official" | "none";
@@ -12,6 +13,11 @@ export interface ComplianceLedgerEntry {
   readonly sourceClass: LedgerSourceClass;
   readonly coverage?: LedgerCoverageLevel;
   readonly tests: readonly string[];
+  /**
+   * Optional list of exact `test("...")` / `it("...")` titles in the cited test files
+   * for summary ledger entries whose requirement ID does not appear verbatim in test code.
+   */
+  readonly testRefs?: readonly string[];
   readonly approvedBy: string | null;
   readonly approvalRef: string | null;
   readonly summary?: string;
@@ -26,30 +32,111 @@ export interface ComplianceLedgerFile {
 export interface LedgerVerificationOptions {
   readonly ledgerDirRel?: string;
   /**
-   * When true (Wave 3 full-integration gate), fail on any entry still at `coverage: "scaffold"`.
+   * When true (Wave 3 full-integration gate), fail on any entry missing an explicit
+   * `coverage` field or still at `coverage: "scaffold"`.
    */
   readonly strictEngineCoverage?: boolean;
+}
+
+export interface LedgerCliOptions {
+  readonly strictEngineCoverage: boolean;
+  readonly ledgerDirRel?: string;
 }
 
 export interface LedgerVerificationResult {
   readonly filesChecked: number;
   readonly entriesChecked: number;
   readonly coverageCounts: Readonly<Record<LedgerCoverageLevel, number>>;
+  readonly missingCoverageCount: number;
   readonly errors: readonly string[];
 }
 
 const VALID_STATUSES = new Set<string>(["verified", "ruling", "source_missing"]);
 const VALID_SOURCE_CLASSES = new Set<string>(["official", "none"]);
 const VALID_COVERAGE_LEVELS = new Set<string>(["oracle", "engine", "scaffold"]);
+const TEST_FILE_PATTERN = /^(?:tests|e2e)\/.*\.(?:test|spec)\.ts$/;
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 function isSafeRepoRelativePath(rootDir: string, relPath: string): boolean {
-  if (relPath.includes("\\") || relPath.includes("..") || path.isAbsolute(relPath)) {
+  if (
+    relPath.length === 0 ||
+    relPath.startsWith("/") ||
+    relPath.includes("\\") ||
+    relPath.includes("..") ||
+    /^[a-zA-Z]:/.test(relPath) ||
+    path.isAbsolute(relPath)
+  ) {
     return false;
   }
   const absRoot = path.resolve(rootDir);
   const absTarget = path.resolve(absRoot, relPath);
   const relativeBack = path.relative(absRoot, absTarget);
-  return !relativeBack.startsWith("..") && !path.isAbsolute(relativeBack);
+  return (
+    relativeBack.length > 0 &&
+    !relativeBack.startsWith("..") &&
+    !path.isAbsolute(relativeBack)
+  );
+}
+
+interface ParsedTestFileEvidence {
+  readonly content: string;
+  readonly testTitles: ReadonlySet<string>;
+}
+
+function parseTestFileEvidence(absPath: string): ParsedTestFileEvidence {
+  const content = readFileSync(absPath, "utf8");
+  const sf = ts.createSourceFile(absPath, content, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TS);
+  const testTitles = new Set<string>();
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const expr = node.expression;
+      const isTestCall =
+        (ts.isIdentifier(expr) && (expr.text === "test" || expr.text === "it")) ||
+        (ts.isPropertyAccessExpression(expr) &&
+          ts.isIdentifier(expr.expression) &&
+          (expr.expression.text === "test" || expr.expression.text === "it"));
+      if (isTestCall && node.arguments.length >= 1) {
+        const firstArg = node.arguments[0]!;
+        if (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg)) {
+          testTitles.add(firstArg.text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
+  return { content, testTitles };
+}
+
+export function parseLedgerArgs(argv: readonly string[]): LedgerCliOptions {
+  let strictEngineCoverage = false;
+  let ledgerDirRel: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--strict-engine") {
+      strictEngineCoverage = true;
+    } else if (arg === "--ledger-dir") {
+      const val = argv[i + 1];
+      if (val === undefined || val.length === 0 || val.startsWith("-")) {
+        throw new RangeError("Missing value for --ledger-dir.");
+      }
+      ledgerDirRel = val;
+      i += 1;
+    } else {
+      throw new RangeError(`Unknown argument "${arg}".`);
+    }
+  }
+
+  return {
+    strictEngineCoverage,
+    ...(ledgerDirRel !== undefined ? { ledgerDirRel } : {}),
+  };
 }
 
 export function checkComplianceLedgers(
@@ -67,12 +154,14 @@ export function checkComplianceLedgers(
     engine: 0,
     scaffold: 0,
   };
+  let missingCoverageCount = 0;
 
   if (!existsSync(ledgerDir) || !statSync(ledgerDir).isDirectory()) {
     return {
       filesChecked: 0,
       entriesChecked: 0,
       coverageCounts,
+      missingCoverageCount,
       errors: [`Compliance ledger directory not found: ${ledgerDirRel}`],
     };
   }
@@ -86,9 +175,20 @@ export function checkComplianceLedgers(
       filesChecked: 0,
       entriesChecked: 0,
       coverageCounts,
+      missingCoverageCount,
       errors: [`No compliance ledger JSON files found in ${ledgerDirRel}`],
     };
   }
+
+  const testFileCache = new Map<string, ParsedTestFileEvidence>();
+  const getTestEvidence = (absTestPath: string): ParsedTestFileEvidence => {
+    let cached = testFileCache.get(absTestPath);
+    if (cached === undefined) {
+      cached = parseTestFileEvidence(absTestPath);
+      testFileCache.set(absTestPath, cached);
+    }
+    return cached;
+  };
 
   const seenIds = new Map<string, string>();
   let entriesChecked = 0;
@@ -128,7 +228,8 @@ export function checkComplianceLedgers(
       entriesChecked += 1;
 
       const id = entry["id"];
-      if (typeof id !== "string" || id.trim().length === 0) {
+      const validId = typeof id === "string" && id.trim().length > 0;
+      if (!validId) {
         errors.push(`${prefix}: missing non-empty string "id"`);
       } else {
         const prev = seenIds.get(id);
@@ -139,7 +240,7 @@ export function checkComplianceLedgers(
         }
       }
 
-      const entryLabel = typeof id === "string" && id.length > 0 ? `${relFile} (${id})` : prefix;
+      const entryLabel = validId ? `${relFile} (${id})` : prefix;
 
       const status = entry["status"];
       if (typeof status !== "string" || !VALID_STATUSES.has(status)) {
@@ -154,13 +255,18 @@ export function checkComplianceLedgers(
       }
 
       if (status === "verified" && sourceClass !== "official") {
-        errors.push(`${entryLabel}: status "verified" requires sourceClass "official" (got "${String(sourceClass)}")`);
+        errors.push(
+          `${entryLabel}: status "verified" requires sourceClass "official" (got "${String(sourceClass)}")`,
+        );
       }
 
+      // L-P2-13: Never auto-count omitted `coverage` as `"engine"`.
       const coverage = entry["coverage"];
       if (coverage !== undefined) {
         if (typeof coverage !== "string" || !VALID_COVERAGE_LEVELS.has(coverage)) {
-          errors.push(`${entryLabel}: invalid coverage "${String(coverage)}" (expected oracle | engine | scaffold)`);
+          errors.push(
+            `${entryLabel}: invalid coverage "${String(coverage)}" (expected oracle | engine | scaffold)`,
+          );
         } else {
           coverageCounts[coverage as LedgerCoverageLevel] += 1;
           if (strictEngineCoverage && coverage === "scaffold") {
@@ -168,8 +274,12 @@ export function checkComplianceLedgers(
           }
         }
       } else {
-        // Legacy ledgers omitting `coverage` count as engine once WS-3A/3B author live tests
-        coverageCounts.engine += 1;
+        missingCoverageCount += 1;
+        if (strictEngineCoverage) {
+          errors.push(
+            `${entryLabel}: missing required "coverage" field under --strict-engine (expected oracle | engine | scaffold)`,
+          );
+        }
       }
 
       const approvedBy = entry["approvedBy"];
@@ -187,6 +297,7 @@ export function checkComplianceLedgers(
       }
 
       const tests = entry["tests"];
+      const loadedTestFiles: { readonly rel: string; readonly evidence: ParsedTestFileEvidence }[] = [];
       if (!Array.isArray(tests) || tests.length === 0) {
         errors.push(`${entryLabel}: "tests" must be a non-empty array of test file paths`);
       } else {
@@ -196,13 +307,57 @@ export function checkComplianceLedgers(
             continue;
           }
           if (!isSafeRepoRelativePath(rootDir, testRel)) {
-            errors.push(`${entryLabel}: test path "${testRel}" must be a clean forward-slash repo-relative path`);
+            errors.push(
+              `${entryLabel}: test path "${testRel}" must be a clean forward-slash repo-relative path`,
+            );
+            continue;
+          }
+          if (!TEST_FILE_PATTERN.test(testRel)) {
+            errors.push(
+              `${entryLabel}: test path "${testRel}" must reference an actual *.test.ts or *.spec.ts file under tests/ or e2e/`,
+            );
             continue;
           }
           const absTest = path.resolve(rootDir, testRel);
           if (!existsSync(absTest) || !statSync(absTest).isFile()) {
             errors.push(`${entryLabel}: referenced test file does not exist: "${testRel}"`);
+            continue;
           }
+          const evidence = getTestEvidence(absTest);
+          if (evidence.testTitles.size === 0) {
+            errors.push(`${entryLabel}: referenced test file "${testRel}" contains no test() declarations`);
+            continue;
+          }
+          loadedTestFiles.push({ rel: testRel, evidence });
+        }
+      }
+
+      // L-P2-13: Verify requirement ID (or explicit exact testRefs titles) is present in cited test files
+      const testRefs = entry["testRefs"];
+      if (testRefs !== undefined) {
+        if (
+          !Array.isArray(testRefs) ||
+          testRefs.length === 0 ||
+          testRefs.some((ref) => typeof ref !== "string" || ref.trim().length === 0)
+        ) {
+          errors.push(`${entryLabel}: "testRefs" must be a non-empty array of exact test title strings`);
+        } else if (loadedTestFiles.length > 0) {
+          for (const refTitle of testRefs as readonly string[]) {
+            const matched = loadedTestFiles.some((tf) => tf.evidence.testTitles.has(refTitle));
+            if (!matched) {
+              errors.push(
+                `${entryLabel}: cited testRef "${refTitle}" was not found as a test() title in cited test files`,
+              );
+            }
+          }
+        }
+      } else if (validId && loadedTestFiles.length > 0) {
+        const idPattern = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(id)}(?![A-Za-z0-9_-])`);
+        const matched = loadedTestFiles.some((tf) => idPattern.test(tf.evidence.content));
+        if (!matched) {
+          errors.push(
+            `${entryLabel}: requirement ID "${id}" does not appear in any cited test file (${loadedTestFiles.map((tf) => tf.rel).join(", ")})`,
+          );
         }
       }
     }
@@ -212,6 +367,7 @@ export function checkComplianceLedgers(
     filesChecked: jsonFiles.length,
     entriesChecked,
     coverageCounts,
+    missingCoverageCount,
     errors,
   };
 }
@@ -221,8 +377,18 @@ const isMain =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
-  const strictEngineCoverage = process.argv.includes("--strict-engine");
-  const result = checkComplianceLedgers(process.cwd(), { strictEngineCoverage });
+  let cliOpts: LedgerCliOptions;
+  try {
+    cliOpts = parseLedgerArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`Invalid arguments: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
+  const result = checkComplianceLedgers(process.cwd(), {
+    strictEngineCoverage: cliOpts.strictEngineCoverage,
+    ...(cliOpts.ledgerDirRel !== undefined ? { ledgerDirRel: cliOpts.ledgerDirRel } : {}),
+  });
   if (result.errors.length > 0) {
     console.error("Compliance ledger check FAILED:");
     for (const err of result.errors) {
@@ -233,6 +399,6 @@ if (isMain) {
   console.log(
     `Compliance ledger check OK (${result.filesChecked} ledger file(s), ${result.entriesChecked} entries; ` +
       `coverage: engine=${result.coverageCounts.engine}, oracle=${result.coverageCounts.oracle}, ` +
-      `scaffold=${result.coverageCounts.scaffold}).`,
+      `scaffold=${result.coverageCounts.scaffold}, missing=${result.missingCoverageCount}).`,
   );
 }

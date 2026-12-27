@@ -1,0 +1,318 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { parseBenchmarkArgs } from "../../scripts/benchmark-ai.js";
+import { parseLedgerArgs } from "../../scripts/check-compliance-ledger.js";
+import {
+  aggregateSoakShardReports,
+  loadAndAggregateSoakDir,
+  parseSoakArgs,
+  runLiveSoak,
+  type SoakCoverageReport,
+} from "../../scripts/soak-star-system.js";
+
+test("L-P2-12: parseSoakArgs rejects unknown flags, missing values, conflicting modes, and non-canonical/unsafe integers", () => {
+  const validLive = parseSoakArgs([
+    "--live-mode",
+    "--games",
+    "10",
+    "--shard",
+    "0",
+    "--shards",
+    "2",
+    "--seed",
+    "seed-1",
+    "--out-json",
+    "out/shard-0.json",
+  ]);
+  assert.equal(validLive.fixtureMode, false);
+  assert.equal(validLive.games, 10);
+  assert.equal(validLive.outJson, "out/shard-0.json");
+
+  const validAgg = parseSoakArgs([
+    "--aggregate",
+    "soak-artifacts",
+    "--expected-shards",
+    "10",
+    "--expected-games-per-shard",
+    "100",
+    "--out-json",
+    "summary.json",
+  ]);
+  assert.equal(validAgg.aggregateDir, "soak-artifacts");
+  assert.equal(validAgg.expectedShards, 10);
+  assert.equal(validAgg.expectedGamesPerShard, 100);
+
+  const invalidCases: readonly (readonly string[])[] = [
+    ["--unknown-flag"],
+    ["positional"],
+    ["--games"],
+    ["--games", "--json"],
+    ["--shard"],
+    ["--shards"],
+    ["--seed"],
+    ["--out-json"],
+    ["--aggregate"],
+    ["--fixture-mode", "--live-mode"],
+    ["--aggregate", "dir", "--live-mode"],
+    ["--aggregate", "dir", "--games", "10"],
+    ["--expected-shards", "10"],
+    ["--expected-games-per-shard", "10"],
+    ["--games", "1e3"],
+    ["--games", "1.5"],
+    ["--games", "-5"],
+    ["--games", "0"],
+    ["--games", "01"],
+    ["--games", "9007199254740992"],
+    ["--shards", "1e2"],
+    ["--shard", "-1"],
+    ["--shard", "2", "--shards", "2"],
+    ["--shard", "9007199254740992", "--shards", "10"],
+  ];
+
+  for (const args of invalidCases) {
+    assert.throws(
+      () => parseSoakArgs(args),
+      RangeError,
+      `Expected parseSoakArgs(${JSON.stringify(args)}) to throw RangeError`,
+    );
+  }
+});
+
+test("L-P2-12: parseBenchmarkArgs rejects unknown flags, missing values, non-canonical/unsafe integers, and unknown scenario IDs", () => {
+  const valid = parseBenchmarkArgs([
+    "--games",
+    "50",
+    "--seed",
+    "bench-1",
+    "--scenario",
+    "scn_flashpoint",
+    "--json",
+    "--enforce",
+  ]);
+  assert.equal(valid.games, 50);
+  assert.equal(valid.scenario, "scn_flashpoint");
+  assert.equal(valid.enforce, true);
+
+  const invalidCases: readonly (readonly string[])[] = [
+    ["--unknown"],
+    ["positional"],
+    ["--games"],
+    ["--games", "--enforce"],
+    ["--seed"],
+    ["--scenario"],
+    ["--games", "1e3"],
+    ["--games", "1.5"],
+    ["--games", "-1"],
+    ["--games", "0"],
+    ["--games", "010"],
+    ["--games", "9007199254740992"],
+    ["--scenario", "scn_does_not_exist"],
+  ];
+
+  for (const args of invalidCases) {
+    assert.throws(
+      () => parseBenchmarkArgs(args),
+      RangeError,
+      `Expected parseBenchmarkArgs(${JSON.stringify(args)}) to throw RangeError`,
+    );
+  }
+});
+
+test("L-P2-12: parseLedgerArgs rejects unknown flags, missing values, and unexpected positional arguments", () => {
+  assert.deepEqual(parseLedgerArgs(["--strict-engine"]), { strictEngineCoverage: true });
+  assert.deepEqual(parseLedgerArgs(["--ledger-dir", "tests/compliance/ledger"]), {
+    strictEngineCoverage: false,
+    ledgerDirRel: "tests/compliance/ledger",
+  });
+
+  const invalidCases: readonly (readonly string[])[] = [
+    ["--unknown"],
+    ["--strict"],
+    ["--ledger-dir"],
+    ["--ledger-dir", "--strict-engine"],
+    ["extra-positional"],
+  ];
+  for (const args of invalidCases) {
+    assert.throws(
+      () => parseLedgerArgs(args),
+      RangeError,
+      `Expected parseLedgerArgs(${JSON.stringify(args)}) to throw RangeError`,
+    );
+  }
+});
+
+test("L-P2-12: compiled CLI entrypoints exit non-zero on invalid flags, unsafe integers, conflicting modes, and unknown scenarios", () => {
+  const cliCases: readonly [string, readonly string[]][] = [
+    ["dist/scripts/soak-star-system.js", ["--unknown"]],
+    ["dist/scripts/soak-star-system.js", ["--fixture-mode", "--live-mode"]],
+    ["dist/scripts/soak-star-system.js", ["--games", "1e3"]],
+    ["dist/scripts/soak-star-system.js", ["--games", "9007199254740992"]],
+    ["dist/scripts/soak-star-system.js", ["--games"]],
+    ["dist/scripts/benchmark-ai.js", ["--unknown"]],
+    ["dist/scripts/benchmark-ai.js", ["--games", "1.5"]],
+    ["dist/scripts/benchmark-ai.js", ["--scenario", "scn_unknown"]],
+    ["dist/scripts/benchmark-ai.js", ["--seed"]],
+    ["dist/scripts/check-compliance-ledger.js", ["--bogus-flag"]],
+    ["dist/scripts/check-compliance-ledger.js", ["--ledger-dir"]],
+  ];
+
+  for (const [scriptRel, args] of cliCases) {
+    assert.throws(() => {
+      execFileSync(process.execPath, [path.resolve(scriptRel), ...args], { stdio: "pipe" });
+    }, `Expected ${scriptRel} ${args.join(" ")} to exit non-zero`);
+  }
+});
+
+test("L-P2-9 & L-P2-10: soak reports honest coverage (no generic event kinds) and supports --out-json + shard aggregation", async (t) => {
+  const report = await runLiveSoak({
+    games: 4,
+    shard: 0,
+    shards: 1,
+    seed: "honesty-test-v1",
+    fixtureMode: false,
+    json: false,
+  });
+
+  assert.equal(report.faults, 0);
+  assert.equal(report.invariantViolations, 0);
+  assert.equal(report.gamesCompleted, 4);
+
+  // Generic event kinds MUST NOT pollute abortProfilesCovered, possessionModesCovered, or creatureBehaviorsExercised
+  assert.equal(report.abortProfilesCovered.includes("mission.aborted"), false);
+  for (const modeEntry of report.possessionModesCovered) {
+    assert.equal(modeEntry.includes(":"), true, `Expected concrete possessionId:modeId pair, got "${modeEntry}"`);
+    assert.equal(modeEntry.startsWith("possession."), false);
+  }
+  const allowedCreatureBehaviors = new Set([
+    "growth",
+    "selfWoundColumn",
+    "attackWhen",
+    "maxRounds",
+    "non_combat",
+    "oncePerGame",
+  ]);
+  for (const beh of report.creatureBehaviorsExercised) {
+    assert.equal(
+      allowedCreatureBehaviors.has(beh),
+      true,
+      `Unexpected generic event kind in creatureBehaviorsExercised: "${beh}"`,
+    );
+  }
+
+  // CLI --out-json + --aggregate end-to-end across 2 shards
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "starcell-soak-agg-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const shardsDir = path.join(tmpDir, "shards");
+  const shard0Path = path.join(shardsDir, "shard-0.json");
+  const shard1Path = path.join(shardsDir, "shard-1.json");
+  const summaryPath = path.join(tmpDir, "summary.json");
+
+  execFileSync(
+    process.execPath,
+    [
+      path.resolve("dist/scripts/soak-star-system.js"),
+      "--fixture-mode",
+      "--games",
+      "5",
+      "--shard",
+      "0",
+      "--shards",
+      "2",
+      "--seed",
+      "agg-test",
+      "--out-json",
+      shard0Path,
+    ],
+    { stdio: "pipe" },
+  );
+  execFileSync(
+    process.execPath,
+    [
+      path.resolve("dist/scripts/soak-star-system.js"),
+      "--fixture-mode",
+      "--games",
+      "5",
+      "--shard",
+      "1",
+      "--shards",
+      "2",
+      "--seed",
+      "agg-test",
+      "--out-json",
+      shard1Path,
+    ],
+    { stdio: "pipe" },
+  );
+
+  execFileSync(
+    process.execPath,
+    [
+      path.resolve("dist/scripts/soak-star-system.js"),
+      "--aggregate",
+      shardsDir,
+      "--expected-shards",
+      "2",
+      "--expected-games-per-shard",
+      "5",
+      "--out-json",
+      summaryPath,
+    ],
+    { stdio: "pipe" },
+  );
+
+  const summary = JSON.parse(readFileSync(summaryPath, "utf8")) as {
+    ok: boolean;
+    totalGamesCompleted: number;
+    shardsPresent: number[];
+    missingShards: number[];
+  };
+  assert.equal(summary.ok, true);
+  assert.equal(summary.totalGamesCompleted, 10);
+  assert.deepEqual(summary.shardsPresent, [0, 1]);
+  assert.deepEqual(summary.missingShards, []);
+
+  // Missing shard & duplicate shard detection in aggregateSoakShardReports
+  const shard0 = JSON.parse(readFileSync(shard0Path, "utf8")) as SoakCoverageReport;
+  const missingShardAgg = aggregateSoakShardReports([shard0], {
+    expectedShards: 2,
+    expectedGamesPerShard: 5,
+  });
+  assert.equal(missingShardAgg.ok, false);
+  assert.deepEqual(missingShardAgg.missingShards, [1]);
+
+  const dupShardAgg = aggregateSoakShardReports([shard0, shard0], {
+    expectedShards: 2,
+    expectedGamesPerShard: 5,
+  });
+  assert.equal(dupShardAgg.ok, false);
+  assert.deepEqual(dupShardAgg.duplicateShards, [0]);
+
+  const missingDirAgg = loadAndAggregateSoakDir(path.join(tmpDir, "does-not-exist"), {
+    expectedShards: 2,
+  });
+  assert.equal(missingDirAgg.ok, false);
+});
+
+test("L-P2-11: benchmark-ai --enforce exits non-zero when strength gates fail", () => {
+  assert.throws(() => {
+    execFileSync(
+      process.execPath,
+      [
+        path.resolve("dist/scripts/benchmark-ai.js"),
+        "--games",
+        "1",
+        "--seed",
+        "1",
+        "--scenario",
+        "scn_spark",
+        "--enforce",
+      ],
+      { stdio: "pipe" },
+    );
+  });
+});

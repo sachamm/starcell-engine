@@ -102,15 +102,69 @@ export function formatAjvErrors(
   return Array.from(new Set(formatted)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
+export const UNSAFE_PROTOTYPE_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+/**
+ * Recursively scans a JSON-like value for unsafe own property keys
+ * (`__proto__`, `constructor`, `prototype`) that could cause prototype pollution
+ * or prototype-chain lookup collisions.
+ */
+export function findUnsafePrototypeKeys(value: unknown, prefix = ""): string[] {
+  const errors: string[] = [];
+  const seen = new WeakSet<object>();
+
+  const walk = (node: unknown, currentPath: string): void => {
+    if (node === null || typeof node !== "object") {
+      return;
+    }
+    if (seen.has(node)) {
+      return;
+    }
+    seen.add(node);
+
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        walk(node[i], `${currentPath}/${i}`);
+      }
+      return;
+    }
+
+    const rec = node as Record<string, unknown>;
+    const ownKeys = Object.getOwnPropertyNames(rec);
+    for (const key of ownKeys) {
+      const nextPath = currentPath.length > 0 ? `${currentPath}/${key}` : `/${key}`;
+      if (UNSAFE_PROTOTYPE_KEYS.has(key)) {
+        errors.push(
+          prefix.length > 0
+            ? `${prefix}${nextPath}: forbidden prototype key "${key}".`
+            : `${nextPath}: forbidden prototype key "${key}".`,
+        );
+      }
+      walk(rec[key], nextPath);
+    }
+  };
+
+  walk(value, "");
+  return errors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 export function validateAgainstSchema(
   schemaKey: CampaignSchemaKey,
   data: unknown,
   errorPrefix = "",
 ): readonly string[] {
+  const protoErrors = findUnsafePrototypeKeys(data, errorPrefix);
   const validator = getRegistry().validators[schemaKey];
   const ok = validator(data);
-  if (ok) {
+  if (ok && protoErrors.length === 0) {
     return [];
   }
-  return formatAjvErrors(errorPrefix, validator.errors);
+  const schemaErrors = ok ? [] : formatAjvErrors(errorPrefix, validator.errors);
+  return Array.from(new Set([...protoErrors, ...schemaErrors])).sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
 }

@@ -47,4 +47,46 @@ jobs:
           SHARD_TOTAL: "10"
           SOAK_SEED: ${{ inputs.seed || 'nightly-soak-v1' }}
         run: |
-          node dist/scripts/soak-star-system.js --live-mode --games "$GAMES_PER_SHARD" --shard "$SHARD_INDEX" --shards "$SHARD_TOTAL" --seed "$SOAK_SEED"
+          node dist/scripts/soak-star-system.js --live-mode --games "$GAMES_PER_SHARD" --shard "$SHARD_INDEX" --shards "$SHARD_TOTAL" --seed "$SOAK_SEED" --out-json "soak-reports/shard-${SHARD_INDEX}.json"
+      - name: Upload shard report artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: soak-shard-${{ matrix.shard }}
+          path: soak-reports/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+
+  aggregate:
+    name: Aggregate Sharded Soak Reports & Coverage Union
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: soak
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Download all soak shard artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: soak-shard-*
+          path: soak-artifacts
+          merge-multiple: true
+      - name: Verify shard completeness, game totals & merged coverage union
+        env:
+          GAMES_PER_SHARD: ${{ inputs.games_per_shard || '1000' }}
+          SHARD_TOTAL: "10"
+        run: |
+          node dist/scripts/soak-star-system.js --aggregate soak-artifacts --expected-shards "$SHARD_TOTAL" --expected-games-per-shard "$GAMES_PER_SHARD" --out-json soak-aggregate.json
+      - name: Upload aggregated soak summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: soak-aggregate-summary
+          path: soak-aggregate.json
+          if-no-files-found: error

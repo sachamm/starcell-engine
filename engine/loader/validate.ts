@@ -143,7 +143,23 @@ export function validateCampaignPack(input: RawCampaignPackInput): ValidationRes
     }
   }
 
-  const possessionsInput = input.possessions ?? { possessions: [], transports: [] };
+  // L-P2-5: Default possessions ONLY when a 0.1.0 manifest omits paths.possessions
+  // and the caller omitted `input.possessions` (never when null or declared).
+  const allowDefaultPossessions =
+    manifestRes.ok &&
+    manifestRes.value.schemaVersion === "0.1.0" &&
+    manifestRes.value.paths.possessions === undefined;
+
+  let possessionsInput: unknown = input.possessions;
+  if (possessionsInput === undefined) {
+    if (allowDefaultPossessions) {
+      possessionsInput = { possessions: [], transports: [] };
+    } else if (manifestRes.ok) {
+      errors.push(
+        'possessions: catalog is required when manifest declares paths.possessions (or uses schemaVersion "0.2.0").',
+      );
+    }
+  }
 
   errors.push(...validateAgainstSchema("galaxy", input.galaxy, "galaxy"));
   errors.push(...validateAgainstSchema("factions", input.factions, "factions"));
@@ -151,7 +167,9 @@ export function validateCampaignPack(input: RawCampaignPackInput): ValidationRes
   errors.push(...validateAgainstSchema("units", input.units, "units"));
   errors.push(...validateAgainstSchema("missions", input.missions, "missions"));
   errors.push(...validateAgainstSchema("events", input.events, "events"));
-  errors.push(...validateAgainstSchema("possessions", possessionsInput, "possessions"));
+  if (possessionsInput !== undefined) {
+    errors.push(...validateAgainstSchema("possessions", possessionsInput, "possessions"));
+  }
   errors.push(...validateAgainstSchema("scenarios", input.scenarios, "scenarios"));
   if (input.themeTokens !== undefined) {
     const themeRes = validateThemeTokens(input.themeTokens);
