@@ -21,17 +21,6 @@ export function findShortestSpaceRoute(
   fromSystemId: SystemId,
   toSystemId: SystemId,
 ): WeightedRouteResult {
-  if (fromSystemId === toSystemId) {
-    return Object.freeze({
-      reachable: true,
-      path: Object.freeze([fromSystemId]),
-      totalJumpDistance: 0,
-      totalHazardModifier: 0,
-      totalDifficulty: 0,
-      hops: 0,
-    });
-  }
-
   const systemOrder = new Map<SystemId, number>();
   const routesBySystem = new Map<SystemId, readonly SpaceRouteDef[]>();
   systems.forEach((sys, idx) => {
@@ -46,6 +35,17 @@ export function findShortestSpaceRoute(
       totalJumpDistance: Infinity,
       totalHazardModifier: 0,
       totalDifficulty: Infinity,
+      hops: 0,
+    });
+  }
+
+  if (fromSystemId === toSystemId) {
+    return Object.freeze({
+      reachable: true,
+      path: Object.freeze([fromSystemId]),
+      totalJumpDistance: 0,
+      totalHazardModifier: 0,
+      totalDifficulty: 0,
       hops: 0,
     });
   }

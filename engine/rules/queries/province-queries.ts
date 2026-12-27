@@ -75,9 +75,6 @@ function shortestWeightedRoute(
   fromSystemId: SystemId,
   toSystemId: SystemId,
 ): { readonly reachable: boolean; readonly path: readonly SystemId[]; readonly totalDifficulty: number } {
-  if (fromSystemId === toSystemId) {
-    return { reachable: true, path: [fromSystemId], totalDifficulty: 0 };
-  }
   const order = new Map<SystemId, number>();
   const routes = new Map<SystemId, readonly SpaceRouteDef[]>();
   systems.forEach((s, idx) => {
@@ -86,6 +83,9 @@ function shortestWeightedRoute(
   });
   if (!order.has(fromSystemId) || !order.has(toSystemId)) {
     return { reachable: false, path: [], totalDifficulty: Infinity };
+  }
+  if (fromSystemId === toSystemId) {
+    return { reachable: true, path: [fromSystemId], totalDifficulty: 0 };
   }
   const dist = new Map<SystemId, number>([[fromSystemId, 0]]);
   const prev = new Map<SystemId, SystemId>();
@@ -401,22 +401,26 @@ export function previewOrbitalLanding(
   if (input.landingUnitIds.length === 0) {
     return { kind: "unknown", reason: "incomplete_draft" };
   }
+  const distinctIds = Array.from(new Set<UnitId>(input.landingUnitIds));
+  if (distinctIds.length !== input.landingUnitIds.length) {
+    return { kind: "unknown", reason: "incomplete_draft" };
+  }
   const requiredBlockedCount = Math.min(
-    input.landingUnitIds.length,
+    distinctIds.length,
     Math.max(0, input.opposingOrbitalBlockerCount),
   );
-  const guaranteedLandedCount = input.landingUnitIds.length - requiredBlockedCount;
+  const guaranteedLandedCount = distinctIds.length - requiredBlockedCount;
 
   return {
     kind: "exact",
     value: Object.freeze({
-      totalLandingUnits: input.landingUnitIds.length,
+      totalLandingUnits: distinctIds.length,
       requiredBlockedCount,
       guaranteedLandedCount,
       moverSelectsBlockedUnits: true,
       breakdown: Object.freeze({
         title: "Orbital Surface Landing & 1-for-1 Blockade",
-        baseLabel: `${input.landingUnitIds.length} landing unit(s)`,
+        baseLabel: `${distinctIds.length} landing unit(s)`,
         terms: Object.freeze([
           { label: "Opposing orbital blockers (1-for-1)", delta: -requiredBlockedCount },
         ]),

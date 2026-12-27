@@ -44,6 +44,13 @@ export function resolveOrbitalLandingBlockade(
     };
   }
   const landingSet = new Set<UnitId>(input.landingUnitIds);
+  if (landingSet.size !== input.landingUnitIds.length) {
+    return {
+      ok: false,
+      code: "DUPLICATE_LANDING_UNIT",
+      message: "Landing force cannot contain duplicate unit IDs.",
+    };
+  }
   const blockedCountRequired = Math.min(
     input.landingUnitIds.length,
     Math.max(0, input.opposingOrbitalBlockerCount),

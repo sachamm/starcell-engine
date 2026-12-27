@@ -388,7 +388,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
 
     assert.equal(TIER2_QUERY_NAMES.length, 11);
 
-    // Smoke-verify all 11 pure queries return exact/valid Previews
+    // Verify all 11 pure queries with numerical & parity assertions + pre-review regressions
     const q1 = previewHyperjump({
       systems: [
         { id: "s1", name: "S1", spaceRoutes: [{ toSystemId: "s2", jumpDistance: 2 }], planets: [] },
@@ -399,6 +399,21 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       stackNavigationRatings: [3],
     });
     assert.equal(q1.kind, "exact");
+    if (q1.kind === "exact") {
+      assert.deepEqual(q1.value.path, ["s1", "s2"]);
+      assert.equal(q1.value.totalDifficulty, 2);
+      assert.deepEqual(q1.value.arrivalProbability, { numerator: 2, denominator: 3 }); // 4/6
+      assert.deepEqual(q1.value.minorDriftProbability, { numerator: 1, denominator: 3 }); // 2/6
+      assert.deepEqual(q1.value.deepDriftProbability, { numerator: 0, denominator: 1 });
+    }
+    // Pre-review P2 regression: identical unknown endpoints must NOT return an exact preview
+    const q1Unknown = previewHyperjump({
+      systems: [{ id: "s1", name: "S1", spaceRoutes: [], planets: [] }],
+      fromSystemId: "sys_missing",
+      toSystemId: "sys_missing",
+      stackNavigationRatings: [3],
+    });
+    assert.equal(q1Unknown.kind, "unknown");
 
     const q2 = previewOrbitalInterception({
       kind: "entry_exit",
@@ -409,6 +424,10 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       alreadyActiveInterceptionStack: false,
     });
     assert.equal(q2.kind, "exact");
+    if (q2.kind === "exact") {
+      assert.equal(q2.value.legal, true);
+      assert.equal(q2.value.excludesFromOrbitalDetection, true);
+    }
 
     const q3 = previewSpaceCombat({
       attackerSpaceStrength: 6,
@@ -417,12 +436,33 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       defenderSpaceLeadership: 1,
     });
     assert.equal(q3.kind, "exact");
+    if (q3.kind === "exact") {
+      assert.equal(q3.value.baseColumnKey, "2-1");
+      assert.equal(q3.value.finalColumnKey, "3-1");
+      assert.deepEqual(q3.value.attackerLossRange, [0, 3]);
+      assert.deepEqual(q3.value.defenderLossRange, [2, 5]);
+    }
 
     const q4 = previewRakingFire({ firerStrength: 4, targetStrength: 2 });
     assert.equal(q4.kind, "exact");
+    if (q4.kind === "exact") {
+      assert.equal(q4.value.finalColumnKey, "2-1");
+      assert.deepEqual(q4.value.firerLossRange, [0, 0]);
+      assert.deepEqual(q4.value.targetLossRange, [1, 4]);
+    }
 
     const q5 = previewOrbitalLanding({ landingUnitIds: ["g1", "g2", "g3"], opposingOrbitalBlockerCount: 1 });
     assert.equal(q5.kind, "exact");
+    if (q5.kind === "exact") {
+      assert.equal(q5.value.totalLandingUnits, 3);
+      assert.equal(q5.value.requiredBlockedCount, 1);
+      assert.equal(q5.value.guaranteedLandedCount, 2);
+    }
+    // Pre-review P3 regression: duplicate landing IDs rejected
+    assert.equal(
+      previewOrbitalLanding({ landingUnitIds: ["g1", "g1"], opposingOrbitalBlockerCount: 1 }).kind,
+      "unknown",
+    );
 
     const q6 = previewDeterminedAssault({
       declarerRole: "insurgent",
@@ -432,6 +472,13 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       targetIsPdb: false,
     });
     assert.equal(q6.kind, "exact");
+    if (q6.kind === "exact") {
+      assert.equal(q6.value.eligible, true);
+      assert.equal(q6.value.baseColumnKey, "1-1");
+      assert.equal(q6.value.finalColumnKey, "3-1");
+      assert.deepEqual(q6.value.doubledAttackerLossRange, [0, 6]);
+      assert.deepEqual(q6.value.doubledDefenderLossRange, [4, 10]);
+    }
 
     const q7 = previewDominoCascade({
       family: "insurgent_control_acquired",
@@ -444,6 +491,11 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       populationHomeworlds: {},
     });
     assert.equal(q7.kind, "exact");
+    if (q7.kind === "exact") {
+      assert.equal(q7.value.triggered, true);
+      assert.equal(q7.value.affectedPlanets.length, 1);
+      assert.equal(q7.value.affectedPlanets[0]?.afterLoyalty, -1);
+    }
 
     const q8 = previewRepairCheck({
       itemKind: "possession",
@@ -454,6 +506,11 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       repairerIsElite: true,
     });
     assert.equal(q8.kind, "exact");
+    if (q8.kind === "exact") {
+      assert.equal(q8.value.checkStat, "intelligence");
+      assert.equal(q8.value.targetNumber, 4);
+      assert.deepEqual(q8.value.successProbability, { numerator: 2, denominator: 3 });
+    }
 
     const q9 = previewHqRelocation({
       viewerRole: "insurgent",
@@ -468,6 +525,12 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
       hasEligibleOwnerTransport: true,
     });
     assert.equal(q9.kind, "exact");
+    if (q9.kind === "exact") {
+      assert.equal(q9.value.eligible, true);
+      assert.equal(q9.value.cost, 2);
+      assert.equal(q9.value.cooldownOnSuccessPlayerTurns, 4);
+      assert.equal(q9.value.cooldownOnInterruptPlayerTurns, 2);
+    }
     // Hegemony never gets Insurgent's private HQ relocation preview
     assert.equal(
       previewHqRelocation({
