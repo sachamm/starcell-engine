@@ -11,6 +11,7 @@ import {
   resolveGalacticIntelligenceCompletion,
   resolveOrbitalStrikeWithRoll,
   runHegemonyCheckpoint,
+  skipUnavailableTaxation,
   validateGalacticAction,
 } from "../../../engine/rules/galactic/index.js";
 import {
@@ -246,10 +247,113 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       true,
     );
 
-    // Terminal-state guard: once game_over, further actions are rejected
-    const endedState = { ...state, stage: "game_over" as const };
+    // Inherited Object.prototype planetId ("constructor") is rejected without corrupting resources
     assert.equal(
-      validateGalacticAction(endedState, {
+      validateGalacticAction(state, {
+        kind: "galactic.resourceTheft",
+        operativeId: "op_ins_1",
+        targetPlanetId: "constructor",
+      }).valid,
+      false,
+    );
+
+    // Simultaneous mandatory decisions (archive trap + intel reward) resolve sequentially without deadlock
+    const dualMandatory = {
+      ...state,
+      pendingArchiveTrapPlanetId: "p_18",
+      pendingIntelRewardRole: "insurgent" as const,
+      planetarySecrets: {
+        ...state.planetarySecrets,
+        p_18: {
+          planetId: "p_18",
+          secretId: "sec_trap",
+          secretType: "trap" as const,
+          revealed: true,
+          inspectedByRoles: ["insurgent" as const],
+          permanentlyRemoved: false,
+          removableByArchive: true,
+          rebellionResourceExempt: true,
+          oneShot: true,
+          consumed: false,
+        },
+      },
+    };
+    // Unrelated actions and intel reward are blocked until archive trap is removed first
+    assert.equal(
+      validateGalacticAction(dualMandatory, {
+        kind: "galactic.chooseIntelReward",
+        reward: { kind: "peek_next_assignment" },
+      }).valid,
+      false,
+    );
+    const afterTrap = applyGalacticAction(dualMandatory, {
+      kind: "galactic.archiveRemoveTrap",
+      planetId: "p_18",
+    }).state;
+    assert.equal(afterTrap.pendingArchiveTrapPlanetId, null);
+    const afterIntel = applyGalacticAction(afterTrap, {
+      kind: "galactic.chooseIntelReward",
+      reward: { kind: "peek_next_assignment" },
+    }).state;
+    assert.equal(afterIntel.pendingIntelRewardRole, null);
+
+    // skipUnavailableTaxation succeeds when scheduled province capital is lost, and rejects when taxable
+    const lostCapTax = createGalacticTestState({ turn: 2, stage: "resource_administration" });
+    assert.throws(() => skipUnavailableTaxation(lostCapTax));
+    const skippedTax = skipUnavailableTaxation({
+      ...lostCapTax,
+      planets: {
+        ...lostCapTax.planets,
+        p_01: { ...lostCapTax.planets["p_01"]!, actualController: "insurgent" },
+      },
+    }).state;
+    assert.equal(skippedTax.resourceAdminSubStage, "upkeep");
+
+    // Default HQ relocation recheck rejects devastated destination environ and retains origin
+    const relocState = createGalacticTestState({
+      hqMode: "relocatable_extension",
+      stage: "pt2_hegemony",
+      setupStage: "complete",
+    });
+    const relocChecked = runHegemonyCheckpoint({
+      ...relocState,
+      hq: {
+        ...relocState.hq,
+        locationPlanetId: "p_05",
+        locationEnvironId: "env_p_05",
+        inTransitDestinationPlanetId: "p_06",
+        inTransitDestinationEnvironId: "env_p_06",
+      },
+      environs: {
+        ...relocState.environs,
+        env_p_06: { ...relocState.environs["env_p_06"]!, devastated: true },
+      },
+    }).state;
+    assert.equal(relocChecked.hq.locationPlanetId, "p_05");
+    assert.equal(relocChecked.hq.inTransitDestinationPlanetId, null);
+
+    // Immediate victory fires directly through applyGalacticAction when exposed HQ + 0 planets becomes true
+    const liveHqExpose = createGalacticTestState({
+      hqMode: "fixed_baseline",
+      stage: "resource_administration",
+      setupStage: "complete",
+    });
+    const immediateWinState = applyGalacticAction(
+      {
+        ...liveHqExpose,
+        hq: { ...liveHqExpose.hq, locationPlanetId: "p_05", locationEnvironId: "env_p_05", revealed: false },
+      },
+      {
+        kind: "galactic.purchaseUnits",
+        role: "insurgent",
+        purchases: [{ unitTemplateId: "ins_urban_cell", planetId: "p_05", environId: "env_p_05" }],
+      },
+    ).state;
+    assert.equal(immediateWinState.stage, "game_over");
+    assert.equal(immediateWinState.outcome?.winner, "hegemony");
+    assert.equal(immediateWinState.outcome?.reason, "instant_exposed_hq_zero_planets");
+    assert.equal(
+      validateGalacticAction(immediateWinState, {
         kind: "galactic.resourceTheft",
         operativeId: "op_ins_1",
         targetPlanetId: "p_01",

@@ -251,14 +251,16 @@ export function validateGalacticAction(
     return { valid: false, reason: "Match has already ended; no further actions are permitted." };
   }
 
-  // Mandatory pending-decision guards.
-  if (state.pendingArchiveTrapPlanetId !== null && action.kind !== "galactic.archiveRemoveTrap") {
-    return {
-      valid: false,
-      reason: `Mandatory archive trap removal on "${state.pendingArchiveTrapPlanetId}" must be resolved first.`,
-    };
-  }
-  if (state.pendingIntelRewardRole !== null && action.kind !== "galactic.chooseIntelReward") {
+  // Mandatory pending-decision guards with deterministic precedence
+  // (archive trap removal always resolves before intel reward selection so both never deadlock).
+  if (state.pendingArchiveTrapPlanetId !== null) {
+    if (action.kind !== "galactic.archiveRemoveTrap") {
+      return {
+        valid: false,
+        reason: `Mandatory archive trap removal on "${state.pendingArchiveTrapPlanetId}" must be resolved first.`,
+      };
+    }
+  } else if (state.pendingIntelRewardRole !== null && action.kind !== "galactic.chooseIntelReward") {
     return {
       valid: false,
       reason: "Pending Galactic Intelligence reward choice must be resolved first.",

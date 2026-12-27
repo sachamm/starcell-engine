@@ -119,6 +119,7 @@ export function validateQuestionPrisoner(
     interrogator === undefined ||
     interrogator.role !== "hegemony" ||
     interrogator.lane === "eliminated" ||
+    interrogator.lane === "prisoner" ||
     interrogator.lane === "reserve" ||
     interrogator.disabled
   ) {
@@ -134,10 +135,10 @@ export function validateQuestionPrisoner(
     };
   }
   if (action.mode === "start") {
-    if (interrogator.questioningPrisonerId !== null) {
+    if (isOperativeExcludedByQuestioning(state, interrogator.id)) {
       return {
         valid: false,
-        reason: `Interrogator "${interrogator.id}" is already questioning prisoner "${interrogator.questioningPrisonerId}".`,
+        reason: `Interrogator "${interrogator.id}" is already committed to another questioning assignment.`,
       };
     }
     const alreadyQuestionedBy = Object.values(state.operatives).find(
@@ -505,7 +506,9 @@ export function validateResourceTheft(
   if (!opCheck.valid) {
     return opCheck;
   }
-  const planet = state.planets[action.targetPlanetId];
+  const planet = Object.hasOwn(state.planets, action.targetPlanetId)
+    ? state.planets[action.targetPlanetId]
+    : undefined;
   if (planet === undefined || planet.politicalState === "destroyed") {
     return { valid: false, reason: `Target planet "${action.targetPlanetId}" is invalid or destroyed.` };
   }
@@ -581,8 +584,12 @@ export function validateOrbitalStrike(
   if (!opCheck.valid) {
     return opCheck;
   }
-  const planet = state.planets[action.targetPlanetId];
-  const environ = state.environs[action.targetEnvironId];
+  const planet = Object.hasOwn(state.planets, action.targetPlanetId)
+    ? state.planets[action.targetPlanetId]
+    : undefined;
+  const environ = Object.hasOwn(state.environs, action.targetEnvironId)
+    ? state.environs[action.targetEnvironId]
+    : undefined;
   if (planet === undefined || planet.politicalState === "destroyed") {
     return { valid: false, reason: `Target planet "${action.targetPlanetId}" is invalid or destroyed.` };
   }
@@ -719,7 +726,9 @@ export function validateSpecialQuest(
   if (!opCheck.valid) {
     return opCheck;
   }
-  const planet = state.planets[action.targetPlanetId];
+  const planet = Object.hasOwn(state.planets, action.targetPlanetId)
+    ? state.planets[action.targetPlanetId]
+    : undefined;
   if (planet === undefined || planet.politicalState === "destroyed") {
     return { valid: false, reason: `Target planet "${action.targetPlanetId}" is invalid or destroyed.` };
   }
