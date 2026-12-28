@@ -719,8 +719,9 @@ export function buildLegalActionSpace(
             if (typeof id === "string") movedSet.add(id);
           }
         }
-        actions.push(...enumerateMilitaryMoveActions(allEnvirons, movedSet, role));
-        actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
+        if (obs.phase !== "character_movement") actions.push(...enumerateMilitaryMoveActions(allEnvirons, movedSet, role));
+        if (obs.phase !== "interplanetary_movement" && obs.phase !== "surface_movement_and_landings")
+          actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
         actions.push({ type: "ops.move", data: { pass: true } });
         return createLegalActionSpace(actions);
       }
@@ -1394,6 +1395,12 @@ export function buildLegalActionSpace(
   if (obs.activeDecisionKind === "rebellion.attack" && obs.rebellion?.battles[0]) {
     return buildLegalActionSpace(obs, rules, { kind: "rebellion.attack", context: { environId: obs.rebellion.battles[0] } });
   }
+  if (obs.activeDecisionKind === "loss.allocate" && obs.lossContext) {
+    return buildLegalActionSpace(obs, rules, { kind: "loss.allocate", context: obs.lossContext });
+  }
+  if (obs.activeDecisionKind === "reward.assign" && obs.rewardContext) {
+    return buildLegalActionSpace(obs, rules, { kind: "reward.assign", context: obs.rewardContext });
+  }
   if (obs.activeDecisionKind === "combat.nameLeader" && obs.leaderContext) {
     return buildLegalActionSpace(obs, rules, { kind: "combat.nameLeader", context: obs.leaderContext });
   }
@@ -1449,6 +1456,9 @@ export function buildLegalActionSpace(
   ) {
     const movedSet = new Set<string>(obs.movedUnitIds ?? []);
     actions.push(...enumerateMilitaryMoveActions(allEnvirons, movedSet, role));
+  }
+  if (obs.phase === "movement" || obs.phase === "character_movement") {
+    const movedSet = new Set<string>(obs.movedUnitIds ?? []);
     actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
   }
 

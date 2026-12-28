@@ -470,6 +470,21 @@ export function determinize(
         }
       : null;
 
+  // Keep hidden holdings out of the draw pool without disclosing their identities.
+  const holders = Object.values(environs).flatMap(e => e.operatives);
+  const held = new Set(holders.flatMap(o => o.ownedPossessionIds ?? []));
+  const pool = rules.catalog.possessions.map(p => p.id).filter(id => !held.has(id)).sort();
+  const unavailablePossessionIds: string[] = [];
+  if (particle.availablePossessionIds) {
+    unavailablePossessionIds.push(...pool.filter(id => !particle.availablePossessionIds!.includes(id)));
+  } else {
+    const hiddenCount = holders.reduce((n, o) => n + Math.max(0,
+      (o.possessionCount ?? 0) - (o.ownedPossessionIds?.length ?? 0)), 0);
+    const sample = rng.fork("hidden-possessions");
+    for (let i = 0; i < hiddenCount && pool.length; i++) {
+      unavailablePossessionIds.push(...pool.splice(sample.nextInt(pool.length), 1));
+    }
+  }
   const deployed = new Set(Object.values(environs).flatMap(env => env.operatives.map(op => op.id)));
   // The public roster does not distinguish reserves from unseen or eliminated characters.
   const roster = rules.catalog.scenarioOperativeIds;
@@ -516,6 +531,8 @@ export function determinize(
     ...(obs.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(obs.campSweepContext) } : {}),
     ...(obs.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(obs.prisonerContext) } : {}),
     ...(obs.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(obs.bonusOrderContext) } : {}),
+    ...(obs.lossContext !== undefined ? { lossContext: deepCloneJson(obs.lossContext) } : {}),
+    ...(obs.rewardContext !== undefined ? { rewardContext: deepCloneJson(obs.rewardContext) } : {}),
     ...(obs.leaderContext !== undefined ? { leaderContext: deepCloneJson(obs.leaderContext) } : {}),
     ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
@@ -542,6 +559,8 @@ export function determinize(
     encounterSystems: rules.catalog.systems,
     ...(rules.catalog.sentryFallbacks && { sentryFallbacks: rules.catalog.sentryFallbacks }),
     transports: rules.catalog.transports,
+    unavailablePossessionIds,
+    possessionClassification: rules.ruleset.corrections.possessionClassification,
     possessions: rules.catalog.possessions,
     creatures: rules.catalog.creatures, speciesProfiles: rules.catalog.speciesProfiles,
     ...(Object.keys(operativeStatsById).length > 0 ? { operativeStatsById } : {}),
@@ -895,6 +914,14 @@ export function projectSimStateForSide(
     ...(state.bonusOrderContext !== undefined ? {
       bonusOrderContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.bonusOrderContext ? projectPromptContext(state.activeDecisionKind, state.bonusOrderContext) : null,
+    } : {}),
+    ...(state.lossContext !== undefined ? {
+      lossContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.lossContext ? projectPromptContext(state.activeDecisionKind, state.lossContext) : null,
+    } : {}),
+    ...(state.rewardContext !== undefined ? {
+      rewardContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.rewardContext ? projectPromptContext(state.activeDecisionKind, state.rewardContext) : null,
     } : {}),
     ...(state.leaderContext !== undefined ? {
       leaderContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

@@ -231,7 +231,7 @@ export function adaptV1Agent(
         };
       } else {
         const candidates = request.legalActions.enumerate(
-          request.legalActions.categories().some(c => c.category === "missions.assign")
+          request.legalActions.categories().some(c => c.category === "missions.assign" || c.category === "missions.bonusOrder")
             ? Math.max(2, ctx.work.maxSearchNodes) : undefined,
         );
         if (candidates.length === 0) {

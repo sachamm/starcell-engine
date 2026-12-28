@@ -15,7 +15,7 @@ import {
 } from "../../engine/ai/index.js";
 import type { ObservationBatch, ObservationEvent, ObservedStateV2 } from "../../engine/core/observation.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../engine/core/config.js";
-import { createLegalActionSpace } from "../../engine/rules/forward-model/legal-space.js";
+import { buildLegalActionSpace, createLegalActionSpace } from "../../engine/rules/forward-model/legal-space.js";
 import type { PublicRules } from "../../engine/rules/forward-model/types.js";
 
 function makeBaseObserved(obsSeq = 0): ObservedStateV2 {
@@ -360,6 +360,7 @@ describe("Phase 3.0 PlayerAgentV2, Keyed AgentRng, adaptV1Agent & Deterministic 
   });
 
   it("5068849390: adaptV1Agent preserves public board (planets, deckSummary, turnContext) when adapting V2 observations without legacyObserved", async () => {
+    let candidateCount = 0;
     let seenPlanets = 0;
     let seenDeckDrawCount = -1;
     let seenActiveRole: string | undefined;
@@ -371,6 +372,7 @@ describe("Phase 3.0 PlayerAgentV2, Keyed AgentRng, adaptV1Agent & Deterministic 
         obs: import("../../engine/core/projection/types.js").ObservedState,
         legal: readonly import("../../engine/core/actions.js").ActionPayload[],
       ) {
+        candidateCount = legal.length;
         seenPlanets = obs.planets?.length ?? 0;
         seenDeckDrawCount = obs.deckSummary?.drawPileCount ?? -1;
         seenActiveRole = obs.turnContext?.activeTurnRole;
@@ -463,6 +465,11 @@ describe("Phase 3.0 PlayerAgentV2, Keyed AgentRng, adaptV1Agent & Deterministic 
       createDecisionContext("board-compat-seed", 3, 1, profile.budget),
     );
 
+    const context = { groupIds: Array.from({ length: 6 }, (_, i) => "g" + i) };
+    await wrapped.decide({ promptOrdinal: 2, kind: "missions.bonusOrder", deadlinePhase: "mission",
+      context, observed: obsV2, legalActions: buildLegalActionSpace(obsV2, rules, { kind: "missions.bonusOrder", context }) },
+      createDecisionContext("bonus", 3, 2, { ...profile.budget, maxSearchNodes: 2 }));
+    assert.equal(candidateCount, 2);
     assert.equal(seenPlanets, 1);
     assert.equal(seenDeckDrawCount, 12);
     assert.equal(seenActiveRole, "insurgent");

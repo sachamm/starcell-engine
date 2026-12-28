@@ -174,6 +174,9 @@ export interface RulesState {
   readonly reserveOperatives?: readonly Pick<PublicCatalog["characters"][number], "id" | "role" | "signatureTransportId">[];
   readonly transports?: PublicCatalog["transports"];
   readonly combatBoosts?: readonly { id: string; delta: number; turn: number; phase: string }[];
+  readonly postLossEnvironId?: EnvironId | null;
+  readonly possessionClassification?: "faq" | "as_printed";
+  readonly unavailablePossessionIds?: readonly string[];
   readonly possessions?: PublicCatalog["possessions"];
   readonly oncePerGameCreaturesUsed?: readonly string[];
   readonly creatures?: PublicCatalog["creatures"];
@@ -233,6 +236,8 @@ export interface RulesState {
   readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
   readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
   readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
+  readonly lossContext?: Readonly<Record<string, unknown>> | null;
+  readonly rewardContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
@@ -261,6 +266,7 @@ export interface RulesState {
 export type SimState = Brand<RulesState, "determinized">;
 
 export interface BeliefParticle {
+  readonly availablePossessionIds?: readonly string[];
   /** Pinned reserve samples for sides with known or inferred recruitment history. */
   readonly reserveOperativeIdsByRole?: Partial<Record<Role, readonly string[]>>;
   /** Optional pinned unit template assignments per concealed stack key (`${environId}::${role}`). */

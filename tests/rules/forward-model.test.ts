@@ -6215,6 +6215,35 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     }
   });
 
+  it("separates character movement and resumes squad combat after a live loss", () => {
+    for (const tier of ["province", "galactic"] as const) {
+      const rules = makeRules(tier, "disabled");
+      const base = makeObservedFixture(tier, "disabled", "insurgent", 1);
+      const obs: ObservedStateV2 = { ...base, phase: "character_movement", hasActiveDecision: false,
+        activeDecisionKind: null, planets: base.planets.map(p => ({ ...p, environs: p.environs.map(e => ({ ...e,
+          operatives: e.id === "env_1_a" ? [{ id: "leader", role: "insurgent", environId: e.id,
+            lane: "military_stack", wounds: 0, disabledThisPhase: false, actedThisTurn: false, detected: false,
+            transportId: null, guardedById: null, ownedPossessionIds: [], possessionCount: 0 }] : [],
+        })) })) };
+      const walking: ObservedStateV2 = { ...obs, planets: obs.planets.map(p => ({ ...p,
+        environs: p.environs.map(e => ({ ...e, operatives: e.operatives.map(o => ({ ...o, lane: "mission_stack" })) })) })) };
+      const moves = buildLegalActionSpace(walking, rules).enumerate().filter(a => a.type === "ops.move");
+      assert.ok(moves.length && moves.every(a => a.data?.["mode"] === "foot"));
+      for (const phase of ["interplanetary_movement", "surface_movement_and_landings"] as const) {
+        assert.ok(!buildLegalActionSpace({ ...walking, phase }, rules).enumerate().some(a => a.data?.["mode"] === "foot"));
+      }
+      const battle = determinize({ ...obs, phase: "environ_military_combat", activeDecisionKind: "loss.allocate",
+        hasActiveDecision: true, lossContext: { environId: "env_1_a", context: "military_combat" } },
+        rules, {}, deriveDecisionRng("loss", 1, 1));
+      const result = step(battle, { type: "loss.allocate", data: { unitIds: ["u_insurgent_1"] } },
+        EnumeratingChanceSource.withFixedChoices([])).state;
+      assert.equal(result.activeDecisionKind, "opcombat.engage");
+      assert.equal(result.activeDecisionOwnerRole, "hegemony");
+      assert.equal(result.operativeCombatContext?.["source"], "squad");
+      assert.deepEqual(result.operativeCombatContext?.["defenderIds"], ["leader"]);
+    }
+  });
+
   it("banks Gain Allies by deploying a friendly reserve once and preserving stack detection", () => {
     const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
     assert.ok(loaded.ok);
@@ -6235,6 +6264,21 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       deriveDecisionRng("allies", 1, 1));
     const bank = { type: "missions.bankOrContinue", data: { decision: "bank", groupId: "group" } };
     const area = sim.environs["env_01"]!;
+    const item = catalog.possessions[0]!.id;
+    const scavenge = (members: string[], available: string[]) => {
+      const sampled = determinize(obs, rules, { availablePossessionIds: available }, deriveDecisionRng("reward", 1, 1));
+      return step<SimState>({ ...sampled, environs: { ...sampled.environs, env_01: { ...area,
+        operatives: members.map(id => ({ ...area.operatives[0]!, id })),
+        missionGroups: [{ ...area.missionGroups[0]!, missionCode: "P", memberIds: members }],
+      } } }, bank, EnumeratingChanceSource.withFixedChoices([])).state;
+    };
+    assert.deepEqual(scavenge(["a"], [item]).environs["env_01"]!.operatives[0]!.ownedPossessionIds, [item]);
+    assert.deepEqual(scavenge(["a"], []).environs["env_01"]!.operatives[0]!.ownedPossessionIds, []);
+    const choice = scavenge(["a", "b"], [item]);
+    assert.equal(choice.activeDecisionKind, "reward.assign");
+    const granted = step(choice, { type: "reward.assign", data: { recipientOperativeId: "b" } },
+      EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.deepEqual(granted.environs["env_01"]!.operatives.map(o => o.ownedPossessionIds), [[], [item]]);
     const prisoner = { ...area.operatives[0]!, detected: false, lane: "prisoner" as const, guardedById: "guard" };
     const freed = step<SimState>({ ...sim, environs: { ...sim.environs, env_01: { ...area,
       missionGroups: [{ ...area.missionGroups[0]!, missionCode: "F" }],

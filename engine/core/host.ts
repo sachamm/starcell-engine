@@ -1928,6 +1928,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       } : null,
       resolvedSearchKeys: searchFrame?.kind === "search"
         ? searchFrame.chosenOrder.slice(0, -1).map(type => searchFrame.targetEnvironId + "::" + type) : [],
+      lossContext: wireReq?.kind === "loss.allocate" ? wireReq.context : null,
+      rewardContext: wireReq?.kind === "reward.assign" ? wireReq.context : null,
       leaderContext: wireReq?.kind === "combat.nameLeader" ? {
         ...wireReq.context,
         ...(itemFrame?.kind === "military_combat" && { attackerLeaderId: itemFrame.attackerLeaderId }),

@@ -988,6 +988,27 @@ function clearOperativesDisabledThisPhase(
   return nextEnvirons ?? environs;
 }
 
+function finishLossCombat<S extends RulesState>(state: S, area: RulesEnvironState, chance: ChanceSource,
+  events: ForwardModelEvent[]): ForwardStepResult<S> {
+  let ops = area.operatives;
+  for (const role of ["insurgent", "hegemony"] as const) {
+    if (area.unitIds.some(id => state.units[id]?.role === role && state.units[id]!.environCombat > 0)) continue;
+    ops = applyMissionStackContagion(ops.map(o => o.role === role && o.lane === "military_stack"
+      ? { ...o, lane: "mission_stack" } : o), role);
+  }
+  const next: S = { ...state, postLossEnvironId: null, environs: { ...state.environs, [area.id]: { ...area, operatives: ops } } };
+  if (state.rebellion?.inCombat) return continueRebellion<S>({ ...next,
+    rebellion: { ...state.rebellion, inCombat: false } }, chance, events);
+  return { state: next, events, terminal: false, outcome: null };
+}
+
+function grantPossession(area: RulesEnvironState, recipient: string, id: string): RulesEnvironState {
+  return { ...area, operatives: area.operatives.map(op => op.id !== recipient ? op : {
+    ...op, ownedPossessionIds: [...(op.ownedPossessionIds ?? []), id],
+    possessionCount: (op.possessionCount ?? op.ownedPossessionIds?.length ?? 0) + 1,
+  }) };
+}
+
 /**
  * Applies mission-stack detection contagion after landing in `dstEnv` (5069214193):
  * if any friendly `mission_stack` operative in the environ is detected, propagate `detected = true`
@@ -1461,9 +1482,40 @@ export function step<S extends RulesState>(
     case "opcombat.allocateWounds":
     case "opcombat.resolveDisabled": {
       const combat = stepOperativeCombat(state, action, chance, step);
+      if (state.postLossEnvironId && !combat.state.hasActiveDecision) {
+        return finishLossCombat(combat.state, combat.state.environs[state.postLossEnvironId]!, chance, [...combat.events]);
+      }
       if (!state.pendingMissionCard || combat.state.hasActiveDecision) return combat;
       const resumed = step(combat.state, { type: "missions.drawOrStop", data: { decision: "resume" } }, chance);
       return { ...resumed, events: [...combat.events, ...resumed.events] };
+    }
+    case "reward.assign": {
+      const ctx = state.rewardContext;
+      const id = ctx?.["possessionId"];
+      const area = state.environs[String(ctx?.["environId"])];
+      const recipient = data["recipientOperativeId"];
+      const eligible = ctx?.["eligibleOperativeIds"];
+      if (!ctx || !area || typeof id !== "string" || typeof recipient !== "string" ||
+          !Array.isArray(eligible) || !eligible.includes(recipient)) return { state, events, terminal: false, outcome: null };
+      const remaining = ctx["remaining"];
+      const next: S = { ...state, ...clearDecisionMetadata(state), rewardContext: null,
+        obsSeq: state.obsSeq + 1, environs: { ...state.environs, [area.id]: grantPossession(area, recipient, id) } };
+      events.push({ kind: "possession.acquired", data: { operativeId: recipient, possessionId: id } });
+      const more = Array.isArray(remaining) && remaining.length > 0;
+      const spawn = ctx["spawn"] as RulesState["rebellion"];
+      if (!more && spawn) return continueRebellion<S>({ ...next, rebellion: { ...spawn,
+        ...(!!ctx["cleanup"] && { cleanupEnvironId: area.id, bonusPending: !!ctx["bonusPending"] }) } }, chance, events);
+      const kind = more ? "reward.assign" : state.pendingBankGroupIds?.length ? "missions.bankOrContinue"
+        : ctx["bonusPending"] ? "missions.bonusOrder" : null;
+      if (kind) return { state: { ...next, hasActiveDecision: true, activeDecisionKind: kind,
+        activeDecisionOwnerRole: state.activeTurnRole, activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        rewardContext: more ? { ...ctx, ...remaining[0], remaining: remaining.slice(1) } : null },
+        events, terminal: false, outcome: null };
+      if (ctx["cleanup"]) {
+        const result = step(next, { type: "missions.drawOrStop", data: { decision: "stop", environId: area.id } }, chance);
+        return { ...result, events: [...events, ...result.events] };
+      }
+      return { state: next, events, terminal: false, outcome: null };
     }
     case "ops.prisoners": {
       const role = state.activeTurnRole;
@@ -3263,6 +3315,7 @@ export function step<S extends RulesState>(
       let nextIntelObjective = state.intelObjective;
       let spawn: RulesState["rebellion"] = null;
       let reserves = state.reserveOperatives;
+      const rewards: { environId: string; possessionId: string; eligibleOperativeIds: string[] }[] = [];
       let eliminated = state.eliminatedOperativesByRole;
       const completedGroupIds: string[] = [];
 
@@ -3357,6 +3410,34 @@ export function step<S extends RulesState>(
                 return false;
               });
               if (option) queue.unshift(...option.effects);
+            } else if (effect.kind === "acquire_possession") {
+              const defs = state.possessions ?? [];
+              const profile = state.possessionClassification ?? "faq";
+              const used = new Set([...(state.unavailablePossessionIds ?? []), ...rewards.map(r => r.possessionId),
+                ...Object.values(nextEnvirons ?? state.environs).flatMap(e =>
+                  e.operatives.flatMap(o => o.ownedPossessionIds ?? []))]);
+              const pool = defs.filter(p => !used.has(p.id)).sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+              for (let i = 0; i < effect.count && pool.length; i++) {
+                const index = pool.length === 1 ? 0 : chance.resolve(makeDieRollNode("possession_" + grp.id + "_" + i, pool.length)) - 1;
+                const picked = pool.splice(index, 1)[0]!;
+                const cls = picked.classificationByProfile[profile];
+                const area = (nextEnvirons ?? state.environs)[eid]!;
+                const eligible = grp.memberIds.filter(id => {
+                  const op = area.operatives.find(o => o.id === id);
+                  if (!op || (op.lane !== "mission_stack" && op.lane !== "military_stack")) return false;
+                  return cls.maxPerOperative === null || (op.ownedPossessionIds ?? []).filter(pid =>
+                    defs.find(d => d.id === pid)?.classificationByProfile[profile].kind === cls.kind
+                  ).length < cls.maxPerOperative;
+                });
+                if (!eligible.length) continue;
+                if (eligible.length > 1 && effect.count === 1) {
+                  rewards.push({ environId: eid, possessionId: picked.id, eligibleOperativeIds: eligible.sort() });
+                  continue;
+                }
+                nextEnvirons ??= { ...state.environs };
+                nextEnvirons[eid] = grantPossession(area, eligible[0]!, picked.id);
+                events.push({ kind: "possession.acquired", data: { operativeId: eligible[0], possessionId: picked.id } });
+              }
             } else if (effect.kind === "free_prisoners") {
               const area = (nextEnvirons ?? state.environs)[eid]!;
               const operativeIds = area.operatives.filter(op => op.role === grp.role && op.lane === "prisoner")
@@ -3518,6 +3599,12 @@ export function step<S extends RulesState>(
         .filter(g => g.role === state.activeTurnRole && !g.aborted) ?? [] : [];
       const shouldCleanUp = missionDraw && (bonus || !remaining.length || missionDraw.drawCount >= drawLimit);
       const bonusPending = !!shouldCleanUp && !bonus && remaining.some(g => bonusCount(g) > 0);
+      if (rewards.length) {
+        return { state: { ...nextState, hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
+          activeDecisionKind: "reward.assign", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          rewardContext: { ...rewards[0], remaining: rewards.slice(1), bonusPending,
+            cleanup: !!shouldCleanUp, spawn } }, events, terminal: false, outcome: null };
+      }
       if (spawn) {
         return continueRebellion<S>({ ...nextState, rebellion: { ...spawn,
           ...(shouldCleanUp && missionDraw && { cleanupEnvironId: missionDraw.environId, bonusPending }) } }, chance, events);
@@ -3593,6 +3680,29 @@ export function step<S extends RulesState>(
         kind: "losses.allocated",
         data: { kind: action.type, removedUnitIds: removedIds },
       });
+      if (action.type === "loss.allocate" && (state.lossContext?.["context"] === "military_combat" ||
+          state.phase === "military_combat" || state.phase === "environ_military_combat")) {
+        const id = state.lossContext?.["environId"] ?? data["environId"] ?? state.units[removedIds[0]!]?.environId;
+        const area = typeof id === "string" ? finalEnvirons[id] : undefined;
+        if (area) {
+          const next: S = { ...nextState, lossContext: null,
+            resolvedCombatEnvironIds: state.rebellion?.inCombat ? state.resolvedCombatEnvironIds ?? []
+              : [...new Set([...(state.resolvedCombatEnvironIds ?? []), area.id])] };
+          const survivors = (["insurgent", "hegemony"] as const).filter(role =>
+            area.unitIds.some(uid => finalUnits[uid]?.role === role && finalUnits[uid]!.environCombat > 0));
+          const attacker = survivors[0];
+          const exposed = area.operatives.filter(o => o.lane === "military_stack" && o.role !== attacker);
+          if (survivors.length === 1 && attacker && exposed.length) {
+            return { state: { ...next, postLossEnvironId: area.id, hasActiveDecision: true,
+              activeDecisionKind: "opcombat.engage", activeDecisionOwnerRole: attacker,
+              activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+              operativeCombatContext: { source: "squad", environId: area.id, round: 1,
+                attackerIds: ["squad_" + attacker], defenderIds: exposed.map(o => o.id),
+                allowedModes: ["firefight"], passAllowed: false } }, events, terminal: false, outcome: null };
+          }
+          return finishLossCombat(next, area, chance, events);
+        }
+      }
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
