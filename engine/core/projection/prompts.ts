@@ -133,7 +133,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "missions.chooseTarget": new Set(["environId", "planetId", "groupId", "missionCode", "eligibleTargetIds"]),
   "rebellion.purchase": new Set(["environId", "planetId", "availableFp", "remainingPlacementEnvironIds"]),
   "rebellion.attack": new Set(["planetId", "eligibleCombatEnvironIds", "environId"]),
-  "turn.replaceTransport": new Set(["eligibleOperativeIds", "planetId", "environId"]),
+  "turn.replaceTransport": new Set(["replacementTransportIds", "eligibleOperativeIds", "planetId", "environId"]),
   // Tier 2 Province & Relocatable Hidden HQ
   "province.purchaseUnits": new Set(["role", "availableFp", "turn"]),
   "province.upgradePdb": new Set(["role", "planetId", "eligiblePdbPlanetIds", "availableFp"]),
@@ -227,6 +227,7 @@ const BOOLEAN_PROMPT_KEYS = new Set([
 ]);
 
 const STRING_ARRAY_PROMPT_KEYS = new Set([
+  "replacementTransportIds",
   "memberIds",
   "remainingGroupIds",
   "combatCaptiveIds",

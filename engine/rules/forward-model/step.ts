@@ -13,7 +13,7 @@
  *   and `EnumeratingChanceSource`).
  */
 
-import { applyMissionEffects, resolveCardEvent } from "./mission-event.js";
+import { applyMissionEffects, removePlanetCamps, resolveCardEvent } from "./mission-event.js";
 import { stepOperativeCombat } from "./operative-combat.js";
 import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
@@ -1045,7 +1045,8 @@ function advancePhaseStep<S extends RulesState>(
   let nextPlanets = state.planets;
 
   // 0. Natural healing before advancing past end-of-turn healing (`turn_end_heal` T1 / `end_of_player_turn` T2-T3)
-  if (state.phase === "turn_end_heal" || state.phase === "end_of_player_turn") {
+  if ((state.phase === "turn_end_heal" || state.phase === "end_of_player_turn") &&
+      state.activeDecisionKind !== "turn.replaceTransport") {
     nextEnvirons = applyForwardModelNaturalHealing(nextEnvirons, state.activeTurnRole);
   }
 
@@ -1496,6 +1497,43 @@ export function step<S extends RulesState>(
         }
       }
       return { state: next, events, terminal: false, outcome: null };
+    }
+    case "event.chooseForce": {
+      const ctx = state.operativeCombatContext;
+      const env = state.environs[String(ctx?.["environId"])];
+      const group = env?.missionGroups.find(g => g.id === ctx?.["groupId"]);
+      const source = data["force"];
+      if (!env || !group || (source !== "squad" && source !== "operatives")) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      const role = group.role === "insurgent" ? "hegemony" : "insurgent";
+      const attackerIds = source === "squad" ? env.unitIds.filter(id => state.units[id]?.role === role)
+        : env.operatives.filter(op => op.role === role && !op.disabledThisPhase &&
+          (op.lane === "mission_stack" || op.lane === "military_stack")).map(op => op.id);
+      return { state: { ...state, obsSeq: state.obsSeq + 1, hasActiveDecision: true,
+        activeDecisionKind: "opcombat.engage", activeDecisionOwnerRole: role,
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        operativeCombatContext: { source, environId: env.id, groupId: group.id, round: 1, passAllowed: false,
+          allowedModes: source === "squad" ? ["firefight"] : ["hand_to_hand", "firefight"],
+          attackerIds, defenderIds: group.memberIds } }, events, terminal: false, outcome: null };
+    }
+    case "turn.replaceTransport": {
+      const id = data["operativeId"];
+      const eligible = state.rewardContext?.["eligibleOperativeIds"];
+      const pool = state.rewardContext?.["replacementTransportIds"];
+      const areas = Object.values(state.environs);
+      const area = areas.find(e => e.operatives.some(o => o.id === id && o.role === "hegemony" &&
+        o.transportId === null && (o.lane === "mission_stack" || o.lane === "military_stack")));
+      const transportId = state.transports?.filter(t => t.role === "hegemony" && t.reusableReplacementPool &&
+        (!Array.isArray(pool) || pool.includes(t.id)) &&
+        !areas.some(e => e.operatives.some(o => o.transportId === t.id))).map(t => t.id).sort()[0];
+      let next: S = { ...state, rewardContext: null, activeDecisionKind: "turn.replaceTransport" };
+      if (area && transportId && (!Array.isArray(eligible) || eligible.includes(id))) {
+        const operatives = area.operatives.map(o => o.id === id ? { ...o, transportId } : o);
+        next = { ...next, environs: { ...state.environs, [area.id]: { ...area, operatives } } };
+        events.push({ kind: "transport.replacement_granted", data: { operativeId: id, transportId, environId: area.id } });
+      }
+      return advancePhaseStep(next, chance, events);
     }
     case "opcombat.engage":
     case "opcombat.posture":
@@ -2578,6 +2616,7 @@ export function step<S extends RulesState>(
       const searchKey =
         action.type === "hq.sweep"
           ? `${environId}::hq_sweep::${searchType}`
+          : typeof data["targetGroupId"] === "string" ? `${environId}::${searchType}::${data["targetGroupId"]}`
           : `${environId}::${searchType}`;
       if (state.resolvedSearchKeys?.includes(searchKey)) {
         return { state, events, terminal: false, outcome: null };
@@ -2829,7 +2868,7 @@ export function step<S extends RulesState>(
           hasActiveDecision: true, activeDecisionKind: "opcombat.engage", activeDecisionOwnerRole: searchingRole,
           activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
           operativeCombatContext: {
-            environId, source: isMilitarySearch ? "squad" : "operatives", round: 1, passAllowed: true,
+            ...(group && { groupId: group.id }), environId, source: isMilitarySearch ? "squad" : "operatives", round: 1, passAllowed: true,
             allowedModes: isMilitarySearch ? ["firefight"] : ["hand_to_hand", "firefight"],
             attackerIds: isMilitarySearch ? env.unitIds.filter(id => state.units[id]?.role === searchingRole) :
               nextOps.filter(op => op.role === searchingRole && !op.disabledThisPhase &&
@@ -3464,13 +3503,18 @@ export function step<S extends RulesState>(
                 const origin = nextEnvirons[unit.environId]!;
                 nextEnvirons[unit.environId] = { ...origin, unitIds: origin.unitIds.filter(id => id !== unit.id) };
               }
-            } else if (effect.kind === "shift_loyalty") {
+            } else if (effect.kind === "shift_loyalty" || effect.kind === "set_loyalty") {
               const curPlanets = nextPlanets ?? state.planets;
               const planet = curPlanets[env.planetId];
               if (planet !== undefined && planet.loyalty !== null) {
                 if (isLoyaltyLocked(normalizePlanetControlState(planet.controlState))) continue;
-                const nextLoyalty = shiftLoyaltyValue(planet.loyalty as LoyaltyLevel, effect.delta, effect.direction, grp.role);
-                const coupMarker = planet.coupMarker || effect.placeCoupMarker === true;
+                const nextLoyalty = effect.kind === "set_loyalty" ? effect.level :
+                  shiftLoyaltyValue(planet.loyalty as LoyaltyLevel, effect.delta, effect.direction, grp.role);
+                const coupMarker = planet.coupMarker || (effect.kind === "shift_loyalty" && effect.placeCoupMarker === true);
+                if (nextLoyalty <= -1) {
+                  nextEnvirons ??= { ...state.environs };
+                  removePlanetCamps(nextEnvirons, planet.environIds);
+                }
                 if (nextLoyalty !== planet.loyalty || coupMarker !== planet.coupMarker) {
                   if (nextPlanets === null) nextPlanets = { ...state.planets };
                   nextPlanets[env.planetId] = { ...planet, loyalty: nextLoyalty, coupMarker };

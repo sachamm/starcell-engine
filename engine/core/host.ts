@@ -1962,7 +1962,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
           remainingGroupIds: optionFrame.frozenMatchingGroupIds?.slice(optionFrame.letterCursor + 1) ?? [],
         }),
       } : null,
-      rewardContext: wireReq?.kind === "reward.assign" ? wireReq.context : null,
+      rewardContext: wireReq?.kind === "turn.replaceTransport" && board ? {
+        ...wireReq.context,
+        replacementTransportIds: this.#catalog.transports.filter(t => t.reusableReplacementPool &&
+          board.transports[t.id]?.role === "hegemony" && board.transports[t.id]?.zone === "deck").map(t => t.id).sort(),
+      } : wireReq?.kind === "reward.assign" ? wireReq.context : null,
       leaderContext: wireReq?.kind === "combat.nameLeader" ? {
         ...wireReq.context,
         ...(itemFrame?.kind === "military_combat" && { attackerLeaderId: itemFrame.attackerLeaderId }),
@@ -1985,7 +1989,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       bonusOrderContext: wireReq?.kind === "missions.bonusOrder" ? wireReq.context : null,
       campSweepContext: wireReq?.kind === "camp.sweep" ? wireReq.context : null,
       reactionContext: wireReq?.kind === "reaction.move" ? wireReq.context : null,
-      operativeCombatContext: wireReq?.kind.startsWith("opcombat.") ? wireReq.context : null,
+      operativeCombatContext: wireReq?.kind.startsWith("opcombat.") || wireReq?.kind === "event.chooseForce" ? wireReq.context : null,
       missionDraw: mission?.kind === "mission_environ" ? {
         environId: mission.environId, drawCount: mission.drawCount, drawLimit: mission.drawLimit,
       } : null,

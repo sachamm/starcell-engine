@@ -433,12 +433,14 @@ export function determinize(
   // Infer a resolving card only from public tags. Never copy the host's deck order.
   const item = obs.itemResponseContext;
   const option = obs.optionContext;
+  const force = obs.activeDecisionKind === "event.chooseForce" ? obs.operativeCombatContext : null;
   let pendingMissionCard: string | undefined;
-  if (option?.["eventId"] || (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"]))) {
-    const env = environs[String(option?.["environId"] ?? item?.["environId"])];
+  if (force || option?.["eventId"] || (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"]))) {
+    const env = environs[String(force?.["environId"] ?? option?.["environId"] ?? item?.["environId"])];
     const tags = item?.["eventTags"];
     const candidates = rules.catalog.actionCards?.filter(card => {
       const event = card[env?.actionSection ?? "urban"].event;
+      if (force) return event.effects.some(e => e.kind === "found_attack" && e.attackers === "non_phasing_choice");
       if (option?.["eventId"]) return event.id === option["eventId"];
       return Array.isArray(tags) && event.tags.length === tags.length && event.tags.every(tag => tags.includes(tag));
     }) ?? [];

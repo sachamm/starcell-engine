@@ -6582,6 +6582,59 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.deepEqual(cloud.oncePerGameCreaturesUsed, ["creature_noncombat"]);
     assert.equal(step<SimState>({ ...hazard, oncePerGameCreaturesUsed: ["creature_noncombat"] }, draw, chance)
       .state.environs[env.id]!.operatives[0]!.wounds, 0);
+    const defended = setup("D", 0);
+    const defendedArea = defended.environs[env.id]!;
+    const member = defendedArea.operatives[0]!;
+    const enemy = { ...member, role: "hegemony" as const, id: "enemy" };
+    const both: SimState = { ...defended, environs: { ...defended.environs, [env.id]: {
+      ...defendedArea, operatives: [member, enemy] } }, cardEvents: [{ ...card, urban: {
+        ...card.urban, event: { ...card.urban.event, effects: [{ kind: "found_attack", attackers: "non_phasing_choice" }] },
+      } }] };
+    const force = step(both, draw, chance).state;
+    assert.equal(force.activeDecisionKind, "event.chooseForce");
+    assert.equal(force.activeDecisionOwnerRole, "hegemony");
+    const forces = buildLegalActionSpace(projectSimStateForSide(force, "hegemony", rules), rules).enumerate();
+    assert.equal(forces.length, 2);
+    for (const action of forces) {
+      const attack = step(force, action, chance).state;
+      assert.equal(attack.activeDecisionKind, "opcombat.engage");
+      assert.equal(attack.operativeCombatContext?.["source"], action.data?.["force"]);
+      assert.deepEqual(attack.operativeCombatContext?.["defenderIds"], ["op"]);
+      assert.equal(attack.pendingMissionCard, card.id);
+      if (action.data?.["force"] === "operatives") assert.deepEqual(attack.operativeCombatContext?.["attackerIds"], ["enemy"]);
+    }
+    const searchArea = { ...defendedArea, size: 1, operatives: [member, { ...member, id: "other" }],
+      missionGroups: [{ ...defendedArea.missionGroups[0]!, searchedThisPhase: true },
+        { ...defendedArea.missionGroups[0]!, id: "fresh", memberIds: ["other"] }] };
+    const searched = applyMissionEffects({ ...defended, units: Object.fromEntries(Object.entries(defended.units)
+      .map(([id, unit]) => [id, { ...unit, environCombat: 23 }])) }, searchArea, searchArea.missionGroups[0]!,
+      [{ kind: "trigger_search", onlyUnsearchedGroup: true, allowTwoSearches: true }], chance, [], step, card.id);
+    assert.equal(searched.activeDecisionKind, "opcombat.engage");
+    assert.deepEqual(searched.operativeCombatContext?.["defenderIds"], ["other"]);
+    assert.equal(searched.environs[env.id]!.missionGroups[1]!.searchedThisPhase, true);
+    const coup = setup("C", 0);
+    const camps: SimState = { ...coup, environs: Object.fromEntries(Object.entries(coup.environs)
+      .map(([id, e]) => [id, { ...e, hasInsurgentCamp: true }])) };
+    const afterCoup = step(camps, { type: "missions.bankOrContinue", data: { decision: "bank", groupId: "group" } }, chance).state;
+    const afterEvent = applyMissionEffects(camps, camps.environs[env.id]!, defendedArea.missionGroups[0]!,
+      [{ kind: "set_loyalty", level: -2, allowTriggerRebellion: false }], chance, [], step);
+    for (const result of [afterCoup, afterEvent]) {
+      assert.ok(planet.environIds.every(id => !result.environs[id]!.hasInsurgentCamp));
+      assert.ok(planet.environIds.every(id => camps.environs[id]!.hasInsurgentCamp));
+    }
+    const replacement: SimState = { ...both, activeTurnRole: "hegemony", activeDecisionOwnerRole: "hegemony",
+      phase: "turn_end_heal", hasActiveDecision: true, activeDecisionKind: "turn.replaceTransport",
+      transports: catalog.transports, rewardContext: { eligibleOperativeIds: ["enemy"],
+        replacementTransportIds: ["tr_heg_standard"] } };
+    const choices = buildLegalActionSpace(projectSimStateForSide(replacement, "hegemony", rules), rules).enumerate();
+    assert.equal(choices.length, 2);
+    for (const action of choices) {
+      const result = step(replacement, action, chance).state;
+      assert.equal(result.phase, "interphase");
+      assert.equal(result.environs[env.id]!.operatives[1]!.transportId, action.data?.["operativeId"] ? "tr_heg_standard" : null);
+    }
+    assert.equal(step<SimState>({ ...replacement, rewardContext: { replacementTransportIds: [] } }, choices[1]!, chance)
+      .state.environs[env.id]!.operatives[1]!.transportId, null);
     const interrupted = step<typeof sim>({ ...setup("D", 0), cardEvents: [{ ...card, urban: {
       ...card.urban, event: { ...card.urban.event, effects: [{ kind: "found_attack", attackers: "squad" }] },
     } }] }, draw, chance);

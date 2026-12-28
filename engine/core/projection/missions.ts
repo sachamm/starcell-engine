@@ -18,6 +18,7 @@ export function projectEnvironMissionGroups(
     .sort((a, b) => compareOrdinal(a.id, b.id))
     .map((group) => ({
       id: group.id,
+      ...(group.searchedThisPhase && { searchedThisPhase: true }),
       role: group.role,
       environId: group.environId,
       missionCode: group.missionCode,

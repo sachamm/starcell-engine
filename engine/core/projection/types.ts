@@ -54,6 +54,7 @@ export interface ObservedOperative {
 }
 
 export interface ObservedMissionGroup {
+  readonly searchedThisPhase?: boolean;
   readonly targetOperativeId?: OperativeId;
   readonly id: EntityId;
   readonly role: Role;

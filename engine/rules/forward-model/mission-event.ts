@@ -5,6 +5,14 @@ import { recomputePlanetsControl } from "./control.js";
 import { makeDieRollNode } from "./chance.js";
 import type { ChanceSource, ForwardModelEvent, RulesEnvironState, RulesState } from "./types.js";
 
+/** Mutate only the caller's copy of the environ map. */
+export function removePlanetCamps(environs: Record<string, RulesEnvironState>, ids: readonly string[]) {
+  for (const id of ids) {
+    const area = environs[id];
+    if (area?.hasInsurgentCamp) environs[id] = { ...area, hasInsurgentCamp: false };
+  }
+}
+
 /** Resolve the event before freezing letter recipients. Combat suspends this card. */
 export function resolveCardEvent<S extends RulesState>(
   state: S, env: RulesEnvironState, cardId: string, event: ActionEventDef, chance: ChanceSource,
@@ -83,7 +91,9 @@ export function applyMissionEffects<S extends RulesState>(
   }
   const queue = [...effects];
   let encounter: Record<string, unknown> | undefined;
-  let search = false;
+  let search: string | undefined;
+  let chooseForce = false;
+  let removeCamps = false;
   const encountered = new Set<string>();
   const used = new Set(state.oncePerGameCreaturesUsed);
   const losses: string[] = [];
@@ -121,6 +131,7 @@ export function applyMissionEffects<S extends RulesState>(
           planet = { ...planet, loyalty: e.kind === "set_loyalty" ? e.level :
             shiftLoyaltyValue(planet.loyalty as LoyaltyLevel, e.delta, e.direction, role),
             coupMarker: planet.coupMarker || (e.kind === "shift_loyalty" && !!e.placeCoupMarker) };
+          if (planet.loyalty !== null && planet.loyalty <= -1) removeCamps = true;
         }
         break;
       case "set_pdb_status":
@@ -159,11 +170,24 @@ export function applyMissionEffects<S extends RulesState>(
         });
         break;
       }
-      case "trigger_search": search = military.length + opponents.length > 0; break;
+      case "trigger_search": {
+        if (search || (!military.length && (!e.allowTwoSearches || !opponents.length))) break;
+        const eligible = missions.filter(g => g.role === role && !g.aborted && !g.isCamp &&
+          (!e.onlyUnsearchedGroup || !g.searchedThisPhase) && g.memberIds.some(id =>
+            !killed.has(id) && ops.some(op => op.id === id && op.lane === "mission_stack")));
+        if (!eligible.length) break;
+        search = eligible[eligible.length === 1 ? 0 : roll("search_group", eligible.length) - 1]!.id;
+        missions = missions.map(g => g.id === search ? { ...g, searchedThisPhase: true } : g);
+        break;
+      }
       case "found_attack": {
+        if (e.attackers === "non_phasing_choice" && military.length && opponents.length) {
+          chooseForce = true;
+          break;
+        }
         const squad = e.attackers === "squad" || (e.attackers === "non_phasing_choice" && military.length);
         if (squad ? military.length : opponents.length) encounter = {
-          source: squad ? "squad" : "operatives", mode: "firefight", attackerIds: opponents.map(o => o.id),
+          source: squad ? "squad" : "operatives", mode: "firefight", attackerIds: squad ? military : opponents.map(o => o.id),
         };
         break;
       }
@@ -194,12 +218,14 @@ export function applyMissionEffects<S extends RulesState>(
   ops = ops.filter(o => !killed.has(o.id));
   const eliminated = { ...(state.eliminatedOperativesByRole ?? { insurgent: 0, hegemony: 0 }) };
   eliminated[role] += killed.size;
+  const environs = { ...state.environs, [env.id]: { ...env, operatives: ops, missionGroups: missions } };
+  if (removeCamps) removePlanetCamps(environs, planet.environIds);
   let next: S = { ...state, ...(used.size && { oncePerGameCreaturesUsed: [...used] }), missionEventHistory: history, eliminatedOperativesByRole: eliminated,
     planets: { ...state.planets, [planet.id]: planet },
-    environs: { ...state.environs, [env.id]: { ...env, operatives: ops, missionGroups: missions } } };
+    environs };
   if (losses.length || search) {
     const result = step(next, search ? { type: "search.declare", data: { environId: env.id,
-      searchingRole: enemy, searchType: military.length ? "military" : "operative" } } :
+      targetGroupId: search, searchingRole: enemy, searchType: military.length ? "military" : "operative" } } :
       { type: "loss.allocate", data: { unitIds: losses } }, chance);
     events.push(...result.events);
     next = result.state;
@@ -214,6 +240,11 @@ export function applyMissionEffects<S extends RulesState>(
     next = { ...next, environs: { ...next.environs, [env.id]: { ...after, missionGroups } } };
   }
   if (search && next.activeDecisionKind === "opcombat.engage") return { ...next, pendingMissionCard: cardId };
+  if (chooseForce && target.memberIds.some(id => !killed.has(id))) {
+    return { ...next, pendingMissionCard: cardId, hasActiveDecision: true, activeDecisionOwnerRole: enemy,
+      activeDecisionKind: "event.chooseForce", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+      operativeCombatContext: { environId: env.id, groupId: target.id, options: ["squad", "operatives"] } };
+  }
   if (!encounter || !target.memberIds.some(id => !killed.has(id))) return next;
   return { ...next, pendingMissionCard: cardId, hasActiveDecision: true, activeDecisionOwnerRole: role,
     activeDecisionKind: "opcombat.posture", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
