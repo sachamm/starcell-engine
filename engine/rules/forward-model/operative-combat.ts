@@ -38,7 +38,8 @@ export function stepOperativeCombat<S extends RulesState>(
     op.role === role && (op.lane === "mission_stack" || op.lane === "military_stack") &&
     (selected.length ? selected.includes(op.id) : role === attacker || op.lane === "mission_stack"));
   const source = ctx["source"] ?? "operatives";
-  const attackers = source !== "operatives" ? [] : participants(attacker, ids(ctx["attackerIds"])).filter(op => !op.disabledThisPhase);
+  const livingAttackers = source !== "operatives" ? [] : participants(attacker, ids(ctx["attackerIds"]));
+  const attackers = livingAttackers.filter(op => !op.disabledThisPhase);
   const defenders = participants(defender, targets);
   const eligible = defenders.filter(op => !op.disabledThisPhase);
   const requested = action.type === "opcombat.posture" ? data["activeDefenderIds"] :
@@ -61,7 +62,7 @@ export function stepOperativeCombat<S extends RulesState>(
   };
   const events: ForwardModelEvent[] = [];
   const confiscations = { ...state.combatConfiscations };
-  const capture = (id: string) => {
+  const dispose = (id: string, killed = false) => {
     const captive = ops.find(op => op.id === id);
     if (!env || !captive) return;
     const guards = ops.filter(op => op.role === attacker && (op.lane === "mission_stack" || op.lane === "military_stack"));
@@ -69,7 +70,7 @@ export function stepOperativeCombat<S extends RulesState>(
     const guardedById = ids(ctx["attackerIds"]).find(uid => guards.some(op => op.id === uid) || military.includes(uid))
       ?? guards.map(op => op.id).sort()[0] ?? military[0] ?? null;
     const { ownedPossessionIds, possessionCount, transportId } = captive;
-    confiscations[id] = { ownedPossessionIds, possessionCount };
+    if (!killed) confiscations[id] = { ownedPossessionIds, possessionCount };
     if (ownedPossessionIds?.length) state = { ...state,
       unavailablePossessionIds: [...new Set([...(state.unavailablePossessionIds ?? []), ...ownedPossessionIds])] };
     const exclusive = transportId && state.transports?.some(t => t.id === transportId && t.exclusivePilotId === id);
@@ -80,6 +81,10 @@ export function stepOperativeCombat<S extends RulesState>(
     if (transportId && !recipient && state.transports &&
         (exclusive || env.unitIds.some(uid => state.units[uid]?.role === captive.role))) {
       state = { ...state, transports: state.transports.filter(t => t.id !== transportId) };
+    }
+    if (killed) {
+      eliminated[captive.role]++;
+      ops = ops.filter(op => op.id !== id);
     }
     ops = ops.map(op => op.id === id ? { ...op, lane: "prisoner", detected: false, guardedById,
       transportId: null, transportDamaged: false, ownedPossessionIds: ownedPossessionIds === null ? null : [],
@@ -94,7 +99,7 @@ export function stepOperativeCombat<S extends RulesState>(
     ...(creature && { creatureId: creature.id }),
     ...(residents && { speciesId: residents.id }),
     environId: env?.id, round, mode, objective, source,
-    attackerIds: attackers.map(op => op.id), defenderIds: defenders.map(op => op.id),
+    attackerIds: livingAttackers.map(op => op.id), defenderIds: defenders.map(op => op.id),
     breakOffPolicy: creature?.breakOff ?? ctx["breakOffPolicy"] ?? "normal",
   };
   function result(kind: string, next: DecisionKind | null = null,
@@ -137,13 +142,18 @@ export function stepOperativeCombat<S extends RulesState>(
     const target = defenders.find(op => op.disabledThisPhase);
     if (target) {
       if (data["choice"] === "kill") {
-        ops = ops.filter(op => op.id !== target.id);
-        eliminated[target.role]++;
+        dispose(target.id, true);
       } else {
-        capture(target.id);
+        dispose(target.id);
       }
     }
     return result("opcombat.disabledResolved");
+  }
+  if ((engaging || action.type === "opcombat.posture") && active.length &&
+      livingAttackers.length === 1 && livingAttackers[0]!.disabledThisPhase) {
+    const disabledOperativeIds = [livingAttackers[0]!.id];
+    return result("opcombat.disabled", "opcombat.resolveDisabled",
+      { disabledOperativeIds, targetOperativeIds: disabledOperativeIds, attackerIds: context.defenderIds }, defender);
   }
   if (engaging) {
     if (!active.length) return result("opcombat.engaged", "opcombat.resolveDisabled",
@@ -226,19 +236,18 @@ export function stepOperativeCombat<S extends RulesState>(
     if (!squad) wounds.set(op.id, Math.floor(attackerLoss / attackers.length) + Number(i < attackerLoss % attackers.length));
   }
   for (const op of active) wounds.set(op.id, allocations?.[op.id] ?? (active.length === 1 ? defenderLoss : 0));
-  ops = ops.filter(op => {
-    const killed = wounds.has(op.id) && op.wounds + wounds.get(op.id)! >= (state.operativeStatsById?.[op.id]?.endurance ?? 3);
-    if (killed) eliminated[op.role]++;
-    return !killed;
-  });
+  for (const [id, count] of wounds) {
+    const op = ops.find(o => o.id === id);
+    if (op && op.wounds + count >= (state.operativeStatsById?.[id]?.endurance ?? 3)) dispose(id, true);
+  }
   if (creature?.selfWoundColumn !== undefined) {
     attackerLoss += lookupOperativeCrtCell(creature.selfWoundColumn, roll("self"), state.tableOverrides).attackerWounds;
   }
   const endurance = creature ? creature.endurance + growthSteps * (growth?.endurance ?? 0)
     : squadProfile?.endurance ?? residents?.endurance;
   const alive = endurance !== undefined ? priorWounds + attackerLoss < endurance :
-    attackers.some(a => ops.includes(a));
-  const pool = active.filter(op => ops.includes(op));
+    livingAttackers.some(a => ops.some(op => op.id === a.id));
+  const pool = active.filter(a => ops.some(op => op.id === a.id));
   const captured = new Set<string>();
   while (alive && captures > 0 && pool.length) {
     const index = pool.length === 1 ? 0 : chance.resolve(makeDieRollNode("opcombat_capture_" + captures, pool.length)) - 1;
@@ -255,7 +264,7 @@ export function stepOperativeCombat<S extends RulesState>(
     if (!wounds.has(op.id)) return op;
     return { ...op, wounds: op.wounds + wounds.get(op.id)! };
   });
-  for (const id of captured) capture(id);
+  for (const id of captured) dispose(id);
 
   // Settle round effects after casualties, even when the round limit ends the encounter.
   const effects = alive ? creature?.onSurvivesRound?.find(h => h.round === round)?.effects : creature?.onDefeated;
@@ -282,6 +291,6 @@ export function stepOperativeCombat<S extends RulesState>(
     combatCaptiveIds: [...combatCaptiveIds, ...captured],
     creatureWounds: endurance !== undefined ? priorWounds + attackerLoss : 0,
     round: round + 1, defenderIds: survivors.map(op => op.id),
-    attackerIds: attackers.filter(a => ops.some(op => op.id === a.id)).map(op => op.id),
+    attackerIds: livingAttackers.filter(a => ops.some(op => op.id === a.id)).map(op => op.id),
   });
 }

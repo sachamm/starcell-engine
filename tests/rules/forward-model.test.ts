@@ -2432,6 +2432,24 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(rolled.state.activeDecisionKind, "opcombat.allocateWounds");
     // Resume a capture round, then eliminate its sole attacker in the next round.
     const current = rolled.state.environs[env.id]!;
+    const interrupted = step<SimState>({ ...engaged.state, environs: { ...engaged.state.environs,
+      [env.id]: { ...current, operatives: current.operatives.map(op => op.id === "op_weak_searcher"
+        ? { ...op, disabledThisPhase: true } : op) } } }, posture.enumerate()[0]!,
+      EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(interrupted.activeDecisionKind, "opcombat.resolveDisabled");
+    assert.equal(interrupted.activeDecisionOwnerRole, "insurgent");
+    assert.deepEqual(interrupted.operativeCombatContext?.["disabledOperativeIds"], ["op_weak_searcher"]);
+    const capturedAttacker = step(interrupted, { type: "opcombat.resolveDisabled", data: { choice: "capture" } },
+      EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(capturedAttacker.environs[env.id]!.operatives.find(op => op.id === "op_weak_searcher")?.lane, "prisoner");
+    const fatal = step<SimState>({ ...rolled.state, environs: { ...rolled.state.environs,
+      [env.id]: { ...current, operatives: current.operatives.map(op => op.id === "op_inferior_def"
+        ? { ...op, transportId: "ship", ownedPossessionIds: ["weapon"] } : { ...op, transportId: null }) } },
+      operativeCombatContext: { ...rolled.state.operativeCombatContext, attackerLoss: 0, requiredWounds: 5, captures: 0 } },
+      { type: "opcombat.allocateWounds", data: { allocations: { op_inferior_def: 5 } } },
+      EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.ok(fatal.unavailablePossessionIds?.includes("weapon"));
+    assert.equal(fatal.environs[env.id]!.operatives.find(op => op.id === "second")?.transportId, "ship");
     const ordered = step<SimState>({ ...rolled.state, environs: { ...rolled.state.environs,
       [env.id]: { ...current, operatives: [...current.operatives.filter(op => op.role === "insurgent"),
         ...["z", "a"].map(id => ({ ...current.operatives.find(op => op.role === "hegemony")!, id }))] } },
@@ -2460,8 +2478,8 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         assert.equal(captive.transportId, null);
         assert.equal(captive.possessionCount, 0);
         assert.equal(captive.guardedById, "op_weak_searcher");
-        assert.ok(settled.unavailablePossessionIds?.includes("shield"));
       }
+      assert.ok(settled.unavailablePossessionIds?.includes("shield"));
       assert.equal(settled.environs[env.id]!.operatives.find(op => op.id === "second")?.lane,
         choice === "capture" ? "prisoner" : undefined);
     }
@@ -4000,6 +4018,29 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(landed.transportId, "tr_1");
     const origin = sim.environs["env_1_a"]!;
     const pilot = origin.operatives[0]!;
+    const damaged = step<SimState>({ ...sim, environs: { ...sim.environs, [origin.id]: { ...origin,
+      operatives: [{ ...pilot, detected: true, transportDamaged: true }] } } },
+      { type: "ops.move", data: { mode: "transport", originEnvironId: origin.id,
+        destinationEnvironId: "env_1_b", pilotId: pilot.id, passengerIds: [pilot.id], transportId: "tr_1",
+        maneuver: 2, pilotNavigation: 1 } }, detectHitChance);
+    assert.equal(damaged.events.find(e => e.kind === "detection.resolved")?.data["outcome"], "E");
+    assert.ok(!damaged.state.environs["env_1_b"]!.operatives.some(o => o.id === pilot.id));
+    const partner = { ...pilot, id: "partner", transportId: null, ownedPossessionIds: [] };
+    const rearrange: SimState = { ...sim, phase: "mission", activeTurnRole: pilot.role,
+      activeDecisionOwnerRole: pilot.role, hasActiveDecision: true, activeDecisionKind: "missions.rearrange",
+      environs: { ...sim.environs, [origin.id]: { ...origin, operatives: [
+        { ...pilot, transportDamaged: true, ownedPossessionIds: ["weapon"] }, partner] } } };
+    const confirm = buildLegalActionSpace(projectSimStateForSide(rearrange, pilot.role, rules), rules).enumerate()[0]!;
+    assert.equal(confirm.type, "missions.rearrange");
+    assert.equal(step(rearrange, confirm, detectHitChance).state.activeDecisionKind, "missions.assign");
+    const assigned = step(rearrange, { type: "missions.rearrange", data: {
+      possessionAssignments: { weapon: partner.id }, transportAssignments: { tr_1: partner.id },
+    } }, detectHitChance).state;
+    assert.equal(assigned.phase, "mission");
+    const recipient = assigned.environs[origin.id]!.operatives[1]!;
+    assert.deepEqual(recipient.ownedPossessionIds, ["weapon"]);
+    assert.equal(recipient.transportId, "tr_1");
+    assert.equal(recipient.transportDamaged, true);
     for (const detectedPilot of [true, false]) {
       const detected = step<SimState>({ ...sim, environs: { ...sim.environs, [origin.id]: { ...origin,
         operatives: [{ ...pilot, detected: detectedPilot },
@@ -4511,6 +4552,11 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const actions = buildLegalActionSpace(obs, rules).enumerate();
     assert.equal(actions.length, 3);
     const sim = determinize(obs, rules, {}, deriveDecisionRng("sweep", 1, 1));
+    const sweep = step<SimState>({ ...sim, activeDecisionKind: "missions.rearrange", campSweepContext: null },
+      { type: "missions.rearrange", data: {} }, EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(sweep.activeDecisionKind, "camp.sweep");
+    assert.equal(sweep.activeDecisionOwnerRole, "hegemony");
+    assert.deepEqual(sweep.campSweepContext, sim.campSweepContext);
     const chance = EnumeratingChanceSource.withFixedChoices([]);
     const next = step<SimState>({ ...sim, environs: { ...sim.environs,
       env_1_a: { ...sim.environs["env_1_a"]!, size: 3 } } },

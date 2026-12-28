@@ -1429,6 +1429,9 @@ export function buildLegalActionSpace(
   if (obs.activeDecisionKind === "missions.bonusOrder" && obs.bonusOrderContext) {
     return buildLegalActionSpace(obs, rules, { kind: "missions.bonusOrder", context: obs.bonusOrderContext });
   }
+  if (obs.activeDecisionKind === "missions.rearrange" && obs.hasActiveDecision) {
+    return buildLegalActionSpace(obs, rules, { kind: "missions.rearrange", context: {} });
+  }
   if (obs.activeDecisionKind === "missions.assign" && obs.hasActiveDecision) {
     return buildLegalActionSpace(obs, rules, { kind: "missions.assign", context: {} });
   }

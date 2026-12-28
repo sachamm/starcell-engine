@@ -1848,7 +1848,9 @@ export function step<S extends RulesState>(
           typeof data["pilotId"] === "string" ? data["pilotId"] : sameRoleOps[0]?.id;
         let detectedOnArrival = mode === "transport" && sameRoleOps.some(op => op.detected);
         let eliminatedInTransit = false;
-        let shipDamaged = false;
+        const departingShip = usedTransportId ?? sameRoleOps.find(op => op.id === usedPilotId)?.transportId;
+        let shipDamaged = !!departingShip && sameRoleOps.some(op =>
+          op.transportId === departingShip && op.transportDamaged);
         // Resolve transport detection for BOTH interplanetary (departure then arrival, 5069214187)
         // AND same-planet transport movement (5068903242); `mode: "foot"` skips detection.
         if (mode === "transport") {
@@ -1864,7 +1866,7 @@ export function step<S extends RulesState>(
               : [{ leg: "intra_planet", planetId: dstEnv.planetId }];
 
           const evasion = typeof data["evasion"] === "number" ? data["evasion"] : 3;
-          const ship = usedTransportId ?? sameRoleOps.find(op => op.id === usedPilotId)?.transportId;
+          const ship = departingShip;
           const shipStats = ship ? state.transportStatsById[ship] : undefined;
           const navigation = usedPilotId ? state.pilotNavigationById[usedPilotId] : undefined;
           // Retain explicit stats for synthetic positions without catalog entries.
@@ -1925,7 +1927,7 @@ export function step<S extends RulesState>(
                   planetId,
                   die: detDie,
                   columnKey: profile.finalColumnKey,
-                  outcome: detRes.outcome,
+                  outcome: shipDamaged && detRes.outcome === "Dd" ? "E" : detRes.outcome,
                 },
               });
               if (detRes.outcome === "E") {
@@ -1964,7 +1966,7 @@ export function step<S extends RulesState>(
         } else {
           const arrivedOps = sameRoleOps.map((o) => {
             const losesTransport =
-              mode === "transport" && (shipDamaged || o.transportDamaged) &&
+              mode === "transport" && shipDamaged &&
               ((usedTransportId !== undefined && o.transportId === usedTransportId) ||
                 (usedPilotId !== undefined && o.id === usedPilotId) ||
                 (usedTransportId === undefined && usedPilotId === undefined && o.transportId !== null));
@@ -2000,6 +2002,10 @@ export function step<S extends RulesState>(
           obsSeq: state.obsSeq + 1,
           environs: nextEnvirons,
           movedOperativeIds: [...(state.movedOperativeIds ?? []), ...sameRoleOps.map((o) => o.id)],
+          ...(eliminatedInTransit && {
+            unavailablePossessionIds: [...(state.unavailablePossessionIds ?? []), ...sameRoleOps.flatMap(o => o.ownedPossessionIds ?? [])],
+            transports: state.transports?.filter(t => t.id !== departingShip) ?? [],
+          }),
           ...(nextEliminated !== undefined ? { eliminatedOperativesByRole: nextEliminated } : {}),
         } as S;
 
@@ -3137,6 +3143,58 @@ export function step<S extends RulesState>(
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
+    case "missions.rearrange": {
+      const items = new Map(Object.entries(data["possessionAssignments"] ?? {}));
+      const ships = new Map(Object.entries(data["transportAssignments"] ?? {}));
+      const environs = { ...state.environs };
+      const role = state.activeTurnRole;
+      const profile = state.possessionClassification ?? "faq";
+      let valid = true;
+      // Resolve the complete map before checking limits so swaps remain legal.
+      for (const env of Object.values(environs)) {
+        const party = env.operatives.filter(op => op.role === role &&
+          (op.lane === "mission_stack" || op.lane === "military_stack"));
+        const owned = party.flatMap(op => (op.ownedPossessionIds ?? []).map(id => ({ id, owner: items.get(id) ?? op.id })));
+        const fleet = party.flatMap(op => op.transportId ? [{ id: op.transportId,
+          owner: ships.get(op.transportId) ?? op.id, damaged: !!op.transportDamaged }] : []);
+        if (!owned.some(p => items.has(p.id)) && !fleet.some(t => ships.has(t.id))) continue;
+        for (const asset of [...owned, ...fleet]) {
+          if (!party.some(op => op.id === asset.owner)) valid = false;
+        }
+        for (const ship of fleet) {
+          const pilot = state.transports?.find(t => t.id === ship.id)?.exclusivePilotId;
+          if (pilot && pilot !== ship.owner) valid = false;
+          ships.delete(ship.id);
+        }
+        for (const item of owned) items.delete(item.id);
+        const operatives = env.operatives.map(op => {
+          if (!party.includes(op)) return op;
+          const ids = owned.filter(p => p.owner === op.id).map(p => p.id);
+          const classes = ids.map(id => state.possessions?.find(p => p.id === id)?.classificationByProfile[profile]);
+          if (classes.some(c => c && c.maxPerOperative !== null &&
+              classes.filter(other => other?.kind === c.kind).length > c.maxPerOperative)) valid = false;
+          const assigned = fleet.filter(t => t.owner === op.id);
+          if (assigned.length > 1) valid = false;
+          return { ...op, ownedPossessionIds: ids, possessionCount: ids.length,
+            transportId: assigned[0]?.id ?? null, transportDamaged: !!assigned[0]?.damaged };
+        });
+        environs[env.id] = { ...env, operatives };
+      }
+      if (valid && !items.size && !ships.size) state = { ...state, environs };
+      const areas = Object.values(state.environs);
+      const eligibleEnvironIds = role === "insurgent" ? areas.filter(e => e.hasInsurgentCamp &&
+        e.unitIds.some(id => state.units[id]?.role === "hegemony")).map(e => e.id).sort() : [];
+      const sweep = eligibleEnvironIds.length > 0;
+      if (!sweep && !areas.some(e => (role === "insurgent" && e.hasInsurgentCamp) ||
+          e.operatives.some(o => o.role === role && o.lane === "mission_stack" && !o.disabledThisPhase))) {
+        return advancePhaseStep(state, chance, events);
+      }
+      return { state: { ...state, obsSeq: state.obsSeq + 1, hasActiveDecision: true,
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        activeDecisionKind: sweep ? "camp.sweep" : "missions.assign",
+        activeDecisionOwnerRole: sweep ? "hegemony" : role,
+        campSweepContext: sweep ? { eligibleEnvironIds } : null }, events, terminal: false, outcome: null };
+    }
     case "camp.sweep": {
       const offered = state.campSweepContext?.["eligibleEnvironIds"];
       const eligible = Array.isArray(offered) ? offered.filter((id): id is string => typeof id === "string")
