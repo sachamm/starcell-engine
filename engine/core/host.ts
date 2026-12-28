@@ -1916,7 +1916,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const losses = wireReq?.kind === "loss.allocate" ? this.#state.frameStack?.find(frame =>
       frame.kind === "loss_allocation" && frame.context === "military_combat" &&
       frame.environId === wireReq.context["environId"]) : undefined;
-    const interrupted = mission?.kind === "mission_environ" && wireReq?.kind.startsWith("opcombat.")
+    const interrupted = mission?.kind === "mission_environ" && (wireReq?.kind.startsWith("opcombat.") ||
+      wireReq?.kind === "search.respond" || wireReq?.context["triggerKey"] === "combat:round_gt_1")
       ? this.#state.frameStack?.find(frame => frame.kind === "mission_card" &&
           frame.environId === mission.environId && frame.letterCursor === 0) : undefined;
     const fire = wireReq?.kind === "base.fire" || wireReq?.kind === "loss.allocateTransit"

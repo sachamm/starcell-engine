@@ -2919,7 +2919,7 @@ export function step<S extends RulesState>(
           ? "hegemony"
           : (explicitSearcherRole ?? (hasDetectedOfActive ? opposingRole : state.activeTurnRole));
 
-      if (action.type === "search.declare" && env && !data["targetGroupId"]) {
+      if (action.type === "search.declare" && env) {
         return { state: { ...state, obsSeq: state.obsSeq + 1, hasActiveDecision: true,
           activeDecisionOwnerRole: searchingRole === "insurgent" ? "hegemony" : "insurgent",
           activeDecisionKind: "search.respond", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
@@ -3184,6 +3184,10 @@ export function step<S extends RulesState>(
           found,
         },
       });
+      if (responding && group && state.pendingMissionCard && !nextState.hasActiveDecision) {
+        const resumed = step(nextState, { type: "missions.drawOrStop", data: { decision: "resume" } }, chance);
+        return { ...resumed, events: [...events, ...resumed.events] };
+      }
       return { state: nextState, events, terminal: false, outcome: null };
     }
 

@@ -321,10 +321,15 @@ export function stepOperativeCombat<S extends RulesState>(
     return result("opcombat.roundResolved", "opcombat.resolveDisabled",
       { disabledOperativeIds, defenderIds: disabledOperativeIds, combatCaptiveIds: [...combatCaptiveIds, ...captured] }, attacker);
   }
-  return result("opcombat.roundResolved", "opcombat.posture", {
+  const nextRound = result("opcombat.roundResolved", "opcombat.posture", {
     combatCaptiveIds: [...combatCaptiveIds, ...captured],
     creatureWounds: endurance !== undefined ? priorWounds + attackerLoss : 0,
     round: round + 1, defenderIds: survivors.map(op => op.id),
     attackerIds: livingAttackers.filter(a => ops.some(op => op.id === a.id)).map(op => op.id),
   });
+  if (defender !== "insurgent") return nextRound;
+  return { ...nextRound, state: { ...nextRound.state, activeDecisionKind: "item.respond",
+    itemResponseContext: { ...nextRound.state.operativeCombatContext,
+      trigger: "on_activated_use", triggerKey: "combat:round_gt_1" },
+    operativeCombatContext: null } };
 }

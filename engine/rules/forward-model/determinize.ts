@@ -435,7 +435,8 @@ export function determinize(
   const item = obs.itemResponseContext;
   const option = obs.optionContext;
   const force = obs.activeDecisionKind === "event.chooseForce" ? obs.operativeCombatContext : null;
-  let pendingMissionCard = obs.activeDecisionKind?.startsWith("opcombat.") && obs.viewerRole === obs.activeTurnRole
+  let pendingMissionCard = (obs.activeDecisionKind?.startsWith("opcombat.") || obs.activeDecisionKind === "search.respond" ||
+    item?.["triggerKey"] === "combat:round_gt_1") && obs.viewerRole === obs.activeTurnRole
     ? obs.missionDraw?.interruptedCardId : undefined;
   const eventTarget = obs.activeDecisionKind === "missions.chooseTarget" && option && !option["groupId"];
   if (force || eventTarget || option?.["eventId"] || (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"]))) {
@@ -1016,7 +1017,8 @@ export function projectSimStateForSide(
       viewerRole === state.activeTurnRole ? [...state.missionEventHistory] : [] }),
     ...(state.missionDraw !== undefined ? {
       missionDraw: viewerRole === state.activeTurnRole && state.missionDraw ? { ...state.missionDraw,
-        ...(state.activeDecisionKind?.startsWith("opcombat.") && state.pendingMissionCard &&
+        ...((state.activeDecisionKind?.startsWith("opcombat.") || state.activeDecisionKind === "search.respond" ||
+          state.itemResponseContext?.["triggerKey"] === "combat:round_gt_1") && state.pendingMissionCard &&
           { interruptedCardId: state.pendingMissionCard }) } : null,
     } : {}),
     ...(state.movedUnitIds !== undefined

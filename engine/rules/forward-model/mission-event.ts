@@ -98,7 +98,12 @@ export function applyMissionEffects<S extends RulesState>(
       }
       case "group_any_min_stat": return target.memberIds.some(id => {
         const stats: Readonly<Record<string, number | undefined>> = state.operativeStatsById?.[id] ?? {};
-        return (stats[c.stat] ?? 0) >= c.min;
+        const op = ops.find(o => o.id === id);
+        if (!op) return false;
+        if (c.stat !== "combat") return (stats[c.stat] ?? 0) >= c.min;
+        const bonus = (state.combatBoosts ?? []).reduce((sum, b) => sum + (b.id === id ? b.delta : 0), 0);
+        const base = (stats["combat"] ?? 0) - bonus;
+        return (c.useEffective ? Math.max(0, base - op.wounds) + bonus : base) >= c.min;
       });
       case "enemy_leader_with_military": return military.length > 0 &&
         opponents.some(o => (state.operativeStatsById?.[o.id]?.leadership ?? 0) > 0);
@@ -351,7 +356,7 @@ export function applyMissionEffects<S extends RulesState>(
     optionContext: pendingTargets ? { environId: env.id, eligibleTargetIds: pendingTargets } :
       { environId: env.id, ...(event && { eventId: event.id }),
       options: pendingChoice.choices.map(o => o.id) } };
-  if (search && next.activeDecisionKind === "opcombat.engage") return { ...next, pendingMissionCard: cardId };
+  if (search && next.activeDecisionKind === "search.respond") return { ...next, pendingMissionCard: cardId };
   if (chooseForce && target.memberIds.some(id => !killed.has(id))) {
     return { ...next, pendingMissionCard: cardId, hasActiveDecision: true, activeDecisionOwnerRole: enemy,
       activeDecisionKind: "event.chooseForce", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,

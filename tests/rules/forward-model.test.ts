@@ -2496,7 +2496,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       op_inferior_def: 1, inactive: 1,
     } } }, EnumeratingChanceSource.withFixedChoices([])).state;
     assert.equal(allocated.environs[env.id]!.operatives.find(o => o.id === "inactive")?.wounds, 0);
-    assert.ok((allocated.operativeCombatContext?.["defenderIds"] as string[]).includes("inactive"));
+    assert.ok((allocated.itemResponseContext?.["defenderIds"] as string[]).includes("inactive"));
     const rolled = step(engaged.state, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([5, 5]));
     assert.equal(rolled.state.activeDecisionKind, "opcombat.allocateWounds");
     const wounds = buildLegalActionSpace(projectSimStateForSide(rolled.state, "insurgent", rules), rules, { kind: "opcombat.allocateWounds", context: {
@@ -2572,7 +2572,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.equal(disengaged.state.environs[env.id]!.operatives.find(o => o.id === "second")?.possessionCount,
         die === 5 ? 0 : 1);
     }
-    const firstRound = step<typeof rolled.state>({
+    const window = step<typeof rolled.state>({
       ...rolled.state, environs: { ...rolled.state.environs, [env.id]: { ...current, operatives: [
         ...current.operatives.map(op => op.id === "op_inferior_def"
           ? { ...op, ownedPossessionIds: ["shield"], possessionCount: 1, transportId: "ship" } : op),
@@ -2582,6 +2582,9 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         attackerLoss: 0, captures: 1, requiredWounds: 1 },
     }, { type: "opcombat.allocateWounds", data: { allocations: { op_inferior_def: 1 } } },
     EnumeratingChanceSource.withFixedChoices([0])).state;
+    assert.equal(window.activeDecisionKind, "item.respond");
+    assert.equal(window.itemResponseContext?.["triggerKey"], "combat:round_gt_1");
+    const firstRound = step(window, { type: "item.respond", data: { pass: true } }, EnumeratingChanceSource.withFixedChoices([])).state;
     assert.equal(firstRound.activeDecisionKind, "opcombat.posture");
     const prisoner = firstRound.environs[env.id]!.operatives.find(op => op.id === "op_inferior_def")!;
     assert.equal(prisoner.lane, "prisoner");
@@ -2674,14 +2677,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
           assert.equal(used.events[0]?.data["brokeDown"], die === 5);
           assert.equal(used.state.environs[env.id]!.operatives.find(o => o.id === "second")?.possessionCount,
             die === 5 ? 0 : 1);
-          const again = step(used.state, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([0, 0]));
+          const passed = step(used.state, { type: "item.respond", data: { pass: true } }, EnumeratingChanceSource.withFixedChoices([]));
+          const again = step(passed.state, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([0, 0]));
           assert.ok(!again.events.some(e => e.kind === "possession.breakdown_roll"));
         }
       }
       const next = step(encounter, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([0, 0]));
-      assert.equal(next.state.activeDecisionKind, "opcombat.posture", source);
-      assert.equal(next.state.operativeCombatContext?.["source"], source);
-      assert.ok(Number(next.state.operativeCombatContext?.["creatureWounds"]) > 1);
+      assert.equal(next.state.activeDecisionKind, "item.respond", source);
+      assert.equal(next.state.itemResponseContext?.["source"], source);
+      assert.ok(Number(next.state.itemResponseContext?.["creatureWounds"]) > 1);
       assert.equal(next.state.environs[env.id]!.operatives[0]!.wounds, 0);
       const exhausted = step({ ...encounter, operativeCombatContext: {
         ...encounter.operativeCombatContext, creatureWounds: 19,
@@ -7035,9 +7039,9 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         round: number, attackerLoss: loss, requiredWounds: 0, targetOperativeIds: ["op"] },
     }, { type: "opcombat.allocateWounds", data: { allocations: { op: 0 } } }, chance);
     const secondRound = round(behemoth, 2, 0);
-    assert.equal(secondRound.state.activeDecisionKind, "opcombat.posture");
+    assert.equal(secondRound.state.activeDecisionKind, "item.respond");
     assert.equal(secondRound.state.environs[env.id]!.missionGroups[0]!.aborted, false);
-    const finalRound = round(secondRound.state, 3, 0);
+    const finalRound = round(step(secondRound.state, { type: "item.respond", data: { pass: true } }, chance).state, 3, 0);
     assert.ok(finalRound.events.some(e => e.kind === "mission.aborted"));
     assert.equal(finalRound.state.pendingMissionCard, null);
     const victory = round(encounter("wild", "cr_swarm_grower"), 1, 4);
@@ -7200,9 +7204,24 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const searchArea = { ...defendedArea, size: 1, operatives: [member, { ...member, id: "other" }],
       missionGroups: [{ ...defendedArea.missionGroups[0]!, searchedThisPhase: true },
         { ...defendedArea.missionGroups[0]!, id: "fresh", memberIds: ["other"] }] };
-    const searched = applyMissionEffects({ ...defended, units: Object.fromEntries(Object.entries(defended.units)
+    const gate = (useEffective: boolean) => applyMissionEffects<SimState>({ ...defended,
+      operativeStatsById: { [member.id]: { combat: 3, intelligence: 1, endurance: 4 } } },
+      { ...searchArea, operatives: [{ ...member, wounds: 1 }] }, searchArea.missionGroups[0]!,
+      [{ kind: "conditional", when: { kind: "group_any_min_stat", stat: "combat", min: 3, useEffective },
+        then: [{ kind: "set_loyalty", level: -2, allowTriggerRebellion: false }] }], chance, [], step);
+    assert.equal(gate(false).planets[planet.id]!.loyalty, -2);
+    assert.equal(gate(true).planets[planet.id]!.loyalty, defended.planets[planet.id]!.loyalty);
+    const pendingSearch = applyMissionEffects<SimState>({ ...defended, units: Object.fromEntries(Object.entries(defended.units)
       .map(([id, unit]) => [id, { ...unit, environCombat: 23 }])) }, searchArea, searchArea.missionGroups[0]!,
       [{ kind: "trigger_search", onlyUnsearchedGroup: true, allowTwoSearches: true }], chance, [], step, card.id);
+    assert.equal(pendingSearch.activeDecisionKind, "search.respond");
+    assert.equal(pendingSearch.searchResponseContext?.["targetGroupId"], "fresh");
+    assert.equal(pendingSearch.pendingMissionCard, card.id);
+    const answer = { type: "search.respond", data: { declaredItemIds: [] } };
+    const missed = step<SimState>({ ...pendingSearch, searchResponseContext: {
+      ...pendingSearch.searchResponseContext, searchValue: 0, hidingValue: 50 } }, answer, chance).state;
+    assert.equal(missed.pendingMissionCard, null);
+    const searched = step(pendingSearch, answer, chance).state;
     assert.equal(searched.activeDecisionKind, "opcombat.engage");
     assert.deepEqual(searched.operativeCombatContext?.["defenderIds"], ["other"]);
     assert.equal(searched.environs[env.id]!.missionGroups[1]!.searchedThisPhase, true);
