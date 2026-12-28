@@ -772,5 +772,13 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     const fresh = createStarSystemSession(campaign, scenarioId, "concede-deck-cleanup-seed");
     fresh.host.importSave(blob);
     assert.equal(fresh.host.getStateSnapshot().phase, "game_over");
+
+    // 5069319766: foldObservations() on game.conceded MUST apply the complete patch (including deckSummary)
+    const insBatch = await midHost.createPlayerSession("insurgent").getObservationBatch(0);
+    const folded = foldObservations(insBatch.events[0]!.body["snapshot"] as never, insBatch.events);
+    assert.deepEqual(folded, insBatch.snapshot);
+    assert.equal(folded.deckSummary?.resolvingCount, 0);
+    assert.equal(folded.deckSummary?.reservedBonusCount, 0);
+    assert.equal(folded.deckSummary?.discardPileCount, 2);
   });
 });

@@ -636,6 +636,65 @@ export function stripForbiddenV2Keys<T>(value: T): T {
   return out as T;
 }
 
+function applyObservationPatch(
+  state: ObservedStateV2,
+  evt: ObservationEvent,
+  patch: Partial<ObservedStateV2>,
+): ObservedStateV2 {
+  return {
+    ...state,
+    obsSeq: evt.seq,
+    turn: evt.turn,
+    phase: evt.phase,
+    ...(patch.activeTurnRole !== undefined ? { activeTurnRole: patch.activeTurnRole } : {}),
+    ...(patch.turnLimit !== undefined ? { turnLimit: patch.turnLimit } : {}),
+    ...(patch.turnSlot !== undefined ? { turnSlot: patch.turnSlot } : {}),
+    ...(patch.playerTurnOrdinal !== undefined
+      ? { playerTurnOrdinal: patch.playerTurnOrdinal }
+      : {}),
+    ...(patch.intelObjective !== undefined
+      ? { intelObjective: deepCloneJson(patch.intelObjective) }
+      : {}),
+    ...(patch.eliminatedOperativesByRole !== undefined
+      ? { eliminatedOperativesByRole: deepCloneJson(patch.eliminatedOperativesByRole) }
+      : {}),
+    ...(patch.movedUnitIds !== undefined ? { movedUnitIds: [...patch.movedUnitIds] } : {}),
+    ...(patch.resolvedCombatEnvironIds !== undefined
+      ? { resolvedCombatEnvironIds: [...patch.resolvedCombatEnvironIds] }
+      : {}),
+    ...(patch.phasingDeclinedCombatEnvironIds !== undefined
+      ? { phasingDeclinedCombatEnvironIds: [...patch.phasingDeclinedCombatEnvironIds] }
+      : {}),
+    ...(patch.resolvedSearchKeys !== undefined
+      ? { resolvedSearchKeys: [...patch.resolvedSearchKeys] }
+      : {}),
+    ...(patch.taxationResolvedThisTurn !== undefined
+      ? { taxationResolvedThisTurn: patch.taxationResolvedThisTurn }
+      : {}),
+    ...(patch.planets !== undefined ? { planets: deepCloneJson(patch.planets) } : {}),
+    ...(patch.deckSummary !== undefined
+      ? { deckSummary: patch.deckSummary === null ? null : deepCloneJson(patch.deckSummary) }
+      : {}),
+    ...(patch.waitingOn !== undefined ? { waitingOn: deepCloneJson(patch.waitingOn) } : {}),
+    ...(patch.hasActiveDecision !== undefined
+      ? { hasActiveDecision: patch.hasActiveDecision }
+      : {}),
+    ...(patch.activeDecisionKind !== undefined
+      ? { activeDecisionKind: patch.activeDecisionKind }
+      : {}),
+    ...(patch.activeDecisionOrdinal !== undefined
+      ? { activeDecisionOrdinal: patch.activeDecisionOrdinal }
+      : {}),
+    ...(patch.hq !== undefined ? { hq: deepCloneJson(patch.hq) } : {}),
+    ...(patch.terminalOutcome !== undefined
+      ? {
+          terminalOutcome:
+            patch.terminalOutcome === null ? null : deepCloneJson(patch.terminalOutcome),
+        }
+      : {}),
+  };
+}
+
 /**
  * Pure observation fold: applies a sequence of `ObservationEvent`s onto `base`,
  * guaranteeing `foldObservations(base, events[0..n])` deep-equals `snapshot` on all
@@ -686,19 +745,20 @@ export function foldObservations(
       case "game.conceded":
       case "game.ended": {
         const patchObj = body["patch"] as Partial<ObservedStateV2> | undefined;
+        const patched = patchObj !== undefined ? applyObservationPatch(state, evt, patchObj) : state;
         const outcome =
           (body["terminalOutcome"] as ObservedTerminalOutcome | null | undefined) ??
           patchObj?.terminalOutcome;
         state = {
-          ...state,
+          ...patched,
           obsSeq: evt.seq,
           turn: evt.turn,
           phase: evt.phase,
           waitingOn: [],
           hasActiveDecision: false,
-          ...(state.activeDecisionKind !== undefined ? { activeDecisionKind: null } : {}),
-          ...(state.activeDecisionOrdinal !== undefined ? { activeDecisionOrdinal: null } : {}),
-          terminalOutcome: outcome !== undefined ? deepCloneJson(outcome) : state.terminalOutcome,
+          ...(patched.activeDecisionKind !== undefined ? { activeDecisionKind: null } : {}),
+          ...(patched.activeDecisionOrdinal !== undefined ? { activeDecisionOrdinal: null } : {}),
+          terminalOutcome: outcome !== undefined ? deepCloneJson(outcome) : patched.terminalOutcome,
         };
         break;
       }
@@ -716,57 +776,7 @@ export function foldObservations(
           break;
         }
         const patch = (body["patch"] ?? body) as Partial<ObservedStateV2>;
-        state = {
-          ...state,
-          obsSeq: evt.seq,
-          turn: evt.turn,
-          phase: evt.phase,
-          ...(patch.activeTurnRole !== undefined ? { activeTurnRole: patch.activeTurnRole } : {}),
-          ...(patch.turnLimit !== undefined ? { turnLimit: patch.turnLimit } : {}),
-          ...(patch.turnSlot !== undefined ? { turnSlot: patch.turnSlot } : {}),
-          ...(patch.playerTurnOrdinal !== undefined
-            ? { playerTurnOrdinal: patch.playerTurnOrdinal }
-            : {}),
-          ...(patch.intelObjective !== undefined
-            ? { intelObjective: deepCloneJson(patch.intelObjective) }
-            : {}),
-          ...(patch.eliminatedOperativesByRole !== undefined
-            ? { eliminatedOperativesByRole: deepCloneJson(patch.eliminatedOperativesByRole) }
-            : {}),
-          ...(patch.movedUnitIds !== undefined
-            ? { movedUnitIds: [...patch.movedUnitIds] }
-            : {}),
-          ...(patch.resolvedCombatEnvironIds !== undefined
-            ? { resolvedCombatEnvironIds: [...patch.resolvedCombatEnvironIds] }
-            : {}),
-          ...(patch.resolvedSearchKeys !== undefined
-            ? { resolvedSearchKeys: [...patch.resolvedSearchKeys] }
-            : {}),
-          ...(patch.taxationResolvedThisTurn !== undefined
-            ? { taxationResolvedThisTurn: patch.taxationResolvedThisTurn }
-            : {}),
-          ...(patch.planets !== undefined ? { planets: deepCloneJson(patch.planets) } : {}),
-          ...(patch.deckSummary !== undefined
-            ? { deckSummary: patch.deckSummary === null ? null : deepCloneJson(patch.deckSummary) }
-            : {}),
-          ...(patch.waitingOn !== undefined ? { waitingOn: deepCloneJson(patch.waitingOn) } : {}),
-          ...(patch.hasActiveDecision !== undefined
-            ? { hasActiveDecision: patch.hasActiveDecision }
-            : {}),
-          ...(patch.activeDecisionKind !== undefined
-            ? { activeDecisionKind: patch.activeDecisionKind }
-            : {}),
-          ...(patch.activeDecisionOrdinal !== undefined
-            ? { activeDecisionOrdinal: patch.activeDecisionOrdinal }
-            : {}),
-          ...(patch.hq !== undefined ? { hq: deepCloneJson(patch.hq) } : {}),
-          ...(patch.terminalOutcome !== undefined
-            ? {
-                terminalOutcome:
-                  patch.terminalOutcome === null ? null : deepCloneJson(patch.terminalOutcome),
-              }
-            : {}),
-        };
+        state = applyObservationPatch(state, evt, patch);
         break;
       }
     }

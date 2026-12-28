@@ -148,6 +148,7 @@ export interface RulesState {
   readonly intelObjective: Readonly<Record<Role, boolean>>;
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly movedUnitIds?: readonly UnitId[];
+  readonly movedOperativeIds?: readonly OperativeId[];
   readonly resolvedCombatEnvironIds?: readonly EnvironId[];
   readonly phasingDeclinedCombatEnvironIds?: readonly EnvironId[];
   readonly resolvedSearchKeys?: readonly string[];

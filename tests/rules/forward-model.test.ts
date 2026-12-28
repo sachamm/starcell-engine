@@ -1467,7 +1467,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const space = buildLegalActionSpace(obs, rules, activeReq);
     const moveActions = space
       .enumerate()
-      .filter((a) => a.type === "ops.move" && a.data?.["pass"] !== true);
+      .filter((a) => a.type === "ops.move" && a.data?.["mode"] === "military_escort");
     assert.ok(moveActions.length > 0, "Expected at least one mobile unit move action");
 
     // Pick the LAST unit move (unit z, not unit a) and verify authoritative payload fields
@@ -3698,7 +3698,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.ok(landedOp !== undefined, "Accompanying operative must still land at dstEnv");
     assert.equal(landedOp.lane, "mission_stack");
     assert.equal(landedOp.detected, true);
-    assert.equal(landedOp.actedThisTurn, true);
+    assert.equal(landedOp.actedThisTurn, false, "Military-escort passenger preserves passive actedThisTurn=false");
   });
 
   it("5068903249: derives destinationPlanetId from destinationEnvironId on hq.initiateRelocation", () => {
@@ -4341,5 +4341,356 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.ok(landed !== undefined, "Pilot survives single Dd and lands at dstEnv");
     assert.equal(landed.detected, true);
     assert.equal(landed.transportId, null, "Damaged transport must be cleared from surviving pilot on landing");
+  });
+
+  it("5069319746: enumerates operative foot and transport moves in prompt-bound ops.move when no mobile military units exist", () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const { host } = createStarSystemSession(campaign, "scn_flashpoint", "op-move-enum-seed");
+    const roleView = host.getRoleView("insurgent");
+    const rules: PublicRules = {
+      rulesHash: "op_move_enum",
+      ruleset: roleView.catalog.ruleset,
+      catalog: roleView.catalog,
+    };
+
+    const baseObs = host.getObservedStateV2("insurgent");
+    const p0 = baseObs.planets[0]!;
+    assert.ok(p0.environs.length >= 2);
+    const envA = p0.environs[0]!;
+    const envB = p0.environs[1]!;
+
+    const insChars = roleView.catalog.characters.filter((c) => c.role === "insurgent");
+    const opFootId = insChars[0]!.id;
+    const opPilot = insChars.find((c) => c.navigation >= 1) ?? insChars[1]!;
+    const transportId = roleView.catalog.transports[0]!.id;
+
+    // Board with ZERO mobile military units, only 2 Insurgent operatives in envA
+    const opsOnlyObs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      planets: baseObs.planets.map((p, pi) => ({
+        ...p,
+        environs: p.environs.map((e, ei) => ({
+          ...e,
+          military: [],
+          operatives:
+            pi === 0 && ei === 0
+              ? [
+                  {
+                    id: opFootId,
+                    role: "insurgent",
+                    environId: envA.id,
+                    lane: "mission_stack",
+                    wounds: 0,
+                    detected: false,
+                    actedThisTurn: false,
+                    disabledThisPhase: false,
+                    ownedPossessionIds: [],
+                    possessionCount: 0,
+                    transportId: null,
+                    guardedById: null,
+                  },
+                  {
+                    id: opPilot.id,
+                    role: "insurgent",
+                    environId: envA.id,
+                    lane: "mission_stack",
+                    wounds: 0,
+                    detected: false,
+                    actedThisTurn: false,
+                    disabledThisPhase: false,
+                    ownedPossessionIds: [],
+                    possessionCount: 0,
+                    transportId,
+                    guardedById: null,
+                  },
+                ]
+              : [],
+        })),
+      })),
+    };
+
+    const space = buildLegalActionSpace(opsOnlyObs, rules, { kind: "ops.move", context: {} });
+    const actions = space.enumerate();
+    const footMove = actions.find(
+      (a) =>
+        a.type === "ops.move" &&
+        a.data?.["mode"] === "foot" &&
+        a.data?.["destinationEnvironId"] === envB.id,
+    );
+    const transportMove = actions.find(
+      (a) =>
+        a.type === "ops.move" &&
+        a.data?.["mode"] === "transport" &&
+        a.data?.["transportId"] === transportId,
+    );
+    assert.ok(footMove !== undefined, "Expected prompt-bound foot move for operative without military units");
+    assert.ok(transportMove !== undefined, "Expected prompt-bound transport move for operative with transport");
+
+    // Validate both against authoritative IntentKernel
+    const intentKernel = createIntentKernel();
+    const compatObserved = {
+      ...roleView.observed,
+      planets: opsOnlyObs.planets.map((p) => ({
+        ...p,
+        environs: p.environs.map((e) => ({
+          ...e,
+          military: [],
+        })),
+      })),
+    } as typeof roleView.observed;
+    const prompt = { promptId: "p_op_move", role: "insurgent" as const, kind: "ops.move" as const, context: {} };
+    for (const act of [footMove, transportMove]) {
+      const v = intentKernel.validateIntent(
+        compatObserved,
+        prompt,
+        { kind: "ops.move", payload: act.data ?? {} },
+        roleView.catalog,
+      );
+      assert.equal(v.valid, true, `IntentKernel rejected ${JSON.stringify(act.data)}: ${v.valid ? "ok" : v.reason}`);
+    }
+  });
+
+  it("5069319753: preserves passive passengers' actedThisTurn on transport and military-escort moves so wounded passengers heal at turn_end_heal", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "insurgent_controlled",
+          actualController: "insurgent",
+          loyalty: -2,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_esc_1",
+                  templateId: "tpl_ins_militia",
+                  role: "insurgent",
+                  environCombat: 2,
+                  mobile: true,
+                },
+              ],
+              operatives: [
+                {
+                  id: "op_pilot",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 1,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: "tr_1",
+                  guardedById: null,
+                },
+                {
+                  id: "op_passenger",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 2,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_escorted",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "military_stack",
+                  wounds: 2,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+            {
+              id: "env_1_b",
+              planetId: "planet_1",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const rng = deriveDecisionRng("passive-heal-seed", 1, 1);
+    const chance = new RngChanceSource(deriveDecisionRng("passive-heal-seed", 2, 1));
+    let sim = determinize(obs, rules, {}, rng);
+
+    // 1. Transport move: pilot acts, passive passenger preserves actedThisTurn: false
+    sim = step(
+      sim,
+      {
+        type: "ops.move",
+        data: {
+          mode: "transport",
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_1_b",
+          transportId: "tr_1",
+          pilotId: "op_pilot",
+          passengerIds: ["op_pilot", "op_passenger"],
+        },
+      },
+      chance,
+    ).state;
+    assert.equal(sim.environs["env_1_b"]!.operatives.find((o) => o.id === "op_pilot")!.actedThisTurn, true);
+    assert.equal(sim.environs["env_1_b"]!.operatives.find((o) => o.id === "op_passenger")!.actedThisTurn, false);
+
+    // 2. Military-escort move: escorted operative preserves actedThisTurn: false
+    sim = step(
+      sim,
+      {
+        type: "ops.move",
+        data: {
+          mode: "military_escort",
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_1_b",
+          escortUnitIds: ["u_esc_1"],
+          cohortIds: ["u_esc_1", "op_escorted"],
+        },
+      },
+      chance,
+    ).state;
+    assert.equal(sim.environs["env_1_b"]!.operatives.find((o) => o.id === "op_escorted")!.actedThisTurn, false);
+
+    // 3. Advance through turn_end_heal -> both passive passengers heal to 0 wounds, active pilot stays wounded!
+    while (sim.phase !== "turn_end_heal") {
+      sim = step(sim, { type: "advance_phase" }, chance).state;
+    }
+    sim = step(sim, { type: "advance_phase" }, chance).state;
+    assert.equal(sim.environs["env_1_b"]!.operatives.find((o) => o.id === "op_passenger")!.wounds, 0);
+    assert.equal(sim.environs["env_1_b"]!.operatives.find((o) => o.id === "op_escorted")!.wounds, 0);
+    assert.equal(sim.environs["env_1_b"]!.operatives.find((o) => o.id === "op_pilot")!.wounds, 1);
+  });
+
+  it("5069319760: resolves squad combat when one side's army is eliminated and moves surviving exposed military_stack operatives to mission_stack", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        characters: [
+          { id: "op_heg_leader", name: "Heg Leader", role: "hegemony", combat: 3, endurance: 5, intelligence: 2, leadership: 0 },
+        ] as never,
+      },
+    };
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "military_combat",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "neither",
+          loyalty: 0,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_ins_str3",
+                  templateId: "tpl_ins_heavy",
+                  role: "insurgent",
+                  environCombat: 3,
+                  mobile: true,
+                },
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_heg_str3",
+                  templateId: "tpl_heg_heavy",
+                  role: "hegemony",
+                  environCombat: 3,
+                  mobile: true,
+                },
+              ],
+              operatives: [
+                {
+                  id: "op_heg_leader",
+                  role: "hegemony",
+                  environId: "env_1_a",
+                  lane: "military_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: null,
+                  possessionCount: null,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("squad-combat-seed", 1, 1));
+    // Roll 1 (military combat, 1-1 die 6 index 5 => "0/3"): Hegemony str-3 unit eliminated, Insurgent str-3 survives.
+    // Roll 2 (squad combat, diff 0 die 1 index 0 => "2/0"): op_heg_leader survives and moves to mission_stack!
+    let rolls = 0;
+    const twoRollChance = {
+      resolve<T>(node: import("../../engine/rules/forward-model/types.js").ChanceNode<T>): T {
+        rolls += 1;
+        return rolls === 1 ? node.outcomes[5]!.value : node.outcomes[0]!.value;
+      },
+    };
+    const res = step(
+      sim,
+      { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
+      twoRollChance,
+    );
+
+    assert.equal(rolls, 2, "Eliminating an army with military_stack operatives must consume an additional squad-combat roll");
+    assert.equal(res.events.some((e) => e.kind === "opcombat.squad_resolved"), true);
+    const exposedOp = res.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_heg_leader");
+    assert.ok(exposedOp !== undefined, "Surviving Hegemony operative must remain in environ");
+    assert.equal(exposedOp.lane, "mission_stack", "Surviving exposed operative must move to mission_stack");
+    assert.equal(exposedOp.detected, true);
   });
 });

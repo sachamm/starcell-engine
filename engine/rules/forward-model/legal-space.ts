@@ -77,6 +77,64 @@ export function createLegalActionSpace(actions: readonly ActionPayload[]): Legal
   };
 }
 
+function enumerateOperativeMoveActions(
+  allEnvirons: readonly ObservedStateV2["planets"][number]["environs"][number][],
+  rules: PublicRules,
+  movedSet: ReadonlySet<string>,
+  role: ObservedStateV2["viewerRole"],
+): ActionPayload[] {
+  const out: ActionPayload[] = [];
+  for (const srcEnv of allEnvirons) {
+    for (const op of srcEnv.operatives) {
+      if (
+        op.role !== role ||
+        op.lane !== "mission_stack" ||
+        op.disabledThisPhase ||
+        op.actedThisTurn ||
+        movedSet.has(op.id)
+      ) {
+        continue;
+      }
+      // 1. Same-planet foot moves
+      for (const dstEnv of allEnvirons) {
+        if (dstEnv.id === srcEnv.id || dstEnv.planetId !== srcEnv.planetId) continue;
+        out.push({
+          type: "ops.move",
+          data: {
+            originEnvironId: srcEnv.id,
+            destinationEnvironId: dstEnv.id,
+            passengerIds: [op.id],
+            cohortIds: [op.id],
+            mode: "foot",
+          },
+        });
+      }
+      // 2. Transport moves (same-planet & interplanetary) when operative owns a transport with navigation >= 1
+      if (op.transportId !== null) {
+        const ch = rules.catalog.characters.find((c) => c.id === op.id);
+        if (ch === undefined || ch.navigation >= 1) {
+          for (const dstEnv of allEnvirons) {
+            if (dstEnv.id === srcEnv.id) continue;
+            out.push({
+              type: "ops.move",
+              data: {
+                originEnvironId: srcEnv.id,
+                destinationEnvironId: dstEnv.id,
+                transportId: op.transportId,
+                pilotId: op.id,
+                passengerIds: [op.id],
+                cohortIds: [op.id],
+                mode: "transport",
+              },
+            });
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function enumerateEligibleHqTransports(
   obs: ObservedStateV2,
   rules: PublicRules,
@@ -344,6 +402,7 @@ export function buildLegalActionSpace(
             }
           }
         }
+        actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, movedSet, role));
         actions.push({ type: "ops.move", data: { pass: true } });
         return createLegalActionSpace(actions);
       }
@@ -902,6 +961,7 @@ export function buildLegalActionSpace(
         }
       }
     }
+    actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, movedSet, role));
   }
 
   // 2. Military combat declarations where both sides have presence in an unresolved environ
