@@ -43,6 +43,7 @@ import {
   applyShieldAndMode,
   clampOpcColumn,
   oppositeRole,
+  scaleResidentCombat,
 } from "../queries/tables.js";
 import {
   differentialToOperativeColumnIndex,
@@ -207,13 +208,9 @@ export function buildOperativeCombatProfile(
       attackerCombat = species.combat;
       const num = defMods["residentsScaleNumerator"] as number | null;
       const den = defMods["residentsScaleDenominator"] as number | null;
-      if (num !== null && den !== null && den > 0) {
+      if (num != null && den != null) {
         const rounding = defMods["residentsScaleRounding"] === "up" ? "up" : "down";
-        // RUL-17: round down, min 1
-        attackerCombat =
-          rounding === "up"
-            ? Math.max(1, Math.ceil((attackerCombat * num) / den))
-            : Math.max(1, Math.floor((attackerCombat * num) / den));
+        attackerCombat = scaleResidentCombat(attackerCombat, num, den, rounding);
       }
     }
   }

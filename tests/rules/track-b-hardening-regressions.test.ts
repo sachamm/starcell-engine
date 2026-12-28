@@ -4239,3 +4239,42 @@ test("PR #9 Codex P2 (f9dc0a1): previewBreakOff uses creature.attackStat for def
   );
   assert.deepEqual(boGrowNegatedNoRound, { kind: "unknown", reason: "incomplete_draft" });
 });
+
+test("previewBreakOff scales hostile residents only for declared items, rounding down to at least one", () => {
+  const campaign = loadSandbox();
+  const catalog = createSyntheticPublicCatalog();
+  const base = DECISION_FIXTURES["opcombat.posture"].observed;
+  const defender = { ...campaign.characters[0]!, role: "insurgent" as const, combat: 4 };
+  const view: ObservedState = {
+    ...base,
+    planets: (base.planets ?? []).map((planet) => ({
+      ...planet,
+      environs: planet.environs.map((env) => ({
+        ...env,
+        operatives: [{
+          id: defender.id, role: defender.role, environId: env.id, lane: "mission_stack" as const,
+          wounds: 0, detected: true, actedThisTurn: false, disabledThisPhase: false,
+          ownedPossessionIds: ["ecm_scrambler"], possessionCount: 1, guardedById: null, transportId: null,
+        }],
+      })),
+    })),
+  };
+  const queries = createRulesQuerySet();
+  function thresholds(combat: number, declared: boolean, defense = 4) {
+    const preview = queries.previewBreakOff(view, {
+      ...catalog,
+      characters: [{ ...defender, combat: defense }],
+      possessions: campaign.possessions.possessions,
+      speciesProfiles: [{ ...catalog.speciesProfiles[0]!, combat }],
+    }, {
+      environId: "env_01", source: "hostile_residents", attempt: "all",
+      activeDefenderIds: [defender.id], declaredItemIds: declared ? ["ecm_scrambler"] : [],
+    });
+    assert.equal(preview.kind, "exact");
+    return [preview.value.activeThreshold, preview.value.inactiveThreshold];
+  }
+  assert.deepEqual(thresholds(5, false), [2, 4]);
+  assert.deepEqual(thresholds(5, true), [3, 5]);
+  assert.deepEqual(thresholds(5, true, 3), [3, 5]); // Rounding up would give equal strengths.
+  assert.deepEqual(thresholds(1, true), [3, 5]); // Zero strength would give a -4 differential.
+});

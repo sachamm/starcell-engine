@@ -415,6 +415,17 @@ export const OPERATIVE_CRT: readonly (readonly OperativeCombatCell[])[] = [
   ],
 ];
 
+export function scaleResidentCombat(
+  combat: number,
+  numerator: number,
+  denominator: number,
+  rounding: "up" | "down",
+): number {
+  if (denominator <= 0) return combat;
+  const scaled = (combat * numerator) / denominator;
+  return Math.max(1, rounding === "up" ? Math.ceil(scaled) : Math.floor(scaled));
+}
+
 export function operativeDiffBaseColumn(diff: number): number {
   if (diff <= -7) return 0;
   if (diff <= -4) return 1;

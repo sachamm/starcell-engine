@@ -1,5 +1,6 @@
 import type {
   CharacterDef,
+  Effect,
   EnvironDef,
   MissionDef,
   PlanetDef,
@@ -47,6 +48,7 @@ import {
   militaryOddsBaseColumn,
   OPC_COLUMN_LABELS,
   operativeDiffBaseColumn,
+  scaleResidentCombat,
   oppositeRole,
   makeFraction,
 } from "./tables.js";
@@ -983,6 +985,7 @@ export function createRulesQuerySet(
         }
 
         let negateCreatureSurprise = false;
+        let residentScale: Extract<Effect, { kind: "scale_stat" }> | undefined;
         let defenderCombat = 0;
         let defenderRole: Role = view.viewerRole;
         for (const id of defenderIds) {
@@ -1007,6 +1010,8 @@ export function createRulesQuerySet(
                 (eff.combatModeFilter === undefined || eff.combatModeFilter === "any" || eff.combatModeFilter === mode)
               ) {
                 defenderCombat += eff.delta;
+              } else if (eff.kind === "scale_stat" && eff.target === "hostile_residents_combat") {
+                residentScale = eff;
               } else if (
                 eff.kind === "override_rule_flag" &&
                 eff.flag === "negate_creature_surprise"
@@ -1141,7 +1146,11 @@ export function createRulesQuerySet(
           if (species === undefined) {
             return { kind: "unknown", reason: "incomplete_draft" };
           }
-          attackerCombat = species.combat;
+          attackerCombat = residentScale === undefined
+            ? species.combat
+            : scaleResidentCombat(
+                species.combat, residentScale.numerator, residentScale.denominator, residentScale.rounding,
+              );
         }
 
         if (attackerCombat === null) {
