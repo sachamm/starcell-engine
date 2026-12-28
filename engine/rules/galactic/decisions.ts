@@ -39,6 +39,8 @@ import {
   applyReconstructAssignments,
   applyRevealAssignment,
   applyRevealSecret,
+  type AssignmentEventAnswer,
+  prepareRevealAssignment,
   getSeatVisibleSecretChoiceOptions,
   validateArchiveRemoveTrap,
   validateArrangeAssignments,
@@ -249,6 +251,7 @@ function bindAuthoritativeSeatAction(
   state: GalacticState,
   action: GalacticAction,
   submittingRole?: Role,
+  assignmentAnswers: readonly AssignmentEventAnswer[] = [],
 ):
   | { readonly ok: true; readonly action: GalacticAction }
   | { readonly ok: false; readonly reason: string } {
@@ -297,13 +300,22 @@ function bindAuthoritativeSeatAction(
       reason: `Action "${action.kind}" is bound to the ${entitledRole ?? "pending"} seat, not ${submittingRole}.`,
     };
   }
+  if (action.kind === "galactic.revealAssignment") {
+    const prepared = prepareRevealAssignment(state, action, assignmentAnswers);
+    return prepared.valid
+      ? { ok: true, action: prepared.action }
+      : { ok: false, reason: prepared.reason };
+  }
   return { ok: true, action };
 }
 
+/** The host supplies assignmentAnswers separately from the revealing seat's payload.
+ * Omit submittingRole only for trusted internal actions or replay of validated maps. */
 export function validateGalacticAction(
   state: GalacticState,
   action: GalacticAction,
   submittingRole?: Role,
+  assignmentAnswers: readonly AssignmentEventAnswer[] = [],
 ): GalacticValidationResult {
   const syncedState = expireGalacticOperativeStatModifiers(state);
   // Terminal-state guard: reject all actions after game over.
@@ -311,7 +323,7 @@ export function validateGalacticAction(
     return { valid: false, reason: "Match has already ended; no further actions are permitted." };
   }
 
-  const bound = bindAuthoritativeSeatAction(syncedState, action, submittingRole);
+  const bound = bindAuthoritativeSeatAction(syncedState, action, submittingRole, assignmentAnswers);
   if (!bound.ok) {
     return { valid: false, reason: bound.reason };
   }
@@ -363,18 +375,21 @@ export function validateGalacticAction(
   return spec.validate(syncedState, boundAction as never);
 }
 
+/** Same host authentication boundary as validateGalacticAction. */
 export function applyGalacticAction(
   state: GalacticState,
   action: GalacticAction,
   submittingRole?: Role,
+  assignmentAnswers: readonly AssignmentEventAnswer[] = [],
 ): GalacticStepResult {
   const syncedState = expireGalacticOperativeStatModifiers(state);
-  const bound = bindAuthoritativeSeatAction(syncedState, action, submittingRole);
+  const bound = bindAuthoritativeSeatAction(syncedState, action, submittingRole, assignmentAnswers);
   if (!bound.ok) {
     throw new Error(bound.reason);
   }
   const boundAction = bound.action;
-  const preCheck = validateGalacticAction(syncedState, boundAction, submittingRole);
+  // The bound action already contains host-validated assignment replay maps.
+  const preCheck = validateGalacticAction(syncedState, boundAction);
   if (!preCheck.valid) {
     throw new Error(preCheck.reason);
   }

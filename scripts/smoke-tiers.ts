@@ -51,6 +51,7 @@ import {
   validateGalacticAction,
   type GalacticAction,
   type GalacticEnvironState,
+  type AssignmentEventAnswer,
   type GalacticEventChoiceOptions,
   type GalacticOperativeState,
   type GalacticPlanetState,
@@ -1050,13 +1051,18 @@ function solveEventChoicesSequentially(
   simState: GalacticState,
   def: GalacticEventDef,
   outMaps: EventSelectionOutputMaps,
+  answers?: AssignmentEventAnswer[],
 ): GalacticState {
   if (def.effects.length === 0) {
     return simState;
   }
+  const decide = (prompt: SeatRedactedGalacticEventPrompt): readonly string[] => {
+    const selectedIds = decideSeatRedactedEventChoice(prompt);
+    answers?.push({ eventId: def.id, chooserRole: prompt.chooserRole, selectedIds });
+    return selectedIds;
+  };
   const collected = collectGalacticEventChoicesPerSeat(simState, def, {
-    insurgent: (prompt) => decideSeatRedactedEventChoice(prompt),
-    hegemony: (prompt) => decideSeatRedactedEventChoice(prompt),
+    insurgent: decide, hegemony: decide,
   });
   const eid = def.id;
   if (
@@ -1316,6 +1322,7 @@ function simulateMidTurnControlAndCleanup(state: GalacticState): GalacticState {
 export function buildEventOptionsForState(
   state: GalacticState,
   targetPhases?: readonly string[],
+  answers?: AssignmentEventAnswer[],
 ): GalacticEventChoiceOptions {
   const outMaps = createEmptySelectionMaps();
 
@@ -1341,7 +1348,7 @@ export function buildEventOptionsForState(
       if (firedSet.has(eventKey)) {
         continue;
       }
-      next = solveEventChoicesSequentially(next, def, targetMaps);
+      next = solveEventChoicesSequentially(next, def, targetMaps, answers);
       firedSet.add(eventKey);
       next = {
         ...next,
@@ -1800,6 +1807,7 @@ export function runGalacticSingleSeed(
     const prompt = buildGalacticPrompt(state, `smoke_p_${steps}`);
     if (prompt !== null) {
       let action: GalacticAction | null = null;
+      const assignmentAnswers: AssignmentEventAnswer[] = [];
       switch (prompt.kind) {
         case "galactic.setupPlaceSecrets": {
           const secretIds = Object.keys(state.planetarySecretCatalog).sort(compareOrdinal);
@@ -1918,10 +1926,8 @@ export function runGalacticSingleSeed(
           break;
         }
         case "galactic.revealAssignment": {
-          action = {
-            kind: "galactic.revealAssignment",
-            ...buildEventOptionsForState(state, ["pt1_insurgent", "player_turn", "movement"]),
-          };
+          action = { kind: "galactic.revealAssignment" };
+          buildEventOptionsForState(state, ["pt1_insurgent", "player_turn", "movement"], assignmentAnswers);
           break;
         }
         case "galactic.reconstructAssignments": {
@@ -1990,13 +1996,13 @@ export function runGalacticSingleSeed(
       }
 
       if (action !== null) {
-        const check = validateGalacticAction(state, action, prompt.role);
+        const check = validateGalacticAction(state, action, prompt.role, assignmentAnswers);
         if (!check.valid) {
           throw new Error(
             `Galactic action "${action.kind}" rejected on T${state.turn}/${state.stage}: ${check.reason}`,
           );
         }
-        const res = applyGalacticAction(state, action, prompt.role);
+        const res = applyGalacticAction(state, action, prompt.role, assignmentAnswers);
         state = res.state;
         actionLog.push(`T${state.turn}:${action.kind}`);
       }

@@ -10,7 +10,11 @@ import { clampLoyalty } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import {
   applyActiveGalacticEventsForPhase,
+  beginGalacticEventChoiceSession,
   buildEventChoiceScope,
+  extractGalacticEventSelectionMaps,
+  type GalacticEventChoiceSubmission,
+  submitGalacticEventSeatChoice,
   clearDanglingQuestioningReferences,
   clearPhaseDisabledOperatives,
   CONCEALED_CHOICE_ID,
@@ -995,41 +999,26 @@ export function areStrategicAssignmentRestrictionsActive(state: GalacticState): 
   return true;
 }
 
-function extractEventSelectionMaps(
-  action: RevealAssignmentAction,
-): GalacticEventSelectionMaps | undefined {
-  if (
-    action.chosenOptionIdByEventId === undefined &&
-    action.chosenUnitIdsByEventId === undefined &&
-    action.chosenOperativeIdsByEventId === undefined &&
-    action.chosenPossessionIdsByEventId === undefined &&
-    action.chosenStatByEventId === undefined
-  ) {
-    return undefined;
-  }
-  return {
-    ...(action.chosenOptionIdByEventId !== undefined
-      ? { chosenOptionIdByEventId: action.chosenOptionIdByEventId }
-      : {}),
-    ...(action.chosenUnitIdsByEventId !== undefined
-      ? { chosenUnitIdsByEventId: action.chosenUnitIdsByEventId }
-      : {}),
-    ...(action.chosenOperativeIdsByEventId !== undefined
-      ? { chosenOperativeIdsByEventId: action.chosenOperativeIdsByEventId }
-      : {}),
-    ...(action.chosenPossessionIdsByEventId !== undefined
-      ? { chosenPossessionIdsByEventId: action.chosenPossessionIdsByEventId }
-      : {}),
-    ...(action.chosenStatByEventId !== undefined
-      ? { chosenStatByEventId: action.chosenStatByEventId }
-      : {}),
-  };
-}
+/** Host-only transcript. Each role comes from that answer's authenticated seat. */
+export type AssignmentEventAnswer = GalacticEventChoiceSubmission & { readonly eventId: string };
 
 export function validateRevealAssignment(
   state: GalacticState,
   action: RevealAssignmentAction,
 ): GalacticValidationResult {
+  const result = prepareRevealAssignment(state, action);
+  return result.valid ? { valid: true } : result;
+}
+
+export function prepareRevealAssignment(
+  state: GalacticState,
+  action: RevealAssignmentAction,
+  answers?: readonly AssignmentEventAnswer[],
+): { readonly valid: true; readonly action: RevealAssignmentAction } |
+   { readonly valid: false; readonly reason: string } {
+  if (answers !== undefined && Object.keys(action).some((key) => key !== "kind")) {
+    return { valid: false, reason: "Assignment event selections must come from the host." };
+  }
   if (state.stage !== "strategic_assignment") {
     return {
       valid: false,
@@ -1084,7 +1073,8 @@ export function validateRevealAssignment(
     clearPhaseDisabledOperatives(workingBase),
     "insurgent",
   ).state;
-  const selectionMaps = extractEventSelectionMaps(action);
+  let answerIndex = 0;
+  let collected: GalacticEventSelectionMaps = {};
   const pt1Phases = ["pt1_insurgent", "player_turn", "movement"];
   const firedKeys = new Set(workingState.galacticEvents.firedEventKeysThisStage ?? []);
   for (const active of workingState.galacticEvents.activeEvents) {
@@ -1097,10 +1087,28 @@ export function validateRevealAssignment(
     ) {
       continue;
     }
-    if (firedKeys.has(makeGalacticStageEventKey(workingState, def.id))) {
+    const key = makeGalacticStageEventKey(workingState, def.id);
+    if (firedKeys.has(key)) {
       continue;
     }
-    const baseScope = buildEventChoiceScope(def.id, selectionMaps);
+    firedKeys.add(key);
+    if (answers !== undefined) {
+      let session = beginGalacticEventChoiceSession(workingState, def);
+      while (session.pendingChoice !== null) {
+        const answer = answers[answerIndex++];
+        if (answer?.eventId !== def.id) {
+          return { valid: false, reason: "Missing authenticated assignment event answer." };
+        }
+        const step = submitGalacticEventSeatChoice(workingState, def, session, answer);
+        if (!step.ok) return { valid: false, reason: step.reason };
+        session = step.session;
+      }
+      const maps = extractGalacticEventSelectionMaps(session);
+      for (const field of Object.keys(maps) as (keyof GalacticEventSelectionMaps)[]) {
+        collected = { ...collected, [field]: { ...collected[field], ...maps[field] } };
+      }
+    }
+    const baseScope = buildEventChoiceScope(def.id, answers === undefined ? action : collected);
     const res = executeGalacticEventEffects(workingState, def, {
       ...baseScope,
       deferPlayerChoices: true,
@@ -1119,7 +1127,10 @@ export function validateRevealAssignment(
     }
     workingState = res.state;
   }
-  return { valid: true };
+  if (answers !== undefined && answerIndex !== answers.length) {
+    return { valid: false, reason: "Unexpected assignment event answer." };
+  }
+  return { valid: true, action: answers === undefined ? action : { kind: action.kind, ...collected } };
 }
 
 export function applyRevealAssignment(
@@ -1136,7 +1147,7 @@ export function applyRevealAssignment(
   const shouldLiftNow =
     noCardsInCatalog ||
     (state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn);
-  const selectionMaps = extractEventSelectionMaps(action);
+  const selectionMaps = action;
 
   if (shouldLiftNow) {
     const nextState: GalacticState = {

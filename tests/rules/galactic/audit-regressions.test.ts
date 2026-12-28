@@ -1873,6 +1873,24 @@ describe("Galactic audit — declarative open_atrocity_opportunity & checkpoint 
     );
     assert.equal(replayedActive.state.resources.hegemony, 13);
 
+    const assignment: GalacticState = { ...startState, stage: "strategic_assignment" };
+    const reveal = { kind: "galactic.revealAssignment" } as const;
+    const forged = { ...reveal, chosenOptionIdByEventId: { [activeEventDef.id]: "other" } };
+    assert.equal(validateGalacticAction(assignment, forged, "hegemony").valid, false);
+    assert.throws(() => applyGalacticAction(assignment, forged, "hegemony"));
+    const answer = {
+      eventId: activeEventDef.id, chooserRole: "insurgent", selectedIds: ["same"],
+    } as const;
+    assert.equal(validateGalacticAction(assignment, reveal, "hegemony", [
+      { ...answer, chooserRole: "hegemony" },
+    ]).valid, false);
+    assert.equal(validateGalacticAction(assignment, reveal, "hegemony", [answer]).valid, true);
+    const assigned = applyGalacticAction(assignment, reveal, "hegemony", [answer]).state;
+    assert.equal(assigned.resources.hegemony, 13);
+    const replay = { ...reveal, ...activeCollected.selections };
+    assert.equal(validateGalacticAction(assignment, replay).valid, true);
+    assert.deepEqual(applyGalacticAction(assignment, replay).state, assigned);
+
     // 4. Legacy caller omitting promptEveryChoiceByEventId preserves legacy consumption (throws on unanswered second choice)
     const legacyScope = buildEventChoiceScope(eventDef.id, {
       chosenOptionIdByEventId: { [eventDef.id]: "same" },

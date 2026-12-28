@@ -34,7 +34,7 @@ import type {
 import type { PresentationBeat } from "../../core/presentation.js";
 import type { SeededRngState } from "../../core/rng.js";
 import type { AtrocityKind, TaxRateChoice } from "../queries/galactic-queries.js";
-import type { RequiredPlayerChoice } from "./events.js";
+import type { GalacticEventSelectionMaps, RequiredPlayerChoice } from "./events.js";
 import type { GraduatedEndgameTier } from "../variants/politics-and-galactic.js";
 
 import {
@@ -537,17 +537,9 @@ export interface AdjustPdbPostureAction {
   }[];
 }
 
-export interface RevealAssignmentAction {
+/** Event maps are for trusted replay only. Authenticated seats submit a bare reveal. */
+export interface RevealAssignmentAction extends GalacticEventSelectionMaps {
   readonly kind: "galactic.revealAssignment";
-  readonly chosenOptionIdByEventId?: Readonly<Record<EntityId, string | readonly string[]>>;
-  readonly chosenUnitIdsByEventId?: Readonly<
-    Record<EntityId, readonly UnitId[] | readonly (readonly UnitId[])[]>
-  >;
-  readonly chosenOperativeIdsByEventId?: Readonly<
-    Record<EntityId, readonly OperativeId[] | readonly (readonly OperativeId[])[]>
-  >;
-  readonly chosenPossessionIdsByEventId?: Readonly<Record<EntityId, readonly EntityId[]>>;
-  readonly chosenStatByEventId?: Readonly<Record<EntityId, StatKey | readonly StatKey[]>>;
 }
 
 export interface ReconstructAssignmentsAction {
@@ -567,7 +559,7 @@ export interface EmergencyMoveAction {
 /**
  * Commits a reveal, or answers the pending choice of a committed one. Selections are consumed in
  * order, only for choices that belong to `chooserRole`. When the chooser does not own the
- * candidates, concealed ones are selected with `CONCEALED_CHOICE_ID`, never by unit ID.
+ * candidates, use the opaque prompt entry (`@concealed` if a visible ID is `concealed`).
  */
 export interface RevealSecretAction {
   readonly kind: "galactic.revealSecret";
