@@ -2493,13 +2493,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const { catalog } = createStarSystemSession(loaded.value, "scn_flashpoint", "shields").host.getRoleView("insurgent");
     const shielded: typeof engaged.state = { ...engaged.state, possessions: catalog.possessions,
       environs: { ...engaged.state.environs, [env.id]: { ...env, operatives: env.operatives.map(o =>
-        ({ ...o, ownedPossessionIds: o.role === "insurgent" ? ["personal_shield"] : [] })) } },
+        ({ ...o, ownedPossessionIds: o.role === "insurgent" ? ["personal_shield", "sniper_weapon"] : [] })) } },
       operativeStatsById: { op_weak_searcher: { combat: 3, intelligence: 2, endurance: 5 },
         op_inferior_def: { combat: 3, intelligence: 2, endurance: 5 } },
       operativeCombatContext: { ...engaged.state.operativeCombatContext, mode: "firefight", defenderIds: ["op_inferior_def"] },
     };
     const declare = { type: "opcombat.posture", data: { breakOff: "none", declaredItemIds: ["personal_shield"] } };
     assert.ok(buildLegalActionSpace(projectSimStateForSide(shielded, "insurgent", rules), { ...rules, catalog }).contains(declare));
+    assert.ok(buildLegalActionSpace(projectSimStateForSide(shielded, "insurgent", rules), { ...rules, catalog })
+      .contains({ type: "opcombat.posture", data: { breakOff: "none", declaredItemIds: ["sniper_weapon"] } }));
     const firefight = (shield: boolean) => step(shielded, shield ? declare : posture.enumerate()[0]!,
       EnumeratingChanceSource.withFixedChoices([3, 5])).state.environs[env.id]!.operatives[1]!.wounds;
     assert.equal(firefight(false), 2);
@@ -4295,6 +4297,49 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(afterSearch2.events.some((e) => e.kind === "search.resolved" && e.data["environId"] === "env_1_b"), true);
   });
 
+  it("resumes defense fire, allocates transit losses and lands survivors before more movement", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs = makeObservedFixture("star_system", "disabled", "hegemony", 2);
+    const sim = determinize({ ...obs, phase: "movement", activeTurnRole: "insurgent",
+      activeDecisionKind: "base.fire", hasActiveDecision: true,
+      transit: { planetId: "planet_1", destinationEnvironId: "env_2_b", cohortCount: 2 } },
+      { ...rules, catalog: { ...rules.catalog, units: rules.catalog.units.filter(u => u.environCombat === 2) } },
+      {}, deriveDecisionRng("transit", 1, 1));
+    const decline = { type: "base.fire", data: { fire: false } };
+    const none = EnumeratingChanceSource.withFixedChoices([]);
+    const arrival = step(sim, decline, none).state;
+    assert.equal(arrival.activeDecisionKind, "base.fire");
+    assert.equal(arrival.transit?.planetId, "planet_2");
+    assert.equal(step(arrival, decline, none).state.environs["env_2_b"]!.unitIds.length, 2);
+    const fired = step(sim, { type: "base.fire", data: { fire: true } },
+      EnumeratingChanceSource.withFixedChoices([3])).state;
+    assert.equal(fired.planets["planet_1"]!.pdbStatus, "down");
+    assert.equal(fired.activeDecisionKind, "loss.allocateTransit");
+    const choices = buildLegalActionSpace(projectSimStateForSide(fired, "insurgent", rules), rules).enumerate();
+    assert.equal(choices.length, 2);
+    const afterLoss = step(fired, choices[0]!, none).state;
+    const landed = step(afterLoss, decline, none).state;
+    assert.equal(landed.activeDecisionKind, "ops.move");
+    assert.equal(landed.phase, "movement");
+    assert.equal(landed.environs["env_2_b"]!.unitIds.length, 1);
+    assert.equal(landed.transit, null);
+  });
+
+  it("requires Galactic observers on the destination planet and detects arrivals one time in six", () => {
+    const rules = makeRules("galactic", "relocatable_extension");
+    const obs = makeObservedFixture("galactic", "relocatable_extension", "insurgent", 2);
+    const sim = determinize({ ...obs, activeTurnRole: "hegemony", turnSlot: 2, phase: "end_of_player_turn" },
+      rules, {}, deriveDecisionRng("hq-odds", 1, 1));
+    const transit: SimState = { ...sim, hq: { ...sim.hq, hqRevealed: true, departureDetected: false,
+      inTransitDestinationPlanetId: "planet_2", inTransitDestinationEnvironId: "env_2_b" } };
+    const branches = (s: SimState) => new EnumeratingChanceSource().enumerateBranches(chance =>
+      step(s, { type: "advance_phase" }, chance).state.hq.hqRevealed);
+    assert.equal(branches(transit).find(b => b.result)?.probability, 1 / 6);
+    const silent = branches({ ...transit, environs: { ...sim.environs,
+      env_2_a: { ...sim.environs["env_2_a"]!, unitIds: [] } } });
+    assert.deepEqual(silent, [{ result: false, probability: 1, choices: [] }]);
+  });
+
   it("5068952589: records detected_transport_arrival on unrevealed HQ relocation without confirming HQ", () => {
     const rules = makeRules("province", "relocatable_extension");
     const baseObs = makeObservedFixture("province", "relocatable_extension", "insurgent", 2);
@@ -6006,6 +6051,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       ...jointView.planets[0]!.environs[0]!, operatives: jointView.planets[0]!.environs.flatMap(e =>
         e.operatives.map(op => ({ ...op, environId: "env0" }))),
     }] }] };
+    const crowded = together.planets[0]!.environs[0]!;
+    const large = buildLegalActionSpace({ ...together, planets: [{ ...base, environs: [{ ...crowded,
+      operatives: Array.from({ length: 10 }, (_, i) => ({ ...crowded.operatives[0]!, id: "crew" + i })),
+    }] }] }, { ...jointRules, catalog: { ...jointRules.catalog,
+      missions: (["B", "C", "D", "F", "G", "I", "P", "S", "T"] as const)
+        .map(code => ({ ...jointRules.catalog.missions[0]!, code })) } }, req);
+    assert.equal(large.categories()[0]!.count, 10_000_000_000);
+    assert.ok(large.contains(large.sample(deriveDecisionRng("large", 1, 1))));
     const rebellionRules = { ...jointRules, catalog: { ...jointRules.catalog,
       missions: [catalog.missions.find(m => m.role === "insurgent" && m.code === "R")!, ...jointRules.catalog.missions],
     } };

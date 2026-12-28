@@ -184,9 +184,9 @@ function missionAssignmentSpace(groups: MissionAssignment[][],
       assignment: a,
       mask: a.memberIds.reduce((mask, id) => mask | (2n << BigInt(members.indexOf(id))), a.isCamp ? 1n : 0n),
     })));
-    const memo = codes.map(() => new Map<bigint, number>());
-    function countFrom(i: number, used: bigint): number {
-      if (i === codes.length) return 1;
+    const memo = codes.map(() => new Map<bigint, bigint>());
+    function countFrom(i: number, used: bigint): bigint {
+      if (i === codes.length) return 1n;
       const cached = memo[i]!.get(used);
       if (cached !== undefined) return cached;
       let total = countFrom(i + 1, used); // Skip this code.
@@ -196,7 +196,7 @@ function missionAssignmentSpace(groups: MissionAssignment[][],
       memo[i]!.set(used, total);
       return total;
     }
-    function at(index: number) {
+    function at(index: bigint) {
       const plan: MissionAssignment[] = [];
       let used = 0n;
       for (let i = 0; i < codes.length; i++) {
@@ -215,7 +215,21 @@ function missionAssignmentSpace(groups: MissionAssignment[][],
     }
     return { length: countFrom(0, 0n), at };
   });
-  const count = choices.reduce((n, options) => n * options.length, 1);
+  const count = Number(choices.reduce((n, options) => n * options.length, 1n));
+  function sampleRank(rng: AgentRng, size: bigint): bigint {
+    const radix = 0x100000000n;
+    if (size <= radix) return BigInt(rng.nextInt(Number(size)));
+    // Draw the high word first, rejecting the incomplete final block for uniform ranks.
+    let block = 1n;
+    while (block * radix < size) block *= radix;
+    for (;;) {
+      let rank = BigInt(rng.nextInt(Number((size - 1n) / block + 1n)));
+      for (let scale = block; scale > 1n; scale /= radix) {
+        rank = rank * radix + BigInt(rng.nextInt(Number(radix)));
+      }
+      if (rank < size) return rank;
+    }
+  }
   const payload = (assignments: MissionAssignment[]): ActionPayload =>
     ({ type: "missions.assign", data: { assignments } });
   return {
@@ -225,10 +239,10 @@ function missionAssignmentSpace(groups: MissionAssignment[][],
       // Skip first, then full plans before partial ones. The last product entry is all-skip.
       const result = [payload([])];
       for (let index = 0; result.length < Math.min(count, limit); index++) {
-        let cursor = index;
+        let cursor = BigInt(index);
         result.push(payload(choices.flatMap(options => {
           const choice = options.at(cursor % options.length);
-          cursor = Math.floor(cursor / options.length);
+          cursor /= options.length;
           return choice;
         })));
       }
@@ -258,7 +272,7 @@ function missionAssignmentSpace(groups: MissionAssignment[][],
       return canonicalStringify(action) === canonicalStringify(payload(plan));
     },
     sample(rng) {
-      return payload(choices.flatMap(options => options.at(rng.nextInt(options.length))));
+      return payload(choices.flatMap(options => options.at(sampleRank(rng, options.length))));
     },
     categories: () => [{ category: "missions.assign", count }],
   };
@@ -624,14 +638,13 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   if (activePrompt !== undefined && activePrompt !== null) {
     const ctx = activePrompt.context;
-    const includeShields = (participants: unknown) => {
+    const includeCombatItems = (participants: unknown) => {
       if (!Array.isArray(participants)) return;
-      const shields = allEnvirons.flatMap(e => e.operatives.filter(op =>
+      const items = allEnvirons.flatMap(e => e.operatives.filter(op =>
         op.role === role && participants.includes(op.id)).flatMap(op => op.ownedPossessionIds ?? []))
         .filter(id => rules.catalog.possessions.find(p => p.id === id)?.modes.some(m =>
-          (m.trigger === "on_character_combat" || m.trigger === "passive") &&
-          m.effects.some(effect => effect.kind === "modify_stat" && effect.stat === "wound_reduction")));
-      for (const id of new Set(shields)) {
+          m.trigger === "on_character_combat" || m.trigger === "passive"));
+      for (const id of new Set(items)) {
         for (const action of [...actions]) {
           if (action.data?.["pass"]) continue;
           const prior = action.data?.["declaredItemIds"] as string[] | undefined;
@@ -1040,7 +1053,7 @@ export function buildLegalActionSpace(
             data: { mode, objective: "capture" },
           });
         }
-        includeShields(ctx["attackerIds"]);
+        includeCombatItems(ctx["attackerIds"]);
         return createLegalActionSpace(actions);
       }
 
@@ -1070,7 +1083,7 @@ export function buildLegalActionSpace(
           };
           visit(0, []);
         }
-        includeShields(defenders);
+        includeCombatItems(defenders);
         return createLegalActionSpace(actions);
       }
 
@@ -1419,6 +1432,9 @@ export function buildLegalActionSpace(
   }
   if (obs.activeDecisionKind === "rebellion.attack" && obs.rebellion?.battles[0]) {
     return buildLegalActionSpace(obs, rules, { kind: "rebellion.attack", context: { environId: obs.rebellion.battles[0] } });
+  }
+  if (obs.activeDecisionKind === "base.fire" || obs.activeDecisionKind === "loss.allocateTransit") {
+    return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.lossContext ?? {} });
   }
   if (obs.activeDecisionKind === "loss.allocate" && obs.lossContext) {
     return buildLegalActionSpace(obs, rules, { kind: "loss.allocate", context: obs.lossContext });

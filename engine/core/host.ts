@@ -1906,6 +1906,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       .map(op => op.id);
     const mission = this.#state.frameStack?.find(frame =>
       frame.kind === "mission_environ" && frame.phasingRole === role);
+    const fire = wireReq?.kind === "base.fire" || wireReq?.kind === "loss.allocateTransit"
+      ? this.#state.frameStack?.find(f => f.kind === "defense_fire") : undefined;
+    const move = fire && this.#state.frameStack?.find(f => f.kind === "movement");
+    const board = this.#state.board;
     const optionFrame = wireReq?.kind === "event.chooseOption" ? this.#state.frameStack?.at(-1) : undefined;
     const optionGroup = wireReq?.kind === "event.chooseOption" && typeof wireReq.context["groupId"] === "string"
       ? this.#state.board?.missionGroups[wireReq.context["groupId"]] : undefined;
@@ -1931,7 +1935,24 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       } : null,
       resolvedSearchKeys: searchFrame?.kind === "search"
         ? searchFrame.chosenOrder.slice(0, -1).map(type => searchFrame.targetEnvironId + "::" + type) : [],
-      lossContext: wireReq?.kind === "loss.allocate" ? wireReq.context : null,
+      transit: fire && board ? {
+        planetId: fire.planetId, destinationEnvironId: fire.destinationEnvironId,
+        cohortCount: fire.frozenCohortUnitIds.length,
+        ...(role === fire.targetRole && {
+          units: fire.frozenCohortUnitIds.map(id => ({ id, templateId: board.units[id]!.templateId })),
+          passengers: (move?.passengerIds ?? []).flatMap(id => {
+            const op = board.operatives[id];
+            if (!op || op.role !== role || op.lane !== "in_transit") return [];
+            const ownedPossessionIds = Object.values(board.possessions).filter(p =>
+              p.zone === "owned" && p.ownerOperativeId === id).map(p => p.id).sort();
+            return [{ id, role, environId: fire.destinationEnvironId, lane: "military_stack" as const,
+              wounds: op.wounds, detected: op.detected, actedThisTurn: op.actedThisTurn,
+              disabledThisPhase: op.disabledThisPhase, transportId: op.transportId, guardedById: op.guardedById,
+              ownedPossessionIds, possessionCount: ownedPossessionIds.length }];
+          }),
+        }),
+      } : null,
+      lossContext: wireReq?.kind === "loss.allocate" || wireReq?.kind === "loss.allocateTransit" ? wireReq.context : null,
       optionContext: wireReq?.kind === "event.chooseOption" ? {
         ...wireReq.context,
         ...(optionGroup?.role === role && { missionCode: optionGroup.missionCode,

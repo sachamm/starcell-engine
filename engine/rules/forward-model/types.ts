@@ -236,6 +236,12 @@ export interface RulesState {
   readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
   readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
   readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
+  readonly transit?: {
+    readonly planetId: PlanetId;
+    readonly destinationEnvironId: EnvironId;
+    readonly units: readonly RulesUnitState[];
+    readonly passengers: readonly ObservedOperative[];
+  } | null;
   readonly lossContext?: Readonly<Record<string, unknown>> | null;
   readonly optionContext?: Readonly<Record<string, unknown>> | null;
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;

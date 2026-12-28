@@ -1076,7 +1076,11 @@ function advancePhaseStep<S extends RulesState>(
         cooldownRemainingPlayerTurns: interruptionCooldown,
       };
     } else {
-      const arrivalDetected = chance.resolve(makeBernoulliNode(`hq_arr_${dstEnvId}`, 0.25));
+      const observers = Object.values(nextEnvirons).some(env => env.planetId === dstEnv.planetId &&
+        (env.unitIds.some(id => state.units[id]?.role === "hegemony") ||
+          env.operatives.some(op => op.role === "hegemony" && (op.lane === "mission_stack" || op.lane === "military_stack"))));
+      const arrivalDetected = (state.tier !== "galactic" || observers) &&
+        chance.resolve(makeBernoulliNode("hq_arr_" + dstEnvId, state.tier === "galactic" ? 1 / 6 : 0.25));
       const keepRevealed = state.hq.hqRevealed && (state.hq.departureDetected || arrivalDetected);
       let nextFacts = state.hq.immutableFacts;
       // Record generic planet-level arrival detection independently of HQ confirmation (5068952589)
@@ -1333,6 +1337,65 @@ export function step<S extends RulesState>(
   const events: ForwardModelEvent[] = [];
 
   switch (action.type) {
+    case "base.fire":
+    case "loss.allocateTransit": {
+      const crossing = state.transit;
+      if (!crossing && action.type === "loss.allocateTransit") {
+        return step(state, { type: "loss.allocate", data }, chance);
+      }
+      const dst = crossing && state.environs[crossing.destinationEnvironId];
+      const planet = crossing && state.planets[crossing.planetId];
+      if (!crossing || !dst || !planet) return { state, events, terminal: false, outcome: null };
+      const role = state.activeTurnRole;
+      const enemy = role === "insurgent" ? "hegemony" : "insurgent";
+      const next: S = { ...state, ...clearDecisionMetadata(state), lossContext: null, obsSeq: state.obsSeq + 1 };
+      let planets = state.planets;
+      let survivors = crossing.units;
+      if (action.type === "loss.allocateTransit") {
+        const removed = new Set(Array.isArray(data["unitIds"]) ? data["unitIds"] : []);
+        survivors = survivors.filter(u => !removed.has(u.id));
+        events.push({ kind: "losses.allocated", data: { kind: action.type, removedUnitIds: [...removed] } });
+      } else if (data["fire"] && (planet.pdbLevel === 1 || planet.pdbLevel === 2)) {
+        const die = chance.resolve(makeDieRollNode("base_fire_" + planet.id, 6));
+        const result = resolveDefenseFireRoll(planet.pdbLevel, die, state.tableOverrides);
+        planets = recomputePlanetsControl(state, { ...planets, [planet.id]: { ...planet,
+          pdbLevel: result.resultingBaseLevel, pdbStatus: result.resultingBaseStatus } },
+          state.environs, state.units, [planet.id]);
+        events.push({ kind: "defense_fire.resolved", data: { planetId: planet.id, die, ...result } });
+        const victims = selectWholeUnitCasualties(survivors, result.movingUnitLosses);
+        if (victims.length) {
+          const strengths = Object.fromEntries(survivors.map(u => [u.id, u.environCombat]));
+          return { state: { ...next, planets, hasActiveDecision: true, activeDecisionKind: "loss.allocateTransit",
+            activeDecisionOwnerRole: role, activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+            lossContext: { context: "defense_fire", environId: dst.id, eligibleUnitIds: survivors.map(u => u.id),
+              eligibleUnitStrengths: strengths, lossCeiling: result.movingUnitLosses,
+              maxFeasibleRemoval: victims.reduce((n, id) => n + strengths[id]!, 0) } },
+            events, terminal: false, outcome: null };
+        }
+      } else events.push({ kind: "defense_fire.declined", data: { planetId: planet.id } });
+      const arrival = planets[dst.planetId];
+      if (survivors.length && planet.id !== dst.planetId && arrival?.actualController === enemy &&
+          arrival.pdbStatus === "up" && (arrival.pdbLevel === 1 || arrival.pdbLevel === 2)) {
+        return { state: { ...next, planets, hasActiveDecision: true, activeDecisionKind: "base.fire",
+          activeDecisionOwnerRole: enemy, activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          transit: { ...crossing, units: survivors, planetId: dst.planetId } }, events, terminal: false, outcome: null };
+      }
+      const units = { ...state.units };
+      for (const u of survivors) units[u.id] = { ...u, environId: dst.id };
+      const passengers = crossing.passengers.map(op => ({ ...op, environId: dst.id,
+        lane: survivors.length ? "military_stack" as const : "mission_stack" as const,
+        detected: !survivors.length || op.detected }));
+      const ids = survivors.map(u => u.id);
+      const environs = { ...state.environs, [dst.id]: { ...dst, unitIds: [...dst.unitIds, ...ids],
+        operatives: applyMissionStackContagion([...dst.operatives, ...passengers], role) } };
+      events.push({ kind: "unit.moved", data: { unitIds: ids, toEnvironId: dst.id } });
+      return { state: { ...next, transit: null, units, environs,
+        planets: recomputePlanetsControl(state, planets, environs, units, [dst.planetId]),
+        movedUnitIds: [...(state.movedUnitIds ?? []), ...ids],
+        movedOperativeIds: [...(state.movedOperativeIds ?? []), ...passengers.map(o => o.id)],
+        hasActiveDecision: true, activeDecisionKind: "ops.move", activeDecisionOwnerRole: role,
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 }, events, terminal: false, outcome: null };
+    }
     case "item.respond": {
       const ctx = state.itemResponseContext ?? {};
       const role = state.activeDecisionOwnerRole ?? state.viewerRole;
@@ -3542,7 +3605,6 @@ export function step<S extends RulesState>(
     }
 
     case "loss.allocate":
-    case "loss.allocateTransit":
     case "stack.overflow": {
       const requestedIds = Array.isArray(data["unitIds"])
         ? (data["unitIds"] as readonly UnitId[])

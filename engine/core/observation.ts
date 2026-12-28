@@ -34,6 +34,15 @@ export const FORBIDDEN_V2_OBSERVATION_KEYS = new Set<string>([
   "decisionToken",
 ]);
 
+/** Only the moving seat knows the identities of in-transit pieces. */
+export interface ObservedTransit {
+  readonly planetId: PlanetId;
+  readonly destinationEnvironId: EnvironId;
+  readonly cohortCount: number;
+  readonly units?: readonly { id: string; templateId: string }[];
+  readonly passengers?: readonly ObservedOperative[];
+}
+
 export interface ObservationEvent {
   readonly seq: number;
   readonly turn: number;
@@ -167,6 +176,7 @@ export interface ObservedStateV2 {
   readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
   readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
   readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
+  readonly transit?: ObservedTransit | null;
   readonly lossContext?: Readonly<Record<string, unknown>> | null;
   readonly optionContext?: Readonly<Record<string, unknown>> | null;
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;
@@ -423,6 +433,7 @@ export interface ToObservedStateV2Options {
   readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
   readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
   readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
+  readonly transit?: ObservedTransit | null;
   readonly lossContext?: Readonly<Record<string, unknown>> | null;
   readonly optionContext?: Readonly<Record<string, unknown>> | null;
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;
@@ -593,6 +604,7 @@ export function toObservedStateV2(
     ...(options.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(options.campSweepContext) } : {}),
     ...(options.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(options.prisonerContext) } : {}),
     ...(options.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(options.bonusOrderContext) } : {}),
+    ...(options.transit !== undefined ? { transit: deepCloneJson(options.transit) } : {}),
     ...(options.lossContext !== undefined ? { lossContext: deepCloneJson(options.lossContext) } : {}),
     ...(options.optionContext !== undefined ? { optionContext: deepCloneJson(options.optionContext) } : {}),
     ...(options.rewardContext !== undefined ? { rewardContext: deepCloneJson(options.rewardContext) } : {}),
@@ -717,6 +729,7 @@ function applyObservationPatch(
     ...(patch.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(patch.campSweepContext) } : {}),
     ...(patch.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(patch.prisonerContext) } : {}),
     ...(patch.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(patch.bonusOrderContext) } : {}),
+    ...(patch.transit !== undefined ? { transit: deepCloneJson(patch.transit) } : {}),
     ...(patch.lossContext !== undefined ? { lossContext: deepCloneJson(patch.lossContext) } : {}),
     ...(patch.optionContext !== undefined ? { optionContext: deepCloneJson(patch.optionContext) } : {}),
     ...(patch.rewardContext !== undefined ? { rewardContext: deepCloneJson(patch.rewardContext) } : {}),
@@ -907,6 +920,10 @@ export function createObservationDeltaEvent(
   if (next.bonusOrderContext !== undefined &&
       JSON.stringify(prev.bonusOrderContext) !== JSON.stringify(next.bonusOrderContext)) {
     patch["bonusOrderContext"] = deepCloneJson(next.bonusOrderContext);
+  }
+  if (next.transit !== undefined &&
+      JSON.stringify(prev.transit) !== JSON.stringify(next.transit)) {
+    patch["transit"] = deepCloneJson(next.transit);
   }
   if (next.lossContext !== undefined &&
       JSON.stringify(prev.lossContext) !== JSON.stringify(next.lossContext)) {

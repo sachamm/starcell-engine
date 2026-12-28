@@ -473,7 +473,7 @@ export function determinize(
       : null;
 
   // Keep hidden holdings out of the draw pool without disclosing their identities.
-  const holders = Object.values(environs).flatMap(e => e.operatives);
+  const holders = [...Object.values(environs).flatMap(e => e.operatives), ...(obs.transit?.passengers ?? [])];
   const held = new Set(holders.flatMap(o => o.ownedPossessionIds ?? []));
   const pool = rules.catalog.possessions.map(p => p.id).filter(id => !held.has(id)).sort();
   const unavailablePossessionIds: string[] = [];
@@ -487,7 +487,7 @@ export function determinize(
       unavailablePossessionIds.push(...pool.splice(sample.nextInt(pool.length), 1));
     }
   }
-  const deployed = new Set(Object.values(environs).flatMap(env => env.operatives.map(op => op.id)));
+  const deployed = new Set(holders.map(op => op.id));
   // The public roster does not distinguish reserves from unseen or eliminated characters.
   const roster = rules.catalog.scenarioOperativeIds;
   const reserveOperatives = (["insurgent", "hegemony"] as const).flatMap(role => {
@@ -503,7 +503,23 @@ export function determinize(
     }
     return pool;
   });
+  const crossing = obs.transit;
+  const mobile = templatesByRole[obs.activeTurnRole].filter(t => t.mobile);
+  const transitRng = rng.fork("defense-fire");
+  const transit = crossing ? {
+    planetId: crossing.planetId, destinationEnvironId: crossing.destinationEnvironId,
+    passengers: crossing.passengers ?? [],
+    units: Array.from({ length: crossing.cohortCount }, (_, i) => {
+      const known = crossing.units?.[i];
+      const template = known ? templateMap.get(known.templateId) :
+        mobile.length ? mobile[transitRng.nextInt(mobile.length)] : undefined;
+      return { id: known?.id ?? "sim_transit_" + i, templateId: template?.id ?? "unknown",
+        role: obs.activeTurnRole, environId: crossing.destinationEnvironId,
+        environCombat: template?.environCombat ?? 1, mobile: true, revealed: false };
+    }),
+  } : null;
   const state: RulesState = {
+    ...(obs.transit !== undefined && { transit }),
     reserveOperatives,
     campaignId: obs.campaignId,
     scenarioId: obs.scenarioId,
@@ -918,6 +934,12 @@ export function projectSimStateForSide(
       bonusOrderContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.bonusOrderContext ? projectPromptContext(state.activeDecisionKind, state.bonusOrderContext) : null,
     } : {}),
+    ...(state.transit !== undefined && { transit: state.transit && state.activeDecisionOwnerRole === viewerRole ? {
+      planetId: state.transit.planetId, destinationEnvironId: state.transit.destinationEnvironId,
+      cohortCount: state.transit.units.length,
+      ...(state.activeTurnRole === viewerRole && { units: state.transit.units.map(({ id, templateId }) => ({ id, templateId })),
+        passengers: state.transit.passengers }),
+    } : null }),
     ...(state.lossContext !== undefined ? {
       lossContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.lossContext ? projectPromptContext(state.activeDecisionKind, state.lossContext) : null,
