@@ -1,6 +1,7 @@
 import type { ActionEventDef, Condition, Effect } from "../../core/campaign.js";
 import type { LoyaltyLevel, PlanetControlState } from "../../core/ids.js";
 import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
+import { recomputePlanetsControl } from "./control.js";
 import { makeDieRollNode } from "./chance.js";
 import type { ChanceSource, ForwardModelEvent, RulesEnvironState, RulesState } from "./types.js";
 
@@ -91,7 +92,14 @@ export function applyMissionEffects<S extends RulesState>(
     const e = queue.shift()!;
     switch (e.kind) {
       case "conditional": queue.unshift(...(matches(e.when) ? e.then : e.else ?? [])); break;
-      case "choose_one": queue.unshift(...(e.options.find(o => !o.feasibleWhen || matches(o.feasibleWhen))?.effects ?? [])); break;
+      case "choose_one": {
+        const feasible = e.options.filter(o => !o.feasibleWhen || matches(o.feasibleWhen));
+        const selected = e.chooser === "random" && feasible.length > 1
+          ? feasible[roll("choice", feasible.length) - 1]
+          : feasible.find(o => o.id === state.optionContext?.["selected"]) ?? feasible[0];
+        if (selected) queue.unshift(...selected.effects);
+        break;
+      }
       case "roll_table": {
         const die = roll("table", 6);
         queue.unshift(...(e.rows.find(r => die >= r.from && die <= r.to)?.effects ?? []));
@@ -115,7 +123,10 @@ export function applyMissionEffects<S extends RulesState>(
             coupMarker: planet.coupMarker || (e.kind === "shift_loyalty" && !!e.placeCoupMarker) };
         }
         break;
-      case "set_pdb_status": planet = { ...planet, pdbStatus: e.status }; break;
+      case "set_pdb_status":
+        planet = recomputePlanetsControl(state, { ...state.planets, [planet.id]: { ...planet, pdbStatus: e.status } },
+          state.environs, state.units, [planet.id])[planet.id]!;
+        break;
       case "eliminate_enemy_units": losses.push(...military.slice(0, e.maxUnits)); break;
       case "record_popular_surge": planet = { ...planet, popularSurgeEnvironId: env.id }; break;
       case "set_mission_phase_flag": if (e.value) history.push(e.flag); break;

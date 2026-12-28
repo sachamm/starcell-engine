@@ -308,6 +308,10 @@ function enumerateMilitaryMoveActions(
     if (ownUnits.length === 0) {
       continue;
     }
+    const passengers = srcEnv.operatives.filter(op => op.role === role && !op.disabledThisPhase &&
+      !movedSet.has(op.id) && (op.lane === "mission_stack" || op.lane === "military_stack")).map(op => op.id);
+    const parties = [[], ...passengers.map(id => [id])];
+    if (passengers.length > 1) parties.push(passengers);
     for (const unit of ownUnits) {
       if (unit.kind !== "revealed_unit") {
         continue;
@@ -316,14 +320,15 @@ function enumerateMilitaryMoveActions(
         if (dstEnv.id === srcEnv.id) {
           continue;
         }
-        out.push({
+        for (const party of parties) out.push({
           type: "ops.move",
           data: {
             unitId: unit.unitId,
             originEnvironId: srcEnv.id,
             destinationEnvironId: dstEnv.id,
             escortUnitIds: [unit.unitId],
-            cohortIds: [unit.unitId],
+            cohortIds: [unit.unitId, ...party],
+            ...(party.length && { passengerIds: party }),
             mode: "military_escort",
           },
         });
@@ -719,7 +724,7 @@ export function buildLegalActionSpace(
             if (typeof id === "string") movedSet.add(id);
           }
         }
-        if (obs.phase !== "character_movement") actions.push(...enumerateMilitaryMoveActions(allEnvirons, movedSet, role));
+        if (obs.phase !== "character_movement") actions.push(...enumerateMilitaryMoveActions(allEnvirons, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
         if (obs.phase !== "interplanetary_movement" && obs.phase !== "surface_movement_and_landings")
           actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
         actions.push({ type: "ops.move", data: { pass: true } });
@@ -1418,6 +1423,9 @@ export function buildLegalActionSpace(
   if (obs.activeDecisionKind === "loss.allocate" && obs.lossContext) {
     return buildLegalActionSpace(obs, rules, { kind: "loss.allocate", context: obs.lossContext });
   }
+  if (obs.activeDecisionKind === "event.chooseOption" && obs.optionContext) {
+    return buildLegalActionSpace(obs, rules, { kind: "event.chooseOption", context: obs.optionContext });
+  }
   if (obs.activeDecisionKind === "reward.assign" && obs.rewardContext) {
     return buildLegalActionSpace(obs, rules, { kind: "reward.assign", context: obs.rewardContext });
   }
@@ -1475,7 +1483,7 @@ export function buildLegalActionSpace(
     obs.phase === "interplanetary_movement"
   ) {
     const movedSet = new Set<string>(obs.movedUnitIds ?? []);
-    actions.push(...enumerateMilitaryMoveActions(allEnvirons, movedSet, role));
+    actions.push(...enumerateMilitaryMoveActions(allEnvirons, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
   }
   if (obs.phase === "movement" || obs.phase === "character_movement") {
     const movedSet = new Set<string>(obs.movedUnitIds ?? []);

@@ -1906,6 +1906,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       .map(op => op.id);
     const mission = this.#state.frameStack?.find(frame =>
       frame.kind === "mission_environ" && frame.phasingRole === role);
+    const optionFrame = wireReq?.kind === "event.chooseOption" ? this.#state.frameStack?.at(-1) : undefined;
+    const optionGroup = wireReq?.kind === "event.chooseOption" && typeof wireReq.context["groupId"] === "string"
+      ? this.#state.board?.missionGroups[wireReq.context["groupId"]] : undefined;
     const searchFrame = wireReq?.kind === "search.respond" ? this.#state.frameStack?.at(-1) : undefined;
     const itemFrame = wireReq?.kind === "item.respond" || wireReq?.kind === "combat.nameLeader"
       ? this.#state.frameStack?.at(-1) : undefined;
@@ -1929,6 +1932,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       resolvedSearchKeys: searchFrame?.kind === "search"
         ? searchFrame.chosenOrder.slice(0, -1).map(type => searchFrame.targetEnvironId + "::" + type) : [],
       lossContext: wireReq?.kind === "loss.allocate" ? wireReq.context : null,
+      optionContext: wireReq?.kind === "event.chooseOption" ? {
+        ...wireReq.context,
+        ...(optionGroup?.role === role && { missionCode: optionGroup.missionCode,
+          accumulatedLetters: optionGroup.accumulatedLetters, memberIds: [...optionGroup.memberIds],
+          isCamp: optionGroup.isCamp }),
+        ...(optionFrame?.kind === "mission_card" && mission && optionFrame.eventCursor === 1 && {
+          remainingGroupIds: optionFrame.frozenMatchingGroupIds?.slice(optionFrame.letterCursor + 1) ?? [],
+        }),
+      } : null,
       rewardContext: wireReq?.kind === "reward.assign" ? wireReq.context : null,
       leaderContext: wireReq?.kind === "combat.nameLeader" ? {
         ...wireReq.context,

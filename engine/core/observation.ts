@@ -168,6 +168,7 @@ export interface ObservedStateV2 {
   readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
   readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
   readonly lossContext?: Readonly<Record<string, unknown>> | null;
+  readonly optionContext?: Readonly<Record<string, unknown>> | null;
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
@@ -423,6 +424,7 @@ export interface ToObservedStateV2Options {
   readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
   readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
   readonly lossContext?: Readonly<Record<string, unknown>> | null;
+  readonly optionContext?: Readonly<Record<string, unknown>> | null;
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
@@ -592,6 +594,7 @@ export function toObservedStateV2(
     ...(options.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(options.prisonerContext) } : {}),
     ...(options.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(options.bonusOrderContext) } : {}),
     ...(options.lossContext !== undefined ? { lossContext: deepCloneJson(options.lossContext) } : {}),
+    ...(options.optionContext !== undefined ? { optionContext: deepCloneJson(options.optionContext) } : {}),
     ...(options.rewardContext !== undefined ? { rewardContext: deepCloneJson(options.rewardContext) } : {}),
     ...(options.leaderContext !== undefined ? { leaderContext: deepCloneJson(options.leaderContext) } : {}),
     ...(options.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(options.itemResponseContext) } : {}),
@@ -715,6 +718,7 @@ function applyObservationPatch(
     ...(patch.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(patch.prisonerContext) } : {}),
     ...(patch.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(patch.bonusOrderContext) } : {}),
     ...(patch.lossContext !== undefined ? { lossContext: deepCloneJson(patch.lossContext) } : {}),
+    ...(patch.optionContext !== undefined ? { optionContext: deepCloneJson(patch.optionContext) } : {}),
     ...(patch.rewardContext !== undefined ? { rewardContext: deepCloneJson(patch.rewardContext) } : {}),
     ...(patch.leaderContext !== undefined ? { leaderContext: deepCloneJson(patch.leaderContext) } : {}),
     ...(patch.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(patch.itemResponseContext) } : {}),
@@ -907,6 +911,10 @@ export function createObservationDeltaEvent(
   if (next.lossContext !== undefined &&
       JSON.stringify(prev.lossContext) !== JSON.stringify(next.lossContext)) {
     patch["lossContext"] = deepCloneJson(next.lossContext);
+  }
+  if (next.optionContext !== undefined &&
+      JSON.stringify(prev.optionContext) !== JSON.stringify(next.optionContext)) {
+    patch["optionContext"] = deepCloneJson(next.optionContext);
   }
   if (next.rewardContext !== undefined &&
       JSON.stringify(prev.rewardContext) !== JSON.stringify(next.rewardContext)) {

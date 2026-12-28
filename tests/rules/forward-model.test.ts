@@ -1,3 +1,4 @@
+import { applyMissionEffects } from "../../engine/rules/forward-model/mission-event.js";
 import { CREATURE_SOAK_FIXTURES } from "../support/creature-soak-fixtures.js";
 import { createTestCampaign } from "./effects/test-helpers.js";
 import { projectPromptContext } from "../../engine/core/projection/prompts.js";
@@ -1507,7 +1508,10 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const chosenUnitId = chosen.data?.["unitId"] as string;
     assert.ok(typeof chosenUnitId === "string");
     assert.deepEqual(chosen.data?.["escortUnitIds"], [chosenUnitId]);
-    assert.deepEqual(chosen.data?.["cohortIds"], [chosenUnitId]);
+    const passengers = chosen.data?.["passengerIds"] as string[];
+    assert.ok(passengers.length > 0);
+    assert.deepEqual(chosen.data?.["cohortIds"], [chosenUnitId, ...passengers]);
+    assert.ok(moveActions.some(a => a.data?.["unitId"] === chosenUnitId && !a.data?.["passengerIds"]));
     assert.equal(chosen.data?.["mode"], "military_escort");
     assert.ok(typeof chosen.data?.["originEnvironId"] === "string");
     assert.ok(typeof chosen.data?.["destinationEnvironId"] === "string");
@@ -1518,6 +1522,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       action: { kind: "ops.move", payload: chosen.data ?? {} },
     });
     assert.equal(submitRes.ok, true, `Live ops.move rejected: ${JSON.stringify(submitRes)}`);
+    for (const id of passengers) assert.ok(host.getStateSnapshot().board?.operatives[id]?.movedThisSegment);
     const afterUnit = host.getStateSnapshot().board?.units[chosenUnitId];
     assert.ok(afterUnit !== undefined);
     assert.equal(
@@ -5162,6 +5167,10 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(sim.environs["env_1_b"]!.operatives.find((o) => o.id === "op_pilot")!.actedThisTurn, true);
     assert.equal(sim.environs["env_1_b"]!.operatives.find((o) => o.id === "op_passenger")!.actedThisTurn, false);
 
+    const escortSpace = buildLegalActionSpace(projectSimStateForSide(sim, "insurgent", rules), rules,
+      { kind: "ops.move", context: {} });
+    assert.ok(escortSpace.enumerate().some(a => a.data?.["mode"] === "military_escort" &&
+      JSON.stringify(a.data["cohortIds"]) === JSON.stringify(["u_esc_1", "op_escorted"])));
     // 2. Military-escort move: escorted operative preserves actedThisTurn: false
     sim = step(
       sim,
@@ -6541,6 +6550,39 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       { ...rules, catalog: { ...rules.catalog, missions: catalog.missions } }, {}, deriveDecisionRng("sab", 1, 1));
     const env = sim.environs["env_1_a"]!;
     const unit = { ...sim.units["u_insurgent_1"]!, role: "hegemony" as const };
+    const other = { id: "other", role: "insurgent" as const, missionCode: "S" as const, memberIds: [],
+      isCamp: false, environId: env.id, accumulatedLetters: 0, aborted: false };
+    const choosing: SimState = { ...sim, hasActiveDecision: true, activeDecisionKind: "event.chooseOption",
+      activeDecisionOwnerRole: "insurgent", optionContext: { environId: env.id, groupId: "sab",
+        missionCode: "S", accumulatedLetters: 2, memberIds: [], remainingGroupIds: [],
+        options: ["sabotage_any_unit", "sabotage_base_damage"] },
+      units: { [unit.id]: unit }, environs: { ...sim.environs, [env.id]: { ...env, unitIds: [unit.id],
+        missionGroups: [other] } }, missionDraw: { environId: env.id, drawCount: 1, drawLimit: 3 } };
+    const projected = projectSimStateForSide(choosing, "insurgent", rules);
+    assert.deepEqual(projected.optionContext, choosing.optionContext);
+    assert.equal(projectSimStateForSide(choosing, "hegemony", rules).optionContext, null);
+    const options = buildLegalActionSpace(projected, rules).enumerate();
+    assert.equal(options.length, 2);
+    const chosen = step(choosing, options[1]!, EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(chosen.planets[env.planetId]!.pdbStatus, "down");
+    assert.equal(chosen.planets[env.planetId]!.pdbLevel, 0);
+    assert.equal(chosen.phase, "mission");
+    assert.deepEqual(chosen.environs[env.id]!.missionGroups, [other]);
+    assert.ok(chosen.units[unit.id]);
+    const outcomes = new EnumeratingChanceSource().enumerateBranches(chance =>
+      applyMissionEffects(sim, { ...env, unitIds: [unit.id] }, other, [
+        { kind: "choose_one", chooser: "random", onNoneFeasible: "skip", options: [
+          { id: "up", effects: [{ kind: "set_loyalty", level: 1, allowTriggerRebellion: false }] },
+          { id: "down", effects: [{ kind: "set_loyalty", level: -1, allowTriggerRebellion: false }] },
+        ] },
+      ], chance, [], step).planets[env.planetId]!.loyalty);
+    assert.deepEqual(outcomes.map(o => [o.result, o.probability]), [[1, 0.5], [-1, 0.5]]);
+    const eventState: SimState = { ...sim, units: { [unit.id]: sim.units[unit.id]! },
+      planets: { ...sim.planets, [env.planetId]: { ...sim.planets[env.planetId]!, controlState: "hegemony_controlled" } },
+      environs: { ...sim.environs, [env.id]: { ...env, unitIds: [unit.id] } } };
+    const lowered = applyMissionEffects(eventState, eventState.environs[env.id]!, other,
+      [{ kind: "set_pdb_status", owner: "opponent", status: "down" }], EnumeratingChanceSource.withFixedChoices([]), [], step);
+    assert.equal(lowered.planets[env.planetId]!.actualController, "neither");
     const resolve = (military: boolean) => step({ ...sim,
       planets: { ...sim.planets, [env.planetId]: { ...sim.planets[env.planetId]!, controlState: "hegemony_controlled" } },
       units: military ? { [unit.id]: unit } : { [unit.id]: sim.units[unit.id]! },

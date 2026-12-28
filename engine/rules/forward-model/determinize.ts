@@ -432,13 +432,15 @@ export function determinize(
 
   // Infer a resolving card only from public tags. Never copy the host's deck order.
   const item = obs.itemResponseContext;
+  const option = obs.optionContext;
   let pendingMissionCard: string | undefined;
-  if (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"])) {
-    const env = environs[String(item["environId"])];
-    const tags = item["eventTags"];
+  if (option?.["eventId"] || (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"]))) {
+    const env = environs[String(option?.["environId"] ?? item?.["environId"])];
+    const tags = item?.["eventTags"];
     const candidates = rules.catalog.actionCards?.filter(card => {
       const event = card[env?.actionSection ?? "urban"].event;
-      return event.tags.length === tags.length && event.tags.every(tag => tags.includes(tag));
+      if (option?.["eventId"]) return event.id === option["eventId"];
+      return Array.isArray(tags) && event.tags.length === tags.length && event.tags.every(tag => tags.includes(tag));
     }) ?? [];
     if (candidates.length) {
       pendingMissionCard = candidates[candidates.length === 1 ? 0 : rng.nextInt(candidates.length)]!.id;
@@ -532,6 +534,7 @@ export function determinize(
     ...(obs.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(obs.prisonerContext) } : {}),
     ...(obs.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(obs.bonusOrderContext) } : {}),
     ...(obs.lossContext !== undefined ? { lossContext: deepCloneJson(obs.lossContext) } : {}),
+    ...(obs.optionContext !== undefined ? { optionContext: deepCloneJson(obs.optionContext) } : {}),
     ...(obs.rewardContext !== undefined ? { rewardContext: deepCloneJson(obs.rewardContext) } : {}),
     ...(obs.leaderContext !== undefined ? { leaderContext: deepCloneJson(obs.leaderContext) } : {}),
     ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
@@ -918,6 +921,10 @@ export function projectSimStateForSide(
     ...(state.lossContext !== undefined ? {
       lossContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.lossContext ? projectPromptContext(state.activeDecisionKind, state.lossContext) : null,
+    } : {}),
+    ...(state.optionContext !== undefined ? {
+      optionContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.optionContext ? projectPromptContext(state.activeDecisionKind, state.optionContext) : null,
     } : {}),
     ...(state.rewardContext !== undefined ? {
       rewardContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

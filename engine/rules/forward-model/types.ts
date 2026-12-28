@@ -237,6 +237,7 @@ export interface RulesState {
   readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
   readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
   readonly lossContext?: Readonly<Record<string, unknown>> | null;
+  readonly optionContext?: Readonly<Record<string, unknown>> | null;
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;

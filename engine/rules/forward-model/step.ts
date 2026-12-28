@@ -19,9 +19,9 @@ import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../core/config.js";
 import { evaluateBonusDrawFormula, isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
-import type { EnvironId, LoyaltyLevel, PdbLevel, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
+import type { EnvironId, LoyaltyLevel, PdbLevel, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
-import { classifyMilitaryPresence, lookupPlanetControlCell } from "../../core/planet-control.js";
+import { normalizePlanetControlState, recomputePlanetsControl } from "./control.js";
 import {
   computePlanetTaxation,
   DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
@@ -814,88 +814,6 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
     playerTurnEnded: true,
     terminal: false,
   };
-}
-
-function normalizePlanetControlState(raw: string): PlanetControlState {
-  if (raw === "hegemony_controlled" || raw === "hegemony_state") return "hegemony_controlled";
-  if (raw === "rebellion" || raw === "in_rebellion") return "rebellion";
-  if (raw === "insurgent_controlled" || raw === "insurgent_state") return "insurgent_controlled";
-  return "rebellion_stopped";
-}
-
-function normalizePdbStatus(raw: string): PdbStatus {
-  return raw === "down" ? "down" : "up";
-}
-
-/**
- * Recomputes `actualController` (plus Note 3 instant conversion and optional Note 1
- * interphase conversion) on `planetIds` via the authoritative Planet Control Matrix.
- * Pure copy-on-write: returns `state.planets` untouched if no planet changed.
- */
-function recomputePlanetsControl(
-  config: Pick<RulesState, "variantFlags" | "tableOverrides">,
-  planets: RulesState["planets"],
-  environs: RulesState["environs"],
-  units: RulesState["units"],
-  planetIds: readonly PlanetId[],
-  applyInterphaseNote1 = false,
-): RulesState["planets"] {
-  let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
-  const seen = new Set<PlanetId>();
-
-  for (const pid of planetIds) {
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    const planet = planets[pid];
-    if (planet === undefined || planet.controlState === "destroyed") continue;
-
-    let hasHeg = false;
-    let hasIns = false;
-    for (const eid of planet.environIds) {
-      const env = environs[eid];
-      if (env === undefined) continue;
-      for (const uid of env.unitIds) {
-        const u = units[uid];
-        if (u === undefined) continue;
-        if (u.role === "hegemony") hasHeg = true;
-        else hasIns = true;
-        if (hasHeg && hasIns) break;
-      }
-      if (hasHeg && hasIns) break;
-    }
-
-    const normState = normalizePlanetControlState(planet.controlState);
-    const normPdb = normalizePdbStatus(planet.pdbStatus);
-    const presence = classifyMilitaryPresence(hasHeg, hasIns);
-    const cell = lookupPlanetControlCell(normState, normPdb, presence, config);
-
-    let nextControlState = planet.controlState;
-    let nextActualController: string = cell.actualController;
-
-    if (cell.note3InstantHegemonyControl) {
-      nextControlState = "hegemony_controlled";
-      nextActualController = "hegemony";
-    } else if (applyInterphaseNote1 && cell.note1InterphaseToInsurgent) {
-      nextControlState = "insurgent_controlled";
-      nextActualController = "insurgent";
-    }
-
-    if (
-      nextControlState !== planet.controlState ||
-      nextActualController !== planet.actualController
-    ) {
-      if (nextPlanets === null) {
-        nextPlanets = { ...planets };
-      }
-      nextPlanets[pid] = {
-        ...planet,
-        controlState: nextControlState,
-        actualController: nextActualController,
-      };
-    }
-  }
-
-  return nextPlanets ?? planets;
 }
 
 /**
@@ -3120,9 +3038,32 @@ export function step<S extends RulesState>(
       };
     }
 
+    case "event.chooseOption":
     case "missions.bonusOrder":
     case "missions.bankOrContinue":
     case "missions.drawOrStop": {
+      const option = action.type === "event.chooseOption" ? state.optionContext : null;
+      const selected = data["optionId"];
+      if (action.type === "event.chooseOption" && (!option || typeof selected !== "string" ||
+          !Array.isArray(option["options"]) || !option["options"].includes(selected))) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      const selectedGroup = option?.["groupId"];
+      const remainingIds = option?.["remainingGroupIds"];
+      if (option) {
+        const env = state.environs[String(option["environId"])];
+        if (!env) return { state, events, terminal: false, outcome: null };
+        // Completed groups are omitted from the live board projection.
+        if (typeof selectedGroup === "string" && !env.missionGroups.some(g => g.id === selectedGroup) &&
+            typeof option["missionCode"] === "string" && Array.isArray(option["memberIds"])) {
+          const group = { id: selectedGroup, environId: env.id, missionCode: option["missionCode"],
+            role: state.activeTurnRole, accumulatedLetters: Number(option["accumulatedLetters"]),
+            memberIds: option["memberIds"], isCamp: !!option["isCamp"], aborted: false };
+          state = { ...state, environs: { ...state.environs,
+            [env.id]: { ...env, missionGroups: [group, ...env.missionGroups] } } };
+        }
+        state = { ...state, optionContext: { ...option, selected } };
+      }
       const bonus = action.type === "missions.bonusOrder";
       const banking = action.type === "missions.bankOrContinue";
       const groupId = banking ? state.pendingBankGroupIds?.[0] ?? data["groupId"] ??
@@ -3136,9 +3077,9 @@ export function step<S extends RulesState>(
         return { state, events, terminal: false, outcome: null };
       }
       const pending = banking ? (state.pendingBankGroupIds ?? []).slice(1) : [];
-      const decision = bonus ? "bonus" : typeof data["decision"] === "string" ? data["decision"] : "stop";
+      const decision = option ? (selectedGroup ? "letters" : "event") : bonus ? "bonus" : typeof data["decision"] === "string" ? data["decision"] : "stop";
       const bonusEnv = bonus ? state.bonusOrderContext?.["environId"] : undefined;
-      const targetEnvironId = typeof bonusEnv === "string" ? bonusEnv :
+      const targetEnvironId = typeof option?.["environId"] === "string" ? option["environId"] : typeof bonusEnv === "string" ? bonusEnv :
         typeof data["environId"] === "string" ? data["environId"] : state.missionDraw?.environId ??
         Object.values(state.environs).find(env =>
           env.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted &&
@@ -3236,6 +3177,7 @@ export function step<S extends RulesState>(
         const event = card?.[current.actionSection ?? "urban"].event;
         if (event) {
           state = resolveCardEvent(state, current, drawnCardId, event, chance, events, step);
+          if (option) state = { ...state, optionContext: null };
           if (state.pendingMissionCard) {
             return { state: { ...state, deck: nextDeck, missionDraw,
               obsSeq: state.obsSeq + 1 }, events, terminal: false, outcome: null };
@@ -3307,7 +3249,9 @@ export function step<S extends RulesState>(
             remainingGroups.push(grp);
             continue;
           }
-          const matchesCard = hasCatalogCards
+          const choosing = grp.id === selectedGroup;
+          const matchesCard = selectedGroup ? choosing || (Array.isArray(remainingIds) && remainingIds.includes(grp.id))
+            : hasCatalogCards
             ? sectionLetters !== undefined && sectionLetters.includes(grp.missionCode)
             : true;
           if (!bonus && !banking && !matchesCard) {
@@ -3316,7 +3260,7 @@ export function step<S extends RulesState>(
           }
 
           envGroupsChanged = true;
-          let hits = bonus || banking ? 0 : 1;
+          let hits = bonus || banking || choosing ? 0 : 1;
           if (bonus && ordered.has(grp.id)) {
             const count = bonusCount(grp);
             for (let i = 0; i < count; i++) {
@@ -3334,7 +3278,7 @@ export function step<S extends RulesState>(
           const mDef = state.missionDefsByKey?.[`${grp.role}:${grp.missionCode}`];
           const minLetters = mDef?.minLetters ?? 3;
           const maxLetters = mDef?.maxLetters ?? minLetters;
-          const needsChoice = !bonus && !banking && mDef?.multiLetterBehavior === "bank_or_continue" &&
+          const needsChoice = !choosing && !bonus && !banking && mDef?.multiLetterBehavior === "bank_or_continue" &&
             nextLetters >= minLetters && nextLetters < maxLetters;
           if (needsChoice) pending.push(grp.id);
           const completed = !needsChoice && nextLetters >= minLetters;
@@ -3358,8 +3302,7 @@ export function step<S extends RulesState>(
             const enemies = Object.values(nextUnits ?? state.units).filter(u => u.role !== grp.role &&
               u.environId === eid);
             if (effect.kind === "choose_one") {
-              // Simulate the first feasible option in campaign order, including nested choices.
-              const option = effect.options.find(o => {
+              const feasible = effect.options.filter(o => {
                 const condition = o.feasibleWhen;
                 if (!condition) return true;
                 if (condition.kind === "base_state") {
@@ -3373,6 +3316,9 @@ export function step<S extends RulesState>(
                 }
                 return false;
               });
+              const option = effect.chooser === "random" && feasible.length > 1
+                ? feasible[chance.resolve(makeDieRollNode("mission_choice_" + grp.id, feasible.length)) - 1]
+                : (choosing ? feasible.find(o => o.id === selected) : undefined) ?? feasible[0];
               if (option) queue.unshift(...option.effects);
             } else if (effect.kind === "acquire_possession") {
               const defs = state.possessions ?? [];
@@ -3542,6 +3488,7 @@ export function step<S extends RulesState>(
         ...(reserves && { reserveOperatives: reserves }),
         ...(eliminated && { eliminatedOperativesByRole: eliminated }),
         missionDraw,
+        ...(option && { optionContext: null }),
         ...(bonus && { bonusOrderContext: null }),
         pendingBankGroupIds: pending,
         ...(pending.length ? {

@@ -125,7 +125,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "reward.assign": new Set(["environId", "planetId", "rewardKind", "possessionId", "transportId", "eligibleOperativeIds"]),
   "camp.sweep": new Set(["environId", "planetId", "threshold", "eligibleEnvironIds"]),
   "event.chooseForce": new Set(["environId", "planetId", "groupId", "options", "cardId"]),
-  "event.chooseOption": new Set(["environId", "planetId", "groupId", "options", "cardId"]),
+  "event.chooseOption": new Set(["missionCode", "memberIds", "accumulatedLetters", "remainingGroupIds", "isCamp", "eventId", "environId", "planetId", "groupId", "options", "cardId"]),
   "missions.chooseEnviron": new Set(["eligibleEnvironIds", "remainingEnvironIds", "planetId"]),
   "missions.drawOrStop": new Set(["environId", "planetId", "groupId", "canStopEarly", "drawCount", "drawLimit"]),
   "missions.bankOrContinue": new Set(["environId", "planetId", "groupId", "missionCode", "accumulatedLetters", "maxLetters"]),
@@ -216,6 +216,7 @@ const NUMBER_PROMPT_KEYS = new Set([
 ]);
 
 const BOOLEAN_PROMPT_KEYS = new Set([
+  "isCamp",
   "completingLetter",
   "fromSpace",
   "isRebellionCombat",
@@ -226,6 +227,8 @@ const BOOLEAN_PROMPT_KEYS = new Set([
 ]);
 
 const STRING_ARRAY_PROMPT_KEYS = new Set([
+  "memberIds",
+  "remainingGroupIds",
   "combatCaptiveIds",
   "possessionIds",
   "operativeIds",
