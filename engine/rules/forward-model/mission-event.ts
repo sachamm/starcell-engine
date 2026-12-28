@@ -1,0 +1,171 @@
+import type { ActionEventDef, Condition } from "../../core/campaign.js";
+import type { LoyaltyLevel, PlanetControlState } from "../../core/ids.js";
+import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
+import { makeDieRollNode } from "./chance.js";
+import type { ChanceSource, ForwardModelEvent, RulesEnvironState, RulesState } from "./types.js";
+
+/** Resolve the event before freezing letter recipients. Combat suspends this card. */
+export function resolveCardEvent<S extends RulesState>(
+  state: S, env: RulesEnvironState, cardId: string, event: ActionEventDef, chance: ChanceSource,
+  events: ForwardModelEvent[], step: typeof import("./step.js").step,
+): S {
+  const role = state.activeTurnRole;
+  const enemy = role === "insurgent" ? "hegemony" : "insurgent";
+  const history = [...(state.missionEventHistory ?? [])];
+  const groups = env.missionGroups.filter(g => g.role === role && !g.aborted && !g.isCamp);
+  const matching = groups.filter(g => !event.onlyIfMissionCodesActive || event.onlyIfMissionCodesActive.includes(g.missionCode));
+  if (!matching.length || (event.availableTiers && !event.availableTiers.includes(state.tier)) ||
+      (!event.repeatableForDistinctGroups && history.includes("event:" + event.id)) ||
+      (event.conflictGroup && history.includes("conflict:" + event.conflictGroup)) ||
+      (history.includes("block_creatures") && event.tags.includes("creature")) ||
+      (history.includes("block_enemy_search") && event.effects.some(e => e.kind === "trigger_search"))) return state;
+  const roll = (key: string, count: number) => chance.resolve(makeDieRollNode(event.id + "_" + key, count));
+  const target = event.targetScope === "random_mission_group" && groups.length > 1
+    ? groups[roll("target", groups.length) - 1]! : matching[0]!;
+  let planet = state.planets[env.planetId]!;
+  let ops = env.operatives;
+  let missions = env.missionGroups;
+  const military = env.unitIds.filter(id => state.units[id]?.role === enemy);
+  const opponents = ops.filter(o => o.role === enemy && !o.disabledThisPhase &&
+    (o.lane === "military_stack" || o.lane === "mission_stack"));
+  const matches = (c: Condition): boolean => {
+    switch (c.kind) {
+      case "not": return !matches(c.condition);
+      case "all_of": return c.conditions.every(matches);
+      case "any_of": return c.conditions.some(matches);
+      case "actor_role": return role === c.role;
+      case "planet_controlled_by": return planet.actualController ===
+        (c.controller === "opponent" ? enemy : c.controller === "actor" ? role : c.controller);
+      case "loyalty_favors": {
+        const side = c.side === "phasing" ? role : c.side === "non_phasing" ? enemy : c.side;
+        return (planet.loyalty ?? 0) * (side === "insurgent" ? -1 : 1) > 0;
+      }
+      case "group_any_min_stat": return target.memberIds.some(id => {
+        const stats: Readonly<Record<string, number | undefined>> = state.operativeStatsById?.[id] ?? {};
+        return (stats[c.stat] ?? 0) >= c.min;
+      });
+      case "enemy_leader_with_military": return military.length > 0 &&
+        opponents.some(o => (state.operativeStatsById?.[o.id]?.leadership ?? 0) > 0);
+      case "enemy_present_in_environ": return (c.unitKind !== "operative" && military.length > 0) ||
+        (c.unitKind !== "military" && opponents.length > 0);
+      case "base_state": return planet.actualController === (c.owner === "actor" ? role : enemy) &&
+        planet.pdbStatus === c.status && planet.pdbLevel >= (c.minLevel ?? 0);
+      case "mission_code_in": return c.codes.includes(target.missionCode);
+      default: return false;
+    }
+  };
+  if (event.when && !matches(event.when)) return state;
+  history.push("event:" + event.id);
+  if (event.conflictGroup) history.push("conflict:" + event.conflictGroup);
+  events.push({ kind: "mission.event", data: { cardId, eventId: event.id, groupId: target.id } });
+  const queue = [...event.effects];
+  let encounter: Record<string, unknown> | undefined;
+  let search = false;
+  const losses: string[] = [];
+  const killed = new Set<string>();
+  const def = state.encounterSystems?.flatMap(s => s.planets).find(p => p.id === planet.id)
+    ?.environs.find(e => e.id === env.id);
+  while (queue.length) {
+    const e = queue.shift()!;
+    switch (e.kind) {
+      case "conditional": queue.unshift(...(matches(e.when) ? e.then : e.else ?? [])); break;
+      case "choose_one": queue.unshift(...(e.options.find(o => !o.feasibleWhen || matches(o.feasibleWhen))?.effects ?? [])); break;
+      case "roll_table": {
+        const die = roll("table", 6);
+        queue.unshift(...(e.rows.find(r => die >= r.from && die <= r.to)?.effects ?? []));
+        break;
+      }
+      case "abort_mission":
+        if (e.targetMissionCodes === "all_in_group" || e.targetMissionCodes.includes(target.missionCode)) {
+          missions = missions.map(g => g.id === target.id ? { ...g, aborted: true } : g);
+          events.push({ kind: "mission.aborted", data: { groupId: target.id } });
+        }
+        break;
+      case "shift_loyalty":
+      case "set_loyalty":
+        if (planet.loyalty !== null && !isLoyaltyLocked(planet.controlState as PlanetControlState)) {
+          planet = { ...planet, loyalty: e.kind === "set_loyalty" ? e.level :
+            shiftLoyaltyValue(planet.loyalty as LoyaltyLevel, e.delta, e.direction, role),
+            coupMarker: planet.coupMarker || (e.kind === "shift_loyalty" && !!e.placeCoupMarker) };
+        }
+        break;
+      case "set_pdb_status": planet = { ...planet, pdbStatus: e.status }; break;
+      case "eliminate_enemy_units": losses.push(...military.slice(0, e.maxUnits)); break;
+      case "record_popular_surge": planet = { ...planet, popularSurgeEnvironId: env.id }; break;
+      case "set_mission_phase_flag": if (e.value) history.push(e.flag); break;
+      case "detect_operatives":
+        ops = ops.map(o => o.lane === "mission_stack" && (e.scope === "mission_group" ? target.memberIds.includes(o.id) :
+          o.role === (e.scope === "phasing_in_environ" ? role : enemy)) ? { ...o, detected: true } : o);
+        break;
+      case "capture_mission_group":
+        if (!e.requireEnemyPresenceInEnviron || military.length || opponents.length) {
+          ops = ops.map(o => target.memberIds.includes(o.id) ? { ...o, lane: "prisoner", detected: false } : o);
+        }
+        break;
+      case "kill_operatives":
+        for (const id of target.memberIds.slice(0, e.count === "all" ? undefined : e.count)) killed.add(id);
+        break;
+      case "wound_operative": {
+        const id = target.memberIds[0];
+        ops = ops.map(o => {
+          if (o.id !== id) return o;
+          const wounds = o.wounds + e.wounds;
+          if (wounds >= (state.operativeStatsById?.[id]?.endurance ?? 3)) killed.add(id);
+          return { ...o, wounds };
+        });
+        break;
+      }
+      case "trigger_search": search = military.length + opponents.length > 0; break;
+      case "found_attack": {
+        const squad = e.attackers === "squad" || (e.attackers === "non_phasing_choice" && military.length);
+        if (squad ? military.length : opponents.length) encounter = {
+          source: squad ? "squad" : "operatives", mode: "firefight", attackerIds: opponents.map(o => o.id),
+        };
+        break;
+      }
+      case "trigger_creature_encounter": {
+        const fallback = e.fallbackDroneCount && (!e.fallbackRequiresOpponentControl || planet.actualController === enemy)
+          ? state.sentryFallbacks?.[e.fallbackDroneCount === 2 ? "two" : "one"] : undefined;
+        const creature = state.creatures?.find(c => c.id === (def?.creatureId ?? fallback));
+        if (creature && creature.combatMode !== "non_combat") encounter = {
+          source: def?.creatureId ? "creature" : "security_drones", creatureId: creature.id,
+          mode: creature.combatMode, breakOffPolicy: creature.breakOff ?? "normal",
+        };
+        break;
+      }
+      case "trigger_residents_encounter": {
+        if (e.ignoreIfInsurgentOnRebelliousPlanet && role === "insurgent" &&
+            ["rebellion", "insurgent_controlled"].includes(planet.controlState)) break;
+        const species = state.speciesProfiles?.find(s => s.id === def?.speciesTags?.[0]);
+        if (species) encounter = { source: "hostile_residents", speciesId: species.id, mode: species.combatMode };
+        break;
+      }
+    }
+  }
+  ops = ops.filter(o => !killed.has(o.id));
+  const eliminated = { ...(state.eliminatedOperativesByRole ?? { insurgent: 0, hegemony: 0 }) };
+  eliminated[role] += killed.size;
+  let next: S = { ...state, missionEventHistory: history, eliminatedOperativesByRole: eliminated,
+    planets: { ...state.planets, [planet.id]: planet },
+    environs: { ...state.environs, [env.id]: { ...env, operatives: ops, missionGroups: missions } } };
+  if (losses.length || search) {
+    const result = step(next, search ? { type: "search.declare", data: { environId: env.id,
+      searchingRole: enemy, searchType: military.length ? "military" : "operative" } } :
+      { type: "loss.allocate", data: { unitIds: losses } }, chance);
+    events.push(...result.events);
+    next = result.state;
+  }
+  if (search || killed.size || ops.some(o => o.lane === "prisoner" && target.memberIds.includes(o.id))) {
+    const after = next.environs[env.id]!;
+    const missionGroups = after.missionGroups.map(g => {
+      if (g.role !== role || g.isCamp) return g;
+      const memberIds = g.memberIds.filter(id => after.operatives.some(o => o.id === id && o.lane === "mission_stack"));
+      return { ...g, memberIds, aborted: g.aborted || !memberIds.length };
+    });
+    next = { ...next, environs: { ...next.environs, [env.id]: { ...after, missionGroups } } };
+  }
+  if (!encounter) return next;
+  return { ...next, pendingMissionCard: cardId, hasActiveDecision: true, activeDecisionOwnerRole: role,
+    activeDecisionKind: "opcombat.posture", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+    operativeCombatContext: { ...encounter, environId: env.id, defenderIds: target.memberIds, round: 1, objective: "kill" } };
+}

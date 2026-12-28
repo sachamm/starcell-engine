@@ -3044,6 +3044,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("combat-decline-seed", 1, 1));
 
+    const bound = { ...sim, activeDecisionKind: "combat.declare" as const, activeDecisionOwnerRole: "hegemony" as const,
+      hasActiveDecision: true };
+    const liveAttack = step(bound, { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
+      EnumeratingChanceSource.withFixedChoices([2]));
+    assert.equal(liveAttack.events.find(e => e.kind === "combat.resolved")?.data["attackerRole"], "hegemony");
+    const livePass = step(bound, { type: "combat.declare", data: { environId: "env_1_a", attack: false } },
+      EnumeratingChanceSource.withFixedChoices([]));
+    assert.ok(livePass.state.resolvedCombatEnvironIds?.includes("env_1_a"));
+
     // 1. Phasing (insurgent) declines -> NOT resolved; added to phasingDeclinedCombatEnvironIds
     const afterPhasingDecline = step(
       sim,
@@ -5024,6 +5033,25 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     }
   });
 
+  it("removes military overflow before reaction and preserves the opposing stack", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const sim = determinize({ ...obs, activeTurnRole: "insurgent", phase: "movement" },
+      rules, {}, deriveDecisionRng("overflow", 1, 1));
+    const dst = sim.environs["env_1_b"]!;
+    const weak = { ...sim.units["u_insurgent_1"]!, id: "weak", environId: dst.id, environCombat: 1 };
+    const enemy = { ...weak, id: "enemy", role: "hegemony" as const };
+    const chance = EnumeratingChanceSource.withFixedChoices([]);
+    const moved = step<typeof sim>({ ...sim, units: { ...sim.units, weak, enemy },
+      environs: { ...sim.environs, [dst.id]: { ...dst, size: 1, unitIds: ["weak", "enemy"] } } },
+      { type: "ops.move", data: { unitId: "u_insurgent_1", toEnvironId: dst.id } }, chance);
+    assert.equal(moved.state.environs[dst.id]!.unitIds.length, 3);
+    const done = step(moved.state, { type: "ops.move", data: { done: true } }, chance);
+    assert.equal(done.state.phase, "reaction");
+    assert.deepEqual(done.state.environs[dst.id]!.unitIds, ["enemy", "u_insurgent_1"]);
+    assert.equal(done.state.units["weak"], undefined);
+  });
+
   it("offers and applies unused same-planet reactions", () => {
     const rules = makeRules("star_system", "disabled");
     const obs = makeObservedFixture("star_system", "disabled", "hegemony", 2);
@@ -5691,6 +5719,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
           ownedPossessionIds: [], possessionCount: 0, transportId: null, guardedById: null }],
       })),
     }] };
+    const together: ObservedStateV2 = { ...jointView, planets: [{ ...base, environs: [{
+      ...jointView.planets[0]!.environs[0]!, operatives: jointView.planets[0]!.environs.flatMap(e =>
+        e.operatives.map(op => ({ ...op, environId: "env0" }))),
+    }] }] };
+    const splitSpace = buildLegalActionSpace(together, { ...jointRules, catalog: { ...jointRules.catalog,
+      missions: [...jointRules.catalog.missions, { ...jointRules.catalog.missions[0]!, code: "C" }],
+    } }, req);
+    const split = jointRules.catalog.characters.map((c, i) => ({
+      missionCode: i ? "C" : "D", environId: "env0", memberIds: [c.id],
+    }));
+    assert.ok(splitSpace.contains({ type: "missions.assign", data: { assignments: split } }));
+    assert.equal(splitSpace.enumerate().length, 9);
+    for (const action of splitSpace.enumerate()) {
+      const members = (action.data!["assignments"] as { memberIds: string[] }[]).flatMap(a => a.memberIds);
+      assert.equal(members.length, new Set(members).size);
+    }
     const space = buildLegalActionSpace(jointView, jointRules, req);
     assert.deepEqual(space.categories(), [{ category: "missions.assign", count: 4 }]);
     const plans = space.enumerate();
@@ -5854,6 +5898,55 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       new RngChanceSource(deriveDecisionRng("sample-real-card-seed", 2, 1)),
     );
     assert.equal(drawRes.state.environs[envId]!.missionGroups[0]!.accumulatedLetters, 1);
+  });
+
+  it("resolves sandbox Action Card events before letters and places Coup markers at the loyalty limit", () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { catalog } = createStarSystemSession(loaded.value, "scn_flashpoint", "events").host.getRoleView("insurgent");
+    const rules = makeRules("star_system", "disabled");
+    const obs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const card = catalog.actionCards!.find(c => c.id === "card_13")!;
+    const sim = determinize({ ...obs, phase: "mission", activeTurnRole: "insurgent",
+      deckSummary: { drawPileCount: 1, discardPileCount: 0, resolvingCount: 0, reservedBonusCount: 0 } },
+      { ...rules, catalog: { ...rules.catalog, missions: catalog.missions, actionCards: [card] } },
+      { actionDeckOrder: [card.id] }, deriveDecisionRng("card13", 1, 1));
+    const env = sim.environs["env_1_a"]!;
+    const planet = sim.planets[env.planetId]!;
+    const setup = (code: "D" | "C", loyalty: number, camp = false): typeof sim => ({
+      ...sim, planets: { [planet.id]: { ...planet, loyalty } },
+      environs: { ...sim.environs, [env.id]: { ...env, missionGroups: [{
+        id: "group", role: "insurgent", missionCode: code, memberIds: camp ? [] : ["op"],
+        isCamp: camp, environId: env.id, accumulatedLetters: code === "C" ? 1 : 0, aborted: false,
+      }], operatives: [{ id: "op", role: "insurgent", environId: env.id, lane: "mission_stack",
+        wounds: 0, detected: false, actedThisTurn: false, disabledThisPhase: false, ownedPossessionIds: [],
+        possessionCount: 0, transportId: null, guardedById: null }] } },
+      missionDraw: { environId: env.id, drawCount: 0, drawLimit: 2 },
+    });
+    const chance = EnumeratingChanceSource.withFixedChoices([]);
+    const draw = { type: "missions.drawOrStop", data: { decision: "draw" } };
+    const aborted = step(setup("D", 0), draw, chance);
+    assert.equal(aborted.state.planets[planet.id]!.loyalty, 1);
+    assert.ok(aborted.events.some(e => e.kind === "mission.aborted"));
+    assert.equal(aborted.state.environs[env.id]!.missionGroups.length, 0);
+    const camp = step(setup("D", 0, true), draw, chance);
+    assert.equal(camp.state.planets[planet.id]!.loyalty, 0);
+    assert.equal(camp.state.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 1);
+    for (const loyalty of [0, -2]) {
+      const bank = step(setup("C", loyalty), { type: "missions.bankOrContinue",
+        data: { decision: "bank", groupId: "group" } }, chance);
+      assert.equal(bank.state.planets[planet.id]!.coupMarker, true);
+      assert.equal(bank.state.planets[planet.id]!.loyalty, Math.max(-2, loyalty - 1));
+    }
+    const interrupted = step<typeof sim>({ ...setup("D", 0), cardEvents: [{ ...card, urban: {
+      ...card.urban, event: { ...card.urban.event, effects: [{ kind: "found_attack", attackers: "squad" }] },
+    } }] }, draw, chance);
+    assert.equal(interrupted.state.activeDecisionKind, "opcombat.posture");
+    assert.equal(interrupted.state.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 0);
+    const resumed = step(interrupted.state, { type: "opcombat.posture", data: { breakOff: "all" } },
+      EnumeratingChanceSource.withFixedChoices([0, 0, 0]));
+    assert.equal(resumed.state.missionDraw?.drawCount, 1);
+    assert.equal(resumed.state.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 1);
   });
 
   it("applies the feasible sandbox Sabotage branch before mission cleanup", () => {

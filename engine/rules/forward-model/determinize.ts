@@ -488,6 +488,9 @@ export function determinize(
     ...(Object.keys(operativeIntelligenceById).length > 0
       ? { operativeIntelligenceById }
       : {}),
+    ...(rules.catalog.actionCards && { cardEvents: rules.catalog.actionCards }),
+    encounterSystems: rules.catalog.systems,
+    ...(rules.catalog.sentryFallbacks && { sentryFallbacks: rules.catalog.sentryFallbacks }),
     possessions: rules.catalog.possessions,
     creatures: rules.catalog.creatures, speciesProfiles: rules.catalog.speciesProfiles,
     ...(Object.keys(operativeStatsById).length > 0 ? { operativeStatsById } : {}),

@@ -154,6 +154,11 @@ export interface RulesState {
   readonly intelObjective: Readonly<Record<Role, boolean>>;
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly movedUnitIds?: readonly UnitId[];
+  readonly cardEvents?: PublicCatalog["actionCards"];
+  readonly encounterSystems?: PublicCatalog["systems"];
+  readonly sentryFallbacks?: PublicCatalog["sentryFallbacks"];
+  readonly pendingMissionCard?: string | null;
+  readonly missionEventHistory?: readonly string[];
   readonly missionDraw?: NonNullable<ObservedStateV2["missionDraw"]> | null;
   readonly movedOperativeIds?: readonly OperativeId[];
   readonly resolvedCombatEnvironIds?: readonly EnvironId[];

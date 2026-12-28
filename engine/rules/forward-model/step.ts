@@ -13,6 +13,7 @@
  *   and `EnumeratingChanceSource`).
  */
 
+import { resolveCardEvent } from "./mission-event.js";
 import { stepOperativeCombat } from "./operative-combat.js";
 import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
@@ -1035,6 +1036,22 @@ function advancePhaseStep<S extends RulesState>(
   chance: ChanceSource,
   events: ForwardModelEvent[],
 ): ForwardStepResult<S> {
+  // Stabilize before reaction. Prefer keeping the strongest units in simulated stacks.
+  if (["movement", "surface_movement_and_landings", "interplanetary_movement"].includes(state.phase)) {
+    const excess: UnitId[] = [];
+    for (const env of Object.values(state.environs)) {
+      if (env.size === undefined) continue;
+      const friendly = env.unitIds.filter(id => state.units[id]?.role === state.activeTurnRole);
+      if (friendly.length <= env.size) continue;
+      friendly.sort((a, b) => state.units[b]!.environCombat - state.units[a]!.environCombat);
+      excess.push(...friendly.slice(env.size));
+    }
+    if (excess.length) {
+      const removed = step(state, { type: "stack.overflow", data: { unitIds: excess } }, chance);
+      state = removed.state;
+      events.push(...removed.events);
+    }
+  }
   const next = nextPhaseForTier(state);
   let nextHq = state.hq;
   let nextEnvirons = state.environs;
@@ -1301,8 +1318,12 @@ export function step<S extends RulesState>(
     case "opcombat.engage":
     case "opcombat.posture":
     case "opcombat.allocateWounds":
-    case "opcombat.resolveDisabled":
-      return stepOperativeCombat(state, action, chance);
+    case "opcombat.resolveDisabled": {
+      const combat = stepOperativeCombat(state, action, chance);
+      if (!state.pendingMissionCard || combat.state.hasActiveDecision) return combat;
+      const resumed = step(combat.state, { type: "missions.drawOrStop", data: { decision: "resume" } }, chance);
+      return { ...resumed, events: [...combat.events, ...resumed.events] };
+    }
     case "ops.begin_movement": {
       // 5069363202: Keep movement phase active after ops.begin_movement and transition prompt to ops.move
       const nextState = {
@@ -1814,6 +1835,7 @@ export function step<S extends RulesState>(
         return advancePhaseStep(state, chance, events);
       }
       const opposingRole: Role = state.activeTurnRole === "insurgent" ? "hegemony" : "insurgent";
+      const declarer = state.activeDecisionKind === "combat.declare" ? state.activeDecisionOwnerRole : undefined;
       if (data["attack"] === false) {
         const declEnvId = state.orderedCombatEnvironId ?? data["environId"] as EnvironId | undefined;
         if (declEnvId === undefined) {
@@ -1823,7 +1845,7 @@ export function step<S extends RulesState>(
           return { state, events, terminal: false, outcome: null };
         }
         const alreadyPhasingDeclined =
-          state.phasingDeclinedCombatEnvironIds?.includes(declEnvId) === true;
+          declarer === opposingRole || state.phasingDeclinedCombatEnvironIds?.includes(declEnvId) === true;
         if (!alreadyPhasingDeclined) {
           // Phasing side declined -> offer the non-phasing side an opportunity to attack (5068790368)
           const nextPhasingDeclined = [
@@ -1900,7 +1922,7 @@ export function step<S extends RulesState>(
           ? (data["attackerRole"] as Role)
           : undefined;
       const attackerRole: Role =
-        explicitAttacker ?? (wasPhasingDeclined ? opposingRole : state.activeTurnRole);
+        declarer ?? explicitAttacker ?? (wasPhasingDeclined ? opposingRole : state.activeTurnRole);
       const attackerUnits = attackerRole === "insurgent" ? insUnits : hegUnits;
       const defenderUnits = attackerRole === "insurgent" ? hegUnits : insUnits;
 
@@ -2884,13 +2906,13 @@ export function step<S extends RulesState>(
         if (Object.values(nextEnvirons).some(e =>
           e.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted))) {
           return {
-            state: { ...state, ...clearDecisionMetadata(state), missionDraw: null, deck: nextDeck, environs: nextEnvirons, obsSeq: state.obsSeq + 1 },
+            state: { ...state, ...clearDecisionMetadata(state), missionDraw: null, missionEventHistory: [], deck: nextDeck, environs: nextEnvirons, obsSeq: state.obsSeq + 1 },
             events, terminal: false, outcome: null,
           };
         }
         const cleanedState = {
           ...state,
-          missionDraw: null,
+          missionDraw: null, missionEventHistory: [],
           environs: nextEnvirons ?? state.environs,
           deck: nextDeck,
         } as S;
@@ -2912,14 +2934,34 @@ export function step<S extends RulesState>(
         };
         return id;
       };
-      const drawnCardId = decision === "draw" ? takeCard() : undefined;
+      const drawnCardId = decision === "draw" ? takeCard() : state.pendingMissionCard ?? undefined;
       const missionDraw = targetEnvironId ? { environId: targetEnvironId, drawLimit,
         drawCount: decision === "draw" ? (drawnCardId === undefined ? drawLimit : drawCount + 1) : drawCount,
       } : null;
+      if (drawnCardId && current && decision === "draw") {
+        const card = state.cardEvents?.find(c => c.id === drawnCardId);
+        const event = card?.[current.actionSection ?? "urban"].event;
+        if (event) {
+          state = resolveCardEvent(state, current, drawnCardId, event, chance, events, step);
+          if (state.pendingMissionCard) {
+            return { state: { ...state, deck: nextDeck, missionDraw,
+              obsSeq: state.obsSeq + 1 }, events, terminal: false, outcome: null };
+          }
+        }
+      }
+      if (decision === "resume" && current) {
+        const groups = current.missionGroups.map(g => {
+          if (g.isCamp || g.role !== state.activeTurnRole) return g;
+          const memberIds = g.memberIds.filter(id => current.operatives.some(o => o.id === id && o.lane === "mission_stack"));
+          return { ...g, memberIds, aborted: g.aborted || !memberIds.length };
+        });
+        state = { ...state, pendingMissionCard: null, environs: { ...state.environs,
+          [current.id]: { ...current, missionGroups: groups } } };
+      }
       const bonusCount = (group: RulesEnvironState["missionGroups"][number]) => {
         const formula = state.missionDefsByKey?.[group.role + ":" + group.missionCode]?.bonusDrawFormula;
-        if (!current || !formula || group.isCamp) return 0;
-        return evaluateBonusDrawFormula(formula, {
+        if (!current || !formula || group.isCamp || state.missionEventHistory?.includes("block_bonus_draws")) return 0;
+        return Number(state.missionEventHistory?.includes("grant_extra_bonus_draw") ?? false) + evaluateBonusDrawFormula(formula, {
           role: group.role, isCamp: false, groupSize: group.memberIds.length,
           loyalty: (state.planets[current.planetId]?.loyalty ?? 0) as LoyaltyLevel,
           coupRating: current.coupRating ?? null,
@@ -3049,9 +3091,10 @@ export function step<S extends RulesState>(
               if (planet !== undefined && planet.loyalty !== null) {
                 if (isLoyaltyLocked(normalizePlanetControlState(planet.controlState))) continue;
                 const nextLoyalty = shiftLoyaltyValue(planet.loyalty as LoyaltyLevel, effect.delta, effect.direction, grp.role);
-                if (nextLoyalty !== planet.loyalty) {
+                const coupMarker = planet.coupMarker || effect.placeCoupMarker === true;
+                if (nextLoyalty !== planet.loyalty || coupMarker !== planet.coupMarker) {
                   if (nextPlanets === null) nextPlanets = { ...state.planets };
-                  nextPlanets[env.planetId] = { ...planet, loyalty: nextLoyalty };
+                  nextPlanets[env.planetId] = { ...planet, loyalty: nextLoyalty, coupMarker };
                 }
               }
             } else if (effect.kind === "start_rebellion") {

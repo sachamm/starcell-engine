@@ -158,13 +158,46 @@ interface MissionAssignment {
   readonly targetOperativeId?: string;
 }
 
-// Each environ independently commits its stack, its camp, both (different codes),
-// or neither. Keep the product implicit for bounded search and random sampling.
+// Count continuations by mission code and occupied members. Each camp gets one
+// slot too. Bounded enumeration never constructs all partitions of a stack.
 function missionAssignmentSpace(groups: MissionAssignment[][]): LegalActionSpace {
   const choices = groups.map(group => {
-    const pairs = group.filter(a => !a.isCamp).flatMap(stack =>
-      group.filter(a => a.isCamp && a.missionCode !== stack.missionCode).map(camp => [stack, camp]));
-    return [...pairs, ...group.map(a => [a]), []];
+    const members = [...new Set(group.flatMap(a => a.memberIds))];
+    const codes = [...new Set(group.map(a => a.missionCode))];
+    const byCode = codes.map(code => group.filter(a => a.missionCode === code).map(a => ({
+      assignment: a,
+      mask: a.memberIds.reduce((mask, id) => mask | (2n << BigInt(members.indexOf(id))), a.isCamp ? 1n : 0n),
+    })));
+    const memo = codes.map(() => new Map<bigint, number>());
+    function countFrom(i: number, used: bigint): number {
+      if (i === codes.length) return 1;
+      const cached = memo[i]!.get(used);
+      if (cached !== undefined) return cached;
+      let total = countFrom(i + 1, used); // Skip this code.
+      for (const { mask } of byCode[i]!) {
+        if (!(used & mask)) total += countFrom(i + 1, used | mask);
+      }
+      memo[i]!.set(used, total);
+      return total;
+    }
+    function at(index: number) {
+      const plan: MissionAssignment[] = [];
+      let used = 0n;
+      for (let i = 0; i < codes.length; i++) {
+        for (const { assignment, mask } of byCode[i]!) {
+          if (used & mask) continue;
+          const size = countFrom(i + 1, used | mask);
+          if (index < size) {
+            plan.push(assignment);
+            used |= mask;
+            break;
+          }
+          index -= size;
+        }
+      }
+      return plan;
+    }
+    return { length: countFrom(0, 0n), at };
   });
   const count = choices.reduce((n, options) => n * options.length, 1);
   const payload = (assignments: MissionAssignment[]): ActionPayload =>
@@ -178,7 +211,7 @@ function missionAssignmentSpace(groups: MissionAssignment[][]): LegalActionSpace
       for (let index = 0; result.length < Math.min(count, limit); index++) {
         let cursor = index;
         result.push(payload(choices.flatMap(options => {
-          const choice = options[cursor % options.length]!;
+          const choice = options.at(cursor % options.length);
           cursor = Math.floor(cursor / options.length);
           return choice;
         })));
@@ -189,18 +222,26 @@ function missionAssignmentSpace(groups: MissionAssignment[][]): LegalActionSpace
       const assignments = action.data?.["assignments"];
       if (!Array.isArray(assignments)) return false;
       const plan: MissionAssignment[] = [];
-      for (const options of choices) {
-        const id = options[0]![0]!.environId;
-        const local = assignments.filter(a => a?.environId === id);
-        const key = canonicalStringify(local);
-        const match = options.find(option => canonicalStringify(option) === key);
-        if (!match) return false;
-        plan.push(...match);
+      for (const group of groups) {
+        const local = assignments.filter(a => a?.environId === group[0]!.environId);
+        const used = new Set<string>();
+        const codes = new Set<string>();
+        let camp = false;
+        for (const entry of local) {
+          const key = canonicalStringify(entry);
+          const match = group.find(a => canonicalStringify(a) === key);
+          if (!match || codes.has(match.missionCode) || (camp && match.isCamp) ||
+              match.memberIds.some(id => used.has(id))) return false;
+          codes.add(match.missionCode);
+          for (const id of match.memberIds) used.add(id);
+          if (match.isCamp) camp = true;
+          plan.push(match);
+        }
       }
       return canonicalStringify(action) === canonicalStringify(payload(plan));
     },
     sample(rng) {
-      return payload(choices.flatMap(options => options[rng.nextInt(options.length)]!));
+      return payload(choices.flatMap(options => options.at(rng.nextInt(options.length))));
     },
     categories: () => [{ category: "missions.assign", count }],
   };
@@ -1029,15 +1070,16 @@ export function buildLegalActionSpace(
               (!Array.isArray(camps) || camps.includes(env.id));
             if (!members.length && !camp) continue;
             const options: MissionAssignment[] = [];
+            let subsets: string[][] = [[]];
+            for (const id of members) subsets = [...subsets.map(ids => [...ids, id]), ...subsets];
             const targets = env.operatives.filter(o => o.role !== role &&
               (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected)));
             for (const mission of missions) {
               const missionCode = mission.code;
               if (env.missionGroups.some(g => !g.aborted && g.role === role && g.missionCode === missionCode)) continue;
-              for (const isCamp of [false, true]) {
-                if (isCamp ? !camp || !mission.allowedForCamp || !CAMP_ALLOWED_MISSIONS.includes(missionCode)
-                  : !members.length) continue;
-                const memberIds = isCamp ? [] : members;
+              for (const memberIds of subsets) {
+                const isCamp = memberIds.length === 0;
+                if (isCamp && (!camp || !mission.allowedForCamp || !CAMP_ALLOWED_MISSIONS.includes(missionCode))) continue;
                 if (!mayMeetMissionPrerequisites(rules, planet, env, mission, memberIds)) continue;
                 for (const target of missionCode === "A" ? targets : [undefined]) {
                   const assignment = {

@@ -44,6 +44,7 @@ export interface PublicCatalog {
   /** Public Galactic province definitions (including taxScheduleSlot & capitalPlanetId). */
   readonly provinces?: readonly PublicProvinceSummary[];
   readonly speciesProfiles: readonly SpeciesProfileDef[];
+  readonly sentryFallbacks?: { readonly one: string; readonly two: string };
   readonly creatures: readonly CreatureDef[];
   readonly factions: readonly FactionDef[];
   readonly characters: readonly CharacterDef[];
