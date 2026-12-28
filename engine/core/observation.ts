@@ -34,11 +34,17 @@ export const FORBIDDEN_V2_OBSERVATION_KEYS = new Set<string>([
   "decisionToken",
 ]);
 
-/** Only the moving seat knows the identities of in-transit pieces. */
+/** Military identities remain private to the mover. Detection exposes no item inventory. */
 export interface ObservedTransit {
   readonly planetId: PlanetId;
   readonly destinationEnvironId: EnvironId;
   readonly cohortCount: number;
+  readonly detection?: {
+    readonly leg: "departure" | "arrival" | "intra_planet";
+    readonly pilotId: string;
+    readonly transportId: string;
+    readonly damaged: boolean;
+  };
   readonly units?: readonly { id: string; templateId: string }[];
   readonly passengers?: readonly ObservedOperative[];
 }

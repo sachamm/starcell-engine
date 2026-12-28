@@ -510,6 +510,7 @@ export function determinize(
   const transitRng = rng.fork("defense-fire");
   const transit = crossing ? {
     planetId: crossing.planetId, destinationEnvironId: crossing.destinationEnvironId,
+    ...(crossing.detection && { detection: crossing.detection }),
     passengers: crossing.passengers ?? [],
     units: Array.from({ length: crossing.cohortCount }, (_, i) => {
       const known = crossing.units?.[i];
@@ -521,6 +522,7 @@ export function determinize(
     }),
   } : null;
   const state: RulesState = {
+    optionalDetection: rules.ruleset.corrections.detectionDeclineMode === "optional_decline_clears_on_departure",
     ...(obs.transit !== undefined && { transit }),
     reserveOperatives,
     campaignId: obs.campaignId,
@@ -774,7 +776,7 @@ export function projectSimStateForSide(
         if (unit === undefined) {
           continue;
         }
-        if (unit.role === viewerRole || unit.revealed || unit.campSweepRevealTurn === state.turn) {
+        if (unit.role === viewerRole || unit.revealed || unit.revealedThroughTurn === state.turn) {
           revealed.push({
             kind: "revealed_unit",
             unitId: unit.id,
@@ -939,6 +941,8 @@ export function projectSimStateForSide(
     ...(state.transit !== undefined && { transit: state.transit && state.activeDecisionOwnerRole === viewerRole ? {
       planetId: state.transit.planetId, destinationEnvironId: state.transit.destinationEnvironId,
       cohortCount: state.transit.units.length,
+      ...(state.transit.detection && { detection: state.transit.detection, passengers: state.transit.passengers.map(op =>
+        ({ ...op, ownedPossessionIds: null, possessionCount: null })) }),
       ...(state.activeTurnRole === viewerRole && { units: state.transit.units.map(({ id, templateId }) => ({ id, templateId })),
         passengers: state.transit.passengers }),
     } : null }),

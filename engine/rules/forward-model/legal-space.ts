@@ -1444,7 +1444,7 @@ export function buildLegalActionSpace(
   if (obs.activeDecisionKind === "rebellion.attack" && obs.rebellion?.battles[0]) {
     return buildLegalActionSpace(obs, rules, { kind: "rebellion.attack", context: { environId: obs.rebellion.battles[0] } });
   }
-  if (obs.activeDecisionKind === "base.fire" || obs.activeDecisionKind === "loss.allocateTransit") {
+  if (obs.activeDecisionKind === "base.detect" || obs.activeDecisionKind === "base.fire" || obs.activeDecisionKind === "loss.allocateTransit") {
     return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.lossContext ?? {} });
   }
   if (obs.activeDecisionKind === "loss.allocate" && obs.lossContext) {

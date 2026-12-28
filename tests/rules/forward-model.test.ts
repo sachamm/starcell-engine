@@ -2451,6 +2451,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         assert.equal(captive.transportId, null);
         assert.equal(captive.possessionCount, 0);
         assert.equal(captive.guardedById, "op_weak_searcher");
+        assert.ok(settled.unavailablePossessionIds?.includes("shield"));
       }
       assert.equal(settled.environs[env.id]!.operatives.find(op => op.id === "second")?.lane,
         choice === "capture" ? "prisoner" : undefined);
@@ -2498,6 +2499,8 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.deepEqual(survivors.find(op => op.id === "op_inferior_def")?.ownedPossessionIds, ["shield"]);
     assert.equal(survivors.find(op => op.id === "op_inferior_def")?.transportId, null);
     assert.equal(survivors.find(op => op.id === "prior")?.lane, "prisoner");
+    assert.ok(firstRound.unavailablePossessionIds?.includes("shield"));
+    assert.ok(!lastRound.unavailablePossessionIds?.includes("shield"));
     assert.deepEqual(lastRound.combatConfiscations, {});
     assert.equal(lastRound.operativeCombatContext, null);
 
@@ -4688,6 +4691,33 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       .enumerate().find(a => a.data?.["mode"] === "transport");
     assert.ok(flight);
     const bothLegs = determinize(opposed, rules, {}, deriveDecisionRng("two-legs", 1, 1));
+    const optional: PublicRules = { ...rules, ruleset: { ...rules.ruleset, corrections: {
+      ...rules.ruleset.corrections, detectionDeclineMode: "optional_decline_clears_on_departure" } } };
+    const before = determinize({ ...opposed, planets: opposed.planets.map(p => ({ ...p, environs: p.environs.map(e =>
+      ({ ...e, operatives: e.operatives.map(op => ({ ...op, detected: true, ownedPossessionIds: ["private"] })) })) })) },
+      optional, {}, deriveDecisionRng("optional", 1, 1));
+    const noRoll = EnumeratingChanceSource.withFixedChoices([]);
+    const pending = step(before, flight, noRoll).state;
+    assert.equal(pending.activeDecisionKind, "base.detect");
+    const snapshot = projectSimStateForSide(pending, "hegemony", optional);
+    assert.equal(snapshot.transit?.passengers?.[0]?.ownedPossessionIds, null);
+    const restored = determinize(snapshot, optional, {}, deriveDecisionRng("optional", 2, 1));
+    const responses = buildLegalActionSpace(snapshot, optional).enumerate();
+    assert.equal(responses.length, 2);
+    const decline = responses.find(a => a.data?.["attempt"] === false)!;
+    const arrival = step(restored, decline, noRoll).state;
+    assert.equal(arrival.phase, "movement");
+    assert.equal(arrival.transit?.detection?.leg, "arrival");
+    assert.equal(arrival.transit?.passengers[0]!.detected, false);
+    const landed = step(arrival, decline, noRoll).state;
+    assert.equal(landed.activeDecisionKind, "ops.move");
+    assert.equal(landed.environs["env_2_a"]!.operatives[0]!.detected, false);
+    assert.equal(landed.environs["env_1_a"]!.operatives.length, 0);
+    const branches = new EnumeratingChanceSource().enumerateBranches(ch =>
+      step(restored, responses.find(a => a.data?.["attempt"] === true)!, ch));
+    assert.equal(branches.length, 6);
+    assert.ok(branches.every(b => b.result.events.some(e => e.kind === "detection.resolved")));
+
     for (const [departure, outcome, ship] of [[2, "D", "tr_1"], [5, "Dd", null]] as const) {
       const result: ReturnType<typeof step<SimState>> = step(bothLegs, flight, EnumeratingChanceSource.withFixedChoices([departure - 1, 0]));
       assert.deepEqual(result.events.filter(e => e.kind === "detection.resolved").map(e => e.data["outcome"]),
@@ -6615,6 +6645,19 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       ...defendedArea, operatives: [member, enemy] } }, cardEvents: [{ ...card, urban: {
         ...card.urban, event: { ...card.urban.event, effects: [{ kind: "found_attack", attackers: "non_phasing_choice" }] },
       } }] };
+    const secondArea = sim.environs["env_1_b"]!;
+    const intel = step<SimState>({ ...both, environs: { ...both.environs,
+      [env.id]: { ...both.environs[env.id]!, missionGroups: [{ ...defendedArea.missionGroups[0]!,
+        missionCode: "I", accumulatedLetters: 1 }] },
+      [secondArea.id]: { ...secondArea, operatives: [{ ...enemy, id: "elsewhere", environId: secondArea.id },
+        { ...enemy, id: "guard", lane: "military_stack", environId: secondArea.id }] },
+    } }, { type: "missions.bankOrContinue", data: { decision: "bank", groupId: "group" } }, chance).state;
+    assert.equal(intel.environs[env.id]!.operatives[1]!.detected, true);
+    assert.deepEqual(intel.environs[secondArea.id]!.operatives.map(o => o.detected), [true, false]);
+    const visible = (turn: number) => projectSimStateForSide({ ...intel, turn }, "insurgent", rules)
+      .planets[0]!.environs[0]!.military.filter(m => m.role === "hegemony").map(m => m.kind);
+    assert.deepEqual(visible(intel.turn), ["revealed_unit", "revealed_unit"]);
+    assert.deepEqual(visible(intel.turn + 1), ["concealed_stack"]);
     const raid = catalog.actionCards!.find(c => c.id === "card_26")!;
     const raidState: SimState = { ...both, cardEvents: [raid], actionCardLettersById: {
       [raid.id]: { urban: ["I"], wild: [], special: [] } }, deck: { ...both.deck!, drawPile: [raid.id] } };

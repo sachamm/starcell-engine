@@ -1908,7 +1908,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       frame.kind === "mission_environ" && frame.phasingRole === role);
     const fire = wireReq?.kind === "base.fire" || wireReq?.kind === "loss.allocateTransit"
       ? this.#state.frameStack?.find(f => f.kind === "defense_fire") : undefined;
-    const move = fire && this.#state.frameStack?.find(f => f.kind === "movement");
+    const detection = wireReq?.kind === "base.detect" ? this.#state.frameStack?.find(f => f.kind === "detection") : undefined;
+    const move = (fire || detection) && this.#state.frameStack?.find(f => f.kind === "movement");
     const board = this.#state.board;
     const optionFrame = wireReq?.kind === "event.chooseOption" ? this.#state.frameStack?.at(-1) : undefined;
     const optionGroup = wireReq?.kind === "event.chooseOption" && typeof wireReq.context["groupId"] === "string"
@@ -1935,7 +1936,19 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       } : null,
       resolvedSearchKeys: searchFrame?.kind === "search"
         ? searchFrame.chosenOrder.slice(0, -1).map(type => searchFrame.targetEnvironId + "::" + type) : [],
-      transit: fire && board ? {
+      transit: detection && move && board ? {
+        planetId: detection.planetId, destinationEnvironId: move.destinationEnvironId, cohortCount: 0,
+        detection: { leg: detection.leg, pilotId: detection.pilotId, transportId: detection.transportId,
+          damaged: detection.accumulatedDamage > 0 },
+        passengers: detection.survivorIds.flatMap(id => {
+          const op = board.operatives[id];
+          if (!op || op.lane !== "in_transit") return [];
+          return [{ id, role: op.role, environId: move.destinationEnvironId, lane: "mission_stack" as const,
+            wounds: op.wounds, detected: op.detected, actedThisTurn: op.actedThisTurn,
+            disabledThisPhase: op.disabledThisPhase, transportId: op.transportId, guardedById: null,
+            ownedPossessionIds: null, possessionCount: null }];
+        }),
+      } : fire && board ? {
         planetId: fire.planetId, destinationEnvironId: fire.destinationEnvironId,
         cohortCount: fire.frozenCohortUnitIds.length,
         ...(role === fire.targetRole && {

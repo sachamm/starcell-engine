@@ -69,6 +69,8 @@ export function stepOperativeCombat<S extends RulesState>(
       ?? guards.map(op => op.id).sort()[0] ?? military[0] ?? null;
     const { ownedPossessionIds, possessionCount, transportId } = captive;
     confiscations[id] = { ownedPossessionIds, possessionCount };
+    if (ownedPossessionIds?.length) state = { ...state,
+      unavailablePossessionIds: [...new Set([...(state.unavailablePossessionIds ?? []), ...ownedPossessionIds])] };
     const exclusive = transportId && state.transports?.some(t => t.id === transportId && t.exclusivePilotId === id);
     const recipient = transportId && !exclusive ? ops.filter(op => op.id !== id && op.role === captive.role &&
       (op.lane === "mission_stack" || op.lane === "military_stack") && op.transportId === null)
@@ -244,6 +246,9 @@ export function stepOperativeCombat<S extends RulesState>(
   }
   ops = ops.map(op => {
     if (!alive && op.role === defender && op.lane === "prisoner" && combatCaptiveIds.includes(op.id)) {
+      const restored = confiscations[op.id]?.ownedPossessionIds;
+      if (restored?.length) state = { ...state, unavailablePossessionIds:
+        (state.unavailablePossessionIds ?? []).filter(id => !restored.includes(id)) };
       return { ...op, ...confiscations[op.id], lane: "mission_stack" as const, guardedById: null };
     }
     if (!wounds.has(op.id)) return op;

@@ -1338,6 +1338,61 @@ export function step<S extends RulesState>(
   const events: ForwardModelEvent[] = [];
 
   switch (action.type) {
+    case "base.detect": {
+      const crossing = state.transit;
+      const check = crossing?.detection;
+      const dst = crossing && state.environs[crossing.destinationEnvironId];
+      const planet = crossing && state.planets[crossing.planetId];
+      if (!crossing || !check || !dst || !planet) return { state, events, terminal: false, outcome: null };
+      const { pilotId, transportId, leg } = check;
+      const mover = state.activeTurnRole;
+      const detector = mover === "insurgent" ? "hegemony" : "insurgent";
+      const ship = state.transportStatsById[transportId];
+      let passengers = crossing.passengers;
+      let damaged = check.damaged;
+      let destroyed = false;
+      if (data["attempt"] === false) {
+        if (leg === "departure") passengers = passengers.map(op => ({ ...op, detected: false }));
+        events.push({ kind: "detection.declined", data: { planetId: planet.id, leg, transportId } });
+      } else {
+        const profile = buildDetectionProfile({
+          maneuver: ship?.maneuver ?? 2, pilotNavigation: state.pilotNavigationById[pilotId] ?? 1,
+          ignorePilotNavCap: ship?.ignorePilotNavCap ?? false, baseLevel: planet.pdbLevel as PdbLevel,
+          alreadyDetected: passengers.some(op => op.detected), config: DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+        });
+        const die = profile.consumesRng ? chance.resolve(makeDieRollNode("detect_" + leg + "_" + planet.id, 6)) : 1;
+        const { outcome } = resolveDetectionRoll(profile, die, state.tableOverrides);
+        destroyed = outcome === "E" || (outcome === "Dd" && damaged);
+        damaged ||= outcome === "Dd";
+        passengers = passengers.map(op => ({ ...op, detected: outcome !== "U" }));
+        events.push({ kind: "detection.resolved", data: { leg, planetId: planet.id, die,
+          columnKey: profile.finalColumnKey, outcome: destroyed ? "E" : outcome } });
+      }
+      const next: S = { ...state, obsSeq: state.obsSeq + 1, hasActiveDecision: true,
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 };
+      const arrival = state.planets[dst.planetId];
+      if (!destroyed && leg === "departure" && arrival?.actualController === detector && arrival.pdbStatus === "up") {
+        return { state: { ...next, activeDecisionKind: "base.detect", activeDecisionOwnerRole: detector,
+          transit: { ...crossing, planetId: dst.planetId, passengers, detection: { ...check, leg: "arrival", damaged } } },
+          events, terminal: false, outcome: null };
+      }
+      const landed = passengers.map(op => ({ ...op, environId: dst.id, lane: "mission_stack" as const,
+        actedThisTurn: op.id === pilotId || op.actedThisTurn,
+        transportId: damaged && op.transportId === transportId ? null : op.transportId }));
+      const eliminated = { ...(state.eliminatedOperativesByRole ?? { insurgent: 0, hegemony: 0 }) };
+      if (destroyed) eliminated[mover] += passengers.length;
+      const ids = passengers.map(op => op.id);
+      events.push({ kind: "operative.moved", data: { operativeIds: ids, toEnvironId: dst.id,
+        mode: "transport", eliminatedInTransit: destroyed } });
+      return { state: { ...next, transit: null, activeDecisionKind: "ops.move", activeDecisionOwnerRole: mover,
+        movedOperativeIds: [...new Set([...(state.movedOperativeIds ?? []), ...ids])],
+        ...(destroyed ? { eliminatedOperativesByRole: eliminated,
+          unavailablePossessionIds: [...(state.unavailablePossessionIds ?? []), ...passengers.flatMap(o => o.ownedPossessionIds ?? [])],
+          transports: state.transports?.filter(t => t.id !== transportId) ?? [] } :
+          { environs: { ...state.environs, [dst.id]: { ...dst,
+            operatives: applyMissionStackContagion([...dst.operatives, ...landed], mover) } } }) },
+        events, terminal: false, outcome: null };
+    }
     case "base.fire":
     case "loss.allocateTransit": {
       const crossing = state.transit;
@@ -1827,6 +1882,19 @@ export function step<S extends RulesState>(
               planet.actualController !== "neither" &&
               planet.pdbStatus === "up"
             ) {
+              if (state.optionalDetection && !reaction && ship && usedPilotId) {
+                const passengers = sameRoleOps.map(op => ({ ...op, environId: dstEnv.id,
+                  actedThisTurn: op.id === usedPilotId || op.actedThisTurn,
+                  detected: leg === "arrival" ? detectedOnArrival : op.detected }));
+                return { state: { ...state, obsSeq: state.obsSeq + 1, hasActiveDecision: true,
+                  activeDecisionOwnerRole: planet.actualController as Role, activeDecisionKind: "base.detect",
+                  activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+                  environs: { ...state.environs, [opSrcEnv.id]: { ...opSrcEnv,
+                    operatives: opSrcEnv.operatives.filter(op => !sameRoleOps.includes(op)) } },
+                  transit: { planetId, destinationEnvironId: dstEnv.id, units: [], passengers,
+                    detection: { leg, pilotId: usedPilotId, transportId: ship, damaged: shipDamaged } } },
+                  events, terminal: false, outcome: null };
+              }
               const profile = buildDetectionProfile({
                 maneuver,
                 pilotNavigation,
@@ -3077,7 +3145,7 @@ export function step<S extends RulesState>(
           const unit = units[uid];
           if (unit?.role !== "hegemony" || !selected.has(uid)) continue;
           revealedStrength += unit.environCombat;
-          units[uid] = { ...unit, campSweepRevealTurn: state.turn };
+          units[uid] = { ...unit, revealedThroughTurn: state.turn };
         }
         const threshold = (env.size ?? 1) + 3;
         const campRemoved = revealedStrength >= threshold;
@@ -3599,6 +3667,31 @@ export function step<S extends RulesState>(
               if (planet !== undefined && planet.controlState !== "rebellion_stopped") {
                 if (nextPlanets === null) nextPlanets = { ...state.planets };
                 nextPlanets[env.planetId] = { ...planet, controlState: "rebellion_stopped" };
+              }
+            } else if (effect.kind === "reveal_enemy_military") {
+              const areas = effect.scope === "planet" ? planet?.environIds ?? [] : [eid];
+              let unitCount = 0;
+              for (const id of areas) {
+                for (const uid of (nextEnvirons ?? state.environs)[id]?.unitIds ?? []) {
+                  const unit = (nextUnits ?? state.units)[uid];
+                  if (!unit || unit.role === grp.role) continue;
+                  nextUnits ??= { ...state.units };
+                  nextUnits[uid] = { ...unit, revealedThroughTurn: state.turn };
+                  unitCount++;
+                }
+              }
+              events.push({ kind: "military.revealed", data: { scope: effect.scope, planetId: env.planetId, unitCount } });
+            } else if (effect.kind === "detect_operatives") {
+              const areas = effect.scope === "enemy_on_planet" ? planet?.environIds ?? [] : [eid];
+              const role = effect.scope === "mission_group" || effect.scope === "phasing_in_environ"
+                ? grp.role : grp.role === "insurgent" ? "hegemony" : "insurgent";
+              for (const id of areas) {
+                const area = (nextEnvirons ?? state.environs)[id];
+                if (!area) continue;
+                const ops = area.operatives.map(op => op.role === role && op.lane === "mission_stack" &&
+                  (effect.scope !== "mission_group" || grp.memberIds.includes(op.id)) ? { ...op, detected: true } : op);
+                nextEnvirons ??= { ...state.environs };
+                nextEnvirons[id] = { ...area, operatives: applyMissionStackContagion(ops, role) };
               }
             } else if (effect.kind === "set_intel_objective") {
               if (!nextIntelObjective[grp.role]) {

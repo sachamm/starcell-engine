@@ -54,7 +54,7 @@ export interface RulesUnitState {
   readonly environCombat: number;
   readonly mobile: boolean;
   readonly revealed: boolean;
-  readonly campSweepRevealTurn?: number;
+  readonly revealedThroughTurn?: number;
   /** Viewer-local handle preserved for projection consistency when unit is concealed. */
   readonly concealedHandle?: string;
   readonly concealedFirstObservedSeq?: number;
@@ -243,7 +243,9 @@ export interface RulesState {
   readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
   readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
   readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
+  readonly optionalDetection?: boolean;
   readonly transit?: {
+    readonly detection?: NonNullable<NonNullable<ObservedStateV2["transit"]>["detection"]>;
     readonly planetId: PlanetId;
     readonly destinationEnvironId: EnvironId;
     readonly units: readonly RulesUnitState[];
