@@ -236,6 +236,11 @@ export type Effect =
       readonly currency: "force_points" | "resources";
       readonly delta: number;
     }
+  | {
+      readonly kind: "open_atrocity_opportunity";
+      readonly decider: "actor" | "opponent" | "insurgent" | "hegemony";
+      readonly scope?: "planet" | "environ";
+    }
   | { readonly kind: "ignore_event"; readonly eventTags: readonly string[]; readonly uses: "first" | "all" }
   | {
       readonly kind: "modify_stat";

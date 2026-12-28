@@ -2370,6 +2370,16 @@ function executeSingleEffect(
         events: [ev.event],
       };
     }
+
+    case "open_atrocity_opportunity": {
+      // Tier 3 Galactic mechanic; safe no-op on Tier 1 Star System and Tier 2 Province.
+      return {
+        state,
+        sideEffects: [],
+        pendingFrames: [],
+        events: [],
+      };
+    }
   }
 }
 

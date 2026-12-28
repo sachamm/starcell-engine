@@ -3,6 +3,7 @@
  * Uses strictly generic IDs (`prov_1`, `sys_1`, `p_01`, `env_p01`, etc.).
  */
 
+import assert from "node:assert/strict";
 import type {
   GalacticEventDef,
   PlanetarySecretDef,
@@ -10,7 +11,7 @@ import type {
 } from "../../../engine/core/campaign.js";
 import type { HqMode, RulesetConfig } from "../../../engine/core/config.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../../engine/core/config.js";
-import type { EntityId, EnvironId, PlanetId, SystemId } from "../../../engine/core/ids.js";
+import type { EntityId, EnvironId, PlanetId, Role, SystemId } from "../../../engine/core/ids.js";
 import { createRng } from "../../../engine/core/rng.js";
 import type {
   GalacticEnvironState,
@@ -20,10 +21,14 @@ import type {
   GalacticState,
   GalacticSystemState,
   GalacticUnitTemplate,
+  RevealSecretAction,
 } from "../../../engine/rules/galactic/index.js";
 import {
+  applyGalacticAction,
+  buildGalacticPrompt,
   HEGEMONY_RESOURCE_CAP,
   INSURGENT_RESOURCE_CAP,
+  validateGalacticAction,
 } from "../../../engine/rules/galactic/index.js";
 
 export function createGalacticTestState(options?: {
@@ -520,4 +525,46 @@ export function createGalacticTestState(options?: {
     nextBeatSeq: 1,
     nextUnitSeq: 1,
   };
+}
+
+/** Skips every remaining optional Resource Administration step, as both seats passing would. */
+export function completeResourceAdministration(state: GalacticState): GalacticState {
+  return {
+    ...state,
+    resourceAdminSubStage: "done",
+    purchaseCompletedByRole: { hegemony: true, insurgent: true },
+    pdbPostureCompletedByRole: { hegemony: true, insurgent: true },
+  };
+}
+
+/** Moves `op_ins_1` onto `planetId` so it can discover the Planetary Secret there. */
+export function withDiscovererAt(state: GalacticState, planetId: PlanetId): GalacticState {
+  return {
+    ...state,
+    operatives: {
+      ...state.operatives,
+      op_ins_1: {
+        ...state.operatives["op_ins_1"]!,
+        planetId,
+        environId: state.planets[planetId]!.environIds[0]!,
+        lane: "mission_stack",
+      },
+    },
+  };
+}
+
+/** Commits a reveal and returns the state, asserting which seat now owes which decision. */
+export function revealExpectingChoice(
+  state: GalacticState,
+  action: RevealSecretAction,
+  expected: { readonly role: Role; readonly choiceKind: string },
+): GalacticState {
+  assert.deepEqual(validateGalacticAction(state, action), { valid: true });
+  const next = applyGalacticAction(state, action).state;
+  const prompt = buildGalacticPrompt(next, "pending");
+  assert.equal(prompt?.kind, "galactic.revealSecret");
+  assert.equal(prompt?.role, expected.role);
+  assert.equal(prompt?.context["choiceKind"], expected.choiceKind);
+  assert.equal(next.planetarySecrets[action.planetId]?.revealed, true);
+  return next;
 }

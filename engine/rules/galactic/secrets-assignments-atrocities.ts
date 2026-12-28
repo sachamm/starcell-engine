@@ -3,28 +3,39 @@
  * (`docs/RULES_SPEC_T3.md` §4).
  */
 
-import type { Condition, Effect } from "../../core/campaign.js";
+import type { PlanetarySecretDef, StatKey } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
 import type { EntityId, EnvironId, OperativeId, PlanetId, Role, UnitId } from "../../core/ids.js";
 import { clampLoyalty } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import {
   applyActiveGalacticEventsForPhase,
+  beginGalacticEventChoiceSession,
   buildEventChoiceScope,
+  extractGalacticEventSelectionMaps,
+  type GalacticEventChoiceSubmission,
+  submitGalacticEventSeatChoice,
   clearDanglingQuestioningReferences,
   clearPhaseDisabledOperatives,
+  CONCEALED_CHOICE_ID,
   eliminateGalacticUnitWithReveal,
   type EliminatedUnitDisclosure,
   enforceGalacticCampRemovalForPlanets,
   executeGalacticEventEffects,
   executePlanetarySecretEffects,
+  type GalacticEffectExecutionResult,
   type GalacticEventSelectionMaps,
   getEffectiveGalacticOperativeStat,
+  getSeatVisibleChoiceOptions,
+  isAtrocityWindow,
+  isLegalSeatChoice,
+  isPlanetarySecretExecutable,
   makeGalacticStageEventKey,
   normalizeGalacticTargetPhase,
+  openAtrocityOpportunity,
   placeGalacticWithheldUnits,
-  preflightGalacticEffects,
   recomputeGalacticPlanetsControl,
+  type RequiredPlayerChoice,
   syncGalacticPossessionsOwnership,
   syncPendingQuestioningResolution,
 } from "./events.js";
@@ -32,6 +43,7 @@ import { applyTier3HqDestruction, interruptHqRelocationOnHegemonyEntry } from ".
 import type {
   ArchiveRemoveTrapAction,
   DeclareAtrocityAction,
+  DeclineAtrocityAction,
   EmergencyMoveAction,
   GalacticEnvironState,
   GalacticOperativeState,
@@ -40,10 +52,12 @@ import type {
   GalacticStepResult,
   GalacticUnitState,
   GalacticValidationResult,
+  PendingSecretResolutionState,
   PlacedPlanetarySecretState,
   ReconstructAssignmentsAction,
   RevealAssignmentAction,
   RevealSecretAction,
+  SecretResolutionSelections,
   SetupArrangeAssignmentsAction,
   SetupPlaceSecretsAction,
 } from "./types.js";
@@ -135,223 +149,288 @@ export function applyPlaceSecrets(
   return { state: withBeat, beats: [beat] };
 }
 
-interface ResolvedSecretDiscoveryContext {
-  readonly environId: EnvironId | undefined;
-  readonly actorOperativeId: OperativeId | undefined;
-  readonly missionGroupOperativeIds: readonly OperativeId[] | undefined;
-}
+export { CONCEALED_CHOICE_ID, openAtrocityOpportunity };
 
-interface SecretContextRequirements {
-  readonly requiresEnviron: boolean;
-  readonly requiresActor: boolean;
-  readonly requiresMissionGroup: boolean;
-}
+const UNRESOLVED_CHOICE_REASON =
+  "A pending Planetary Secret decision must be resolved first.";
+const INVALID_SELECTION_REASON =
+  "The submitted selection does not satisfy the pending Planetary Secret decision.";
 
+const EMPTY_SECRET_SELECTIONS: SecretResolutionSelections = Object.freeze({
+  optionIds: Object.freeze([]),
+  unitIdGroups: Object.freeze([]),
+  operativeIdGroups: Object.freeze([]),
+  possessionIds: Object.freeze([]),
+  stats: Object.freeze([]),
+});
+
+type SecretResolutionContext = Pick<
+  PendingSecretResolutionState,
+  | "planetId"
+  | "environId"
+  | "actorOperativeId"
+  | "missionGroupOperativeIds"
+  | "designatedTargetOperativeId"
+>;
+
+/**
+ * Binds the discovery context from facts the Insurgent already knows, so the outcome never
+ * depends on what the unrevealed secret contains.
+ */
 function resolveSecretDiscoveryContext(
   state: GalacticState,
   action: RevealSecretAction,
-): ResolvedSecretDiscoveryContext {
-  const explicitDiscoverer =
-    action.discovererOperativeId !== undefined &&
-    Object.hasOwn(state.operatives, action.discovererOperativeId)
-      ? state.operatives[action.discovererOperativeId]
-      : undefined;
-
-  let groupEnvironId: EnvironId | undefined;
-  if (
-    action.missionGroupOperativeIds !== undefined &&
-    action.missionGroupOperativeIds.length > 0
-  ) {
-    const groupEnvs = new Set<EnvironId>();
-    let allValid = true;
-    for (const memberId of action.missionGroupOperativeIds) {
-      const op = Object.hasOwn(state.operatives, memberId) ? state.operatives[memberId] : undefined;
-      if (op === undefined || op.environId === null) {
-        allValid = false;
-        break;
-      }
-      groupEnvs.add(op.environId);
-    }
-    if (allValid && groupEnvs.size === 1) {
-      groupEnvironId = [...groupEnvs][0];
-    }
-  }
-
-  const insurgentOpsOnPlanet = Object.values(state.operatives)
-    .filter(
-      (op) =>
-        op.role === "insurgent" &&
-        (op.lane === "military_stack" || op.lane === "mission_stack") &&
-        op.planetId === action.planetId &&
-        op.environId !== null,
-    )
-    .sort((a, b) => compareOrdinal(a.id, b.id));
-
-  const distinctInsurgentEnvirons = Array.from(
-    new Set<EnvironId>(insurgentOpsOnPlanet.map((op) => op.environId!)),
-  ).sort(compareOrdinal);
-
-  const resolvedEnvironId =
-    action.environId ??
-    (explicitDiscoverer?.environId ?? undefined) ??
-    groupEnvironId ??
-    (distinctInsurgentEnvirons.length === 1 ? distinctInsurgentEnvirons[0] : undefined);
-
-  let resolvedActorOperativeId: OperativeId | undefined;
-  if (action.discovererOperativeId !== undefined) {
-    resolvedActorOperativeId = action.discovererOperativeId;
-  } else if (resolvedEnvironId !== undefined) {
-    const opsInEnviron = insurgentOpsOnPlanet.filter((op) => op.environId === resolvedEnvironId);
-    if (opsInEnviron.length === 1) {
-      resolvedActorOperativeId = opsInEnviron[0]!.id;
-    }
-  }
-
-  const resolvedMissionGroupOperativeIds =
+): SecretResolutionContext | null {
+  const missionGroup =
     action.missionGroupOperativeIds !== undefined && action.missionGroupOperativeIds.length > 0
       ? action.missionGroupOperativeIds
-      : undefined;
+      : null;
+  const base = {
+    planetId: action.planetId,
+    missionGroupOperativeIds: missionGroup,
+    designatedTargetOperativeId: action.designatedTargetOperativeId ?? null,
+  };
+  if (action.viaOrbitalIntel === true) {
+    // A remote reveal exposes nobody, even when operatives happen to be on the planet:
+    // stack- and environ-scoped effects find no target.
+    return { ...base, environId: null, actorOperativeId: null };
+  }
+  const isPresent = (op: GalacticOperativeState): boolean =>
+    op.role === "insurgent" &&
+    (op.lane === "military_stack" || op.lane === "mission_stack") &&
+    op.planetId === action.planetId &&
+    op.environId !== null &&
+    (action.environId === undefined || op.environId === action.environId) &&
+    (missionGroup === null || missionGroup.includes(op.id));
+  const candidates = Object.values(state.operatives).filter(isPresent);
+  const discoverer =
+    action.discovererOperativeId !== undefined
+      ? candidates.find((op) => op.id === action.discovererOperativeId)
+      : candidates.length === 1
+        ? candidates[0]
+        : undefined;
+  if (discoverer !== undefined) {
+    return { ...base, environId: discoverer.environId, actorOperativeId: discoverer.id };
+  }
+  return null;
+}
 
-  return {
-    environId: resolvedEnvironId,
-    actorOperativeId: resolvedActorOperativeId,
-    missionGroupOperativeIds: resolvedMissionGroupOperativeIds,
+function runSecretEffects(
+  state: GalacticState,
+  secretDef: PlanetarySecretDef,
+  context: SecretResolutionContext,
+  selections: SecretResolutionSelections,
+): GalacticEffectExecutionResult {
+  return executePlanetarySecretEffects(state, secretDef, {
+    planetId: context.planetId,
+    actorRole: "insurgent",
+    ...(context.environId !== null ? { environId: context.environId } : {}),
+    ...(context.actorOperativeId !== null ? { actorOperativeId: context.actorOperativeId } : {}),
+    ...(context.missionGroupOperativeIds !== null
+      ? { missionGroupOperativeIds: context.missionGroupOperativeIds }
+      : {}),
+    ...(context.designatedTargetOperativeId !== null
+      ? { designatedTargetOperativeId: context.designatedTargetOperativeId }
+      : {}),
+    chosenOptionIds: selections.optionIds,
+    chosenUnitIdGroups: selections.unitIdGroups,
+    chosenOperativeIdGroups: selections.operativeIdGroups,
+    chosenPossessionIds: selections.possessionIds,
+    chosenStats: selections.stats,
+    deferPlayerChoices: true,
+    promptEveryChoice: true,
+  });
+}
+
+/** Choice options the choosing seat may see: identifiable candidates plus one opaque entry. */
+export function getSeatVisibleSecretChoiceOptions(
+  state: GalacticState,
+  choice: RequiredPlayerChoice,
+): readonly string[] {
+  return getSeatVisibleChoiceOptions(state, choice);
+}
+
+
+function appendSecretSelection(
+  selections: SecretResolutionSelections,
+  kind: RequiredPlayerChoice["kind"],
+  ids: readonly string[],
+): SecretResolutionSelections {
+  switch (kind) {
+    case "choose_one":
+      return { ...selections, optionIds: [...selections.optionIds, ...ids] };
+    case "eliminate_enemy_units":
+    case "subvert_enemy_units":
+      return { ...selections, unitIdGroups: [...selections.unitIdGroups, ids] };
+    case "wound_operative":
+    case "kill_operatives":
+    case "free_prisoners":
+    case "acquire_possession":
+      return { ...selections, operativeIdGroups: [...selections.operativeIdGroups, ids] };
+    case "lose_possession":
+      return { ...selections, possessionIds: [...selections.possessionIds, ...ids] };
+    case "modify_stat":
+      return { ...selections, stats: [...selections.stats, ...(ids as readonly StatKey[])] };
+  }
+}
+
+/** Pulls the submitted answer for `choice` off the front of the matching selection list. */
+function createSelectionQueue(
+  action: RevealSecretAction,
+): (choice: RequiredPlayerChoice) => readonly string[] | undefined {
+  const options = [
+    ...(action.chosenOptionIds ??
+      (action.chosenOptionId !== undefined ? [action.chosenOptionId] : [])),
+  ];
+  const unitGroups = [
+    ...(action.chosenUnitIdGroups ??
+      (action.chosenUnitIds !== undefined ? [action.chosenUnitIds] : [])),
+  ];
+  const operativeGroups = [
+    ...(action.chosenOperativeIdGroups ??
+      (action.chosenOperativeIds !== undefined ? [action.chosenOperativeIds] : [])),
+  ];
+  const possessions = [...(action.chosenPossessionIds ?? [])];
+  const stats: string[] = [
+    ...(action.chosenStats ?? (action.chosenStat !== undefined ? [action.chosenStat] : [])),
+  ];
+  const single = (value: string | undefined): readonly string[] | undefined =>
+    value === undefined ? undefined : [value];
+  return (choice) => {
+    switch (choice.kind) {
+      case "choose_one":
+        return single(options.shift());
+      case "eliminate_enemy_units":
+      case "subvert_enemy_units":
+        return unitGroups.shift();
+      case "wound_operative":
+      case "kill_operatives":
+      case "free_prisoners":
+      case "acquire_possession":
+        return operativeGroups.shift();
+      case "lose_possession":
+        return possessions.length > 0 ? possessions.splice(0, choice.requiredCount) : undefined;
+      case "modify_stat":
+        return single(stats.shift());
+    }
   };
 }
 
-function collectSecretContextRequirements(
-  effects: readonly Effect[],
-  planetEnvironCount: number,
-): SecretContextRequirements {
-  let requiresEnviron = false;
-  let requiresActor = false;
-  let requiresMissionGroup = false;
+type SecretAdvance =
+  | { readonly done: true; readonly exec: GalacticEffectExecutionResult }
+  | {
+      readonly done: false;
+      readonly selections: SecretResolutionSelections;
+      readonly choice: RequiredPlayerChoice;
+      readonly answeredCount: number;
+    };
 
-  const visitCondition = (condition: Condition): void => {
-    switch (condition.kind) {
-      case "all_of":
-      case "any_of":
-        for (const sub of condition.conditions) {
-          visitCondition(sub);
-        }
-        break;
-      case "not":
-        visitCondition(condition.condition);
-        break;
-      case "enemy_present_in_environ":
-      case "enemy_leader_with_military":
-        requiresEnviron = true;
-        break;
-      case "detected_enemy_operative_present":
-      case "friendly_prisoner_present":
-      case "enemy_prisoner_present":
-        if (condition.scope === "environ") {
-          requiresEnviron = true;
-        }
-        break;
-      case "environ_type_in":
-      case "has_coup_rating":
-      case "has_coup_marker":
-      case "friendly_camp_in_environ":
-        if (planetEnvironCount > 1) {
-          requiresEnviron = true;
-        }
-        break;
-      default:
-        break;
+/**
+ * Re-runs the secret's effects from the untouched state with every answer so far, consuming the
+ * submitting seat's answers in order until a choice is unanswered, illegal or another seat's.
+ */
+function advanceSecretResolution(
+  state: GalacticState,
+  secretDef: PlanetarySecretDef,
+  context: SecretResolutionContext,
+  startSelections: SecretResolutionSelections,
+  submittingRole: Role,
+  action: RevealSecretAction,
+): SecretAdvance {
+  const nextAnswer = createSelectionQueue(action);
+  let selections = startSelections;
+  let answeredCount = 0;
+  let exec = runSecretEffects(state, secretDef, context, selections);
+
+  while (exec.pendingChoice !== undefined) {
+    const choice = exec.pendingChoice;
+    const stop = { done: false, selections, choice, answeredCount } as const;
+    if (choice.chooserRole !== submittingRole) {
+      return stop;
     }
-  };
-
-  const visitEffects = (list: readonly Effect[]): void => {
-    for (const effect of list) {
-      switch (effect.kind) {
-        case "conditional":
-          visitCondition(effect.when);
-          visitEffects(effect.then);
-          if (effect.else !== undefined) {
-            visitEffects(effect.else);
-          }
-          break;
-        case "choose_one":
-          for (const option of effect.options) {
-            if (option.feasibleWhen !== undefined) {
-              visitCondition(option.feasibleWhen);
-            }
-            visitEffects(option.effects);
-          }
-          break;
-        case "roll_table":
-          for (const row of effect.rows) {
-            visitEffects(row.effects);
-          }
-          break;
-        case "establish_camp":
-        case "subvert_enemy_units":
-        case "free_prisoners":
-        case "set_mission_phase_flag":
-        case "record_popular_surge":
-        case "negate_mission":
-          requiresEnviron = true;
-          break;
-        case "eliminate_enemy_units":
-          if (effect.targetScope === "environ") {
-            requiresEnviron = true;
-          }
-          break;
-        case "reveal_enemy_military":
-          if (effect.scope === "environ") {
-            requiresEnviron = true;
-          }
-          break;
-        case "disable_enemy_operative":
-          if (!effect.targetFilter.samePlanet) {
-            requiresEnviron = true;
-          }
-          break;
-        case "detect_operatives":
-          if (effect.scope === "phasing_in_environ" || effect.scope === "enemy_in_environ") {
-            requiresEnviron = true;
-          } else if (effect.scope === "mission_group") {
-            requiresMissionGroup = true;
-          }
-          break;
-        case "wound_operative":
-          if (effect.target === "any_mission_operative_in_environ") {
-            requiresEnviron = true;
-          } else if (effect.target === "active_actor") {
-            requiresActor = true;
-          } else if (effect.target === "mission_group") {
-            requiresMissionGroup = true;
-          }
-          break;
-        case "kill_operatives":
-          if (effect.scope === "mission_group") {
-            requiresMissionGroup = true;
-          }
-          break;
-        case "capture_mission_group":
-        case "acquire_possession":
-        case "lose_possession":
-          requiresMissionGroup = true;
-          break;
-        case "heal_operatives":
-          requiresActor = true;
-          break;
-        case "modify_stat":
-          if (effect.appliesTo === "owner") {
-            requiresMissionGroup = true;
-          } else if (effect.appliesTo === "owner_force") {
-            requiresEnviron = true;
-          }
-          break;
-        default:
-          break;
-      }
+    const answer = nextAnswer(choice);
+    if (answer === undefined || !isLegalSeatChoice(state, choice, answer)) {
+      return stop;
     }
-  };
+    // Replay opaque answers from the original RNG. Only the executor knows which
+    // subversion alternative matches the count and any explicitly named units.
+    const nextSelections = appendSecretSelection(selections, choice.kind, [...answer]);
+    const nextExec = runSecretEffects(state, secretDef, context, nextSelections);
+    if (
+      nextExec.pendingChoice?.kind === choice.kind &&
+      nextExec.pendingChoice.choiceIndex === choice.choiceIndex
+    ) {
+      return stop;
+    }
+    selections = nextSelections;
+    exec = nextExec;
+    answeredCount += 1;
+  }
+  return { done: true, exec };
+}
 
-  visitEffects(effects);
-  return { requiresEnviron, requiresActor, requiresMissionGroup };
+function getSecretDef(
+  state: GalacticState,
+  placed: PlacedPlanetarySecretState,
+): PlanetarySecretDef | undefined {
+  return Object.hasOwn(state.planetarySecretCatalog, placed.secretId)
+    ? state.planetarySecretCatalog[placed.secretId]
+    : undefined;
+}
+
+/** The seat that must answer before play continues, or `null`. */
+export function getPendingSecretChooserRole(state: GalacticState): Role | null {
+  return state.pendingSecretResolution?.choice.chooserRole ?? null;
+}
+
+function validatePendingSecretSelection(
+  state: GalacticState,
+  pending: PendingSecretResolutionState,
+  action: RevealSecretAction,
+): GalacticValidationResult {
+  const submittingRole = action.chooserRole ?? "insurgent";
+  if (action.planetId !== pending.planetId || submittingRole !== pending.choice.chooserRole) {
+    return { valid: false, reason: UNRESOLVED_CHOICE_REASON };
+  }
+  const secretDef = getSecretDef(state, state.planetarySecrets[pending.planetId]!)!;
+  const advance = advanceSecretResolution(
+    state,
+    secretDef,
+    pending,
+    pending.selections,
+    submittingRole,
+    action,
+  );
+  return advance.done || advance.answeredCount > 0
+    ? { valid: true }
+    : { valid: false, reason: INVALID_SELECTION_REASON };
+}
+
+/**
+ * Authorizes one remote reveal through a resolved orbital-intelligence object or trait, so
+ * `galactic.revealSecret` may use `viaOrbitalIntel` without an operative on the planet.
+ */
+export function authorizeOrbitalIntelReveal(
+  state: GalacticState,
+  planetId: PlanetId,
+): GalacticStepResult {
+  if (!Object.hasOwn(state.planets, planetId)) {
+    throw new Error(`Unknown planet "${planetId}" for orbital intelligence authorization.`);
+  }
+  const nextState: GalacticState = {
+    ...state,
+    authorizedOrbitalIntelPlanetIds: Array.from(
+      new Set<PlanetId>([...(state.authorizedOrbitalIntelPlanetIds ?? []), planetId]),
+    ).sort(compareOrdinal),
+  };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.orbital_intel_authorized",
+    actorRole: "insurgent",
+    procedureRoot: "galactic.planetary_secrets",
+    summary: `Authorized an orbital-intelligence secret reveal on planet "${planetId}".`,
+    detail: { planetId },
+  });
+  return { state: withBeat, beats: [beat] };
 }
 
 /**
@@ -394,11 +473,21 @@ export function authorizeArchiveDiscovery(
  * Normal Planetary Secret reveal (including orbital-intelligence traits/objects)
  * occurs strictly at the START of the Opposing Search phase during an Insurgent Player Turn —
  * NEVER mid-movement and NEVER during a Hegemony Player Turn.
+ *
+ * Until the reveal commits, no result may depend on the secret's identity or contents. Choices
+ * the secret requires open afterwards as `pendingSecretResolution`, one seat at a time.
  */
 export function validateRevealSecret(
   state: GalacticState,
   action: RevealSecretAction,
 ): GalacticValidationResult {
+  const pending = state.pendingSecretResolution ?? null;
+  if (pending !== null) {
+    return validatePendingSecretSelection(state, pending, action);
+  }
+  if (action.chooserRole !== undefined && action.chooserRole !== "insurgent") {
+    return { valid: false, reason: "Only the Insurgent may reveal a Planetary Secret." };
+  }
   const isInsurgentTurn =
     state.activeRole === "insurgent" &&
     (state.stage === "pt1_insurgent" || state.stage === "pt3_insurgent");
@@ -424,6 +513,15 @@ export function validateRevealSecret(
   }
   if (placed.revealed) {
     return { valid: false, reason: `Planetary Secret on planet "${action.planetId}" is already revealed.` };
+  }
+  if (
+    !Object.hasOwn(state.planets, action.planetId) ||
+    state.planets[action.planetId]!.politicalState !== "active"
+  ) {
+    return {
+      valid: false,
+      reason: `Planet "${action.planetId}" is destroyed; its Planetary Secret can no longer be revealed.`,
+    };
   }
   if (action.environId !== undefined) {
     const env = Object.hasOwn(state.environs, action.environId)
@@ -521,77 +619,102 @@ export function validateRevealSecret(
       };
     }
   }
-  const isArchiveTrapDiscovery =
-    discoverySource === "archive" && placed.secretType === "trap" && placed.removableByArchive;
-  const secretDef = Object.hasOwn(state.planetarySecretCatalog, placed.secretId)
-    ? state.planetarySecretCatalog[placed.secretId]
-    : undefined;
-  if (secretDef !== undefined && secretDef.effects.length > 0 && !isArchiveTrapDiscovery) {
-    const ctx = resolveSecretDiscoveryContext(state, action);
-    const planetEnvironCount = Object.hasOwn(state.planets, action.planetId)
-      ? state.planets[action.planetId]!.environIds.length
-      : 0;
-    const reqs = collectSecretContextRequirements(secretDef.effects, planetEnvironCount);
-    if (reqs.requiresEnviron && ctx.environId === undefined) {
+  if (action.viaOrbitalIntel === true) {
+    if (!(state.authorizedOrbitalIntelPlanetIds?.includes(action.planetId) ?? false)) {
       return {
         valid: false,
-        reason: `Planetary Secret "${placed.secretId}" requires an environId or discovererOperativeId discovery context.`,
-      };
-    }
-    if (reqs.requiresActor && ctx.actorOperativeId === undefined) {
-      return {
-        valid: false,
-        reason: `Planetary Secret "${placed.secretId}" requires a discovererOperativeId discovery context.`,
+        reason:
+          "An orbital-intelligence reveal requires an authorized orbital-intelligence object or trait.",
       };
     }
     if (
-      reqs.requiresMissionGroup &&
-      ctx.actorOperativeId === undefined &&
-      ctx.missionGroupOperativeIds === undefined
+      action.discovererOperativeId !== undefined ||
+      action.environId !== undefined ||
+      action.missionGroupOperativeIds !== undefined
     ) {
       return {
         valid: false,
-        reason: `Planetary Secret "${placed.secretId}" requires a discovererOperativeId or missionGroupOperativeIds discovery context.`,
-      };
-    }
-    const preflight = preflightGalacticEffects(state, secretDef.effects, {
-      planetId: action.planetId,
-      actorRole: "insurgent",
-      ...(ctx.environId !== undefined ? { environId: ctx.environId } : {}),
-      ...(ctx.actorOperativeId !== undefined ? { actorOperativeId: ctx.actorOperativeId } : {}),
-      ...(ctx.missionGroupOperativeIds !== undefined
-        ? { missionGroupOperativeIds: ctx.missionGroupOperativeIds }
-        : {}),
-      ...(action.designatedTargetOperativeId !== undefined
-        ? { designatedTargetOperativeId: action.designatedTargetOperativeId }
-        : {}),
-      ...(action.chosenOptionId !== undefined ? { chosenOptionId: action.chosenOptionId } : {}),
-      ...(action.chosenOptionIds !== undefined
-        ? { chosenOptionIds: action.chosenOptionIds }
-        : {}),
-      ...(action.chosenUnitIds !== undefined ? { chosenUnitIds: action.chosenUnitIds } : {}),
-      ...(action.chosenUnitIdGroups !== undefined
-        ? { chosenUnitIdGroups: action.chosenUnitIdGroups }
-        : {}),
-      ...(action.chosenOperativeIds !== undefined
-        ? { chosenOperativeIds: action.chosenOperativeIds }
-        : {}),
-      ...(action.chosenOperativeIdGroups !== undefined
-        ? { chosenOperativeIdGroups: action.chosenOperativeIdGroups }
-        : {}),
-      ...(action.chosenPossessionIds !== undefined
-        ? { chosenPossessionIds: action.chosenPossessionIds }
-        : {}),
-      ...(action.chosenStat !== undefined ? { chosenStat: action.chosenStat } : {}),
-    });
-    if (!preflight.ok) {
-      return {
-        valid: false,
-        reason: `Planetary Secret "${placed.secretId}": ${preflight.reason}`,
+        reason: "An orbital-intelligence reveal is remote and cannot name a discoverer or environ.",
       };
     }
   }
+  if (resolveSecretDiscoveryContext(state, action) === null) {
+    return {
+      valid: false,
+      reason: `Revealing a Planetary Secret requires an active Insurgent discoverer on planet "${action.planetId}" (set environId or discovererOperativeId when more than one is present) or authorized orbital intelligence.`,
+    };
+  }
+  const secretDef = getSecretDef(state, placed);
+  if (secretDef !== undefined && !isPlanetarySecretExecutable(state, secretDef)) {
+    // A campaign configuration fault, not a player error: name neither the secret nor the effect.
+    return { valid: false, reason: "This campaign's rules cannot resolve that Planetary Secret." };
+  }
   return { valid: true };
+}
+
+function markSecretRevealed(
+  placed: PlacedPlanetarySecretState,
+  consumed: boolean,
+): PlacedPlanetarySecretState {
+  return Object.freeze({
+    ...placed,
+    revealed: true,
+    inspectedByRoles: Array.from(
+      new Set<Role>([...placed.inspectedByRoles, "insurgent", "hegemony"]),
+    ),
+    consumed,
+  });
+}
+
+function applyPendingSecretSelection(
+  state: GalacticState,
+  pending: PendingSecretResolutionState,
+  action: RevealSecretAction,
+): GalacticStepResult {
+  const placed = state.planetarySecrets[pending.planetId]!;
+  const advance = advanceSecretResolution(
+    state,
+    getSecretDef(state, placed)!,
+    pending,
+    pending.selections,
+    pending.choice.chooserRole,
+    action,
+  );
+  if (!advance.done) {
+    // Another decision is still open. Emit nothing: a beat would tell the other seat about it.
+    return {
+      state: {
+        ...state,
+        pendingSecretResolution: Object.freeze({
+          ...pending,
+          selections: advance.selections,
+          choice: advance.choice,
+        }),
+      },
+      beats: [],
+    };
+  }
+  const nextState: GalacticState = {
+    ...advance.exec.state,
+    planetarySecrets: {
+      ...advance.exec.state.planetarySecrets,
+      [pending.planetId]: markSecretRevealed(placed, placed.oneShot),
+    },
+    pendingSecretResolution: null,
+  };
+  const { state: withBeat, beat } = appendPresentationBeat(nextState, {
+    kind: "galactic.secret_effects_resolved",
+    actorRole: "insurgent",
+    procedureRoot: "galactic.opposing_search_start",
+    summary: `Planetary Secret "${placed.secretId}" on planet "${pending.planetId}" took effect.`,
+    detail: {
+      planetId: pending.planetId,
+      secretId: placed.secretId,
+      appliedEffectKinds: advance.exec.appliedEffectKinds,
+      eliminatedUnits: advance.exec.eliminatedUnits ?? [],
+    },
+  });
+  return { state: withBeat, beats: [beat] };
 }
 
 export function applyRevealSecret(
@@ -601,6 +724,10 @@ export function applyRevealSecret(
   const validation = validateRevealSecret(state, action);
   if (!validation.valid) {
     throw new Error(validation.reason);
+  }
+  const alreadyPending = state.pendingSecretResolution ?? null;
+  if (alreadyPending !== null) {
+    return applyPendingSecretSelection(state, alreadyPending, action);
   }
 
   const placed = state.planetarySecrets[action.planetId]!;
@@ -614,50 +741,35 @@ export function applyRevealSecret(
   let workingState = state;
   let appliedEffectKinds: readonly string[] = [];
   let eliminatedUnitDisclosures: readonly EliminatedUnitDisclosure[] = [];
-  const secretDef = state.planetarySecretCatalog[placed.secretId];
+  let pendingSecretResolution: PendingSecretResolutionState | null = null;
+  const secretDef = getSecretDef(state, placed);
   if (secretDef !== undefined && secretDef.effects.length > 0 && !isArchiveTrapDiscovery) {
-    const ctx = resolveSecretDiscoveryContext(workingState, action);
-    const exec = executePlanetarySecretEffects(workingState, secretDef, {
-      planetId: action.planetId,
-      actorRole: "insurgent",
-      ...(ctx.environId !== undefined ? { environId: ctx.environId } : {}),
-      ...(ctx.actorOperativeId !== undefined ? { actorOperativeId: ctx.actorOperativeId } : {}),
-      ...(ctx.missionGroupOperativeIds !== undefined
-        ? { missionGroupOperativeIds: ctx.missionGroupOperativeIds }
-        : {}),
-      ...(action.designatedTargetOperativeId !== undefined
-        ? { designatedTargetOperativeId: action.designatedTargetOperativeId }
-        : {}),
-      ...(action.chosenOptionId !== undefined ? { chosenOptionId: action.chosenOptionId } : {}),
-      ...(action.chosenOptionIds !== undefined
-        ? { chosenOptionIds: action.chosenOptionIds }
-        : {}),
-      ...(action.chosenUnitIds !== undefined ? { chosenUnitIds: action.chosenUnitIds } : {}),
-      ...(action.chosenUnitIdGroups !== undefined
-        ? { chosenUnitIdGroups: action.chosenUnitIdGroups }
-        : {}),
-      ...(action.chosenOperativeIds !== undefined
-        ? { chosenOperativeIds: action.chosenOperativeIds }
-        : {}),
-      ...(action.chosenOperativeIdGroups !== undefined
-        ? { chosenOperativeIdGroups: action.chosenOperativeIdGroups }
-        : {}),
-      ...(action.chosenPossessionIds !== undefined
-        ? { chosenPossessionIds: action.chosenPossessionIds }
-        : {}),
-      ...(action.chosenStat !== undefined ? { chosenStat: action.chosenStat } : {}),
-    });
-    workingState = exec.state;
-    appliedEffectKinds = exec.appliedEffectKinds;
-    eliminatedUnitDisclosures = exec.eliminatedUnits ?? [];
+    const context = resolveSecretDiscoveryContext(state, action)!;
+    const advance = advanceSecretResolution(
+      state,
+      secretDef,
+      context,
+      EMPTY_SECRET_SELECTIONS,
+      "insurgent",
+      action,
+    );
+    if (advance.done) {
+      workingState = advance.exec.state;
+      appliedEffectKinds = advance.exec.appliedEffectKinds;
+      eliminatedUnitDisclosures = advance.exec.eliminatedUnits ?? [];
+    } else {
+      pendingSecretResolution = Object.freeze({
+        ...context,
+        selections: advance.selections,
+        choice: advance.choice,
+      });
+    }
   }
 
-  const updatedSecret: PlacedPlanetarySecretState = Object.freeze({
-    ...placed,
-    revealed: true,
-    inspectedByRoles: Array.from(new Set<Role>([...placed.inspectedByRoles, "insurgent", "hegemony"])),
-    consumed: placed.oneShot,
-  });
+  const updatedSecret = markSecretRevealed(
+    placed,
+    placed.oneShot && pendingSecretResolution === null,
+  );
 
   const archiveTrapTarget = isArchiveTrapDiscovery
     ? action.planetId
@@ -679,6 +791,14 @@ export function applyRevealSecret(
     ...(remainingAuthorizedPlanets !== undefined
       ? { authorizedArchiveDiscoveryPlanetIds: remainingAuthorizedPlanets }
       : {}),
+    ...(action.viaOrbitalIntel === true
+      ? {
+          authorizedOrbitalIntelPlanetIds: (
+            workingState.authorizedOrbitalIntelPlanetIds ?? []
+          ).filter((pid) => pid !== action.planetId),
+        }
+      : {}),
+    ...(pendingSecretResolution !== null ? { pendingSecretResolution } : {}),
   };
 
   const { state: withBeat, beat } = appendPresentationBeat(nextState, {
@@ -692,6 +812,7 @@ export function applyRevealSecret(
       secretType: placed.secretType,
       viaOrbitalIntel: Boolean(action.viaOrbitalIntel),
       discoverySource,
+      effectsPending: pendingSecretResolution !== null,
       appliedEffectKinds,
       eliminatedUnits: eliminatedUnitDisclosures,
     },
@@ -878,41 +999,26 @@ export function areStrategicAssignmentRestrictionsActive(state: GalacticState): 
   return true;
 }
 
-function extractEventSelectionMaps(
-  action: RevealAssignmentAction,
-): GalacticEventSelectionMaps | undefined {
-  if (
-    action.chosenOptionIdByEventId === undefined &&
-    action.chosenUnitIdsByEventId === undefined &&
-    action.chosenOperativeIdsByEventId === undefined &&
-    action.chosenPossessionIdsByEventId === undefined &&
-    action.chosenStatByEventId === undefined
-  ) {
-    return undefined;
-  }
-  return {
-    ...(action.chosenOptionIdByEventId !== undefined
-      ? { chosenOptionIdByEventId: action.chosenOptionIdByEventId }
-      : {}),
-    ...(action.chosenUnitIdsByEventId !== undefined
-      ? { chosenUnitIdsByEventId: action.chosenUnitIdsByEventId }
-      : {}),
-    ...(action.chosenOperativeIdsByEventId !== undefined
-      ? { chosenOperativeIdsByEventId: action.chosenOperativeIdsByEventId }
-      : {}),
-    ...(action.chosenPossessionIdsByEventId !== undefined
-      ? { chosenPossessionIdsByEventId: action.chosenPossessionIdsByEventId }
-      : {}),
-    ...(action.chosenStatByEventId !== undefined
-      ? { chosenStatByEventId: action.chosenStatByEventId }
-      : {}),
-  };
-}
+/** Host-only transcript. Each role comes from that answer's authenticated seat. */
+export type AssignmentEventAnswer = GalacticEventChoiceSubmission & { readonly eventId: string };
 
 export function validateRevealAssignment(
   state: GalacticState,
   action: RevealAssignmentAction,
 ): GalacticValidationResult {
+  const result = prepareRevealAssignment(state, action);
+  return result.valid ? { valid: true } : result;
+}
+
+export function prepareRevealAssignment(
+  state: GalacticState,
+  action: RevealAssignmentAction,
+  answers?: readonly AssignmentEventAnswer[],
+): { readonly valid: true; readonly action: RevealAssignmentAction } |
+   { readonly valid: false; readonly reason: string } {
+  if (answers !== undefined && Object.keys(action).some((key) => key !== "kind")) {
+    return { valid: false, reason: "Assignment event selections must come from the host." };
+  }
   if (state.stage !== "strategic_assignment") {
     return {
       valid: false,
@@ -967,7 +1073,8 @@ export function validateRevealAssignment(
     clearPhaseDisabledOperatives(workingBase),
     "insurgent",
   ).state;
-  const selectionMaps = extractEventSelectionMaps(action);
+  let answerIndex = 0;
+  let collected: GalacticEventSelectionMaps = {};
   const pt1Phases = ["pt1_insurgent", "player_turn", "movement"];
   const firedKeys = new Set(workingState.galacticEvents.firedEventKeysThisStage ?? []);
   for (const active of workingState.galacticEvents.activeEvents) {
@@ -980,10 +1087,28 @@ export function validateRevealAssignment(
     ) {
       continue;
     }
-    if (firedKeys.has(makeGalacticStageEventKey(workingState, def.id))) {
+    const key = makeGalacticStageEventKey(workingState, def.id);
+    if (firedKeys.has(key)) {
       continue;
     }
-    const baseScope = buildEventChoiceScope(def.id, selectionMaps);
+    firedKeys.add(key);
+    if (answers !== undefined) {
+      let session = beginGalacticEventChoiceSession(workingState, def);
+      while (session.pendingChoice !== null) {
+        const answer = answers[answerIndex++];
+        if (answer?.eventId !== def.id) {
+          return { valid: false, reason: "Missing authenticated assignment event answer." };
+        }
+        const step = submitGalacticEventSeatChoice(workingState, def, session, answer);
+        if (!step.ok) return { valid: false, reason: step.reason };
+        session = step.session;
+      }
+      const maps = extractGalacticEventSelectionMaps(session);
+      for (const field of Object.keys(maps) as (keyof GalacticEventSelectionMaps)[]) {
+        collected = { ...collected, [field]: { ...collected[field], ...maps[field] } };
+      }
+    }
+    const baseScope = buildEventChoiceScope(def.id, answers === undefined ? action : collected);
     const res = executeGalacticEventEffects(workingState, def, {
       ...baseScope,
       deferPlayerChoices: true,
@@ -1002,7 +1127,10 @@ export function validateRevealAssignment(
     }
     workingState = res.state;
   }
-  return { valid: true };
+  if (answers !== undefined && answerIndex !== answers.length) {
+    return { valid: false, reason: "Unexpected assignment event answer." };
+  }
+  return { valid: true, action: answers === undefined ? action : { kind: action.kind, ...collected } };
 }
 
 export function applyRevealAssignment(
@@ -1019,7 +1147,7 @@ export function applyRevealAssignment(
   const shouldLiftNow =
     noCardsInCatalog ||
     (state.hq.disclosedOnTurn !== null && state.turn > state.hq.disclosedOnTurn);
-  const selectionMaps = extractEventSelectionMaps(action);
+  const selectionMaps = action;
 
   if (shouldLiftNow) {
     const nextState: GalacticState = {
@@ -1388,15 +1516,9 @@ export function applyEmergencyMove(
 
 export function validateDeclareAtrocity(
   state: GalacticState,
-  action: DeclareAtrocityAction,
+  action: DeclareAtrocityAction | DeclineAtrocityAction,
 ): GalacticValidationResult {
-  const isPlayerTurn =
-    state.stage === "pt1_insurgent" ||
-    state.stage === "pt2_hegemony" ||
-    state.stage === "pt3_insurgent" ||
-    state.stage === "pt4_hegemony";
-  const isMissionWindow = state.subPhase === "missions" || state.subPhase === "mission";
-  if (!isPlayerTurn || !isMissionWindow) {
+  if (!isAtrocityWindow(state)) {
     return {
       valid: false,
       reason: "Atrocities may only be declared during an active Player Turn mission phase.",
@@ -1410,6 +1532,18 @@ export function validateDeclareAtrocity(
       valid: false,
       reason: "At most 1 atrocity may be declared per event-triggered opportunity.",
     };
+  }
+  const { deciderRole } = state.atrocityOpportunity;
+  if (deciderRole !== undefined && deciderRole !== action.actorRole) {
+    return {
+      valid: false,
+      reason: `Only ${deciderRole} may declare or decline this Atrocity opportunity.`,
+    };
+  }
+  if ("decline" in action) {
+    return action.decline === true
+      ? { valid: true }
+      : { valid: false, reason: "An Atrocity must be either declared or declined." };
   }
 
   const planet = Object.hasOwn(state.planets, action.planetId)
@@ -1479,11 +1613,27 @@ export function validateDeclareAtrocity(
 
 export function applyDeclareAtrocity(
   state: GalacticState,
-  action: DeclareAtrocityAction,
+  action: DeclareAtrocityAction | DeclineAtrocityAction,
 ): GalacticStepResult {
   const validation = validateDeclareAtrocity(state, action);
   if (!validation.valid) {
     throw new Error(validation.reason);
+  }
+  if ("decline" in action) {
+    const { state: withBeat, beat } = appendPresentationBeat(
+      {
+        ...state,
+        atrocityOpportunity: { ...state.atrocityOpportunity, usedThisOpportunity: true },
+      },
+      {
+        kind: "galactic.atrocity_declined",
+        actorRole: action.actorRole,
+        procedureRoot: "galactic.atrocities",
+        summary: `${action.actorRole} declined the Atrocity opportunity.`,
+        detail: { planetId: state.atrocityOpportunity.planetId },
+      },
+    );
+    return { state: withBeat, beats: [beat] };
   }
 
   const targetPlanet = state.planets[action.planetId]!;

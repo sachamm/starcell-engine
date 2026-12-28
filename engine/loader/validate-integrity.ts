@@ -139,6 +139,7 @@ function walkEffects(
         break;
       }
       case "summon_sovereign":
+      case "open_atrocity_opportunity":
         break;
       default:
         break;

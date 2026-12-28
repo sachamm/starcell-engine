@@ -898,3 +898,41 @@ test("loadCampaignPackFromDir validates optional on-disk assets/ui/theme-tokens.
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Schema 0.2.0 validates declarative open_atrocity_opportunity effect and rejects invalid shapes", () => {
+  const makeV020 = (): RawCampaignPackInput => {
+    const raw = loadMinimalSandboxRaw();
+    const manifest = raw.manifest as Record<string, unknown>;
+    manifest["schemaVersion"] = "0.2.0";
+    (manifest["paths"] as Record<string, unknown>)["possessions"] = "data/possessions";
+    return raw;
+  };
+
+  const validRaw = makeV020();
+  (validRaw.events as Record<string, unknown>)["galacticEvents"] = [
+    {
+      id: "ge_atrocity_valid",
+      name: "Escalation",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "missions",
+      effects: [{ kind: "open_atrocity_opportunity", decider: "hegemony", scope: "environ" }],
+    },
+  ];
+  const validRes = validateCampaignPack(validRaw);
+  assert.equal(validRes.ok, true, validRes.ok ? "" : validRes.errors.join("; "));
+
+  const badDeciderRaw = makeV020();
+  (badDeciderRaw.events as Record<string, unknown>)["galacticEvents"] = [
+    {
+      id: "ge_atrocity_bad",
+      name: "Escalation",
+      duration: "immediate",
+      visibility: "public",
+      targetPhase: "missions",
+      effects: [{ kind: "open_atrocity_opportunity", decider: "nobody" }],
+    },
+  ];
+  const badRes = validateCampaignPack(badDeciderRaw);
+  assert.equal(badRes.ok, false);
+});
