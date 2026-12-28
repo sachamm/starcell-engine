@@ -13,7 +13,7 @@ import { CAMP_ALLOWED_MISSIONS } from "../missions/camp-sweep.js";
 import type { ActionPayload, GameAction } from "../../core/actions.js";
 import { canonicalStringify, compareOrdinal, deepCloneJson } from "../../core/canonical.js";
 import type { WireDecisionRequest } from "../../core/session.js";
-import { buildItemResponseOptions, buildReactionOptions } from "../legal/index.js";
+import { buildItemResponseOptions, buildReactionOptions, buildRebellionPurchaseOptions } from "../legal/index.js";
 import type { ActionBuilder, LegalActionSet } from "../legal/types.js";
 import type {
   ActionCategorySummary,
@@ -1046,11 +1046,19 @@ export function buildLegalActionSpace(
       }
 
       case "rebellion.purchase": {
-        const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : undefined;
-        actions.push({
-          type: "rebellion.purchase",
-          data: { ...(envId !== undefined ? { environId: envId } : {}), unitTemplateIds: [] },
-        });
+        const { envId, legalTpls, options } = buildRebellionPurchaseOptions(rules.catalog, ctx);
+        for (const option of options) {
+          if (option.enabled && option.data) actions.push({ type: "rebellion.purchase", data: option.data });
+        }
+        // Include partial purchases alongside the live builder's full-budget suggestions.
+        if (envId !== null) {
+          for (const tpl of legalTpls) {
+            actions.push({
+              type: "rebellion.purchase",
+              data: { environId: envId, unitTemplateIds: [tpl.id] },
+            });
+          }
+        }
         return createLegalActionSpace(actions);
       }
 

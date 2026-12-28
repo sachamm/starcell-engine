@@ -119,6 +119,67 @@ function getEnvironDef(catalog: PublicCatalog, environId: string) {
   return undefined;
 }
 
+export function buildRebellionPurchaseOptions(
+  catalog: PublicCatalog,
+  ctx: Readonly<Record<string, unknown>>,
+) {
+  const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+  const availableFp = typeof ctx["availableFp"] === "number" && Number.isSafeInteger(ctx["availableFp"])
+    ? ctx["availableFp"] : 0;
+  const envDef = envId !== null ? getEnvironDef(catalog, envId) : undefined;
+  const envType = envDef?.environType ?? null;
+
+  const legalTpls = catalog.units
+    .filter(
+      (u) =>
+        u.role === "insurgent" &&
+        u.availableTiers.includes(catalog.ruleset.tier) &&
+        (u.environAffinity === undefined || envType === null || u.environAffinity === envType) &&
+        u.forcePointCost > 0 &&
+        u.forcePointCost <= availableFp,
+    )
+    .sort((a, b) => b.environCombat - a.environCombat || a.forcePointCost - b.forcePointCost);
+
+  const options: DecisionOptionEntry[] = [];
+  if (envId !== null && availableFp > 0 && legalTpls.length > 0) {
+    let rem = availableFp;
+    const strongIds: string[] = [];
+    for (const tpl of legalTpls) {
+      while (rem >= tpl.forcePointCost) {
+        strongIds.push(tpl.id);
+        rem -= tpl.forcePointCost;
+      }
+    }
+    if (strongIds.length > 0) {
+      options.push({
+        id: "max_strength",
+        label: `Spawn ${strongIds.length} unit(s)`,
+        enabled: true,
+        data: { environId: envId, unitTemplateIds: strongIds },
+      });
+    }
+    const cheapest = [...legalTpls].sort((a, b) => a.forcePointCost - b.forcePointCost)[0]!;
+    const cheapCount = Math.floor(availableFp / cheapest.forcePointCost);
+    const cheapIds = Array.from({ length: cheapCount }, () => cheapest.id);
+    if (cheapIds.length > 0 && cheapIds.join(",") !== strongIds.join(",")) {
+      options.push({
+        id: "max_count",
+        label: `Spawn ${cheapIds.length} garrison(s)`,
+        enabled: true,
+        data: { environId: envId, unitTemplateIds: cheapIds },
+      });
+    }
+  }
+  options.push({
+    id: "skip_purchase",
+    label: "Spawn 0 units",
+    enabled: true,
+    data: { ...(envId !== null ? { environId: envId } : {}), unitTemplateIds: [] },
+  });
+
+  return { envId, envType, availableFp, legalTpls, options };
+}
+
 export function buildReactionOptions(
   view: Pick<ObservedState, "viewerRole"> & { readonly planets?: readonly Pick<ObservedPlanet, "environs">[] },
   catalog: PublicCatalog,
@@ -2207,59 +2268,7 @@ export function createIntentKernel(): IntentKernel {
 
         // R2-P1-2: Composed builder for rebellion.purchase that strictly validates unitTemplateIds & rejects inflated availableFp!
         case "rebellion.purchase": {
-          const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
-          const availableFp = typeof ctx["availableFp"] === "number" ? ctx["availableFp"] : 0;
-          const envDef = envId !== null ? getEnvironDef(catalog, envId) : undefined;
-          const envType = envDef?.environType ?? null;
-
-          const legalTpls = catalog.units
-            .filter(
-              (u) =>
-                u.role === "insurgent" &&
-                u.availableTiers.includes(catalog.ruleset.tier) &&
-                (u.environAffinity === undefined || envType === null || u.environAffinity === envType) &&
-                u.forcePointCost > 0 &&
-                u.forcePointCost <= availableFp,
-            )
-            .sort((a, b) => b.environCombat - a.environCombat || a.forcePointCost - b.forcePointCost);
-
-          const options: DecisionOptionEntry[] = [];
-          if (envId !== null && availableFp > 0 && legalTpls.length > 0) {
-            let rem = availableFp;
-            const strongIds: string[] = [];
-            for (const tpl of legalTpls) {
-              while (rem >= tpl.forcePointCost) {
-                strongIds.push(tpl.id);
-                rem -= tpl.forcePointCost;
-              }
-            }
-            if (strongIds.length > 0) {
-              options.push({
-                id: "max_strength",
-                label: `Spawn ${strongIds.length} unit(s)`,
-                enabled: true,
-                data: { environId: envId, unitTemplateIds: strongIds },
-              });
-            }
-            const cheapest = [...legalTpls].sort((a, b) => a.forcePointCost - b.forcePointCost)[0]!;
-            const cheapCount = Math.floor(availableFp / cheapest.forcePointCost);
-            const cheapIds = Array.from({ length: cheapCount }, () => cheapest.id);
-            if (cheapIds.length > 0 && cheapIds.join(",") !== strongIds.join(",")) {
-              options.push({
-                id: "max_count",
-                label: `Spawn ${cheapIds.length} garrison(s)`,
-                enabled: true,
-                data: { environId: envId, unitTemplateIds: cheapIds },
-              });
-            }
-          }
-          options.push({
-            id: "skip_purchase",
-            label: "Spawn 0 units",
-            enabled: true,
-            data: { ...(envId !== null ? { environId: envId } : {}), unitTemplateIds: [] },
-          });
-
+          const { envId, envType, availableFp, options } = buildRebellionPurchaseOptions(catalog, ctx);
           return makeSimpleBuilder("rebellion.purchase", "purchase_rebellion_units", options, (draft) => {
             if (typeof draft["availableFp"] === "number" && draft["availableFp"] > availableFp) {
               return `Supplied availableFp (${draft["availableFp"]}) exceeds authorized ${availableFp}.`;

@@ -1505,8 +1505,9 @@ export function step<S extends RulesState>(
                   shipDamaged = true;
                   detectedOnArrival = true;
                 }
-              } else if (detRes.outcome === "D") {
-                detectedOnArrival = true;
+              } else {
+                // U clears detection from the previous leg, but never repairs the ship.
+                detectedOnArrival = detRes.outcome === "D";
               }
             } else if (leg === "departure") {
               // ERR-01: ineligible departure clears detected before arrival check

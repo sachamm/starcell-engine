@@ -4151,6 +4151,32 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(passRes.state.environs[envId]!.operatives.find((o) => o.id === "op_wounded")!.wounds, 2);
   });
 
+  it("offers affordable rebellion purchases and skip under the projected FP budget", () => {
+    const loaded = loadCampaignPackFromDir(path.resolve(process.cwd(), "examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "rebellion-budget");
+    const { catalog, observed } = host.getRoleView("insurgent");
+    const obs = host.getObservedStateV2("insurgent");
+    const env = catalog.systems.flatMap(s => s.planets).flatMap(p => p.environs)
+      .find(e => e.environType === "urban")!;
+    const rules = { rulesHash: "purchase", ruleset: catalog.ruleset, catalog };
+    const kernel = createIntentKernel();
+    for (const availableFp of [0, 1, 2]) {
+      const context = projectPromptContext("rebellion.purchase", { environId: env.id, availableFp });
+      const prompt = { kind: "rebellion.purchase", promptId: "purchase", role: "insurgent", context } as const;
+      const actions = buildLegalActionSpace(obs, rules, prompt).enumerate();
+      const purchases = actions.map(a => a.data!["unitTemplateIds"] as string[]);
+      assert.ok(purchases.some(ids => ids.length === 0));
+      assert.equal(purchases.some(ids => ids.length === 1), availableFp > 0);
+      assert.equal(purchases.some(ids => ids.length === 2), availableFp === 2);
+      for (const action of actions) {
+        assert.equal(action.data!["environId"], env.id);
+        assert.ok(!("availableFp" in action.data!));
+        assert.ok(kernel.validateIntent(observed, prompt, { kind: prompt.kind, payload: action.data! }, catalog).valid);
+      }
+    }
+  });
+
   it("5069214187: resolves departure detection for interplanetary transports departing an enemy up Level 2 PDB", () => {
     const rules = makeRules("star_system", "disabled");
     const obs: ObservedStateV2 = {
@@ -4218,6 +4244,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         },
       ],
     };
+
+    const opposed = { ...obs, planets: obs.planets.map(p => ({
+      ...p, actualController: "hegemony", pdbLevel: 1,
+    })) };
+    const flight = buildLegalActionSpace(opposed, rules, { kind: "ops.move", context: {} })
+      .enumerate().find(a => a.data?.["mode"] === "transport");
+    assert.ok(flight);
+    const bothLegs = determinize(opposed, rules, {}, deriveDecisionRng("two-legs", 1, 1));
+    for (const [departure, outcome, ship] of [[2, "D", "tr_1"], [5, "Dd", null]] as const) {
+      const result: ReturnType<typeof step<SimState>> = step(bothLegs, flight, EnumeratingChanceSource.withFixedChoices([departure - 1, 0]));
+      assert.deepEqual(result.events.filter(e => e.kind === "detection.resolved").map(e => e.data["outcome"]),
+        [outcome, "U"]);
+      const pilot = result.state.environs["env_2_a"]!.operatives[0]!;
+      assert.equal(pilot.detected, false);
+      assert.equal(pilot.transportId, ship);
+    }
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("dep-transport-det-seed", 1, 1));
     // Evasion 3 on Level 2 PDB -> shifted col 2 ("2"); die 6 (index 5) => "E*" (eliminated on departure!)
