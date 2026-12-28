@@ -4040,4 +4040,210 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(passRes.state.environs[envId]!.operatives.find((o) => o.id === "op_medic")!.wounds, 1);
     assert.equal(passRes.state.environs[envId]!.operatives.find((o) => o.id === "op_wounded")!.wounds, 2);
   });
+
+  it("5069214187: resolves departure detection for interplanetary transports departing an enemy up Level 2 PDB", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 2),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      eliminatedOperativesByRole: { insurgent: 0, hegemony: 0 },
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 2,
+          coupMarker: false,
+          pdbLevel: 2,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_pilot",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: "tr_1",
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+        {
+          id: "planet_2",
+          controlState: "insurgent_controlled",
+          actualController: "insurgent",
+          loyalty: -2,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_2_a",
+              planetId: "planet_2",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("dep-transport-det-seed", 1, 1));
+    // Evasion 3 on Level 2 PDB -> shifted col 2 ("2"); die 6 (index 5) => "E*" (eliminated on departure!)
+    let chanceCalls = 0;
+    const elimChance = {
+      resolve<T>(node: import("../../engine/rules/forward-model/types.js").ChanceNode<T>): T {
+        chanceCalls += 1;
+        return node.outcomes[5]!.value;
+      },
+    };
+    const res = step(
+      sim,
+      {
+        type: "ops.move",
+        data: {
+          mode: "transport",
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_2_a",
+          pilotId: "op_pilot",
+          passengerIds: ["op_pilot"],
+          transportId: "tr_1",
+          evasion: 3,
+        },
+      },
+      elimChance,
+    );
+    assert.equal(chanceCalls, 1, "Departing enemy up Level 2 PDB must consult ChanceSource");
+    assert.equal(res.events.some((e) => e.kind === "detection.resolved" && e.data["leg"] === "departure"), true);
+    assert.equal(res.state.environs["env_2_a"]!.operatives.length, 0, "Destroyed transport must not land at dstEnv");
+    assert.equal(res.state.eliminatedOperativesByRole?.insurgent, 1);
+  });
+
+  it("5069214193: applies mission-stack detection contagion when a foot-moving operative joins a detected mission stack", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_mover",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+            {
+              id: "env_1_b",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_detected_ally",
+                  role: "insurgent",
+                  environId: "env_1_b",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: true,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_mil_stack_ally",
+                  role: "insurgent",
+                  environId: "env_1_b",
+                  lane: "military_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("contagion-seed", 1, 1));
+    const res = step(
+      sim,
+      {
+        type: "ops.move",
+        data: {
+          mode: "foot",
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_1_b",
+          passengerIds: ["op_mover"],
+        },
+      },
+      new RngChanceSource(deriveDecisionRng("contagion-seed", 2, 1)),
+    );
+
+    const arrived = res.state.environs["env_1_b"]!.operatives.find((o) => o.id === "op_mover");
+    assert.ok(arrived !== undefined);
+    assert.equal(arrived.detected, true, "Arriving mission_stack operative must inherit detected via contagion");
+    const milAlly = res.state.environs["env_1_b"]!.operatives.find((o) => o.id === "op_mil_stack_ally");
+    assert.ok(milAlly !== undefined);
+    assert.equal(milAlly.detected, false, "military_stack operatives must not be affected by mission-stack contagion");
+  });
 });

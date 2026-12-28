@@ -986,6 +986,32 @@ function clearOperativesDisabledThisPhase(
   return nextEnvirons ?? environs;
 }
 
+/**
+ * Applies mission-stack detection contagion after landing in `dstEnv` (5069214193):
+ * if any friendly `mission_stack` operative in the environ is detected, propagate `detected = true`
+ * to all friendly `mission_stack` operatives in that environ (leaving `military_stack` untouched).
+ */
+function applyMissionStackContagion(
+  operatives: RulesEnvironState["operatives"],
+  role: Role,
+): RulesEnvironState["operatives"] {
+  const anyDetected = operatives.some(
+    (op) => op.role === role && op.lane === "mission_stack" && op.detected,
+  );
+  if (!anyDetected) {
+    return operatives;
+  }
+  let changed = false;
+  const next = operatives.map((op) => {
+    if (op.role === role && op.lane === "mission_stack" && !op.detected) {
+      changed = true;
+      return { ...op, detected: true };
+    }
+    return op;
+  });
+  return changed ? next : operatives;
+}
+
 function clearDecisionMetadata(state: RulesState): Partial<RulesState> {
   if (state.activeDecisionOwnerRole === undefined) {
     return { hasActiveDecision: false };
@@ -1366,37 +1392,61 @@ export function step<S extends RulesState>(
 
         let detectedOnArrival = false;
         let eliminatedInTransit = false;
-        // Resolve transport detection for BOTH interplanetary AND same-planet transport movement
-        // against an opposing planet with an `up` PDB (5068903242); `mode: "foot"` skips detection.
+        let shipDamaged = false;
+        // Resolve transport detection for BOTH interplanetary (departure then arrival, 5069214187)
+        // AND same-planet transport movement (5068903242); `mode: "foot"` skips detection.
         if (mode === "transport") {
-          const dstPlanet = state.planets[dstEnv.planetId];
-          if (
-            dstPlanet !== undefined &&
-            dstPlanet.actualController !== moverRole &&
-            dstPlanet.actualController !== "neither" &&
-            dstPlanet.pdbStatus === "up"
-          ) {
-            const leg = opSrcEnv.planetId === dstEnv.planetId ? "intra_planet" : "arrival";
-            const evasion = typeof data["evasion"] === "number" ? data["evasion"] : 3;
-            const detDie = chance.resolve(makeDieRollNode(`detect_${leg}_${dstEnv.planetId}`, 6));
-            const detCell = lookupDetectionCell(
-              evasionToColumnIndex(evasion),
-              detDie,
-              state.tableOverrides,
-            );
-            events.push({
-              kind: "detection.resolved",
-              data: {
-                leg,
-                planetId: dstEnv.planetId,
-                die: detDie,
-                outcome: detCell.outcome,
-              },
-            });
-            if (detCell.outcome === "E") {
-              eliminatedInTransit = true;
-            } else if (detCell.outcome === "D" || detCell.outcome === "Dd") {
-              detectedOnArrival = true;
+          const legs: readonly {
+            readonly leg: "departure" | "arrival" | "intra_planet";
+            readonly planetId: PlanetId;
+          }[] =
+            opSrcEnv.planetId !== dstEnv.planetId
+              ? [
+                  { leg: "departure", planetId: opSrcEnv.planetId },
+                  { leg: "arrival", planetId: dstEnv.planetId },
+                ]
+              : [{ leg: "intra_planet", planetId: dstEnv.planetId }];
+
+          const evasion = typeof data["evasion"] === "number" ? data["evasion"] : 3;
+          for (const { leg, planetId } of legs) {
+            if (eliminatedInTransit) break;
+            const planet = state.planets[planetId];
+            if (
+              planet !== undefined &&
+              planet.actualController !== moverRole &&
+              planet.actualController !== "neither" &&
+              planet.pdbStatus === "up"
+            ) {
+              const detDie = chance.resolve(makeDieRollNode(`detect_${leg}_${planetId}`, 6));
+              const colIdx = Math.max(
+                0,
+                evasionToColumnIndex(evasion) - (planet.pdbLevel === 2 ? 1 : 0),
+              );
+              const detCell = lookupDetectionCell(colIdx, detDie, state.tableOverrides);
+              events.push({
+                kind: "detection.resolved",
+                data: {
+                  leg,
+                  planetId,
+                  die: detDie,
+                  outcome: detCell.outcome,
+                },
+              });
+              if (detCell.outcome === "E") {
+                eliminatedInTransit = true;
+              } else if (detCell.outcome === "Dd") {
+                if (shipDamaged) {
+                  eliminatedInTransit = true;
+                } else {
+                  shipDamaged = true;
+                  detectedOnArrival = true;
+                }
+              } else if (detCell.outcome === "D") {
+                detectedOnArrival = true;
+              }
+            } else if (leg === "departure") {
+              // ERR-01: ineligible departure clears detected before arrival check
+              detectedOnArrival = false;
             }
           }
         }
@@ -1421,7 +1471,7 @@ export function step<S extends RulesState>(
             actedThisTurn: true,
             detected: mode === "foot" ? false : detectedOnArrival,
           }));
-          nextDstOps = [...dstEnv.operatives, ...arrivedOps];
+          nextDstOps = applyMissionStackContagion([...dstEnv.operatives, ...arrivedOps], moverRole);
         }
 
         const nextEnvirons: RulesState["environs"] = {
@@ -1589,7 +1639,7 @@ export function step<S extends RulesState>(
               : {}),
           }));
         nextSrcOps = srcEnv.operatives.filter((o) => !movingOpIdSet.has(o.id));
-        nextDstOps = [...dstEnv.operatives, ...movedOps];
+        nextDstOps = applyMissionStackContagion([...dstEnv.operatives, ...movedOps], moverRole);
       }
 
       const nextEnvirons: RulesState["environs"] = {
