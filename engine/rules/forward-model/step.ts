@@ -1027,12 +1027,14 @@ function reconcileCustody<S extends RulesState>(state: S, events: ForwardModelEv
       if (prisoner.lane !== "prisoner") continue;
       const role = prisoner.role === "insurgent" ? "hegemony" : "insurgent";
       const env = state.environs[area.id]!;
+      const guardUnitIds = env.unitIds.filter(id => state.units[id]?.role === role);
       const eligibleGuardIds = [
         ...env.operatives.filter(op => op.role === role &&
           (op.lane === "mission_stack" || op.lane === "military_stack")).map(op => op.id),
-        ...env.unitIds.filter(id => state.units[id]?.role === role),
+        ...guardUnitIds,
       ];
-      if (prisoner.guardedById && eligibleGuardIds.includes(prisoner.guardedById)) continue;
+      // Observations redact a guard that is a concealed unit. It holds the prisoner while any captor unit remains.
+      if (prisoner.guardedById ? eligibleGuardIds.includes(prisoner.guardedById) : guardUnitIds.length > 0) continue;
       const context = { prisonerId: prisoner.id, environId: env.id, eligibleGuardIds };
       if (eligibleGuardIds.length) return { ...state, hasActiveDecision: true,
         activeDecisionOwnerRole: role, activeDecisionKind: "custody.assignGuard",

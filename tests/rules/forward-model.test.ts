@@ -7810,7 +7810,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(reassigned.activeDecisionOwnerRole, "hegemony");
     assert.equal(captive(reassigned).lane, "prisoner");
 
+    // A guard redacted from the observation is a concealed unit that still holds the prisoner.
     const area = sim.environs["env_1_a"]!;
+    const concealed = step<SimState>({ ...sim, environs: { ...sim.environs, env_1_a: { ...area,
+      operatives: area.operatives.filter(op => op.role === "insurgent")
+        .map(op => op.id === "captive" ? { ...op, guardedById: null } : op) } } }, stop, chance).state;
+    assert.notEqual(concealed.phase, "mission");
+    assert.equal(concealed.hasActiveDecision, false);
+    assert.equal(captive(concealed).lane, "prisoner");
+
     const unguarded: SimState = { ...sim, environs: { ...sim.environs, env_1_a: { ...area,
       unitIds: area.unitIds.filter(id => sim.units[id]!.role === "insurgent"),
       operatives: area.operatives.filter(op => op.role === "insurgent") } } };
