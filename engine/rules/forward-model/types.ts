@@ -231,6 +231,8 @@ export interface RulesState {
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly rebellion?: import("../../core/observation.js").RebellionContinuation | null;
   readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
+  readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
+  readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;

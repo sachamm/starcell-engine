@@ -587,6 +587,26 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.deepEqual(folded, insBatch.snapshot);
   });
 
+  it("restores the offered prisoner and bonus groups only for the deciding role", async () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "saved-orders");
+    const { catalog } = host.getRoleView("insurgent");
+    for (const [kind, key, context] of [
+      ["ops.prisoners", "prisonerContext", { prisonerIds: ["p1", "p2"] }],
+      ["missions.bonusOrder", "bonusOrderContext", { environId: "env_01", groupIds: ["d", "c"] }],
+    ] as const) {
+      const restored = new LocalGameHost({
+        ...host.getStateSnapshot(), phase: kind === "ops.prisoners" ? "movement" : "mission",
+        activeDecisionWindow: { mode: "single", prompt: {
+          promptId: "choice", role: "insurgent", kind, context: { ...context, frameId: "internal" },
+        } },
+      }, { catalog });
+      assert.deepEqual((await restored.createPlayerSession("insurgent").getSnapshot())[key], context);
+      assert.equal((await restored.createPlayerSession("hegemony").getSnapshot())[key], null);
+    }
+  });
+
   it("resumes rebellion budgets from the saved placement frame only for the purchaser", async () => {
     const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
     assert.ok(loaded.ok);

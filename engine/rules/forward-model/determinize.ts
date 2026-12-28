@@ -514,6 +514,8 @@ export function determinize(
     ...(obs.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(obs.searchResponseContext) } : {}),
     ...(obs.rebellion !== undefined ? { rebellion: deepCloneJson(obs.rebellion) } : {}),
     ...(obs.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(obs.campSweepContext) } : {}),
+    ...(obs.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(obs.prisonerContext) } : {}),
+    ...(obs.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(obs.bonusOrderContext) } : {}),
     ...(obs.leaderContext !== undefined ? { leaderContext: deepCloneJson(obs.leaderContext) } : {}),
     ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
@@ -885,6 +887,14 @@ export function projectSimStateForSide(
     ...(state.campSweepContext !== undefined ? {
       campSweepContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.campSweepContext ? projectPromptContext(state.activeDecisionKind, state.campSweepContext) : null,
+    } : {}),
+    ...(state.prisonerContext !== undefined ? {
+      prisonerContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.prisonerContext ? projectPromptContext(state.activeDecisionKind, state.prisonerContext) : null,
+    } : {}),
+    ...(state.bonusOrderContext !== undefined ? {
+      bonusOrderContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.bonusOrderContext ? projectPromptContext(state.activeDecisionKind, state.bonusOrderContext) : null,
     } : {}),
     ...(state.leaderContext !== undefined ? {
       leaderContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

@@ -1465,6 +1465,29 @@ export function step<S extends RulesState>(
       const resumed = step(combat.state, { type: "missions.drawOrStop", data: { decision: "resume" } }, chance);
       return { ...resumed, events: [...combat.events, ...resumed.events] };
     }
+    case "ops.prisoners": {
+      const role = state.activeTurnRole;
+      const environs = { ...state.environs };
+      const offered = state.prisonerContext?.["prisonerIds"];
+      const assignments = data["assignments"];
+      for (const entry of Array.isArray(assignments) ? assignments : []) {
+        const prisonerId = entry?.prisonerId;
+        const guardId = entry?.guardId;
+        const env = Object.values(environs).find(e => e.operatives.some(op =>
+          op.id === prisonerId && op.lane === "prisoner" && op.role !== role));
+        if (!env || (Array.isArray(offered) && !offered.includes(prisonerId)) ||
+            !(env.unitIds.some(id => id === guardId && state.units[id]?.role === role) ||
+              env.operatives.some(op => op.id === guardId && op.role === role &&
+                (op.lane === "mission_stack" || op.lane === "military_stack")))) {
+          return { state, events, terminal: false, outcome: null };
+        }
+        environs[env.id] = { ...env, operatives: env.operatives.map(op =>
+          op.id === prisonerId ? { ...op, guardedById: guardId } : op) };
+      }
+      return { state: { ...state, environs, prisonerContext: null, obsSeq: state.obsSeq + 1,
+        hasActiveDecision: true, activeDecisionKind: "ops.move", activeDecisionOwnerRole: role,
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 }, events, terminal: false, outcome: null };
+    }
     case "ops.begin_movement": {
       // 5069363202: Keep movement phase active after ops.begin_movement and transition prompt to ops.move
       const nextState = {
@@ -1611,7 +1634,7 @@ export function step<S extends RulesState>(
           typeof data["transportId"] === "string" ? data["transportId"] : undefined;
         const usedPilotId =
           typeof data["pilotId"] === "string" ? data["pilotId"] : sameRoleOps[0]?.id;
-        let detectedOnArrival = false;
+        let detectedOnArrival = mode === "transport" && sameRoleOps.some(op => op.detected);
         let eliminatedInTransit = false;
         let shipDamaged = false;
         // Resolve transport detection for BOTH interplanetary (departure then arrival, 5069214187)
@@ -3098,7 +3121,9 @@ export function step<S extends RulesState>(
       }
       const pending = banking ? (state.pendingBankGroupIds ?? []).slice(1) : [];
       const decision = bonus ? "bonus" : typeof data["decision"] === "string" ? data["decision"] : "stop";
-      const targetEnvironId = typeof data["environId"] === "string" ? data["environId"] : state.missionDraw?.environId ??
+      const bonusEnv = bonus ? state.bonusOrderContext?.["environId"] : undefined;
+      const targetEnvironId = typeof bonusEnv === "string" ? bonusEnv :
+        typeof data["environId"] === "string" ? data["environId"] : state.missionDraw?.environId ??
         Object.values(state.environs).find(env =>
           env.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted &&
             (groupId === undefined || groupId === g.id)))?.id;
@@ -3210,12 +3235,13 @@ export function step<S extends RulesState>(
         state = { ...state, pendingMissionCard: null, environs: { ...state.environs,
           [current.id]: { ...current, missionGroups: groups } } };
       }
+      let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
       const bonusCount = (group: RulesEnvironState["missionGroups"][number]) => {
         const formula = state.missionDefsByKey?.[group.role + ":" + group.missionCode]?.bonusDrawFormula;
         if (!current || !formula || group.isCamp || state.missionEventHistory?.includes("block_bonus_draws")) return 0;
         return Number(state.missionEventHistory?.includes("grant_extra_bonus_draw") ?? false) + evaluateBonusDrawFormula(formula, {
           role: group.role, isCamp: false, groupSize: group.memberIds.length,
-          loyalty: (state.planets[current.planetId]?.loyalty ?? 0) as LoyaltyLevel,
+          loyalty: ((nextPlanets ?? state.planets)[current.planetId]?.loyalty ?? 0) as LoyaltyLevel,
           coupRating: current.coupRating ?? null,
           maxGroupStat: stat => Math.max(0, ...group.memberIds.map(id => {
             const stats = state.operativeStatsById?.[id];
@@ -3228,25 +3254,11 @@ export function step<S extends RulesState>(
           })),
         });
       };
-      const bonusHits = new Map<string, number>();
-      if (bonus && current) {
-        const ids = Array.isArray(data["groupIds"]) ? data["groupIds"] : [];
-        for (const id of new Set(ids)) {
-          const group = current.missionGroups.find(g => g.id === id && g.role === state.activeTurnRole && !g.aborted);
-          if (!group) continue;
-          const count = bonusCount(group);
-          for (let i = 0; i < count; i++) {
-            const card = takeCard();
-            if (card === undefined) break;
-            if (state.actionCardLettersById?.[card]?.[current.actionSection ?? "urban"]?.includes(group.missionCode)) {
-              bonusHits.set(id, (bonusHits.get(id) ?? 0) + 1);
-            }
-          }
-        }
+      const ordered = new Map<string, number>();
+      if (bonus && Array.isArray(data["groupIds"])) {
+        for (const id of data["groupIds"]) if (typeof id === "string" && !ordered.has(id)) ordered.set(id, ordered.size);
       }
-
       let nextEnvirons: Record<EnvironId, RulesEnvironState> | null = null;
-      let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
       let nextUnits: Record<UnitId, RulesUnitState> | null = null;
       let nextIntelObjective = state.intelObjective;
       let spawn: RulesState["rebellion"] = null;
@@ -3269,7 +3281,10 @@ export function step<S extends RulesState>(
         let envGroupsChanged = false;
         const remainingGroups: RulesEnvironState["missionGroups"][number][] = [];
 
-        for (const grp of env.missionGroups) {
+        // Resolve each bonus batch before computing the next group's profile.
+        const rank = (id: string) => ordered.get(id) ?? ordered.size;
+        const groups = bonus ? [...env.missionGroups].sort((a, b) => rank(a.id) - rank(b.id)) : env.missionGroups;
+        for (const grp of groups) {
           if (grp.role !== state.activeTurnRole || grp.aborted ||
             (banking && (decision !== "bank" || grp.id !== groupId))) {
             remainingGroups.push(grp);
@@ -3284,7 +3299,15 @@ export function step<S extends RulesState>(
           }
 
           envGroupsChanged = true;
-          const hits = bonus ? bonusHits.get(grp.id) ?? 0 : banking ? 0 : 1;
+          let hits = bonus || banking ? 0 : 1;
+          if (bonus && ordered.has(grp.id)) {
+            const count = bonusCount(grp);
+            for (let i = 0; i < count; i++) {
+              const card = takeCard();
+              if (card === undefined) break;
+              if (state.actionCardLettersById?.[card]?.[sectionKey]?.includes(grp.missionCode)) hits++;
+            }
+          }
           const loyalty = (nextPlanets ?? state.planets)[env.planetId]?.loyalty;
           // RUL-13 applies when letters are earned, including reserved bonus draws.
           const ignored = hits > 0 && grp.role === "insurgent" && grp.missionCode === "R" && loyalty !== -2;
@@ -3334,6 +3357,16 @@ export function step<S extends RulesState>(
                 return false;
               });
               if (option) queue.unshift(...option.effects);
+            } else if (effect.kind === "free_prisoners") {
+              const area = (nextEnvirons ?? state.environs)[eid]!;
+              const operativeIds = area.operatives.filter(op => op.role === grp.role && op.lane === "prisoner")
+                .map(op => op.id).sort().slice(0, effect.maxCount);
+              if (!operativeIds.length) continue;
+              const detected = area.operatives.some(op => op.role === grp.role && op.lane === "mission_stack" && op.detected);
+              nextEnvirons ??= { ...state.environs };
+              nextEnvirons[eid] = { ...area, operatives: area.operatives.map(op => operativeIds.includes(op.id)
+                ? { ...op, lane: "mission_stack", guardedById: null, detected } : op) };
+              events.push({ kind: "prisoners.freed", data: { environId: eid, operativeIds } });
             } else if (effect.kind === "recruit_operative") {
               const pool = (reserves ?? []).filter(op => op.role === grp.role);
               for (let i = 0; i < effect.count && pool.length; i++) {
@@ -3464,6 +3497,7 @@ export function step<S extends RulesState>(
         ...(reserves && { reserveOperatives: reserves }),
         ...(eliminated && { eliminatedOperativesByRole: eliminated }),
         missionDraw,
+        ...(bonus && { bonusOrderContext: null }),
         pendingBankGroupIds: pending,
         ...(pending.length ? {
           hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,

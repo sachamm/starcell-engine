@@ -264,6 +264,33 @@ function missionAssignmentSpace(groups: MissionAssignment[][],
   };
 }
 
+/** Rank bonus orders lazily so bounded searches never build the full permutation list. */
+function bonusOrderSpace(ids: readonly string[]): LegalActionSpace {
+  const count = ids.reduce((n, _, i) => n * (i + 1), 1);
+  const payload = (groupIds: readonly string[]): ActionPayload => ({ type: "missions.bonusOrder", data: { groupIds } });
+  const order = (choose: (size: number) => number) => {
+    const remaining = [...ids];
+    return payload(ids.map(() => remaining.splice(choose(remaining.length), 1)[0]!));
+  };
+  return {
+    enumerate(limit = count) {
+      if (!Number.isInteger(limit) || limit < 0) throw new RangeError("limit must be a non-negative integer.");
+      return Array.from({ length: Math.min(limit, count) }, (_, index) => order(size => {
+        const choice = index % size;
+        index = Math.floor(index / size);
+        return choice;
+      }));
+    },
+    contains(action) {
+      const submitted = action.data?.["groupIds"];
+      return Array.isArray(submitted) && submitted.length === ids.length && new Set(submitted).size === ids.length &&
+        submitted.every(id => ids.includes(id)) && canonicalStringify(action) === canonicalStringify(payload(submitted));
+    },
+    sample: rng => order(size => rng.nextInt(size)),
+    categories: () => [{ category: "missions.bonusOrder", count }],
+  };
+}
+
 function enumerateMilitaryMoveActions(
   allEnvirons: readonly ObservedStateV2["planets"][number]["environs"][number][],
   movedSet: ReadonlySet<string>,
@@ -1197,8 +1224,7 @@ export function buildLegalActionSpace(
         const groupIds = Array.isArray(ctx["groupIds"])
           ? (ctx["groupIds"] as readonly string[])
           : [];
-        actions.push({ type: "missions.bonusOrder", data: { groupIds: [...groupIds] } });
-        return createLegalActionSpace(actions);
+        return bonusOrderSpace([...new Set(groupIds)]);
       }
 
       case "missions.chooseTarget": {
@@ -1308,6 +1334,22 @@ export function buildLegalActionSpace(
 
       case "ops.prisoners": {
         actions.push({ type: "ops.prisoners", data: { assignments: [] } });
+        const offered = ctx["prisonerIds"];
+        for (const env of allEnvirons) {
+          const guards = [
+            ...env.operatives.filter(op => op.role === role &&
+              (op.lane === "mission_stack" || op.lane === "military_stack")).map(op => op.id),
+            ...env.military.flatMap(m => m.kind === "revealed_unit" && m.role === role ? [m.unitId] : []),
+          ];
+          for (const prisoner of env.operatives) {
+            if (prisoner.role === role || prisoner.lane !== "prisoner" ||
+                (Array.isArray(offered) && !offered.includes(prisoner.id))) continue;
+            for (const guardId of guards) {
+              if (guardId !== prisoner.guardedById) actions.push({ type: "ops.prisoners",
+                data: { assignments: [{ prisonerId: prisoner.id, guardId }] } });
+            }
+          }
+        }
         return createLegalActionSpace(actions);
       }
 
@@ -1331,6 +1373,12 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
+  if (obs.activeDecisionKind === "ops.prisoners" || obs.activeDecisionKind === "ops.move") {
+    return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.prisonerContext ?? {} });
+  }
+  if (obs.activeDecisionKind === "missions.bonusOrder" && obs.bonusOrderContext) {
+    return buildLegalActionSpace(obs, rules, { kind: "missions.bonusOrder", context: obs.bonusOrderContext });
+  }
   if (obs.activeDecisionKind === "missions.assign" && obs.hasActiveDecision) {
     return buildLegalActionSpace(obs, rules, { kind: "missions.assign", context: {} });
   }

@@ -2698,7 +2698,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       { kind: "missions.rearrange", context: {} },
       { kind: "missions.assign", context: {} },
       { kind: "missions.chooseEnviron", context: { eligibleEnvironIds: [firstEnv.id] } },
-      { kind: "missions.bonusOrder", context: { groupIds: ["grp_1"] } },
+      { kind: "missions.bonusOrder", context: { groupIds: ["grp_1", "grp_2", "grp_3"] } },
       { kind: "missions.chooseTarget", context: { eligibleTargetIds: ["tgt_1"] } },
       { kind: "event.chooseForce", context: {} },
       { kind: "event.chooseOption", context: { options: ["opt_a", "opt_b"] } },
@@ -3947,6 +3947,19 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const landed = res.state.environs["env_1_b"]!.operatives.find((o) => o.id === "op_pilot");
     assert.ok(landed !== undefined);
     assert.equal(landed.detected, true, "Detection hit must mark operative detected on landing");
+    assert.equal(landed.transportId, "tr_1");
+    const origin = sim.environs["env_1_a"]!;
+    const pilot = origin.operatives[0]!;
+    for (const detectedPilot of [true, false]) {
+      const detected = step<SimState>({ ...sim, environs: { ...sim.environs, [origin.id]: { ...origin,
+        operatives: [{ ...pilot, detected: detectedPilot },
+          { ...pilot, id: "passenger", transportId: null, detected: !detectedPilot }],
+      } } }, { type: "ops.move", data: { mode: "transport", originEnvironId: origin.id,
+        destinationEnvironId: "env_1_b", pilotId: pilot.id, passengerIds: ["passenger"],
+        transportId: "tr_1", maneuver: 2, pilotNavigation: 1 } }, detectHitChance);
+      assert.equal(detected.events.find(e => e.kind === "detection.resolved")?.data["outcome"], "Dd");
+      assert.equal(detected.state.environs["env_1_b"]!.operatives.find(o => o.id === pilot.id)!.transportId, null);
+    }
   });
 
   it("5068903246: lands accompanying operatives in mission_stack with detected=true when escort is destroyed by PDB defense fire", () => {
@@ -6157,6 +6170,33 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(drawRes.state.environs[envId]!.missionGroups[0]!.accumulatedLetters, 1);
   });
 
+  it("keeps movement open after confirming or changing a prisoner's guard", () => {
+    const rules = makeRules("star_system", "disabled");
+    const base = makeObservedFixture("star_system", "disabled", "hegemony", 1);
+    const obs: ObservedStateV2 = { ...base, activeTurnRole: "hegemony", phase: "movement",
+      hasActiveDecision: true, activeDecisionKind: "ops.prisoners", prisonerContext: { prisonerIds: ["p"] },
+      planets: base.planets.map(p => ({ ...p, environs: p.environs.map(e => ({ ...e,
+        operatives: e.id === "env_1_a" ? ["p", "guard"].map(id => ({
+          id, role: id === "p" ? "insurgent" : "hegemony", lane: id === "p" ? "prisoner" : "mission_stack",
+          guardedById: id === "p" ? "guard" : null, detected: false, environId: e.id, transportId: null,
+          wounds: 0, actedThisTurn: false, disabledThisPhase: false, ownedPossessionIds: [], possessionCount: 0,
+        })) : [],
+      })) })),
+    };
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("guards", 1, 1));
+    const choices = buildLegalActionSpace(obs, rules).enumerate();
+    assert.equal(choices.length, 2);
+    for (const action of choices) {
+      const next = step(sim, action, EnumeratingChanceSource.withFixedChoices([])).state;
+      assert.equal(next.phase, "movement");
+      assert.equal(next.activeDecisionKind, "ops.move");
+      assert.equal(next.environs["env_1_a"]!.operatives[0]!.guardedById,
+        (action.data?.["assignments"] as unknown[]).length ? "u_hegemony_1" : "guard");
+      assert.ok(buildLegalActionSpace(projectSimStateForSide(next, "hegemony", rules), rules)
+        .enumerate().some(a => a.type === "ops.move" && !a.data?.["pass"]));
+    }
+  });
+
   it("banks Gain Allies by deploying a friendly reserve once and preserving stack detection", () => {
     const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
     assert.ok(loaded.ok);
@@ -6176,6 +6216,16 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const sim = determinize(obs, rules, { reserveOperativeIdsByRole: { hegemony: ["op_heg_04"] } },
       deriveDecisionRng("allies", 1, 1));
     const bank = { type: "missions.bankOrContinue", data: { decision: "bank", groupId: "group" } };
+    const area = sim.environs["env_01"]!;
+    const prisoner = { ...area.operatives[0]!, detected: false, lane: "prisoner" as const, guardedById: "guard" };
+    const freed = step<SimState>({ ...sim, environs: { ...sim.environs, env_01: { ...area,
+      missionGroups: [{ ...area.missionGroups[0]!, missionCode: "F" }],
+      operatives: [...area.operatives, { ...prisoner, id: "b" }, { ...prisoner, id: "a" },
+        { ...prisoner, id: "enemy", role: "hegemony" }],
+    } } }, bank, EnumeratingChanceSource.withFixedChoices([]));
+    assert.deepEqual(freed.events.find(e => e.kind === "prisoners.freed")?.data["operativeIds"], ["a"]);
+    assert.deepEqual(freed.state.environs["env_01"]!.operatives.slice(1).map(o => [o.lane, o.guardedById, o.detected]),
+      [["prisoner", "guard", false], ["mission_stack", null, true], ["prisoner", "guard", false]]);
     const result = step(sim, bank, EnumeratingChanceSource.withFixedChoices([4]));
     const env = result.state.environs["env_01"]!;
     assert.deepEqual(env.operatives.map(op => op.id), ["op_ins_01", "op_ins_06"]);
@@ -6300,6 +6350,29 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.equal(bank.state.planets[planet.id]!.coupMarker, true);
       assert.equal(bank.state.planets[planet.id]!.loyalty, Math.max(-2, loyalty - 1));
     }
+    const ordered = setup("D", 0);
+    const local = ordered.environs[env.id]!;
+    const ordering: SimState = { ...ordered, activeDecisionKind: "missions.bonusOrder", hasActiveDecision: true,
+      bonusOrderContext: { groupIds: ["d", "c"] },
+      deck: { ...ordered.deck!, drawPile: ["coup", "diplomacy"] },
+      actionCardLettersById: { coup: { urban: ["C"], wild: [], special: [] },
+        diplomacy: { urban: ["D"], wild: [], special: [] } },
+      missionDefsByKey: {
+        "insurgent:C": { ...ordered.missionDefsByKey!["insurgent:C"]!,
+          bonusDrawFormula: { terms: [{ kind: "constant", value: 1 }] } },
+        "insurgent:D": { ...ordered.missionDefsByKey!["insurgent:D"]!,
+          bonusDrawFormula: { terms: [{ kind: "actor_relative_loyalty", coefficient: 1 }] } },
+      },
+      environs: { ...ordered.environs, [env.id]: { ...local, missionGroups: [
+        { ...local.missionGroups[0]!, id: "d" }, { ...local.missionGroups[0]!, id: "c", missionCode: "C" },
+      ] } } };
+    const orders = buildLegalActionSpace(obs, rules, { kind: "missions.bonusOrder", context: ordering.bonusOrderContext! });
+    const reversed = { type: "missions.bonusOrder", data: { groupIds: ["c", "d"] } };
+    assert.ok(orders.contains(reversed));
+    assert.equal(orders.enumerate().length, 2);
+    assert.equal(step(ordering, orders.enumerate()[0]!, chance).state.planets[planet.id]!.loyalty, -1);
+    assert.equal(step(ordering, reversed, chance).state.planets[planet.id]!.loyalty, -2);
+
     const failed = setup("D", 0);
     const area = failed.environs[env.id]!;
     const failure = (die: number, aborted = false) => step<SimState>({ ...failed, environs: {

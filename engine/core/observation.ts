@@ -165,6 +165,8 @@ export interface ObservedStateV2 {
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly rebellion?: RebellionContinuation | null;
   readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
+  readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
+  readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
@@ -416,6 +418,8 @@ export interface ToObservedStateV2Options {
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly rebellion?: RebellionContinuation | null;
   readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
+  readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
+  readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
@@ -581,6 +585,8 @@ export function toObservedStateV2(
     ...(options.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(options.searchResponseContext) } : {}),
     ...(options.rebellion !== undefined ? { rebellion: deepCloneJson(options.rebellion) } : {}),
     ...(options.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(options.campSweepContext) } : {}),
+    ...(options.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(options.prisonerContext) } : {}),
+    ...(options.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(options.bonusOrderContext) } : {}),
     ...(options.leaderContext !== undefined ? { leaderContext: deepCloneJson(options.leaderContext) } : {}),
     ...(options.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(options.itemResponseContext) } : {}),
     ...(options.reactionContext !== undefined ? { reactionContext: deepCloneJson(options.reactionContext) } : {}),
@@ -700,6 +706,8 @@ function applyObservationPatch(
     ...(patch.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(patch.searchResponseContext) } : {}),
     ...(patch.rebellion !== undefined ? { rebellion: deepCloneJson(patch.rebellion) } : {}),
     ...(patch.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(patch.campSweepContext) } : {}),
+    ...(patch.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(patch.prisonerContext) } : {}),
+    ...(patch.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(patch.bonusOrderContext) } : {}),
     ...(patch.leaderContext !== undefined ? { leaderContext: deepCloneJson(patch.leaderContext) } : {}),
     ...(patch.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(patch.itemResponseContext) } : {}),
     ...(patch.reactionContext !== undefined ? { reactionContext: deepCloneJson(patch.reactionContext) } : {}),
@@ -879,6 +887,14 @@ export function createObservationDeltaEvent(
   if (next.campSweepContext !== undefined &&
       JSON.stringify(prev.campSweepContext) !== JSON.stringify(next.campSweepContext)) {
     patch["campSweepContext"] = deepCloneJson(next.campSweepContext);
+  }
+  if (next.prisonerContext !== undefined &&
+      JSON.stringify(prev.prisonerContext) !== JSON.stringify(next.prisonerContext)) {
+    patch["prisonerContext"] = deepCloneJson(next.prisonerContext);
+  }
+  if (next.bonusOrderContext !== undefined &&
+      JSON.stringify(prev.bonusOrderContext) !== JSON.stringify(next.bonusOrderContext)) {
+    patch["bonusOrderContext"] = deepCloneJson(next.bonusOrderContext);
   }
   if (next.leaderContext !== undefined &&
       JSON.stringify(prev.leaderContext) !== JSON.stringify(next.leaderContext)) {
