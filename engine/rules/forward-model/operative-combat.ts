@@ -1,12 +1,12 @@
 import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import type { StatKey } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
-import { applyMissionEffects } from "./mission-event.js";
+import { applyMissionEffects, exceedsEndurance, unexpiredStatModifiers } from "./mission-event.js";
 import { combatItemModifiers } from "../possessions/combat-modifiers.js";
 import type { Role } from "../../core/ids.js";
 import type { DecisionKind } from "../../core/decisions.js";
-import { applyShieldAndMode, clampOpcColumn, lookupSquadProfile, OPC_BREAK_ACTIVE, OPC_BREAK_INACTIVE, operativeDiffBaseColumn } from "../queries/tables.js";
-import { lookupOperativeCrtCell } from "../tables/operative-crt.js";
+import { applyShieldAndMode, clampOpcColumn, lookupSquadProfile, operativeDiffBaseColumn } from "../queries/tables.js";
+import { lookupBreakOffThresholds, lookupOperativeCrtCell } from "../tables/operative-crt.js";
 import { makeDieRollNode } from "./chance.js";
 import type { ActionPayload, ChanceSource, ForwardModelEvent, ForwardStepResult, RulesState } from "./types.js";
 
@@ -146,9 +146,23 @@ export function stepOperativeCombat<S extends RulesState>(
       }
     }
   }
+  /** Drop modifiers that end with the round or encounter, then recheck Endurance. */
+  function expire(...durations: ("combat_round" | "combat")[]) {
+    for (const { id } of [...ops]) {
+      const op = ops.find(o => o.id === id);
+      const statModifiers = op && unexpiredStatModifiers(op, durations, state.turn, state.phase);
+      if (!op || !statModifiers) continue;
+      const updated = { ...op, statModifiers };
+      ops = ops.map(o => o.id === id ? updated : o);
+      if (exceedsEndurance(state, updated)) dispose(id, true);
+    }
+  }
   function result(kind: string, next: DecisionKind | null = null,
     extra: Record<string, unknown> = {}, role: Role = defender): ForwardStepResult<S> {
-    if (!next) resolveDurability("per_combat");
+    if (!next) {
+      resolveDurability("per_combat");
+      expire("combat_round", "combat");
+    }
     return {
       state: {
         ...state, obsSeq: state.obsSeq + 1, eliminatedOperativesByRole: eliminated,
@@ -246,9 +260,10 @@ export function stepOperativeCombat<S extends RulesState>(
     if ((data["breakOff"] === "all" || data["breakOff"] === "inactive_only") && context.breakOffPolicy !== "never" &&
         !(round === 1 && context.breakOffPolicy === "not_first_round")) {
       const die = roll("break") - (creature?.breakOffModifier ?? 0);
-      if (die <= OPC_BREAK_INACTIVE[col]!) context.defenderIds = active.map(op => op.id);
+      const thresholds = lookupBreakOffThresholds(col, state.tableOverrides);
+      if (die <= thresholds.inactive) context.defenderIds = active.map(op => op.id);
       if (data["breakOff"] === "all") {
-        if (die <= OPC_BREAK_ACTIVE[col]!) return result("opcombat.disengaged");
+        if (die <= thresholds.active) return result("opcombat.disengaged");
         col = clampOpcColumn(col + 1);
       }
     }
@@ -323,6 +338,7 @@ export function stepOperativeCombat<S extends RulesState>(
       Object.assign(eliminated, state.eliminatedOperativesByRole);
     }
   }
+  expire("combat_round");
   const survivors = participants(defender, context.defenderIds);
   if (!alive || !survivors.length || (creature?.maxRounds !== undefined && round >= creature.maxRounds)) return result("opcombat.finished");
   if (survivors.length === 1 && survivors[0]!.disabledThisPhase) {

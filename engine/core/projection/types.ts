@@ -53,6 +53,10 @@ export interface ObservedOperative {
   readonly statModifiers?: readonly (CombatStatModifier & {
     /** Null excludes an owned source. Older projections may omit this information. */
     readonly ownedPossessionId?: PossessionId | null;
+    /** Lifetime of a temporary modifier. Omitted or `passive` modifiers never expire. */
+    readonly duration?: "passive" | "combat_round" | "combat" | "phase" | "until_next_same_segment";
+    readonly expiresAtTurn?: number;
+    readonly expiresAtPhase?: string;
   })[];
   readonly ownedPossessionIds: readonly PossessionId[] | null;
   readonly possessionCount: number | null;

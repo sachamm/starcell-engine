@@ -484,21 +484,33 @@ export function determinize(
         }
       : null;
 
-  // Keep hidden holdings out of the draw pool without disclosing their identities.
+  // Sample hidden holdings for their simulated owners, which keeps them out of the draw pool.
+  // Projection conceals the sampled identities from the original viewer again.
   const holders = [...Object.values(environs).flatMap(e => e.operatives), ...(obs.transit?.passengers ?? [])];
   const held = new Set(holders.flatMap(o => o.ownedPossessionIds ?? []));
   const pool = rules.catalog.possessions.map(p => p.id).filter(id => !held.has(id)).sort();
-  const unavailablePossessionIds: string[] = [];
-  if (particle.availablePossessionIds) {
-    unavailablePossessionIds.push(...pool.filter(id => !particle.availablePossessionIds!.includes(id)));
-  } else {
-    const hiddenCount = holders.reduce((n, o) => n + Math.max(0,
-      (o.possessionCount ?? 0) - (o.ownedPossessionIds?.length ?? 0)), 0);
-    const sample = rng.fork("hidden-possessions");
-    for (let i = 0; i < hiddenCount && pool.length; i++) {
-      unavailablePossessionIds.push(...pool.splice(sample.nextInt(pool.length), 1));
+  // A pinned particle limits hidden holdings to the items it marks as out of the deck.
+  const hiddenPool = particle.availablePossessionIds
+    ? pool.filter(id => !particle.availablePossessionIds!.includes(id)) : pool;
+  const sample = rng.fork("hidden-possessions");
+  const sampledHoldings = new Map<string, string[]>();
+  for (const op of holders) {
+    const hidden = (op.possessionCount ?? 0) - (op.ownedPossessionIds?.length ?? 0);
+    for (let i = 0; i < hidden && hiddenPool.length; i++) {
+      const picked = hiddenPool.splice(sample.nextInt(hiddenPool.length), 1)[0]!;
+      sampledHoldings.set(op.id, [...(sampledHoldings.get(op.id) ?? op.ownedPossessionIds ?? []), picked]);
     }
   }
+  const withSampledHoldings = <T extends (typeof holders)[number]>(op: T): T => {
+    const ownedPossessionIds = sampledHoldings.get(op.id);
+    return ownedPossessionIds ? { ...op, ownedPossessionIds } : op;
+  };
+  if (sampledHoldings.size) {
+    for (const id of Object.keys(environs)) {
+      environs[id] = { ...environs[id]!, operatives: environs[id]!.operatives.map(withSampledHoldings) };
+    }
+  }
+  const unavailablePossessionIds = particle.availablePossessionIds ? hiddenPool : [];
   const deployed = new Set(holders.map(op => op.id));
   // The public roster does not distinguish reserves from unseen or eliminated characters.
   const roster = rules.catalog.scenarioOperativeIds;
@@ -521,7 +533,7 @@ export function determinize(
   const transit = crossing ? {
     planetId: crossing.planetId, destinationEnvironId: crossing.destinationEnvironId,
     ...(crossing.detection && { detection: crossing.detection }),
-    passengers: crossing.passengers ?? [],
+    passengers: (crossing.passengers ?? []).map(withSampledHoldings),
     units: Array.from({ length: crossing.cohortCount }, (_, i) => {
       const known = crossing.units?.[i];
       const template = known ? templateMap.get(known.templateId) :

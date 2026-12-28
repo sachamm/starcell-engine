@@ -4441,6 +4441,9 @@ test("Break-off projects only own stat changes and respects combat filters and w
   assert.ok(!JSON.stringify(own).includes("private_source"));
   const visible = enemy.planets!.flatMap((p) => p.environs).flatMap((e) => e.operatives).find((o) => o.id === op.id)!;
   assert.equal(visible.statModifiers, undefined);
+  // The owner sees when each temporary modifier ends, so simulated continuations can expire it.
+  assert.deepEqual(own.planets!.flatMap((p) => p.environs).flatMap((e) => e.operatives)
+    .find((o) => o.id === op.id)!.statModifiers?.map((mod) => mod.duration), ["combat", "combat"]);
   assert.equal(queries.previewBreakOff(enemy, modified, params).kind, "unknown");
   for (const mode of ["hand_to_hand", "firefight"] as const) {
     const preview = queries.previewBreakOff(own, modified, { ...params, mode });

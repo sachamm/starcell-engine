@@ -17,7 +17,7 @@ import { detectionBaseDelta } from "../../core/catalog.js";
  */
 
 import { computeMaxFeasibleLossRemoval } from "../politics/state-helpers.js";
-import { applyMissionEffects, removeMissionFatalities, removePlanetCamps, resolveCardEvent } from "./mission-event.js";
+import { applyMissionEffects, expireStatModifiers, removeMissionFatalities, removePlanetCamps, resolveCardEvent } from "./mission-event.js";
 import { stepOperativeCombat } from "./operative-combat.js";
 import type { ActionPayload } from "../../core/actions.js";
 import type { Effect, InstantVictoryPredicate } from "../../core/campaign.js";
@@ -1090,6 +1090,9 @@ function advancePhaseStep<S extends RulesState>(
       return false;
     });
     state = { ...state, operativeStatsById: stats, combatBoosts };
+  }
+  if (next.phase !== state.phase || next.turn !== state.turn) {
+    state = expireStatModifiers(state, ["phase", "until_next_same_segment"], next.turn, next.phase);
   }
   let nextHq = state.hq;
   let nextEnvirons = state.environs;
@@ -3726,13 +3729,14 @@ export function step<S extends RulesState>(
         events.push({ kind: "missions.stopped", data: { role: state.activeTurnRole, environId: targetEnvironId } });
         if (Object.values(nextEnvirons).some(e =>
           e.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted))) {
-          const stabilized = { ...state, ...clearDecisionMetadata(state), missionDraw: null,
-            missionEventHistory: [], deck: nextDeck, environs: nextEnvirons, obsSeq: state.obsSeq + 1 } as S;
+          // Free or reassign prisoners whose guard was lost in this environ before the next one starts.
+          const stabilized = reconcileCustody({ ...state, ...clearDecisionMetadata(state), missionDraw: null,
+            missionEventHistory: [], deck: nextDeck, environs: nextEnvirons, obsSeq: state.obsSeq + 1 } as S, events);
           const outcome = evaluateForwardModelInstantVictory(stabilized, "active_turn");
           if (outcome) {
             events.push({ kind: "game.ended", data: { reason: outcome.reason, winner: outcome.winner } });
-            return { state: { ...stabilized, phase: "game_over", terminalOutcome: outcome, waitingOn: [] },
-              events, terminal: true, outcome };
+            return { state: { ...stabilized, ...clearDecisionMetadata(stabilized), prisonerContext: null,
+              phase: "game_over", terminalOutcome: outcome, waitingOn: [] }, events, terminal: true, outcome };
           }
           return { state: stabilized, events, terminal: false, outcome: null };
         }
@@ -3742,7 +3746,8 @@ export function step<S extends RulesState>(
           environs: nextEnvirons ?? state.environs,
           deck: nextDeck,
         } as S;
-        return advancePhaseStep(cleanedState, chance, events);
+        const advanced = advancePhaseStep(cleanedState, chance, events);
+        return advanced.terminal ? advanced : { ...advanced, state: reconcileCustody(advanced.state, events) };
       }
 
       let nextDeck = state.deck;

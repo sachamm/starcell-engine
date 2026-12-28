@@ -33,6 +33,56 @@ export function removeMissionFatalities<S extends RulesState>(
     operatives: survivors };
 }
 
+type TemporaryDuration = "combat_round" | "combat" | "phase" | "until_next_same_segment";
+
+/** Modifiers left after a boundary, or null when none expired. Entries without a lifetime never expire. */
+export function unexpiredStatModifiers(
+  op: RulesEnvironState["operatives"][number], durations: readonly TemporaryDuration[], turn: number, phase: string,
+) {
+  const kept = op.statModifiers?.filter(mod => {
+    if (!mod.duration || mod.duration === "passive" || !durations.includes(mod.duration)) return true;
+    if (mod.duration !== "until_next_same_segment") return false;
+    if (mod.expiresAtTurn !== undefined && turn > mod.expiresAtTurn) return false;
+    return !(mod.expiresAtTurn === turn && mod.expiresAtPhase === phase);
+  });
+  return kept && kept.length !== op.statModifiers!.length ? kept : null;
+}
+
+/** True when an operative's wounds meet the Endurance left by its remaining modifiers. */
+export function exceedsEndurance(state: RulesState, op: RulesEnvironState["operatives"][number]): boolean {
+  return (op.lane === "mission_stack" || op.lane === "military_stack") && op.wounds >= getEffectiveOperativeStat(
+    { wounds: op.wounds, activeModifiers: op.statModifiers ?? [] },
+    state.operativeStatsById?.[op.id]?.endurance ?? 3, "endurance");
+}
+
+/** Expire temporary modifiers on entering `phase`, then remove operatives they were keeping alive. */
+export function expireStatModifiers<S extends RulesState>(
+  state: S, durations: readonly TemporaryDuration[], turn: number, phase: string,
+): S {
+  for (const id of Object.keys(state.environs)) {
+    const area = state.environs[id]!;
+    const killed = new Set<string>();
+    let changed = false;
+    const operatives = area.operatives.map(op => {
+      const statModifiers = unexpiredStatModifiers(op, durations, turn, phase);
+      if (!statModifiers) return op;
+      changed = true;
+      const updated = { ...op, statModifiers };
+      if (exceedsEndurance(state, updated)) killed.add(op.id);
+      return updated;
+    });
+    if (!changed) continue;
+    const eliminated = { ...(state.eliminatedOperativesByRole ?? { insurgent: 0, hegemony: 0 }) };
+    for (const op of operatives) if (killed.has(op.id)) eliminated[op.role]++;
+    const result = removeMissionFatalities(state, { ...area, operatives }, killed);
+    state = { ...result.state, ...(killed.size && { eliminatedOperativesByRole: eliminated }),
+      environs: { ...result.state.environs, [id]: { ...area, operatives: result.operatives,
+        missionGroups: killed.size ? area.missionGroups.map(group => group.memberIds.some(m => killed.has(m))
+          ? { ...group, memberIds: group.memberIds.filter(m => !killed.has(m)) } : group) : area.missionGroups } } };
+  }
+  return state;
+}
+
 /** Mutate only the caller's copy of the environ map. */
 export function removePlanetCamps(environs: Record<string, RulesEnvironState>, ids: readonly string[]) {
   for (const id of ids) {

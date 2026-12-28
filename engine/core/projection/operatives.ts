@@ -92,9 +92,13 @@ export function projectEnvironOperatives(
       actedThisTurn: op.actedThisTurn,
       disabledThisPhase: op.disabledThisPhase,
       ...(isOwn ? {
-        statModifiers: op.activeModifiers.map(({ stat, delta, combatSide, combatModeFilter, sourceId }) => ({
+        statModifiers: op.activeModifiers.map(({ stat, delta, combatSide, combatModeFilter, sourceId,
+          duration, expiresAtTurn, expiresAtPhase }) => ({
           stat, delta,
           ownedPossessionId: owned.includes(sourceId) ? sourceId : null,
+          ...(duration !== "passive" ? { duration } : {}),
+          ...(expiresAtTurn !== undefined ? { expiresAtTurn } : {}),
+          ...(expiresAtPhase !== undefined ? { expiresAtPhase } : {}),
           ...(combatSide !== undefined ? { combatSide } : {}),
           ...(combatModeFilter !== undefined ? { combatModeFilter } : {}),
         })),

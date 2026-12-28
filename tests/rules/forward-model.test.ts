@@ -1,4 +1,5 @@
-import { applyMissionEffects } from "../../engine/rules/forward-model/mission-event.js";
+import { applyMissionEffects, expireStatModifiers } from "../../engine/rules/forward-model/mission-event.js";
+import { OPERATIVE_CRT_COLUMNS } from "../../engine/rules/tables/operative-crt.js";
 import { CREATURE_SOAK_FIXTURES } from "../support/creature-soak-fixtures.js";
 import { createTestCampaign } from "./effects/test-helpers.js";
 import { projectPromptContext } from "../../engine/core/projection/prompts.js";
@@ -253,6 +254,31 @@ function makeObservedFixture(
     hasActiveDecision: true,
     hq,
     terminalOutcome: null,
+  };
+}
+
+/** An Insurgent operative choosing a posture against a Hegemony attacker, plus any extra operatives. */
+function combatObservation(
+  viewerRole: "insurgent" | "hegemony",
+  insurgent: Record<string, unknown> = {},
+  others: readonly { id: string; role: "insurgent" | "hegemony"; [key: string]: unknown }[] = [],
+): ObservedStateV2 {
+  const base = makeObservedFixture("star_system", "disabled", viewerRole);
+  const operative = (extra: { id: string; role: "insurgent" | "hegemony"; [key: string]: unknown }) => ({
+    environId: "env_1_a", lane: "mission_stack", wounds: 0, detected: true, actedThisTurn: false,
+    disabledThisPhase: false, transportId: null, guardedById: null,
+    ...(extra.role === viewerRole ? { ownedPossessionIds: [], possessionCount: 0 }
+      : { ownedPossessionIds: null, possessionCount: null }),
+    ...extra,
+  });
+  const operatives = [{ id: "ins", role: "insurgent" as const, ...insurgent },
+    { id: "heg", role: "hegemony" as const }, ...others].map(operative);
+  return {
+    ...base, phase: "search", activeTurnRole: "hegemony", activeDecisionKind: "opcombat.posture",
+    operativeCombatContext: { environId: "env_1_a", attackerIds: ["heg"], defenderIds: ["ins"], round: 1,
+      mode: "hand_to_hand", objective: "kill", source: "operatives" },
+    planets: base.planets.map(p => ({ ...p, environs: p.environs.map(e =>
+      e.id === "env_1_a" ? { ...e, operatives: operatives as never } : e) })),
   };
 }
 
@@ -6892,7 +6918,8 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     }, environs: { ...sim.environs, env_01: { ...area,
       missionGroups: [{ ...area.missionGroups[0]!, missionCode: "F" }],
       operatives: [...area.operatives, { ...prisoner, id: "b" }, { ...prisoner, id: "a" },
-        { ...prisoner, id: "enemy", role: "hegemony" }],
+        { ...prisoner, id: "enemy", role: "hegemony", guardedById: "op_ins_01" },
+        { ...prisoner, id: "guard", role: "hegemony", lane: "military_stack", guardedById: null }],
     } } }, bank, EnumeratingChanceSource.withFixedChoices([]));
     assert.equal(rescue.state.activeDecisionKind, "missions.chooseTarget");
     const releases = buildLegalActionSpace(projectSimStateForSide(rescue.state, "insurgent", rules), rules).enumerate();
@@ -6904,7 +6931,8 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(freed.state.environs["env_01"]!.hasInsurgentCamp, true);
     assert.deepEqual(freed.events.find(e => e.kind === "prisoners.freed")?.data["operativeIds"], ["b"]);
     assert.deepEqual(freed.state.environs["env_01"]!.operatives.slice(1).map(o => [o.lane, o.guardedById, o.detected]),
-      [["mission_stack", null, true], ["prisoner", "guard", false], ["prisoner", "guard", false]]);
+      [["mission_stack", null, true], ["prisoner", "guard", false], ["prisoner", "op_ins_01", false],
+        ["military_stack", null, false]]);
     const result = step(sim, bank, EnumeratingChanceSource.withFixedChoices([4]));
     const env = result.state.environs["env_01"]!;
     assert.deepEqual(env.operatives.map(op => op.id), ["op_ins_01", "op_ins_06"]);
@@ -7678,5 +7706,126 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       );
       assert.equal(val.valid, true, `validateDeclareTaxation rejected ${JSON.stringify(act.data)}: ${val.valid ? "ok" : val.reason}`);
     }
+  });
+
+  it("uses configured break-off thresholds in simulated operative combat", () => {
+    const sim = { ...determinize(combatObservation("insurgent"), makeRules("star_system", "disabled"), {},
+      deriveDecisionRng("break-off", 1, 1)), operativeStatsById: {
+      ins: { combat: 3, intelligence: 2, endurance: 9 }, heg: { combat: 3, intelligence: 2, endurance: 9 } } };
+    const disengages = (state: typeof sim) => step(state, { type: "opcombat.posture", data: { breakOff: "all" } },
+      EnumeratingChanceSource.withFixedChoices([5, 0, 0])).events.some(e => e.kind === "opcombat.disengaged");
+    assert.equal(disengages(sim), false);
+    assert.equal(disengages({ ...sim, tableOverrides: { operativeBreakOff:
+      Object.fromEntries(OPERATIVE_CRT_COLUMNS.map(column => ["active:" + column, 6])) } }), true);
+  });
+
+  it("expires round, encounter and phase modifiers and rechecks Endurance in rollouts", () => {
+    const rules = makeRules("star_system", "disabled");
+    const temporary = [
+      { stat: "combat" as const, delta: 3, duration: "combat_round" as const },
+      { stat: "endurance" as const, delta: 2, duration: "combat" as const },
+      { stat: "intelligence" as const, delta: 1, duration: "phase" as const },
+      { stat: "leadership" as const, delta: 1 },
+    ];
+    const durations = (state: SimState) => state.environs["env_1_a"]!.operatives.find(o => o.id === "ins")
+      ?.statModifiers?.map(mod => mod.duration ?? "passive");
+    const base = determinize(combatObservation("insurgent", { wounds: 2, statModifiers: temporary }), rules, {},
+      deriveDecisionRng("expiry", 1, 1));
+    assert.deepEqual(durations(base), ["combat_round", "combat", "phase", "passive"]);
+    const hardy: SimState = { ...base, operativeStatsById: {
+      ins: { combat: 9, intelligence: 2, endurance: 9 }, heg: { combat: 1, intelligence: 2, endurance: 9 } } };
+    const round = step(hardy, { type: "opcombat.posture", data: { breakOff: "none" } },
+      EnumeratingChanceSource.withFixedChoices([0, 0])).state;
+    assert.equal(round.itemResponseContext?.["round"], 2);
+    assert.deepEqual(durations(round), ["combat", "phase", "passive"]);
+
+    const frail: SimState = { ...base, operativeStatsById: {
+      ins: { combat: 9, intelligence: 2, endurance: 2 }, heg: { combat: 1, intelligence: 2, endurance: 9 } } };
+    const finished = step(frail, { type: "opcombat.posture", data: { pass: true } },
+      EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(finished.operativeCombatContext, null);
+    assert.equal(durations(finished), undefined);
+    assert.equal(finished.eliminatedOperativesByRole?.insurgent, 1);
+
+    const idle: SimState = { ...hardy, hasActiveDecision: false, activeDecisionKind: null, operativeCombatContext: null };
+    const advanced = step(idle, { type: "advance_phase" }, EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.notEqual(advanced.phase, idle.phase);
+    assert.deepEqual(durations(advanced), ["combat_round", "combat", "passive"]);
+
+    const segment: SimState = { ...frail, environs: { ...frail.environs, env_1_a: { ...frail.environs["env_1_a"]!,
+      operatives: frail.environs["env_1_a"]!.operatives.map(op => op.id !== "ins" ? op : { ...op, statModifiers: [{
+        stat: "endurance" as const, delta: 2, duration: "until_next_same_segment" as const,
+        expiresAtTurn: 3, expiresAtPhase: "search" }] }) } } };
+    const lasting = ["phase", "until_next_same_segment"] as const;
+    assert.equal(expireStatModifiers(segment, lasting, 2, "mission"), segment);
+    assert.equal(expireStatModifiers(segment, lasting, 3, "movement"), segment);
+    for (const [turn, phase] of [[3, "search"], [4, "movement"]] as const) {
+      const expired = expireStatModifiers(segment, lasting, turn, phase);
+      assert.equal(durations(expired), undefined);
+      assert.equal(expired.eliminatedOperativesByRole?.insurgent, 1);
+    }
+  });
+
+  it("assigns sampled hidden possessions to their simulated owners", () => {
+    const base = makeRules("star_system", "disabled");
+    const ruleset = { ...base.ruleset, visibility: { ...base.ruleset.visibility, possessionCountsVisible: true } };
+    const rules: PublicRules = { ...base, ruleset,
+      catalog: { ...base.catalog, ruleset, possessions: [{ id: "shield", modes: [] }] as never } };
+    const obs = combatObservation("hegemony", { possessionCount: 1 });
+    const holder = (state: { environs: SimState["environs"] }) =>
+      state.environs["env_1_a"]!.operatives.find(o => o.role === "insurgent")!;
+    const projected = (state: SimState, role: "insurgent" | "hegemony") => projectSimStateForSide(state, role, rules)
+      .planets.flatMap(p => p.environs).flatMap(e => e.operatives).find(o => o.role === "insurgent")!;
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("holdings", 1, 1));
+    assert.deepEqual(holder(sim).ownedPossessionIds, ["shield"]);
+    assert.deepEqual(sim.unavailablePossessionIds, []);
+    assert.deepEqual(projected(sim, "insurgent").ownedPossessionIds, ["shield"]);
+    assert.equal(projected(sim, "hegemony").ownedPossessionIds, null);
+    assert.equal(projected(sim, "hegemony").possessionCount, 1);
+    const inDeck = determinize(obs, rules, { availablePossessionIds: ["shield"] }, deriveDecisionRng("holdings", 1, 1));
+    assert.equal(holder(inDeck).ownedPossessionIds, null);
+    const outOfDeck = determinize(obs, rules, { availablePossessionIds: [] }, deriveDecisionRng("holdings", 1, 1));
+    assert.deepEqual(holder(outOfDeck).ownedPossessionIds, ["shield"]);
+    assert.deepEqual(outOfDeck.unavailablePossessionIds, []);
+  });
+
+  it("reconciles prisoner custody when a mission environ is cleaned up", () => {
+    const rules = makeRules("star_system", "disabled");
+    const fixture = combatObservation("insurgent", {}, [
+      { id: "captive", role: "insurgent", lane: "prisoner", detected: false, guardedById: "lost_guard" }]);
+    const group = { id: "group", role: "insurgent" as const, environId: "env_1_a", missionCode: "G" as const,
+      memberIds: ["ins"], isCamp: false, accumulatedLetters: 0, aborted: false };
+    const obs: ObservedStateV2 = { ...fixture, phase: "mission", activeTurnRole: "insurgent", hasActiveDecision: false,
+      activeDecisionKind: null, operativeCombatContext: null,
+      planets: fixture.planets.map(p => ({ ...p, environs: p.environs.map(e =>
+        e.id === "env_1_a" ? { ...e, missionGroups: [group] } : e) })) };
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("custody", 1, 1));
+    const stop = { type: "missions.drawOrStop", data: { decision: "stop", environId: "env_1_a" } };
+    const captive = (state: SimState) => state.environs["env_1_a"]!.operatives.find(o => o.id === "captive")!;
+    const chance = EnumeratingChanceSource.withFixedChoices([]);
+
+    // Hegemony still has forces in the environ, so its owner picks a new guard.
+    const reassigned = step(sim, stop, chance).state;
+    assert.equal(reassigned.activeDecisionKind, "custody.assignGuard");
+    assert.equal(reassigned.activeDecisionOwnerRole, "hegemony");
+    assert.equal(captive(reassigned).lane, "prisoner");
+
+    const area = sim.environs["env_1_a"]!;
+    const unguarded: SimState = { ...sim, environs: { ...sim.environs, env_1_a: { ...area,
+      unitIds: area.unitIds.filter(id => sim.units[id]!.role === "insurgent"),
+      operatives: area.operatives.filter(op => op.role === "insurgent") } } };
+    const freed = step(unguarded, stop, chance);
+    assert.notEqual(freed.state.phase, "mission");
+    assert.equal(captive(freed.state).lane, "mission_stack");
+    assert.equal(captive(freed.state).guardedById, null);
+    assert.ok(freed.events.some(e => e.kind === "custody.prisoner_freed"));
+
+    const elsewhere = unguarded.environs["env_1_b"]!;
+    const remaining = step<SimState>({ ...unguarded, environs: { ...unguarded.environs, env_1_b: { ...elsewhere,
+      operatives: [{ ...area.operatives.find(o => o.id === "ins")!, id: "other", environId: "env_1_b" }],
+      missionGroups: [{ ...group, id: "second", environId: "env_1_b", memberIds: ["other"] }] } } }, stop, chance);
+    assert.equal(remaining.state.phase, "mission");
+    assert.equal(captive(remaining.state).lane, "mission_stack");
+    assert.ok(remaining.events.some(e => e.kind === "custody.prisoner_freed"));
   });
 });
