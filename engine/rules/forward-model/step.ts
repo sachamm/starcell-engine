@@ -1001,6 +1001,16 @@ function reconcileCustody<S extends RulesState>(state: S, events: ForwardModelEv
       events.push({ kind: "custody.prisoner_freed", data: { ...context, reason: "no_guard_remaining" } });
     }
   }
+  if (state.phase === "reaction" && state.tier === "star_system") {
+    const eligibleDestinationIds = Object.values(state.environs).filter(env =>
+      env.unitIds.some(id => state.units[id]?.role === state.activeTurnRole) ||
+      env.operatives.some(op => op.role === state.activeTurnRole && op.lane === "mission_stack" && op.detected)
+    ).map(env => env.id).sort();
+    if (eligibleDestinationIds.length) return { ...state, hasActiveDecision: true,
+      activeDecisionKind: "reaction.move", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+      activeDecisionOwnerRole: state.activeTurnRole === "insurgent" ? "hegemony" : "insurgent",
+      reactionContext: { eligibleDestinationIds, usedMoverIds: [] } };
+  }
   return state;
 }
 
@@ -1378,7 +1388,7 @@ export function step<S extends RulesState>(
       }
       const landed = passengers.map(op => ({ ...op, environId: dst.id, lane: "mission_stack" as const,
         actedThisTurn: op.id === pilotId || op.actedThisTurn,
-        transportId: damaged && op.transportId === transportId ? null : op.transportId }));
+        ...((damaged || op.transportDamaged) && op.transportId === transportId ? { transportId: null, transportDamaged: false } : {}) }));
       const eliminated = { ...(state.eliminatedOperativesByRole ?? { insurgent: 0, hegemony: 0 }) };
       if (destroyed) eliminated[mover] += passengers.length;
       const ids = passengers.map(op => op.id);
@@ -1954,7 +1964,7 @@ export function step<S extends RulesState>(
         } else {
           const arrivedOps = sameRoleOps.map((o) => {
             const losesTransport =
-              shipDamaged &&
+              mode === "transport" && (shipDamaged || o.transportDamaged) &&
               ((usedTransportId !== undefined && o.transportId === usedTransportId) ||
                 (usedPilotId !== undefined && o.id === usedPilotId) ||
                 (usedTransportId === undefined && usedPilotId === undefined && o.transportId !== null));
@@ -1972,7 +1982,7 @@ export function step<S extends RulesState>(
               ...(action.type === "reaction.move" ? { lane: "mission_stack" as const } : {}),
               actedThisTurn: action.type === "reaction.move" ? o.actedThisTurn : nextActedThisTurn,
               detected: mode === "foot" ? false : detectedOnArrival,
-              ...(losesTransport ? { transportId: null } : {}),
+              ...(losesTransport ? { transportId: null, transportDamaged: false } : {}),
             };
           });
           nextDstOps = applyMissionStackContagion([...dstEnv.operatives, ...arrivedOps], moverRole);
@@ -3220,6 +3230,26 @@ export function step<S extends RulesState>(
       };
     }
 
+    case "missions.chooseTarget": {
+      const context = state.optionContext;
+      const id = data["targetId"];
+      const eligible = context?.["eligibleTargetIds"];
+      const env = state.environs[String(context?.["environId"])];
+      if (!env || typeof id !== "string" || !Array.isArray(eligible) || !eligible.includes(id) ||
+          !state.units[id] || state.units[id]?.role === state.activeTurnRole) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      const groupId = context?.["groupId"];
+      const removed = step<S>({ ...state, optionContext: null, environs: { ...state.environs,
+        [env.id]: { ...env, missionGroups: env.missionGroups.filter(g => g.id !== groupId) } } },
+        { type: "loss.allocate", data: { unitIds: [id] } }, chance);
+      if (removed.terminal) return removed;
+      const resumed = step<S>(removed.state, { type: "missions.drawOrStop", data: {
+        environId: env.id, decision: "letters",
+        remainingGroupIds: context?.["remainingGroupIds"] ?? (groupId ? [] : undefined),
+      } }, chance);
+      return { ...resumed, events: [...removed.events, ...resumed.events] };
+    }
     case "event.chooseOption":
     case "missions.bonusOrder":
     case "missions.bankOrContinue":
@@ -3247,7 +3277,7 @@ export function step<S extends RulesState>(
         return { ...result, events: [...events, ...result.events] };
       }
       const selectedGroup = option?.["groupId"];
-      const remainingIds = option?.["remainingGroupIds"];
+      const remainingIds = option?.["remainingGroupIds"] ?? data["remainingGroupIds"];
       if (option) {
         const env = state.environs[String(option["environId"])];
         if (!env) return { state, events, terminal: false, outcome: null };
@@ -3453,7 +3483,7 @@ export function step<S extends RulesState>(
             continue;
           }
           const choosing = grp.id === selectedGroup;
-          const matchesCard = selectedGroup ? choosing || (Array.isArray(remainingIds) && remainingIds.includes(grp.id))
+          const matchesCard = selectedGroup || Array.isArray(remainingIds) ? choosing || (Array.isArray(remainingIds) && remainingIds.includes(grp.id))
             : hasCatalogCards
             ? sectionLetters !== undefined && sectionLetters.includes(grp.missionCode)
             : true;

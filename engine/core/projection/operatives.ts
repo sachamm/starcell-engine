@@ -63,6 +63,7 @@ export function projectEnvironOperatives(
       ownedPossessionIds: isOwn ? [...owned] : null,
       possessionCount: isOwn ? owned.length : countsVisible ? owned.length : null,
       transportId: op.transportId,
+      ...(op.transportId && board.transports[op.transportId]?.damaged && { transportDamaged: true }),
       guardedById: op.guardedById,
     };
   });

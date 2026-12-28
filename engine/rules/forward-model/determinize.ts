@@ -291,6 +291,10 @@ export function determinize(
       allEnvironPlanetPairs.push({ environId: env.id, planetId: planet.id });
       const unitIds: UnitId[] = [];
 
+      const eligible = obs.activeDecisionKind === "missions.chooseTarget" &&
+        obs.optionContext?.["environId"] === env.id ? obs.optionContext["eligibleTargetIds"] : null;
+      const disclosed = Array.isArray(eligible) ? eligible.filter((id): id is string =>
+        typeof id === "string" && !env.military.some(m => m.kind === "revealed_unit" && m.unitId === id)) : [];
       for (const mil of env.military) {
         if (mil.kind === "revealed_unit") {
           unitIds.push(mil.unitId);
@@ -322,7 +326,7 @@ export function determinize(
                     mobile: true,
                   })
                 : pickTemplateForRole(mil.role, templatesByRole, rng);
-            const synthId: UnitId = `sim_c_${mil.role}_${syntheticUnitSeq}`;
+            const synthId: UnitId = (mil.role !== obs.activeTurnRole ? disclosed.shift() : undefined) ?? `sim_c_${mil.role}_${syntheticUnitSeq}`;
             syntheticUnitSeq += 1;
             unitIds.push(synthId);
             const affinity = templateMap.get(tpl.id)?.environAffinity;
@@ -435,12 +439,15 @@ export function determinize(
   const option = obs.optionContext;
   const force = obs.activeDecisionKind === "event.chooseForce" ? obs.operativeCombatContext : null;
   let pendingMissionCard: string | undefined;
-  if (force || option?.["eventId"] || (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"]))) {
+  const eventTarget = obs.activeDecisionKind === "missions.chooseTarget" && option && !option["groupId"];
+  if (force || eventTarget || option?.["eventId"] || (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"]))) {
     const env = environs[String(force?.["environId"] ?? option?.["environId"] ?? item?.["environId"])];
     const tags = item?.["eventTags"];
     const candidates = rules.catalog.actionCards?.filter(card => {
       const event = card[env?.actionSection ?? "urban"].event;
       if (force) return event.effects.some(e => e.kind === "found_attack" && e.attackers === "non_phasing_choice");
+      if (eventTarget) return event.effects.some(e => e.kind === "eliminate_enemy_units" ||
+        (e.kind === "choose_one" && e.options.some(o => o.effects.some(child => child.kind === "eliminate_enemy_units"))));
       if (option?.["eventId"]) return event.id === option["eventId"];
       return Array.isArray(tags) && event.tags.length === tags.length && event.tags.every(tag => tags.includes(tag));
     }) ?? [];

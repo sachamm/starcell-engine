@@ -155,6 +155,20 @@ export function applyMissionEffects<S extends RulesState>(
         ops = ops.map(o => o.lane === "mission_stack" && (e.scope === "mission_group" ? target.memberIds.includes(o.id) :
           o.role === (e.scope === "phasing_in_environ" ? role : enemy)) ? { ...o, detected: true } : o);
         break;
+      case "damage_transport": {
+        const owner = target.memberIds.map(id => ops.find(op => op.id === id)).find(op => op?.transportId);
+        if (!owner?.transportId) break;
+        const transportId = owner.transportId;
+        const destroyed = e.severity === "destroyed";
+        const lost = destroyed || owner.transportDamaged;
+        ops = ops.map(op => op === owner ? { ...op, transportDamaged: !lost,
+          transportId: lost ? null : transportId } : op);
+        if (destroyed && state.transports) {
+          state = { ...state, transports: state.transports.filter(t => t.id !== transportId) };
+        }
+        events.push({ kind: "transport.damaged", data: { transportId, severity: e.severity } });
+        break;
+      }
       case "capture_mission_group":
         if (!e.requireEnemyPresenceInEnviron || military.length || opponents.length) {
           const guardedById = ops.find(o => o.role === enemy &&
@@ -172,8 +186,8 @@ export function applyMissionEffects<S extends RulesState>(
               state = { ...state, transports: state.transports.filter(t => t.id !== ship) };
             }
             ops = ops.map(o => o === captive ? { ...o, lane: "prisoner", detected: false, guardedById,
-              transportId: null, ownedPossessionIds: o.ownedPossessionIds === null ? null : [],
-              possessionCount: o.possessionCount === null ? null : 0 } : o === recipient ? { ...o, transportId: ship } : o);
+              transportId: null, transportDamaged: false, ownedPossessionIds: o.ownedPossessionIds === null ? null : [],
+              possessionCount: o.possessionCount === null ? null : 0 } : o === recipient ? { ...o, transportId: ship, transportDamaged: !!captive.transportDamaged } : o);
           }
           state = { ...state, unavailablePossessionIds: [...confiscated] };
         }

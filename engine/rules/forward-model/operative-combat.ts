@@ -1,3 +1,4 @@
+import { compareOrdinal } from "../../core/canonical.js";
 import { applyMissionEffects } from "./mission-event.js";
 import { combatItemModifiers } from "../possessions/combat-modifiers.js";
 import type { Role } from "../../core/ids.js";
@@ -81,8 +82,8 @@ export function stepOperativeCombat<S extends RulesState>(
       state = { ...state, transports: state.transports.filter(t => t.id !== transportId) };
     }
     ops = ops.map(op => op.id === id ? { ...op, lane: "prisoner", detected: false, guardedById,
-      transportId: null, ownedPossessionIds: ownedPossessionIds === null ? null : [],
-      possessionCount: possessionCount === null ? null : 0 } : op.id === recipient ? { ...op, transportId } : op);
+      transportId: null, transportDamaged: false, ownedPossessionIds: ownedPossessionIds === null ? null : [],
+      possessionCount: possessionCount === null ? null : 0 } : op.id === recipient ? { ...op, transportId, transportDamaged: !!captive.transportDamaged } : op);
   };
   const context = {
     ...(typeof ctx["groupId"] === "string" && { groupId: ctx["groupId"] }),
@@ -221,7 +222,7 @@ export function stepOperativeCombat<S extends RulesState>(
   }
   const allocations = data["allocations"] as Record<string, number> | undefined;
   const wounds = new Map<string, number>();
-  for (const [i, op] of attackers.entries()) {
+  for (const [i, op] of [...attackers].sort((a, b) => compareOrdinal(a.id, b.id)).entries()) {
     if (!squad) wounds.set(op.id, Math.floor(attackerLoss / attackers.length) + Number(i < attackerLoss % attackers.length));
   }
   for (const op of active) wounds.set(op.id, allocations?.[op.id] ?? (active.length === 1 ? defenderLoss : 0));

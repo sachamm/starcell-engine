@@ -1911,8 +1911,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const detection = wireReq?.kind === "base.detect" ? this.#state.frameStack?.find(f => f.kind === "detection") : undefined;
     const move = (fire || detection) && this.#state.frameStack?.find(f => f.kind === "movement");
     const board = this.#state.board;
-    const optionFrame = wireReq?.kind === "event.chooseOption" ? this.#state.frameStack?.at(-1) : undefined;
-    const optionGroup = wireReq?.kind === "event.chooseOption" && typeof wireReq.context["groupId"] === "string"
+    const optionFrame = (wireReq?.kind === "event.chooseOption" || wireReq?.kind === "missions.chooseTarget") ? this.#state.frameStack?.at(-1) : undefined;
+    const optionGroup = (wireReq?.kind === "event.chooseOption" || wireReq?.kind === "missions.chooseTarget") && typeof wireReq.context["groupId"] === "string"
       ? this.#state.board?.missionGroups[wireReq.context["groupId"]] : undefined;
     const searchFrame = wireReq?.kind === "search.respond" ? this.#state.frameStack?.at(-1) : undefined;
     const itemFrame = wireReq?.kind === "item.respond" || wireReq?.kind === "combat.nameLeader"
@@ -1966,7 +1966,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         }),
       } : null,
       lossContext: wireReq?.kind === "loss.allocate" || wireReq?.kind === "loss.allocateTransit" ? wireReq.context : null,
-      optionContext: wireReq?.kind === "event.chooseOption" ? {
+      optionContext: (wireReq?.kind === "event.chooseOption" || wireReq?.kind === "missions.chooseTarget") ? {
         ...wireReq.context,
         ...(optionGroup?.role === role && { missionCode: optionGroup.missionCode,
           accumulatedLetters: optionGroup.accumulatedLetters, memberIds: [...optionGroup.memberIds],

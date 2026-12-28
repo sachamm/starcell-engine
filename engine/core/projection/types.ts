@@ -50,6 +50,7 @@ export interface ObservedOperative {
   readonly ownedPossessionIds: readonly PossessionId[] | null;
   readonly possessionCount: number | null;
   readonly transportId: TransportId | null;
+  readonly transportDamaged?: boolean;
   readonly guardedById: EntityId | null;
 }
 

@@ -2432,6 +2432,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(rolled.state.activeDecisionKind, "opcombat.allocateWounds");
     // Resume a capture round, then eliminate its sole attacker in the next round.
     const current = rolled.state.environs[env.id]!;
+    const ordered = step<SimState>({ ...rolled.state, environs: { ...rolled.state.environs,
+      [env.id]: { ...current, operatives: [...current.operatives.filter(op => op.role === "insurgent"),
+        ...["z", "a"].map(id => ({ ...current.operatives.find(op => op.role === "hegemony")!, id }))] } },
+      operativeCombatContext: { ...rolled.state.operativeCombatContext, attackerIds: ["z", "a"],
+        attackerLoss: 1, requiredWounds: 0, captures: 0 } },
+      { type: "opcombat.allocateWounds", data: { allocations: {} } },
+      EnumeratingChanceSource.withFixedChoices([])).state.environs[env.id]!;
+    assert.equal(ordered.operatives.find(op => op.id === "a")?.wounds, 1);
+    assert.equal(ordered.operatives.find(op => op.id === "z")?.wounds, 0);
     const disabled = step<SimState>({ ...rolled.state, environs: { ...rolled.state.environs,
       [env.id]: { ...current, operatives: current.operatives.map(op => op.id === "second"
         ? { ...op, disabledThisPhase: true, transportId: "ship", ownedPossessionIds: ["shield"], possessionCount: 1 } : op) } },
@@ -2783,7 +2792,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     }
   });
 
-  it("5068733131: passing ops.move advances out of movement and clears active decision metadata", () => {
+  it("5068733131: passing ops.move clears movement usage and offers enemy reactions", () => {
     const rules = makeRules("star_system", "disabled");
     const obs: ObservedStateV2 = {
       ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
@@ -2800,7 +2809,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     );
     assert.notEqual(res.state.phase, "movement");
     assert.equal(res.state.phase, "reaction");
-    assert.equal(res.state.hasActiveDecision, false);
+    assert.equal(res.state.activeDecisionKind, "reaction.move");
     assert.deepEqual(res.state.movedUnitIds, []);
   });
 
@@ -5421,6 +5430,11 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(done.state.phase, "reaction");
     assert.deepEqual(done.state.environs[dst.id]!.unitIds, ["enemy", "u_insurgent_1"]);
     assert.equal(done.state.units["weak"], undefined);
+    assert.equal(done.state.activeDecisionKind, "reaction.move");
+    assert.equal(done.state.activeDecisionOwnerRole, "hegemony");
+    const view = projectSimStateForSide(done.state, "hegemony", rules);
+    assert.ok(!buildLegalActionSpace(view, rules).enumerate().some(a =>
+      a.type === "reaction.move" && a.data?.["destinationEnvironId"] === dst.id));
   });
 
   it("offers and applies unused same-planet reactions", () => {
@@ -5436,6 +5450,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       activeDecisionKind: "reaction.move", reactionContext: {
         eligibleDestinationIds: ["env_1_b", "env_2_b"], usedMoverIds: [],
       } }, rules, {}, deriveDecisionRng("reaction", 1, 1));
+    const dst = sim.environs["env_1_b"]!;
+    const invader = { ...sim.units["u_hegemony_1"]!, id: "invader", role: "insurgent" as const, environId: dst.id };
+    const ended = step<SimState>({ ...sim, phase: "movement", activeTurnRole: "insurgent",
+      activeDecisionKind: "ops.move", reactionContext: null, units: { ...sim.units, invader },
+      environs: { ...sim.environs, [dst.id]: { ...dst, unitIds: ["invader"] } } },
+      { type: "ops.move", data: { done: true } }, EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.ok(buildLegalActionSpace(projectSimStateForSide(ended, "hegemony", rules), rules)
+      .enumerate().some(a => a.data?.["unitId"] === "u_hegemony_1" && a.data["destinationEnvironId"] === dst.id));
     const first = step(sim, action!, EnumeratingChanceSource.withFixedChoices([])).state;
     const view = projectSimStateForSide(first, "hegemony", rules);
     assert.deepEqual(view.reactionContext, { eligibleDestinationIds: ["env_2_b"], usedMoverIds: ["u_hegemony_1"] });
@@ -6640,6 +6662,18 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const defended = setup("D", 0);
     const defendedArea = defended.environs[env.id]!;
     const member = defendedArea.operatives[0]!;
+    const storm = CREATURE_SOAK_FIXTURES.find(c => c.id === "cr_hazard_storm")!;
+    const hazardArea = { ...defendedArea, operatives: [{ ...member, transportId: "ship" }] };
+    const damaged = applyMissionEffects<SimState>(defended, hazardArea, defendedArea.missionGroups[0]!,
+      storm.onEncounter!, EnumeratingChanceSource.withFixedChoices([]), [], step);
+    assert.equal(damaged.environs[env.id]!.operatives[0]!.transportDamaged, true);
+    const repeated = applyMissionEffects(damaged, damaged.environs[env.id]!, defendedArea.missionGroups[0]!,
+      storm.onEncounter!, EnumeratingChanceSource.withFixedChoices([]), [], step);
+    assert.equal(repeated.environs[env.id]!.operatives[0]!.transportId, null);
+    const destroyed = applyMissionEffects<SimState>(defended, hazardArea, defendedArea.missionGroups[0]!,
+      [{ kind: "damage_transport", target: "mission_group_transport", severity: "destroyed" }],
+      EnumeratingChanceSource.withFixedChoices([]), [], step);
+    assert.equal(destroyed.environs[env.id]!.operatives[0]!.transportId, null);
     const enemy = { ...member, role: "hegemony" as const, id: "enemy" };
     const both: SimState = { ...defended, environs: { ...defended.environs, [env.id]: {
       ...defendedArea, operatives: [member, enemy] } }, cardEvents: [{ ...card, urban: {
@@ -6762,6 +6796,18 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         options: ["sabotage_any_unit", "sabotage_base_damage"] },
       units: { [unit.id]: unit }, environs: { ...sim.environs, [env.id]: { ...env, unitIds: [unit.id],
         missionGroups: [other] } }, missionDraw: { environId: env.id, drawCount: 1, drawLimit: 3 } };
+    const targeting: SimState = { ...choosing, activeDecisionKind: "missions.chooseTarget",
+      optionContext: { environId: env.id, groupId: "sab", eligibleTargetIds: [unit.id, "spare"], remainingGroupIds: [] },
+      units: { ...choosing.units, spare: { ...unit, id: "spare" } }, environs: { ...choosing.environs,
+        [env.id]: { ...choosing.environs[env.id]!, unitIds: [unit.id, "spare"] } } };
+    const targets = buildLegalActionSpace(projectSimStateForSide(targeting, "insurgent", rules), rules).enumerate();
+    assert.equal(targets.length, 2);
+    const targetResult = step(targeting, targets.find(a => a.data?.["targetId"] === "spare")!,
+      EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(targetResult.phase, "mission");
+    assert.ok(targetResult.units[unit.id]);
+    assert.equal(targetResult.units["spare"], undefined);
+    assert.deepEqual(targetResult.environs[env.id]!.missionGroups, [other]);
     const projected = projectSimStateForSide(choosing, "insurgent", rules);
     assert.deepEqual(projected.optionContext, choosing.optionContext);
     assert.equal(projectSimStateForSide(choosing, "hegemony", rules).optionContext, null);
