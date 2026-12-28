@@ -129,6 +129,15 @@ export type ObservedHqViewV2 =
       readonly immutableFacts: readonly ObservedHqImmutableFactV2[];
     };
 
+export interface RebellionContinuation {
+  readonly planetId: string;
+  readonly placements: readonly { readonly environId: string; readonly availableFp: number }[];
+  readonly battles: readonly string[];
+  readonly inCombat?: boolean;
+  readonly cleanupEnvironId?: string;
+  readonly bonusPending?: boolean;
+}
+
 /**
  * Clean V2 role-projected observation snapshot.
  * Strictly omits global `revision`, global `actionCount`, and opponent live HQ flags.
@@ -154,6 +163,7 @@ export interface ObservedStateV2 {
   readonly movedUnitIds?: readonly string[];
   readonly movedOperativeIds?: readonly string[];
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
+  readonly rebellion?: RebellionContinuation | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
@@ -403,6 +413,7 @@ export interface ToObservedStateV2Options {
   readonly movedUnitIds?: readonly string[];
   readonly movedOperativeIds?: readonly string[];
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
+  readonly rebellion?: RebellionContinuation | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
@@ -566,6 +577,7 @@ export function toObservedStateV2(
     ...(options.movedOperativeIds !== undefined ? { movedOperativeIds: [...options.movedOperativeIds] } : {}),
     ...(options.missionDraw !== undefined ? { missionDraw: options.missionDraw && { ...options.missionDraw } } : {}),
     ...(options.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(options.searchResponseContext) } : {}),
+    ...(options.rebellion !== undefined ? { rebellion: deepCloneJson(options.rebellion) } : {}),
     ...(options.leaderContext !== undefined ? { leaderContext: deepCloneJson(options.leaderContext) } : {}),
     ...(options.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(options.itemResponseContext) } : {}),
     ...(options.reactionContext !== undefined ? { reactionContext: deepCloneJson(options.reactionContext) } : {}),
@@ -683,6 +695,7 @@ function applyObservationPatch(
     ...(patch.movedOperativeIds !== undefined ? { movedOperativeIds: [...patch.movedOperativeIds] } : {}),
     ...(patch.missionDraw !== undefined ? { missionDraw: patch.missionDraw && { ...patch.missionDraw } } : {}),
     ...(patch.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(patch.searchResponseContext) } : {}),
+    ...(patch.rebellion !== undefined ? { rebellion: deepCloneJson(patch.rebellion) } : {}),
     ...(patch.leaderContext !== undefined ? { leaderContext: deepCloneJson(patch.leaderContext) } : {}),
     ...(patch.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(patch.itemResponseContext) } : {}),
     ...(patch.reactionContext !== undefined ? { reactionContext: deepCloneJson(patch.reactionContext) } : {}),
@@ -854,6 +867,10 @@ export function createObservationDeltaEvent(
   if (next.searchResponseContext !== undefined &&
       JSON.stringify(prev.searchResponseContext) !== JSON.stringify(next.searchResponseContext)) {
     patch["searchResponseContext"] = deepCloneJson(next.searchResponseContext);
+  }
+  if (next.rebellion !== undefined &&
+      JSON.stringify(prev.rebellion) !== JSON.stringify(next.rebellion)) {
+    patch["rebellion"] = deepCloneJson(next.rebellion);
   }
   if (next.leaderContext !== undefined &&
       JSON.stringify(prev.leaderContext) !== JSON.stringify(next.leaderContext)) {

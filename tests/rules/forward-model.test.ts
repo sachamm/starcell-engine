@@ -2411,6 +2411,34 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(rolled.state.activeDecisionKind, "opcombat.allocateWounds");
     // Resume a capture round, then eliminate its sole attacker in the next round.
     const current = rolled.state.environs[env.id]!;
+    const disabled = step<SimState>({ ...rolled.state, environs: { ...rolled.state.environs,
+      [env.id]: { ...current, operatives: current.operatives.map(op => op.id === "second"
+        ? { ...op, disabledThisPhase: true } : op) } },
+      operativeCombatContext: { ...rolled.state.operativeCombatContext, attackerLoss: 0, requiredWounds: 5, captures: 0 },
+    }, { type: "opcombat.allocateWounds", data: { allocations: { op_inferior_def: 5 } } },
+    EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(disabled.activeDecisionKind, "opcombat.resolveDisabled");
+    assert.equal(disabled.activeDecisionOwnerRole, "hegemony");
+    assert.deepEqual(disabled.operativeCombatContext?.["disabledOperativeIds"], ["second"]);
+    for (const choice of ["capture", "kill"]) {
+      const settled = step(disabled, { type: "opcombat.resolveDisabled", data: { choice } },
+        EnumeratingChanceSource.withFixedChoices([])).state;
+      assert.equal(settled.hasActiveDecision, false);
+      assert.equal(settled.environs[env.id]!.operatives.find(op => op.id === "second")?.lane,
+        choice === "capture" ? "prisoner" : undefined);
+    }
+    for (const die of [0, 5]) {
+      const disengaged = step<SimState>({ ...engaged.state, possessions: createTestCampaign().possessions.possessions,
+        environs: { ...engaged.state.environs, [env.id]: { ...current,
+          operatives: current.operatives.map(op => op.id === "second"
+            ? { ...op, ownedPossessionIds: ["synth_bodyguard"], possessionCount: 1 } : op) } },
+      }, { type: "opcombat.posture", data: { breakOff: "all", declaredItemIds: ["synth_bodyguard"] } },
+      EnumeratingChanceSource.withFixedChoices([0, die]));
+      assert.ok(disengaged.events.some(e => e.kind === "opcombat.disengaged"));
+      assert.equal(disengaged.events.filter(e => e.kind === "possession.breakdown_roll").length, 1);
+      assert.equal(disengaged.state.environs[env.id]!.operatives.find(o => o.id === "second")?.possessionCount,
+        die === 5 ? 0 : 1);
+    }
     const firstRound = step<typeof rolled.state>({
       ...rolled.state, environs: { ...rolled.state.environs, [env.id]: { ...current, operatives: [
         ...current.operatives, { ...env.operatives[1]!, id: "prior", lane: "prisoner" },
@@ -2672,6 +2700,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       { kind: "missions.chooseTarget", context: { eligibleTargetIds: ["tgt_1"] } },
       { kind: "event.chooseForce", context: {} },
       { kind: "event.chooseOption", context: { options: ["opt_a", "opt_b"] } },
+      { kind: "rebellion.attack", context: { environId: firstEnv.id } },
       { kind: "rebellion.attack", context: { eligibleCombatEnvironIds: [firstEnv.id] } },
       { kind: "rebellion.purchase", context: { environId: firstEnv.id, availableFp: 2 } },
       { kind: "turn.replaceTransport", context: { eligibleOperativeIds: [hegOpId] } },
@@ -4358,6 +4387,52 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(passRes.state.phase, "movement");
     assert.equal(passRes.state.environs[envId]!.operatives.find((o) => o.id === "op_medic")!.wounds, 1);
     assert.equal(passRes.state.environs[envId]!.operatives.find((o) => o.id === "op_wounded")!.wounds, 2);
+  });
+
+  it("suspends mission cleanup for rebellion purchases and contested battles", () => {
+    const campaign = createTestCampaign();
+    const base = makeRules("star_system", "disabled");
+    const rules: PublicRules = { ...base, catalog: { ...base.catalog, units: campaign.units,
+      systems: campaign.galaxy.systems, missions: campaign.missions } };
+    const obs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const sim = determinize({ ...obs, phase: "mission", activeTurnRole: "insurgent",
+      planets: obs.planets.map(p => ({ ...p, id: "planet_01", controlState: "hegemony_controlled",
+        environs: p.environs.map((e, i) => ({ ...e, planetId: "planet_01", id: i ? "env_wild" : "env_urban",
+          hasInsurgentCamp: true, missionGroups: i ? [] : [{ id: "reb", role: "insurgent", missionCode: "R",
+            memberIds: [], environId: "env_urban", isCamp: false, accumulatedLetters: 1, aborted: false }],
+        })),
+      })) }, rules, {}, deriveDecisionRng("rebel", 1, 1));
+    const chance = EnumeratingChanceSource.withFixedChoices([3, 3, 3]);
+    const start = step(sim, { type: "missions.bankOrContinue", data: { groupId: "reb", decision: "bank" } }, chance).state;
+    assert.equal(start.activeDecisionKind, "rebellion.purchase");
+    assert.deepEqual(start.rebellion?.placements.map(p => p.availableFp), [2, 1]);
+    assert.equal(start.environs["env_wild"]!.hasInsurgentCamp, false);
+    const actions = (state: SimState) => buildLegalActionSpace(projectSimStateForSide(state, "insurgent", rules), rules).enumerate();
+    const invalid = step(start, { type: "rebellion.purchase", data: {
+      availableFp: 100, unitTemplateIds: ["u_ins_gar", "u_ins_gar", "u_ins_gar"],
+    } }, chance);
+    assert.equal(invalid.state, start);
+    const surge = step<SimState>({ ...sim, planets: { planet_01: { ...sim.planets["planet_01"]!,
+      popularSurgeEnvironId: "env_urban" } } }, { type: "missions.bankOrContinue",
+      data: { groupId: "reb", decision: "bank" } }, chance).state;
+    assert.deepEqual(surge.rebellion?.placements.map(p => p.availableFp), [4, 1]);
+    const overflow = step(surge, { type: "rebellion.purchase", data: {
+      unitTemplateIds: Array(4).fill("u_ins_gar"),
+    } }, chance).state;
+    assert.equal(overflow.withheldRebels?.length, 2);
+    const buy = actions(start).find(a => (a.data?.["unitTemplateIds"] as string[]).length === 2)!;
+    const second = step(start, buy, chance).state;
+    assert.equal(second.environs["env_urban"]!.unitIds.length, start.environs["env_urban"]!.unitIds.length + 2);
+    assert.equal(second.rebellion?.placements[0]?.environId, "env_wild");
+    const attack = step(second, actions(second).find(a => !(a.data?.["unitTemplateIds"] as string[]).length)!, chance).state;
+    assert.equal(attack.activeDecisionKind, "rebellion.attack");
+    const skipped = step(attack, actions(attack).find(a => a.data?.["pass"])!, chance);
+    assert.equal(skipped.state.rebellion, null);
+    assert.ok(!skipped.events.some(e => e.kind === "combat.resolved"));
+    const battle = step(attack, actions(attack).find(a => a.data?.["attack"] === true)!, chance);
+    assert.ok(battle.events.some(e => e.kind === "combat.resolved"));
+    assert.equal(battle.state.rebellion, null);
+    assert.equal(battle.state.missionDraw, null);
   });
 
   it("offers affordable rebellion purchases and skip under the projected FP budget", () => {
@@ -6167,6 +6242,16 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.equal(bank.state.planets[planet.id]!.coupMarker, true);
       assert.equal(bank.state.planets[planet.id]!.loyalty, Math.max(-2, loyalty - 1));
     }
+    const failed = setup("D", 0);
+    const area = failed.environs[env.id]!;
+    const failure = (die: number, aborted = false) => step<SimState>({ ...failed, environs: {
+      ...failed.environs, [env.id]: { ...area, missionGroups: [{ ...area.missionGroups[0]!, missionCode: "A", aborted }] },
+    } }, { type: "missions.drawOrStop", data: { decision: "stop", environId: env.id } },
+    EnumeratingChanceSource.withFixedChoices([die])).state.environs[env.id]!.operatives;
+    assert.equal(failure(0)[0]?.lane, "mission_stack");
+    assert.equal(failure(3)[0]?.lane, "prisoner");
+    assert.equal(failure(5).length, 0);
+    assert.equal(failure(5, true)[0]?.lane, "mission_stack");
     const hazard: SimState = { ...setup("D", 0), creatures: createTestCampaign().galaxy.creatures,
       sentryFallbacks: { one: "creature_noncombat", two: "sentry_1" },
       cardEvents: [{ ...card, urban: { ...card.urban, event: { ...card.urban.event, effects: [{

@@ -13,7 +13,7 @@
  *   and `EnumeratingChanceSource`).
  */
 
-import { resolveCardEvent } from "./mission-event.js";
+import { applyMissionEffects, resolveCardEvent } from "./mission-event.js";
 import { stepOperativeCombat } from "./operative-combat.js";
 import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
@@ -1304,6 +1304,35 @@ function selectWholeUnitCasualties(
   return bestChoice[cap]!;
 }
 
+function continueRebellion<S extends RulesState>(
+  state: S, chance: ChanceSource, events: ForwardModelEvent[],
+): ForwardStepResult<S> {
+  const pending = state.rebellion!;
+  const next: S = { ...state, ...clearDecisionMetadata(state), obsSeq: state.obsSeq + 1 };
+  if (pending.placements.length || pending.battles.length) {
+    return { state: { ...next, hasActiveDecision: true, activeDecisionOwnerRole: "insurgent",
+      activeDecisionKind: pending.placements.length ? "rebellion.purchase" : "rebellion.attack",
+      activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 },
+      events, terminal: false, outcome: null };
+  }
+  const finished: S = { ...next, rebellion: null, planets: recomputePlanetsControl(
+    state, state.planets, state.environs, state.units, [pending.planetId]) };
+  if (state.pendingBankGroupIds?.length) {
+    return { state: { ...finished, hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
+      activeDecisionKind: "missions.bankOrContinue", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 },
+      events, terminal: false, outcome: null };
+  }
+  if (pending.bonusPending) {
+    return { state: { ...finished, hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
+      activeDecisionKind: "missions.bonusOrder", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 },
+      events, terminal: false, outcome: null };
+  }
+  if (!pending.cleanupEnvironId) return { state: finished, events, terminal: false, outcome: null };
+  const result = step(finished, { type: "missions.drawOrStop",
+    data: { decision: "stop", environId: pending.cleanupEnvironId } }, chance);
+  return { ...result, events: [...events, ...result.events] };
+}
+
 /**
  * Pure copy-on-write forward-model step function.
  * Preserves the exact input subtype `S` (including branded `SimState`).
@@ -1941,6 +1970,56 @@ export function step<S extends RulesState>(
       };
     }
 
+    case "rebellion.purchase": {
+      const spawn = state.rebellion;
+      const placement = spawn?.placements[0];
+      const env = placement && state.environs[placement.environId];
+      const ids = data["unitTemplateIds"];
+      if (!spawn || !placement || !env || !Array.isArray(ids) ||
+          (data["environId"] !== undefined && data["environId"] !== env.id)) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      const units = { ...state.units };
+      const unitIds = [...env.unitIds];
+      const withheld = [...(state.withheldRebels ?? [])];
+      let fp = placement.availableFp;
+      let count = unitIds.filter(id => units[id]?.role === "insurgent").length;
+      for (const templateId of ids) {
+        const tpl = state.unitTemplates?.find(t => t.id === templateId && t.role === "insurgent" &&
+          (!t.environAffinity || t.environAffinity === env.environType));
+        if (!tpl || tpl.forcePointCost > fp) return { state, events, terminal: false, outcome: null };
+        fp -= tpl.forcePointCost;
+        const id = "reb_" + state.obsSeq + "_" + (unitIds.length + withheld.length);
+        const unit: RulesUnitState = { id, templateId: tpl.id, role: "insurgent", environId: env.id,
+          environCombat: tpl.environCombat, mobile: tpl.mobile, revealed: true,
+          ...(tpl.environAffinity && { environAffinity: tpl.environAffinity }) };
+        if (count++ >= (env.size ?? Infinity)) withheld.push(unit);
+        else { units[id] = unit; unitIds.push(id); }
+      }
+      const contested = unitIds.length > env.unitIds.length && env.unitIds.some(id => units[id]?.role === "hegemony");
+      events.push({ kind: "rebellion.purchased", data: { environId: env.id, spentFp: placement.availableFp - fp } });
+      return continueRebellion<S>({ ...state, units, withheldRebels: withheld,
+        environs: { ...state.environs, [env.id]: { ...env, unitIds } },
+        rebellion: { ...spawn, placements: spawn.placements.slice(1),
+          battles: contested ? [...spawn.battles, env.id] : spawn.battles } }, chance, events);
+    }
+    case "rebellion.attack": {
+      const spawn = state.rebellion;
+      const id = spawn?.battles[0];
+      if (!spawn || !id) return { state, events, terminal: false, outcome: null };
+      const attack = data["attack"] === true;
+      const next: S = { ...state, rebellion: { ...spawn, battles: spawn.battles.slice(1), inCombat: attack } };
+      if (!attack) return continueRebellion(next, chance, events);
+      const leader: S = { ...next, activeDecisionOwnerRole: "insurgent", activeDecisionKind: "combat.nameLeader",
+        leaderContext: { environId: id, side: "attacker" }, obsSeq: state.obsSeq + 1,
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 };
+      if (state.environs[id]?.operatives.some(op => op.role === "insurgent" && !op.disabledThisPhase &&
+          (op.lane === "mission_stack" || op.lane === "military_stack") &&
+          (state.operativeStatsById?.[op.id]?.leadership ?? 0) > 0)) {
+        return { state: leader, events, terminal: false, outcome: null };
+      }
+      return step(leader, { type: "combat.nameLeader", data: { leaderId: null } }, chance);
+    }
     case "combat.nameLeader": {
       const ctx = state.leaderContext;
       const id = ctx?.["environId"] ?? state.orderedCombatEnvironId;
@@ -2048,7 +2127,7 @@ export function step<S extends RulesState>(
       if (environId === undefined) {
         return { state, events, terminal: false, outcome: null };
       }
-      if (state.resolvedCombatEnvironIds?.includes(environId)) {
+      if (!state.rebellion?.inCombat && state.resolvedCombatEnvironIds?.includes(environId)) {
         return { state, events, terminal: false, outcome: null };
       }
       const env = state.environs[environId];
@@ -2115,7 +2194,7 @@ export function step<S extends RulesState>(
           insUnits.some(unit => unit.environAffinity === env.environType),
         environActionSection: env.actionSection ?? "urban",
         hegemonyHasLeader: hegLeaderRating > 0,
-        isRebellionCombat: false,
+        isRebellionCombat: state.rebellion?.inCombat === true,
         insurgentHasLeader: insLeaderRating > 0,
       });
 
@@ -2282,7 +2361,7 @@ export function step<S extends RulesState>(
         planets: nextPlanets,
         units: nextUnits,
         environs: nextEnvirons,
-        resolvedCombatEnvironIds: [...(state.resolvedCombatEnvironIds ?? []), environId],
+        resolvedCombatEnvironIds: state.rebellion?.inCombat ? state.resolvedCombatEnvironIds ?? [] : [...(state.resolvedCombatEnvironIds ?? []), environId],
         ...(nextEliminated !== undefined ? { eliminatedOperativesByRole: nextEliminated } : {}),
         ...(wasPhasingDeclined
           ? {
@@ -2305,6 +2384,9 @@ export function step<S extends RulesState>(
           removedCount: removedIds.size,
         },
       });
+      if (state.rebellion?.inCombat) {
+        return continueRebellion<S>({ ...nextState, rebellion: { ...state.rebellion, inCombat: false } }, chance, events);
+      }
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
@@ -3004,6 +3086,17 @@ export function step<S extends RulesState>(
         })) {
           return step(state, { type: "missions.bonusOrder", data: { environId: current.id, groupIds: [] } }, chance);
         }
+        if (current) {
+          for (const original of current.missionGroups) {
+            const env = state.environs[current.id]!;
+            const group = env.missionGroups.find(g => g.id === original.id);
+            if (!group || group.aborted || group.role !== state.activeTurnRole) continue;
+            const def = state.missionDefsByKey?.[group.role + ":" + group.missionCode];
+            if (def?.onFailureEffects?.length && group.accumulatedLetters < def.minLetters) {
+              state = applyMissionEffects(state, env, group, def.onFailureEffects, chance, events, step);
+            }
+          }
+        }
         const nextEnvirons = { ...state.environs };
         const env = targetEnvironId && nextEnvirons[targetEnvironId];
         if (env) {
@@ -3122,6 +3215,7 @@ export function step<S extends RulesState>(
       let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
       let nextUnits: Record<UnitId, RulesUnitState> | null = null;
       let nextIntelObjective = state.intelObjective;
+      let spawn: RulesState["rebellion"] = null;
       let reserves = state.reserveOperatives;
       let eliminated = state.eliminatedOperativesByRole;
       const completedGroupIds: string[] = [];
@@ -3258,7 +3352,21 @@ export function step<S extends RulesState>(
             } else if (effect.kind === "start_rebellion") {
               const curPlanets = nextPlanets ?? state.planets;
               const planet = curPlanets[env.planetId];
-              if (planet !== undefined && planet.controlState !== "rebellion") {
+              if (planet && (planet.controlState === "hegemony_controlled" || planet.controlState === "rebellion_stopped")) {
+                const defs = state.encounterSystems?.flatMap(sys => sys.planets).find(p => p.id === planet.id)?.environs;
+                nextEnvirons ??= { ...state.environs };
+                const placements = [];
+                for (const id of [...planet.environIds].sort()) {
+                  const area = nextEnvirons[id];
+                  if (!area) continue;
+                  nextEnvirons[id] = { ...area, hasInsurgentCamp: false };
+                  const rating = defs?.find(e => e.id === id)?.resourceRating ?? 0;
+                  const multiplier = planet.controlState === "rebellion_stopped" ? Number(planet.popularSurgeEnvironId !== null)
+                    : planet.popularSurgeEnvironId === id ? 2 : 1;
+                  if (rating * multiplier > 0) placements.push({ environId: id, availableFp: rating * multiplier });
+                }
+                if (placements.length) spawn = { planetId: planet.id, placements, battles: [] };
+                events.push({ kind: "rebellion.started", data: { planetId: planet.id, placements } });
                 if (nextPlanets === null) nextPlanets = { ...state.planets };
                 nextPlanets[env.planetId] = { ...planet, controlState: "rebellion" };
               }
@@ -3307,7 +3415,7 @@ export function step<S extends RulesState>(
         obsSeq: state.obsSeq + 1,
         deck: nextDeck,
         environs: nextEnvirons ?? state.environs,
-        planets: (nextPlanets || nextUnits) && current
+        planets: !spawn && (nextPlanets || nextUnits) && current
           ? recomputePlanetsControl(state, nextPlanets ?? state.planets, nextEnvirons ?? state.environs,
             nextUnits ?? state.units, [current.planetId])
           : nextPlanets ?? state.planets,
@@ -3334,8 +3442,14 @@ export function step<S extends RulesState>(
       });
       const remaining = missionDraw ? nextState.environs[missionDraw.environId]?.missionGroups
         .filter(g => g.role === state.activeTurnRole && !g.aborted) ?? [] : [];
-      if (!pending.length && missionDraw && (bonus || !remaining.length || missionDraw.drawCount >= drawLimit)) {
-        if (!bonus && remaining.some(g => bonusCount(g) > 0)) {
+      const shouldCleanUp = missionDraw && (bonus || !remaining.length || missionDraw.drawCount >= drawLimit);
+      const bonusPending = !!shouldCleanUp && !bonus && remaining.some(g => bonusCount(g) > 0);
+      if (spawn) {
+        return continueRebellion<S>({ ...nextState, rebellion: { ...spawn,
+          ...(shouldCleanUp && missionDraw && { cleanupEnvironId: missionDraw.environId, bonusPending }) } }, chance, events);
+      }
+      if (!pending.length && missionDraw && shouldCleanUp) {
+        if (bonusPending) {
           return { state: { ...nextState, hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
             activeDecisionKind: "missions.bonusOrder", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
           } as S, events, terminal: false, outcome: null };

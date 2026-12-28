@@ -1,4 +1,4 @@
-import type { ActionEventDef, Condition } from "../../core/campaign.js";
+import type { ActionEventDef, Condition, Effect } from "../../core/campaign.js";
 import type { LoyaltyLevel, PlanetControlState } from "../../core/ids.js";
 import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
 import { makeDieRollNode } from "./chance.js";
@@ -10,7 +10,6 @@ export function resolveCardEvent<S extends RulesState>(
   events: ForwardModelEvent[], step: typeof import("./step.js").step,
 ): S {
   const role = state.activeTurnRole;
-  const enemy = role === "insurgent" ? "hegemony" : "insurgent";
   const history = [...(state.missionEventHistory ?? [])];
   const groups = env.missionGroups.filter(g => g.role === role && !g.aborted && !g.isCamp);
   const matching = groups.filter(g => !event.onlyIfMissionCodesActive || event.onlyIfMissionCodesActive.includes(g.missionCode));
@@ -22,6 +21,19 @@ export function resolveCardEvent<S extends RulesState>(
   const roll = (key: string, count: number) => chance.resolve(makeDieRollNode(event.id + "_" + key, count));
   const target = event.targetScope === "random_mission_group" && groups.length > 1
     ? groups[roll("target", groups.length) - 1]! : matching[0]!;
+  return applyMissionEffects(state, env, target, event.effects, chance, events, step, cardId, event);
+}
+
+export function applyMissionEffects<S extends RulesState>(
+  state: S, env: RulesEnvironState, target: RulesEnvironState["missionGroups"][number], effects: readonly Effect[],
+  chance: ChanceSource, events: ForwardModelEvent[], step: typeof import("./step.js").step,
+  cardId = "", event?: ActionEventDef,
+): S {
+  const role = target.role;
+  const enemy = role === "insurgent" ? "hegemony" : "insurgent";
+  const history = [...(state.missionEventHistory ?? [])];
+  const roll = (key: string, count: number) =>
+    chance.resolve(makeDieRollNode((event?.id ?? "failure_" + target.id) + "_" + key, count));
   let planet = state.planets[env.planetId]!;
   let ops = env.operatives;
   let missions = env.missionGroups;
@@ -54,11 +66,13 @@ export function resolveCardEvent<S extends RulesState>(
       default: return false;
     }
   };
-  if (event.when && !matches(event.when)) return state;
-  history.push("event:" + event.id);
-  if (event.conflictGroup) history.push("conflict:" + event.conflictGroup);
-  events.push({ kind: "mission.event", data: { cardId, eventId: event.id, groupId: target.id } });
-  const queue = [...event.effects];
+  if (event) {
+    if (event.when && !matches(event.when)) return state;
+    history.push("event:" + event.id);
+    if (event.conflictGroup) history.push("conflict:" + event.conflictGroup);
+    events.push({ kind: "mission.event", data: { cardId, eventId: event.id, groupId: target.id } });
+  }
+  const queue = [...effects];
   let encounter: Record<string, unknown> | undefined;
   let search = false;
   const encountered = new Set<string>();

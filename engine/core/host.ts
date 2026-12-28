@@ -1909,7 +1909,19 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const searchFrame = wireReq?.kind === "search.respond" ? this.#state.frameStack?.at(-1) : undefined;
     const itemFrame = wireReq?.kind === "item.respond" || wireReq?.kind === "combat.nameLeader"
       ? this.#state.frameStack?.at(-1) : undefined;
+    const spawn = this.#state.frameStack?.find(f => f.kind === "rebellion_spawn");
+    const sequence = this.#state.frameStack?.find(f => f.kind === "rebellion_combat_sequence");
     const baseV2 = toObservedStateV2(legacy, {
+      rebellion: wireReq && sequence?.kind === "rebellion_combat_sequence" ? {
+        planetId: sequence.planetId, placements: [],
+        battles: sequence.eligibleCombatEnvironIds.filter(id => !sequence.completedEnvironIds.includes(id)),
+        inCombat: wireReq.kind !== "rebellion.attack",
+      } : wireReq?.kind === "rebellion.purchase" && spawn?.kind === "rebellion_spawn" ? {
+        planetId: spawn.planetId, battles: spawn.placedCombatEnvironIds,
+        placements: spawn.remainingPlacementEnvironIds.map(environId => ({
+          environId, availableFp: spawn.fpByEnviron?.[environId] ?? 0,
+        })),
+      } : null,
       searchResponseContext: wireReq?.kind === "search.respond" ? {
         ...wireReq.context,
         ...(searchFrame?.kind === "search" && { targetGroupId: searchFrame.targetGroupId }),

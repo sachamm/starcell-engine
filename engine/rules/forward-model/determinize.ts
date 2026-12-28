@@ -257,6 +257,7 @@ export function determinize(
       readonly maxLetters: number;
       readonly bonusDrawFormula?: import("../../core/campaign.js").BonusDrawFormula;
       readonly multiLetterBehavior: "immediate_single" | "bank_or_continue";
+      readonly onFailureEffects?: readonly import("../../core/campaign.js").Effect[];
       readonly outcomesByLetterCount: Readonly<
         Record<string, readonly import("../../core/campaign.js").Effect[]>
       >;
@@ -268,6 +269,7 @@ export function determinize(
       maxLetters: mDef.maxLetters,
       ...(mDef.bonusDrawFormula?.terms ? { bonusDrawFormula: deepCloneJson(mDef.bonusDrawFormula) } : {}),
       multiLetterBehavior: mDef.multiLetterBehavior,
+      ...(mDef.onFailureEffects && { onFailureEffects: mDef.onFailureEffects }),
       outcomesByLetterCount: mDef.outcomesByLetterCount,
     };
   }
@@ -510,6 +512,7 @@ export function determinize(
     ...(obs.movedOperativeIds !== undefined ? { movedOperativeIds: [...obs.movedOperativeIds] } : {}),
     ...(pendingMissionCard && { pendingMissionCard }),
     ...(obs.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(obs.searchResponseContext) } : {}),
+    ...(obs.rebellion !== undefined ? { rebellion: deepCloneJson(obs.rebellion) } : {}),
     ...(obs.leaderContext !== undefined ? { leaderContext: deepCloneJson(obs.leaderContext) } : {}),
     ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
@@ -532,6 +535,7 @@ export function determinize(
       ? { operativeIntelligenceById }
       : {}),
     ...(rules.catalog.actionCards && { cardEvents: rules.catalog.actionCards }),
+    unitTemplates: rules.catalog.units,
     encounterSystems: rules.catalog.systems,
     ...(rules.catalog.sentryFallbacks && { sentryFallbacks: rules.catalog.sentryFallbacks }),
     transports: rules.catalog.transports,
@@ -870,6 +874,12 @@ export function projectSimStateForSide(
     ...(state.searchResponseContext !== undefined ? {
       searchResponseContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.searchResponseContext ? projectPromptContext(state.activeDecisionKind, state.searchResponseContext) : null,
+    } : {}),
+    ...(state.rebellion !== undefined ? {
+      rebellion: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.rebellion ? deepCloneJson(viewerRole === "insurgent" ? state.rebellion : {
+          planetId: state.rebellion.planetId, placements: [], battles: state.rebellion.battles, inCombat: true,
+        }) : null,
     } : {}),
     ...(state.leaderContext !== undefined ? {
       leaderContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

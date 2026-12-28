@@ -155,6 +155,8 @@ export interface RulesState {
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly movedUnitIds?: readonly UnitId[];
   readonly cardEvents?: PublicCatalog["actionCards"];
+  readonly unitTemplates?: PublicCatalog["units"];
+  readonly withheldRebels?: readonly RulesUnitState[];
   readonly encounterSystems?: PublicCatalog["systems"];
   readonly sentryFallbacks?: PublicCatalog["sentryFallbacks"];
   readonly pendingMissionCard?: string | null;
@@ -212,6 +214,7 @@ export interface RulesState {
         readonly maxLetters: number;
         readonly bonusDrawFormula?: import("../../core/campaign.js").BonusDrawFormula;
         readonly multiLetterBehavior: "immediate_single" | "bank_or_continue";
+        readonly onFailureEffects?: readonly Effect[];
         readonly outcomesByLetterCount: Readonly<Record<string, readonly Effect[]>>;
       }
     >
@@ -225,6 +228,7 @@ export interface RulesState {
   readonly hasActiveDecision: boolean;
   /** Role that owns `activeDecisionKind`/`activeDecisionOrdinal` (never projected to opponent). */
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
+  readonly rebellion?: import("../../core/observation.js").RebellionContinuation | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;

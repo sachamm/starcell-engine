@@ -119,6 +119,13 @@ function getEnvironDef(catalog: PublicCatalog, environId: string) {
   return undefined;
 }
 
+export function rebellionAttackChoices(ctx: Readonly<Record<string, unknown>>) {
+  const ids = typeof ctx["environId"] === "string" ? [ctx["environId"]]
+    : Array.isArray(ctx["eligibleCombatEnvironIds"])
+      ? ctx["eligibleCombatEnvironIds"].filter((id): id is string => typeof id === "string") : [];
+  return [{ pass: true }, ...ids.map(environId => ({ environId, pass: false, attack: true }))];
+}
+
 export function buildRebellionPurchaseOptions(
   catalog: PublicCatalog,
   ctx: Readonly<Record<string, unknown>>,
@@ -759,18 +766,9 @@ export function createIntentKernel(): IntentKernel {
         }
 
         case "rebellion.attack": {
-          const envIds = Array.isArray(ctx["eligibleCombatEnvironIds"])
-            ? (ctx["eligibleCombatEnvironIds"] as readonly string[])
-            : [];
           return {
             mode: "enumerated",
-            actions: [
-              { kind: "rebellion.attack", payload: { pass: true } },
-              ...envIds.map((environId) => ({
-                kind: "rebellion.attack" as const,
-                payload: { environId, pass: false },
-              })),
-            ],
+            actions: rebellionAttackChoices(ctx).map(payload => ({ kind: "rebellion.attack" as const, payload })),
           };
         }
 

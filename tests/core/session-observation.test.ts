@@ -587,6 +587,30 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.deepEqual(folded, insBatch.snapshot);
   });
 
+  it("resumes rebellion budgets from the saved placement frame only for the purchaser", async () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "saved-rebellion");
+    const { catalog } = host.getRoleView("insurgent");
+    const restored = new LocalGameHost({
+      ...host.getStateSnapshot(), phase: "mission",
+      activeDecisionWindow: { mode: "single", prompt: {
+        promptId: "rebel", role: "insurgent", kind: "rebellion.purchase",
+        context: { planetId: "planet_01", environId: "env_01", availableFp: 2 },
+      } },
+      frameStack: [{
+        kind: "rebellion_spawn", frameId: "spawn", planetId: "planet_01",
+        remainingPlacementEnvironIds: ["env_01", "env_02"], fpByEnviron: { env_01: 2, env_02: 1 },
+        withheldUnitIds: [], placedCombatEnvironIds: [],
+      }],
+    }, { catalog });
+    const purchaser = await restored.createPlayerSession("insurgent").getSnapshot();
+    assert.deepEqual(purchaser.rebellion?.placements, [
+      { environId: "env_01", availableFp: 2 }, { environId: "env_02", availableFp: 1 },
+    ]);
+    assert.equal((await restored.createPlayerSession("hegemony").getSnapshot()).rebellion, null);
+  });
+
   it("restores a defender leader decision with the attacker selection and no internal frame data", async () => {
     const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
     assert.ok(loaded.ok);

@@ -4,7 +4,7 @@ import type { DecisionKind } from "../../core/decisions.js";
 import { applyShieldAndMode, clampOpcColumn, lookupSquadProfile, OPC_BREAK_ACTIVE, OPC_BREAK_INACTIVE, operativeDiffBaseColumn } from "../queries/tables.js";
 import { lookupOperativeCrtCell } from "../tables/operative-crt.js";
 import { makeDieRollNode } from "./chance.js";
-import type { ActionPayload, ChanceSource, ForwardStepResult, RulesState } from "./types.js";
+import type { ActionPayload, ChanceSource, ForwardModelEvent, ForwardStepResult, RulesState } from "./types.js";
 
 function ids(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
@@ -70,6 +70,26 @@ export function stepOperativeCombat<S extends RulesState>(
   };
   function result(kind: string, next: DecisionKind | null = null,
     extra: Record<string, unknown> = {}, role: Role = defender): ForwardStepResult<S> {
+    const events: ForwardModelEvent[] = [];
+    if (!next) {
+      for (const id of new Set([...context.declaredAttackerItemIds, ...context.declaredDefenderItemIds])) {
+        const holder = ops.find(op => op.ownedPossessionIds?.includes(id));
+        const item = state.possessions?.find(p => p.id === id)?.modes.find(m =>
+          m.trigger === "on_character_combat" && m.durability.kind === "breakdown" &&
+          m.durability.rollCadence === "per_combat");
+        if (!holder || item?.durability.kind !== "breakdown") continue;
+        const roll = chance.resolve(makeDieRollNode("combat_breakdown_" + id, 6));
+        const brokeDown = item.durability.failOn.includes(roll);
+        events.push({ kind: "possession.breakdown_roll", data: {
+          possessionId: id, modeId: item.id, roll, brokeDown, cadence: "per_combat",
+        } });
+        if (brokeDown && item.durability.returnToDeck) {
+          const ownedPossessionIds = holder.ownedPossessionIds!.filter(pid => pid !== id);
+          ops = ops.map(op => op !== holder ? op : { ...op, ownedPossessionIds,
+            possessionCount: op.possessionCount === null ? null : ownedPossessionIds.length });
+        }
+      }
+    }
     return {
       state: {
         ...state, obsSeq: state.obsSeq + 1, eliminatedOperativesByRole: eliminated,
@@ -78,7 +98,7 @@ export function stepOperativeCombat<S extends RulesState>(
         activeDecisionOrdinal: next ? (state.activeDecisionOrdinal ?? 0) + 1 : null,
         operativeCombatContext: next ? { ...context, ...extra } : null,
       } as S,
-      events: [{ kind, data: { environId: env?.id, mode, objective, round } }],
+      events: [...events, { kind, data: { environId: env?.id, mode, objective, round } }],
       terminal: false, outcome: null,
     };
   }
@@ -90,7 +110,7 @@ export function stepOperativeCombat<S extends RulesState>(
         ops = ops.filter(op => op.id !== target.id);
         eliminated[target.role]++;
       } else {
-        ops = ops.map(op => op.id === target.id ? { ...op, lane: "prisoner" } : op);
+        ops = ops.map(op => op.id === target.id ? { ...op, lane: "prisoner", detected: false } : op);
       }
     }
     return result("opcombat.disabledResolved");
@@ -205,6 +225,11 @@ export function stepOperativeCombat<S extends RulesState>(
   });
   const survivors = participants(defender, context.defenderIds);
   if (!alive || !survivors.length || (creature?.maxRounds !== undefined && round >= creature.maxRounds)) return result("opcombat.finished");
+  if (survivors.length === 1 && survivors[0]!.disabledThisPhase) {
+    const disabledOperativeIds = [survivors[0]!.id];
+    return result("opcombat.roundResolved", "opcombat.resolveDisabled",
+      { disabledOperativeIds, defenderIds: disabledOperativeIds, combatCaptiveIds: [...combatCaptiveIds, ...captured] }, attacker);
+  }
   return result("opcombat.roundResolved", "opcombat.posture", {
     combatCaptiveIds: [...combatCaptiveIds, ...captured],
     creatureWounds: endurance !== undefined ? priorWounds + attackerLoss : 0,

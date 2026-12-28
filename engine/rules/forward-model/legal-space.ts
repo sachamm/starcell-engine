@@ -15,7 +15,7 @@ import { CAMP_ALLOWED_MISSIONS } from "../missions/camp-sweep.js";
 import type { ActionPayload, GameAction } from "../../core/actions.js";
 import { canonicalStringify, compareOrdinal, deepCloneJson } from "../../core/canonical.js";
 import type { WireDecisionRequest } from "../../core/session.js";
-import { listEligibleViewerItems, buildItemResponseOptions, buildReactionOptions, buildRebellionPurchaseOptions } from "../legal/index.js";
+import { rebellionAttackChoices, listEligibleViewerItems, buildItemResponseOptions, buildReactionOptions, buildRebellionPurchaseOptions } from "../legal/index.js";
 import type { ActionBuilder, LegalActionSet } from "../legal/types.js";
 import type {
   ActionCategorySummary,
@@ -1223,13 +1223,7 @@ export function buildLegalActionSpace(
       }
 
       case "rebellion.attack": {
-        actions.push({ type: "rebellion.attack", data: { pass: true } });
-        const envIds = Array.isArray(ctx["eligibleCombatEnvironIds"])
-          ? (ctx["eligibleCombatEnvironIds"] as readonly string[])
-          : [];
-        for (const environId of envIds) {
-          actions.push({ type: "rebellion.attack", data: { environId, pass: false } });
-        }
+        for (const data of rebellionAttackChoices(ctx)) actions.push({ type: "rebellion.attack", data });
         return createLegalActionSpace(actions);
       }
 
@@ -1331,6 +1325,12 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   if (obs.activeDecisionKind === "search.respond" && obs.searchResponseContext) {
     return buildLegalActionSpace(obs, rules, { kind: "search.respond", context: obs.searchResponseContext });
+  }
+  if (obs.activeDecisionKind === "rebellion.purchase" && obs.rebellion?.placements[0]) {
+    return buildLegalActionSpace(obs, rules, { kind: "rebellion.purchase", context: { ...obs.rebellion.placements[0] } });
+  }
+  if (obs.activeDecisionKind === "rebellion.attack" && obs.rebellion?.battles[0]) {
+    return buildLegalActionSpace(obs, rules, { kind: "rebellion.attack", context: { environId: obs.rebellion.battles[0] } });
   }
   if (obs.activeDecisionKind === "combat.nameLeader" && obs.leaderContext) {
     return buildLegalActionSpace(obs, rules, { kind: "combat.nameLeader", context: obs.leaderContext });
