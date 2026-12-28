@@ -5184,4 +5184,223 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       "Expected healing possession choice for owned medikit",
     );
   });
+
+  it("5069462613: submits a nonempty assignment from a live mission prompt", async () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "missions-assign-enum-seed");
+    const ins = host.createPlayerSession("insurgent");
+    const heg = host.createPlayerSession("hegemony");
+    for (let i = 0; i < 12; i++) {
+      const session = (await ins.getActiveDecision()) ? ins : heg;
+      const req = await session.getActiveDecision();
+      assert.ok(req);
+      if (req.kind === "missions.assign") break;
+      const payload = req.kind === "setup.placeForces"
+        ? { operativeEnvironId: session === ins ? "env_04" : "env_01" }
+        : req.kind === "custody.reassignTransport"
+          ? { transportId: req.context["transportId"], ownerOperativeId: null }
+          : req.kind === "ops.move" ? { done: true } : { pass: true };
+      const result = await session.submitDecision({
+        decisionToken: req.decisionToken, action: { kind: req.kind, payload },
+      });
+      assert.ok(result.ok, req.kind);
+    }
+
+    const req = await ins.getActiveDecision();
+    assert.ok(req && req.kind === "missions.assign");
+    const { observed, catalog } = host.getRoleView("insurgent");
+    const rules = { rulesHash: "live-mission", ruleset: catalog.ruleset, catalog };
+    const snapshot = await ins.getSnapshot();
+    const actions = buildLegalActionSpace(snapshot, rules, req).enumerate();
+    const campView = {
+      ...snapshot,
+      planets: snapshot.planets.map(p => ({
+        ...p, controlState: "hegemony_controlled",
+        environs: p.environs.map(e => ({ ...e, operatives: [], hasInsurgentCamp: true })),
+      })),
+    };
+    const campId = campView.planets[0]!.environs[0]!.id;
+    const campActions = buildLegalActionSpace(campView, rules, {
+      kind: req.kind, context: { usableCampEnvironIds: [campId] },
+    });
+    assert.ok(campActions.contains({
+      type: "missions.assign",
+      data: { assignments: [{ environId: campId, missionCode: "D", isCamp: true, memberIds: [] }] },
+    }));
+    for (const action of campActions.enumerate()) {
+      for (const assignment of action.data!["assignments"] as { environId: string }[]) {
+        assert.equal(assignment.environId, campId);
+      }
+    }
+
+    assert.ok(actions.some(a => (a.data?.["assignments"] as unknown[]).length === 0));
+    const kernel = createIntentKernel();
+    for (const action of actions) {
+      const validation = kernel.validateIntent(observed, observed.visiblePrompts![0]!,
+        { kind: "missions.assign", payload: action.data! }, catalog);
+      assert.ok(validation.valid, JSON.stringify(action));
+    }
+    const choice = actions.find(a => (a.data?.["assignments"] as unknown[]).length > 0);
+    assert.ok(choice);
+    const result = await ins.submitDecision({
+      decisionToken: req.decisionToken, action: { kind: req.kind, payload: choice.data! },
+    });
+    assert.ok(result.ok);
+    assert.ok(Object.values(host.getStateSnapshot().board!.missionGroups).some(g => g.memberIds.length > 0));
+  });
+
+  it("5069462616: samples real Action Deck card IDs when particle omits actionDeckOrder and awards matching mission letter", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        actionCards: [
+          {
+            id: "real_card_d",
+            urban: { letters: ["D"], event: { id: "e1", tags: [], targetScope: "environ", effects: [] } },
+            special: { letters: ["D"], event: { id: "e2", tags: [], targetScope: "environ", effects: [] } },
+            wild: { letters: ["D"], event: { id: "e3", tags: [], targetScope: "environ", effects: [] } },
+          },
+        ] as never,
+        missions: [
+          {
+            id: "mis_ins_d",
+            code: "D",
+            role: "insurgent",
+            name: "Diplomacy",
+            allowedForCamp: false,
+            minLetters: 3,
+            maxLetters: 3,
+            multiLetterBehavior: "immediate_single",
+            assignPrerequisites: [],
+            bonusDrawFormula: { kind: "none" },
+            outcomesByLetterCount: { "3": [{ kind: "shift_loyalty", delta: -1 }] },
+            availableTiers: ["star_system"],
+          },
+        ] as never,
+      },
+    };
+    const baseObs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const envId = baseObs.planets[0]!.environs[0]!.id;
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "mission",
+      activeTurnRole: "insurgent",
+      deckSummary: { drawPileCount: 1, discardPileCount: 0, resolvingCount: 0, reservedBonusCount: 0 },
+      planets: [
+        {
+          ...baseObs.planets[0]!,
+          environs: [
+            {
+              ...baseObs.planets[0]!.environs[0]!,
+              missionGroups: [
+                {
+                  id: "grp_d",
+                  role: "insurgent",
+                  environId: envId,
+                  missionCode: "D",
+                  memberIds: ["op_ins_1"],
+                  isCamp: false,
+                  accumulatedLetters: 0,
+                  aborted: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    // Empty particle ({}) -> determinize() MUST populate drawPile with real_card_d (not sim_card_1)
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("sample-real-card-seed", 1, 1));
+    assert.deepEqual(sim.deck?.drawPile, ["real_card_d"]);
+
+    const card = rules.catalog.actionCards![0]!;
+    const largerCatalog = { ...rules.catalog, actionCards: [card, { ...card, id: "second" }, { ...card, id: "third" }] };
+    const sample = () => determinize(
+      { ...obs, deckSummary: { ...obs.deckSummary!, drawPileCount: 3 } },
+      { ...rules, catalog: largerCatalog },
+      { actionDeckOrder: ["second"] },
+      deriveDecisionRng("partial-order", 1, 1),
+    ).deck!.drawPile;
+    const pile = sample();
+    assert.equal(pile[0], "second");
+    assert.deepEqual(new Set(pile), new Set(["real_card_d", "second", "third"]));
+    assert.deepEqual(sample(), pile);
+
+    const drawRes = step(
+      sim,
+      { type: "missions.drawOrStop", data: { decision: "draw" } },
+      new RngChanceSource(deriveDecisionRng("sample-real-card-seed", 2, 1)),
+    );
+    assert.equal(drawRes.state.environs[envId]!.missionGroups[0]!.accumulatedLetters, 1);
+  });
+
+  it("5069462622: reads taxScheduleSlot from catalog.provinces and filters Turn 2 taxation strictly to slot-1 province", () => {
+    const baseRules = makeRules("galactic", "relocatable_extension");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        provinces: [
+          { id: "prov_1", name: "Province 1", capitalPlanetId: "planet_1", taxScheduleSlot: 1, adjacentProvinceIds: ["prov_2"] },
+          { id: "prov_2", name: "Province 2", capitalPlanetId: "planet_2", taxScheduleSlot: 2, adjacentProvinceIds: ["prov_1"] },
+        ],
+        systems: [
+          {
+            id: "sys_1",
+            name: "Sys 1",
+            provinceId: "prov_1",
+            planets: [{ id: "planet_1", name: "P1", taxValue: 3, environs: [{ id: "env_1_a", name: "E1", environType: "urban", actionSection: "urban", size: 2, hidingCapacity: 2, searchModifier: 0 }] }],
+          },
+          {
+            id: "sys_2",
+            name: "Sys 2",
+            provinceId: "prov_2",
+            planets: [{ id: "planet_2", name: "P2", taxValue: 3, environs: [{ id: "env_2_a", name: "E2", environType: "urban", actionSection: "urban", size: 2, hidingCapacity: 2, searchModifier: 0 }] }],
+          },
+        ] as never,
+      },
+    };
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("galactic", "relocatable_extension", "hegemony", 2),
+      turn: 2,
+      turnLimit: 20,
+      phase: "resource_administration",
+      activeTurnRole: "hegemony",
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("province-slots", 1, 1));
+    assert.equal(sim.planets["planet_1"]!.taxScheduleSlot, 1);
+    assert.equal(sim.planets["planet_2"]!.taxScheduleSlot, 2);
+    const actions = buildLegalActionSpace(obs, rules, { kind: "galactic.declareTaxation", context: {} }).enumerate();
+    assert.ok(actions.length > 0);
+    for (const act of actions) {
+      assert.equal(act.data?.["provinceId"], "prov_1", "Turn 2 taxation must strictly target slot-1 province prov_1");
+      const val = validateDeclareTaxation(
+        {
+          turn: 2,
+          resourceAdminSubStage: "taxation",
+          stage: "resource_administration",
+          activeTurnRole: "hegemony",
+          provinces: {
+            prov_1: { id: "prov_1", capitalPlanetId: "planet_1", taxScheduleSlot: 1, taxedThisTurn: false, capitalLost: false },
+            prov_2: { id: "prov_2", capitalPlanetId: "planet_2", taxScheduleSlot: 2, taxedThisTurn: false, capitalLost: false },
+          },
+          planets: {
+            planet_1: { id: "planet_1", provinceId: "prov_1", controlState: "hegemony_controlled", actualController: "hegemony", politicalState: "active", loyalty: 1, taxValue: 3, isCentralGovernmentSeat: false, isProvincialCapital: true },
+            planet_2: { id: "planet_2", provinceId: "prov_2", controlState: "hegemony_controlled", actualController: "hegemony", politicalState: "active", loyalty: 1, taxValue: 3, isCentralGovernmentSeat: false, isProvincialCapital: true },
+          },
+        } as unknown as GalacticState,
+        {
+          kind: "galactic.declareTaxation",
+          provinceId: act.data!["provinceId"] as string,
+          ratesByPlanetId: act.data!["ratesByPlanetId"] as Readonly<Record<string, "full" | "reduced" | "waived">>,
+        },
+      );
+      assert.equal(val.valid, true, `validateDeclareTaxation rejected ${JSON.stringify(act.data)}: ${val.valid ? "ok" : val.reason}`);
+    }
+  });
 });

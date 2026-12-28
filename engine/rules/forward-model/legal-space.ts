@@ -6,6 +6,10 @@
  * depend ONLY on publicly observable state and manifest declaration order.
  */
 
+import type { Condition, MissionDef } from "../../core/campaign.js";
+import type { ObservedPlanetV2, ObservedEnvironV2 } from "../../core/observation.js";
+import { getBaseStat } from "../effects/helpers.js";
+import { CAMP_ALLOWED_MISSIONS } from "../missions/camp-sweep.js";
 import type { ActionPayload, GameAction } from "../../core/actions.js";
 import { canonicalStringify, compareOrdinal, deepCloneJson } from "../../core/canonical.js";
 import type { WireDecisionRequest } from "../../core/session.js";
@@ -17,6 +21,68 @@ import type {
   ObservedStateV2,
   PublicRules,
 } from "./types.js";
+
+// Reject public contradictions. The host resolves unobservable prerequisites.
+// Unknown facts (e.g. private reserve contents) stay unknown under negation.
+function mayMeetMissionPrerequisites(
+  rules: PublicRules, planet: ObservedPlanetV2, env: ObservedEnvironV2,
+  mission: MissionDef, members: readonly string[],
+): boolean {
+  const role = mission.role;
+  const enemy = role === "insurgent" ? "hegemony" : "insurgent";
+  const actor = rules.catalog.characters.find(c => c.id === members[0]);
+  const def = rules.catalog.systems.flatMap(s => s.planets).find(p => p.id === planet.id)
+    ?.environs.find(e => e.id === env.id);
+  function check(c: Condition): boolean | undefined {
+    switch (c.kind) {
+      case "all_of":
+      case "any_of": {
+        const values = c.conditions.map(check);
+        const decisive = c.kind === "any_of";
+        return values.includes(decisive) ? decisive : values.includes(undefined) ? undefined : !decisive;
+      }
+      case "not": {
+        const value = check(c.condition);
+        return value === undefined ? undefined : !value;
+      }
+      case "actor_role": return role === c.role;
+      case "actor_kind": return c.is === (members.length ? "operative_group" : "camp");
+      case "actor_has_tag": return actor?.tags?.includes(c.tag) ?? false;
+      case "actor_min_stat":
+      case "group_any_min_stat": return actor !== undefined && getBaseStat(actor, c.stat) >= c.min;
+      case "mission_code_in": return c.codes.includes(mission.code);
+      case "planet_control_state": return c.states.some(s => s === planet.controlState);
+      case "planet_controlled_by": return planet.actualController ===
+        (c.controller === "actor" ? role : c.controller === "opponent" ? enemy :
+          c.controller === "none" ? "neither" : c.controller);
+      case "co_assigned_mission_can_reach_loyalty":
+        return env.missionGroups.some(g => g.role === role && !g.aborted && c.codes.includes(g.missionCode))
+          ? undefined : false;
+      case "co_located_with": return env.operatives.some(o => o.id === c.operativeId &&
+        (o.lane === "military_stack" || o.lane === "mission_stack"));
+      case "planet_loyalty_in": return planet.loyalty === null ? undefined : c.levels.some(l => l === planet.loyalty);
+      case "has_coup_marker": return planet.coupMarker === c.expected;
+      case "has_coup_rating": return def && (def.coupRating !== null) === c.expected;
+      case "environ_type_in": return def && c.types.includes(def.environType);
+      case "friendly_camp_in_environ": return env.hasInsurgentCamp === c.expected;
+      case "base_state": return planet.actualController === (c.owner === "actor" ? role : enemy)
+        && planet.pdbStatus === c.status && planet.pdbLevel >= (c.minLevel ?? 0);
+      case "enemy_present_in_environ":
+        return (c.unitKind !== "operative" && env.military.some(u => u.role === enemy)) ||
+          (c.unitKind !== "military" && env.operatives.some(o => o.role === enemy &&
+            (o.lane === "military_stack" || o.lane === "mission_stack")));
+      case "friendly_prisoner_present":
+      case "enemy_prisoner_present":
+        return (c.scope === "planet" ? planet.environs : [env]).some(e => e.operatives.some(o =>
+          o.lane === "prisoner" && o.role === (c.kind === "friendly_prisoner_present" ? role : enemy)));
+      case "detected_enemy_operative_present":
+        return (c.scope === "planet" ? planet.environs : [env]).some(e => e.operatives.some(o =>
+          o.role === enemy && (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected))));
+      default: return undefined;
+    }
+  }
+  return mission.assignPrerequisites.every(c => check(c) !== false);
+}
 
 export type ActivePromptHint = Pick<WireDecisionRequest, "kind" | "context">;
 
@@ -209,6 +275,9 @@ function enumerateTaxationActions(
       readonly isCentralGovernmentSeat: boolean;
     }[];
   }
+  const provinceDefById = new Map(
+    (rules.catalog.provinces ?? []).map((pr) => [pr.id, pr] as const),
+  );
   const provincesById = new Map<string, ProvInfo>();
   const provinceOrder: string[] = [];
 
@@ -219,23 +288,26 @@ function enumerateTaxationActions(
       const pRec = pDef as unknown as Record<string, unknown>;
       const provId = typeof pRec["provinceId"] === "string" ? pRec["provinceId"] : sysProvId;
       if (provId === undefined) continue;
+      const provDef = provinceDefById.get(provId);
+      const slot =
+        provDef?.taxScheduleSlot ?? (typeof pRec["taxScheduleSlot"] === "number" ? pRec["taxScheduleSlot"] : null);
       let info = provincesById.get(provId);
       if (info === undefined) {
         info = {
           provinceId: provId,
-          taxScheduleSlot:
-            typeof pRec["taxScheduleSlot"] === "number" ? pRec["taxScheduleSlot"] : null,
+          taxScheduleSlot: slot,
           planets: [],
         };
         provincesById.set(provId, info);
         provinceOrder.push(provId);
-      } else if (info.taxScheduleSlot === null && typeof pRec["taxScheduleSlot"] === "number") {
-        info = { ...info, taxScheduleSlot: pRec["taxScheduleSlot"] };
+      } else if (info.taxScheduleSlot === null && slot !== null) {
+        info = { ...info, taxScheduleSlot: slot };
         provincesById.set(provId, info);
       }
       info.planets.push({
         planetId: pDef.id,
-        isProvincialCapital: pRec["isProvincialCapital"] === true,
+        isProvincialCapital:
+          pRec["isProvincialCapital"] === true || provDef?.capitalPlanetId === pDef.id,
         isCentralGovernmentSeat: pRec["isCentralGovernmentSeat"] === true,
       });
     }
@@ -272,7 +344,7 @@ function enumerateTaxationActions(
   for (const provId of provinceOrder) {
     if (pinnedProvId !== undefined && provId !== pinnedProvId) continue;
     const info = provincesById.get(provId)!;
-    if (scheduledSlot !== null && info.taxScheduleSlot !== null && info.taxScheduleSlot !== scheduledSlot) {
+    if (scheduledSlot !== null && info.taxScheduleSlot !== scheduledSlot) {
       continue;
     }
     // Exclude provinces whose Provincial Capital is lost
@@ -826,6 +898,38 @@ export function buildLegalActionSpace(
 
       case "missions.assign": {
         actions.push({ type: "missions.assign", data: { assignments: [] } });
+        const camps = ctx["usableCampEnvironIds"];
+        const missions = rules.catalog.missions.filter(m =>
+          m.role === role && m.availableTiers.includes(rules.ruleset.tier));
+        for (const planet of obs.planets) {
+          for (const env of planet.environs) {
+            const members = env.operatives.filter(o =>
+              o.role === role && o.lane === "mission_stack" && !o.disabledThisPhase).map(o => o.id);
+            const camp = role === "insurgent" && env.hasInsurgentCamp &&
+              (!Array.isArray(camps) || camps.includes(env.id));
+            if (!members.length && !camp) continue;
+            const targets = env.operatives.filter(o => o.role !== role &&
+              (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected)));
+            for (const mission of missions) {
+              const missionCode = mission.code;
+              if (env.missionGroups.some(g => !g.aborted && g.role === role && g.missionCode === missionCode)) continue;
+              for (const isCamp of [false, true]) {
+                if (isCamp ? !camp || !mission.allowedForCamp || !CAMP_ALLOWED_MISSIONS.includes(missionCode)
+                  : !members.length) continue;
+                const memberIds = isCamp ? [] : members;
+                if (!mayMeetMissionPrerequisites(rules, planet, env, mission, memberIds)) continue;
+                for (const target of missionCode === "A" ? targets : [undefined]) {
+                  const assignment = {
+                    environId: env.id, missionCode, memberIds,
+                    ...(isCamp && { isCamp }),
+                    ...(target && { targetOperativeId: target.id }),
+                  };
+                  actions.push({ type: "missions.assign", data: { assignments: [assignment] } });
+                }
+              }
+            }
+          }
+        }
         return createLegalActionSpace(actions);
       }
 

@@ -6,6 +6,7 @@ import type {
   FactionDef,
   MissionDef,
   PossessionDef,
+  ProvinceDef,
   ScenarioDef,
   SpeciesProfileDef,
   StarSystemDef,
@@ -15,6 +16,17 @@ import type {
 } from "./campaign.js";
 import type { RulesetConfig } from "./config.js";
 import type { ScenarioId } from "./ids.js";
+
+export type PublicProvinceSummary = Pick<
+  ProvinceDef,
+  "id" | "name" | "capitalPlanetId" | "taxScheduleSlot" | "adjacentProvinceIds"
+>;
+
+export function publicProvinceSummary({
+  id, name, capitalPlanetId, taxScheduleSlot, adjacentProvinceIds,
+}: ProvinceDef): PublicProvinceSummary {
+  return { id, name, capitalPlanetId, taxScheduleSlot, adjacentProvinceIds: [...adjacentProvinceIds] };
+}
 
 /**
  * Public campaign catalog safe to share with SeatClient<R>, UI, and AI.
@@ -28,6 +40,8 @@ export interface PublicCatalog {
   readonly turnLimit: number;
   readonly ruleset: RulesetConfig;
   readonly systems: readonly StarSystemDef[];
+  /** Public Galactic province definitions (including taxScheduleSlot & capitalPlanetId). */
+  readonly provinces?: readonly PublicProvinceSummary[];
   readonly speciesProfiles: readonly SpeciesProfileDef[];
   readonly creatures: readonly CreatureDef[];
   readonly factions: readonly FactionDef[];

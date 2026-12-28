@@ -148,6 +148,9 @@ export function determinize(
       readonly taxScheduleSlot?: number;
     }
   >();
+  const provinceById = new Map(
+    (rules.catalog.provinces ?? []).map((pr) => [pr.id, pr] as const),
+  );
   for (const sys of rules.catalog.systems) {
     const sysRec = sys as unknown as Record<string, unknown>;
     const sysProvinceId = typeof sysRec["provinceId"] === "string" ? sysRec["provinceId"] : undefined;
@@ -155,12 +158,19 @@ export function determinize(
       const pRec = pDef as unknown as Record<string, unknown>;
       const provinceId =
         typeof pRec["provinceId"] === "string" ? pRec["provinceId"] : sysProvinceId;
+      const provDef = provinceId !== undefined ? provinceById.get(provinceId) : undefined;
+      const taxScheduleSlot =
+        provDef?.taxScheduleSlot ?? (typeof pRec["taxScheduleSlot"] === "number" ? pRec["taxScheduleSlot"] : undefined);
+      const isProvincialCapital =
+        typeof pRec["isProvincialCapital"] === "boolean"
+          ? pRec["isProvincialCapital"]
+          : provDef !== undefined
+            ? provDef.capitalPlanetId === pDef.id
+            : undefined;
       planetMetaById.set(pDef.id, {
         ...(provinceId !== undefined ? { provinceId } : {}),
         ...(typeof pRec["taxValue"] === "number" ? { taxValue: pRec["taxValue"] } : {}),
-        ...(typeof pRec["isProvincialCapital"] === "boolean"
-          ? { isProvincialCapital: pRec["isProvincialCapital"] }
-          : {}),
+        ...(isProvincialCapital !== undefined ? { isProvincialCapital } : {}),
         ...(typeof pRec["isFirstProvinceCapital"] === "boolean"
           ? { isFirstProvinceCapital: pRec["isFirstProvinceCapital"] }
           : {}),
@@ -170,9 +180,7 @@ export function determinize(
         ...(typeof pRec["isStarFaringHomeworld"] === "boolean"
           ? { isStarFaringHomeworld: pRec["isStarFaringHomeworld"] }
           : {}),
-        ...(typeof pRec["taxScheduleSlot"] === "number"
-          ? { taxScheduleSlot: pRec["taxScheduleSlot"] }
-          : {}),
+        ...(taxScheduleSlot !== undefined ? { taxScheduleSlot } : {}),
       });
       for (const eDef of pDef.environs) {
         const eRec = eDef as unknown as Record<string, unknown>;
@@ -376,9 +384,23 @@ export function determinize(
   let deck: RulesDeckState | null = null;
   if (obs.deckSummary !== null) {
     const drawCount = obs.deckSummary.drawPileCount;
-    const drawPile: string[] = [];
-    for (let i = 0; i < drawCount; i += 1) {
-      drawPile.push(particle.actionDeckOrder?.[i] ?? `sim_card_${i + 1}`);
+    const drawPile = (particle.actionDeckOrder ?? []).slice(0, drawCount);
+    if (drawPile.length < drawCount) {
+      const ids = (rules.catalog.actionCards ?? []).map(card => card.id);
+      const pinned = new Set(drawPile);
+      let pool = ids.filter(id => !pinned.has(id));
+      while (drawPile.length < drawCount) {
+        if (ids.length === 0) {
+          drawPile.push(`sim_card_${drawPile.length + 1}`);
+          continue;
+        }
+        // Draw without replacement until every catalog card has been used.
+        if (pool.length === 0) pool = [...ids];
+        const index = rng.nextInt(pool.length);
+        drawPile.push(pool[index]!);
+        pool[index] = pool[pool.length - 1]!;
+        pool.pop();
+      }
     }
     deck = {
       drawPile,

@@ -817,4 +817,43 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.deepEqual(folded2.phasingDeclinedCombatEnvironIds, []);
     assert.deepEqual(folded2, afterAdvance);
   });
+
+  it("5069462619: synchronizes V2 PlayerSession snapshot, ObservationBatch, and subscribers immediately after legacy submitAction()", async () => {
+    const initialState = createInitialGameState({
+      campaignId: "phase0_custom",
+      scenarioId: "scn_custom",
+      seed: 17,
+      initialPendingDecisions: [{ promptId: "p_1", role: "insurgent", kind: "advance" }],
+    });
+    const host = new LocalGameHost(initialState, {
+      reducer: (state, env) => ({
+        ...state,
+        revision: state.revision + 1,
+        phase: "movement",
+        pendingDecisions: [],
+        actionLog: [
+          ...state.actionLog,
+          { revision: state.revision + 1, turn: state.turn, phase: state.phase, role: env.role, action: env.action },
+        ],
+      }),
+    });
+
+    const session = host.createPlayerSession("insurgent");
+    const received: import("../../engine/core/observation.js").ObservationBatch[] = [];
+    const unsub = session.subscribe((b) => received.push(b));
+
+    const res = host.submitAction({
+      expectedRevision: 0,
+      role: "insurgent",
+      action: { type: "advance", promptId: "p_1" },
+    });
+    unsub();
+
+    assert.equal(res.ok, true);
+    assert.equal((await session.getSnapshot()).phase, "movement");
+    const batch = await session.getObservationBatch(0);
+    assert.equal(batch.snapshot.phase, "movement");
+    assert.equal(received.length, 1, "V2 subscriber must be notified immediately after legacy submitAction()");
+    assert.equal(received[0]!.snapshot.phase, "movement");
+  });
 });

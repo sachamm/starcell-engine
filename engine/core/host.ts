@@ -7,7 +7,7 @@ import type {
 } from "./actions.js";
 import type { UnitTemplateDef } from "./campaign.js";
 import { canonicalStringify, deepCloneJson } from "./canonical.js";
-import type { PublicCatalog } from "./catalog.js";
+import { publicProvinceSummary, type PublicCatalog } from "./catalog.js";
 import type {
   DecisionSubmission,
   OpaqueSaveBlob,
@@ -230,6 +230,7 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
     turnLimit: scenario?.turnLimit ?? 6,
     ruleset: deepCloneJson(ruleset.config),
     systems: deepCloneJson(campaign.galaxy.systems),
+    ...(campaign.galaxy.provinces && { provinces: campaign.galaxy.provinces.map(publicProvinceSummary) }),
     speciesProfiles: deepCloneJson(campaign.galaxy.speciesProfiles),
     creatures: deepCloneJson(campaign.galaxy.creatures),
     factions: deepCloneJson(campaign.factions.factions),
@@ -1685,6 +1686,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
 
     this.#state = nextState;
     this.#stateHashesByRevision[nextState.revision] = computeStateHash(nextState);
+    this.#promptTokens = this.#syncPromptTokens(this.#promptTokens, nextState, null);
+    this.#syncV2Streams(CANONICAL_ROLE_ORDER);
     return {
       ok: true,
       revision: this.#state.revision,

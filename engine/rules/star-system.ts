@@ -1,6 +1,6 @@
 import type { CampaignPack } from "../core/campaign.js";
 import { compareOrdinal, deepCloneJson } from "../core/canonical.js";
-import type { PublicCatalog } from "../core/catalog.js";
+import { publicProvinceSummary, type PublicCatalog } from "../core/catalog.js";
 import type { SeatClient, SessionStorageClient } from "../core/client.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type RulesetConfig } from "../core/config.js";
 import type { DecisionKind } from "../core/decisions.js";
@@ -91,6 +91,7 @@ export function buildPublicCatalog(
     turnLimit: scenario.turnLimit,
     ruleset: deepCloneJson(ruleset ?? scenario.ruleset),
     systems: deepCloneJson(systems),
+    ...(campaign.galaxy.provinces && { provinces: campaign.galaxy.provinces.map(publicProvinceSummary) }),
     speciesProfiles: deepCloneJson(campaign.galaxy.speciesProfiles),
     creatures: deepCloneJson(campaign.galaxy.creatures),
     factions: deepCloneJson(campaign.factions.factions),
