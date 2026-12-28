@@ -584,10 +584,21 @@ export function buildLegalActionSpace(
           return createLegalActionSpace(actions);
         }
 
+        const ctxStrengths =
+          (ctx["eligibleUnitStrengths"] !== null &&
+          typeof ctx["eligibleUnitStrengths"] === "object"
+            ? (ctx["eligibleUnitStrengths"] as Readonly<Record<string, unknown>>)
+            : undefined) ??
+          (ctx["unitStrengthById"] !== null && typeof ctx["unitStrengthById"] === "object"
+            ? (ctx["unitStrengthById"] as Readonly<Record<string, unknown>>)
+            : undefined);
+
         const weights = new Map<string, number>();
         for (const uid of eligibleUnitIds) {
           if (contextKind === "stack_overflow") {
             weights.set(uid, 1);
+          } else if (ctxStrengths !== undefined && typeof ctxStrengths[uid] === "number") {
+            weights.set(uid, ctxStrengths[uid] as number);
           } else {
             let weight = 1;
             for (const env of allEnvirons) {

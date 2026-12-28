@@ -1190,9 +1190,21 @@ export function createIntentKernel(): IntentKernel {
                   ? "defense_fire"
                   : "military_combat";
 
+          const ctxStrengths =
+            (ctx["eligibleUnitStrengths"] !== null &&
+            typeof ctx["eligibleUnitStrengths"] === "object"
+              ? (ctx["eligibleUnitStrengths"] as Readonly<Record<string, unknown>>)
+              : undefined) ??
+            (ctx["unitStrengthById"] !== null && typeof ctx["unitStrengthById"] === "object"
+              ? (ctx["unitStrengthById"] as Readonly<Record<string, unknown>>)
+              : undefined);
           const weights = new Map<string, number>();
           for (const uid of eligibleUnitIds) {
-            weights.set(uid, findUnitLossWeight(view, catalog, uid, contextKind));
+            if (contextKind !== "stack_overflow" && ctxStrengths !== undefined && typeof ctxStrengths[uid] === "number") {
+              weights.set(uid, ctxStrengths[uid] as number);
+            } else {
+              weights.set(uid, findUnitLossWeight(view, catalog, uid, contextKind));
+            }
           }
 
           const options: DecisionOptionEntry[] = [];

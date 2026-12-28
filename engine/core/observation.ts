@@ -833,6 +833,13 @@ export function createObservationDeltaEvent(
     patch["resolvedCombatEnvironIds"] = [...next.resolvedCombatEnvironIds];
   }
   if (
+    JSON.stringify(prev.phasingDeclinedCombatEnvironIds) !==
+      JSON.stringify(next.phasingDeclinedCombatEnvironIds) &&
+    next.phasingDeclinedCombatEnvironIds !== undefined
+  ) {
+    patch["phasingDeclinedCombatEnvironIds"] = [...next.phasingDeclinedCombatEnvironIds];
+  }
+  if (
     JSON.stringify(prev.resolvedSearchKeys) !== JSON.stringify(next.resolvedSearchKeys) &&
     next.resolvedSearchKeys !== undefined
   ) {

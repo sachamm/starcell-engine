@@ -781,4 +781,40 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.equal(folded.deckSummary?.reservedBonusCount, 0);
     assert.equal(folded.deckSummary?.discardPileCount, 2);
   });
+
+  it("5069363196: createObservationDeltaEvent() and foldObservations() preserve adding and clearing phasingDeclinedCombatEnvironIds", async () => {
+    const { createObservationDeltaEvent } = await import("../../engine/core/observation.js");
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const { host } = createStarSystemSession(loaded.value, loaded.value.scenarios[0]!.id, "delta-declined-seed");
+    const base = {
+      ...host.getObservedStateV2("insurgent"),
+      phase: "military_combat",
+      phasingDeclinedCombatEnvironIds: [] as readonly string[],
+    };
+    const afterDecline = {
+      ...base,
+      obsSeq: base.obsSeq + 1,
+      phasingDeclinedCombatEnvironIds: ["env_1_a"],
+    };
+    const afterAdvance = {
+      ...afterDecline,
+      obsSeq: afterDecline.obsSeq + 1,
+      phase: "search",
+      phasingDeclinedCombatEnvironIds: [] as readonly string[],
+    };
+
+    const delta1 = createObservationDeltaEvent(base, afterDecline, afterDecline.obsSeq);
+    const delta2 = createObservationDeltaEvent(afterDecline, afterAdvance, afterAdvance.obsSeq);
+
+    const folded1 = foldObservations(base, [delta1]);
+    assert.deepEqual(folded1.phasingDeclinedCombatEnvironIds, ["env_1_a"]);
+    assert.deepEqual(folded1, afterDecline);
+
+    const folded2 = foldObservations(base, [delta1, delta2]);
+    assert.deepEqual(folded2.phasingDeclinedCombatEnvironIds, []);
+    assert.deepEqual(folded2, afterAdvance);
+  });
 });

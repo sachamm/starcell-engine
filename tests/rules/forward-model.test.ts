@@ -17,6 +17,7 @@ import { lookupSearchCell } from "../../engine/rules/tables/search.js";
 import { computeInsurgentVp, evaluateInstantVictory, evaluateTurnLimitVictory } from "../../engine/rules/victory.js";
 import { compileRuleset } from "../../engine/rules/compile.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
+import { validateRoleSelection } from "../../engine/rules/military/loss-allocation.js";
 import { handleHqInitiateRelocation } from "../../engine/rules/hq/decisions.js";
 import { createInitialHqState } from "../../engine/rules/hq/relocatable.js";
 import { ws3bDomainModule } from "../../engine/rules/missions/module.js";
@@ -4692,5 +4693,210 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.ok(exposedOp !== undefined, "Surviving Hegemony operative must remain in environ");
     assert.equal(exposedOp.lane, "mission_stack", "Surviving exposed operative must move to mission_stack");
     assert.equal(exposedOp.detected, true);
+  });
+
+  it("5069363191: preserves in_transit unit strengths when enumerating loss.allocateTransit and passes validateRoleSelection()", () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const { host } = createStarSystemSession(campaign, "scn_flashpoint", "transit-loss-seed");
+    const roleView = host.getRoleView("insurgent");
+    const rules: PublicRules = {
+      rulesHash: "transit_loss_test",
+      ruleset: roleView.catalog.ruleset,
+      catalog: roleView.catalog,
+    };
+
+    const str2Template = campaign.units.find((u) => u.environCombat >= 2);
+    assert.ok(str2Template !== undefined, "Expected a strength >= 2 unit template in minimal-sandbox");
+    const unitStrength = str2Template.environCombat;
+
+    // Build an observation where u_transit is in_transit (NOT present in any environ's military list)
+    const obsV2 = host.getObservedStateV2("insurgent");
+    const space = buildLegalActionSpace(obsV2, rules, {
+      kind: "loss.allocateTransit",
+      context: {
+        context: "defense_fire",
+        lossCeiling: unitStrength,
+        maxFeasibleRemoval: unitStrength,
+        eligibleUnitIds: ["u_transit_1"],
+        eligibleUnitStrengths: { u_transit_1: unitStrength },
+      },
+    });
+    const actions = space.enumerate();
+    assert.equal(actions.length, 1);
+    assert.deepEqual(actions[0]!.data, { unitIds: ["u_transit_1"] });
+
+    // Verify validateRoleSelection() accepts the enumerated unitIds against an authoritative in_transit unit
+    const rawState = host.getStateSnapshot();
+    const stateWithTransit = {
+      ...rawState,
+      board: {
+        ...rawState.board!,
+        units: {
+          ...rawState.board!.units,
+          u_transit_1: {
+            id: "u_transit_1",
+            templateId: str2Template.id,
+            role: "insurgent" as const,
+            status: "in_transit" as const,
+            environId: null,
+            originEnvironId: null,
+            movedThisSegment: false,
+            reactedThisSegment: false,
+            revealed: true,
+          },
+        },
+      },
+    };
+    const check = validateRoleSelection(
+      stateWithTransit,
+      campaign,
+      "defense_fire",
+      ["u_transit_1"],
+      unitStrength,
+      unitStrength,
+      actions[0]!.data!["unitIds"] as readonly string[],
+    );
+    assert.equal(check.valid, true, `validateRoleSelection rejected enumerated transit loss: ${JSON.stringify(check)}`);
+  });
+
+  it("5069363202: ops.begin_movement stays in movement phase and keeps movement actions available", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 1),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      hasActiveDecision: true,
+      activeDecisionKind: "ops.begin_movement",
+      activeDecisionOrdinal: 1,
+    };
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("begin-move-seed", 1, 1));
+    const res = step(
+      sim,
+      { type: "ops.begin_movement", data: { pass: true } },
+      new RngChanceSource(deriveDecisionRng("begin-move-seed", 2, 1)),
+    );
+    assert.equal(res.state.phase, "movement", "ops.begin_movement must stay in movement (not advance to reaction)");
+    assert.equal(res.state.activeDecisionKind, "ops.move");
+    assert.equal(res.events.some((e) => e.kind === "movement.begun"), true);
+
+    const postObs = projectSimStateForSide(res.state, "insurgent", rules);
+    const moveSpace = buildLegalActionSpace(postObs, rules, { kind: "ops.move", context: {} });
+    assert.equal(
+      moveSpace.enumerate().some((a) => a.type === "ops.move" && a.data?.["pass"] !== true),
+      true,
+      "Movement actions must remain available after ops.begin_movement",
+    );
+  });
+
+  it("5069363208: computes ordinary search hiding value from operative intelligence + environ.size - hiderCount (matching buildSearchProfile)", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        systems: [
+          {
+            id: "sys_1",
+            name: "Sys 1",
+            planets: [
+              {
+                id: "planet_1",
+                name: "Planet 1",
+                environs: [
+                  {
+                    id: "env_1_a",
+                    name: "Size 2 Env",
+                    environType: "urban",
+                    actionSection: "urban",
+                    size: 2,
+                    hidingCapacity: 2,
+                    searchModifier: 0,
+                  },
+                ],
+              },
+            ],
+          },
+        ] as never,
+        characters: [
+          { id: "op_hider", name: "Mastermind", role: "insurgent", combat: 2, endurance: 3, intelligence: 6 },
+          { id: "op_searcher", name: "Scout", role: "hegemony", combat: 2, endurance: 3, intelligence: 4 },
+        ] as never,
+      },
+    };
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
+      phase: "search",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_searcher",
+                  role: "hegemony",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_hider",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: true,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: null,
+                  possessionCount: null,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("intel-hiding-seed", 1, 1));
+    // Search value = 4, Hiding value = max(6) + size(2) - count(1) = 7 (row "6-7", col "4-6" => threshold 1).
+    // Die 2 (index 1) MUST FAIL (found: false)!
+    const res = step(
+      sim,
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searcherIds: ["op_searcher"] } },
+      EnumeratingChanceSource.withFixedChoices([1]),
+    );
+    const evt = res.events.find((e) => e.kind === "search.resolved");
+    assert.ok(evt !== undefined);
+    assert.equal(evt.data["searchValue"], 4);
+    assert.equal(evt.data["hidingValue"], 7, "Hiding value must be max(6) + size(2) - count(1) = 7");
+    assert.equal(evt.data["found"], false, "Die 2 against threshold 1 (SV 4, HV 7) must fail");
   });
 });

@@ -1295,6 +1295,26 @@ export function step<S extends RulesState>(
   const events: ForwardModelEvent[] = [];
 
   switch (action.type) {
+    case "ops.begin_movement": {
+      // 5069363202: Keep movement phase active after ops.begin_movement and transition prompt to ops.move
+      const nextState = {
+        ...state,
+        obsSeq: state.obsSeq + 1,
+        hasActiveDecision: true,
+        ...(state.activeDecisionOwnerRole !== undefined
+          ? {
+              activeDecisionKind: "ops.move" as const,
+              activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+            }
+          : {}),
+      } as S;
+      events.push({
+        kind: "movement.begun",
+        data: { role: state.activeTurnRole, phase: state.phase },
+      });
+      return { state: nextState, events, terminal: false, outcome: null };
+    }
+
     case "ops.move":
     case "move_unit": {
       if (data["pass"] === true || data["done"] === true) {
@@ -2269,14 +2289,26 @@ export function step<S extends RulesState>(
         computedHidingValue = data["hidingValue"];
       } else if (action.type === "hq.sweep") {
         computedHidingValue = (env?.hidingCapacity ?? 2) + 2;
+      } else if (env !== undefined) {
+        // 5069363208: Match buildSearchProfile() exact formula:
+        // max(hider.intelligence) + environ.size - hidingOperativeCount
+        const hidingOps = env.operatives.filter(
+          (op) => op.role !== searchingRole && op.lane === "mission_stack",
+        );
+        let maxIntelligence = 0;
+        for (const op of hidingOps) {
+          const effInt =
+            state.operativeStatsById?.[op.id]?.intelligence ??
+            state.operativeIntelligenceById?.[op.id] ??
+            1;
+          if (effInt > maxIntelligence) {
+            maxIntelligence = effInt;
+          }
+        }
+        const environSize = env.size ?? env.hidingCapacity ?? 1;
+        computedHidingValue = maxIntelligence + environSize - hidingOps.length;
       } else {
-        const targetCount =
-          env !== undefined
-            ? env.operatives.filter(
-                (op) => op.role !== searchingRole && op.detected && op.lane === "mission_stack",
-              ).length
-            : 0;
-        computedHidingValue = (env?.hidingCapacity ?? 1) + Math.max(0, targetCount - 1);
+        computedHidingValue = 1;
       }
 
       const searchCell = lookupSearchCell(
