@@ -1027,22 +1027,8 @@ export function createRulesQuerySet(
           if (milStr <= 0) {
             return { kind: "unknown", reason: "incomplete_draft" };
           }
-          let hasLeader = false;
-          for (const op of loc.environ.operatives) {
-            if (op.role !== enemyRole || op.lane !== "military_stack") continue;
-            const c = findChar(catalog, op.id);
-            if (op.statModifiers === undefined || c === undefined) {
-              return { kind: "unknown", reason: "incomplete_draft" };
-            }
-            hasLeader ||= getEffectiveOperativeStat(
-              { wounds: op.wounds, activeModifiers: op.statModifiers }, c, "leadership",
-            ) >= 1;
-          }
-          attackerCombat = lookupSquadProfile(
-            milStr,
-            hasLeader,
-            catalog.ruleset.tableOverrides,
-          ).combat;
+          // Leadership changes squad endurance only. Break-off needs no private leader stats.
+          attackerCombat = lookupSquadProfile(milStr, false, catalog.ruleset.tableOverrides).combat;
         } else if (source === "operatives") {
           const attIds: readonly OperativeId[] =
             params.attackerIds ??

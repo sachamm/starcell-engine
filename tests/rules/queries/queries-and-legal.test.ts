@@ -125,6 +125,7 @@ function createRichCatalogAndView(): { readonly catalog: PublicCatalog; readonly
                 detected: true,
                 actedThisTurn: false,
                 disabledThisPhase: false,
+                statModifiers: [],
                 ownedPossessionIds: ["pos_shield"],
                 possessionCount: 1,
                 transportId: "tr_1",
@@ -244,6 +245,24 @@ test("All 18 RulesQuerySet methods return structured previews, exact popular_sur
     source: "operatives",
   });
   assert.equal(bo.kind, "unknown"); // Opposing modifiers are private.
+
+  const squadView: ObservedState = {
+    ...view,
+    planets: view.planets!.map((planet) => ({
+      ...planet,
+      environs: planet.environs.map((env) => ({
+        ...env,
+        operatives: env.operatives.map((op) => op.role === "hegemony"
+          ? { ...op, lane: "military_stack" as const, disabledThisPhase: true }
+          : op),
+      })),
+    })),
+  };
+  const squad = queries.previewBreakOff(squadView, catalog, {
+    environId: "env_01", attempt: "all", activeDefenderIds: ["op_ins_1"], source: "squad",
+  });
+  assert.equal(squad.kind, "exact");
+  assert.equal(squad.value.failedActivePenaltyShift, 1);
 
   // 8. previewMissionSummary
   const ms = queries.previewMissionSummary(view, catalog, {
