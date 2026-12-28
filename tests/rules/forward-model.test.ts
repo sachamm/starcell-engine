@@ -4246,4 +4246,100 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.ok(milAlly !== undefined);
     assert.equal(milAlly.detected, false, "military_stack operatives must not be affected by mission-stack contagion");
   });
+
+  it("5069261102 & 5069261105: uses buildDetectionProfile (Level 2 -2 shift => Dd on evasion 3 die 3) and clears damaged transportId on landing", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "insurgent", 2),
+      phase: "movement",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 2,
+          coupMarker: false,
+          pdbLevel: 2,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_pilot",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: "tr_damaged",
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+        {
+          id: "planet_2",
+          controlState: "insurgent_controlled",
+          actualController: "insurgent",
+          loyalty: -2,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_2_a",
+              planetId: "planet_2",
+              military: [],
+              operatives: [],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("lvl2-dd-seed", 1, 1));
+    // Evasion 3 on Level 2 PDB shifts col 3 ("3") by -2 => col 1 ("1"), where die 3 (index 2) is "Dd" (NOT "D*")!
+    const res = step(
+      sim,
+      {
+        type: "ops.move",
+        data: {
+          mode: "transport",
+          originEnvironId: "env_1_a",
+          destinationEnvironId: "env_2_a",
+          pilotId: "op_pilot",
+          passengerIds: ["op_pilot"],
+          transportId: "tr_damaged",
+          evasion: 3,
+        },
+      },
+      EnumeratingChanceSource.withFixedChoices([2]),
+    );
+    const detEvt = res.events.find((e) => e.kind === "detection.resolved");
+    assert.ok(detEvt !== undefined);
+    assert.equal(detEvt.data["columnKey"], "1", "Level 2 PDB must shift evasion 3 by -2 to column '1'");
+    assert.equal(detEvt.data["outcome"], "Dd", "Column '1' die 3 must yield Dd (not D)");
+
+    const landed = res.state.environs["env_2_a"]!.operatives.find((o) => o.id === "op_pilot");
+    assert.ok(landed !== undefined, "Pilot survives single Dd and lands at dstEnv");
+    assert.equal(landed.detected, true);
+    assert.equal(landed.transportId, null, "Damaged transport must be cleared from surviving pilot on landing");
+  });
 });

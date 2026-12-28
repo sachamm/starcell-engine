@@ -714,4 +714,63 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.equal(hegBatches[0]!.snapshot.phase, "game_over");
     assert.equal(hegBatches[0]!.snapshot.terminalOutcome?.reason, "concession");
   });
+
+  it("5069261108: concede() cleans up active actionDeck resolving/reservedBonusBatches before clearing frames so invariants & exportSave/importSave succeed", async () => {
+    const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
+    const loaded = loadCampaignPackFromDir(campaignDir);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    const campaign = loaded.value;
+    const scenarioId = campaign.scenarios[0]!.id;
+
+    const { host: baseHost } = createStarSystemSession(campaign, scenarioId, "concede-deck-cleanup-seed");
+    const baseState = baseHost.getStateSnapshot();
+    assert.ok(baseState.actionDeck !== undefined && baseState.actionDeck.drawPile.length >= 2);
+    const [cardA, cardB, ...restDraw] = baseState.actionDeck.drawPile;
+
+    // Simulate a mid-mission state with active mission frame + cards in resolving and reservedBonusBatches
+    const midMissionState = {
+      ...baseState,
+      frameStack: [
+        ...(baseState.frameStack ?? []),
+        {
+          frameId: "frame_mission_test",
+          kind: "mission_card" as const,
+          environId: "env_1",
+          cardId: cardA!,
+          eventCursor: 0,
+          letterCursor: 0,
+          isBonusDraw: false,
+          returnStage: "draw",
+        } as unknown as import("../../engine/core/frames.js").ResolutionFrame,
+      ],
+      actionDeck: {
+        ...baseState.actionDeck,
+        drawPile: restDraw,
+        resolving: [cardA!],
+        reservedBonusBatches: { grp_1: [cardB!] },
+      },
+    };
+
+    const catalog = baseHost.getRoleView("insurgent").catalog;
+    const midHost = new LocalGameHost(midMissionState, { catalog });
+    const concedeRes = await midHost.createPlayerSession("insurgent").concede();
+    assert.equal(concedeRes.ok, true);
+
+    // Check invariants on conceded state directly
+    const { checkStateInvariants } = await import("../../engine/core/invariants.js");
+    const postState = midHost.getStateSnapshot();
+    const inv = checkStateInvariants(postState);
+    assert.equal(inv.ok, true, `Expected zero invariant violations after concede, got ${JSON.stringify(inv)}`);
+    assert.equal(postState.actionDeck?.resolving.length, 0);
+    assert.deepEqual(postState.actionDeck?.reservedBonusBatches, {});
+    assert.equal(postState.actionDeck?.discardPile.includes(cardA!), true);
+    assert.equal(postState.actionDeck?.discardPile.includes(cardB!), true);
+
+    // Export -> import into a fresh host must succeed without INVARIANT_VIOLATION
+    const blob = midHost.exportSave();
+    const fresh = createStarSystemSession(campaign, scenarioId, "concede-deck-cleanup-seed");
+    fresh.host.importSave(blob);
+    assert.equal(fresh.host.getStateSnapshot().phase, "game_over");
+  });
 });

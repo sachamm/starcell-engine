@@ -2145,7 +2145,31 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       action: { type: "session.concede", data: { concedingRole: role } },
     };
 
-    const nextBoard =
+    // Clean up frame-dependent actionDeck zones before clearing frameStack (5069261108)
+    let nextActionDeck = this.#state.actionDeck;
+    if (nextActionDeck !== undefined) {
+      const stranded: string[] = [...nextActionDeck.resolving];
+      const batchKeys = Object.keys(nextActionDeck.reservedBonusBatches).sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      );
+      for (const batchKey of batchKeys) {
+        const cards = nextActionDeck.reservedBonusBatches[batchKey];
+        if (cards !== undefined && cards.length > 0) {
+          stranded.push(...cards);
+        }
+      }
+      if (stranded.length > 0 || batchKeys.length > 0) {
+        nextActionDeck = {
+          ...nextActionDeck,
+          discardPile: [...nextActionDeck.discardPile, ...stranded],
+          resolving: [],
+          reservedBonusBatches: {},
+        };
+      }
+    }
+
+    // Clean up any in_transit board entities before clearing frameStack so invariants hold
+    let nextBoard =
       this.#state.board !== undefined
         ? {
             ...this.#state.board,
@@ -2153,6 +2177,61 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
             outcome,
           }
         : undefined;
+    if (nextBoard !== undefined) {
+      let unitsChanged = false;
+      const cleanedUnits = { ...nextBoard.units };
+      for (const [uid, unit] of Object.entries(nextBoard.units)) {
+        if (unit.status === "in_transit") {
+          unitsChanged = true;
+          cleanedUnits[uid] = {
+            ...unit,
+            status: "pool",
+            environId: null,
+            originEnvironId: null,
+          };
+        }
+      }
+      let opsChanged = false;
+      const cleanedOps = { ...nextBoard.operatives };
+      for (const [oid, op] of Object.entries(nextBoard.operatives)) {
+        if (op.lane === "in_transit") {
+          opsChanged = true;
+          cleanedOps[oid] = {
+            ...op,
+            lane: "reserve",
+            environId: null,
+          };
+        }
+      }
+      let trChanged = false;
+      const cleanedTr = { ...nextBoard.transports };
+      for (const [tid, tr] of Object.entries(nextBoard.transports)) {
+        if (tr.zone === "in_transit") {
+          trChanged = true;
+          cleanedTr[tid] = {
+            ...tr,
+            zone: "deck",
+            environId: null,
+            ownerOperativeId: null,
+          };
+          if (tr.ownerOperativeId !== null && cleanedOps[tr.ownerOperativeId]?.transportId === tid) {
+            opsChanged = true;
+            cleanedOps[tr.ownerOperativeId] = {
+              ...cleanedOps[tr.ownerOperativeId]!,
+              transportId: null,
+            };
+          }
+        }
+      }
+      if (unitsChanged || opsChanged || trChanged) {
+        nextBoard = {
+          ...nextBoard,
+          ...(unitsChanged ? { units: cleanedUnits } : {}),
+          ...(opsChanged ? { operatives: cleanedOps } : {}),
+          ...(trChanged ? { transports: cleanedTr } : {}),
+        };
+      }
+    }
 
     const prevViewRevs = this.#state.viewRevisions ?? { insurgent: 0, hegemony: 0 };
     const nextState: GameState = {
@@ -2162,6 +2241,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       pendingDecisions: [],
       activeDecisionWindow: null,
       ...(this.#state.frameStack !== undefined ? { frameStack: [] } : {}),
+      ...(nextActionDeck !== undefined ? { actionDeck: nextActionDeck } : {}),
       actionLog: [...this.#state.actionLog, recorded],
       viewRevisions: {
         insurgent: prevViewRevs.insurgent + 1,

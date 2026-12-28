@@ -15,6 +15,7 @@
 
 import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
+import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../core/config.js";
 import type { EnvironId, LoyaltyLevel, PdbLevel, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../../core/planet-control.js";
@@ -26,8 +27,8 @@ import {
   type TaxRateChoice,
 } from "../queries/galactic-queries.js";
 import {
-  evasionToColumnIndex,
-  lookupDetectionCell,
+  buildDetectionProfile,
+  resolveDetectionRoll,
 } from "../tables/detection.js";
 import {
   buildMilitaryCombatProfile,
@@ -1408,6 +1409,21 @@ export function step<S extends RulesState>(
               : [{ leg: "intra_planet", planetId: dstEnv.planetId }];
 
           const evasion = typeof data["evasion"] === "number" ? data["evasion"] : 3;
+          const maneuver =
+            typeof data["maneuver"] === "number"
+              ? data["maneuver"]
+              : evasion >= 2
+                ? Math.ceil(evasion / 2)
+                : 0;
+          const pilotNavigation =
+            typeof data["pilotNavigation"] === "number"
+              ? Math.max(1, data["pilotNavigation"])
+              : evasion >= 2
+                ? Math.floor(evasion / 2)
+                : 1;
+          const evasionExtraShift =
+            typeof data["maneuver"] !== "number" && evasion <= 0 ? -1 : 0;
+
           for (const { leg, planetId } of legs) {
             if (eliminatedInTransit) break;
             const planet = state.planets[planetId];
@@ -1417,31 +1433,38 @@ export function step<S extends RulesState>(
               planet.actualController !== "neither" &&
               planet.pdbStatus === "up"
             ) {
-              const detDie = chance.resolve(makeDieRollNode(`detect_${leg}_${planetId}`, 6));
-              const colIdx = Math.max(
-                0,
-                evasionToColumnIndex(evasion) - (planet.pdbLevel === 2 ? 1 : 0),
-              );
-              const detCell = lookupDetectionCell(colIdx, detDie, state.tableOverrides);
+              const profile = buildDetectionProfile({
+                maneuver,
+                pilotNavigation,
+                baseLevel: Math.max(0, Math.min(2, planet.pdbLevel)) as PdbLevel,
+                alreadyDetected: detectedOnArrival,
+                ...(evasionExtraShift !== 0 ? { extraColumnShift: evasionExtraShift } : {}),
+                config: DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+              });
+              const detDie = profile.consumesRng
+                ? chance.resolve(makeDieRollNode(`detect_${leg}_${planetId}`, 6))
+                : 1;
+              const detRes = resolveDetectionRoll(profile, detDie, state.tableOverrides);
               events.push({
                 kind: "detection.resolved",
                 data: {
                   leg,
                   planetId,
                   die: detDie,
-                  outcome: detCell.outcome,
+                  columnKey: profile.finalColumnKey,
+                  outcome: detRes.outcome,
                 },
               });
-              if (detCell.outcome === "E") {
+              if (detRes.outcome === "E") {
                 eliminatedInTransit = true;
-              } else if (detCell.outcome === "Dd") {
+              } else if (detRes.outcome === "Dd") {
                 if (shipDamaged) {
                   eliminatedInTransit = true;
                 } else {
                   shipDamaged = true;
                   detectedOnArrival = true;
                 }
-              } else if (detCell.outcome === "D") {
+              } else if (detRes.outcome === "D") {
                 detectedOnArrival = true;
               }
             } else if (leg === "departure") {
@@ -1465,12 +1488,23 @@ export function step<S extends RulesState>(
               curElim.hegemony + (moverRole === "hegemony" ? sameRoleOps.length : 0),
           };
         } else {
-          const arrivedOps = sameRoleOps.map((o) => ({
-            ...o,
-            environId: toEnvironId,
-            actedThisTurn: true,
-            detected: mode === "foot" ? false : detectedOnArrival,
-          }));
+          const usedTransportId =
+            typeof data["transportId"] === "string" ? data["transportId"] : undefined;
+          const usedPilotId = typeof data["pilotId"] === "string" ? data["pilotId"] : undefined;
+          const arrivedOps = sameRoleOps.map((o) => {
+            const losesTransport =
+              shipDamaged &&
+              ((usedTransportId !== undefined && o.transportId === usedTransportId) ||
+                (usedPilotId !== undefined && o.id === usedPilotId) ||
+                (usedTransportId === undefined && usedPilotId === undefined && o.transportId !== null));
+            return {
+              ...o,
+              environId: toEnvironId,
+              actedThisTurn: true,
+              detected: mode === "foot" ? false : detectedOnArrival,
+              ...(losesTransport ? { transportId: null } : {}),
+            };
+          });
           nextDstOps = applyMissionStackContagion([...dstEnv.operatives, ...arrivedOps], moverRole);
         }
 
