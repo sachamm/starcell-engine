@@ -4582,6 +4582,7 @@ test("Break-off counts a declared combat bonus once and keeps unrelated modifier
 test("missions.assign options and intents match live stat prerequisites with bonuses, penalties and wounds", () => {
   const sandbox = loadSandbox();
   const id = "op_ins_01";
+  const lead = "op_ins_02";
   const environId = "env_01";
   for (const [stat, base, wounds, delta, effective, baseOnly] of [
     ["intelligence", 1, 0, 3, true, false],
@@ -4596,7 +4597,8 @@ test("missions.assign options and intents match live stat prerequisites with bon
     } as const;
     const campaign: CampaignPack = {
       ...sandbox,
-      characters: sandbox.characters.map((c) => c.id === id ? { ...c, [stat]: base } : c),
+      characters: sandbox.characters.map((c) =>
+        c.id === id || c.id === lead ? { ...c, [stat]: c.id === id ? base : 1 } : c),
       missions: sandbox.missions.map((m) =>
         m.role === "insurgent" && (m.code === "I" || m.code === "D" || m.code === "S")
           ? { ...m, assignPrerequisites: [prerequisites[m.code]] } : m),
@@ -4612,6 +4614,7 @@ test("missions.assign options and intents match live stat prerequisites with bon
       board: {
         ...snap.board!,
         operatives: {
+          [lead]: { ...snap.board!.operatives[lead]!, environId, lane: "mission_stack", wounds: 0, activeModifiers: [] },
           [id]: {
             ...snap.board!.operatives[id]!, environId, lane: "mission_stack", wounds,
             activeModifiers: [{ id: "mod", sourceId: "effect", stat, delta, duration: "phase", appliesTo: "owner" }],
@@ -4634,8 +4637,12 @@ test("missions.assign options and intents match live stat prerequisites with bon
       const label = [missionCode, stat, base, wounds, delta].join(" ");
       assert.equal(live, expected, label);
       assert.equal(menu.options.find((o) => o.id === "mission_" + missionCode)?.enabled, live, label);
-      const payload = { assignments: [{ missionCode, environId, memberIds: [id] }] };
-      assert.equal(kernel.intents.validateIntent(view, prompt, { kind: "missions.assign", payload }, catalog).valid, live, label);
+      // Only the second member can qualify in the pair. An actor check must still use the lead.
+      for (const memberIds of [[id], [lead, id]]) {
+        const payload = { assignments: [{ missionCode, environId, memberIds }] };
+        const valid = kernel.intents.validateIntent(view, prompt, { kind: "missions.assign", payload }, catalog).valid;
+        assert.equal(valid, live && (missionCode !== "I" || memberIds[0] === id), label);
+      }
     }
   }
 });
