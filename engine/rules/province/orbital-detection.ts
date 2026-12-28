@@ -133,8 +133,8 @@ export function buildOrbitalDetectionProfile(
     }
   } else {
     // PDB is `down` or `absent`
-    if (hasScannerPenalty) {
-      // Level 0 `down` (or absent/down) with scanner `-1` -> doubly suppressed (10 needed, 13 first shift)
+    // R-P2-13: Restrict `doubly_suppressed` strictly to Level 0 `down` or absent PDB (`pdbLevel === 0 || pdbLevel === null`)
+    if (hasScannerPenalty && (input.pdbLevel === 0 || input.pdbLevel === null)) {
       posture = "doubly_suppressed";
     } else {
       posture = "pdb_down_or_absent";

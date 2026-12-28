@@ -157,11 +157,11 @@ function makeBoard(overrides?: {
     itemRespondOptOutsByRole: { insurgent: [], hegemony: [] },
     outcome: overrides?.outcome ?? null,
     allocators: {
-      nextPromptSeq: 1,
-      nextEventSeq: 1,
-      nextFrameSeq: 1,
-      nextGrantSeq: 1,
-      nextEntitySeq: 1,
+      nextPromptSeq: 10,
+      nextEventSeq: 10,
+      nextFrameSeq: 10,
+      nextGrantSeq: 10,
+      nextEntitySeq: 10,
     },
   };
 }
@@ -548,7 +548,7 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
                 kind: "ops.reorganize_done",
                 actorRole: "insurgent" as const,
                 visibility: "insurgent" as const,
-                payload: { summary: "Reorganized", ...(nextSeq > 1 ? { causalParentGlobalSeq: 1 } : {}) },
+                payload: { summary: "Reorganized", ...(state.events?.length ? { causalParentGlobalSeq: state.events[0]!.seq } : {}) },
               },
             ],
           },
@@ -582,7 +582,7 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
   const host = new LocalGameHost(makeState(), { kernel, sessionMode: "solo", humanRole: "insurgent" });
   const ins = host.createSeatClient("insurgent");
 
-  // Submit 1st reversible action -> event seq 1
+  // Submit 1st reversible action -> event seq 10
   const v0 = await ins.getView();
   assert.equal(
     (
@@ -611,11 +611,11 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
   assert.equal(linked[1]!.causeSeq, linked[0]!.seq);
   assert.ok(!resumed.getObservationBatch("hegemony", 0).events.some(e => e.kind === "ops.reorganize_done"));
 
-  // Undo -> undo event seq 2, allocator nextEventSeq = 3
+  // Undo -> undo event seq 11, allocator nextEventSeq = 12
   const v1 = await ins.getView();
   assert.equal((await ins.undo(v1.view)).ok, true);
 
-  // Submit another action -> event seq MUST be 3 (NOT duplicate 2!)
+  // Submit another action -> event seq MUST be 12 (NOT duplicate 11!)
   const v2 = await ins.getView();
   assert.equal(
     (
@@ -630,7 +630,7 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
 
   const authEvents = host.getStateSnapshot().events ?? [];
   const seqs = authEvents.map((e) => e.seq);
-  assert.deepEqual(seqs, [1, 2, 3]);
+  assert.deepEqual(seqs, [10, 11, 12]);
   assert.equal(checkStateInvariants(host.getStateSnapshot()).ok, true);
 
   // Verify projected system.undo event strips authoritative checkpoint revision
@@ -868,10 +868,9 @@ test("R1-P2-12: transaction-level cardAccessed flag blocks undo even when final 
   const modB = createMockDomainModuleB();
 
   // Step 1 touches deck (pops c1 into resolving), Step 2 restores deck back to exact initial state!
-  let stepCounter = 0;
+  // Pure state-driven (no closure counter) so deterministic sandbox undo/replay reproduces identical steps.
   const deckTouchHandler: FrameHandler<"stabilization"> = (state, frame) => {
-    stepCounter += 1;
-    if (stepCounter === 1) {
+    if ((state.actionDeck?.resolving.length ?? 0) === 0) {
       return {
         state: {
           ...state,
@@ -999,7 +998,24 @@ test("Pre-review regressions: keyed maps, shared-template twin-world, nested pro
   const templates = makeTemplates();
 
   // 1. Keyed maps and malformed ID arrays in event projection
-  const boardKeyed = makeBoard({ hegUnitId: "u_heg_alpha", hegTemplateId: "heg_patrol" });
+  const baseKeyedBoard = makeBoard({ hegUnitId: "u_heg_alpha", hegTemplateId: "heg_patrol" });
+  const boardKeyed: StarSystemBoardState = {
+    ...baseKeyedBoard,
+    units: {
+      ...baseKeyedBoard.units,
+      u_public: {
+        id: "u_public",
+        templateId: "ins_militia",
+        role: "insurgent",
+        environId: "env_01",
+        status: "on_map",
+        originEnvironId: null,
+        movedThisSegment: false,
+        reactedThisSegment: false,
+        revealed: true,
+      },
+    },
+  };
   const keyedEvents: DomainEvent[] = [
     {
       id: "e_keyed",

@@ -6,8 +6,12 @@
       "id": "SS-TBL-DET",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "oracle",
       "tests": [
         "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "testRefs": [
+        "Detection Table: 48 cells, ERR-02 D*, Evasion formula, ERR-16/RUL-01 scanner modes, Level 0 downgrade & tableOverrides"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -16,8 +20,12 @@
       "id": "SS-TBL-MIL",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "oracle",
       "tests": [
         "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "testRefs": [
+        "Military CRT: 66 cells, defender-favor rounding, clamps, shifts, Defense Base Two-Way Fire & tableOverrides"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -26,8 +34,12 @@
       "id": "SS-TBL-SRC",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "oracle",
       "tests": [
         "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "testRefs": [
+        "Search Table (40 cells, 0 RNG on -/Found/0), Operative CRT (60 cells + 20 break-off + ERR-03), Squad Chart & Planet Control Matrix (32 states)"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -36,8 +48,12 @@
       "id": "SS-TBL-OPC",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "oracle",
       "tests": [
         "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "testRefs": [
+        "Search Table (40 cells, 0 RNG on -/Found/0), Operative CRT (60 cells + 20 break-off + ERR-03), Squad Chart & Planet Control Matrix (32 states)"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -46,8 +62,12 @@
       "id": "SS-TBL-SQD",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "oracle",
       "tests": [
         "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "testRefs": [
+        "Search Table (40 cells, 0 RNG on -/Found/0), Operative CRT (60 cells + 20 break-off + ERR-03), Squad Chart & Planet Control Matrix (32 states)"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -56,8 +76,12 @@
       "id": "SS-TBL-CTL",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "oracle",
       "tests": [
         "tests/rules/movement/tables-and-compile.test.ts"
+      ],
+      "testRefs": [
+        "Search Table (40 cells, 0 RNG on -/Found/0), Operative CRT (60 cells + 20 break-off + ERR-03), Squad Chart & Planet Control Matrix (32 states)"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -66,8 +90,12 @@
       "id": "SS-SETUP-01",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "testRefs": [
+        "Setup: early_uprising, late_uprising, planetOverrides, from-space Turn 1 flag when 0 planets controlled"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -76,8 +104,12 @@
       "id": "SS-PDB-04",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/movement/movement-and-reaction.test.ts"
+      ],
+      "testRefs": [
+        "ops.begin_movement: PDB odd/even repair, voluntary reduction (RUL-10/ERR-14), PDB-repair reinforcement downgrade & forfeit"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -86,8 +118,12 @@
       "id": "SS-PDB-05",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/movement/movement-and-reaction.test.ts"
+      ],
+      "testRefs": [
+        "RUL-05 escort destruction in transit + Reaction segment (reactionAllowed:false, foot clear)"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -96,8 +132,12 @@
       "id": "SS-MOV-01",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/movement/movement-and-reaction.test.ts"
+      ],
+      "testRefs": [
+        "ERR-01, ERR-13, RUL-11, Dd departure + U arrival losing damaged transport & foot surface clear"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -106,8 +146,12 @@
       "id": "SS-RCT-01",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/movement/movement-and-reaction.test.ts"
+      ],
+      "testRefs": [
+        "RUL-05 escort destruction in transit + Reaction segment (reactionAllowed:false, foot clear)"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -116,8 +160,13 @@
       "id": "SS-MIL-01",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/military/military-combat.test.ts"
+      ],
+      "testRefs": [
+        "LossAllocationFrame: exact subset-sum DP, private simultaneous DecisionWindow (RUL-21) & RUL-19 elimination reveal",
+        "MilitaryCombatFrame: RUL-07 leader naming order, mission->military transfer, Squad interrupt & mutual elimination skip"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -126,8 +175,12 @@
       "id": "SS-POL-06",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "testRefs": [
+        "RebellionSpawnFrame (popular_surge scaling, withheld over-stack units, queued reinforcements) & RebellionCombatSequenceFrame"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -136,9 +189,14 @@
       "id": "SS-POL-07",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/movement/movement-and-reaction.test.ts",
         "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "testRefs": [
+        "Withheld rebellion units return strictly to originating Environ and are never forfeited",
+        "RebellionSpawnFrame (popular_surge scaling, withheld over-stack units, queued reinforcements) & RebellionCombatSequenceFrame"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -147,8 +205,12 @@
       "id": "SS-POL-08",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "testRefs": [
+        "StabilizationFrame: custody auto-free, exclusive transport removal, Note 3 instant hegemony_controlled & Interphase (ERR-06, RUL-08, RUL-09)"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"
@@ -157,8 +219,12 @@
       "id": "SS-SCN-04",
       "status": "verified",
       "sourceClass": "official",
+      "coverage": "engine",
       "tests": [
         "tests/rules/politics/politics-and-victory.test.ts"
+      ],
+      "testRefs": [
+        "StabilizationFrame: custody auto-free, exclusive transport removal, Note 3 instant hegemony_controlled & Interphase (ERR-06, RUL-08, RUL-09)"
       ],
       "approvedBy": "owner",
       "approvalRef": "phase-1-plan-v5"

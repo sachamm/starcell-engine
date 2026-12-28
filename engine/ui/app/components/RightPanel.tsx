@@ -1,12 +1,13 @@
 import type { EventLogEntry, ObservedState, PublicCatalog } from "../../../core/client.js";
 import type { PlanetControlExplanation, RulesQuerySet } from "../../../rules/queries/types.js";
+import { formatOperativeLaneLabel } from "../../view-model/list-view.js";
 import {
   formatExposureWarnings,
   formatHealingReadinessBadge,
   formatPlanetControlLifecycle,
   partitionEnvironOperativeLanes,
 } from "../../view-model/odds-card.js";
-import type { PlaybackLogEntry } from "../../view-model/playback.js";
+import { resolveBeatDisplaySummary, type PlaybackLogEntry } from "../../view-model/playback.js";
 
 export type RightPanelTab = "inspect" | "roster" | "log";
 
@@ -269,6 +270,17 @@ export function RightPanel({
                       })
                     )}
                   </div>
+                  {lanes.prisoners.length > 0 && (
+                    <div class="sp-lane-box">
+                      <span class="sp-lane-title">Prisoners</span>
+                      {lanes.prisoners.map((op) => (
+                        <div key={op.id} style="display:flex;justify-content:space-between;gap:6px;">
+                          <span>{charNameById.get(op.id) ?? op.id}</span>
+                          <span class="sp-muted">{op.wounds > 0 ? `${op.wounds}W` : "0W"}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {exposureWarnings.length > 0 && (
@@ -315,7 +327,7 @@ export function RightPanel({
                   </div>
                   <div class="sp-muted">{`${planetName} · ${environName}`}</div>
                   <div class="sp-chip-row">
-                    <span class="sp-pill">{op.lane === "military_stack" ? "With Military" : "Mission-Ready"}</span>
+                    <span class="sp-pill">{formatOperativeLaneLabel(op.lane)}</span>
                     <span class="sp-pill">{heal.label}</span>
                     <span class="sp-pill">{op.detected ? "Detected" : "Undetected"}</span>
                   </div>
@@ -339,22 +351,38 @@ export function RightPanel({
           <section class="sp-section" aria-label="Causal Event Log">
             <h3>Causal Event Log</h3>
             <ol class="sp-log-list" data-testid="causal-event-log">
-              {seededEvents.map((ev) => (
-                <li key={`seed_${ev.seq}`} class="sp-log-entry">
-                  <div>
-                    <strong>{`#${ev.seq} ${ev.summary}`}</strong>
-                  </div>
-                  <div class="sp-breadcrumb">{`${ev.phase} → #${ev.seq} ${ev.kind}`}</div>
-                </li>
-              ))}
-              {playbackLog.map((entry) => (
-                <li key={entry.beatId} class="sp-log-entry">
-                  <div>
-                    <strong>{entry.summary}</strong>
-                  </div>
-                  <div class="sp-breadcrumb">{entry.breadcrumb}</div>
-                </li>
-              ))}
+              {seededEvents.map((ev) => {
+                const displaySummary = resolveBeatDisplaySummary(
+                  ev.kind,
+                  ev.summary,
+                  ev.data,
+                  catalog,
+                );
+                return (
+                  <li key={`seed_${ev.seq}`} class="sp-log-entry">
+                    <div>
+                      <strong>{`#${ev.seq} ${displaySummary}`}</strong>
+                    </div>
+                    <div class="sp-breadcrumb">{`${ev.phase} → #${ev.seq} ${ev.kind}`}</div>
+                  </li>
+                );
+              })}
+              {playbackLog.map((entry) => {
+                const displaySummary = resolveBeatDisplaySummary(
+                  entry.kind,
+                  entry.summary,
+                  entry.detail,
+                  catalog,
+                );
+                return (
+                  <li key={entry.beatId} class="sp-log-entry">
+                    <div>
+                      <strong>{displaySummary}</strong>
+                    </div>
+                    <div class="sp-breadcrumb">{entry.breadcrumb}</div>
+                  </li>
+                );
+              })}
               {seededEvents.length === 0 && playbackLog.length === 0 && (
                 <li class="sp-muted">No events recorded yet.</li>
               )}

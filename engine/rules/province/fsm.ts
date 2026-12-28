@@ -2,6 +2,7 @@ import type { HqMode } from "../../core/config.js";
 import type { Role } from "../../core/ids.js";
 import { decrementHqCooldown, resolveEndOfHegemonyTurnCheckpoint } from "../hq/relocatable.js";
 import type { HqCheckpointInput, HqCheckpointResult, HqState } from "../hq/types.js";
+import { getAuthoritativeForcePoints } from "./economy.js";
 import type { ProvinceClock, ProvincePhase, ProvinceState, ProvinceTurnSlot } from "./types.js";
 
 export interface PhaseRailEntry {
@@ -258,8 +259,8 @@ export function resolveEndOfHegemonyCheckpoint(
   readonly expiredForcePoints: Readonly<Record<Role, number>>;
 } {
   let expiredForcePoints: Readonly<Record<Role, number>> = {
-    insurgent: state.economy.forcePointsByRole.insurgent,
-    hegemony: state.economy.forcePointsByRole.hegemony,
+    insurgent: getAuthoritativeForcePoints(state, "insurgent"),
+    hegemony: getAuthoritativeForcePoints(state, "hegemony"),
   };
   let workingAfterCleanup: ProvinceState = state;
   let capturedVictoryResult: unknown = null;

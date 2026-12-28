@@ -3,6 +3,7 @@ import type { DetectionFrame, ReactionFrame } from "../../core/frames.js";
 import type { EnvironId, OperativeId, Role, StackLane, TransportId, UnitId } from "../../core/ids.js";
 import type { GameState, OperativeState, TransportState, UnitState } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
+import { clearDanglingPrisonerGuards } from "../effects/helpers.js";
 import {
   allocateFrameId,
   appendDomainEvent,
@@ -116,7 +117,7 @@ export const reactionFrameHandler: FrameHandler<"reaction"> = (
       }
       let updatedBoard = { ...b2, operatives: nextOps, transports: nextTransports };
       updatedBoard = applyMissionStackContagion(updatedBoard, destId, frame.reactingRole);
-      nextState = { ...nextState, board: updatedBoard };
+      nextState = clearDanglingPrisonerGuards({ ...nextState, board: updatedBoard });
     }
 
     const updatedFrame: ReactionFrame = {
@@ -227,10 +228,10 @@ export const reactionFrameHandler: FrameHandler<"reaction"> = (
         nextUsed.push(operativeId);
       }
 
-      let nextState: GameState = {
+      let nextState: GameState = clearDanglingPrisonerGuards({
         ...state,
         board: { ...board, units: nextUnits, operatives: nextOps },
-      };
+      });
       nextState = appendDomainEvent(nextState, {
         kind: "reaction.moved",
         actorRole: frame.reactingRole,
@@ -350,7 +351,7 @@ export const reactionFrameHandler: FrameHandler<"reaction"> = (
           frame.reactingRole,
         );
       }
-      let nextState: GameState = { ...state, board: updatedBoard };
+      let nextState: GameState = clearDanglingPrisonerGuards({ ...state, board: updatedBoard });
       nextState = appendDomainEvent(nextState, {
         kind: "reaction.moved",
         actorRole: frame.reactingRole,

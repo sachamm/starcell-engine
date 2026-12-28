@@ -581,6 +581,7 @@ export function determinize(
     ...(obs.rewardContext !== undefined ? { rewardContext: deepCloneJson(obs.rewardContext) } : {}),
     ...(obs.leaderContext !== undefined ? { leaderContext: deepCloneJson(obs.leaderContext) } : {}),
     ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
+    ...(obs.reorganizationContext !== undefined ? { reorganizationContext: deepCloneJson(obs.reorganizationContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
     ...(obs.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(obs.operativeCombatContext) } : {}),
     ...(obs.missionEventHistory && { missionEventHistory: [...obs.missionEventHistory] }),
@@ -1004,6 +1005,10 @@ export function projectSimStateForSide(
     ...(state.itemResponseContext !== undefined ? {
       itemResponseContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.itemResponseContext ? projectPromptContext(state.activeDecisionKind, state.itemResponseContext) : null,
+    } : {}),
+    ...(state.reorganizationContext !== undefined ? {
+      reorganizationContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.reorganizationContext ? projectPromptContext(state.activeDecisionKind, state.reorganizationContext) : null,
     } : {}),
     ...(state.reactionContext !== undefined ? {
       reactionContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

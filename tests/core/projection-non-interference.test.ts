@@ -186,11 +186,11 @@ function makeBoard(overrides?: {
     itemRespondOptOutsByRole: { insurgent: [], hegemony: [] },
     outcome: null,
     allocators: {
-      nextPromptSeq: 1,
-      nextEventSeq: 1,
-      nextFrameSeq: 1,
-      nextGrantSeq: 1,
-      nextEntitySeq: 1,
+      nextPromptSeq: 10,
+      nextEventSeq: 10,
+      nextFrameSeq: 10,
+      nextGrantSeq: 10,
+      nextEntitySeq: 10,
     },
   };
 }

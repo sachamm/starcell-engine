@@ -16,6 +16,12 @@ export interface BenchmarkCliOptions {
   readonly seed: string;
   readonly scenario: "both" | ScenarioId;
   readonly json: boolean;
+  /**
+   * When true, exit non-zero if either side fails the paired-seed strength gate
+   * (`heuristicWinRate >= 80%`, `improvementPp >= +25pp`, and 0 incomplete games).
+   * Defaults to false (informational reporting mode).
+   */
+  readonly enforce?: boolean;
 }
 
 export interface IncompleteMatchRecord {
@@ -68,30 +74,71 @@ export interface AiBenchmarkReport {
   };
 }
 
-export function parseBenchmarkArgs(argv: readonly string[]): BenchmarkCliOptions {
+const DEFAULT_VALID_SCENARIO_IDS: readonly ScenarioId[] = ["scn_spark", "scn_flashpoint"];
+
+function parseStrictPositiveInt(raw: string, flagName: string): number {
+  if (!/^[1-9][0-9]*$/.test(raw)) {
+    throw new RangeError(`${flagName} must be a canonical positive base-10 integer (got "${raw}").`);
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new RangeError(`${flagName} must be a safe positive integer (got "${raw}").`);
+  }
+  return parsed;
+}
+
+export function parseBenchmarkArgs(
+  argv: readonly string[],
+  validScenarioIds: readonly ScenarioId[] = DEFAULT_VALID_SCENARIO_IDS,
+): BenchmarkCliOptions {
   let games = 200;
   let seed = "1";
   let scenario: "both" | ScenarioId = "both";
   let json = false;
+  let enforce = false;
+
+  const validScenarioSet = new Set<string>(["both", ...validScenarioIds]);
+
+  const requireFlagValue = (index: number, flagName: string, allowSingleDash = false): string => {
+    const val = argv[index + 1];
+    if (
+      val === undefined ||
+      val.length === 0 ||
+      val.startsWith("--") ||
+      (!allowSingleDash && val.startsWith("-"))
+    ) {
+      throw new RangeError(`Missing value for ${flagName}.`);
+    }
+    return val;
+  };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === "--games" && argv[i + 1] !== undefined) {
-      games = Number.parseInt(argv[++i]!, 10);
-    } else if (arg === "--seed" && argv[i + 1] !== undefined) {
-      seed = argv[++i]!;
-    } else if (arg === "--scenario" && argv[i + 1] !== undefined) {
-      scenario = argv[++i]!;
+    if (arg === "--games") {
+      games = parseStrictPositiveInt(requireFlagValue(i, "--games"), "--games");
+      i += 1;
+    } else if (arg === "--seed") {
+      seed = requireFlagValue(i, "--seed", true);
+      i += 1;
+    } else if (arg === "--scenario") {
+      const value = requireFlagValue(i, "--scenario");
+      if (!validScenarioSet.has(value)) {
+        throw new RangeError(
+          `Unknown --scenario "${value}" (expected "both" or one of: ${validScenarioIds.join(", ")}).`,
+        );
+      }
+      scenario = value;
+      i += 1;
     } else if (arg === "--json") {
       json = true;
+    } else if (arg === "--enforce") {
+      enforce = true;
+    } else {
+      throw new RangeError(`Unknown argument "${arg}".`);
     }
   }
 
-  if (!Number.isInteger(games) || games < 1) {
-    throw new RangeError(`--games must be a positive integer (got ${games}).`);
-  }
-
-  return { games, seed, scenario, json };
+  return { games, seed, scenario, json, enforce };
 }
 
 interface SingleMatchOutcome {
@@ -305,6 +352,15 @@ export async function runAiBenchmark(
   }
   const campaign = loaded.value;
 
+  if (options.scenario !== "both") {
+    const knownScenarioIds = new Set(campaign.scenarios.map((s) => s.id));
+    if (!knownScenarioIds.has(options.scenario)) {
+      throw new RangeError(
+        `Unknown scenario "${options.scenario}" in campaign "${campaign.manifest.id}" (available: ${[...knownScenarioIds].sort().join(", ")}).`,
+      );
+    }
+  }
+
   const randomVsRandom = await runPairing(
     campaign,
     "Random Insurgent vs Random Hegemony",
@@ -365,14 +421,23 @@ const isMain =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
-  const opts = parseBenchmarkArgs(process.argv.slice(2));
+  let opts: BenchmarkCliOptions;
+  try {
+    opts = parseBenchmarkArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`Invalid arguments: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+
   const report = await runAiBenchmark(opts);
+  const gatesPassed =
+    report.sides.insurgent.meetsStrengthGate && report.sides.hegemony.meetsStrengthGate;
 
   if (opts.json) {
-    console.log(JSON.stringify(report, null, 2));
+    console.log(JSON.stringify({ ...report, enforced: opts.enforce === true, gatesPassed }, null, 2));
   } else {
     console.log(
-      `Star System AI Paired-Seed Benchmark (${report.gamesPerPairing} games/pairing, scenario=${report.scenarioFilter}, seed=${report.seedPrefix}, ${report.elapsedMs}ms):`,
+      `Star System AI Paired-Seed Benchmark (${report.gamesPerPairing} games/pairing, scenario=${report.scenarioFilter}, seed=${report.seedPrefix}, mode=${opts.enforce === true ? "enforce" : "informational"}, ${report.elapsedMs}ms):`,
     );
     for (const p of [
       report.pairings.randomVsRandom,
@@ -393,5 +458,12 @@ if (isMain) {
           `[>=80%: ${side.meetsWinRateTarget ? "PASS" : "MISS"}, >=+25pp: ${side.meetsImprovementTarget ? "PASS" : "MISS"}]`,
       );
     }
+  }
+
+  if (opts.enforce === true && !gatesPassed) {
+    console.error(
+      "AI strength gate FAILED under --enforce (requires >=80% heuristic win rate, >=+25pp over random baseline, and 0 incomplete matches for both sides).",
+    );
+    process.exit(1);
   }
 }

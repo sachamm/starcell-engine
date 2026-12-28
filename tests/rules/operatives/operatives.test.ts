@@ -219,7 +219,10 @@ test("Creature round hooks affect the encountered mission group before combat en
   const ctx = createTestRuleContext();
   const services = createTestServices({ ...ctx, campaign: { ...ctx.campaign,
     galaxy: { ...ctx.campaign.galaxy, creatures: CREATURE_SOAK_FIXTURES } } });
-  const state = createTestGameState({ missionGroups: { group: {
+  const base = createTestGameState().board!;
+  const state = createTestGameState({ operatives: { ...base.operatives,
+    op_ins_1: { ...base.operatives["op_ins_1"]!, environId: "env_wild" },
+  }, missionGroups: { group: {
     id: "group", role: "insurgent", environId: "env_wild", missionCode: "D",
     memberIds: ["op_ins_1"], isCamp: false, targetOperativeId: null, declaredPossessionIds: [],
     accumulatedLetters: 0, banked: false, aborted: false, searchedThisPhase: false, completed: false,

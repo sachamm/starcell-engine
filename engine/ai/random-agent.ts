@@ -127,29 +127,30 @@ export class RandomLegalAgent implements StarSystemAgent {
   }
 
   chooseAction(
-    observed: ObservedState,
+    _observed: ObservedState,
     legalActions: readonly ActionPayload[],
   ): ActionPayload {
-    if (this.#freezeInputs) {
-      deepFreeze(deepCloneJson(observed));
-    }
     if (legalActions.length === 0) {
       throw new RangeError("RandomLegalAgent received empty legalActions.");
     }
-    const idx = this.#sampleInt(legalActions.length);
-    return deepCloneJson(legalActions[idx]!);
+    // L-P2-11: Freeze cloned action candidates actually consumed by the agent
+    // (never discard unused frozen clones and never freeze caller-owned inputs in place).
+    const candidates = this.#freezeInputs
+      ? deepFreeze(legalActions.map((action) => deepCloneJson(action)))
+      : legalActions;
+    const idx = this.#sampleInt(candidates.length);
+    return deepCloneJson(candidates[idx]!);
   }
 
   selectDecision(input: AgentDecisionInput): GameAction {
-    if (this.#freezeInputs) {
-      deepFreeze(deepCloneJson(input.observed));
-      deepFreeze(deepCloneJson(input.prompt));
-      deepFreeze(deepCloneJson(input.catalog));
-    }
+    const prompt = this.#freezeInputs ? deepFreeze(deepCloneJson(input.prompt)) : input.prompt;
+    const rawCandidates = enumerateCandidateActions(input.legal);
+    const candidates = this.#freezeInputs
+      ? deepFreeze(rawCandidates.map((candidate) => deepCloneJson(candidate)))
+      : rawCandidates;
 
-    const candidates = enumerateCandidateActions(input.legal);
     if (candidates.length === 0) {
-      throw new RangeError(`RandomLegalAgent received zero legal candidates for prompt "${input.prompt.kind}".`);
+      throw new RangeError(`RandomLegalAgent received zero legal candidates for prompt "${prompt.kind}".`);
     }
     if (candidates.length === 1) {
       return deepCloneJson(candidates[0]!);

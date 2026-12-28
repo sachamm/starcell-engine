@@ -202,6 +202,43 @@ export function createStarSystemSession(
     ...options.replayHeader,
   };
 
+  const createGenesisState = (genesisSeed: string, genesisScenarioId: ScenarioId): GameState => {
+    const genesisInit = createStarSystemGameState({
+      campaign,
+      scenarioId: genesisScenarioId,
+      seed: normalizeSessionSeed(genesisSeed),
+      rulesetConfig: effectiveRuleset,
+    });
+    if (options.autoBootstrap === false) {
+      return genesisInit;
+    }
+    const genesisHeader: Partial<ReplayHeader> = {
+      ...replayHeader,
+      scenarioId: genesisScenarioId,
+      rng: {
+        algorithm: RNG_ALGORITHM,
+        initializationVersion: RNG_INITIALIZATION_VERSION,
+        seed: genesisInit.rng.seed,
+      },
+    };
+    const bootHost = new LocalGameHost(genesisInit, {
+      kernel,
+      catalog,
+      sessionMode: options.sessionMode ?? "solo",
+      humanRole: options.humanRole ?? campaign.manifest.defaultPlayerRole,
+      expectedDeckMultiset,
+      replayHeader: genesisHeader,
+      ...(options.undoAllowlist !== undefined ? { undoAllowlist: options.undoAllowlist } : {}),
+    });
+    const boot = bootHost.bootstrap();
+    if (!boot.ok) {
+      throw new Error(
+        `Failed to bootstrap authoritative genesis state: ${boot.code}: ${boot.message}`,
+      );
+    }
+    return bootHost.getStateSnapshot();
+  };
+
   const host = new LocalGameHost(initialState, {
     kernel,
     catalog,
@@ -209,6 +246,7 @@ export function createStarSystemSession(
     humanRole: options.humanRole ?? campaign.manifest.defaultPlayerRole,
     expectedDeckMultiset,
     replayHeader,
+    createGenesisState,
     ...(options.undoAllowlist !== undefined ? { undoAllowlist: options.undoAllowlist } : {}),
     ...(options.onFaultTestHook !== undefined ? { onFaultTestHook: options.onFaultTestHook } : {}),
   });

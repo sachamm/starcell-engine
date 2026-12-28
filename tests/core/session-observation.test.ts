@@ -871,7 +871,7 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     const campaign = loaded.value;
     const scenarioId = campaign.scenarios[0]!.id;
 
-    const { host: baseHost } = createStarSystemSession(campaign, scenarioId, "concede-deck-cleanup-seed");
+    const { host: baseHost, kernel } = createStarSystemSession(campaign, scenarioId, "concede-deck-cleanup-seed");
     const baseState = baseHost.getStateSnapshot();
     assert.ok(baseState.actionDeck !== undefined && baseState.actionDeck.drawPile.length >= 2);
     const [cardA, cardB, ...restDraw] = baseState.actionDeck.drawPile;
@@ -901,7 +901,7 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     };
 
     const catalog = baseHost.getRoleView("insurgent").catalog;
-    const midHost = new LocalGameHost(midMissionState, { catalog });
+    const midHost = new LocalGameHost(midMissionState, { catalog, kernel });
     const concedeRes = await midHost.createPlayerSession("insurgent").concede();
     assert.equal(concedeRes.ok, true);
 
@@ -917,9 +917,10 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
 
     // Export -> import into a fresh host must succeed without INVARIANT_VIOLATION
     const blob = midHost.exportSave();
-    const fresh = createStarSystemSession(campaign, scenarioId, "concede-deck-cleanup-seed");
-    fresh.host.importSave(blob);
-    assert.equal(fresh.host.getStateSnapshot().phase, "game_over");
+    assert.throws(() => baseHost.importSave(blob), /genesis hash/);
+    const fresh = new LocalGameHost(midMissionState, { catalog, kernel });
+    fresh.importSave(blob);
+    assert.equal(fresh.getStateSnapshot().phase, "game_over");
 
     // 5069319766: foldObservations() on game.conceded MUST apply the complete patch (including deckSummary)
     const insBatch = await midHost.createPlayerSession("insurgent").getObservationBatch(0);

@@ -1,5 +1,5 @@
 import type { BonusDrawFormula, StatKey } from "../../core/campaign.js";
-import type { RulesetConfig } from "../../core/config.js";
+import type { RulesetConfig, RuleTableMap } from "../../core/config.js";
 import type {
   ActualController,
   CombatMode,
@@ -158,7 +158,7 @@ export function evaluateBonusDrawFormula(
 
 // --- Search Table (SS-TBL-SRC, 40 cells) ---
 
-export type SearchTableCell = null | 1 | 2 | 3 | 4 | 5 | "found";
+export type SearchTableCell = null | 1 | 2 | 3 | 4 | 5 | 6 | "found";
 
 export const SEARCH_VALUE_LABELS = [
   "1",
@@ -214,11 +214,25 @@ export interface SearchLookupResult {
   readonly consumesRng: boolean;
 }
 
+function parseOverrideSearchCell(token: string | number): SearchTableCell | undefined {
+  if (token === "-") return null;
+  if (token === "Found" || token === "found") return "found";
+  const num = typeof token === "number" ? token : Number(token);
+  if (Number.isInteger(num) && num >= 1 && num <= 6) {
+    return num as 1 | 2 | 3 | 4 | 5 | 6;
+  }
+  return undefined;
+}
+
 /**
  * Resolves the Search Table cell and exact probability.
  * Search value <= 0 is impossible and consumes 0 RNG draws (RUL-04).
  */
-export function lookupSearchTable(searchValue: number, hidingValue: number): SearchLookupResult {
+export function lookupSearchTable(
+  searchValue: number,
+  hidingValue: number,
+  tableOverrides?: Partial<RuleTableMap>,
+): SearchLookupResult {
   const rowIdx = hidingValueRowIndex(hidingValue);
   const hidingRowLabel = HIDING_VALUE_LABELS[rowIdx] ?? ">=8";
 
@@ -235,7 +249,25 @@ export function lookupSearchTable(searchValue: number, hidingValue: number): Sea
   const colIdx = searchValueColumnIndex(searchValue);
   const searchColumnLabel = SEARCH_VALUE_LABELS[colIdx] ?? "23+";
   const row = SEARCH_TABLE[rowIdx]!;
-  const cell = row[colIdx] ?? null;
+  let cell: SearchTableCell = row[colIdx] ?? null;
+
+  const overrides = tableOverrides?.["search"];
+  if (overrides !== undefined) {
+    const rawFlat = overrides[`${hidingRowLabel}:${searchColumnLabel}`];
+    if (typeof rawFlat === "string" || typeof rawFlat === "number") {
+      const parsed = parseOverrideSearchCell(rawFlat);
+      if (parsed !== undefined) cell = parsed;
+    } else {
+      const rowObj = overrides[hidingRowLabel];
+      if (rowObj !== null && typeof rowObj === "object") {
+        const rawNested = (rowObj as Record<string, unknown>)[searchColumnLabel];
+        if (typeof rawNested === "string" || typeof rawNested === "number") {
+          const parsed = parseOverrideSearchCell(rawNested);
+          if (parsed !== undefined) cell = parsed;
+        }
+      }
+    }
+  }
 
   if (cell === null) {
     return {
@@ -383,6 +415,17 @@ export const OPERATIVE_CRT: readonly (readonly OperativeCombatCell[])[] = [
   ],
 ];
 
+export function scaleResidentCombat(
+  combat: number,
+  numerator: number,
+  denominator: number,
+  rounding: "up" | "down",
+): number {
+  if (denominator <= 0) return combat;
+  const scaled = (combat * numerator) / denominator;
+  return Math.max(1, rounding === "up" ? Math.ceil(scaled) : Math.floor(scaled));
+}
+
 export function operativeDiffBaseColumn(diff: number): number {
   if (diff <= -7) return 0;
   if (diff <= -4) return 1;
@@ -400,10 +443,76 @@ export function clampOpcColumn(col: number): number {
   return Math.max(0, Math.min(9, Math.trunc(col)));
 }
 
-export function lookupOperativeCrt(colIndex: number, dieRoll: number): OperativeCombatCell {
+function parseOverrideOpcSide(token: string): { readonly wounds: number; readonly capture: boolean } | null {
+  const capture = token.endsWith("*");
+  const num = Number(capture ? token.slice(0, -1) : token);
+  if (!Number.isInteger(num) || num < 0) return null;
+  return { wounds: num, capture };
+}
+
+function parseOverrideOpcCell(token: string): OperativeCombatCell | null {
+  const parts = token.split("/");
+  if (parts.length !== 2) return null;
+  const left = parseOverrideOpcSide(parts[0]!);
+  const right = parseOverrideOpcSide(parts[1]!);
+  if (left === null || right === null) return null;
+  return {
+    leftWounds: left.wounds,
+    leftCapture: left.capture,
+    rightWounds: right.wounds,
+    rightCapture: right.capture,
+  };
+}
+
+export function lookupOperativeCrt(
+  colIndex: number,
+  dieRoll: number,
+  tableOverrides?: Partial<RuleTableMap>,
+): OperativeCombatCell {
   const clampedCol = clampOpcColumn(colIndex);
-  const clampedRow = Math.max(0, Math.min(5, Math.trunc(dieRoll) - 1));
-  return OPERATIVE_CRT[clampedRow]![clampedCol]!;
+  const clampedDie = Math.max(1, Math.min(6, Math.trunc(dieRoll)));
+  const overrides = tableOverrides?.["operativeCrt"];
+  if (overrides !== undefined) {
+    const colKey = OPC_COLUMN_LABELS[clampedCol]!;
+    const rawFlat = overrides[`${colKey}:${clampedDie}`];
+    if (typeof rawFlat === "string") {
+      const parsed = parseOverrideOpcCell(rawFlat);
+      if (parsed !== null) return parsed;
+    }
+    const colObj = overrides[colKey];
+    if (colObj !== null && typeof colObj === "object") {
+      const rawNested = (colObj as Record<string, unknown>)[String(clampedDie)];
+      if (typeof rawNested === "string") {
+        const parsed = parseOverrideOpcCell(rawNested);
+        if (parsed !== null) return parsed;
+      }
+    }
+  }
+  return OPERATIVE_CRT[clampedDie - 1]![clampedCol]!;
+}
+
+export function lookupBreakOffThresholdsBrowser(
+  colIndex: number,
+  tableOverrides?: Partial<RuleTableMap>,
+): { readonly active: number; readonly inactive: number } {
+  const clampedCol = clampOpcColumn(colIndex);
+  const colKey = OPC_COLUMN_LABELS[clampedCol]!;
+  let active = OPC_BREAK_ACTIVE[clampedCol]!;
+  let inactive = OPC_BREAK_INACTIVE[clampedCol]!;
+  const overrides = tableOverrides?.["operativeBreakOff"];
+  if (overrides !== undefined) {
+    const rawActive = overrides[`active:${colKey}`];
+    const rawInactive = overrides[`inactive:${colKey}`];
+    if (typeof rawActive === "number" && Number.isInteger(rawActive)) active = rawActive;
+    if (typeof rawInactive === "number" && Number.isInteger(rawInactive)) inactive = rawInactive;
+    const colObj = overrides[colKey];
+    if (colObj !== null && typeof colObj === "object") {
+      const rec = colObj as Record<string, unknown>;
+      if (typeof rec["active"] === "number" && Number.isInteger(rec["active"])) active = rec["active"];
+      if (typeof rec["inactive"] === "number" && Number.isInteger(rec["inactive"])) inactive = rec["inactive"];
+    }
+  }
+  return { active, inactive };
 }
 
 /**
@@ -451,27 +560,57 @@ export interface SquadProfile {
   readonly endurance: number;
 }
 
-export function lookupSquadProfile(militaryStrength: number, hasLeaderStacked: boolean): SquadProfile {
+export function lookupSquadProfile(
+  militaryStrength: number,
+  hasLeaderStacked: boolean,
+  tableOverrides?: Partial<RuleTableMap>,
+): SquadProfile {
+  let tierKey: "1" | "2" | "3-4" | "5-7" | "8-11" | "12+";
   let combat: number;
   let endurance: number;
   if (militaryStrength <= 1) {
+    tierKey = "1";
     combat = 4;
     endurance = 4;
   } else if (militaryStrength === 2) {
+    tierKey = "2";
     combat = 6;
     endurance = 4;
   } else if (militaryStrength <= 4) {
+    tierKey = "3-4";
     combat = 8;
     endurance = 6;
   } else if (militaryStrength <= 7) {
+    tierKey = "5-7";
     combat = 10;
     endurance = 6;
   } else if (militaryStrength <= 11) {
+    tierKey = "8-11";
     combat = 12;
     endurance = 8;
   } else {
+    tierKey = "12+";
     combat = 14;
     endurance = 8;
+  }
+  const overrides = tableOverrides?.["squad"];
+  if (overrides !== undefined) {
+    const raw = overrides[tierKey];
+    if (typeof raw === "string") {
+      const parts = raw.split("/");
+      if (parts.length === 2) {
+        const c = Number(parts[0]);
+        const e = Number(parts[1]);
+        if (Number.isInteger(c) && Number.isInteger(e)) {
+          combat = c;
+          endurance = e;
+        }
+      }
+    } else if (raw !== null && typeof raw === "object") {
+      const rec = raw as Record<string, unknown>;
+      if (typeof rec["combat"] === "number" && Number.isInteger(rec["combat"])) combat = rec["combat"];
+      if (typeof rec["endurance"] === "number" && Number.isInteger(rec["endurance"])) endurance = rec["endurance"];
+    }
   }
   if (hasLeaderStacked) {
     endurance += 2;

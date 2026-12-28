@@ -1,8 +1,9 @@
 import type { UnitTemplateDef } from "../campaign.js";
-import { canonicalStringify, deepCloneJson } from "../canonical.js";
+import { canonicalStringify } from "../canonical.js";
 import type { RulesetConfig } from "../config.js";
+import type { RevealGrant } from "../events.js";
 import type { PromptId, Role, UnitTemplateId } from "../ids.js";
-import type { GameState } from "../state.js";
+import type { GameState, StarSystemBoardState } from "../state.js";
 import type { UndoStatus } from "../undo.js";
 import {
   computeActualController,
@@ -11,21 +12,32 @@ import {
 } from "./board.js";
 import { projectDeckSummary } from "./deck.js";
 import {
+  ALLOWED_BOARD_PATCH_KINDS,
+  ALLOWED_LAST_KNOWN_FACT_KEYS,
+  ALLOWED_PROCEDURE_ROOTS,
   countVisibleEventsForRole,
+  extractProcedureRoot,
+  hasTokenBoundaryMatch,
   materializeBeatsForRole,
   materializeSingleEventForRole,
   projectEventsForRole,
+  projectLastKnownForRole,
   recordLastKnownSnapshot,
+  validateInitialLastKnownSnapshot,
+  validateLastKnownDisclosedFact,
   type EventProjectionOptions,
+  type InitialLastKnownValidationOptions,
 } from "./events.js";
 import {
   collectConcealedEnemyUnitIds,
   expireRevealGrants,
   hasActiveRevealGrant,
+  isRevealGrantExpired,
   isUnitVisibleToViewer,
   projectEnvironMilitary,
   type ExpireRevealGrantsOptions,
   type RevealExpiryTrigger,
+  type RevealGrantActiveOptions,
 } from "./military.js";
 import { projectEnvironMissionGroups } from "./missions.js";
 import { projectEnvironOperatives } from "./operatives.js";
@@ -38,6 +50,8 @@ export interface ProjectionOptions {
   readonly barrierCommittedRoles?: ReadonlySet<Role>;
   readonly seatPromptToken?: PromptId;
   readonly undoStatus?: UndoStatus;
+  readonly initialBoard?: StarSystemBoardState;
+  readonly initialRevealGrants?: readonly RevealGrant[];
 }
 
 /**
@@ -90,8 +104,40 @@ export function projectStateForSide(
 
   const viewRevision = state.viewRevisions?.[viewerRole] ?? 0;
   const eventCursor = countVisibleEventsForRole(state.events, viewerRole);
-  const lastKnownRaw = state.lastKnownByRole?.[viewerRole] ?? [];
-  const lastKnown = deepCloneJson(lastKnownRaw);
+  const lastKnown = projectLastKnownForRole(
+    state.lastKnownByRole?.[viewerRole],
+    viewerRole,
+    eventCursor,
+    state.turn,
+    state.board,
+    state.secretBase,
+    options.unitTemplatesById,
+    state.revealGrants,
+    options.ruleset?.variantFlags.keepMobileRevealed,
+    options.ruleset?.visibility.possessionCountsVisible,
+    state.revision === 0,
+    options.initialBoard,
+    options.initialRevealGrants,
+  );
+
+  let eliminatedOperativeCountsByRole: Readonly<Record<Role, number>> | undefined;
+  if (state.board !== undefined) {
+    let insurgentEliminated = 0;
+    let hegemonyEliminated = 0;
+    for (const op of Object.values(state.board.operatives)) {
+      if (op.lane === "eliminated") {
+        if (op.role === "insurgent") {
+          insurgentEliminated += 1;
+        } else {
+          hegemonyEliminated += 1;
+        }
+      }
+    }
+    eliminatedOperativeCountsByRole = {
+      insurgent: insurgentEliminated,
+      hegemony: hegemonyEliminated,
+    };
+  }
 
   const planets =
     state.board !== undefined
@@ -106,6 +152,7 @@ export function projectStateForSide(
                 possessionCountsVisible: options.ruleset.visibility.possessionCountsVisible,
               }
             : {}),
+          currentTurn: state.turn,
           ...(state.revealGrants !== undefined ? { revealGrants: state.revealGrants } : {}),
         })
       : undefined;
@@ -155,6 +202,9 @@ export function projectStateForSide(
     actionCount: 0,
     ...(turnContext !== undefined ? { turnContext } : {}),
     ...(planets !== undefined ? { planets } : {}),
+    ...(eliminatedOperativeCountsByRole !== undefined
+      ? { eliminatedOperativeCountsByRole }
+      : {}),
     ...(deckSummary !== undefined ? { deckSummary } : {}),
     lastKnown,
     ...(options.undoStatus !== undefined ? { undoStatus: { ...options.undoStatus } } : {}),
@@ -174,12 +224,18 @@ export function computeCanonicalViewSignature(observed: ObservedState): string {
 }
 
 export {
+  ALLOWED_BOARD_PATCH_KINDS,
+  ALLOWED_LAST_KNOWN_FACT_KEYS,
+  ALLOWED_PROCEDURE_ROOTS,
   collectConcealedEnemyUnitIds,
   computeActualController,
   countVisibleEventsForRole,
   evaluatePlanetActualController,
   expireRevealGrants,
+  extractProcedureRoot,
   hasActiveRevealGrant,
+  hasTokenBoundaryMatch,
+  isRevealGrantExpired,
   isUnitVisibleToViewer,
   materializeBeatsForRole,
   materializeSingleEventForRole,
@@ -188,13 +244,18 @@ export {
   projectEnvironMissionGroups,
   projectEnvironOperatives,
   projectEventsForRole,
+  projectLastKnownForRole,
   projectPlanets,
   projectPromptContext,
   projectPrompts,
   recordLastKnownSnapshot,
+  validateInitialLastKnownSnapshot,
+  validateLastKnownDisclosedFact,
   type EventProjectionOptions,
   type ExpireRevealGrantsOptions,
+  type InitialLastKnownValidationOptions,
   type PromptProjectionOptions,
   type RevealExpiryTrigger,
+  type RevealGrantActiveOptions,
 };
 export * from "./types.js";

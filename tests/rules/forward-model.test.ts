@@ -6716,9 +6716,18 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       environs: { ...joined.environs, env_1_b: { ...joined.environs["env_1_b"]!, unitIds: ["extra"],
         operatives: [{ ...joined.environs["env_1_a"]!.operatives[1]!, id: "guard2", environId: "env_1_b" }] } } };
     const both = { type: "ops.reorganize", data: { missionStackOperativeIds: ["guard", "guard2"] } };
-    assert.ok(buildLegalActionSpace(projectSimStateForSide(pair, "hegemony", rules), rules,
-      { kind: "ops.reorganize", context: {} }).contains(both));
-    const reorganized = step(pair, both, chance).state;
+    const firstArea: SimState = { ...pair, activeDecisionKind: "ops.reorganize", hasActiveDecision: true,
+      activeDecisionOwnerRole: "hegemony", reorganizationContext: {
+        environId: "env_1_a", eligibleEnvironIds: ["env_1_a", "env_1_b"] } };
+    const firstSpace = buildLegalActionSpace(projectSimStateForSide(firstArea, "hegemony", rules), rules);
+    assert.ok(!firstSpace.contains(both));
+    const firstMove = { type: "ops.reorganize", data: { environId: "env_1_a", missionStackOperativeIds: ["guard"] } };
+    assert.ok(firstSpace.contains(firstMove));
+    const secondArea = step(firstArea, firstMove, chance).state;
+    assert.equal(secondArea.reorganizationContext?.["environId"], "env_1_b");
+    const secondMove = { type: "ops.reorganize", data: { environId: "env_1_b", missionStackOperativeIds: ["guard2"] } };
+    assert.ok(buildLegalActionSpace(projectSimStateForSide(secondArea, "hegemony", rules), rules).contains(secondMove));
+    const reorganized = step(secondArea, secondMove, chance).state;
     assert.equal(reorganized.environs["env_1_a"]!.operatives[1]!.lane, "mission_stack");
     assert.equal(reorganized.environs["env_1_b"]!.operatives[0]!.lane, "mission_stack");
     const leave = { type: "ops.reorganize", data: { environId: "env_1_a", missionStackOperativeIds: ["guard"] } };

@@ -60,7 +60,17 @@ export function deepCloneJson<T>(value: T): T {
     for (const key of Object.keys(source)) {
       const prop = source[key];
       if (prop !== undefined) {
-        clone[key] = deepCloneJson(prop);
+        const clonedProp = deepCloneJson(prop);
+        if (key === "__proto__") {
+          Object.defineProperty(clone, key, {
+            value: clonedProp,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          clone[key] = clonedProp;
+        }
       }
     }
     return clone as T;

@@ -1,12 +1,100 @@
+import {
+  GENERATED_ENTITY_ID_RE,
+  GENERATED_EVENT_ID_RE,
+  GENERATED_FRAME_ID_RE,
+  GENERATED_GRANT_ID_RE,
+  GENERATED_PROMPT_ID_RE,
+  parseAllocatedIdSuffix,
+} from "./allocators.js";
+import type { UnitTemplateDef } from "./campaign.js";
 import { compareOrdinal } from "./canonical.js";
 import { ALL_DECISION_KINDS, type DecisionWindow } from "./decisions.js";
 import { ALL_FRAME_KINDS, type ResolutionFrame, type ResolutionFrameKind } from "./frames.js";
-import type { CardId, EntityId, Role } from "./ids.js";
-import type { DeckZonesState, GameState } from "./state.js";
+import type { CardId, EntityId, Role, UnitTemplateId } from "./ids.js";
+import type { RevealGrant } from "./events.js";
+import {
+  countVisibleEventsForRole,
+  formatUntrustedValue,
+  hasTokenBoundaryMatch,
+  validateInitialLastKnownSnapshot,
+  validateLastKnownDisclosedFact,
+} from "./projection/events.js";
+import {
+  hasActiveRevealGrant,
+  isRevealGrantExpired,
+  type RevealGrantActiveOptions,
+} from "./projection/military.js";
+import { restoreRng } from "./rng.js";
+import type { DeckZonesState, GameState, StarSystemBoardState } from "./state.js";
 
 const VALID_DECISION_KINDS: ReadonlySet<string> = new Set(ALL_DECISION_KINDS);
 const VALID_FRAME_KINDS: ReadonlySet<string> = new Set(ALL_FRAME_KINDS);
 const VALID_ROLES: ReadonlySet<string> = new Set(["insurgent", "hegemony"]);
+const VALID_STAR_SYSTEM_PHASES: ReadonlySet<string> = new Set([
+  "setup",
+  "turn_start_heal",
+  "movement",
+  "reaction",
+  "military_combat",
+  "search",
+  "mission",
+  "turn_end_heal",
+  "interphase",
+  "game_over",
+]);
+const VALID_PLANET_CONTROL_STATES: ReadonlySet<string> = new Set([
+  "hegemony_controlled",
+  "rebellion",
+  "insurgent_controlled",
+  "rebellion_stopped",
+]);
+const VALID_LOYALTY_LEVELS: ReadonlySet<number> = new Set([-2, -1, 0, 1, 2]);
+const VALID_PDB_LEVELS: ReadonlySet<number> = new Set([0, 1, 2]);
+const VALID_PDB_STATUSES: ReadonlySet<string> = new Set(["up", "down"]);
+const VALID_UNIT_STATUSES: ReadonlySet<string> = new Set([
+  "on_map",
+  "withheld",
+  "in_transit",
+  "eliminated",
+  "pool",
+]);
+const VALID_OPERATIVE_LANES: ReadonlySet<string> = new Set([
+  "military_stack",
+  "mission_stack",
+  "prisoner",
+  "in_transit",
+  "eliminated",
+  "reserve",
+]);
+const VALID_POSSESSION_ZONES: ReadonlySet<string> = new Set([
+  "deck",
+  "owned",
+  "removed",
+  "confiscated",
+]);
+const VALID_TRANSPORT_ZONES: ReadonlySet<string> = new Set([
+  "deck",
+  "on_map",
+  "in_transit",
+  "removed",
+]);
+const VALID_MISSION_CODES: ReadonlySet<string> = new Set([
+  "A",
+  "B",
+  "C",
+  "D",
+  "E",
+  "F",
+  "G",
+  "H",
+  "I",
+  "J",
+  "P",
+  "Q",
+  "R",
+  "S",
+  "T",
+]);
 const REQUIRED_ALLOCATOR_KEYS = [
   "nextPromptSeq",
   "nextEventSeq",
@@ -14,6 +102,214 @@ const REQUIRED_ALLOCATOR_KEYS = [
   "nextGrantSeq",
   "nextEntitySeq",
 ] as const;
+
+function isKnownBoardEntityId(board: StarSystemBoardState, entityId: EntityId): boolean {
+  return (
+    Object.hasOwn(board.units, entityId) ||
+    Object.hasOwn(board.operatives, entityId) ||
+    Object.hasOwn(board.possessions, entityId) ||
+    Object.hasOwn(board.transports, entityId) ||
+    Object.hasOwn(board.missionGroups, entityId) ||
+    Object.hasOwn(board.environs, entityId) ||
+    Object.hasOwn(board.planets, entityId)
+  );
+}
+
+function checkAllocatedIdBound(
+  id: string,
+  regex: RegExp,
+  allocatorName: string,
+  allocatorValue: number,
+  violations: InvariantViolation[],
+): boolean {
+  const parsed = parseAllocatedIdSuffix(id, regex);
+  if (!parsed.matched) {
+    return true;
+  }
+  if (parsed.seq === null) {
+    violations.push({
+      code: "ALLOCATOR_UNSAFE_SUFFIX",
+      message: `Generated id "${id}" has an unsafe numeric suffix for ${allocatorName}.`,
+      entityIds: [id],
+    });
+    return false;
+  }
+  if (allocatorValue <= parsed.seq) {
+    violations.push({
+      code: "ALLOCATOR_BOUND_VIOLATION",
+      message: `board.allocators.${allocatorName} (${allocatorValue}) must exceed allocated id "${id}".`,
+      entityIds: [id],
+    });
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Reusable validator for `RevealGrant[]` shape, uniqueness, expiry union, and (when `board`
+ * is provided) own-property target existence and allocator bounds. Used both at committed
+ * boundaries and on every intermediate scheduler step before materializing events.
+ */
+export function validateRevealGrants(
+  revealGrants: unknown,
+  board?: StarSystemBoardState,
+  options?: RevealGrantActiveOptions,
+): InvariantViolation[] {
+  const violations: InvariantViolation[] = [];
+  if (revealGrants === undefined) {
+    return violations;
+  }
+  if (!Array.isArray(revealGrants)) {
+    violations.push({
+      code: "REVEAL_GRANT_INVALID",
+      message: "GameState.revealGrants must be an array when present.",
+    });
+    return violations;
+  }
+
+  const seenGrantIds = new Set<string>();
+  const hasUsableBoard =
+    board !== undefined &&
+    isPlainRecord(board) &&
+    isPlainRecord(board.units) &&
+    isPlainRecord(board.operatives) &&
+    isPlainRecord(board.possessions) &&
+    isPlainRecord(board.transports) &&
+    isPlainRecord(board.missionGroups) &&
+    isPlainRecord(board.environs) &&
+    isPlainRecord(board.planets);
+  const hasUsableAllocators = hasUsableBoard && isPlainRecord(board.allocators);
+
+  for (const rawGrant of revealGrants) {
+    if (!isPlainRecord(rawGrant)) {
+      violations.push({
+        code: "REVEAL_GRANT_INVALID",
+        message: "Each RevealGrant must be a plain object.",
+      });
+      continue;
+    }
+    const id = rawGrant["id"];
+    const targetEntityId = rawGrant["targetEntityId"];
+    const viewerRole = rawGrant["viewerRole"];
+    const expiry = rawGrant["expiry"];
+    if (typeof id !== "string" || id.length === 0) {
+      violations.push({
+        code: "REVEAL_GRANT_INVALID",
+        message: "RevealGrant.id must be a non-empty string.",
+      });
+    } else if (seenGrantIds.has(id)) {
+      violations.push({
+        code: "REVEAL_GRANT_DUPLICATE_ID",
+        message: `Duplicate RevealGrant id "${id}".`,
+        entityIds: [id],
+      });
+    } else {
+      seenGrantIds.add(id);
+      if (hasUsableAllocators) {
+        checkAllocatedIdBound(
+          id,
+          GENERATED_GRANT_ID_RE,
+          "nextGrantSeq",
+          board.allocators.nextGrantSeq,
+          violations,
+        );
+      }
+    }
+    if (typeof targetEntityId !== "string" || targetEntityId.length === 0) {
+      violations.push({
+        code: "REVEAL_GRANT_INVALID_TARGET",
+        message: "RevealGrant.targetEntityId must be a non-empty string.",
+      });
+    } else if (hasUsableBoard && !isKnownBoardEntityId(board, targetEntityId)) {
+      violations.push({
+        code: "REVEAL_GRANT_INVALID_TARGET",
+        message: `RevealGrant targetEntityId "${targetEntityId}" does not exist on board.`,
+        entityIds: [targetEntityId],
+      });
+    }
+    if (typeof viewerRole !== "string" || !VALID_ROLES.has(viewerRole)) {
+      violations.push({
+        code: "REVEAL_GRANT_INVALID",
+        message: `RevealGrant.viewerRole is invalid: ${formatUntrustedValue(viewerRole)}.`,
+      });
+    }
+    if (!isPlainRecord(expiry) || typeof expiry["kind"] !== "string") {
+      violations.push({
+        code: "REVEAL_GRANT_INVALID",
+        message: "RevealGrant.expiry must be a plain object with a valid kind.",
+      });
+    } else {
+      const kind = expiry["kind"];
+      if (kind === "permanent") {
+        // valid
+      } else if (kind === "end_of_combat") {
+        if (typeof expiry["combatId"] !== "string" || expiry["combatId"].length === 0) {
+          violations.push({
+            code: "REVEAL_GRANT_INVALID",
+            message: "end_of_combat RevealGrant must specify a non-empty combatId.",
+          });
+        } else if (hasUsableAllocators) {
+          checkAllocatedIdBound(
+            expiry["combatId"],
+            GENERATED_ENTITY_ID_RE,
+            "nextEntitySeq",
+            board.allocators.nextEntitySeq,
+            violations,
+          );
+        }
+      } else if (kind === "end_of_search") {
+        if (typeof expiry["searchId"] !== "string" || expiry["searchId"].length === 0) {
+          violations.push({
+            code: "REVEAL_GRANT_INVALID",
+            message: "end_of_search RevealGrant must specify a non-empty searchId.",
+          });
+        }
+      } else if (kind === "end_of_turn") {
+        if (
+          typeof expiry["turn"] !== "number" ||
+          !Number.isSafeInteger(expiry["turn"]) ||
+          expiry["turn"] < 1
+        ) {
+          violations.push({
+            code: "REVEAL_GRANT_INVALID",
+            message: "end_of_turn RevealGrant must specify a safe integer turn >= 1.",
+          });
+        } else if (
+          options?.currentTurn !== undefined &&
+          Number.isSafeInteger(options.currentTurn) &&
+          typeof targetEntityId === "string" &&
+          targetEntityId.length > 0 &&
+          typeof viewerRole === "string" &&
+          VALID_ROLES.has(viewerRole) &&
+          isRevealGrantExpired(
+            {
+              id: typeof id === "string" ? id : "",
+              targetEntityId,
+              viewerRole: viewerRole as Role,
+              expiry: { kind: "end_of_turn", turn: expiry["turn"] },
+            },
+            {
+              ...options,
+              ...(hasUsableBoard ? { units: board.units } : {}),
+            },
+          )
+        ) {
+          violations.push({
+            code: "REVEAL_GRANT_EXPIRED",
+            message: `end_of_turn RevealGrant expiring on turn ${expiry["turn"]} is expired on turn ${options?.currentTurn}.`,
+            entityIds: [targetEntityId],
+          });
+        }
+      } else {
+        violations.push({
+          code: "REVEAL_GRANT_INVALID",
+          message: `Unknown RevealGrant expiry kind "${kind}".`,
+        });
+      }
+    }
+  }
+  return violations;
+}
 
 function isBoundedWoundCount(value: unknown): boolean {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 100;
@@ -35,6 +331,11 @@ export type InvariantCheckResult =
 
 export interface InvariantCheckOptions {
   readonly expectedDeckMultiset?: readonly CardId[];
+  readonly keepMobileRevealed?: boolean;
+  readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
+  readonly possessionCountsVisible?: boolean;
+  readonly initialBoard?: StarSystemBoardState;
+  readonly initialRevealGrants?: readonly RevealGrant[];
 }
 
 const IN_TRANSIT_ALLOWED_FRAMES: ReadonlySet<ResolutionFrameKind> = new Set([
@@ -57,7 +358,31 @@ function checkDeckConservation(
   deck: DeckZonesState,
   expectedMultiset: readonly CardId[] | undefined,
   violations: InvariantViolation[],
-): void {
+): boolean {
+  if (
+    !isPlainRecord(deck) ||
+    !Array.isArray(deck.drawPile) ||
+    !Array.isArray(deck.discardPile) ||
+    !Array.isArray(deck.resolving) ||
+    !isPlainRecord(deck.reservedBonusBatches)
+  ) {
+    violations.push({
+      code: "DECK_MALFORMED",
+      message: "Action deck must be a plain object with array zones and reservedBonusBatches map.",
+    });
+    return false;
+  }
+
+  for (const [batchKey, cards] of Object.entries(deck.reservedBonusBatches)) {
+    if (!Array.isArray(cards)) {
+      violations.push({
+        code: "DECK_MALFORMED",
+        message: `Action deck reservedBonusBatches["${batchKey}"] must be an array.`,
+      });
+      return false;
+    }
+  }
+
   const allCards: CardId[] = [];
   const seen = new Set<CardId>();
   const duplicates = new Set<CardId>();
@@ -126,6 +451,8 @@ function checkDeckConservation(
       }
     }
   }
+
+  return true;
 }
 
 function checkDecisionWindow(
@@ -158,13 +485,13 @@ function checkDecisionWindow(
     if (!VALID_ROLES.has(window.prompt.role)) {
       violations.push({
         code: "PROMPT_INVALID_ROLE",
-        message: `Active single decision prompt has invalid role "${String(window.prompt.role)}".`,
+        message: `Active single decision prompt has invalid role ${formatUntrustedValue(window.prompt.role)}.`,
       });
     }
     if (!VALID_DECISION_KINDS.has(window.prompt.kind)) {
       violations.push({
         code: "PROMPT_INVALID_KIND",
-        message: `Active single decision prompt has unknown DecisionKind "${String(window.prompt.kind)}".`,
+        message: `Active single decision prompt has unknown DecisionKind ${formatUntrustedValue(window.prompt.kind)}.`,
       });
     }
     if (!isPlainRecord(window.prompt.context)) {
@@ -231,13 +558,13 @@ function checkDecisionWindow(
     if (typeof role !== "string" || !VALID_ROLES.has(role)) {
       violations.push({
         code: "PROMPT_INVALID_ROLE",
-        message: `Simultaneous decision window contains prompt with invalid role "${String(role)}".`,
+        message: `Simultaneous decision window contains prompt with invalid role ${formatUntrustedValue(role)}.`,
       });
     }
     if (typeof kind !== "string" || !VALID_DECISION_KINDS.has(kind)) {
       violations.push({
         code: "PROMPT_INVALID_KIND",
-        message: `Simultaneous decision window contains prompt with unknown DecisionKind "${String(kind)}".`,
+        message: `Simultaneous decision window contains prompt with unknown DecisionKind ${formatUntrustedValue(kind)}.`,
       });
     }
     if (!isPlainRecord(context)) {
@@ -310,6 +637,18 @@ export function checkStateInvariants(
 ): InvariantCheckResult {
   const violations: InvariantViolation[] = [];
 
+  if (!isPlainRecord(state)) {
+    return {
+      ok: false,
+      violations: [
+        {
+          code: "INVALID_STATE",
+          message: "GameState must be a plain object.",
+        },
+      ],
+    };
+  }
+
   if (typeof state.campaignId !== "string" || state.campaignId.length === 0) {
     violations.push({
       code: "INVALID_CAMPAIGN_ID",
@@ -334,7 +673,8 @@ export function checkStateInvariants(
       message: "GameState.actionLog must be an array.",
     });
   }
-  if (!Array.isArray(state.pendingDecisions)) {
+  const pendingDecisionsIsArray = Array.isArray(state.pendingDecisions);
+  if (!pendingDecisionsIsArray) {
     violations.push({
       code: "INVALID_PENDING_DECISIONS",
       message: "GameState.pendingDecisions must be an array.",
@@ -359,8 +699,29 @@ export function checkStateInvariants(
     });
   }
 
+  if (
+    state.activeTurnRole !== undefined &&
+    (typeof state.activeTurnRole !== "string" || !VALID_ROLES.has(state.activeTurnRole))
+  ) {
+    violations.push({
+      code: "INVALID_ACTIVE_TURN_ROLE",
+      message: `GameState.activeTurnRole must be a valid Role (got ${formatUntrustedValue(state.activeTurnRole)}).`,
+    });
+  }
+
+  try {
+    restoreRng(state.rng);
+  } catch (err) {
+    violations.push({
+      code: "INVALID_RNG_STATE",
+      message: err instanceof Error ? err.message : "GameState.rng is invalid.",
+    });
+  }
+
+  let eventsWellFormed = true;
   if (state.events !== undefined) {
     if (!Array.isArray(state.events)) {
+      eventsWellFormed = false;
       violations.push({
         code: "INVALID_EVENTS",
         message: "GameState.events must be an array when present.",
@@ -369,6 +730,7 @@ export function checkStateInvariants(
       let prevSeq = 0;
       for (const rawEvt of state.events) {
         if (!isPlainRecord(rawEvt)) {
+          eventsWellFormed = false;
           violations.push({
             code: "EVENT_INVALID_SHAPE",
             message: "Each GameState.events entry must be a plain object.",
@@ -377,9 +739,10 @@ export function checkStateInvariants(
         }
         const seq = rawEvt["seq"];
         if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= prevSeq) {
+          eventsWellFormed = false;
           violations.push({
             code: "EVENT_SEQ_NOT_MONOTONIC",
-            message: `Event sequence numbers must be strictly monotonically increasing positive safe integers (got ${String(seq)} after ${prevSeq}).`,
+            message: `Event sequence numbers must be strictly monotonically increasing positive safe integers (got ${formatUntrustedValue(seq)} after ${prevSeq}).`,
           });
           break;
         }
@@ -399,6 +762,7 @@ export function checkStateInvariants(
             (typeof rawEvt["visibility"] !== "string" || !VALID_ROLES.has(rawEvt["visibility"]))) ||
           !isPlainRecord(rawEvt["payload"])
         ) {
+          eventsWellFormed = false;
           violations.push({
             code: "EVENT_INVALID_SHAPE",
             message: `Event at seq ${seq} has invalid metadata or non-object payload.`,
@@ -449,7 +813,7 @@ export function checkStateInvariants(
     if (typeof frame.kind !== "string" || !VALID_FRAME_KINDS.has(frame.kind)) {
       violations.push({
         code: "FRAME_UNKNOWN_KIND",
-        message: `ResolutionFrame has unknown kind "${String(frame.kind)}".`,
+        message: `ResolutionFrame has unknown kind ${formatUntrustedValue(frame.kind)}.`,
       });
     }
     if (typeof frame.frameId !== "string" || frame.frameId.length === 0) {
@@ -479,8 +843,16 @@ export function checkStateInvariants(
     }
   }
 
+  const boardIsObject = isPlainRecord(state.board);
+  if (state.board !== undefined && !boardIsObject) {
+    violations.push({
+      code: "BOARD_MALFORMED",
+      message: "GameState.board must be a plain object when present.",
+    });
+  }
+
   const isTerminal =
-    (state.board !== undefined && state.board.outcome !== null) || state.phase === "game_over";
+    (boardIsObject && state.board!.outcome !== null) || state.phase === "game_over";
 
   if (isTerminal) {
     if (frameStack.length > 0) {
@@ -495,7 +867,7 @@ export function checkStateInvariants(
         message: "Terminal state must not have an activeDecisionWindow.",
       });
     }
-    if (state.pendingDecisions.length > 0) {
+    if (pendingDecisionsIsArray && state.pendingDecisions.length > 0) {
       violations.push({
         code: "TERMINAL_PENDING_DECISIONS",
         message: "Terminal state must not have pendingDecisions.",
@@ -503,7 +875,7 @@ export function checkStateInvariants(
     }
   } else if (state.activeDecisionWindow !== undefined && state.activeDecisionWindow !== null) {
     checkDecisionWindow(state.activeDecisionWindow, frameStack, violations);
-    if (Array.isArray(state.pendingDecisions)) {
+    if (pendingDecisionsIsArray && isPlainRecord(state.activeDecisionWindow)) {
       const windowPrompts =
         state.activeDecisionWindow.mode === "single"
           ? isPlainRecord(state.activeDecisionWindow.prompt)
@@ -549,7 +921,7 @@ export function checkStateInvariants(
           if (matchIdx === -1) {
             violations.push({
               code: "DECISION_WINDOW_PENDING_MISMATCH",
-              message: `pendingDecision (${String(pd["role"])}:${String(pd["kind"])}:${String(pd["promptId"])}) does not match an unmatched prompt in activeDecisionWindow.`,
+              message: `pendingDecision (${formatUntrustedValue(pd["role"])}:${formatUntrustedValue(pd["kind"])}:${formatUntrustedValue(pd["promptId"])}) does not match an unmatched prompt in activeDecisionWindow.`,
             });
           } else {
             consumedWindowIndices.add(matchIdx);
@@ -557,7 +929,7 @@ export function checkStateInvariants(
         }
       }
     }
-  } else if (state.board !== undefined && Array.isArray(state.pendingDecisions) && state.pendingDecisions.length > 0) {
+  } else if (boardIsObject && pendingDecisionsIsArray && state.pendingDecisions.length > 0) {
     violations.push({
       code: "PHASE1_MISSING_DECISION_WINDOW",
       message: "Phase 1 state has pendingDecisions without an activeDecisionWindow.",
@@ -565,24 +937,358 @@ export function checkStateInvariants(
   }
 
   if (state.actionDeck !== undefined) {
-    checkDeckConservation(state.actionDeck, options.expectedDeckMultiset, violations);
+    const deckWellFormed = checkDeckConservation(
+      state.actionDeck,
+      options.expectedDeckMultiset,
+      violations,
+    );
 
-    const hasResolvingOrReserved =
-      state.actionDeck.resolving.length > 0 ||
-      Object.values(state.actionDeck.reservedBonusBatches).some((cards) => cards.length > 0);
-    if (hasResolvingOrReserved && !frameStack.some((f) => MISSION_DECK_ACTIVE_FRAMES.has(f.kind))) {
+    if (deckWellFormed) {
+      const hasResolvingOrReserved =
+        state.actionDeck.resolving.length > 0 ||
+        Object.values(state.actionDeck.reservedBonusBatches).some((cards) => cards.length > 0);
+      if (hasResolvingOrReserved && !frameStack.some((f) => MISSION_DECK_ACTIVE_FRAMES.has(f.kind))) {
+        violations.push({
+          code: "DECK_STRANDED_RESOLVING_CARDS",
+          message:
+            "Action deck has resolving or reservedBonusBatches cards without an active mission frame.",
+        });
+      }
+    }
+  } else if (boardIsObject || options.expectedDeckMultiset !== undefined) {
+    violations.push({
+      code: "MISSING_ACTION_DECK",
+      message: "GameState.actionDeck is required whenever board or expectedDeckMultiset is present.",
+    });
+  }
+
+  const grantActiveOptions: RevealGrantActiveOptions = {
+    ...(Number.isSafeInteger(state.turn) ? { currentTurn: state.turn } : {}),
+    ...(options.keepMobileRevealed !== undefined
+      ? { keepMobileRevealed: options.keepMobileRevealed }
+      : {}),
+    ...(boardIsObject && isPlainRecord(state.board!.units) ? { units: state.board!.units } : {}),
+    ...(options.unitTemplatesById !== undefined
+      ? { unitTemplatesById: options.unitTemplatesById }
+      : {}),
+  };
+  const revealGrantViolations = validateRevealGrants(
+    state.revealGrants,
+    boardIsObject ? state.board : undefined,
+    grantActiveOptions,
+  );
+  violations.push(...revealGrantViolations);
+  const validGrantsForDisclosure =
+    revealGrantViolations.length === 0 && Array.isArray(state.revealGrants)
+      ? state.revealGrants
+      : [];
+
+  if (state.eventVisibilityBySeq !== undefined) {
+    if (!isPlainRecord(state.eventVisibilityBySeq)) {
       violations.push({
-        code: "DECK_STRANDED_RESOLVING_CARDS",
-        message: "Action deck has resolving or reservedBonusBatches cards without an active mission frame.",
+        code: "EVENT_VISIBILITY_INVALID",
+        message: "GameState.eventVisibilityBySeq must be a plain object when present.",
       });
+    } else if (eventsWellFormed) {
+      const knownSeqs = new Set<number>(
+        Array.isArray(state.events) ? state.events.map((e) => e.seq) : [],
+      );
+      const boardUnitsUsable = boardIsObject && isPlainRecord(state.board!.units);
+      for (const [seqKey, entry] of Object.entries(state.eventVisibilityBySeq)) {
+        const seqNum = Number(seqKey);
+        if (!/^[1-9][0-9]*$/.test(seqKey) || !Number.isSafeInteger(seqNum) || !knownSeqs.has(seqNum)) {
+          violations.push({
+            code: "EVENT_VISIBILITY_INVALID",
+            message: `eventVisibilityBySeq contains unknown or invalid seq key "${seqKey}".`,
+          });
+          continue;
+        }
+        if (!isPlainRecord(entry)) {
+          violations.push({
+            code: "EVENT_VISIBILITY_INVALID",
+            message: `eventVisibilityBySeq[${seqKey}] must be a plain object.`,
+          });
+          continue;
+        }
+        for (const k of Object.keys(entry)) {
+          if (!VALID_ROLES.has(k)) {
+            violations.push({
+              code: "EVENT_VISIBILITY_INVALID",
+              message: `eventVisibilityBySeq[${seqKey}] contains invalid role key "${k}".`,
+            });
+          }
+        }
+        for (const role of ["insurgent", "hegemony"] as const) {
+          const list = entry[role];
+          if (!Array.isArray(list)) {
+            violations.push({
+              code: "EVENT_VISIBILITY_INVALID",
+              message: `eventVisibilityBySeq[${seqKey}].${role} must be an array.`,
+            });
+            continue;
+          }
+          const seen = new Set<string>();
+          for (const rawId of list) {
+            if (typeof rawId !== "string" || rawId.length === 0 || seen.has(rawId)) {
+              violations.push({
+                code: "EVENT_VISIBILITY_INVALID",
+                message: `eventVisibilityBySeq[${seqKey}].${role} contains invalid or duplicate unit id.`,
+              });
+              break;
+            }
+            seen.add(rawId);
+            if (boardUnitsUsable) {
+              if (!Object.hasOwn(state.board!.units, rawId)) {
+                violations.push({
+                  code: "EVENT_VISIBILITY_INVALID",
+                  message: `eventVisibilityBySeq[${seqKey}].${role} references unknown unit "${rawId}".`,
+                  entityIds: [rawId],
+                });
+              } else {
+                const referencedUnit: unknown = state.board!.units[rawId];
+                if (!isPlainRecord(referencedUnit)) {
+                  violations.push({
+                    code: "EVENT_VISIBILITY_INVALID",
+                    message: `eventVisibilityBySeq[${seqKey}].${role} references malformed unit entry "${rawId}".`,
+                    entityIds: [rawId],
+                  });
+                } else if (referencedUnit["role"] === role) {
+                  violations.push({
+                    code: "EVENT_VISIBILITY_INVALID",
+                    message: `eventVisibilityBySeq[${seqKey}].${role} cannot conceal friendly unit "${rawId}".`,
+                    entityIds: [rawId],
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (state.lastKnownByRole !== undefined) {
+    if (!isPlainRecord(state.lastKnownByRole)) {
+      violations.push({
+        code: "LAST_KNOWN_INVALID",
+        message: "GameState.lastKnownByRole must be a plain object when present.",
+      });
+    } else {
+      for (const k of Object.keys(state.lastKnownByRole)) {
+        if (!VALID_ROLES.has(k)) {
+          violations.push({
+            code: "LAST_KNOWN_INVALID",
+            message: `GameState.lastKnownByRole contains unknown role key "${k}".`,
+          });
+        }
+      }
+      const boardUsableForLastKnown =
+        boardIsObject &&
+        isPlainRecord(state.board!.units) &&
+        isPlainRecord(state.board!.operatives) &&
+        isPlainRecord(state.board!.possessions) &&
+        isPlainRecord(state.board!.transports) &&
+        isPlainRecord(state.board!.missionGroups) &&
+        isPlainRecord(state.board!.environs) &&
+        isPlainRecord(state.board!.planets);
+      for (const role of ["insurgent", "hegemony"] as const) {
+        const list: unknown = state.lastKnownByRole[role];
+        if (!Array.isArray(list)) {
+          violations.push({
+            code: "LAST_KNOWN_INVALID",
+            message: `GameState.lastKnownByRole.${role} must be an array.`,
+          });
+          continue;
+        }
+        const visibleEvents =
+          eventsWellFormed && Array.isArray(state.events)
+            ? state.events.filter((e) => e.visibility === "public" || e.visibility === role)
+            : [];
+        const maxViewerSeq = eventsWellFormed
+          ? countVisibleEventsForRole(state.events, role)
+          : 0;
+        const hiddenBaseLoc =
+          isPlainRecord(state.secretBase) &&
+          !state.secretBase.revealed &&
+          role !== "insurgent" &&
+          typeof state.secretBase.locationId === "string" &&
+          state.secretBase.locationId.length > 0
+            ? state.secretBase.locationId
+            : null;
+        const seenEntities = new Set<string>();
+        for (const rawSnap of list as unknown[]) {
+          if (!isPlainRecord(rawSnap)) {
+            violations.push({
+              code: "LAST_KNOWN_INVALID",
+              message: `lastKnownByRole.${role} contains a non-object snapshot.`,
+            });
+            continue;
+          }
+          const entityId = rawSnap["entityId"];
+          const observedTurn = rawSnap["observedTurn"];
+          const observedSeq = rawSnap["observedSeq"];
+          const observedEnviron = rawSnap["observedEnviron"];
+          const disclosedFacts = rawSnap["disclosedFacts"];
+          if (typeof entityId !== "string" || entityId.length === 0) {
+            violations.push({
+              code: "LAST_KNOWN_INVALID_ENTITY",
+              message: `lastKnownByRole.${role} snapshot missing valid entityId.`,
+            });
+          } else if (seenEntities.has(entityId)) {
+            violations.push({
+              code: "LAST_KNOWN_DUPLICATE_ENTITY",
+              message: `lastKnownByRole.${role} has duplicate snapshot for entity "${entityId}".`,
+              entityIds: [entityId],
+            });
+          } else {
+            seenEntities.add(entityId);
+          }
+          if (
+            typeof observedTurn !== "number" ||
+            !Number.isSafeInteger(observedTurn) ||
+            observedTurn < 1 ||
+            (Number.isSafeInteger(state.turn) && observedTurn > state.turn)
+          ) {
+            violations.push({
+              code: "LAST_KNOWN_INVALID_TURN",
+              message: `lastKnownByRole.${role} snapshot has out-of-bounds observedTurn (${formatUntrustedValue(observedTurn)}).`,
+            });
+          }
+          if (
+            eventsWellFormed &&
+            (typeof observedSeq !== "number" ||
+              !Number.isSafeInteger(observedSeq) ||
+              observedSeq < 0 ||
+              observedSeq > maxViewerSeq)
+          ) {
+            violations.push({
+              code: "LAST_KNOWN_SEQ_OUT_OF_BOUNDS",
+              message: `lastKnownByRole.${role} snapshot observedSeq (${formatUntrustedValue(observedSeq)}) exceeds viewer event count (${maxViewerSeq}).`,
+            });
+          }
+          if (
+            boardUsableForLastKnown &&
+            eventsWellFormed &&
+            typeof entityId === "string" &&
+            entityId.length > 0 &&
+            typeof observedSeq === "number" &&
+            Number.isSafeInteger(observedSeq) &&
+            observedSeq >= 0 &&
+            observedSeq <= maxViewerSeq
+          ) {
+            if (observedSeq === 0) {
+              const initCheck = validateInitialLastKnownSnapshot(
+                {
+                  entityId,
+                  observedTurn: typeof observedTurn === "number" ? observedTurn : 1,
+                  observedSeq: 0,
+                  observedEnviron:
+                    typeof observedEnviron === "string" || observedEnviron === null
+                      ? observedEnviron
+                      : null,
+                  disclosedFacts: isPlainRecord(disclosedFacts) ? disclosedFacts : {},
+                },
+                role,
+                state.board!,
+                {
+                  isRevisionZero: state.revision === 0,
+                  currentTurn: state.turn,
+                  unitTemplatesById: options.unitTemplatesById,
+                  revealGrants: validGrantsForDisclosure,
+                  keepMobileRevealed: options.keepMobileRevealed,
+                  possessionCountsVisible: options.possessionCountsVisible,
+                  initialBoard: options.initialBoard,
+                  initialRevealGrants: options.initialRevealGrants,
+                },
+              );
+              if (!initCheck.ok) {
+                violations.push({
+                  code: "LAST_KNOWN_UNAUTHORIZED_FACT",
+                  message: `lastKnownByRole.${role} ${initCheck.reason}.`,
+                  entityIds: [entityId],
+                });
+              }
+            } else {
+              const obsEvt = visibleEvents[observedSeq - 1];
+              if (obsEvt === undefined || obsEvt.turn !== observedTurn) {
+                violations.push({
+                  code: "LAST_KNOWN_INVALID_TURN",
+                  message: `lastKnownByRole.${role} snapshot observedTurn (${formatUntrustedValue(observedTurn)}) does not match event at observedSeq ${observedSeq}.`,
+                  entityIds: [entityId],
+                });
+              } else if (
+                Object.hasOwn(state.board!.units, entityId) &&
+                isPlainRecord(state.board!.units[entityId]) &&
+                state.board!.units[entityId]!.role !== role &&
+                isPlainRecord(state.eventVisibilityBySeq) &&
+                Object.hasOwn(state.eventVisibilityBySeq, obsEvt.seq) &&
+                isPlainRecord(state.eventVisibilityBySeq[obsEvt.seq]) &&
+                Array.isArray(state.eventVisibilityBySeq[obsEvt.seq]![role]) &&
+                state.eventVisibilityBySeq[obsEvt.seq]![role].includes(entityId)
+              ) {
+                violations.push({
+                  code: "LAST_KNOWN_UNAUTHORIZED_FACT",
+                  message: `lastKnownByRole.${role} snapshot references unit "${entityId}" that was concealed at event seq ${obsEvt.seq}.`,
+                  entityIds: [entityId],
+                });
+              }
+            }
+          }
+          if (
+            observedEnviron !== null &&
+            (typeof observedEnviron !== "string" || observedEnviron.length === 0)
+          ) {
+            violations.push({
+              code: "LAST_KNOWN_INVALID_ENVIRON",
+              message: `lastKnownByRole.${role} snapshot has invalid observedEnviron.`,
+            });
+          }
+          if (!isPlainRecord(disclosedFacts)) {
+            violations.push({
+              code: "LAST_KNOWN_INVALID_FACTS",
+              message: `lastKnownByRole.${role} snapshot disclosedFacts must be a plain object.`,
+            });
+          } else {
+            for (const [fk, fv] of Object.entries(disclosedFacts)) {
+              const factCheck = validateLastKnownDisclosedFact(
+                typeof entityId === "string" ? entityId : "",
+                fk,
+                fv,
+                boardUsableForLastKnown ? state.board : undefined,
+                options.unitTemplatesById,
+              );
+              if (!factCheck.ok) {
+                violations.push({
+                  code: "LAST_KNOWN_UNAUTHORIZED_FACT",
+                  message: `lastKnownByRole.${role} snapshot disclosedFact "${fk}" invalid: ${factCheck.reason}.`,
+                  ...(typeof entityId === "string" && entityId.length > 0
+                    ? { entityIds: [entityId] }
+                    : {}),
+                });
+              } else if (
+                typeof fv === "string" &&
+                hiddenBaseLoc !== null &&
+                hasTokenBoundaryMatch(fv, hiddenBaseLoc)
+              ) {
+                violations.push({
+                  code: "LAST_KNOWN_UNAUTHORIZED_FACT",
+                  message: `lastKnownByRole.${role} snapshot disclosedFact "${fk}" leaks unrevealed secret base location.`,
+                });
+              }
+            }
+          }
+        }
+      }
     }
   }
 
   if (state.board !== undefined) {
+    if (!boardIsObject) {
+      return { ok: false, violations };
+    }
     const board = state.board;
 
     if (
-      !isPlainRecord(board) ||
       !isPlainRecord(board.allocators) ||
       !isPlainRecord(board.planets) ||
       !isPlainRecord(board.environs) ||
@@ -602,6 +1308,13 @@ export function checkStateInvariants(
       return { ok: false, violations };
     }
 
+    if (!VALID_STAR_SYSTEM_PHASES.has(board.activeTurnPhase)) {
+      violations.push({
+        code: "BOARD_INVALID_PHASE",
+        message: `board.activeTurnPhase has invalid value ${formatUntrustedValue(board.activeTurnPhase)}.`,
+      });
+    }
+
     // Allocators check (all 5 required sequence allocators must exist and be non-negative safe integers)
     for (const key of REQUIRED_ALLOCATOR_KEYS) {
       const val = (board.allocators as unknown as Record<string, unknown>)[key];
@@ -618,6 +1331,128 @@ export function checkStateInvariants(
           code: "INVALID_ALLOCATOR",
           message: `Sequence allocator "${key}" must be a non-negative safe integer.`,
         });
+      }
+    }
+
+    // Validate allocator bounds against existing events, prompts, frames, revealGrants, and allocated entity IDs
+    if (Array.isArray(state.events)) {
+      for (const evt of state.events) {
+        if (isPlainRecord(evt)) {
+          if (
+            typeof evt["seq"] === "number" &&
+            Number.isSafeInteger(evt["seq"]) &&
+            board.allocators.nextEventSeq <= evt["seq"]
+          ) {
+            violations.push({
+              code: "ALLOCATOR_BOUND_VIOLATION",
+              message: `board.allocators.nextEventSeq (${board.allocators.nextEventSeq}) must exceed existing event seq ${evt["seq"]}.`,
+            });
+            break;
+          }
+          if (typeof evt["id"] === "string") {
+            if (
+              !checkAllocatedIdBound(
+                evt["id"],
+                GENERATED_EVENT_ID_RE,
+                "nextEventSeq",
+                board.allocators.nextEventSeq,
+                violations,
+              )
+            ) {
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      state.activeDecisionWindow !== undefined &&
+      state.activeDecisionWindow !== null &&
+      isPlainRecord(state.activeDecisionWindow)
+    ) {
+      const activePrompts =
+        state.activeDecisionWindow.mode === "single"
+          ? isPlainRecord(state.activeDecisionWindow.prompt)
+            ? [state.activeDecisionWindow.prompt]
+            : []
+          : Array.isArray(state.activeDecisionWindow.prompts)
+            ? state.activeDecisionWindow.prompts
+            : [];
+      for (const p of activePrompts) {
+        if (isPlainRecord(p) && typeof p["promptId"] === "string") {
+          checkAllocatedIdBound(
+            p["promptId"],
+            GENERATED_PROMPT_ID_RE,
+            "nextPromptSeq",
+            board.allocators.nextPromptSeq,
+            violations,
+          );
+        }
+      }
+    }
+
+    for (const frame of frameStack) {
+      if (isPlainRecord(frame) && typeof frame["frameId"] === "string") {
+        checkAllocatedIdBound(
+          frame["frameId"],
+          GENERATED_FRAME_ID_RE,
+          "nextFrameSeq",
+          board.allocators.nextFrameSeq,
+          violations,
+        );
+      }
+    }
+
+    // Validate lastKnownByRole board references
+    if (isPlainRecord(state.lastKnownByRole)) {
+      const lastKnownMap = state.lastKnownByRole as Record<string, unknown>;
+      for (const role of ["insurgent", "hegemony"] as const) {
+        const snaps: unknown = lastKnownMap[role];
+        if (!Array.isArray(snaps)) {
+          continue;
+        }
+        for (const snap of snaps as unknown[]) {
+          if (!isPlainRecord(snap)) {
+            continue;
+          }
+          const eid = snap["entityId"];
+          if (typeof eid === "string" && eid.length > 0 && !isKnownBoardEntityId(board, eid)) {
+            violations.push({
+              code: "LAST_KNOWN_INVALID_ENTITY",
+              message: `lastKnownByRole.${role} references unknown entity "${eid}".`,
+              entityIds: [eid],
+            });
+          }
+          const envId = snap["observedEnviron"];
+          if (typeof envId === "string" && !Object.hasOwn(board.environs, envId)) {
+            violations.push({
+              code: "LAST_KNOWN_INVALID_ENVIRON",
+              message: `lastKnownByRole.${role} references unknown environ "${envId}".`,
+              entityIds: [envId],
+            });
+          }
+        }
+      }
+    }
+
+    // Check nextEntitySeq bounds across ALL production allocated dynamic entities
+    const checkEntityAllocatorId = (id: string): void => {
+      checkAllocatedIdBound(
+        id,
+        GENERATED_ENTITY_ID_RE,
+        "nextEntitySeq",
+        board.allocators.nextEntitySeq,
+        violations,
+      );
+    };
+    for (const id of Object.keys(board.units)) checkEntityAllocatorId(id);
+    for (const id of Object.keys(board.missionGroups)) checkEntityAllocatorId(id);
+    if (Array.isArray(board.queuedReinforcements)) {
+      for (const qr of board.queuedReinforcements) {
+        if (isPlainRecord(qr) && typeof qr["id"] === "string") {
+          checkEntityAllocatorId(qr["id"]);
+        }
       }
     }
 
@@ -682,11 +1517,19 @@ export function checkStateInvariants(
       });
     }
 
-    // Planets & Environs referential integrity
+    // Planets & Environs referential integrity, enum membership, and reciprocal ownership
     const environIdsSet = new Set(Object.keys(board.environs));
     const planetIdsSet = new Set(Object.keys(board.planets));
+    const environOwnerPlanet = new Map<string, string>();
 
     for (const [planetKey, planet] of Object.entries(board.planets)) {
+      if (!isPlainRecord(planet)) {
+        violations.push({
+          code: "BOARD_MALFORMED",
+          message: `Planet entry "${planetKey}" must be a plain object.`,
+        });
+        continue;
+      }
       if (planet.id !== planetKey) {
         violations.push({
           code: "PLANET_KEY_MISMATCH",
@@ -694,6 +1537,50 @@ export function checkStateInvariants(
           entityIds: [planet.id],
         });
       }
+      if (!VALID_PLANET_CONTROL_STATES.has(planet.controlState)) {
+        violations.push({
+          code: "PLANET_INVALID_ENUM",
+          message: `Planet "${planet.id}" has invalid controlState ${formatUntrustedValue(planet.controlState)}.`,
+          entityIds: [planet.id],
+        });
+      }
+      if (!VALID_LOYALTY_LEVELS.has(planet.loyalty)) {
+        violations.push({
+          code: "PLANET_INVALID_ENUM",
+          message: `Planet "${planet.id}" has invalid loyalty ${formatUntrustedValue(planet.loyalty)}.`,
+          entityIds: [planet.id],
+        });
+      }
+      if (!VALID_PDB_LEVELS.has(planet.pdbLevel)) {
+        violations.push({
+          code: "PLANET_INVALID_ENUM",
+          message: `Planet "${planet.id}" has invalid pdbLevel ${formatUntrustedValue(planet.pdbLevel)}.`,
+          entityIds: [planet.id],
+        });
+      }
+      if (!VALID_PDB_STATUSES.has(planet.pdbStatus)) {
+        violations.push({
+          code: "PLANET_INVALID_ENUM",
+          message: `Planet "${planet.id}" has invalid pdbStatus ${formatUntrustedValue(planet.pdbStatus)}.`,
+          entityIds: [planet.id],
+        });
+      }
+      if (typeof planet.coupMarker !== "boolean") {
+        violations.push({
+          code: "PLANET_INVALID_ENUM",
+          message: `Planet "${planet.id}" coupMarker must be boolean.`,
+          entityIds: [planet.id],
+        });
+      }
+      if (!Array.isArray(planet.environIds)) {
+        violations.push({
+          code: "BOARD_MALFORMED",
+          message: `Planet "${planet.id}" environIds must be an array.`,
+          entityIds: [planet.id],
+        });
+        continue;
+      }
+      const seenPlanetEnvs = new Set<string>();
       for (const envId of planet.environIds) {
         if (!environIdsSet.has(envId)) {
           violations.push({
@@ -701,11 +1588,65 @@ export function checkStateInvariants(
             message: `Planet "${planet.id}" references missing environ "${envId}".`,
             entityIds: [planet.id, envId],
           });
+          continue;
         }
+        if (seenPlanetEnvs.has(envId)) {
+          violations.push({
+            code: "PLANET_DUPLICATE_ENVIRON",
+            message: `Planet "${planet.id}" lists duplicate environ "${envId}".`,
+            entityIds: [planet.id, envId],
+          });
+        }
+        seenPlanetEnvs.add(envId);
+        const existingOwner = environOwnerPlanet.get(envId);
+        if (existingOwner !== undefined && existingOwner !== planet.id) {
+          violations.push({
+            code: "ENVIRON_MULTIPLE_PLANETS",
+            message: `Environ "${envId}" is claimed by multiple planets ("${existingOwner}" and "${planet.id}").`,
+            entityIds: [envId, existingOwner, planet.id],
+          });
+        } else {
+          environOwnerPlanet.set(envId, planet.id);
+        }
+        const envObj: unknown = Object.hasOwn(board.environs, envId)
+          ? board.environs[envId]
+          : undefined;
+        if (envObj !== undefined) {
+          if (!isPlainRecord(envObj)) {
+            violations.push({
+              code: "BOARD_MALFORMED",
+              message: `Planet "${planet.id}" references malformed environ entry "${envId}".`,
+              entityIds: [planet.id, envId],
+            });
+          } else if (envObj["planetId"] !== planet.id) {
+            violations.push({
+              code: "PLANET_ENVIRON_OWNERSHIP_MISMATCH",
+              message: `Planet "${planet.id}" lists environ "${envId}", but environ.planetId is ${formatUntrustedValue(envObj["planetId"])}.`,
+              entityIds: [planet.id, envId],
+            });
+          }
+        }
+      }
+      if (
+        planet.popularSurgeEnvironId !== null &&
+        !seenPlanetEnvs.has(planet.popularSurgeEnvironId)
+      ) {
+        violations.push({
+          code: "PLANET_INVALID_POPULAR_SURGE",
+          message: `Planet "${planet.id}" popularSurgeEnvironId "${planet.popularSurgeEnvironId}" does not belong to this planet.`,
+          entityIds: [planet.id, planet.popularSurgeEnvironId],
+        });
       }
     }
 
     for (const [envKey, env] of Object.entries(board.environs)) {
+      if (!isPlainRecord(env)) {
+        violations.push({
+          code: "BOARD_MALFORMED",
+          message: `Environ entry "${envKey}" must be a plain object.`,
+        });
+        continue;
+      }
       if (env.id !== envKey) {
         violations.push({
           code: "ENVIRON_KEY_MISMATCH",
@@ -719,6 +1660,12 @@ export function checkStateInvariants(
           message: `Environ "${env.id}" references missing planet "${env.planetId}".`,
           entityIds: [env.id, env.planetId],
         });
+      } else if (environOwnerPlanet.get(env.id) !== env.planetId) {
+        violations.push({
+          code: "PLANET_ENVIRON_OWNERSHIP_MISMATCH",
+          message: `Environ "${env.id}" references planet "${env.planetId}", which does not list it in environIds.`,
+          entityIds: [env.id, env.planetId],
+        });
       }
     }
 
@@ -729,12 +1676,40 @@ export function checkStateInvariants(
       (state.turn === 1 &&
         (board.activeTurnPhase === "turn_start_heal" || board.activeTurnPhase === "movement"));
 
-    // Units placement checks
+    // Units placement & enum checks
     for (const [unitKey, unit] of Object.entries(board.units)) {
+      if (!isPlainRecord(unit)) {
+        violations.push({
+          code: "BOARD_MALFORMED",
+          message: `Unit entry "${unitKey}" must be a plain object.`,
+        });
+        continue;
+      }
       if (unit.id !== unitKey) {
         violations.push({
           code: "UNIT_KEY_MISMATCH",
           message: `Unit key "${unitKey}" does not match unit.id "${unit.id}".`,
+          entityIds: [unit.id],
+        });
+      }
+      if (!VALID_ROLES.has(unit.role)) {
+        violations.push({
+          code: "UNIT_INVALID_ENUM",
+          message: `Unit "${unit.id}" has invalid role ${formatUntrustedValue(unit.role)}.`,
+          entityIds: [unit.id],
+        });
+      }
+      if (!VALID_UNIT_STATUSES.has(unit.status)) {
+        violations.push({
+          code: "UNIT_INVALID_ENUM",
+          message: `Unit "${unit.id}" has invalid status ${formatUntrustedValue(unit.status)}.`,
+          entityIds: [unit.id],
+        });
+      }
+      if (typeof unit.revealed !== "boolean") {
+        violations.push({
+          code: "UNIT_INVALID_ENUM",
+          message: `Unit "${unit.id}" revealed must be boolean.`,
           entityIds: [unit.id],
         });
       }
@@ -771,9 +1746,17 @@ export function checkStateInvariants(
       }
     }
 
-    // Operatives placement checks
+    // Operatives placement, enum, transport, and guard checks
     const operativeIdsSet = new Set(Object.keys(board.operatives));
+    const transportIdsSet = new Set(Object.keys(board.transports));
     for (const [opKey, op] of Object.entries(board.operatives)) {
+      if (!isPlainRecord(op)) {
+        violations.push({
+          code: "BOARD_MALFORMED",
+          message: `Operative entry "${opKey}" must be a plain object.`,
+        });
+        continue;
+      }
       if (op.id !== opKey) {
         violations.push({
           code: "OPERATIVE_KEY_MISMATCH",
@@ -781,12 +1764,33 @@ export function checkStateInvariants(
           entityIds: [op.id],
         });
       }
-      if (!Number.isInteger(op.wounds) || op.wounds < 0) {
+      if (!VALID_ROLES.has(op.role)) {
+        violations.push({
+          code: "OPERATIVE_INVALID_ENUM",
+          message: `Operative "${op.id}" has invalid role ${formatUntrustedValue(op.role)}.`,
+          entityIds: [op.id],
+        });
+      }
+      if (!VALID_OPERATIVE_LANES.has(op.lane)) {
+        violations.push({
+          code: "OPERATIVE_INVALID_ENUM",
+          message: `Operative "${op.id}" has invalid lane ${formatUntrustedValue(op.lane)}.`,
+          entityIds: [op.id],
+        });
+      }
+      if (!Number.isSafeInteger(op.wounds) || op.wounds < 0) {
         violations.push({
           code: "OPERATIVE_INVALID_WOUNDS",
           message: `Operative "${op.id}" has invalid wounds value.`,
           entityIds: [op.id],
         });
+      }
+      if (Array.isArray(op.activeModifiers)) {
+        for (const mod of op.activeModifiers) {
+          if (isPlainRecord(mod) && typeof mod["id"] === "string") {
+            checkEntityAllocatorId(mod["id"]);
+          }
+        }
       }
       if (op.lane === "military_stack" || op.lane === "mission_stack" || op.lane === "prisoner") {
         if (op.environId === null || !environIdsSet.has(op.environId)) {
@@ -811,14 +1815,152 @@ export function checkStateInvariants(
           entityIds: [op.id],
         });
       }
+
+      // Transport reference validation
+      if (op.transportId !== null) {
+        if (!transportIdsSet.has(op.transportId)) {
+          violations.push({
+            code: "OPERATIVE_INVALID_TRANSPORT",
+            message: `Operative "${op.id}" references missing transport "${op.transportId}".`,
+            entityIds: [op.id, op.transportId],
+          });
+        } else {
+          const tr: unknown = Object.hasOwn(board.transports, op.transportId)
+            ? board.transports[op.transportId]
+            : undefined;
+          if (!isPlainRecord(tr)) {
+            violations.push({
+              code: "OPERATIVE_INVALID_TRANSPORT",
+              message: `Operative "${op.id}" references malformed transport entry "${op.transportId}".`,
+              entityIds: [op.id, op.transportId],
+            });
+          } else if (op.lane === "eliminated" || op.lane === "reserve") {
+            violations.push({
+              code: "OPERATIVE_INVALID_TRANSPORT",
+              message: `Operative "${op.id}" in lane "${op.lane}" must not hold transport "${op.transportId}".`,
+              entityIds: [op.id, op.transportId],
+            });
+          } else if (tr["zone"] === "deck" || tr["zone"] === "removed") {
+            violations.push({
+              code: "OPERATIVE_INVALID_TRANSPORT",
+              message: `Operative "${op.id}" references transport "${op.transportId}" in zone ${formatUntrustedValue(tr["zone"])}.`,
+              entityIds: [op.id, op.transportId],
+            });
+          }
+        }
+      }
+
+      // Prisoner guard reference validation
+      if (op.guardedById !== null) {
+        if (op.lane !== "prisoner" && op.lane !== "in_transit") {
+          violations.push({
+            code: "OPERATIVE_INVALID_GUARD",
+            message: `Non-prisoner operative "${op.id}" (lane "${op.lane}") must have guardedById === null.`,
+            entityIds: [op.id, op.guardedById],
+          });
+        } else {
+          const rawGuardOp: unknown = Object.hasOwn(board.operatives, op.guardedById)
+            ? board.operatives[op.guardedById]
+            : undefined;
+          const rawGuardUnit: unknown = Object.hasOwn(board.units, op.guardedById)
+            ? board.units[op.guardedById]
+            : undefined;
+          if (rawGuardOp === undefined && rawGuardUnit === undefined) {
+            violations.push({
+              code: "OPERATIVE_INVALID_GUARD",
+              message: `Prisoner "${op.id}" references missing guard "${op.guardedById}".`,
+              entityIds: [op.id, op.guardedById],
+            });
+          } else if (rawGuardOp !== undefined) {
+            if (!isPlainRecord(rawGuardOp)) {
+              violations.push({
+                code: "OPERATIVE_INVALID_GUARD",
+                message: `Prisoner "${op.id}" references malformed operative guard "${op.guardedById}".`,
+                entityIds: [op.id, op.guardedById],
+              });
+            } else {
+              const validGuardLane =
+                rawGuardOp["lane"] === "military_stack" ||
+                rawGuardOp["lane"] === "mission_stack" ||
+                rawGuardOp["lane"] === "in_transit";
+              if (
+                rawGuardOp["role"] === op.role ||
+                !validGuardLane ||
+                (op.lane === "prisoner" &&
+                  rawGuardOp["lane"] !== "in_transit" &&
+                  rawGuardOp["environId"] !== op.environId)
+              ) {
+                violations.push({
+                  code: "OPERATIVE_INVALID_GUARD",
+                  message: `Prisoner "${op.id}" has invalid operative guard "${op.guardedById}".`,
+                  entityIds: [op.id, op.guardedById],
+                });
+              }
+            }
+          } else if (rawGuardUnit !== undefined) {
+            if (!isPlainRecord(rawGuardUnit)) {
+              violations.push({
+                code: "OPERATIVE_INVALID_GUARD",
+                message: `Prisoner "${op.id}" references malformed military unit guard "${op.guardedById}".`,
+                entityIds: [op.id, op.guardedById],
+              });
+            } else {
+              const validUnitStatus =
+                rawGuardUnit["status"] === "on_map" || rawGuardUnit["status"] === "in_transit";
+              if (
+                rawGuardUnit["role"] === op.role ||
+                !validUnitStatus ||
+                (op.lane === "prisoner" &&
+                  rawGuardUnit["status"] === "on_map" &&
+                  rawGuardUnit["environId"] !== op.environId)
+              ) {
+                violations.push({
+                  code: "OPERATIVE_INVALID_GUARD",
+                  message: `Prisoner "${op.id}" has invalid military unit guard "${op.guardedById}".`,
+                  entityIds: [op.id, op.guardedById],
+                });
+              }
+            }
+          }
+        }
+      }
     }
 
-    // Possessions ownership checks
+    // Possessions ownership & enum checks
     for (const [posKey, pos] of Object.entries(board.possessions)) {
+      if (!isPlainRecord(pos)) {
+        violations.push({
+          code: "BOARD_MALFORMED",
+          message: `Possession entry "${posKey}" must be a plain object.`,
+        });
+        continue;
+      }
       if (pos.id !== posKey) {
         violations.push({
           code: "POSSESSION_KEY_MISMATCH",
           message: `Possession key "${posKey}" does not match pos.id "${pos.id}".`,
+          entityIds: [pos.id],
+        });
+      }
+      if (!VALID_POSSESSION_ZONES.has(pos.zone)) {
+        violations.push({
+          code: "POSSESSION_INVALID_ENUM",
+          message: `Possession "${pos.id}" has invalid zone ${formatUntrustedValue(pos.zone)}.`,
+          entityIds: [pos.id],
+        });
+      }
+      if (pos.zone === "confiscated") {
+        if (pos.confiscatedByRole === null || !VALID_ROLES.has(pos.confiscatedByRole)) {
+          violations.push({
+            code: "POSSESSION_INVALID_ENUM",
+            message: `Confiscated possession "${pos.id}" must have a valid confiscatedByRole.`,
+            entityIds: [pos.id],
+          });
+        }
+      } else if (pos.confiscatedByRole !== null && !VALID_ROLES.has(pos.confiscatedByRole)) {
+        violations.push({
+          code: "POSSESSION_INVALID_ENUM",
+          message: `Possession "${pos.id}" has invalid confiscatedByRole ${formatUntrustedValue(pos.confiscatedByRole)}.`,
           entityIds: [pos.id],
         });
       }
@@ -839,13 +1981,41 @@ export function checkStateInvariants(
       }
     }
 
-    // Transports placement checks
+    // Transports placement, enum, and owner checks
     for (const [trKey, tr] of Object.entries(board.transports)) {
+      if (!isPlainRecord(tr)) {
+        violations.push({
+          code: "BOARD_MALFORMED",
+          message: `Transport entry "${trKey}" must be a plain object.`,
+        });
+        continue;
+      }
       if (tr.id !== trKey) {
         violations.push({
           code: "TRANSPORT_KEY_MISMATCH",
           message: `Transport key "${trKey}" does not match tr.id "${tr.id}".`,
           entityIds: [tr.id],
+        });
+      }
+      if (!VALID_ROLES.has(tr.role)) {
+        violations.push({
+          code: "TRANSPORT_INVALID_ENUM",
+          message: `Transport "${tr.id}" has invalid role ${formatUntrustedValue(tr.role)}.`,
+          entityIds: [tr.id],
+        });
+      }
+      if (!VALID_TRANSPORT_ZONES.has(tr.zone)) {
+        violations.push({
+          code: "TRANSPORT_INVALID_ENUM",
+          message: `Transport "${tr.id}" has invalid zone ${formatUntrustedValue(tr.zone)}.`,
+          entityIds: [tr.id],
+        });
+      }
+      if (tr.ownerOperativeId !== null && !operativeIdsSet.has(tr.ownerOperativeId)) {
+        violations.push({
+          code: "TRANSPORT_INVALID_OWNER",
+          message: `Transport "${tr.id}" references missing ownerOperativeId "${tr.ownerOperativeId}".`,
+          entityIds: [tr.id, tr.ownerOperativeId],
         });
       }
       if (tr.zone === "on_map") {
@@ -873,13 +2043,34 @@ export function checkStateInvariants(
       }
     }
 
-    // Mission groups checks (unique operative membership among active groups)
+    // Mission groups checks (unique operative membership among active groups + enum/target refs)
     const activeMissionMembers = new Set<EntityId>();
     for (const [mgKey, mg] of Object.entries(board.missionGroups)) {
+      if (!isPlainRecord(mg)) {
+        violations.push({
+          code: "BOARD_MALFORMED",
+          message: `MissionGroup entry "${mgKey}" must be a plain object.`,
+        });
+        continue;
+      }
       if (mg.id !== mgKey) {
         violations.push({
           code: "MISSION_GROUP_KEY_MISMATCH",
           message: `MissionGroup key "${mgKey}" does not match mg.id "${mg.id}".`,
+          entityIds: [mg.id],
+        });
+      }
+      if (!VALID_ROLES.has(mg.role)) {
+        violations.push({
+          code: "MISSION_GROUP_INVALID_ENUM",
+          message: `MissionGroup "${mg.id}" has invalid role ${formatUntrustedValue(mg.role)}.`,
+          entityIds: [mg.id],
+        });
+      }
+      if (!VALID_MISSION_CODES.has(mg.missionCode)) {
+        violations.push({
+          code: "MISSION_GROUP_INVALID_ENUM",
+          message: `MissionGroup "${mg.id}" has invalid missionCode ${formatUntrustedValue(mg.missionCode)}.`,
           entityIds: [mg.id],
         });
       }
@@ -890,6 +2081,22 @@ export function checkStateInvariants(
           entityIds: [mg.id, mg.environId],
         });
       }
+      if (mg.targetOperativeId !== null && !operativeIdsSet.has(mg.targetOperativeId)) {
+        violations.push({
+          code: "MISSION_GROUP_INVALID_TARGET",
+          message: `MissionGroup "${mg.id}" references missing targetOperativeId "${mg.targetOperativeId}".`,
+          entityIds: [mg.id, mg.targetOperativeId],
+        });
+      }
+      if (!Array.isArray(mg.memberIds)) {
+        violations.push({
+          code: "BOARD_MALFORMED",
+          message: `MissionGroup "${mg.id}" memberIds must be an array.`,
+          entityIds: [mg.id],
+        });
+        continue;
+      }
+      const groupMembers = new Set<EntityId>();
       for (const memberId of mg.memberIds) {
         if (!operativeIdsSet.has(memberId)) {
           violations.push({
@@ -897,15 +2104,25 @@ export function checkStateInvariants(
             message: `MissionGroup "${mg.id}" references missing operative "${memberId}".`,
             entityIds: [mg.id, memberId],
           });
-        } else if (!mg.completed && !mg.aborted) {
-          if (activeMissionMembers.has(memberId)) {
+        } else {
+          if (groupMembers.has(memberId)) {
             violations.push({
               code: "MISSION_GROUP_DUPLICATE_MEMBER",
-              message: `Operative "${memberId}" is assigned to multiple active MissionGroups.`,
+              message: `Operative "${memberId}" is listed multiple times in MissionGroup "${mg.id}".`,
               entityIds: [memberId, mg.id],
             });
           }
-          activeMissionMembers.add(memberId);
+          groupMembers.add(memberId);
+          if (!mg.completed && !mg.aborted) {
+            if (activeMissionMembers.has(memberId)) {
+              violations.push({
+                code: "MISSION_GROUP_DUPLICATE_MEMBER",
+                message: `Operative "${memberId}" is assigned to multiple active MissionGroups.`,
+                entityIds: [memberId, mg.id],
+              });
+            }
+            activeMissionMembers.add(memberId);
+          }
         }
       }
     }

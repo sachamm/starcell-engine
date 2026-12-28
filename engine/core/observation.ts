@@ -190,6 +190,7 @@ export interface ObservedStateV2 {
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
+  readonly reorganizationContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly missionEventHistory?: readonly string[];
@@ -450,6 +451,7 @@ export interface ToObservedStateV2Options {
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
+  readonly reorganizationContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly missionEventHistory?: readonly string[];
@@ -626,6 +628,7 @@ export function toObservedStateV2(
     ...(options.rewardContext !== undefined ? { rewardContext: deepCloneJson(options.rewardContext) } : {}),
     ...(options.leaderContext !== undefined ? { leaderContext: deepCloneJson(options.leaderContext) } : {}),
     ...(options.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(options.itemResponseContext) } : {}),
+    ...(options.reorganizationContext !== undefined ? { reorganizationContext: deepCloneJson(options.reorganizationContext) } : {}),
     ...(options.reactionContext !== undefined ? { reactionContext: deepCloneJson(options.reactionContext) } : {}),
     ...(options.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(options.operativeCombatContext) } : {}),
     ...(options.resolvedCombatEnvironIds !== undefined
@@ -758,6 +761,7 @@ function applyObservationPatch(
     ...(patch.rewardContext !== undefined ? { rewardContext: deepCloneJson(patch.rewardContext) } : {}),
     ...(patch.leaderContext !== undefined ? { leaderContext: deepCloneJson(patch.leaderContext) } : {}),
     ...(patch.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(patch.itemResponseContext) } : {}),
+    ...(patch.reorganizationContext !== undefined ? { reorganizationContext: deepCloneJson(patch.reorganizationContext) } : {}),
     ...(patch.reactionContext !== undefined ? { reactionContext: deepCloneJson(patch.reactionContext) } : {}),
     ...(patch.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(patch.operativeCombatContext) } : {}),
     ...(patch.resolvedCombatEnvironIds !== undefined
@@ -973,6 +977,10 @@ export function createObservationDeltaEvent(
   if (next.itemResponseContext !== undefined &&
       JSON.stringify(prev.itemResponseContext) !== JSON.stringify(next.itemResponseContext)) {
     patch["itemResponseContext"] = deepCloneJson(next.itemResponseContext);
+  }
+  if (next.reorganizationContext !== undefined &&
+      JSON.stringify(prev.reorganizationContext) !== JSON.stringify(next.reorganizationContext)) {
+    patch["reorganizationContext"] = deepCloneJson(next.reorganizationContext);
   }
   if (next.reactionContext !== undefined &&
       JSON.stringify(prev.reactionContext) !== JSON.stringify(next.reactionContext)) {

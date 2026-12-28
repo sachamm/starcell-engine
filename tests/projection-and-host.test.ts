@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createInitialGameState, LocalGameHost } from "../engine/core/host.js";
 import { projectStateForSide } from "../engine/core/projection/index.js";
+import { composeRulesKernel } from "../engine/rules/compose.js";
+import {
+  createMockDomainModuleA,
+  createMockDomainModuleB,
+  createMockIntentKernel,
+  createMockRuleContext,
+} from "./fixtures/mock-kernels/index.js";
 
 test("projectStateForSide hides unrevealed secret base and masks opponent pendingDecisions", () => {
   const state = createInitialGameState({
@@ -240,4 +247,31 @@ test("LocalGameHost snapshots action payloads so caller mutations cannot corrupt
   const returnedData = logSnapshot[0]?.action.data as Record<string, Record<string, unknown>>;
   returnedData["target"]!["system"] = "mutated-log";
   assert.deepEqual(host.getActionLog()[0]?.action.data, { target: { system: "alpha" } });
+});
+
+test("C-P1-7: legacy submitAction is disabled whenever a RulesKernel is installed", () => {
+  const initial = createInitialGameState({
+    campaignId: "minimal-sandbox",
+    scenarioId: "smoke",
+    seed: 404,
+  });
+  const kernel = composeRulesKernel(
+    [createMockDomainModuleA(), createMockDomainModuleB()],
+    createMockRuleContext(),
+    createMockIntentKernel(),
+  );
+  const host = new LocalGameHost(initial, { kernel });
+  const before = host.getStateSnapshot();
+
+  const res = host.submitAction({
+    expectedRevision: 0,
+    role: "insurgent",
+    action: { type: "deploy", promptId: "initial-setup" },
+  });
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.code, "INVALID_ACTION");
+  }
+  assert.deepEqual(host.getStateSnapshot(), before);
+  assert.equal(host.getActionLog().length, 0);
 });

@@ -1339,7 +1339,7 @@ export function buildLegalActionSpace(
       case "missions.rearrange": return rearrangementSpace(allEnvirons, role, rules);
 
       case "camp.sweep": {
-        const { options } = buildCampSweepOptions(obs, ctx);
+        const { options } = buildCampSweepOptions(obs, ctx, rules.catalog);
         for (const option of options) {
           if (option.enabled && option.data) actions.push({ type: "camp.sweep", data: option.data });
         }
@@ -1547,18 +1547,17 @@ export function buildLegalActionSpace(
       }
 
       case "ops.reorganize": {
-        actions.push({ type: "ops.reorganize", data: {} });
-        const combined: { id: string; env: string; toMission: boolean }[] = [];
+        actions.push({ type: "ops.reorganize", data: { pass: true } });
         const offered = ctx["eligibleEnvironIds"];
         for (const env of allEnvirons) {
-          if (Array.isArray(offered) ? !offered.includes(env.id) : ctx["environId"] && ctx["environId"] !== env.id) continue;
+          if ((Array.isArray(offered) && !offered.includes(env.id)) || (ctx["environId"] && ctx["environId"] !== env.id)) continue;
           if (!env.military.some(m => m.role === role)) continue;
           const ops = env.operatives.filter(o => o.role === role &&
             (o.lane === "mission_stack" || o.lane === "military_stack"));
-          for (const op of ops) combined.push({ id: op.id, env: env.id, toMission: op.lane === "military_stack" });
           const add = (mission: string[], military: string[]) => actions.push({ type: "ops.reorganize",
             data: { environId: env.id, ...(mission.length && { missionStackOperativeIds: mission }),
               ...(military.length && { militaryStackOperativeIds: military }) } });
+          add([], []);
           const toMission = ops.filter(o => o.lane === "military_stack").map(o => o.id);
           const toMilitary = ops.filter(o => o.lane === "mission_stack").map(o => o.id);
           for (const id of toMission) add([id], []);
@@ -1567,21 +1566,6 @@ export function buildLegalActionSpace(
           if (toMilitary.length > 1) add([], toMilitary);
           for (const a of toMission) for (const b of toMilitary) add([a], [b]);
         }
-        const visit = (start: number, chosen: typeof combined) => {
-          for (let i = start; i < combined.length; i++) {
-            const plan = [...chosen, combined[i]!];
-            if (plan.some(op => op.env !== plan[0]!.env)) {
-              const mission = plan.filter(op => op.toMission).map(op => op.id);
-              const military = plan.filter(op => !op.toMission).map(op => op.id);
-              actions.push({ type: "ops.reorganize", data: {
-                ...(mission.length && { missionStackOperativeIds: mission }),
-                ...(military.length && { militaryStackOperativeIds: military }),
-              } });
-            }
-            visit(i + 1, plan);
-          }
-        };
-        if (new Set(combined.map(op => op.env)).size > 1) visit(0, []);
         return createLegalActionSpace(actions);
       }
 
@@ -1607,7 +1591,7 @@ export function buildLegalActionSpace(
     return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: {} });
   }
   if (obs.activeDecisionKind === "ops.reorganize") {
-    return buildLegalActionSpace(obs, rules, { kind: "ops.reorganize", context: {} });
+    return buildLegalActionSpace(obs, rules, { kind: "ops.reorganize", context: obs.reorganizationContext ?? {} });
   }
   if (obs.activeDecisionKind === "custody.reassignTransport" || obs.activeDecisionKind === "custody.assignGuard" || obs.activeDecisionKind === "ops.prisoners" || obs.activeDecisionKind === "ops.move") {
     return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.prisonerContext ?? {} });

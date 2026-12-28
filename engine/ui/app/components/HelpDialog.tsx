@@ -17,6 +17,7 @@ export interface HelpDialogProps {
   readonly onUpdateShortcut: (key: keyof ShortcutMap, value: string) => void;
   readonly onClose: () => void;
   readonly returnFocusEl: HTMLElement | null;
+  readonly fallbackFocusEl?: HTMLElement | null;
 }
 
 export function HelpDialog({
@@ -27,10 +28,11 @@ export function HelpDialog({
   onUpdateShortcut,
   onClose,
   returnFocusEl,
+  fallbackFocusEl = null,
 }: HelpDialogProps) {
   const modalRef = useRef<HTMLDivElement | null>(null);
 
-  useModalFocusTrap(open, modalRef, onClose, returnFocusEl);
+  useModalFocusTrap(open, modalRef, onClose, returnFocusEl, fallbackFocusEl);
 
   if (!open) {
     return null;

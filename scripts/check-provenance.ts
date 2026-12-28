@@ -74,22 +74,34 @@ export function parseSourcesMarkdown(markdown: string): {
   return { rows, parseErrors };
 }
 
-function collectAssetFiles(dirPath: string, rootDir: string, out: string[]): void {
+function collectAssetFiles(
+  dirPath: string,
+  rootDir: string,
+  out: string[],
+  errors: string[],
+): void {
   if (!existsSync(dirPath)) {
     return;
   }
   const stat = lstatSync(dirPath);
-  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+  if (stat.isSymbolicLink()) {
+    const rel = path.relative(rootDir, dirPath).replaceAll("\\", "/") || ".";
+    errors.push(`Symbolic link is forbidden under assets/: "${rel}".`);
+    return;
+  }
+  if (!stat.isDirectory()) {
     return;
   }
   for (const entry of readdirSync(dirPath)) {
     const abs = path.join(dirPath, entry);
     const childStat = lstatSync(abs);
     if (childStat.isSymbolicLink()) {
+      const rel = path.relative(rootDir, abs).replaceAll("\\", "/");
+      errors.push(`Symbolic link is forbidden under assets/: "${rel}".`);
       continue;
     }
     if (childStat.isDirectory()) {
-      collectAssetFiles(abs, rootDir, out);
+      collectAssetFiles(abs, rootDir, out, errors);
     } else if (childStat.isFile()) {
       const rel = path.relative(rootDir, abs).replaceAll("\\", "/");
       const base = path.basename(rel);
@@ -125,13 +137,18 @@ function collectJsonRefsFromDir(dirPath: string, out: Set<string>, errors: strin
     return;
   }
   const stat = lstatSync(dirPath);
-  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+  if (stat.isSymbolicLink()) {
+    errors.push(`Symbolic link is forbidden while checking orphans: "${dirPath}".`);
+    return;
+  }
+  if (!stat.isDirectory()) {
     return;
   }
   for (const entry of readdirSync(dirPath)) {
     const abs = path.join(dirPath, entry);
     const childStat = lstatSync(abs);
     if (childStat.isSymbolicLink()) {
+      errors.push(`Symbolic link is forbidden while checking orphans: "${abs}".`);
       continue;
     }
     if (childStat.isDirectory()) {
@@ -155,12 +172,37 @@ export function runProvenanceCheck(
   const sourcesPath = path.join(assetsDir, "SOURCES.md");
   const errors: string[] = [];
 
+  if (!existsSync(absTarget)) {
+    return {
+      ok: false,
+      assetCount: 0,
+      rowCount: 0,
+      errors: [`Target directory does not exist: ${absTarget}`],
+    };
+  }
+  if (lstatSync(absTarget).isSymbolicLink()) {
+    return {
+      ok: false,
+      assetCount: 0,
+      rowCount: 0,
+      errors: [`Target path must not be a symbolic link: ${absTarget}`],
+    };
+  }
+
   if (!existsSync(assetsDir)) {
     return {
       ok: false,
       assetCount: 0,
       rowCount: 0,
       errors: [`Missing assets directory: ${assetsDir}`],
+    };
+  }
+  if (lstatSync(assetsDir).isSymbolicLink()) {
+    return {
+      ok: false,
+      assetCount: 0,
+      rowCount: 0,
+      errors: [`Symbolic link is forbidden for assets directory: ${assetsDir}`],
     };
   }
   if (!existsSync(sourcesPath)) {
@@ -171,9 +213,17 @@ export function runProvenanceCheck(
       errors: [`Missing provenance log: ${sourcesPath}`],
     };
   }
+  if (lstatSync(sourcesPath).isSymbolicLink()) {
+    return {
+      ok: false,
+      assetCount: 0,
+      rowCount: 0,
+      errors: [`Symbolic link is forbidden for provenance log: ${sourcesPath}`],
+    };
+  }
 
   const assetFiles: string[] = [];
-  collectAssetFiles(assetsDir, absTarget, assetFiles);
+  collectAssetFiles(assetsDir, absTarget, assetFiles, errors);
   assetFiles.sort();
 
   const sourcesContent = readFileSync(sourcesPath, "utf8");

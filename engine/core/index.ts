@@ -1,4 +1,5 @@
 export * from "./ids.js";
+export * from "./allocators.js";
 export * from "./config.js";
 export * from "./planet-control.js";
 export * from "./campaign.js";

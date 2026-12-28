@@ -9,8 +9,9 @@ import type {
   VisiblePrompt,
 } from "../../core/client.js";
 import type { CombatMode, CombatObjective, MissionCode } from "../../core/ids.js";
-import type { ActionBuilder, DecisionOptions, LegalActionSet } from "../../rules/legal/types.js";
+import type { ActionBuilder, DecisionOptionEntry, DecisionOptions, LegalActionSet } from "../../rules/legal/types.js";
 import type { RulesQuerySet, VictoryExplanation } from "../../rules/queries/types.js";
+import { getDecisionPresentation } from "./decision-presentation.js";
 import {
   buildOddsCardFromContinueMission,
   buildOddsCardFromDetection,
@@ -186,6 +187,7 @@ export interface AiContinuationEnvelope {
   readonly format: "exportState" | "snapshotMemory";
   readonly agentId: string;
   readonly policyVersion: string;
+  readonly agentSeed?: string;
   readonly state: unknown;
 }
 
@@ -245,6 +247,7 @@ export function decodeTrustedSoloSaveEnvelope(raw: string): TrustedSoloSaveEnvel
           ai.agentId.length === 0 ||
           typeof ai.policyVersion !== "string" ||
           ai.policyVersion.length === 0 ||
+          (ai.agentSeed !== undefined && typeof ai.agentSeed !== "string") ||
           !("state" in ai)
         ) {
           return null;
@@ -460,9 +463,19 @@ export function listEligibleDrawerItemIds(
   }
 
   const ctx = prompt.context;
+  const rawAssignments = Array.isArray(draft["assignments"])
+    ? (draft["assignments"] as readonly Record<string, unknown>[])
+    : [];
+  const lastAssignment =
+    rawAssignments.length > 0 ? rawAssignments[rawAssignments.length - 1] : undefined;
+
   const scopedEnvId =
     (typeof draft["originEnvironId"] === "string" ? draft["originEnvironId"] : null) ??
     (typeof draft["environId"] === "string" ? draft["environId"] : null) ??
+    (typeof draft["_envId"] === "string" ? draft["_envId"] : null) ??
+    (typeof lastAssignment?.["environId"] === "string"
+      ? (lastAssignment["environId"] as string)
+      : null) ??
     (typeof ctx["environId"] === "string" ? ctx["environId"] : null);
 
   let participantIds: ReadonlySet<string> | null = null;
@@ -509,10 +522,28 @@ export function listEligibleDrawerItemIds(
     participantIds = new Set(
       (ctx["defenderIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
     );
-  } else if (prompt.kind === "missions.assign" && Array.isArray(draft["memberIds"])) {
-    participantIds = new Set(
-      (draft["memberIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
-    );
+  } else if (prompt.kind === "missions.assign") {
+    if (Array.isArray(draft["memberIds"])) {
+      participantIds = new Set(
+        (draft["memberIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
+      );
+    } else if (rawAssignments.length > 0) {
+      const assignedMembers = new Set<string>();
+      for (const asgn of rawAssignments) {
+        if (Array.isArray(asgn["memberIds"])) {
+          for (const mid of asgn["memberIds"] as readonly unknown[]) {
+            if (typeof mid === "string") assignedMembers.add(mid);
+          }
+        }
+      }
+      if (assignedMembers.size > 0) {
+        participantIds = assignedMembers;
+      }
+    } else if (Array.isArray(draft["_memberIds"])) {
+      participantIds = new Set(
+        (draft["_memberIds"] as readonly unknown[]).filter((v): v is string => typeof v === "string"),
+      );
+    }
   }
 
   const allowedLanes: readonly string[] =
@@ -565,6 +596,110 @@ export function listEligibleDrawerItemIds(
     }
   }
   return [...eligible];
+}
+
+/**
+ * Intersects user-selected inline item IDs with the currently eligible item IDs
+ * so stale items from a previous option/environ never leak into builder resolution or commit.
+ */
+export function filterEligibleSelectedItems(
+  selectedItems: readonly string[],
+  eligibleItemIds: readonly string[],
+): readonly string[] {
+  if (selectedItems.length === 0 || eligibleItemIds.length === 0) {
+    return [];
+  }
+  const eligibleSet = new Set(eligibleItemIds);
+  return selectedItems.filter((id) => eligibleSet.has(id));
+}
+
+/**
+ * Resolves the role that must decide next from `observed.pendingDecisions[0]?.role`
+ * first, falling back to `visiblePrompts[0]?.role`, then `activeTurnRole`, then `viewerRole`.
+ */
+export function resolveDecidingRole(observed: ObservedState): Role {
+  return (
+    observed.pendingDecisions[0]?.role ??
+    observed.visiblePrompts?.[0]?.role ??
+    observed.turnContext?.activeTurnRole ??
+    observed.viewerRole
+  );
+}
+
+/**
+ * Derives a dynamic commit button label matching the currently selected action/option
+ * so pass/decline/continue/stop branches never display an inverted affirmative label.
+ */
+export function resolveCommitButtonLabel(
+  promptKind: DecisionKind,
+  fallbackCommitLabel: string,
+  selectedAction: GameAction | null,
+  activeOptionLabel?: string | null,
+): string {
+  if (selectedAction === null) {
+    return fallbackCommitLabel;
+  }
+  const p = selectedAction.payload;
+  switch (selectedAction.kind) {
+    case "missions.bankOrContinue":
+      return p["decision"] === "continue"
+        ? "Continue Drawing (Push Your Luck)"
+        : "Bank Mission Now";
+    case "missions.drawOrStop":
+      return p["decision"] === "stop"
+        ? "Stop Drawing (Forfeit Bonus Draws)"
+        : "Draw Action Card";
+    case "reaction.move":
+      return p["pass"] === true ? "Pass Reaction" : "Execute Reaction Move";
+    case "turn.replaceTransport":
+      return p["operativeId"] === null
+        ? "Decline Replacement Transport"
+        : "Assign Replacement Transport";
+    case "base.detect":
+      return p["conduct"] === false ? "Decline Detection" : "Run Detection Check";
+    case "base.fire":
+      return p["fire"] === false ? "Hold Fire" : "Fire Planetary Defenses";
+    case "combat.declare":
+      return p["attack"] === false ? "Decline Attack" : "Declare Attack";
+    case "combat.nameLeader":
+      return p["leaderId"] === null ? "No Combat Leader" : "Confirm Combat Leader";
+    case "opcombat.engage":
+      return p["pass"] === true ? "Forfeit Engagement" : "Engage in Combat";
+    case "opcombat.resolveDisabled":
+      return p["choice"] === "capture"
+        ? "Capture Disabled Operative"
+        : "Eliminate Disabled Operative";
+    case "rebellion.attack":
+      return p["pass"] === true ? "Skip Rebellion Combat" : "Launch Rebellion Attack";
+    case "search.declare":
+      if (p["pass"] === true) return "Skip Search";
+      if (p["searchType"] === "military") return "Launch Military Search";
+      if (p["searchType"] === "operative") return "Launch Operative Search";
+      return fallbackCommitLabel;
+    case "ops.move":
+      return p["done"] === true || p["pass"] === true ? "End Movement" : "Commit Move Order";
+    case "missions.assign":
+      return p["done"] === true || p["pass"] === true
+        ? "Skip Mission Assignment"
+        : "Commit Mission Assignments";
+    case "item.respond":
+      return p["pass"] === true ? "Pass Item Window" : "Declare Selected Item";
+    case "camp.sweep":
+      return p["pass"] === true ? "Skip Camp Sweep" : "Reveal Military for Sweep";
+    case "turn.heal":
+      return p["pass"] === true ? "Skip Active Healing" : "Apply Active Healing";
+    case "custody.reassignTransport":
+      return p["ownerOperativeId"] === null ? "Return Transport to Deck" : "Reassign Transport";
+    default: {
+      if (p["pass"] === true || p["done"] === true) {
+        if (typeof activeOptionLabel === "string" && activeOptionLabel.trim().length > 0) {
+          return activeOptionLabel.trim();
+        }
+        return getDecisionPresentation(promptKind).passLabel ?? fallbackCommitLabel;
+      }
+      return fallbackCommitLabel;
+    }
+  }
 }
 
 export function attachDeclaredItemsToAction(
@@ -770,6 +905,16 @@ export function resolveTerminalOutcome(
   };
 }
 
+function resolvePlanetName(catalog: PublicCatalog, planetId: string): string {
+  for (const sys of catalog.systems) {
+    const p = sys.planets.find((pl) => pl.id === planetId);
+    if (p !== undefined) {
+      return p.name;
+    }
+  }
+  return planetId;
+}
+
 function resolveEnvironName(catalog: PublicCatalog, environId: string): string {
   for (const sys of catalog.systems) {
     for (const p of sys.planets) {
@@ -790,7 +935,116 @@ function resolveTransportName(catalog: PublicCatalog, transportId: string): stri
   return catalog.transports.find((t) => t.id === transportId)?.name ?? transportId;
 }
 
-export function formatLegalActionLabel(action: GameAction, catalog: PublicCatalog): string {
+function resolvePossessionName(catalog: PublicCatalog, possessionId: string): string {
+  return catalog.possessions.find((p) => p.id === possessionId)?.name ?? possessionId;
+}
+
+function resolveUnitName(
+  catalog: PublicCatalog,
+  unitId: string,
+  observed?: ObservedState | null,
+): string {
+  const directTpl = catalog.units.find((u) => u.id === unitId);
+  if (directTpl !== undefined) {
+    return `${directTpl.name} (${directTpl.environCombat} SP)`;
+  }
+  if (observed !== undefined && observed !== null) {
+    for (const planet of observed.planets ?? []) {
+      for (const env of planet.environs) {
+        for (const m of env.military) {
+          if (m.kind === "revealed_unit" && m.unitId === unitId) {
+            const tpl = catalog.units.find((u) => u.id === m.templateId);
+            const name = tpl?.name ?? m.templateId;
+            return `${name} (${m.environCombat} SP)`;
+          }
+        }
+      }
+    }
+  }
+  return unitId;
+}
+
+function resolveUnitOrOperativeName(
+  catalog: PublicCatalog,
+  entityId: string,
+  observed?: ObservedState | null,
+): string {
+  const ch = catalog.characters.find((c) => c.id === entityId);
+  if (ch !== undefined) {
+    return ch.name;
+  }
+  return resolveUnitName(catalog, entityId, observed);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Resolves raw planet, environ, operative, unit, transport, and possession IDs
+ * inside composed ActionBuilder option labels to match catalog/map labels, while
+ * leaving already-resolved catalog labels completely untouched.
+ */
+export function formatComposedOptionLabel(
+  option: Pick<DecisionOptionEntry, "label" | "data">,
+  observed: ObservedState | null | undefined,
+  catalog: PublicCatalog,
+): string {
+  let text = option.label;
+  const replacements = new Map<string, string>();
+
+  for (const sys of catalog.systems) {
+    for (const p of sys.planets) {
+      replacements.set(p.id, p.name);
+      for (const env of p.environs) {
+        replacements.set(env.id, env.name);
+      }
+    }
+  }
+  for (const ch of catalog.characters) {
+    replacements.set(ch.id, ch.name);
+  }
+  for (const tr of catalog.transports) {
+    replacements.set(tr.id, tr.name);
+  }
+  for (const pos of catalog.possessions) {
+    replacements.set(pos.id, pos.name);
+  }
+  for (const tpl of catalog.units) {
+    replacements.set(tpl.id, tpl.name);
+  }
+  if (observed !== undefined && observed !== null) {
+    for (const planet of observed.planets ?? []) {
+      for (const env of planet.environs) {
+        for (const m of env.military) {
+          if (m.kind === "revealed_unit") {
+            const tpl = catalog.units.find((u) => u.id === m.templateId);
+            replacements.set(
+              m.unitId,
+              tpl !== undefined ? `${tpl.name} (${m.environCombat} SP)` : `${m.templateId} (${m.environCombat} SP)`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // Replace longest IDs first on token boundaries so prefixes never collide
+  const sortedIds = [...replacements.keys()].sort((a, b) => b.length - a.length);
+  for (const id of sortedIds) {
+    if (!text.includes(id)) continue;
+    const name = replacements.get(id)!;
+    const pattern = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(id)}(?![A-Za-z0-9_-])`, "g");
+    text = text.replace(pattern, name);
+  }
+  return text;
+}
+
+export function formatLegalActionLabel(
+  action: GameAction,
+  catalog: PublicCatalog,
+  observed?: ObservedState | null,
+): string {
   const p = action.payload;
   switch (action.kind) {
     case "base.detect":
@@ -819,6 +1073,25 @@ export function formatLegalActionLabel(action: GameAction, catalog: PublicCatalo
       return p["decision"] === "stop" ? "Stop Drawing (Forfeit Bonus Draws)" : "Draw Next Action Card";
     case "missions.bankOrContinue":
       return p["decision"] === "bank" ? "Bank Completed Mission Now" : "Continue Drawing (Push Your Luck)";
+    case "missions.chooseEnviron": {
+      const envId = typeof p["environId"] === "string" ? p["environId"] : "";
+      return `Resolve Missions in ${resolveEnvironName(catalog, envId)}`;
+    }
+    case "missions.chooseTarget": {
+      const targets = p["operativeIds"] ?? p["unitIds"];
+      if (Array.isArray(targets)) {
+        return "Targets: " + targets.map((id) => resolveUnitOrOperativeName(catalog, id, observed)).join(", ");
+      }
+      const targetId = typeof p["targetId"] === "string" ? p["targetId"] : "";
+      const planetId = typeof p["planetId"] === "string" ? p["planetId"] : null;
+      if (targetId.length > 0) {
+        return `Target: ${resolveUnitOrOperativeName(catalog, targetId, observed)}`;
+      }
+      if (planetId !== null) {
+        return `Target Planet: ${resolvePlanetName(catalog, planetId)}`;
+      }
+      return "Confirm Mission Target";
+    }
     case "event.chooseForce":
       return p["force"] === "squad" ? "Intercept with Enemy Squad" : "Intercept with Operatives";
     case "event.chooseOption": {
@@ -839,18 +1112,30 @@ export function formatLegalActionLabel(action: GameAction, catalog: PublicCatalo
     case "reaction.move": {
       if (p["pass"] === true) return "Pass Reaction";
       const destId = typeof p["destinationEnvironId"] === "string" ? p["destinationEnvironId"] : "";
-      const unitId = typeof p["unitId"] === "string" ? p["unitId"] : "unit";
-      return `React ${unitId} → ${resolveEnvironName(catalog, destId)}`;
+      const moverId =
+        typeof p["unitId"] === "string"
+          ? p["unitId"]
+          : typeof p["operativeId"] === "string"
+            ? p["operativeId"]
+            : "unit";
+      const moverLabel =
+        moverId === "unit" ? "unit" : resolveUnitOrOperativeName(catalog, moverId, observed);
+      const leaderId = typeof p["leaderId"] === "string" ? p["leaderId"] : null;
+      const leaderSuffix =
+        leaderId !== null ? ` + ${resolveCharacterName(catalog, leaderId)}` : "";
+      return `React ${moverLabel}${leaderSuffix} → ${resolveEnvironName(catalog, destId)}`;
     }
     case "loss.allocate":
     case "loss.allocateTransit":
     case "stack.overflow": {
       const unitIds = Array.isArray(p["unitIds"]) ? (p["unitIds"] as readonly string[]) : [];
-      return unitIds.length === 0 ? "No Units Removed" : `Remove Units: ${unitIds.join(", ")}`;
+      return unitIds.length === 0
+        ? "No Units Removed"
+        : `Remove Units: ${unitIds.map((id) => resolveUnitName(catalog, id, observed)).join(", ")}`;
     }
     case "custody.assignGuard": {
       const guardId = typeof p["guardId"] === "string" ? p["guardId"] : "";
-      return `Assign Guard: ${resolveCharacterName(catalog, guardId)}`;
+      return `Assign Guard: ${resolveUnitOrOperativeName(catalog, guardId, observed)}`;
     }
     case "custody.reassignTransport": {
       const trId = typeof p["transportId"] === "string" ? p["transportId"] : "";
@@ -859,8 +1144,29 @@ export function formatLegalActionLabel(action: GameAction, catalog: PublicCatalo
         ? `Return ${resolveTransportName(catalog, trId)} to Deck`
         : `Assign ${resolveTransportName(catalog, trId)} to ${resolveCharacterName(catalog, ownerId)}`;
     }
-    default:
+    case "reward.assign": {
+      const posId = typeof p["possessionId"] === "string" ? p["possessionId"] : "";
+      const opId = typeof p["operativeId"] === "string" ? p["operativeId"] : "";
+      return `Assign ${resolvePossessionName(catalog, posId)} to ${resolveCharacterName(catalog, opId)}`;
+    }
+    default: {
+      const envId = asNonEmptyString(p["destinationEnvironId"] ?? p["environId"]);
+      const planetId = asNonEmptyString(p["planetId"]);
+      const opId = asNonEmptyString(p["operativeId"]);
+      const unitId = asNonEmptyString(p["unitId"]);
+      const parts: string[] = [];
+      if (opId !== null) parts.push(resolveCharacterName(catalog, opId));
+      if (unitId !== null) parts.push(resolveUnitName(catalog, unitId, observed));
+      if (envId !== null) {
+        parts.push(resolveEnvironName(catalog, envId));
+      } else if (planetId !== null) {
+        parts.push(resolvePlanetName(catalog, planetId));
+      }
+      if (parts.length > 0) {
+        return `${action.kind}: ${parts.join(" · ")}`;
+      }
       return `${action.kind}: ${JSON.stringify(p)}`;
+    }
   }
 }
 
@@ -1113,11 +1419,29 @@ export function buildLiveOddsCard(
         disabledReason,
       );
     }
+    const planet = (observed.planets ?? []).find((p) =>
+      p.environs.some((e) => e.id === draftEnvId),
+    );
+    const environ = planet?.environs.find((e) => e.id === draftEnvId);
+    const group = environ?.missionGroups.find((g) => g.id === groupId);
+    const missionRole = group?.role ?? prompt.role;
+    const loyaltyLocked =
+      planet !== undefined &&
+      (planet.controlState === "rebellion" || planet.controlState === "insurgent_controlled");
+    const missionDef =
+      group !== undefined
+        ? catalog.missions.find((m) => m.code === group.missionCode && m.role === missionRole)
+        : undefined;
     const preview = queries.previewContinueMission(observed, catalog, {
       environId: draftEnvId,
       groupId,
     });
-    return buildOddsCardFromContinueMission(preview, commitLabel, enabled, disabledReason);
+    return buildOddsCardFromContinueMission(preview, commitLabel, enabled, disabledReason, {
+      role: missionRole,
+      loyaltyLocked,
+      ...(missionDef !== undefined ? { missionName: missionDef.name } : {}),
+      ...(group !== undefined ? { accumulatedLetters: group.accumulatedLetters } : {}),
+    });
   }
 
   if (
@@ -1125,13 +1449,32 @@ export function buildLiveOddsCard(
     prompt.kind === "missions.chooseEnviron" ||
     prompt.kind === "missions.bonusOrder"
   ) {
+    const rawAssignments = Array.isArray(draft["assignments"])
+      ? (draft["assignments"] as readonly Record<string, unknown>[])
+      : Array.isArray(payload?.["assignments"])
+        ? (payload["assignments"] as readonly Record<string, unknown>[])
+        : [];
+    const lastAsgn =
+      rawAssignments.length > 0 ? rawAssignments[rawAssignments.length - 1] : undefined;
+    const missionEnvId =
+      draftEnvId ??
+      asNonEmptyString(draft["_envId"]) ??
+      asNonEmptyString(lastAsgn?.["environId"]);
     const rawCode = asNonEmptyString(
-      draft["missionCode"] ?? payload?.["missionCode"] ?? ctx["missionCode"],
+      draft["missionCode"] ??
+        payload?.["missionCode"] ??
+        lastAsgn?.["missionCode"] ??
+        draft["_code"] ??
+        ctx["missionCode"],
     );
     const memberIds = asStringArray(
-      draft["memberIds"] ?? payload?.["memberIds"] ?? ctx["memberIds"],
+      draft["memberIds"] ??
+        payload?.["memberIds"] ??
+        lastAsgn?.["memberIds"] ??
+        draft["_memberIds"] ??
+        ctx["memberIds"],
     );
-    if (draftEnvId === null || rawCode === null || memberIds.length === 0) {
+    if (missionEnvId === null || rawCode === null || memberIds.length === 0) {
       return buildUnavailablePreviewCard(
         "Mission Summary",
         "Preview unavailable: select a mission code, environ, and participating operatives.",
@@ -1141,7 +1484,7 @@ export function buildLiveOddsCard(
       );
     }
     const preview = queries.previewMissionSummary(observed, catalog, {
-      environId: draftEnvId,
+      environId: missionEnvId,
       missionCode: rawCode as MissionCode,
       memberIds,
       ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),

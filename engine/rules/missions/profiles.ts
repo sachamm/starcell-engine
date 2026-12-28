@@ -38,6 +38,8 @@ export function buildMissionProfile(
   const memberIds = (params["memberIds"] as readonly OperativeId[] | undefined) ?? [];
   const isCamp = params["isCamp"] === true;
   const declaredItemIds = (params["declaredItemIds"] as readonly PossessionId[] | undefined) ?? [];
+  const coAssignedCodesInEnviron =
+    params["coAssignedCodesInEnviron"] as readonly MissionCode[] | undefined;
 
   const env = board.environs[environId];
   const envDef = findEnvironDef(context.campaign, environId);
@@ -90,6 +92,16 @@ export function buildMissionProfile(
     }
   }
 
+  const survivingMemberIds = memberIds.filter((id) => {
+    const op = board.operatives[id];
+    return (
+      op !== undefined &&
+      op.role === role &&
+      op.environId === environId &&
+      op.lane === "mission_stack"
+    );
+  });
+
   const evalCtx = {
     ruleContext: context,
     actorRole: role,
@@ -97,7 +109,9 @@ export function buildMissionProfile(
     environId,
     planetId: env.planetId,
     missionCode,
-    ...(memberIds[0] !== undefined ? { actorOperativeId: memberIds[0] } : {}),
+    memberIds: survivingMemberIds,
+    ...(coAssignedCodesInEnviron !== undefined ? { coAssignedCodesInEnviron } : {}),
+    ...(survivingMemberIds[0] !== undefined ? { actorOperativeId: survivingMemberIds[0] } : {}),
   };
 
   for (const cond of missionDef.assignPrerequisites) {
@@ -113,17 +127,23 @@ export function buildMissionProfile(
     context,
   );
   const itemBonusDelta = Number(modEval["bonusDrawsDelta"] ?? 0);
-  const itemStatBonuses = (modEval["statBonuses"] as Readonly<Record<string, number>> | undefined) ?? {};
+  const itemStatBonusesByOwner =
+    (modEval["statBonusesByOwner"] as Readonly<Record<OperativeId, Readonly<Record<string, number>>>> | undefined) ??
+    {};
+  const itemForceStatBonuses =
+    (modEval["forceStatBonuses"] as Readonly<Record<string, number>> | undefined) ?? {};
 
+  // R-P2-8: Add owner-keyed item stat bonuses to the owner's stat BEFORE taking max() across the group
   const maxGroupStat = (stat: StatKey): number => {
     let max = 0;
-    for (const id of memberIds) {
+    for (const id of survivingMemberIds) {
       const op = board.operatives[id];
       const charDef = findCharacterDef(context.campaign, id);
       if (op === undefined || charDef === undefined) continue;
       const val =
         getEffectiveOperativeStat(op, charDef, stat, { missionCode }) +
-        (itemStatBonuses[stat] ?? 0);
+        (itemStatBonusesByOwner[id]?.[stat] ?? 0) +
+        (itemForceStatBonuses[stat] ?? 0);
       if (val > max) max = val;
     }
     return max;
@@ -136,7 +156,7 @@ export function buildMissionProfile(
       : evaluateBonusDrawFormula(missionDef.bonusDrawFormula, {
           role,
           isCamp,
-          groupSize: memberIds.length,
+          groupSize: survivingMemberIds.length,
           loyalty: planet?.loyalty ?? 0,
           coupRating: envDef.coupRating,
           maxGroupStat,

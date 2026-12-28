@@ -121,7 +121,7 @@ test("R2-P1-1: Host rejects cross-planet foot move of enemy operative and missio
     const p = rv.observed.visiblePrompts![0]!;
     const payload =
       kind === "ops.reorganize"
-        ? {}
+        ? { pass: true }
         : kind === "reaction.move"
           ? { pass: true }
           : kind === "missions.rearrange"
@@ -516,10 +516,15 @@ test("R2-P2-2 & R2-P2-3: Search preserves Military Leadership bonus, excludes le
   const ctx = kernel.context;
   const services = { context: ctx, profiles: kernel.profiles, modifiers: kernel.modifiers };
 
+  const firstHegUnit = Object.values(snap.board!.units).find((u) => u.role === "hegemony")!;
   const state: GameState = {
     ...snap,
     board: {
       ...snap.board!,
+      units: {
+        ...snap.board!.units,
+        [firstHegUnit.id]: { ...firstHegUnit, status: "on_map", environId: "env_01" },
+      },
       operatives: {
         ...snap.board!.operatives,
         op_heg_01: { ...snap.board!.operatives["op_heg_01"]!, environId: "env_01", lane: "military_stack" },
@@ -695,19 +700,32 @@ test("R2-P1-7 & R2-P1-9: missions.assign carries targetOperativeId, isCamp, decl
     assert.equal(sweepStep.step.decision.prompt.role, "hegemony");
   }
 
-  // Passing camp.sweep advances to missions.assign
+  // Passing camp.sweep advances to missions.chooseEnviron (multiple eligible environs) -> selecting env_01 opens missions.assign
   const afterSweep = kernel.phaseDriver.advance(sweepStep.state, services, {
     kind: "action",
     role: "hegemony",
     action: { kind: "camp.sweep", payload: { pass: true } },
   });
   assert.equal(afterSweep.step.kind, "await");
-  if (afterSweep.step.kind === "await" && afterSweep.step.decision.mode === "single") {
-    assert.equal(afterSweep.step.decision.prompt.kind, "missions.assign");
+  let assignPromptStep = afterSweep;
+  if (
+    assignPromptStep.step.kind === "await" &&
+    assignPromptStep.step.decision.mode === "single" &&
+    assignPromptStep.step.decision.prompt.kind === "missions.chooseEnviron"
+  ) {
+    assignPromptStep = kernel.phaseDriver.advance(assignPromptStep.state, services, {
+      kind: "action",
+      role: "insurgent",
+      action: { kind: "missions.chooseEnviron", payload: { environId: "env_01" } },
+    });
+  }
+  assert.equal(assignPromptStep.step.kind, "await");
+  if (assignPromptStep.step.kind === "await" && assignPromptStep.step.decision.mode === "single") {
+    assert.equal(assignPromptStep.step.decision.prompt.kind, "missions.assign");
   }
 
-  // Assigning Assassination (A) with targetOperativeId + declaredPossessionIds + Camp mission (D) + duplicate A (rejected!)
-  const afterAssign = kernel.phaseDriver.advance(afterSweep.state, services, {
+  // TB-P2-2: Batch containing duplicate code A MUST reject atomically (0 groups created, re-prompts)
+  const rejectedDup = kernel.phaseDriver.advance(assignPromptStep.state, services, {
     kind: "action",
     role: "insurgent",
     action: {
@@ -728,11 +746,38 @@ test("R2-P1-7 & R2-P1-9: missions.assign carries targetOperativeId, isCamp, decl
             memberIds: [],
           },
           {
-            // Duplicate code A in env_01 MUST be ignored/rejected!
             environId: "env_01",
             missionCode: "A",
             memberIds: ["op_ins_02"],
             targetOperativeId: "op_heg_01",
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(Object.keys(rejectedDup.state.board!.missionGroups).length, 0);
+  assert.equal(rejectedDup.step.kind, "await");
+
+  // Assigning Assassination (A) with targetOperativeId + declaredPossessionIds + Camp mission (D) succeeds
+  const afterAssign = kernel.phaseDriver.advance(assignPromptStep.state, services, {
+    kind: "action",
+    role: "insurgent",
+    action: {
+      kind: "missions.assign",
+      payload: {
+        assignments: [
+          {
+            environId: "env_01",
+            missionCode: "A",
+            memberIds: ["op_ins_01"],
+            targetOperativeId: "op_heg_01",
+            declaredPossessionIds: ["sniper_weapon"],
+          },
+          {
+            environId: "env_01",
+            missionCode: "D",
+            isCamp: true,
+            memberIds: [],
           },
         ],
       },
@@ -833,11 +878,33 @@ test("R2-P1-8 & R2-P2-4: Live stabilization derives pendingCustodyIds, auto-free
   assert.equal(stabRes.state.board!.operatives["op_ins_01"]!.lane, "mission_stack");
   assert.equal(stabRes.state.board!.planets["planet_01"]!.controlState, "hegemony_controlled");
 
-  // Returning stabilization to phaseDriver ends Mission Phase and resets popularSurgeEnvironId -> null (R2-P2-4)
-  const afterStab = kernel.phaseDriver.advance(stabRes.state, services, {
+  // Returning stabilization to phaseDriver advances per-Environ mission loop until all remaining Environs finish, then resets popularSurgeEnvironId -> null (R2-P2-4)
+  let afterStab = kernel.phaseDriver.advance(stabRes.state, services, {
     kind: "child_complete",
     result: { frameId: afterMission.step.frame.frameId, kind: "stabilization", status: "completed", payload: {} },
   });
+  for (let guard = 0; guard < 8 && afterStab.state.board!.activeTurnPhase === "mission"; guard += 1) {
+    if (afterStab.step.kind === "await" && afterStab.step.decision.mode === "single") {
+      const pk = afterStab.step.decision.prompt.kind;
+      if (pk === "missions.chooseEnviron") {
+        afterStab = kernel.phaseDriver.advance(afterStab.state, services, {
+          kind: "action",
+          role: "insurgent",
+          action: { kind: "missions.chooseEnviron", payload: { pass: true } },
+        });
+      } else if (pk === "missions.assign") {
+        afterStab = kernel.phaseDriver.advance(afterStab.state, services, {
+          kind: "action",
+          role: "insurgent",
+          action: { kind: "missions.assign", payload: { assignments: [] } },
+        });
+      } else {
+        break;
+      }
+    } else {
+      break;
+    }
+  }
   assert.equal(afterStab.state.board!.planets["planet_01"]!.popularSurgeEnvironId, null);
 });
 

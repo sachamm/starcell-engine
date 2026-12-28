@@ -1011,6 +1011,7 @@ function clearDecisionMetadata(state: RulesState): Partial<RulesState> {
   }
   return {
     hasActiveDecision: false,
+    ...(state.reorganizationContext ? { reorganizationContext: null } : {}),
     ...(state.reactionContext ? { reactionContext: null } : {}),
     ...(state.orderedCombatEnvironId ? { orderedCombatEnvironId: null } : {}),
     activeDecisionKind: null,
@@ -1889,19 +1890,29 @@ export function step<S extends RulesState>(
     }
     case "ops.reorganize": {
       const environs = { ...state.environs };
+      const offered = state.reorganizationContext?.["eligibleEnvironIds"];
+      if (data["pass"] === true) return advancePhaseStep(state, chance, events);
+      if (typeof data["environId"] !== "string" || (state.reorganizationContext?.["environId"] &&
+          data["environId"] !== state.reorganizationContext["environId"])) {
+        return { state, events, terminal: false, outcome: null };
+      }
       const mission = data["missionStackOperativeIds"];
       const military = data["militaryStackOperativeIds"];
       for (const env of Object.values(environs)) {
-        if (data["environId"] !== undefined && env.id !== data["environId"]) continue;
+        if (env.id !== data["environId"]) continue;
         const ops = env.operatives.map(op => {
           if (op.role !== state.activeTurnRole || (op.lane !== "mission_stack" && op.lane !== "military_stack")) return op;
           if (Array.isArray(military) && military.includes(op.id)) return { ...op, lane: "military_stack" as const };
           if (Array.isArray(mission) && mission.includes(op.id)) return { ...op, lane: "mission_stack" as const, detected: false };
           return op;
         });
-        environs[env.id] = { ...env, operatives: data["environId"] === undefined ? ops :
-          applyMissionStackContagion(ops, state.activeTurnRole) };
+        environs[env.id] = { ...env, operatives: applyMissionStackContagion(ops, state.activeTurnRole) };
       }
+      const remaining = Array.isArray(offered) ? offered.filter(id => id !== data["environId"]) : [];
+      if (remaining.length) return { state: { ...state, environs, obsSeq: state.obsSeq + 1,
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        reorganizationContext: { environId: remaining[0], eligibleEnvironIds: remaining } },
+        events, terminal: false, outcome: null };
       return advancePhaseStep<S>({ ...state, environs }, chance, events);
     }
     case "ops.prisoners": {

@@ -24,6 +24,7 @@ import {
   appendDomainEvent,
   applyEnvironDetectionContagion,
   checkRebellionStoppedNote3,
+  clearDanglingPrisonerGuards,
   enforceCampRemovalForPlanet,
   findCharacterDef,
   findEnvironDef,
@@ -36,10 +37,69 @@ import {
   getOperativesInEnviron,
   getUnitsInEnviron,
   isOperativeDetectedForTargeting,
+  pruneMissionGroupsToActiveMembers,
   requireBoard,
   resolveChooserRole,
 } from "./helpers.js";
-import type { EffectEvalContext, EffectExecutionResult, EffectSideEffect } from "./types.js";
+import type { EffectEvalContext, EffectChoices, EffectExecutionResult, EffectSideEffect } from "./types.js";
+
+interface MutableChoiceBox {
+  current: EffectChoices | undefined;
+}
+
+function requireCompleteSelection(
+  ids: readonly string[],
+  candidates: readonly string[],
+  count: number,
+): void {
+  const eligible = new Set(candidates);
+  if (ids.length !== Math.min(count, eligible.size) || new Set(ids).size !== ids.length ||
+      Array.from(ids).some((id) => !eligible.has(id))) {
+    throw new RangeError("Expected a complete selection of distinct eligible targets.");
+  }
+}
+
+function cloneEffectChoices(choices: EffectChoices | undefined): EffectChoices | undefined {
+  if (choices === undefined) {
+    return undefined;
+  }
+  return {
+    ...(choices.chosenOptionId !== undefined ? { chosenOptionId: choices.chosenOptionId } : {}),
+    ...(choices.chosenUnitIds !== undefined ? { chosenUnitIds: [...choices.chosenUnitIds] } : {}),
+    ...(choices.chosenOperativeIds !== undefined
+      ? { chosenOperativeIds: [...choices.chosenOperativeIds] }
+      : {}),
+    ...(choices.chosenPossessionIds !== undefined
+      ? { chosenPossessionIds: [...choices.chosenPossessionIds] }
+      : {}),
+    ...(choices.chosenStat !== undefined ? { chosenStat: choices.chosenStat } : {}),
+    ...(choices.chosenTransportId !== undefined
+      ? { chosenTransportId: choices.chosenTransportId }
+      : {}),
+    ...(choices.chosenTargetOperativeId !== undefined
+      ? { chosenTargetOperativeId: choices.chosenTargetOperativeId }
+      : {}),
+    ...(choices.chosenSubvertOptionIndex !== undefined
+      ? { chosenSubvertOptionIndex: choices.chosenSubvertOptionIndex }
+      : {}),
+  };
+}
+
+function consumeChoiceKeys(box: MutableChoiceBox, keys: readonly (keyof EffectChoices)[]): void {
+  if (box.current === undefined) {
+    return;
+  }
+  const next: Record<string, unknown> = { ...box.current };
+  for (const key of keys) {
+    delete next[key];
+  }
+  box.current = Object.keys(next).length > 0 ? (next as EffectChoices) : undefined;
+}
+
+function withBoxChoices(ctx: EffectEvalContext, box: MutableChoiceBox): EffectEvalContext {
+  const { choices: _prev, ...rest } = ctx;
+  return box.current !== undefined ? { ...rest, choices: box.current } : rest;
+}
 
 function disposeOperativePossessions(
   state: GameState,
@@ -174,23 +234,25 @@ function killOperativeById(
   nextState = disposeOperativePossessions(nextState, operativeId, "killed");
   const nextBoard = requireBoard(nextState);
   const latestOp = nextBoard.operatives[operativeId]!;
-  nextState = {
-    ...nextState,
-    board: {
-      ...nextBoard,
-      operatives: {
-        ...nextBoard.operatives,
-        [operativeId]: {
-          ...latestOp,
-          lane: "eliminated",
-          environId: null,
-          detected: false,
-          transportId: null,
-          guardedById: null,
+  nextState = clearDanglingPrisonerGuards(
+    pruneMissionGroupsToActiveMembers({
+      ...nextState,
+      board: {
+        ...nextBoard,
+        operatives: {
+          ...nextBoard.operatives,
+          [operativeId]: {
+            ...latestOp,
+            lane: "eliminated",
+            environId: null,
+            detected: false,
+            transportId: null,
+            guardedById: null,
+          },
         },
       },
-    },
-  };
+    }),
+  );
 
   const ev = appendDomainEvent(nextState, "operative.killed", ctx.actorRole, "public", {
     operativeId,
@@ -255,22 +317,24 @@ function captureOperativeById(
         null)
       : null;
 
-  nextState = {
-    ...nextState,
-    board: {
-      ...nextBoard,
-      operatives: {
-        ...nextBoard.operatives,
-        [operativeId]: {
-          ...latestOp,
-          lane: "prisoner",
-          detected: false,
-          transportId: null,
-          guardedById: guard,
+  nextState = clearDanglingPrisonerGuards(
+    pruneMissionGroupsToActiveMembers({
+      ...nextState,
+      board: {
+        ...nextBoard,
+        operatives: {
+          ...nextBoard.operatives,
+          [operativeId]: {
+            ...latestOp,
+            lane: "prisoner",
+            detected: false,
+            transportId: null,
+            guardedById: guard,
+          },
         },
       },
-    },
-  };
+    }),
+  );
 
   const ev = appendDomainEvent(nextState, "operative.captured", captorRole, "public", {
     operativeId,
@@ -285,6 +349,7 @@ function executeSingleEffect(
   effect: Effect,
   state: GameState,
   ctx: EffectEvalContext,
+  choiceBox: MutableChoiceBox,
 ): EffectExecutionResult {
   const board = requireBoard(state);
   const { campaign } = ctx.ruleContext;
@@ -296,7 +361,7 @@ function executeSingleEffect(
     case "conditional": {
       const cond = evaluateCondition(effect.when, state, ctx);
       const branch = cond ? effect.then : (effect.else ?? []);
-      return executeEffectsInternal(branch, state, ctx);
+      return executeEffectsInternal(branch, state, ctx, choiceBox);
     }
 
     case "choose_one": {
@@ -331,6 +396,9 @@ function executeSingleEffect(
         ctx.choices?.chosenOptionId !== undefined
           ? feasible.find((o) => o.id === ctx.choices!.chosenOptionId)
           : undefined;
+      if (ctx.choices?.chosenOptionId !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenOptionId"]);
+      }
       let nextState = state;
       if (selected === undefined) {
         if (effect.chooser === "random" && feasible.length > 1) {
@@ -341,7 +409,7 @@ function executeSingleEffect(
           selected = feasible[0]!;
         }
       }
-      return executeEffectsInternal(selected.effects, nextState, ctx);
+      return executeEffectsInternal(selected.effects, nextState, withBoxChoices(ctx, choiceBox), choiceBox);
     }
 
     case "roll_table": {
@@ -356,12 +424,16 @@ function executeSingleEffect(
       if (row === undefined) {
         return { state: nextState, sideEffects: [], pendingFrames: [], events: [ev.event] };
       }
-      const sub = executeEffectsInternal(row.effects, nextState, ctx);
+      const sub = executeEffectsInternal(row.effects, nextState, ctx, choiceBox);
       return {
         state: sub.state,
         sideEffects: sub.sideEffects,
         pendingFrames: sub.pendingFrames,
         events: [ev.event, ...sub.events],
+        ...(sub.remainingEffects !== undefined ? { remainingEffects: sub.remainingEffects } : {}),
+        ...(ctx.boundBaseController !== undefined
+          ? { boundBaseController: ctx.boundBaseController }
+          : {}),
       };
     }
 
@@ -614,19 +686,43 @@ function executeSingleEffect(
 
       if (
         ctx.deferPlayerChoices === true &&
-        (ctx.choices?.chosenUnitIds === undefined || ctx.choices.chosenUnitIds.length === 0) &&
+        ctx.choices?.chosenUnitIds === undefined &&
         effect.chooser !== "random" &&
         candidates.length > effect.maxUnits
       ) {
         const chooserRole = resolveChooserRole(effect.chooser, ctx.actorRole);
+        let nextState = state;
+        let revealScopeId: EntityId | undefined;
+        // R-P1-2: Issue temporary reveal grants for concealed enemy units before emitting missions.chooseTarget
+        const hasConcealedTarget = candidates.some((u) => {
+          if (u.role === chooserRole || u.revealed) return false;
+          const tmpl = findUnitTemplateDef(campaign, u.templateId);
+          return tmpl === undefined || tmpl.hiddenStrength === true;
+        });
+        if (hasConcealedTarget) {
+          const scopeAlloc = allocateId(nextState, "entity", "reveal_target");
+          revealScopeId = scopeAlloc.id;
+          nextState = scopeAlloc.state;
+          // Reveal ONLY the eligible candidate units, never unrelated enemy units in the environ.
+          for (const u of candidates) {
+            if (u.role !== chooserRole) {
+              nextState = addRevealGrant(nextState, u.id, chooserRole, {
+                kind: "end_of_combat",
+                combatId: revealScopeId,
+              }).state;
+            }
+          }
+        }
         return {
-          state,
+          state: nextState,
           sideEffects: [
             {
               kind: "choose_target_prompt",
               chooserRole,
               targetKind: "unit",
+              requiredCount: effect.maxUnits,
               eligibleTargetIds: candidates.map((c) => c.id).sort(compareOrdinal),
+              ...(revealScopeId !== undefined ? { revealScopeId } : {}),
             },
           ],
           pendingFrames: [],
@@ -636,13 +732,10 @@ function executeSingleEffect(
 
       const selectedIds: UnitId[] = [];
       let nextState = state;
-      if (ctx.choices?.chosenUnitIds !== undefined && ctx.choices.chosenUnitIds.length > 0) {
-        const candSet = new Set(candidates.map((c) => c.id));
-        for (const id of ctx.choices.chosenUnitIds) {
-          if (candSet.has(id) && selectedIds.length < effect.maxUnits) {
-            selectedIds.push(id);
-          }
-        }
+      if (ctx.choices?.chosenUnitIds !== undefined) {
+        requireCompleteSelection(ctx.choices.chosenUnitIds, candidates.map((c) => c.id), effect.maxUnits);
+        selectedIds.push(...ctx.choices.chosenUnitIds);
+        consumeChoiceKeys(choiceBox, ["chosenUnitIds", "chosenOperativeIds", "chosenSubvertOptionIndex"]);
       } else if (effect.chooser === "random") {
         const pool = [...candidates];
         while (selectedIds.length < effect.maxUnits && pool.length > 0) {
@@ -672,13 +765,13 @@ function executeSingleEffect(
           revealed: true,
         };
       }
-      nextState = {
+      nextState = clearDanglingPrisonerGuards({
         ...nextState,
         board: {
           ...requireBoard(nextState),
           units: nextUnits,
         },
-      };
+      });
       for (const id of selectedIds) {
         const u = board.units[id]!;
         const ev = appendDomainEvent(nextState, "unit.eliminated", ctx.actorRole, "public", {
@@ -724,28 +817,81 @@ function executeSingleEffect(
         return { state, sideEffects: [], pendingFrames: [], events: [] };
       }
 
-      const chosenOpt =
-        ctx.choices?.chosenSubvertOptionIndex !== undefined
-          ? (feasibleOptions.find((o) => o.index === ctx.choices!.chosenSubvertOptionIndex) ??
-            feasibleOptions[0]!)
-          : feasibleOptions[0]!;
-
-      // Select which enemy units to remove (respecting non-phasing chooser's explicit unitIds if valid)
-      const chosenUnits: UnitState[] = [];
-      if (ctx.choices?.chosenUnitIds !== undefined && ctx.choices.chosenUnitIds.length > 0) {
-        const matchMap = new Map(chosenOpt.matchingUnits.map((u) => [u.id, u]));
-        for (const id of ctx.choices.chosenUnitIds) {
-          const u = matchMap.get(id);
-          if (u !== undefined && chosenUnits.length < chosenOpt.count) {
-            chosenUnits.push(u);
+      // R-P2-7: Emit choose_target_prompt when >1 candidate choice exists for subvert_enemy_units
+      const allCandidateUnitIds = [
+        ...new Set(feasibleOptions.flatMap((o) => o.matchingUnits.map((u) => u.id))),
+      ].sort(compareOrdinal);
+      const hasMultipleSubvertChoices =
+        feasibleOptions.length > 1 ||
+        feasibleOptions[0]!.matchingUnits.length > feasibleOptions[0]!.count;
+      if (
+        ctx.deferPlayerChoices === true &&
+        (ctx.choices?.chosenUnitIds === undefined || ctx.choices.chosenUnitIds.length === 0) &&
+        hasMultipleSubvertChoices &&
+        allCandidateUnitIds.length > 1
+      ) {
+        const chooserRole = resolveChooserRole(effect.chooser, ctx.actorRole);
+        let nextState = state;
+        let revealScopeId: EntityId | undefined;
+        const hasConcealed = feasibleOptions.some((o) =>
+          o.matchingUnits.some((u) => {
+            if (u.role === chooserRole || u.revealed) return false;
+            const tmpl = findUnitTemplateDef(campaign, u.templateId);
+            return tmpl === undefined || tmpl.hiddenStrength === true;
+          }),
+        );
+        if (hasConcealed) {
+          const scopeAlloc = allocateId(nextState, "entity", "reveal_subvert");
+          revealScopeId = scopeAlloc.id;
+          nextState = scopeAlloc.state;
+          // Reveal ONLY the eligible subversion candidates, never unrelated enemy units.
+          const candIdSet = new Set(allCandidateUnitIds);
+          for (const u of enemyUnits) {
+            if (u.role !== chooserRole && candIdSet.has(u.id)) {
+              nextState = addRevealGrant(nextState, u.id, chooserRole, {
+                kind: "end_of_combat",
+                combatId: revealScopeId,
+              }).state;
+            }
           }
         }
+        return {
+          state: nextState,
+          sideEffects: [
+            {
+              kind: "choose_target_prompt",
+              chooserRole,
+              targetKind: "unit",
+              eligibleTargetIds: allCandidateUnitIds,
+              subvertOptions: feasibleOptions.map(({ count, matchingUnits }) => ({
+                count,
+                unitIds: matchingUnits.map((u) => u.id).sort(compareOrdinal),
+              })),
+              ...(revealScopeId !== undefined ? { revealScopeId } : {}),
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
       }
-      for (const u of chosenOpt.matchingUnits) {
-        if (chosenUnits.length >= chosenOpt.count) break;
-        if (!chosenUnits.some((x) => x.id === u.id)) {
-          chosenUnits.push(u);
-        }
+
+      const ids = ctx.choices?.chosenUnitIds;
+      const index = ctx.choices?.chosenSubvertOptionIndex;
+      const selected = ids === undefined ? undefined : new Set(ids);
+      const option = feasibleOptions.find((o) =>
+        (index === undefined || o.index === index) &&
+        (selected === undefined ||
+          (ids!.length === o.count && selected.size === o.count &&
+            o.matchingUnits.filter((u) => selected.has(u.id)).length === o.count)),
+      );
+      if (option === undefined) {
+        throw new RangeError("Subversion requires a complete selection from one removal option.");
+      }
+      const chosenUnits = selected === undefined
+        ? option.matchingUnits.slice(0, option.count)
+        : option.matchingUnits.filter((u) => selected.has(u.id));
+      if (index !== undefined || ids !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenUnitIds", "chosenOperativeIds", "chosenSubvertOptionIndex"]);
       }
 
       let nextState = state;
@@ -803,13 +949,13 @@ function executeSingleEffect(
         }
       }
 
-      nextState = {
+      nextState = clearDanglingPrisonerGuards({
         ...nextState,
         board: {
           ...requireBoard(nextState),
           units: nextUnits,
         },
-      };
+      });
 
       const ev = appendDomainEvent(nextState, "units.subverted", ctx.actorRole, "public", {
         environId: ctx.environId,
@@ -1038,6 +1184,9 @@ function executeSingleEffect(
 
       const requestedRecipient = ctx.choices?.chosenOperativeIds?.[0];
       const fallbackRecipient = requestedRecipient ?? ctx.actorOperativeId ?? groupMembers[0];
+      if (requestedRecipient !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds"]);
+      }
       if (fallbackRecipient === undefined) return { state, sideEffects: [], pendingFrames: [], events: [] };
 
       let nextState = state;
@@ -1074,7 +1223,9 @@ function executeSingleEffect(
             possessionId: picked.id,
             eligibleOperativeIds: [...eligibleHolders].sort(compareOrdinal),
           });
-          return { state: nextState, sideEffects, pendingFrames: [], events };
+          // Explicit empty remainingEffects marks this leaf as already drawn so resumption
+          // executes strictly the enclosing effect tail (never re-drawing this possession).
+          return { state: nextState, sideEffects, pendingFrames: [], events, remainingEffects: [] };
         }
 
         const recipientId =
@@ -1129,6 +1280,7 @@ function executeSingleEffect(
             chosenIds.push(id);
           }
         }
+        consumeChoiceKeys(choiceBox, ["chosenPossessionIds"]);
       } else if (effect.chooser === "random") {
         const pool = [...owned];
         while (chosenIds.length < effect.count && pool.length > 0) {
@@ -1200,6 +1352,9 @@ function executeSingleEffect(
         ctx.choices?.chosenTransportId !== undefined
           ? (available.find((t) => t.id === ctx.choices!.chosenTransportId) ?? available[0]!)
           : available[0]!;
+      if (ctx.choices?.chosenTransportId !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenTransportId"]);
+      }
 
       const nextState: GameState = {
         ...state,
@@ -1295,18 +1450,33 @@ function executeSingleEffect(
       const prisoners = getOperativesInEnviron(board, ctx.environId, ctx.actorRole, "prisoner");
       if (prisoners.length === 0) return { state, sideEffects: [], pendingFrames: [], events: [] };
 
-      const chosenIds: OperativeId[] = [];
-      if (ctx.choices?.chosenOperativeIds !== undefined && ctx.choices.chosenOperativeIds.length > 0) {
-        const pSet = new Set(prisoners.map((p) => p.id));
-        for (const id of ctx.choices.chosenOperativeIds) {
-          if (pSet.has(id) && chosenIds.length < effect.maxCount) {
-            chosenIds.push(id);
-          }
-        }
+      // R-P2-7: Prompt actor when >1 candidate prisoner exists and not all can be freed
+      if (
+        ctx.deferPlayerChoices === true &&
+        ctx.choices?.chosenOperativeIds === undefined &&
+        prisoners.length > effect.maxCount
+      ) {
+        return {
+          state,
+          sideEffects: [
+            {
+              kind: "choose_target_prompt",
+              chooserRole: ctx.actorRole,
+              targetKind: "prisoner",
+              requiredCount: effect.maxCount,
+              eligibleTargetIds: prisoners.map((p) => p.id).sort(compareOrdinal),
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
       }
-      for (const p of prisoners) {
-        if (chosenIds.length >= effect.maxCount) break;
-        if (!chosenIds.includes(p.id)) chosenIds.push(p.id);
+
+      const required = Math.min(effect.maxCount, prisoners.length);
+      const chosenIds = ctx.choices?.chosenOperativeIds ?? prisoners.slice(0, required).map((p) => p.id);
+      if (ctx.choices?.chosenOperativeIds !== undefined) {
+        requireCompleteSelection(chosenIds, prisoners.map((p) => p.id), required);
+        consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
       }
 
       const existingMissionOps = getOperativesInEnviron(
@@ -1356,19 +1526,39 @@ function executeSingleEffect(
 
       if (candidates.length === 0) return { state, sideEffects: [], pendingFrames: [], events: [] };
 
+      // R-P2-7: Prompt chooser when >1 candidate exists and non-random subset kill is required
+      if (
+        ctx.deferPlayerChoices === true &&
+        effect.count !== "all" &&
+        effect.chooser !== "random" &&
+        ctx.choices?.chosenOperativeIds === undefined &&
+        candidates.length > effect.count
+      ) {
+        const chooserRole = resolveChooserRole(effect.chooser, ctx.actorRole);
+        return {
+          state,
+          sideEffects: [
+            {
+              kind: "choose_target_prompt",
+              chooserRole,
+              targetKind: "operative",
+              requiredCount: effect.count,
+              eligibleTargetIds: [...candidates].sort(compareOrdinal),
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
+      }
+
       let nextState = state;
       let toKill: OperativeId[] = [];
       if (effect.count === "all") {
         toKill = [...candidates];
-      } else if (ctx.choices?.chosenOperativeIds !== undefined && ctx.choices.chosenOperativeIds.length > 0) {
-        const cSet = new Set(candidates);
-        for (const id of ctx.choices.chosenOperativeIds) {
-          if (cSet.has(id) && toKill.length < effect.count) toKill.push(id);
-        }
-        for (const id of candidates) {
-          if (toKill.length >= effect.count) break;
-          if (!toKill.includes(id)) toKill.push(id);
-        }
+      } else if (ctx.choices?.chosenOperativeIds !== undefined) {
+        requireCompleteSelection(ctx.choices.chosenOperativeIds, candidates, effect.count);
+        toKill = [...ctx.choices.chosenOperativeIds];
+        consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
       } else if (effect.chooser === "random") {
         const pool = [...candidates].sort(compareOrdinal);
         while (toKill.length < effect.count && pool.length > 0) {
@@ -1454,10 +1644,34 @@ function executeSingleEffect(
 
       if (candidates.length === 0) return { state, sideEffects: [], pendingFrames: [], events: [] };
 
+      // R-P2-7: Prompt chooser when >1 candidate exists for non-random wound_operative (e.g. accident_wound)
+      if (
+        ctx.deferPlayerChoices === true &&
+        effect.chooser !== "random" &&
+        (ctx.choices?.chosenOperativeIds === undefined || ctx.choices.chosenOperativeIds.length === 0) &&
+        candidates.length > 1
+      ) {
+        const chooserRole = resolveChooserRole(effect.chooser, ctx.actorRole);
+        return {
+          state,
+          sideEffects: [
+            {
+              kind: "choose_target_prompt",
+              chooserRole,
+              targetKind: "operative",
+              eligibleTargetIds: [...candidates].sort(compareOrdinal),
+            },
+          ],
+          pendingFrames: [],
+          events: [],
+        };
+      }
+
       let nextState = state;
       let targetId: OperativeId;
       if (ctx.choices?.chosenOperativeIds?.[0] !== undefined && candidates.includes(ctx.choices.chosenOperativeIds[0])) {
         targetId = ctx.choices.chosenOperativeIds[0];
+        consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
       } else if (effect.chooser === "random" && candidates.length > 1) {
         const draw = nextInt(nextState.rng, 0, candidates.length - 1, "dice");
         nextState = { ...nextState, rng: draw.next };
@@ -1580,6 +1794,9 @@ function executeSingleEffect(
         candidates.includes(ctx.choices.chosenTargetOperativeId)
           ? ctx.choices.chosenTargetOperativeId
           : candidates[0]!;
+      if (ctx.choices?.chosenTargetOperativeId !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenTargetOperativeId"]);
+      }
 
       const targetOp = board.operatives[targetId]!;
       const nextState: GameState = {
@@ -1853,6 +2070,9 @@ function executeSingleEffect(
 
       const resolvedStat: StatKey =
         effect.stat === "owner_choice" ? (ctx.choices?.chosenStat ?? "combat") : effect.stat;
+      if (effect.stat === "owner_choice" && ctx.choices?.chosenStat !== undefined) {
+        consumeChoiceKeys(choiceBox, ["chosenStat"]);
+      }
 
       // ERR-19: stimulant_booster cannot boost a 0-rated stat
       if (effect.requireBasePositive === true && getBaseStat(charDef, resolvedStat) <= 0) {
@@ -2160,22 +2380,60 @@ function executeSingleEffect(
   }
 }
 
+const INTERRUPT_SIDE_EFFECT_KINDS: ReadonlySet<EffectSideEffect["kind"]> = new Set([
+  "trigger_search",
+  "found_attack",
+  "trigger_creature_encounter",
+  "trigger_residents_encounter",
+]);
+
 function executeEffectsInternal(
   effects: readonly Effect[],
   state: GameState,
   ctx: EffectEvalContext,
+  choiceBox: MutableChoiceBox,
 ): EffectExecutionResult {
   let currentState = state;
   const sideEffects: EffectSideEffect[] = [];
   const pendingFrames: ResolutionFrame[] = [];
   const events: DomainEvent[] = [];
 
-  for (const effect of effects) {
-    const res = executeSingleEffect(effect, currentState, ctx);
+  for (let idx = 0; idx < effects.length; idx += 1) {
+    const effect = effects[idx]!;
+    const stepCtx = withBoxChoices(ctx, choiceBox);
+    const res = executeSingleEffect(effect, currentState, stepCtx, choiceBox);
     currentState = res.state;
     sideEffects.push(...res.sideEffects);
     pendingFrames.push(...res.pendingFrames);
     events.push(...res.events);
+    const pausedForPrompt = res.sideEffects.some(
+      (se) =>
+        se.kind === "choose_option_prompt" ||
+        se.kind === "choose_target_prompt" ||
+        se.kind === "reward_assign_prompt",
+    );
+    const pausedForInterrupt =
+      ctx.deferInterrupts === true &&
+      res.sideEffects.some((se) => INTERRUPT_SIDE_EFFECT_KINDS.has(se.kind));
+    if (pausedForPrompt || pausedForInterrupt) {
+      const tail = effects.slice(idx + 1);
+      const remainingEffects: readonly Effect[] =
+        res.remainingEffects !== undefined
+          ? [...res.remainingEffects, ...tail]
+          : pausedForPrompt
+            ? [effect, ...tail]
+            : tail;
+      return {
+        state: currentState,
+        sideEffects,
+        pendingFrames,
+        events,
+        remainingEffects,
+        ...(ctx.boundBaseController !== undefined
+          ? { boundBaseController: ctx.boundBaseController }
+          : {}),
+      };
+    }
   }
 
   return {
@@ -2183,6 +2441,9 @@ function executeEffectsInternal(
     sideEffects,
     pendingFrames,
     events,
+    ...(ctx.boundBaseController !== undefined
+      ? { boundBaseController: ctx.boundBaseController }
+      : {}),
   };
 }
 
@@ -2205,10 +2466,14 @@ export function executeEffects(
     ctx.boundBaseController ??
     (planetId !== undefined ? getActualController(board, planetId) : undefined);
 
+  const choiceBox: MutableChoiceBox = {
+    current: cloneEffectChoices(ctx.choices),
+  };
+
   const boundCtx: EffectEvalContext =
     boundBaseController !== undefined ? { ...ctx, boundBaseController } : ctx;
 
-  return executeEffectsInternal(effects, state, boundCtx);
+  return executeEffectsInternal(effects, state, boundCtx, choiceBox);
 }
 
 /**

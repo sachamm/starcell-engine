@@ -12,6 +12,10 @@
       "tests": [
         "tests/rules/effects/effects.test.ts"
       ],
+      "testRefs": [
+        "Appendix A Condition evaluator covers loyalty_favors lock, active_operatives_lte_starting_count, and co_assigned D+C reachability",
+        "Atomic base-owner binding preserves 2 S Sabotage level reduction even when setting base down shifts control to neither"
+      ],
       "approvedBy": null,
       "approvalRef": null
     },
@@ -23,6 +27,10 @@
       "coverage": "engine",
       "tests": [
         "tests/rules/possessions/possessions.test.ts"
+      ],
+      "testRefs": [
+        "Appendix B.1 all 5 disposal paths work deterministically",
+        "ERR-07 single_use, ERR-08 usesPerPhase:1, activationWindows gating, and undeclared passive zero-effect"
       ],
       "approvedBy": null,
       "approvalRef": null
@@ -36,6 +44,9 @@
       "tests": [
         "tests/rules/operatives/operatives.test.ts"
       ],
+      "testRefs": [
+        "SearchFrame conducts sequential searches (ERR-09 all military reveal), RUL-04 0-RNG on Search 0, ERR-15 +4 hiding"
+      ],
       "approvedBy": null,
       "approvalRef": null
     },
@@ -47,6 +58,9 @@
       "coverage": "engine",
       "tests": [
         "tests/rules/operatives/operatives.test.ts"
+      ],
+      "testRefs": [
+        "OperativeCombatFrame enforces shield-before-firefight, ERR-03, ERR-17, RUL-06, RUL-17, and non-combat creature oncePerGame"
       ],
       "approvedBy": null,
       "approvalRef": null
@@ -60,6 +74,9 @@
       "tests": [
         "tests/rules/operatives/operatives.test.ts"
       ],
+      "testRefs": [
+        "Natural healing heals wounded prisoners (ERR-21) and Medic active healing heals same stack only"
+      ],
       "approvedBy": null,
       "approvalRef": null
     },
@@ -72,6 +89,11 @@
       "tests": [
         "tests/rules/missions/missions.test.ts"
       ],
+      "testRefs": [
+        "Camp sweep removes insurgent_camp at >= size + 3 and camps have 0 bonus draws",
+        "RUL-13 ignores R when loyalty is not unrest, and C2/C3 start_rebellion pushes RebellionSpawnFrame",
+        "RUL-03 deck reshuffle across C3 batches and MissionCleanupFrame conserves 100% of cards"
+      ],
       "approvedBy": null,
       "approvalRef": null
     },
@@ -83,6 +105,10 @@
       "coverage": "engine",
       "tests": [
         "tests/rules/queries/queries-and-legal.test.ts"
+      ],
+      "testRefs": [
+        "All 18 RulesQuerySet methods return structured previews, exact popular_surge yield, shield math, and 'Only you can see this'",
+        "createIntentKernel covers all 39 Tier 1 DecisionKinds and rejects unsupported Tier 2/3 skips"
       ],
       "approvedBy": null,
       "approvalRef": null

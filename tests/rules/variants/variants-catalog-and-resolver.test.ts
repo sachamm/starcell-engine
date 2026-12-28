@@ -296,7 +296,8 @@ test("resolveVariants supports legacy Phase 1 flag aliases and explicit profile 
   );
   assert.equal(legacy.valid, true);
   assert.equal(isVariantActive(legacy, "VAR-OB-01"), true);
-  assert.equal(isVariantActive(legacy, "VAR-OB-02"), true);
+  // R-P2-12: rebellionControlIgnoresPdb is NOT an alias for VAR-OB-02 (alternateControlConversion)
+  assert.equal(isVariantActive(legacy, "VAR-OB-02"), false);
   assert.equal(isVariantActive(legacy, "VAR-EO-04"), true);
   assert.equal(legacy.suppressions.suppressStandardBonusDraws, true);
 

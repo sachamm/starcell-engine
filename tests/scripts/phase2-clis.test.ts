@@ -13,6 +13,7 @@ import {
   runCleanRoomCheck,
   scanContentForCleanRoomViolations,
 } from "../../scripts/check-clean-room.js";
+import { checkComplianceLedgers } from "../../scripts/check-compliance-ledger.js";
 import { runDeckBalanceCheck, validateDeckBalanceData } from "../../scripts/check-deck-balance.js";
 import { runInventoryCheck, validateRequirementsInventory } from "../../scripts/check-inventory.js";
 import { runProvenanceCheck } from "../../scripts/check-provenance.js";
@@ -460,4 +461,288 @@ test("Phase 2 CLI entrypoints reject unknown flags and missing option values wit
       execFileSync(process.execPath, [path.resolve(scriptRel), ...args], { stdio: "pipe" });
     });
   }
+});
+
+test("L-P2-13: checkComplianceLedgers requires explicit coverage under --strict-engine, actual *.test.ts/*.spec.ts files, and ID/testRef evidence", (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "starcell-ledger-hardening-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  writeFileSync(
+    path.join(tmpDir, "audit.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      ledger: "audit",
+      entries: [
+        {
+          id: "ERR-01",
+          status: "verified",
+          sourceClass: "official",
+          // intentionally omitted coverage
+          tests: ["tests/compliance/errata/errata-faq.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "ERR-02",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          // non-test file must be rejected
+          tests: ["package.json"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "ERR-999-MISSING",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          // real test file, but requirement ID never appears in it
+          tests: ["tests/compliance/errata/errata-faq.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "SS-FAKE-01",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/compliance/errata/errata-faq.test.ts"],
+          testRefs: ["Nonexistent Test Title"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  const relDir = path.relative(process.cwd(), tmpDir).replaceAll("\\", "/");
+  const nonStrict = checkComplianceLedgers(process.cwd(), {
+    ledgerDirRel: relDir,
+    strictEngineCoverage: false,
+  });
+  // Omitted coverage MUST NOT be auto-counted as "engine"
+  assert.equal(nonStrict.missingCoverageCount, 1);
+  assert.equal(nonStrict.coverageCounts.engine, 3);
+  assert.ok(nonStrict.errors.some((e) => e.includes("ERR-02") && e.includes("*.test.ts")));
+  assert.ok(nonStrict.errors.some((e) => e.includes("ERR-999-MISSING") && e.includes("does not appear")));
+  assert.ok(nonStrict.errors.some((e) => e.includes("SS-FAKE-01") && e.includes("testRef")));
+
+  const strict = checkComplianceLedgers(process.cwd(), {
+    ledgerDirRel: relDir,
+    strictEngineCoverage: true,
+  });
+  assert.ok(
+    strict.errors.some((e) => e.includes("ERR-01") && e.includes('missing required "coverage"')),
+  );
+});
+
+test("Pre-review P2-5: checkComplianceLedgers rejects test.skip, test.todo, test.describe, { skip: true }, and comment-only requirement IDs", (t) => {
+  const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "starcell-ledger-skip-"));
+  t.after(() => rmSync(tmpRepo, { recursive: true, force: true }));
+
+  mkdirSync(path.join(tmpRepo, "tests", "compliance", "ledger"), { recursive: true });
+  writeFileSync(
+    path.join(tmpRepo, "tests", "fake.test.ts"),
+    [
+      'import test from "node:test";',
+      "// REQ-COMMENT-ONLY: mentioned only in a comment",
+      'test.skip("REQ-SKIP-01: skipped dot test", () => {});',
+      'test.todo("REQ-TODO-01: todo dot test");',
+      'test.describe("REQ-DESC-01: suite only", () => {});',
+      'test("REQ-OPT-SKIP: options skip", { skip: true }, () => {});',
+      'describe.skip("disabled suite", () => { test("REQ-SUITE-SKIP-01: nested in describe.skip", () => {}); });',
+      'test.describe.skip("disabled test.describe", () => { test("REQ-SUITE-SKIP-02: nested in test.describe.skip", () => {}); });',
+      'describe("options disabled suite", { skip: true }, () => { test("REQ-SUITE-SKIP-03: nested in describe options skip", () => {}); });',
+      'test("REQ-REAL-01: real executable test", () => {});',
+    ].join("\n"),
+    "utf8",
+  );
+  writeFileSync(
+    path.join(tmpRepo, "tests", "compliance", "ledger", "check.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      ledger: "check",
+      entries: [
+        {
+          id: "REQ-COMMENT-ONLY",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-SKIP-01",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          testRefs: ["REQ-SKIP-01: skipped dot test"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-TODO-01",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          testRefs: ["REQ-TODO-01: todo dot test"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-DESC-01",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          testRefs: ["REQ-DESC-01: suite only"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-OPT-SKIP",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          testRefs: ["REQ-OPT-SKIP: options skip"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-SUITE-SKIP-01",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-SUITE-SKIP-02",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-SUITE-SKIP-03",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+        {
+          id: "REQ-REAL-01",
+          status: "verified",
+          sourceClass: "official",
+          coverage: "engine",
+          tests: ["tests/fake.test.ts"],
+          approvedBy: null,
+          approvalRef: null,
+        },
+      ],
+    }),
+    "utf8",
+  );
+
+  const res = checkComplianceLedgers(tmpRepo, { strictEngineCoverage: true });
+  assert.ok(res.errors.some((e) => e.includes("REQ-COMMENT-ONLY")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-SKIP-01")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-TODO-01")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-DESC-01")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-OPT-SKIP")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-SUITE-SKIP-01")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-SUITE-SKIP-02")));
+  assert.ok(res.errors.some((e) => e.includes("REQ-SUITE-SKIP-03")));
+  assert.equal(res.errors.some((e) => e.includes("REQ-REAL-01")), false);
+});
+
+test("R-P2-14: check-inventory validates required evidence fields and known query/variant names", () => {
+  const result = validateRequirementsInventory({
+    schemaVersion: "0.2.0",
+    generatedForPhase: "test",
+    counts: {
+      tier1DecisionKinds: 0,
+      tier2DecisionKinds: 0,
+      tier3DecisionKinds: 0,
+      totalDecisionKinds: 0,
+      tier1Queries: 1,
+      tier2Queries: 1,
+      tier3Queries: 0,
+      totalQueries: 2,
+      variants: 1,
+      errata: 1,
+    },
+    rules: [
+      {
+        requirementId: "REQ-RULE-1",
+        tier: "star_system",
+        profile: ["standard"],
+        subsystem: "combat",
+        summary: "Test rule",
+        preconditions: "",
+        transition: "",
+        exceptions: "",
+        observability: "",
+        testIds: [],
+        verificationStatus: "verified",
+      },
+    ],
+    decisionKinds: [],
+    queries: [
+      {
+        requirementId: "REQ-Q-BAD-T1",
+        queryName: "previewNotARealTier1Query",
+        tier: "star_system",
+        subsystem: "",
+        verificationStatus: "verified",
+      },
+      {
+        requirementId: "REQ-Q-BAD-T2",
+        queryName: "previewNotARealTier2Query",
+        tier: "province",
+        subsystem: "space",
+        verificationStatus: "planned",
+      },
+    ],
+    variants: [
+      {
+        requirementId: "REQ-VAR-BAD",
+        variantId: "VAR-OB-01",
+        flag: "wrongFlagName",
+        profile: ["extended_overhaul"],
+        applicableTiers: ["galactic"],
+        summary: "",
+        verificationStatus: "verified",
+      },
+    ],
+    errata: [
+      {
+        requirementId: "REQ-ERR-BAD",
+        errataId: "ERR-01",
+        applicableTiers: [],
+        summary: "",
+        verificationStatus: "verified",
+      },
+    ],
+  });
+
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => e.includes("invalid profile")));
+  assert.ok(result.errors.some((e) => e.includes("missing preconditions")));
+  assert.ok(result.errors.some((e) => e.includes("verified rule must list at least one testId")));
+  assert.ok(result.errors.some((e) => e.includes("previewNotARealTier1Query")));
+  assert.ok(result.errors.some((e) => e.includes("previewNotARealTier2Query")));
+  assert.ok(result.errors.some((e) => e.includes("does not match VARIANT_CATALOG flag")));
+  assert.ok(result.errors.some((e) => e.includes("errata[0]: applicableTiers")));
 });

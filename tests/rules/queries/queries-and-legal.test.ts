@@ -125,6 +125,7 @@ function createRichCatalogAndView(): { readonly catalog: PublicCatalog; readonly
                 detected: true,
                 actedThisTurn: false,
                 disabledThisPhase: false,
+                statModifiers: [],
                 ownedPossessionIds: ["pos_shield"],
                 possessionCount: 1,
                 transportId: "tr_1",
@@ -233,10 +234,35 @@ test("All 18 RulesQuerySet methods return structured previews, exact popular_sur
   assert.equal(opc.value.orderedShieldMath, "Table 3 -> shield -1 = 2 -> firefight x2 = 4");
   assert.equal(opc.value.breakdown.notes.includes("Only you can see this"), true);
 
-  // 7. previewBreakOff
-  const bo = queries.previewBreakOff(view, catalog, { environId: "env_01", attempt: "all" });
-  assert.equal(bo.kind, "exact");
-  assert.equal(bo.value.failedActivePenaltyShift, 1);
+  // 7. previewBreakOff (R-P2-10: real column when combat inputs provided; unknown when unavailable)
+  const boUnknown = queries.previewBreakOff(view, catalog, { environId: "env_01", attempt: "all" });
+  assert.equal(boUnknown.kind, "unknown");
+  const bo = queries.previewBreakOff(view, catalog, {
+    environId: "env_01",
+    attempt: "all",
+    activeDefenderIds: ["op_ins_1"],
+    attackerIds: ["op_heg_1"],
+    source: "operatives",
+  });
+  assert.equal(bo.kind, "unknown"); // Opposing modifiers are private.
+
+  const squadView: ObservedState = {
+    ...view,
+    planets: view.planets!.map((planet) => ({
+      ...planet,
+      environs: planet.environs.map((env) => ({
+        ...env,
+        operatives: env.operatives.map((op) => op.role === "hegemony"
+          ? { ...op, lane: "military_stack" as const, disabledThisPhase: true }
+          : op),
+      })),
+    })),
+  };
+  const squad = queries.previewBreakOff(squadView, catalog, {
+    environId: "env_01", attempt: "all", activeDefenderIds: ["op_ins_1"], source: "squad",
+  });
+  assert.equal(squad.kind, "exact");
+  assert.equal(squad.value.failedActivePenaltyShift, 1);
 
   // 8. previewMissionSummary
   const ms = queries.previewMissionSummary(view, catalog, {
@@ -249,7 +275,13 @@ test("All 18 RulesQuerySet methods return structured previews, exact popular_sur
   assert.equal(ms.value.bonusDraws, 3);
 
   // 9. previewContinueMission (exact fields & unlock copy)
-  const cont = queries.previewContinueMission(view, catalog, { environId: "env_01", groupId: "grp_d" });
+  const cont = queries.previewContinueMission({
+    ...view,
+    visiblePrompts: [{
+      promptId: "draw", kind: "missions.drawOrStop", role: "insurgent",
+      context: { environId: "env_01", drawCount: 1, drawLimit: 3 },
+    }],
+  }, catalog, { environId: "env_01", groupId: "grp_d" });
   assert.equal(cont.kind, "exact");
   assert.equal(cont.value.stepsToUnrest, 1);
   assert.equal(cont.value.bankedShift, 1);

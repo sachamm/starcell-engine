@@ -1,5 +1,7 @@
+import { getBaseStat, getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import type {
   CharacterDef,
+  Effect,
   EnvironDef,
   MissionDef,
   PlanetDef,
@@ -11,6 +13,7 @@ import type {
 import type { ObservedState, Preview, PublicCatalog } from "../../core/client.js";
 import type {
   ActualController,
+  CreatureId,
   EnvironId,
   LoyaltyLevel,
   MissionCode,
@@ -36,6 +39,7 @@ import {
   evasionBaseColumn,
   fractionToPercentage,
   isLoyaltyLocked,
+  lookupBreakOffThresholdsBrowser,
   lookupDetectionOutcome,
   lookupOperativeCrt,
   lookupSearchTable,
@@ -43,10 +47,9 @@ import {
   MILITARY_COLUMN_LABELS,
   MILITARY_CRT,
   militaryOddsBaseColumn,
-  OPC_BREAK_ACTIVE,
-  OPC_BREAK_INACTIVE,
   OPC_COLUMN_LABELS,
   operativeDiffBaseColumn,
+  scaleResidentCombat,
   oppositeRole,
   makeFraction,
 } from "./tables.js";
@@ -148,25 +151,6 @@ function findOperative(view: ObservedState, opId: OperativeId): ObservedOperativ
     }
   }
   return undefined;
-}
-
-function getBaseStat(charDef: CharacterDef, stat: StatKey): number {
-  switch (stat) {
-    case "combat":
-      return charDef.combat;
-    case "endurance":
-      return charDef.endurance;
-    case "intelligence":
-      return charDef.intelligence;
-    case "leadership":
-      return charDef.leadership;
-    case "diplomacy":
-      return charDef.diplomacy;
-    case "navigation":
-      return charDef.navigation;
-    default:
-      return 0;
-  }
 }
 
 function maxSubsetSumAtMost(weights: readonly number[], ceiling: number): number {
@@ -524,7 +508,7 @@ export function createRulesQuerySet(
       }
 
       const hidingValue = maxInt + envDef.size - hidingOps.length + hidingBonus;
-      const lookup = lookupSearchTable(searchValue, hidingValue);
+      const lookup = lookupSearchTable(searchValue, hidingValue, catalog.ruleset.tableOverrides);
       const previewVal: SearchOddsPreview = {
         breakdown: {
           title: `${params.searchType === "military" ? "Military" : "Operative"} Search`,
@@ -551,7 +535,7 @@ export function createRulesQuerySet(
           if (entry.role !== searchingRole) continue;
           maxSearchVal += entry.kind === "revealed_unit" ? entry.environCombat : entry.count * 3;
         }
-        const upperLookup = lookupSearchTable(maxSearchVal, hidingValue);
+        const upperLookup = lookupSearchTable(maxSearchVal, hidingValue, catalog.ruleset.tableOverrides);
         return {
           kind: "bounded",
           lower: previewVal,
@@ -812,7 +796,7 @@ export function createRulesQuerySet(
           const c = findChar(catalog, op.id);
           return c !== undefined && c.leadership >= 1;
         });
-        attackerCombat = lookupSquadProfile(milStr, hasLeader).combat;
+        attackerCombat = lookupSquadProfile(milStr, hasLeader, catalog.ruleset.tableOverrides).combat;
       } else if (params.attackerIds !== undefined) {
         if (params.attackerIds.length === 0) {
           return { kind: "unknown", reason: "incomplete_draft" };
@@ -860,7 +844,7 @@ export function createRulesQuerySet(
       let captureFaces = 0;
 
       for (let d = 1; d <= 6; d += 1) {
-        const c = lookupOperativeCrt(finalCol, d);
+        const c = lookupOperativeCrt(finalCol, d, catalog.ruleset.tableOverrides);
         const aw = applyShieldAndMode(c.leftWounds, 0, params.mode).finalWounds;
         const dw = applyShieldAndMode(c.rightWounds, shieldReduction, params.mode).finalWounds;
         if (aw < attMin) attMin = aw;
@@ -897,16 +881,285 @@ export function createRulesQuerySet(
       };
     },
 
-    // 7. previewBreakOff
-    previewBreakOff(view, _catalog, params): Preview<BreakOffPreview> {
+    // 7. previewBreakOff (R-P2-10: compute real column from combat inputs/active prompt or return unknown)
+    previewBreakOff(view, catalog, params): Preview<BreakOffPreview> {
       const loc = findEnviron(view, params.environId);
       if (loc === undefined) {
         return { kind: "unknown", reason: "not_applicable" };
       }
-      const col = 4; // neutral 0 differential baseline when no explicit combat posture is supplied
-      const activeThreshold = params.attempt === "all" ? (OPC_BREAK_ACTIVE[col] ?? 3) : null;
-      const inactiveThreshold =
-        params.attempt === "none" ? null : (OPC_BREAK_INACTIVE[col] ?? 4);
+
+      let finalCol: number | null = null;
+      if (typeof params.column === "number" && Number.isFinite(params.column)) {
+        finalCol = clampOpcColumn(params.column);
+      } else {
+        const activeCombatPrompt = (view.visiblePrompts ?? []).find(
+          (p) =>
+            (p.kind === "opcombat.posture" || p.kind === "opcombat.engage") &&
+            p.context["environId"] === params.environId,
+        );
+        const promptCtx = activeCombatPrompt?.context;
+        const hasExplicitInputs =
+          params.activeDefenderIds !== undefined ||
+          params.attackerIds !== undefined ||
+          params.source !== undefined;
+        if (!hasExplicitInputs && promptCtx === undefined) {
+          return { kind: "unknown", reason: "incomplete_draft" };
+        }
+
+        const defenderIds: readonly OperativeId[] =
+          params.activeDefenderIds ??
+          (Array.isArray(promptCtx?.["defenderIds"])
+            ? (promptCtx["defenderIds"] as readonly OperativeId[])
+            : []);
+        if (defenderIds.length === 0) {
+          return { kind: "unknown", reason: "incomplete_draft" };
+        }
+
+        const mode =
+          params.mode ??
+          (promptCtx?.["mode"] === "firefight" || promptCtx?.["mode"] === "hand_to_hand"
+            ? promptCtx["mode"]
+            : "hand_to_hand");
+        const objective =
+          params.objective ??
+          (promptCtx?.["objective"] === "capture" || promptCtx?.["objective"] === "kill"
+            ? promptCtx["objective"]
+            : "kill");
+        const source =
+          params.source ??
+          (typeof promptCtx?.["source"] === "string"
+            ? (promptCtx["source"] as
+                | "operatives"
+                | "squad"
+                | "creature"
+                | "hostile_residents"
+                | "security_drones")
+            : params.attackerIds !== undefined
+              ? "operatives"
+              : undefined);
+        if (source === undefined) {
+          return { kind: "unknown", reason: "incomplete_draft" };
+        }
+
+        let attackStat: "combat" | "intelligence" = "combat";
+        let surpriseShift = 0;
+        let attackerCombat: number | null = null;
+        let fixedCol: number | undefined;
+        let resolvedCreature = undefined;
+
+        if (source === "creature" || source === "security_drones") {
+          const envDef = findEnvironDef(catalog, params.environId);
+          const resolvedCreatureId =
+            params.creatureId ??
+            (typeof promptCtx?.["creatureId"] === "string"
+              ? (promptCtx["creatureId"] as CreatureId)
+              : envDef?.creatureId !== null && envDef?.creatureId !== undefined
+                ? envDef.creatureId
+                : undefined);
+          resolvedCreature =
+            resolvedCreatureId !== undefined
+              ? catalog.creatures.find((cr) => cr.id === resolvedCreatureId)
+              : undefined;
+          if (resolvedCreature === undefined) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          attackStat = resolvedCreature.attackStat;
+        }
+
+        let negateCreatureSurprise = false;
+        let residentScale: Extract<Effect, { kind: "scale_stat" }> | undefined;
+        let defenderCombat = 0;
+        let defenderRole: Role = view.viewerRole;
+        for (const id of defenderIds) {
+          const op = loc.environ.operatives.find((o) => o.id === id);
+          const c = findChar(catalog, id);
+          if (op?.statModifiers === undefined || c === undefined) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          defenderRole = op.role;
+          if (!op.disabledThisPhase) {
+            defenderCombat += getEffectiveOperativeStat(
+              { wounds: op.wounds, activeModifiers: op.statModifiers }, c, attackStat,
+              { combatSide: "defender", combatMode: mode },
+            );
+          }
+        }
+        for (const itemId of new Set(params.declaredItemIds ?? [])) {
+          const def = findPossession(catalog, itemId);
+          if (def === undefined) continue;
+          for (const m of def.modes) {
+            if (m.trigger !== "on_character_combat" && m.trigger !== "passive") continue;
+            for (const eff of m.effects) {
+              if (
+                eff.kind === "modify_stat" &&
+                eff.stat === attackStat &&
+                (eff.combatSide === undefined || eff.combatSide === "any" || eff.combatSide === "defender") &&
+                (eff.combatModeFilter === undefined || eff.combatModeFilter === "any" || eff.combatModeFilter === mode)
+              ) {
+                // Match the live owner/source check without projecting arbitrary source IDs.
+                const owner = loc.environ.operatives.find((op) => op.ownedPossessionIds?.includes(itemId));
+                if (owner?.statModifiers === undefined) return { kind: "unknown", reason: "incomplete_draft" };
+                const active = owner.statModifiers.filter((mod) => mod.stat === eff.stat);
+                if (active.some((mod) => mod.ownedPossessionId === itemId)) continue;
+                if (active.some((mod) => mod.ownedPossessionId === undefined)) {
+                  return { kind: "unknown", reason: "incomplete_draft" };
+                }
+                defenderCombat += eff.delta;
+              } else if (eff.kind === "scale_stat" && eff.target === "hostile_residents_combat") {
+                residentScale = eff;
+              } else if (
+                eff.kind === "override_rule_flag" &&
+                eff.flag === "negate_creature_surprise"
+              ) {
+                negateCreatureSurprise = true;
+              }
+            }
+          }
+        }
+
+        const enemyRole = oppositeRole(defenderRole);
+
+        if (source === "squad") {
+          const hasConcealedEnemy = loc.environ.military.some(
+            (m) => m.kind === "concealed_stack" && m.role === enemyRole && m.count > 0,
+          );
+          if (hasConcealedEnemy) {
+            return { kind: "unknown", reason: "concealed_enemy_units" };
+          }
+          let milStr = 0;
+          for (const m of loc.environ.military) {
+            if (m.kind === "revealed_unit" && m.role === enemyRole) {
+              milStr += m.environCombat;
+            }
+          }
+          if (milStr <= 0) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          // Leadership changes squad endurance only. Break-off needs no private leader stats.
+          attackerCombat = lookupSquadProfile(milStr, false, catalog.ruleset.tableOverrides).combat;
+        } else if (source === "operatives") {
+          const attIds: readonly OperativeId[] =
+            params.attackerIds ??
+            (Array.isArray(promptCtx?.["attackerIds"])
+              ? (promptCtx["attackerIds"] as readonly OperativeId[])
+              : []);
+          if (attIds.length === 0) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          let sum = 0;
+          for (const id of attIds) {
+            const op = loc.environ.operatives.find((o) => o.id === id);
+            const c = findChar(catalog, id);
+            if (op?.statModifiers === undefined || c === undefined) {
+              return { kind: "unknown", reason: "incomplete_draft" };
+            }
+            if (!op.disabledThisPhase) {
+              sum += getEffectiveOperativeStat(
+                { wounds: op.wounds, activeModifiers: op.statModifiers }, c, "combat",
+                { combatSide: "attacker", combatMode: mode },
+              );
+            }
+          }
+          attackerCombat = sum;
+        } else if (source === "creature" || source === "security_drones") {
+          const creature = resolvedCreature!;
+          const promptCreatureId =
+            typeof promptCtx?.["creatureId"] === "string"
+              ? (promptCtx["creatureId"] as CreatureId)
+              : undefined;
+          const promptMatchesCreature =
+            promptCtx !== undefined && promptCreatureId === creature.id;
+          const round =
+            params.round ??
+            (promptMatchesCreature &&
+            typeof promptCtx["round"] === "number" &&
+            Number.isFinite(promptCtx["round"])
+              ? promptCtx["round"]
+              : undefined);
+          const creatureWounds =
+            params.creatureWounds ??
+            (promptMatchesCreature &&
+            typeof promptCtx["creatureWounds"] === "number" &&
+            Number.isFinite(promptCtx["creatureWounds"])
+              ? promptCtx["creatureWounds"]
+              : undefined);
+          const hasSurpriseShift =
+            creature.surpriseShift !== undefined && creature.surpriseShift !== 0;
+          if (
+            (creature.growth !== undefined || (hasSurpriseShift && !negateCreatureSurprise)) &&
+            round === undefined
+          ) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          if (creature.woundsReduceStrength === true && creatureWounds === undefined) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          if (round === 1 && hasSurpriseShift && !negateCreatureSurprise) {
+            surpriseShift = creature.surpriseShift!;
+          }
+          let effCombat = creature.combat;
+          if (
+            creature.growth !== undefined &&
+            round !== undefined &&
+            round >= creature.growth.fromRound
+          ) {
+            const steps =
+              Math.floor(
+                (round - creature.growth.fromRound) / Math.max(1, creature.growth.everyRounds),
+              ) + 1;
+            effCombat += steps * creature.growth.strength;
+          }
+          if (creature.woundsReduceStrength === true && creatureWounds !== undefined) {
+            const ignored = creature.woundsIgnoredForStrength ?? 0;
+            const effectiveWounds = Math.max(0, creatureWounds - ignored);
+            const delta = creature.strengthDeltaPerWound ?? -1;
+            effCombat = Math.max(0, effCombat + effectiveWounds * delta);
+          }
+          if (creature.strengthReducedByGroupStat !== undefined) {
+            let maxStat = 0;
+            for (const id of defenderIds) {
+              const op = loc.environ.operatives.find((o) => o.id === id);
+              const c = findChar(catalog, id);
+              if (op !== undefined && c !== undefined) {
+                const statKey = creature.strengthReducedByGroupStat;
+                if (op.statModifiers === undefined) return { kind: "unknown", reason: "incomplete_draft" };
+                const effVal = getEffectiveOperativeStat(
+                  { wounds: op.wounds, activeModifiers: op.statModifiers }, c, statKey,
+                );
+                if (effVal > maxStat) maxStat = effVal;
+              }
+            }
+            effCombat = Math.max(0, effCombat - maxStat);
+          }
+          attackerCombat = effCombat;
+          fixedCol = creature.fixedColumn;
+        } else if (source === "hostile_residents") {
+          const envDef = findEnvironDef(catalog, params.environId);
+          const spId = envDef?.speciesTags[0];
+          const species =
+            spId !== undefined ? catalog.speciesProfiles.find((s) => s.id === spId) : undefined;
+          if (species === undefined) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          attackerCombat = residentScale === undefined
+            ? species.combat
+            : scaleResidentCombat(
+                species.combat, residentScale.numerator, residentScale.denominator, residentScale.rounding,
+              );
+        }
+
+        if (attackerCombat === null) {
+          return { kind: "unknown", reason: "incomplete_draft" };
+        }
+        const diff = attackerCombat - defenderCombat;
+        const baseCol = fixedCol !== undefined ? clampOpcColumn(fixedCol) : operativeDiffBaseColumn(diff);
+        const shift = (objective === "capture" ? -2 : 0) + surpriseShift;
+        finalCol = clampOpcColumn(baseCol + shift);
+      }
+
+      const thresholds = lookupBreakOffThresholdsBrowser(finalCol, catalog.ruleset.tableOverrides);
+      const activeThreshold = params.attempt === "all" ? thresholds.active : null;
+      const inactiveThreshold = params.attempt === "none" ? null : thresholds.inactive;
       return {
         kind: "exact",
         value: {
@@ -1019,7 +1272,7 @@ export function createRulesQuerySet(
       };
     },
 
-    // 9. previewContinueMission (v5 §5.2 exact 4 conditional copy branches)
+    // 9. previewContinueMission (v5 §5.2 exact 4 conditional copy branches; U-P2-9)
     previewContinueMission(view, catalog, params): Preview<ContinueMissionPreview> {
       const loc = findEnviron(view, params.environId);
       const envDef = findEnvironDef(catalog, params.environId);
@@ -1031,9 +1284,35 @@ export function createRulesQuerySet(
         return { kind: "unknown", reason: "not_applicable" };
       }
 
+      const bankedShift = group.accumulatedLetters;
+      const loyaltyLocked = isLoyaltyLocked(loc.planet.controlState);
+      const isInsurgentUnlockerOnUnlockedPlanet =
+        group.role === "insurgent" &&
+        (group.missionCode === "D" || group.missionCode === "C") &&
+        !loyaltyLocked;
+
+      if (!isInsurgentUnlockerOnUnlockedPlanet) {
+        const missionDef = findMission(catalog, group.missionCode, group.role);
+        const missionName = missionDef?.name ?? group.missionCode;
+        const summaryNote =
+          loyaltyLocked && (group.missionCode === "D" || group.missionCode === "C")
+            ? `Planet loyalty is locked; banking resolves ${missionName} (${group.missionCode}) at ${bankedShift} letter(s).`
+            : `Banking now resolves ${missionName} (${group.missionCode}) at ${bankedShift} letter(s); continuing risks more draws for a higher tier.`;
+        return {
+          kind: "exact",
+          value: {
+            missionCode: group.missionCode,
+            stepsToUnrest: 0,
+            bankedShift,
+            otherUnlockersRemaining: false,
+            drawsRemainingForRebellion: 0,
+            summaryNote,
+          },
+        };
+      }
+
       const loyalty = loc.planet.loyalty ?? 0;
       const stepsToUnrest = Math.max(0, loyalty - -2);
-      const bankedShift = group.accumulatedLetters;
       const otherUnlockersRemaining = loc.environ.missionGroups.some(
         (g) =>
           g.id !== group.id &&
@@ -1044,7 +1323,30 @@ export function createRulesQuerySet(
       const hasStartRebellion = loc.environ.missionGroups.some(
         (g) => g.role === "insurgent" && !g.aborted && g.missionCode === "R",
       );
-      const drawsRemainingForRebellion = hasStartRebellion ? Math.max(0, envDef.size - 1) : 0;
+
+      let drawsRemainingForRebellion = 0;
+      if (hasStartRebellion) {
+        // Only the C2 cursor survives reshuffles. A banking prompt belongs to one group.
+        const prompts = view.visiblePrompts ?? [];
+        const cursor = prompts.find((p) =>
+          p.kind === "missions.bankOrContinue" && p.role === group.role &&
+          p.context["environId"] === params.environId && p.context["groupId"] === group.id,
+        ) ?? prompts.find((p) =>
+          p.kind === "missions.drawOrStop" && p.role === group.role &&
+          p.context["environId"] === params.environId &&
+          (p.context["groupId"] === undefined || p.context["groupId"] === group.id),
+        );
+        const count = cursor?.context["drawCount"];
+        const limit = cursor?.context["drawLimit"];
+        if (
+          typeof count !== "number" || !Number.isSafeInteger(count) ||
+          typeof limit !== "number" || !Number.isSafeInteger(limit) ||
+          limit < 1 || count < (cursor?.kind === "missions.bankOrContinue" ? 1 : 0) || count > limit
+        ) {
+          return { kind: "unknown", reason: "incomplete_draft" };
+        }
+        drawsRemainingForRebellion = limit - count;
+      }
 
       const remainingAfterBank = Math.max(0, stepsToUnrest - bankedShift);
       let summaryNote: string;
@@ -1454,13 +1756,14 @@ export function createRulesQuerySet(
       };
     },
 
-    // 18. explainVictory
+    // 18. explainVictory (R-P2-9: read eliminatedOperativeCountsByRole with lane==="eliminated" fallback)
     explainVictory(view, catalog): Preview<VictoryExplanation> {
       const sched = catalog.victorySchedule;
       let insurgentVp = 0;
       const planets = view.planets ?? [];
       let insControlled = 0;
       let hegControlled = 0;
+      const elimCounts = view.eliminatedOperativeCountsByRole;
 
       for (const p of planets) {
         if (p.controlState === "insurgent_controlled") {
@@ -1482,7 +1785,7 @@ export function createRulesQuerySet(
                 o.role === "hegemony"
                   ? sched.capturedEnemyOperative
                   : sched.capturedFriendlyOperative;
-            } else if (o.lane === "eliminated") {
+            } else if (elimCounts === undefined && o.lane === "eliminated") {
               insurgentVp +=
                 o.role === "hegemony"
                   ? sched.killedEnemyOperative
@@ -1490,6 +1793,11 @@ export function createRulesQuerySet(
             }
           }
         }
+      }
+
+      if (elimCounts !== undefined) {
+        insurgentVp += (elimCounts.hegemony ?? 0) * sched.killedEnemyOperative;
+        insurgentVp += (elimCounts.insurgent ?? 0) * sched.killedFriendlyOperative;
       }
 
       if (view.turnContext?.intelObjective.insurgent) {
