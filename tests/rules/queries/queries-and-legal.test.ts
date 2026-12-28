@@ -275,7 +275,13 @@ test("All 18 RulesQuerySet methods return structured previews, exact popular_sur
   assert.equal(ms.value.bonusDraws, 3);
 
   // 9. previewContinueMission (exact fields & unlock copy)
-  const cont = queries.previewContinueMission(view, catalog, { environId: "env_01", groupId: "grp_d" });
+  const cont = queries.previewContinueMission({
+    ...view,
+    visiblePrompts: [{
+      promptId: "draw", kind: "missions.drawOrStop", role: "insurgent",
+      context: { environId: "env_01", drawCount: 1, drawLimit: 3 },
+    }],
+  }, catalog, { environId: "env_01", groupId: "grp_d" });
   assert.equal(cont.kind, "exact");
   assert.equal(cont.value.stepsToUnrest, 1);
   assert.equal(cont.value.bankedShift, 1);

@@ -1324,31 +1324,29 @@ export function createRulesQuerySet(
         (g) => g.role === "insurgent" && !g.aborted && g.missionCode === "R",
       );
 
-      // U-P2-9: Compute real remaining C2 draws (from prompt drawCount/drawLimit or deckSummary, never hardcoded size - 1)
-      let remainingC2Draws: number;
-      const drawPrompt = (view.visiblePrompts ?? []).find(
-        (p) => p.kind === "missions.drawOrStop" && p.context["environId"] === params.environId,
-      );
-      if (
-        drawPrompt !== undefined &&
-        typeof drawPrompt.context["drawCount"] === "number" &&
-        typeof drawPrompt.context["drawLimit"] === "number"
-      ) {
-        remainingC2Draws = Math.max(
-          0,
-          drawPrompt.context["drawLimit"] - drawPrompt.context["drawCount"],
+      let drawsRemainingForRebellion = 0;
+      if (hasStartRebellion) {
+        // Only the C2 cursor survives reshuffles. A banking prompt belongs to one group.
+        const prompts = view.visiblePrompts ?? [];
+        const cursor = prompts.find((p) =>
+          p.kind === "missions.bankOrContinue" && p.role === group.role &&
+          p.context["environId"] === params.environId && p.context["groupId"] === group.id,
+        ) ?? prompts.find((p) =>
+          p.kind === "missions.drawOrStop" && p.role === group.role &&
+          p.context["environId"] === params.environId &&
+          (p.context["groupId"] === undefined || p.context["groupId"] === group.id),
         );
-      } else if (view.deckSummary !== undefined) {
-        const drawnSoFar = Math.max(
-          1,
-          view.deckSummary.discardPileCount + view.deckSummary.resolvingCount,
-        );
-        remainingC2Draws = Math.max(0, envDef.size - drawnSoFar);
-      } else {
-        remainingC2Draws = Math.max(0, envDef.size - Math.max(1, group.accumulatedLetters));
+        const count = cursor?.context["drawCount"];
+        const limit = cursor?.context["drawLimit"];
+        if (
+          typeof count !== "number" || !Number.isSafeInteger(count) ||
+          typeof limit !== "number" || !Number.isSafeInteger(limit) ||
+          limit < 1 || count < (cursor?.kind === "missions.bankOrContinue" ? 1 : 0) || count > limit
+        ) {
+          return { kind: "unknown", reason: "incomplete_draft" };
+        }
+        drawsRemainingForRebellion = limit - count;
       }
-
-      const drawsRemainingForRebellion = hasStartRebellion ? remainingC2Draws : 0;
 
       const remainingAfterBank = Math.max(0, stepsToUnrest - bankedShift);
       let summaryNote: string;

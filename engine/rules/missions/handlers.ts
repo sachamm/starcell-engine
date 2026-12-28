@@ -1964,12 +1964,18 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
   }
 
   if (input.kind === "enter") {
+    // The enclosing C2 frame has already counted this card, even after a reshuffle.
+    const parent = state.frameStack?.findLast((f) => f.kind === "mission_environ");
+    const cursor = parent?.environId === group.environId && parent.phasingRole === group.role
+      ? { drawCount: parent.drawCount, drawLimit: parent.drawLimit }
+      : {};
     const promptAlloc = allocateId(state, "prompt", "prm_bank_or_continue");
     const prompt: DecisionPrompt = {
       promptId: promptAlloc.id,
       role: group.role,
       kind: "missions.bankOrContinue",
       context: {
+        ...cursor,
         frameId: frame.frameId,
         environId: group.environId,
         groupId: group.id,

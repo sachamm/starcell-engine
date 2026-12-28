@@ -13,6 +13,7 @@ import type {
 import { LocalGameHost } from "../../engine/core/host.js";
 import { collectConcealedEnemyUnitIds, projectStateForSide } from "../../engine/core/projection/index.js";
 import { projectPrompts } from "../../engine/core/projection/prompts.js";
+import { runScheduler } from "../../engine/core/scheduler/runner.js";
 import type { GameState } from "../../engine/core/state.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { compileRuleset, RulesCompilationError } from "../../engine/rules/compile.js";
@@ -1377,13 +1378,29 @@ test("R-P2-9, R-P2-10 & U-P2-9: explainVictory reads eliminatedOperativeCountsBy
       },
     ],
   };
-  // env_01 has size 3 in synthetic catalog; discardPile(2) + resolving(1) = 3 cards drawn -> 0 draws left!
-  const contD = queries.previewContinueMission(viewCont, catalog, { environId: "env_01", groupId: "grp_d" });
-  assert.equal(contD.kind, "exact");
-  if (contD.kind === "exact") {
-    assert.equal(contD.value.drawsRemainingForRebellion, 0);
-    assert.ok(contD.value.summaryNote.includes("no draws left"));
+  const params = { environId: "env_01", groupId: "grp_d" };
+  const bank = {
+    kind: "missions.bankOrContinue" as const, role: "insurgent" as const, promptId: "bank",
+    context: { ...params, drawCount: 2, drawLimit: 3 },
+  };
+  for (const context of [
+    params, { ...params, drawCount: 1 }, { ...bank.context, groupId: "grp_s" },
+    { ...bank.context, environId: "env_02" }, { ...bank.context, drawCount: 4 },
+    { ...bank.context, drawCount: 1.5 }, { ...bank.context, drawLimit: NaN },
+  ]) {
+    const legacy = { ...viewCont, visiblePrompts: [{ ...bank, context }] };
+    assert.equal(queries.previewContinueMission(legacy, catalog, params).kind, "unknown");
   }
+  assert.equal(queries.previewContinueMission({ ...viewCont, visiblePrompts: [] }, catalog, params).kind, "unknown");
+  const contD = queries.previewContinueMission({
+    ...viewCont,
+    visiblePrompts: [
+      { ...bank, kind: "missions.drawOrStop", context: { ...params, drawCount: 0, drawLimit: 3 } },
+      bank,
+    ],
+  }, catalog, params);
+  assert.equal(contD.kind, "exact");
+  assert.equal(contD.value.drawsRemainingForRebellion, 1);
   // Sabotage S and Hegemony D must NOT show Start Rebellion unlock copy!
   const contS = queries.previewContinueMission(viewCont, catalog, { environId: "env_01", groupId: "grp_s" });
   const contHegD = queries.previewContinueMission(viewCont, catalog, { environId: "env_01", groupId: "grp_heg_d" });
@@ -4644,5 +4661,79 @@ test("missions.assign options and intents match live stat prerequisites with bon
         assert.equal(valid, live && (missionCode !== "I" || memberIds[0] === id), label);
       }
     }
+  }
+});
+
+test("Banking uses the C2 cursor through a two-card reshuffle in a size-four Environ", () => {
+  const sandbox = loadSandbox();
+  const campaign: CampaignPack = {
+    ...sandbox,
+    // Keep the same group eligible for a banking decision on all four draws.
+    missions: sandbox.missions.map((m) => m.code === "D" ? { ...m, maxLetters: 5 } : m),
+    events: sandbox.events.slice(0, 2).map((card) => ({
+      ...card, urban: {
+        letters: ["D"], event: { ...card.urban.event, availableTiers: [], effects: [] },
+      },
+    })),
+  };
+  const kernel = createStarSystemKernel(campaign);
+  const snap = createStarSystemSession(campaign, "scn_flashpoint", "bank-cursor").host.getStateSnapshot();
+  const board = snap.board!;
+  const environId = "env_01";
+  const planet = board.planets["planet_01"]!;
+  const group = (id: string, missionCode: "D" | "R", member: string) => ({
+    id, missionCode, environId, role: "insurgent" as const, memberIds: [member], isCamp: false,
+    targetOperativeId: null, declaredPossessionIds: [], accumulatedLetters: 0,
+    banked: false, aborted: false, searchedThisPhase: false, completed: false,
+  });
+  let state: GameState = {
+    ...snap, activeTurnRole: "insurgent", phase: "mission", activeDecisionWindow: null, pendingDecisions: [],
+    actionDeck: { drawPile: campaign.events.map((c) => c.id), discardPile: [], resolving: [], reservedBonusBatches: {} },
+    board: {
+      ...board,
+      planets: { ...board.planets, planet_01: { ...planet, loyalty: -1, controlState: "hegemony_controlled" } },
+      operatives: {
+        ...board.operatives,
+        op_ins_01: { ...board.operatives["op_ins_01"]!, environId, lane: "mission_stack" },
+        op_ins_02: { ...board.operatives["op_ins_02"]!, environId, lane: "mission_stack" },
+      },
+      missionGroups: { d: group("d", "D", "op_ins_01"), r: group("r", "R", "op_ins_02") },
+    },
+    frameStack: [{
+      kind: "mission_environ", frameId: "private_cursor", phasingRole: "insurgent", environId,
+      remainingGroupIds: ["d", "r"], drawCount: 0, drawLimit: 4, stopReason: null,
+      bonusEligible: true, seenEventIds: [], resolvedConflictGroups: [],
+    }],
+  };
+  const queries = createRulesQuerySet();
+  for (let count = 1; count <= 4; count++) {
+    const bank = runScheduler(state, kernel, {
+      kind: "action", role: "insurgent", action: { kind: "missions.drawOrStop", payload: { decision: "draw" } },
+    });
+    assert.ok(bank.ok);
+    const host = new LocalGameHost(bank.state, { kernel });
+    const view = host.getObservedState("insurgent");
+    const prompt = view.visiblePrompts![0]!;
+    assert.equal(prompt.kind, "missions.bankOrContinue");
+    assert.equal(prompt.context["drawCount"], count);
+    assert.equal(prompt.context["drawLimit"], 4);
+    assert.equal(prompt.context["frameId"], undefined);
+    assert.equal(prompt.context["cardId"], undefined);
+    assert.equal(projectPrompts(bank.state, "hegemony").visiblePrompts.length, 0);
+    const preview = queries.previewContinueMission(view, host.getRoleView("insurgent").catalog, { environId, groupId: "d" });
+    assert.equal(preview.kind, "exact");
+    assert.equal(preview.value.drawsRemainingForRebellion, 4 - count);
+    assert.equal(preview.value.summaryNote.includes("unlock Start Rebellion"), count < 4);
+    if (count === 4) {
+      assert.equal(view.deckSummary!.discardPileCount + view.deckSummary!.resolvingCount, 2);
+      assert.match(preview.value.summaryNote, /no draws left/);
+      break;
+    }
+    const next = runScheduler(bank.state, kernel, {
+      kind: "action", role: "insurgent", action: { kind: "missions.bankOrContinue", payload: { decision: "continue" } },
+    });
+    assert.ok(next.ok);
+    assert.equal(projectPrompts(next.state, "insurgent").visiblePrompts[0]?.kind, "missions.drawOrStop");
+    state = next.state;
   }
 });
