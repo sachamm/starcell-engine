@@ -8,6 +8,8 @@
 
 import type { Condition, MissionDef } from "../../core/campaign.js";
 import type { ObservedPlanetV2, ObservedEnvironV2 } from "../../core/observation.js";
+import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
+import type { LoyaltyLevel, PlanetControlState } from "../../core/ids.js";
 import { getBaseStat } from "../effects/helpers.js";
 import { CAMP_ALLOWED_MISSIONS } from "../missions/camp-sweep.js";
 import type { ActionPayload, GameAction } from "../../core/actions.js";
@@ -27,7 +29,7 @@ import type {
 // Unknown facts (e.g. private reserve contents) stay unknown under negation.
 function mayMeetMissionPrerequisites(
   rules: PublicRules, planet: ObservedPlanetV2, env: ObservedEnvironV2,
-  mission: MissionDef, members: readonly string[],
+  mission: MissionDef, members: readonly string[], proposed?: readonly string[],
 ): boolean {
   const role = mission.role;
   const enemy = role === "insurgent" ? "hegemony" : "insurgent";
@@ -62,9 +64,16 @@ function mayMeetMissionPrerequisites(
       case "planet_controlled_by": return planet.actualController ===
         (c.controller === "actor" ? role : c.controller === "opponent" ? enemy :
           c.controller === "none" ? "neither" : c.controller);
-      case "co_assigned_mission_can_reach_loyalty":
-        return env.missionGroups.some(g => g.role === role && !g.aborted && c.codes.includes(g.missionCode))
-          ? undefined : false;
+      case "co_assigned_mission_can_reach_loyalty": {
+        if (!proposed || planet.loyalty === null) return undefined;
+        if (isLoyaltyLocked(planet.controlState as PlanetControlState)) return false;
+        const codes = [...env.missionGroups.filter(g => g.role === role && !g.aborted).map(g => g.missionCode), ...proposed];
+        const maxShift = c.codes.filter(code => codes.includes(code)).reduce((sum, code) =>
+          sum + (rules.catalog.missions.find(m => m.role === role && m.code === code)?.maxLetters ?? 2), 0);
+        if (!maxShift) return false;
+        const level = shiftLoyaltyValue(planet.loyalty as LoyaltyLevel, maxShift, "toward_actor", role);
+        return role === "insurgent" ? level <= c.level : level >= c.level;
+      }
       case "co_located_with": return env.operatives.some(o => o.id === c.operativeId &&
         (o.lane === "military_stack" || o.lane === "mission_stack"));
       case "planet_loyalty_in": return planet.loyalty === null ? undefined : c.levels.some(l => l === planet.loyalty);
@@ -160,10 +169,17 @@ interface MissionAssignment {
 
 // Count continuations by mission code and occupied members. Each camp gets one
 // slot too. Bounded enumeration never constructs all partitions of a stack.
-function missionAssignmentSpace(groups: MissionAssignment[][]): LegalActionSpace {
+function missionAssignmentSpace(groups: MissionAssignment[][],
+  dependencies: Map<MissionAssignment, (prior: readonly string[]) => boolean>): LegalActionSpace {
   const choices = groups.map(group => {
     const members = [...new Set(group.flatMap(a => a.memberIds))];
-    const codes = [...new Set(group.map(a => a.missionCode))];
+    const dependent = new Set(group.filter(a => dependencies.has(a)).map(a => a.missionCode));
+    const codes = [...new Set(group.map(a => a.missionCode))].sort((a, b) =>
+      Number(dependent.has(a)) - Number(dependent.has(b)));
+    const codeBits = codes.map((_, i) => dependent.size ? 2n << BigInt(members.length + i) : 0n);
+    function eligible(a: MissionAssignment, used: bigint) {
+      return dependencies.get(a)?.(codes.filter((_, i) => !!(used & codeBits[i]!))) ?? true;
+    }
     const byCode = codes.map(code => group.filter(a => a.missionCode === code).map(a => ({
       assignment: a,
       mask: a.memberIds.reduce((mask, id) => mask | (2n << BigInt(members.indexOf(id))), a.isCamp ? 1n : 0n),
@@ -174,8 +190,8 @@ function missionAssignmentSpace(groups: MissionAssignment[][]): LegalActionSpace
       const cached = memo[i]!.get(used);
       if (cached !== undefined) return cached;
       let total = countFrom(i + 1, used); // Skip this code.
-      for (const { mask } of byCode[i]!) {
-        if (!(used & mask)) total += countFrom(i + 1, used | mask);
+      for (const { mask, assignment } of byCode[i]!) {
+        if (!(used & mask) && eligible(assignment, used)) total += countFrom(i + 1, used | mask | codeBits[i]!);
       }
       memo[i]!.set(used, total);
       return total;
@@ -185,11 +201,11 @@ function missionAssignmentSpace(groups: MissionAssignment[][]): LegalActionSpace
       let used = 0n;
       for (let i = 0; i < codes.length; i++) {
         for (const { assignment, mask } of byCode[i]!) {
-          if (used & mask) continue;
-          const size = countFrom(i + 1, used | mask);
+          if ((used & mask) || !eligible(assignment, used)) continue;
+          const size = countFrom(i + 1, used | mask | codeBits[i]!);
           if (index < size) {
             plan.push(assignment);
-            used |= mask;
+            used |= mask | codeBits[i]!;
             break;
           }
           index -= size;
@@ -232,6 +248,7 @@ function missionAssignmentSpace(groups: MissionAssignment[][]): LegalActionSpace
           const match = group.find(a => canonicalStringify(a) === key);
           if (!match || codes.has(match.missionCode) || (camp && match.isCamp) ||
               match.memberIds.some(id => used.has(id))) return false;
+          if (dependencies.get(match)?.([...codes]) === false) return false;
           codes.add(match.missionCode);
           for (const id of match.memberIds) used.add(id);
           if (match.isCamp) camp = true;
@@ -968,6 +985,21 @@ export function buildLegalActionSpace(
           actions.push({ type: "opcombat.posture", data: { breakOff: "inactive_only" } });
           actions.push({ type: "opcombat.posture", data: { breakOff: "all" } });
         }
+        const defenders = ctx["defenderIds"];
+        if (Array.isArray(defenders)) {
+          const eligible = allEnvirons.flatMap(e => e.operatives.filter(op =>
+            op.role === role && !op.disabledThisPhase && defenders.includes(op.id)).map(op => op.id));
+          const defaults = [...actions];
+          const visit = (start: number, selected: string[]) => {
+            for (let i = start; i < eligible.length; i++) {
+              const activeDefenderIds = [...selected, eligible[i]!];
+              if (activeDefenderIds.length === eligible.length) continue;
+              for (const option of defaults) actions.push({ ...option, data: { ...option.data, activeDefenderIds } });
+              visit(i + 1, activeDefenderIds);
+            }
+          };
+          visit(0, []);
+        }
         return createLegalActionSpace(actions);
       }
 
@@ -1059,6 +1091,10 @@ export function buildLegalActionSpace(
 
       case "missions.assign": {
         const groups: MissionAssignment[][] = [];
+        const dependencies = new Map<MissionAssignment, (prior: readonly string[]) => boolean>();
+        const dependsOnPlan = (c: Condition): boolean => c.kind === "co_assigned_mission_can_reach_loyalty" ||
+          (c.kind === "not" && dependsOnPlan(c.condition)) ||
+          ((c.kind === "all_of" || c.kind === "any_of") && c.conditions.some(dependsOnPlan));
         const camps = ctx["usableCampEnvironIds"];
         const missions = rules.catalog.missions.filter(m =>
           m.role === role && m.availableTiers.includes(rules.ruleset.tier));
@@ -1087,6 +1123,10 @@ export function buildLegalActionSpace(
                     ...(isCamp && { isCamp }),
                     ...(target && { targetOperativeId: target.id }),
                   };
+                  if (mission.assignPrerequisites.some(dependsOnPlan)) {
+                    dependencies.set(assignment, prior =>
+                      mayMeetMissionPrerequisites(rules, planet, env, mission, memberIds, prior));
+                  }
                   options.push(assignment);
                 }
               }
@@ -1094,7 +1134,7 @@ export function buildLegalActionSpace(
             if (options.length) groups.push(options);
           }
         }
-        return missionAssignmentSpace(groups);
+        return missionAssignmentSpace(groups, dependencies);
       }
 
       case "missions.chooseEnviron": {
@@ -1251,6 +1291,9 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
+  if (obs.activeDecisionKind === "item.respond" && obs.itemResponseContext) {
+    return buildLegalActionSpace(obs, rules, { kind: "item.respond", context: obs.itemResponseContext });
+  }
   if (obs.activeDecisionKind === "reaction.move" && obs.reactionContext) {
     return buildLegalActionSpace(obs, rules, { kind: "reaction.move", context: obs.reactionContext });
   }

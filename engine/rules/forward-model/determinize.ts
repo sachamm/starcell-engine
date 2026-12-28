@@ -428,6 +428,28 @@ export function determinize(
     };
   }
 
+  // Infer a resolving card only from public tags. Never copy the host's deck order.
+  const item = obs.itemResponseContext;
+  let pendingMissionCard: string | undefined;
+  if (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"])) {
+    const env = environs[String(item["environId"])];
+    const tags = item["eventTags"];
+    const candidates = rules.catalog.actionCards?.filter(card => {
+      const event = card[env?.actionSection ?? "urban"].event;
+      return event.tags.length === tags.length && event.tags.every(tag => tags.includes(tag));
+    }) ?? [];
+    if (candidates.length) {
+      pendingMissionCard = candidates[candidates.length === 1 ? 0 : rng.nextInt(candidates.length)]!.id;
+      if (deck && deck.resolvingCount && !deck.outsideDrawPile.includes(pendingMissionCard)) {
+        const drawPile = [...deck.drawPile];
+        const outsideDrawPile = [...deck.outsideDrawPile];
+        const index = drawPile.indexOf(pendingMissionCard);
+        if (index >= 0) drawPile[index] = outsideDrawPile[0]!;
+        outsideDrawPile[0] = pendingMissionCard;
+        deck = { ...deck, drawPile, outsideDrawPile };
+      }
+    }
+  }
   const resolvedTurnSlot: 1 | 2 | 3 | 4 =
     obs.turnSlot ?? (obs.activeTurnRole === "insurgent" ? 1 : 2);
   const resolvedPlayerTurnOrdinal =
@@ -469,6 +491,8 @@ export function determinize(
         }
       : {}),
     ...(obs.movedOperativeIds !== undefined ? { movedOperativeIds: [...obs.movedOperativeIds] } : {}),
+    ...(pendingMissionCard && { pendingMissionCard }),
+    ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
     ...(obs.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(obs.operativeCombatContext) } : {}),
     ...(obs.missionDraw !== undefined ? { missionDraw: obs.missionDraw && { ...obs.missionDraw } } : {}),
@@ -491,6 +515,7 @@ export function determinize(
     ...(rules.catalog.actionCards && { cardEvents: rules.catalog.actionCards }),
     encounterSystems: rules.catalog.systems,
     ...(rules.catalog.sentryFallbacks && { sentryFallbacks: rules.catalog.sentryFallbacks }),
+    transports: rules.catalog.transports,
     possessions: rules.catalog.possessions,
     creatures: rules.catalog.creatures, speciesProfiles: rules.catalog.speciesProfiles,
     ...(Object.keys(operativeStatsById).length > 0 ? { operativeStatsById } : {}),
@@ -821,6 +846,10 @@ export function projectSimStateForSide(
     ...(state.movedOperativeIds !== undefined ? {
       movedOperativeIds: state.movedOperativeIds.filter(id =>
         planets.some(p => p.environs.some(e => e.operatives.some(op => op.role === viewerRole && op.id === id)))),
+    } : {}),
+    ...(state.itemResponseContext !== undefined ? {
+      itemResponseContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.itemResponseContext ? projectPromptContext(state.activeDecisionKind, state.itemResponseContext) : null,
     } : {}),
     ...(state.reactionContext !== undefined ? {
       reactionContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

@@ -168,6 +168,8 @@ export interface RulesState {
   readonly transportStatsById: Readonly<Record<string, { readonly maneuver: number; readonly ignorePilotNavCap: boolean }>>;
   readonly pilotNavigationById: Readonly<Record<string, number>>;
   readonly operativeIntelligenceById?: Readonly<Record<string, number>>;
+  readonly transports?: PublicCatalog["transports"];
+  readonly combatBoosts?: readonly { id: string; delta: number; turn: number; phase: string }[];
   readonly possessions?: PublicCatalog["possessions"];
   readonly creatures?: PublicCatalog["creatures"];
   readonly speciesProfiles?: PublicCatalog["speciesProfiles"];
@@ -220,6 +222,7 @@ export interface RulesState {
   readonly waitingOn: readonly { readonly role: Role; readonly waiting: true }[];
   readonly hasActiveDecision: boolean;
   /** Role that owns `activeDecisionKind`/`activeDecisionOrdinal` (never projected to opponent). */
+  readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly orderedCombatEnvironId?: string | null;

@@ -101,6 +101,8 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "round",
   ]),
   "item.respond": new Set([
+    "attackerRole", "round", "source", "mode", "objective", "defenderIds", "completingLetter",
+    "creatureId", "speciesId", "creatureWounds", "combatCaptiveIds",
     "environId",
     "planetId",
     "trigger",
@@ -210,6 +212,7 @@ const NUMBER_PROMPT_KEYS = new Set([
 ]);
 
 const BOOLEAN_PROMPT_KEYS = new Set([
+  "completingLetter",
   "fromSpace",
   "isRebellionCombat",
   "passAllowed",

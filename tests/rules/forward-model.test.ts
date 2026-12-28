@@ -2373,6 +2373,30 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(engaged.state.operativeCombatContext?.["objective"], "kill");
     assert.equal(projectSimStateForSide(engaged.state, "hegemony", rules).operativeCombatContext, null);
     const posture = buildLegalActionSpace(projectSimStateForSide(engaged.state, "insurgent", rules), rules);
+    assert.ok(posture.contains({ type: "opcombat.posture",
+      data: { activeDefenderIds: ["second"], breakOff: "none" } }));
+    const response = step<typeof engaged.state>({ ...engaged.state, activeDecisionKind: "item.respond",
+      itemResponseContext: { ...engaged.state.operativeCombatContext, round: 2, triggerKey: "combat:round_gt_1" } },
+    { type: "item.respond", data: { pass: true } }, EnumeratingChanceSource.withFixedChoices([]));
+    assert.equal(response.state.activeDecisionKind, "opcombat.posture");
+    assert.equal(response.state.operativeCombatContext?.["round"], 2);
+    assert.equal(response.state.phase, engaged.state.phase);
+    const selectedOnly = step(engaged.state, { type: "opcombat.posture",
+      data: { activeDefenderIds: ["second"], breakOff: "none" } }, EnumeratingChanceSource.withFixedChoices([5, 5]));
+    assert.notEqual(selectedOnly.state.activeDecisionKind, "opcombat.allocateWounds");
+    assert.equal(selectedOnly.state.environs[env.id]!.operatives.find(o => o.id === "op_inferior_def")?.wounds, 0);
+    const extra = { ...env.operatives[1]!, id: "inactive" };
+    const selection = step<typeof engaged.state>({ ...engaged.state,
+      environs: { ...engaged.state.environs, [env.id]: { ...env, operatives: [...stack.environs.env_1_a.operatives, extra] } },
+      operativeCombatContext: { ...engaged.state.operativeCombatContext, defenderIds: ["op_inferior_def", "second", "inactive"] },
+    }, { type: "opcombat.posture", data: { activeDefenderIds: ["op_inferior_def", "second"] } },
+    EnumeratingChanceSource.withFixedChoices([5, 5])).state;
+    assert.deepEqual(selection.operativeCombatContext?.["targetOperativeIds"], ["op_inferior_def", "second"]);
+    const allocated = step(selection, { type: "opcombat.allocateWounds", data: { allocations: {
+      op_inferior_def: 1, inactive: 1,
+    } } }, EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(allocated.environs[env.id]!.operatives.find(o => o.id === "inactive")?.wounds, 0);
+    assert.ok((allocated.operativeCombatContext?.["defenderIds"] as string[]).includes("inactive"));
     const rolled = step(engaged.state, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([5, 5]));
     assert.equal(rolled.state.activeDecisionKind, "opcombat.allocateWounds");
     // Resume a capture round, then eliminate its sole attacker in the next round.
@@ -3046,6 +3070,11 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     const bound = { ...sim, activeDecisionKind: "combat.declare" as const, activeDecisionOwnerRole: "hegemony" as const,
       hasActiveDecision: true };
+    const itemPass = step<typeof sim>({ ...sim, activeDecisionKind: "item.respond", hasActiveDecision: true,
+      itemResponseContext: { triggerKey: "military:leaders_named", environId: "env_1_a", attackerRole: "hegemony" },
+    }, { type: "item.respond", data: { pass: true } }, EnumeratingChanceSource.withFixedChoices([2]));
+    assert.equal(itemPass.state.phase, sim.phase);
+    assert.equal(itemPass.events.find(e => e.kind === "combat.resolved")?.data["attackerRole"], "hegemony");
     const liveAttack = step(bound, { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
       EnumeratingChanceSource.withFixedChoices([2]));
     assert.equal(liveAttack.events.find(e => e.kind === "combat.resolved")?.data["attackerRole"], "hegemony");
@@ -5723,6 +5752,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       ...jointView.planets[0]!.environs[0]!, operatives: jointView.planets[0]!.environs.flatMap(e =>
         e.operatives.map(op => ({ ...op, environId: "env0" }))),
     }] }] };
+    const rebellionRules = { ...jointRules, catalog: { ...jointRules.catalog,
+      missions: [catalog.missions.find(m => m.role === "insurgent" && m.code === "R")!, ...jointRules.catalog.missions],
+    } };
+    const rebellion = (loyalty: number) => buildLegalActionSpace({ ...together,
+      planets: together.planets.map(p => ({ ...p, loyalty, controlState: "hegemony_controlled" })),
+    }, rebellionRules, req);
+    const plan = jointRules.catalog.characters.map((c, i) => ({
+      missionCode: i ? "R" : "D", environId: "env0", memberIds: [c.id],
+    }));
+    const start = { type: "missions.assign", data: { assignments: plan } };
+    assert.ok(rebellion(0).contains(start));
+    assert.ok(rebellion(0).enumerate().some(a =>
+      (a.data!["assignments"] as { missionCode: string }[]).map(g => g.missionCode).join() === "D,R"));
+    assert.ok(!rebellion(0).contains({ type: start.type, data: { assignments: [plan[1]] } }));
+    assert.ok(!rebellion(1).contains(start));
+    assert.ok(rebellion(-2).contains({ type: start.type, data: { assignments: [plan[1]] } }));
     const splitSpace = buildLegalActionSpace(together, { ...jointRules, catalog: { ...jointRules.catalog,
       missions: [...jointRules.catalog.missions, { ...jointRules.catalog.missions[0]!, code: "C" }],
     } }, req);
@@ -5925,6 +5970,39 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     });
     const chance = EnumeratingChanceSource.withFixedChoices([]);
     const draw = { type: "missions.drawOrStop", data: { decision: "draw" } };
+    const counter = catalog.possessions.find(p => p.modes.some(m => m.id === "mode_protocol_abort"))!;
+    const itemRules = { ...rules, catalog: { ...rules.catalog, missions: catalog.missions,
+      actionCards: [card], possessions: [counter] } };
+    const prior = setup("D", 0);
+    const prompt: ObservedStateV2 = { ...projectSimStateForSide({ ...prior, environs: { ...prior.environs,
+      [env.id]: { ...prior.environs[env.id]!, operatives: prior.environs[env.id]!.operatives.map(op =>
+        ({ ...op, ownedPossessionIds: [counter.id], possessionCount: 1 })) },
+    } }, "insurgent", itemRules), activeDecisionKind: "item.respond", hasActiveDecision: true,
+      itemResponseContext: { trigger: "on_action_card_drawn", eventTags: ["abort_diplomacy"], environId: env.id },
+      missionDraw: { environId: env.id, drawCount: 1, drawLimit: 2 },
+      deckSummary: { drawPileCount: 0, discardPileCount: 0, resolvingCount: 1, reservedBonusCount: 0 } };
+    const responses = buildLegalActionSpace(prompt, itemRules).enumerate();
+    const suspended = determinize(prompt, itemRules, {}, deriveDecisionRng("item-event", 1, 1));
+    const blocked = step(suspended, responses.find(a => a.data?.["modeId"] === "mode_protocol_abort")!, chance);
+    assert.equal(blocked.state.phase, "mission");
+    assert.equal(blocked.state.planets[planet.id]!.loyalty, 0);
+    assert.equal(blocked.state.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 1);
+    assert.equal(blocked.state.deck?.resolvingCount, 0);
+    assert.equal(blocked.state.missionDraw?.drawCount, 1);
+    const stun = catalog.possessions.find(p => p.modes.some(m => m.id === "mode_disruptor_stun"))!;
+    const holder = suspended.environs[env.id]!.operatives[0]!;
+    const activated = step<typeof suspended>({ ...suspended, possessions: [stun], pendingMissionCard: null,
+      itemResponseContext: { environId: env.id, triggerKey: "combat:round_gt_1", round: 2 },
+      environs: { ...suspended.environs, [env.id]: { ...suspended.environs[env.id]!, operatives: [
+        { ...holder, ownedPossessionIds: [stun.id] }, { ...holder, id: "enemy", role: "hegemony", detected: true },
+      ] } } }, { type: "item.respond", data: { possessionId: stun.id, modeId: "mode_disruptor_stun" } },
+    EnumeratingChanceSource.withFixedChoices([5])).state;
+    assert.equal(activated.environs[env.id]!.operatives[1]!.disabledThisPhase, true);
+    assert.deepEqual(activated.environs[env.id]!.operatives[0]!.ownedPossessionIds, []);
+    assert.equal(activated.activeDecisionKind, "opcombat.posture");
+    const passed = step(suspended, responses.find(a => a.data?.["pass"])!, chance);
+    assert.equal(passed.state.planets[planet.id]!.loyalty, 1);
+    assert.ok(passed.events.some(e => e.kind === "mission.aborted"));
     const aborted = step(setup("D", 0), draw, chance);
     assert.equal(aborted.state.planets[planet.id]!.loyalty, 1);
     assert.ok(aborted.events.some(e => e.kind === "mission.aborted"));
@@ -5960,8 +6038,9 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const env = sim.environs["env_1_a"]!;
     const unit = { ...sim.units["u_insurgent_1"]!, role: "hegemony" as const };
     const resolve = (military: boolean) => step({ ...sim,
-      units: military ? { [unit.id]: unit } : {},
-      environs: { ...sim.environs, [env.id]: { ...env, unitIds: military ? [unit.id] : [],
+      planets: { ...sim.planets, [env.planetId]: { ...sim.planets[env.planetId]!, controlState: "hegemony_controlled" } },
+      units: military ? { [unit.id]: unit } : { [unit.id]: sim.units[unit.id]! },
+      environs: { ...sim.environs, [env.id]: { ...env, unitIds: [unit.id],
         missionGroups: [{ id: "sab", role: "insurgent", missionCode: "S", memberIds: [],
           isCamp: false, environId: env.id, accumulatedLetters: 1, aborted: false }] } },
       missionDraw: { environId: env.id, drawCount: 0, drawLimit: 2 },
@@ -5969,6 +6048,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     new RngChanceSource(deriveDecisionRng("sab", 2, 1))).state;
     assert.equal(resolve(false).planets[env.planetId]!.pdbStatus, "down");
     assert.equal(resolve(false).planets[env.planetId]!.pdbLevel, 0);
+    assert.equal(resolve(false).planets[env.planetId]!.actualController, "neither");
     const hit = resolve(true);
     assert.equal(hit.units[unit.id], undefined);
     assert.deepEqual(hit.environs[env.id]!.unitIds, []);

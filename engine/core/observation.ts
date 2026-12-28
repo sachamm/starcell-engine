@@ -153,6 +153,7 @@ export interface ObservedStateV2 {
   /** Viewer's own unit IDs that have already moved in the current movement segment. */
   readonly movedUnitIds?: readonly string[];
   readonly movedOperativeIds?: readonly string[];
+  readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number } | null;
@@ -399,6 +400,7 @@ export interface ToObservedStateV2Options {
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly movedUnitIds?: readonly string[];
   readonly movedOperativeIds?: readonly string[];
+  readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number } | null;
@@ -559,6 +561,7 @@ export function toObservedStateV2(
     ...(options.movedUnitIds !== undefined ? { movedUnitIds: [...options.movedUnitIds] } : {}),
     ...(options.movedOperativeIds !== undefined ? { movedOperativeIds: [...options.movedOperativeIds] } : {}),
     ...(options.missionDraw !== undefined ? { missionDraw: options.missionDraw && { ...options.missionDraw } } : {}),
+    ...(options.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(options.itemResponseContext) } : {}),
     ...(options.reactionContext !== undefined ? { reactionContext: deepCloneJson(options.reactionContext) } : {}),
     ...(options.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(options.operativeCombatContext) } : {}),
     ...(options.resolvedCombatEnvironIds !== undefined
@@ -673,6 +676,7 @@ function applyObservationPatch(
     ...(patch.movedUnitIds !== undefined ? { movedUnitIds: [...patch.movedUnitIds] } : {}),
     ...(patch.movedOperativeIds !== undefined ? { movedOperativeIds: [...patch.movedOperativeIds] } : {}),
     ...(patch.missionDraw !== undefined ? { missionDraw: patch.missionDraw && { ...patch.missionDraw } } : {}),
+    ...(patch.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(patch.itemResponseContext) } : {}),
     ...(patch.reactionContext !== undefined ? { reactionContext: deepCloneJson(patch.reactionContext) } : {}),
     ...(patch.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(patch.operativeCombatContext) } : {}),
     ...(patch.resolvedCombatEnvironIds !== undefined
@@ -838,6 +842,10 @@ export function createObservationDeltaEvent(
   }
   if (next.movedOperativeIds !== undefined && JSON.stringify(prev.movedOperativeIds) !== JSON.stringify(next.movedOperativeIds)) {
     patch["movedOperativeIds"] = [...next.movedOperativeIds];
+  }
+  if (next.itemResponseContext !== undefined &&
+      JSON.stringify(prev.itemResponseContext) !== JSON.stringify(next.itemResponseContext)) {
+    patch["itemResponseContext"] = deepCloneJson(next.itemResponseContext);
   }
   if (next.reactionContext !== undefined &&
       JSON.stringify(prev.reactionContext) !== JSON.stringify(next.reactionContext)) {

@@ -1902,7 +1902,19 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       .map(op => op.id);
     const mission = this.#state.frameStack?.find(frame =>
       frame.kind === "mission_environ" && frame.phasingRole === role);
+    const itemFrame = wireReq?.kind === "item.respond" ? this.#state.frameStack?.at(-1) : undefined;
     const baseV2 = toObservedStateV2(legacy, {
+      itemResponseContext: wireReq?.kind === "item.respond" ? {
+        ...wireReq.context,
+        ...(itemFrame?.kind === "military_combat" && { attackerRole: itemFrame.attackerRole }),
+        ...(itemFrame?.kind === "operative_combat" && {
+          round: itemFrame.round, mode: itemFrame.weaponMode, objective: itemFrame.objective,
+          source: itemFrame.source, defenderIds: itemFrame.defenderIds,
+          creatureId: itemFrame.modifiers["creatureId"] ?? null, speciesId: itemFrame.modifiers["speciesId"] ?? null,
+          creatureWounds: itemFrame.modifiers["creatureWounds"] ?? 0, combatCaptiveIds: itemFrame.combatCaptiveIds,
+        }),
+        ...(itemFrame?.kind === "mission_card" && { completingLetter: itemFrame.eventCursor === 1 }),
+      } : null,
       movedOperativeIds,
       reactionContext: wireReq?.kind === "reaction.move" ? wireReq.context : null,
       operativeCombatContext: wireReq?.kind.startsWith("opcombat.") ? wireReq.context : null,
@@ -2093,6 +2105,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         context = {
           ...context, source: frame.source, mode: frame.weaponMode, objective: frame.objective,
           creatureId: frame.modifiers["creatureId"], speciesId: frame.modifiers["speciesId"],
+          ...(prompt.kind === "opcombat.allocateWounds" && frame.inactiveDefenderIds.length
+            ? { defenderIds: [...frame.activeDefenderIds, ...frame.inactiveDefenderIds] } : {}),
           ...(frame.combatCaptiveIds.length ? { combatCaptiveIds: frame.combatCaptiveIds } : {}),
           creatureWounds: frame.modifiers["creatureWounds"],
           attackerLoss: pending?.["totalAttWounds"], captures: pending?.["totalCaptures"],

@@ -1053,6 +1053,16 @@ function advancePhaseStep<S extends RulesState>(
     }
   }
   const next = nextPhaseForTier(state);
+  if (state.combatBoosts?.length) {
+    const stats = { ...state.operativeStatsById };
+    const combatBoosts = state.combatBoosts.filter(boost => {
+      if (next.turn < boost.turn || next.phase !== boost.phase) return true;
+      const op = stats[boost.id];
+      if (op) stats[boost.id] = { ...op, combat: op.combat - boost.delta };
+      return false;
+    });
+    state = { ...state, operativeStatsById: stats, combatBoosts };
+  }
   let nextHq = state.hq;
   let nextEnvirons = state.environs;
   let nextPlanets = state.planets;
@@ -1315,6 +1325,106 @@ export function step<S extends RulesState>(
   const events: ForwardModelEvent[] = [];
 
   switch (action.type) {
+    case "item.respond": {
+      const ctx = state.itemResponseContext ?? {};
+      const role = state.activeDecisionOwnerRole ?? state.viewerRole;
+      const id = data["possessionId"];
+      const mode = data["pass"] ? undefined :
+        state.possessions?.find(p => p.id === id)?.modes.find(m => m.id === data["modeId"]);
+      const environs = { ...state.environs };
+      const ownerEnv = typeof id === "string" ? Object.values(environs).find(e =>
+        e.operatives.some(o => o.role === role && o.ownedPossessionIds?.includes(id))) : undefined;
+      const owner = ownerEnv?.operatives.find(o => o.role === role && o.ownedPossessionIds?.includes(String(id)));
+      const envId = String(ctx["environId"] ?? state.missionDraw?.environId ?? ownerEnv?.id ?? "");
+      const env = environs[envId];
+      let next: S = { ...state, ...clearDecisionMetadata(state), itemResponseContext: null,
+        environs, obsSeq: state.obsSeq + 1 };
+      let ignored = false;
+      let negated = false;
+      if (mode && owner && ownerEnv) {
+        let spent = mode.durability.kind === "single_use";
+        if (mode.durability.kind === "breakdown" && mode.durability.rollCadence === "per_use") {
+          const roll = chance.resolve(makeDieRollNode("item_breakdown_" + id, 6));
+          const brokeDown = mode.durability.failOn.includes(roll);
+          spent = brokeDown && mode.durability.returnToDeck;
+          events.push({ kind: "possession.breakdown_roll", data: { possessionId: id, modeId: mode.id, roll, brokeDown } });
+        }
+        if (spent) {
+          const ownedPossessionIds = owner.ownedPossessionIds!.filter(pid => pid !== id);
+          environs[ownerEnv.id] = { ...ownerEnv, operatives: ownerEnv.operatives.map(op => op !== owner ? op :
+            { ...op, ownedPossessionIds, possessionCount: op.possessionCount === null ? null : ownedPossessionIds.length }) };
+        }
+        for (const effect of mode.effects) {
+          if (effect.kind === "ignore_event") {
+            const tags = ctx["eventTags"];
+            ignored = Array.isArray(tags) && effect.eventTags.some(t => tags.includes(t));
+          } else if (effect.kind === "negate_mission") {
+            negated = effect.codes.some(code => code === ctx["missionCode"]);
+          } else if (effect.kind === "disable_enemy_operative") {
+            const candidates = Object.values(environs).filter(e => effect.targetFilter.samePlanet
+              ? e.planetId === ownerEnv.planetId : e.id === ownerEnv.id).flatMap(e => e.operatives.filter(o =>
+                o.role !== role && !o.disabledThisPhase && (o.lane === "military_stack" ||
+                  (o.lane === "mission_stack" && (!effect.targetFilter.detected || o.detected)))));
+            const target = candidates.find(o => o.id === data["targetOperativeId"]) ??
+              candidates.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)[0];
+            const targetEnv = target?.environId ? environs[target.environId] : undefined;
+            if (targetEnv) environs[targetEnv.id] = { ...targetEnv, operatives: targetEnv.operatives.map(o =>
+              o === target ? { ...o, disabledThisPhase: true } : o) };
+          } else if (effect.kind === "modify_stat" && effect.stat === "owner_choice") {
+            const stats = next.operativeStatsById?.[owner.id];
+            if (stats && (!effect.requireBasePositive || stats.combat > 0)) {
+              next = { ...next, operativeStatsById: { ...next.operativeStatsById,
+                [owner.id]: { ...stats, combat: stats.combat + effect.delta } },
+                combatBoosts: [...(next.combatBoosts ?? []), {
+                  id: owner.id, delta: effect.delta, turn: state.turn + 1, phase: state.phase,
+                }] };
+            }
+          } else if (effect.kind === "claim_transport" && !owner.transportId) {
+            const taken = new Set(Object.values(environs).flatMap(e => e.operatives.map(o => o.transportId)));
+            const ship = state.transports?.filter(t => t.role === role && !taken.has(t.id) &&
+              !effect.excludeTags.some(tag => t.tags?.includes(tag))).sort((a, b) => a.id < b.id ? -1 : 1)[0];
+            const origin = environs[ownerEnv.id]!;
+            if (ship) environs[origin.id] = { ...origin, operatives: origin.operatives.map(op =>
+              op.id === owner.id ? { ...op, transportId: ship.id } : op) };
+          } else if (effect.kind === "set_pdb_status") {
+            const planet = state.planets[ownerEnv.planetId]!;
+            next = { ...next, planets: recomputePlanetsControl(state, {
+              ...state.planets, [planet.id]: { ...planet, pdbStatus: effect.status },
+            }, environs, state.units, [planet.id]) };
+          }
+        }
+      }
+      events.push({ kind: "item.responded", data: { environId: envId, pass: !!data["pass"], ignored, negated } });
+      const resume = (follow: ActionPayload) => {
+        const result = step(next, follow, chance);
+        return { ...result, events: [...events, ...result.events] };
+      };
+      if (env && ctx["triggerKey"] === "military:leaders_named") {
+        return resume({ type: "combat.declare", data: { attack: true, environId: envId, attackerRole: ctx["attackerRole"] } });
+      }
+      if (env && ctx["triggerKey"] === "combat:round_gt_1") {
+        return { state: { ...next, hasActiveDecision: true, activeDecisionKind: "opcombat.posture",
+          activeDecisionOwnerRole: role, activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          operativeCombatContext: ctx }, events, terminal: false, outcome: null };
+      }
+      if (env && ctx["trigger"] === "on_action_card_drawn" && state.pendingMissionCard) {
+        const deck = state.deck;
+        if (deck?.resolvingCount) next = { ...next, deck: { ...deck, resolvingCount: deck.resolvingCount - 1,
+          discardPileCount: deck.discardPileCount + 1 } };
+        return resume({ type: "missions.drawOrStop", data: { environId: envId, decision: ignored ? "letters" : "event" } });
+      }
+      if (env && ctx["trigger"] === "on_opponent_mission_success") {
+        const group = env.missionGroups.find(g => !g.aborted && g.role !== role && g.missionCode === ctx["missionCode"]);
+        if (group) {
+          const current = environs[envId]!;
+          environs[envId] = { ...current, missionGroups: current.missionGroups.map(g => g !== group ? g : {
+            ...g, aborted: negated, accumulatedLetters: g.accumulatedLetters + Number(ctx["completingLetter"] === true),
+          }) };
+          return resume({ type: "missions.bankOrContinue", data: { environId: envId, groupId: group.id, decision: "bank" } });
+        }
+      }
+      return { state: next, events, terminal: false, outcome: null };
+    }
     case "opcombat.engage":
     case "opcombat.posture":
     case "opcombat.allocateWounds":
@@ -2938,7 +3048,8 @@ export function step<S extends RulesState>(
       const missionDraw = targetEnvironId ? { environId: targetEnvironId, drawLimit,
         drawCount: decision === "draw" ? (drawnCardId === undefined ? drawLimit : drawCount + 1) : drawCount,
       } : null;
-      if (drawnCardId && current && decision === "draw") {
+      if (decision === "event" || decision === "letters") state = { ...state, pendingMissionCard: null };
+      if (drawnCardId && current && (decision === "draw" || decision === "event")) {
         const card = state.cardEvents?.find(c => c.id === drawnCardId);
         const event = card?.[current.actionSection ?? "urban"].event;
         if (event) {
@@ -3149,7 +3260,10 @@ export function step<S extends RulesState>(
         obsSeq: state.obsSeq + 1,
         deck: nextDeck,
         environs: nextEnvirons ?? state.environs,
-        planets: nextPlanets ?? state.planets,
+        planets: (nextPlanets || nextUnits) && current
+          ? recomputePlanetsControl(state, nextPlanets ?? state.planets, nextEnvirons ?? state.environs,
+            nextUnits ?? state.units, [current.planetId])
+          : nextPlanets ?? state.planets,
         units: nextUnits ?? state.units,
         intelObjective: nextIntelObjective,
         missionDraw,

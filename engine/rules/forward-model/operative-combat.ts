@@ -1,6 +1,6 @@
 import type { Role } from "../../core/ids.js";
 import type { DecisionKind } from "../../core/decisions.js";
-import { applyShieldAndMode, clampOpcColumn, lookupSquadProfile, OPC_BREAK_ACTIVE, operativeDiffBaseColumn } from "../queries/tables.js";
+import { applyShieldAndMode, clampOpcColumn, lookupSquadProfile, OPC_BREAK_ACTIVE, OPC_BREAK_INACTIVE, operativeDiffBaseColumn } from "../queries/tables.js";
 import { lookupOperativeCrtCell } from "../tables/operative-crt.js";
 import { makeDieRollNode } from "./chance.js";
 import type { ActionPayload, ChanceSource, ForwardStepResult, RulesState } from "./types.js";
@@ -21,7 +21,7 @@ export function stepOperativeCombat<S extends RulesState>(
   const attacking = engaging || action.type === "opcombat.resolveDisabled";
   const defender: Role = attacking ? (owner === "insurgent" ? "hegemony" : "insurgent") : owner;
   const attacker = defender === "insurgent" ? "hegemony" : "insurgent";
-  const targets = ids(ctx["targetOperativeIds"] ?? ctx["disabledOperativeIds"] ?? ctx["defenderIds"]);
+  const targets = ids(ctx["disabledOperativeIds"] ?? ctx["defenderIds"] ?? ctx["targetOperativeIds"]);
   const location = ctx["environId"] ?? data["environId"];
   const env = typeof location === "string" ? state.environs[location] :
     Object.values(state.environs).find(e => e.operatives.some(o => targets.length
@@ -37,7 +37,11 @@ export function stepOperativeCombat<S extends RulesState>(
   const source = ctx["source"] ?? "operatives";
   const attackers = source !== "operatives" ? [] : participants(attacker, ids(ctx["attackerIds"])).filter(op => !op.disabledThisPhase);
   const defenders = participants(defender, targets);
-  const active = defenders.filter(op => !op.disabledThisPhase);
+  const eligible = defenders.filter(op => !op.disabledThisPhase);
+  const requested = action.type === "opcombat.posture" ? data["activeDefenderIds"] :
+    action.type === "opcombat.allocateWounds" ? ctx["targetOperativeIds"] : undefined;
+  const active = Array.isArray(requested) ? eligible.filter(op => requested.includes(op.id)) : [...eligible];
+  if (!active.length && eligible.length) active.push(eligible[0]!);
   const squad = source === "squad";
   const creature = source === "creature" || source === "security_drones"
     ? state.creatures?.find(c => c.id === ctx["creatureId"]) : undefined;
@@ -120,10 +124,14 @@ export function stepOperativeCombat<S extends RulesState>(
     const base = creature?.fixedColumn ?? operativeDiffBaseColumn(Math.max(0, power) - defense);
     let col = clampOpcColumn(base - (objective === "capture" ? 2 : 0) +
       (round === 1 ? creature?.surpriseShift ?? 0 : 0));
-    if (data["breakOff"] === "all" && context.breakOffPolicy !== "never" &&
+    if ((data["breakOff"] === "all" || data["breakOff"] === "inactive_only") && context.breakOffPolicy !== "never" &&
         !(round === 1 && context.breakOffPolicy === "not_first_round")) {
-      if (roll("break") <= OPC_BREAK_ACTIVE[col]! + (creature?.breakOffModifier ?? 0)) return result("opcombat.disengaged");
-      col = clampOpcColumn(col + 1);
+      const die = roll("break") - (creature?.breakOffModifier ?? 0);
+      if (die <= OPC_BREAK_INACTIVE[col]!) context.defenderIds = active.map(op => op.id);
+      if (data["breakOff"] === "all") {
+        if (die <= OPC_BREAK_ACTIVE[col]!) return result("opcombat.disengaged");
+        col = clampOpcColumn(col + 1);
+      }
     }
     defenderLoss = creature?.autoWoundsPerRound ?? 0;
     for (let i = 0; i < (creature?.attackDicePerRound ?? 1); i++) {
