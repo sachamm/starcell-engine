@@ -293,11 +293,28 @@ test("R-P1-2: 2 S Sabotage grants temporary reveal BEFORE missions.chooseTarget 
   const env1Mil = obsDuring.planets!.flatMap((p) => p.environs).find((e) => e.id === "env_01")!.military;
   assert.equal(env1Mil.filter((m) => m.kind === "revealed_unit" && m.role === "hegemony").length, 2);
 
+  const prompt = projectPrompts({ ...step1.state, activeDecisionWindow: step1.step.decision }, "insurgent").visiblePrompts[0]!;
+  const catalog = new LocalGameHost(step1.state, { kernel }).getRoleView("insurgent").catalog;
+  const legacy = {
+    kind: "missions.chooseTarget" as const,
+    payload: { targetId: "u_concealed_1", choose_mission_target: "u_concealed_1" },
+  };
+  assert.equal(prompt.context["requiredCount"], 1);
+  assert.ok(kernel.intents.validateIntent(obsDuring, prompt, legacy, catalog).valid);
+  assert.ok(kernel.intents.validateIntent(obsDuring, prompt, {
+    ...legacy, payload: { targetId: legacy.payload.targetId },
+  }, catalog).valid);
+  for (const marker of ["u_concealed_2", 1, {}]) {
+    assert.equal(kernel.intents.validateIntent(obsDuring, prompt, {
+      ...legacy, payload: { ...legacy.payload, choose_mission_target: marker },
+    }, catalog).valid, false);
+  }
+
   // Submit target choice -> u_concealed_1 eliminated (revealed per RUL-19), temporary grant expires, u_concealed_2 reconcealed!
   const step2 = handleMissionCardFrame(step1.state, step1.step.frame as MissionCardFrame, services, {
     kind: "action",
     role: "insurgent",
-    action: { kind: "missions.chooseTarget", payload: { targetId: "u_concealed_1" } },
+    action: legacy,
   });
   assert.equal(step2.state.board!.units["u_concealed_1"]!.status, "eliminated");
   assert.equal(step2.state.board!.units["u_concealed_1"]!.revealed, true);

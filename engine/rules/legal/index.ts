@@ -3405,7 +3405,8 @@ export function createIntentKernel(): IntentKernel {
             const describe = (draft: Readonly<Record<string, unknown>>): DecisionOptions => {
               // Preserve single-target actions recorded before counted casualty prompts.
               if (required === 1 && typeof draft["targetId"] === "string" &&
-                  Object.keys(draft).every((key) => key === "targetId" || key === "choose_mission_target")) {
+                  Object.keys(draft).every((key) => key === "targetId" ||
+                    (key === "choose_mission_target" && draft[key] === draft["targetId"]))) {
                 return { step: field, options: [], canCommit: eligibleTargets.includes(draft["targetId"]) };
               }
               const raw = draft[field];
