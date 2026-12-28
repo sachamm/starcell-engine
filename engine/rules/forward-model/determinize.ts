@@ -513,6 +513,7 @@ export function determinize(
     ...(pendingMissionCard && { pendingMissionCard }),
     ...(obs.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(obs.searchResponseContext) } : {}),
     ...(obs.rebellion !== undefined ? { rebellion: deepCloneJson(obs.rebellion) } : {}),
+    ...(obs.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(obs.campSweepContext) } : {}),
     ...(obs.leaderContext !== undefined ? { leaderContext: deepCloneJson(obs.leaderContext) } : {}),
     ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
@@ -731,7 +732,7 @@ export function projectSimStateForSide(
         if (unit === undefined) {
           continue;
         }
-        if (unit.role === viewerRole || unit.revealed) {
+        if (unit.role === viewerRole || unit.revealed || unit.campSweepRevealTurn === state.turn) {
           revealed.push({
             kind: "revealed_unit",
             unitId: unit.id,
@@ -880,6 +881,10 @@ export function projectSimStateForSide(
         state.rebellion ? deepCloneJson(viewerRole === "insurgent" ? state.rebellion : {
           planetId: state.rebellion.planetId, placements: [], battles: state.rebellion.battles, inCombat: true,
         }) : null,
+    } : {}),
+    ...(state.campSweepContext !== undefined ? {
+      campSweepContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.campSweepContext ? projectPromptContext(state.activeDecisionKind, state.campSweepContext) : null,
     } : {}),
     ...(state.leaderContext !== undefined ? {
       leaderContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

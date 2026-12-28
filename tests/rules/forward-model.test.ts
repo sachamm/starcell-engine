@@ -2382,7 +2382,9 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(engaged.state.activeDecisionKind, "opcombat.posture");
     assert.equal(engaged.state.operativeCombatContext?.["objective"], "kill");
     assert.equal(projectSimStateForSide(engaged.state, "hegemony", rules).operativeCombatContext, null);
-    const posture = buildLegalActionSpace(projectSimStateForSide(engaged.state, "insurgent", rules), rules);
+    const projected = projectSimStateForSide(engaged.state, "insurgent", rules);
+    assert.deepEqual(projected.operativeCombatContext?.["attackerIds"], ["op_weak_searcher"]);
+    const posture = buildLegalActionSpace(projected, rules);
     assert.ok(posture.contains({ type: "opcombat.posture",
       data: { activeDefenderIds: ["second"], breakOff: "none" } }));
     const response = step<typeof engaged.state>({ ...engaged.state, activeDecisionKind: "item.respond",
@@ -4389,6 +4391,42 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(passRes.state.environs[envId]!.operatives.find((o) => o.id === "op_wounded")!.wounds, 2);
   });
 
+  it("offers Hegemony each camp sweep once and restores assignment after a pass", () => {
+    const rules = makeRules("star_system", "disabled");
+    const base = makeObservedFixture("star_system", "disabled", "hegemony", 1);
+    const obs: ObservedStateV2 = { ...base, phase: "mission", activeTurnRole: "insurgent",
+      activeDecisionKind: "camp.sweep", hasActiveDecision: true,
+      campSweepContext: { eligibleEnvironIds: ["env_1_a", "env_1_b"] },
+      planets: base.planets.map(p => ({ ...p, environs: p.environs.map(e => ({ ...e,
+        hasInsurgentCamp: true, military: [1, 2].map(i => ({ kind: "revealed_unit", role: "hegemony",
+          unitId: e.id + i, templateId: "guard", environCombat: 3, mobile: true })),
+      })) })),
+    };
+    const actions = buildLegalActionSpace(obs, rules).enumerate();
+    assert.equal(actions.length, 3);
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("sweep", 1, 1));
+    const chance = EnumeratingChanceSource.withFixedChoices([]);
+    const next = step<SimState>({ ...sim, environs: { ...sim.environs,
+      env_1_a: { ...sim.environs["env_1_a"]!, size: 3 } } },
+      actions.find(a => a.data?.["environId"] === "env_1_a")!, chance).state;
+    assert.equal(next.environs["env_1_a"]!.hasInsurgentCamp, false);
+    assert.deepEqual(next.campSweepContext?.["eligibleEnvironIds"], ["env_1_b"]);
+    const view = projectSimStateForSide(next, "insurgent", rules);
+    assert.equal(view.campSweepContext, null);
+    assert.equal(view.planets[0]!.environs[0]!.military.filter(m => m.kind === "revealed_unit").length, 2);
+    const expired = projectSimStateForSide({ ...next, turn: next.turn + 1 }, "insurgent", rules);
+    assert.equal(expired.planets[0]!.environs[0]!.military.filter(m => m.kind === "revealed_unit").length, 0);
+    const partial = step(next, { type: "camp.sweep", data: {
+      environId: "env_1_b", revealedUnitIds: ["env_1_b1", "env_1_b1"],
+    } }, chance);
+    assert.equal(partial.events[0]!.data["revealedStrength"], 3);
+    assert.equal(partial.state.environs["env_1_b"]!.hasInsurgentCamp, true);
+    const passed = step(next, actions.find(a => a.data?.["pass"])!, chance).state;
+    assert.equal(passed.activeDecisionOwnerRole, "insurgent");
+    assert.equal(passed.activeDecisionKind, "missions.assign");
+    assert.equal(passed.environs["env_1_b"]!.hasInsurgentCamp, true);
+  });
+
   it("suspends mission cleanup for rebellion purchases and contested battles", () => {
     const campaign = createTestCampaign();
     const base = makeRules("star_system", "disabled");
@@ -4403,6 +4441,26 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         })),
       })) }, rules, {}, deriveDecisionRng("rebel", 1, 1));
     const chance = EnumeratingChanceSource.withFixedChoices([3, 3, 3]);
+    const urban = sim.environs["env_urban"]!;
+    const rebelDef = sim.missionDefsByKey!["insurgent:R"]!;
+    for (const loyalty of [0, -2]) {
+      const candidate: SimState = { ...sim, planets: { planet_01: { ...sim.planets["planet_01"]!, loyalty } },
+        deck: { drawPile: ["hit"], outsideDrawPile: [], discardPileCount: 0, resolvingCount: 0, reservedBonusCount: 0 },
+        actionCardLettersById: { hit: { urban: ["R"], wild: [], special: [] } },
+        environs: { ...sim.environs, env_urban: { ...urban, missionGroups: [
+          { ...urban.missionGroups[0]!, accumulatedLetters: 0 },
+        ] } }, missionDefsByKey: { "insurgent:R": { ...rebelDef,
+          bonusDrawFormula: { terms: [{ kind: "constant", value: 1 }] } } } };
+      for (const action of [{ type: "missions.drawOrStop", data: { decision: "draw" } },
+        { type: "missions.bonusOrder", data: { groupIds: ["reb"] } }]) {
+        const outcome = step(candidate, action, chance);
+        assert.equal(outcome.state.activeDecisionKind === "rebellion.purchase", loyalty === -2);
+        assert.equal(outcome.events.some(e => e.kind === "mission.letter_ignored_loyalty"), loyalty === 0);
+        if (loyalty === 0 && action.type === "missions.drawOrStop") {
+          assert.equal(outcome.state.environs["env_urban"]!.missionGroups[0]!.accumulatedLetters, 0);
+        }
+      }
+    }
     const start = step(sim, { type: "missions.bankOrContinue", data: { groupId: "reb", decision: "bank" } }, chance).state;
     assert.equal(start.activeDecisionKind, "rebellion.purchase");
     assert.deepEqual(start.rebellion?.placements.map(p => p.availableFp), [2, 1]);
@@ -6257,6 +6315,21 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       cardEvents: [{ ...card, urban: { ...card.urban, event: { ...card.urban.event, effects: [{
         kind: "trigger_creature_encounter", fallbackDroneCount: 1, fallbackRequiresOpponentControl: false,
       }] } } }] };
+    const randomHazard: SimState = { ...hazard,
+      creatures: hazard.creatures!.map(c => ({ ...c, onEncounter: [
+        { kind: "wound_operative", target: "mission_group", wounds: 1, chooser: "random" },
+      ] })),
+      operativeStatsById: { op: { combat: 1, intelligence: 1, endurance: 1 },
+        hardy: { combat: 1, intelligence: 1, endurance: 5 } },
+      environs: { ...hazard.environs, [env.id]: { ...area,
+        operatives: [...area.operatives, { ...area.operatives[0]!, id: "hardy" }],
+        missionGroups: [{ ...area.missionGroups[0]!, memberIds: ["missing", "op", "hardy"] }],
+      } },
+    };
+    const wounded = (index: number) => step(randomHazard, draw, EnumeratingChanceSource.withFixedChoices([index]))
+      .state.environs[env.id]!.operatives.map(o => [o.id, o.wounds]);
+    assert.deepEqual(wounded(0), [["hardy", 0]]);
+    assert.deepEqual(wounded(1), [["op", 0], ["hardy", 1]]);
     const cloud = step(hazard, draw, chance).state;
     assert.equal(cloud.environs[env.id]!.operatives[0]!.wounds, 1);
     assert.equal(cloud.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 1);

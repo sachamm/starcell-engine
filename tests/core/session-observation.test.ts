@@ -661,7 +661,7 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.equal((await restored.createPlayerSession("hegemony").getSnapshot()).searchResponseContext, null);
   });
 
-  it("projects the squad source from a saved posture frame only to the defender", async () => {
+  for (const source of ["squad", "operatives"] as const) it("projects only operative attacker IDs at posture for " + source, async () => {
     const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
     assert.ok(loaded.ok);
     const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "saved-posture");
@@ -673,14 +673,15 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
         promptId: "posture1", role: "insurgent", kind: "opcombat.posture", context,
       } },
       frameStack: [{
-        ...context, kind: "operative_combat", source: "squad", returnStage: "posture",
-        attackerRole: "hegemony", defenderRole: "insurgent", attackerIds: [],
+        ...context, kind: "operative_combat", source, returnStage: "posture",
+        attackerRole: "hegemony", defenderRole: "insurgent", attackerIds: ["att1"],
         activeDefenderIds: [], inactiveDefenderIds: [], weaponMode: null, objective: null,
         posture: null, modifiers: {}, rolls: null, pendingWoundAllocations: {}, combatCaptiveIds: [],
       }],
     }, { catalog });
     const defender = await restored.createPlayerSession("insurgent").getSnapshot();
-    assert.equal(defender.operativeCombatContext?.["source"], "squad");
+    assert.equal(defender.operativeCombatContext?.["source"], source);
+    assert.deepEqual(defender.operativeCombatContext?.["attackerIds"], source === "operatives" ? ["att1"] : undefined);
     assert.equal(defender.operativeCombatContext?.["frameId"], undefined);
     assert.equal((await restored.createPlayerSession("hegemony").getSnapshot()).operativeCombatContext, null);
   });
@@ -698,8 +699,8 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
         promptId: "allocate1", role: "insurgent", kind: "opcombat.allocateWounds", context,
       } },
       frameStack: [{
-        ...context, kind: "operative_combat", source: "squad", returnStage: "allocate_wounds",
-        attackerRole: "hegemony", defenderRole: "insurgent", attackerIds: [], defenderIds: ["a", "b"],
+        ...context, kind: "operative_combat", source: "operatives", returnStage: "allocate_wounds",
+        attackerRole: "hegemony", defenderRole: "insurgent", attackerIds: ["att1"], defenderIds: ["a", "b"],
         activeDefenderIds: ["a", "b"], inactiveDefenderIds: [], weaponMode: "firefight", objective: "capture",
         posture: null, modifiers: { creatureWounds: 1, pendingRoundOutcome: {
           totalAttWounds: 2, totalCaptures: 1, lastAttRoll: 6,
@@ -709,7 +710,7 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     const snapshot = await restored.createPlayerSession("insurgent").getSnapshot();
     assert.deepEqual(snapshot.operativeCombatContext, {
       environId: "env_04", round: 2, targetOperativeIds: ["a", "b"], requiredWounds: 1,
-      source: "squad", mode: "firefight", objective: "capture", creatureWounds: 1, attackerLoss: 2, captures: 1,
+      source: "operatives", attackerIds: ["att1"], mode: "firefight", objective: "capture", creatureWounds: 1, attackerLoss: 2, captures: 1,
     });
     assert.equal((await restored.createPlayerSession("hegemony").getSnapshot()).operativeCombatContext, null);
   });

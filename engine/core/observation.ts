@@ -164,6 +164,7 @@ export interface ObservedStateV2 {
   readonly movedOperativeIds?: readonly string[];
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly rebellion?: RebellionContinuation | null;
+  readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
@@ -414,6 +415,7 @@ export interface ToObservedStateV2Options {
   readonly movedOperativeIds?: readonly string[];
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly rebellion?: RebellionContinuation | null;
+  readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
@@ -578,6 +580,7 @@ export function toObservedStateV2(
     ...(options.missionDraw !== undefined ? { missionDraw: options.missionDraw && { ...options.missionDraw } } : {}),
     ...(options.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(options.searchResponseContext) } : {}),
     ...(options.rebellion !== undefined ? { rebellion: deepCloneJson(options.rebellion) } : {}),
+    ...(options.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(options.campSweepContext) } : {}),
     ...(options.leaderContext !== undefined ? { leaderContext: deepCloneJson(options.leaderContext) } : {}),
     ...(options.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(options.itemResponseContext) } : {}),
     ...(options.reactionContext !== undefined ? { reactionContext: deepCloneJson(options.reactionContext) } : {}),
@@ -696,6 +699,7 @@ function applyObservationPatch(
     ...(patch.missionDraw !== undefined ? { missionDraw: patch.missionDraw && { ...patch.missionDraw } } : {}),
     ...(patch.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(patch.searchResponseContext) } : {}),
     ...(patch.rebellion !== undefined ? { rebellion: deepCloneJson(patch.rebellion) } : {}),
+    ...(patch.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(patch.campSweepContext) } : {}),
     ...(patch.leaderContext !== undefined ? { leaderContext: deepCloneJson(patch.leaderContext) } : {}),
     ...(patch.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(patch.itemResponseContext) } : {}),
     ...(patch.reactionContext !== undefined ? { reactionContext: deepCloneJson(patch.reactionContext) } : {}),
@@ -871,6 +875,10 @@ export function createObservationDeltaEvent(
   if (next.rebellion !== undefined &&
       JSON.stringify(prev.rebellion) !== JSON.stringify(next.rebellion)) {
     patch["rebellion"] = deepCloneJson(next.rebellion);
+  }
+  if (next.campSweepContext !== undefined &&
+      JSON.stringify(prev.campSweepContext) !== JSON.stringify(next.campSweepContext)) {
+    patch["campSweepContext"] = deepCloneJson(next.campSweepContext);
   }
   if (next.leaderContext !== undefined &&
       JSON.stringify(prev.leaderContext) !== JSON.stringify(next.leaderContext)) {

@@ -54,6 +54,7 @@ export interface RulesUnitState {
   readonly environCombat: number;
   readonly mobile: boolean;
   readonly revealed: boolean;
+  readonly campSweepRevealTurn?: number;
   /** Viewer-local handle preserved for projection consistency when unit is concealed. */
   readonly concealedHandle?: string;
   readonly concealedFirstObservedSeq?: number;
@@ -229,6 +230,7 @@ export interface RulesState {
   /** Role that owns `activeDecisionKind`/`activeDecisionOrdinal` (never projected to opponent). */
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly rebellion?: import("../../core/observation.js").RebellionContinuation | null;
+  readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;

@@ -71,6 +71,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "attackerIds",
   ]),
   "opcombat.posture": new Set([
+    "attackerIds",
     "creatureId", "speciesId", "creatureWounds", "combatCaptiveIds",
     "environId",
     "planetId",
@@ -82,6 +83,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "objective",
   ]),
   "opcombat.allocateWounds": new Set([
+    "attackerIds",
     "creatureId", "speciesId", "creatureWounds", "combatCaptiveIds",
     "environId",
     "planetId",
@@ -101,6 +103,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "round",
   ]),
   "item.respond": new Set([
+    "attackerIds",
     "attackerLeaderId", "defenderLeaderId",
     "attackerRole", "round", "source", "mode", "objective", "defenderIds", "completingLetter",
     "creatureId", "speciesId", "creatureWounds", "combatCaptiveIds",

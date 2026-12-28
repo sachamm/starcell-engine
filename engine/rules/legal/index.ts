@@ -119,6 +119,32 @@ function getEnvironDef(catalog: PublicCatalog, environId: string) {
   return undefined;
 }
 
+export function buildCampSweepOptions(view: Pick<ItemView, "planets">, ctx: Readonly<Record<string, unknown>>) {
+  const eligibleEnvs = Array.isArray(ctx["eligibleEnvironIds"])
+    ? (ctx["eligibleEnvironIds"] as readonly string[])
+    : [];
+  const options: DecisionOptionEntry[] = [
+    { id: "pass", label: "Skip Camp Sweep", enabled: true, data: { pass: true } },
+  ];
+  for (const eid of eligibleEnvs) {
+    const found = findObservedEnviron(view, eid);
+    if (found === null) continue;
+    const hegUnitIds = found.environ.military
+      .filter((m) => m.kind === "revealed_unit" && m.role === "hegemony")
+      .map((m) => (m.kind === "revealed_unit" ? m.unitId : ""))
+      .filter((id) => id.length > 0);
+    if (hegUnitIds.length > 0) {
+      options.push({
+        id: `sweep_${eid}`,
+        label: `Sweep camp in ${eid} (${hegUnitIds.length} units)`,
+        enabled: true,
+        data: { environId: eid, revealedUnitIds: hegUnitIds },
+      });
+    }
+  }
+  return { eligibleEnvs, options };
+}
+
 export function rebellionAttackChoices(ctx: Readonly<Record<string, unknown>>) {
   const ids = typeof ctx["environId"] === "string" ? [ctx["environId"]]
     : Array.isArray(ctx["eligibleCombatEnvironIds"])
@@ -2148,28 +2174,7 @@ export function createIntentKernel(): IntentKernel {
         }
 
         case "camp.sweep": {
-          const eligibleEnvs = Array.isArray(ctx["eligibleEnvironIds"])
-            ? (ctx["eligibleEnvironIds"] as readonly string[])
-            : [];
-          const options: DecisionOptionEntry[] = [
-            { id: "pass", label: "Skip Camp Sweep", enabled: true, data: { pass: true } },
-          ];
-          for (const eid of eligibleEnvs) {
-            const found = findObservedEnviron(view, eid);
-            if (found === null) continue;
-            const hegUnitIds = found.environ.military
-              .filter((m) => m.kind === "revealed_unit" && m.role === "hegemony")
-              .map((m) => (m.kind === "revealed_unit" ? m.unitId : ""))
-              .filter((id) => id.length > 0);
-            if (hegUnitIds.length > 0) {
-              options.push({
-                id: `sweep_${eid}`,
-                label: `Sweep camp in ${eid} (${hegUnitIds.length} units)`,
-                enabled: true,
-                data: { environId: eid, revealedUnitIds: hegUnitIds },
-              });
-            }
-          }
+          const { eligibleEnvs, options } = buildCampSweepOptions(view, ctx);
           return makeSimpleBuilder("camp.sweep", "reveal_units_for_camp_sweep", options, (draft) => {
             if (draft["pass"] === true) return null;
             if (Object.keys(draft).length === 0) return null;

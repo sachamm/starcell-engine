@@ -1939,12 +1939,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ...(itemFrame?.kind === "operative_combat" && {
           round: itemFrame.round, mode: itemFrame.weaponMode, objective: itemFrame.objective,
           source: itemFrame.source, defenderIds: itemFrame.defenderIds,
+          ...(itemFrame.source === "operatives" && { attackerIds: itemFrame.attackerIds }),
           creatureId: itemFrame.modifiers["creatureId"] ?? null, speciesId: itemFrame.modifiers["speciesId"] ?? null,
           creatureWounds: itemFrame.modifiers["creatureWounds"] ?? 0, combatCaptiveIds: itemFrame.combatCaptiveIds,
         }),
         ...(itemFrame?.kind === "mission_card" && { completingLetter: itemFrame.eventCursor === 1 }),
       } : null,
       movedOperativeIds,
+      campSweepContext: wireReq?.kind === "camp.sweep" ? wireReq.context : null,
       reactionContext: wireReq?.kind === "reaction.move" ? wireReq.context : null,
       operativeCombatContext: wireReq?.kind.startsWith("opcombat.") ? wireReq.context : null,
       missionDraw: mission?.kind === "mission_environ" ? {
@@ -2133,6 +2135,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         const pending = frame.modifiers["pendingRoundOutcome"] as Record<string, unknown> | undefined;
         context = {
           ...context, source: frame.source, mode: frame.weaponMode, objective: frame.objective,
+          ...(frame.source === "operatives" && { attackerIds: frame.attackerIds }),
           creatureId: frame.modifiers["creatureId"], speciesId: frame.modifiers["speciesId"],
           ...(prompt.kind === "opcombat.allocateWounds" && frame.inactiveDefenderIds.length
             ? { defenderIds: [...frame.activeDefenderIds, ...frame.inactiveDefenderIds] } : {}),

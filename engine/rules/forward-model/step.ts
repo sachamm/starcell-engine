@@ -2988,6 +2988,40 @@ export function step<S extends RulesState>(
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
+    case "camp.sweep": {
+      const offered = state.campSweepContext?.["eligibleEnvironIds"];
+      const eligible = Array.isArray(offered) ? offered.filter((id): id is string => typeof id === "string")
+        : Object.values(state.environs).filter(e => e.hasInsurgentCamp &&
+          e.unitIds.some(id => state.units[id]?.role === "hegemony")).map(e => e.id);
+      const id = data["environId"];
+      const pass = data["pass"] === true || id === undefined;
+      const units = { ...state.units };
+      const environs = { ...state.environs };
+      if (!pass) {
+        const env = typeof id === "string" && eligible.includes(id) ? environs[id] : undefined;
+        if (!env?.hasInsurgentCamp) return { state, events, terminal: false, outcome: null };
+        const selected = new Set(Array.isArray(data["revealedUnitIds"]) ? data["revealedUnitIds"] : []);
+        let revealedStrength = 0;
+        for (const uid of env.unitIds) {
+          const unit = units[uid];
+          if (unit?.role !== "hegemony" || !selected.has(uid)) continue;
+          revealedStrength += unit.environCombat;
+          units[uid] = { ...unit, campSweepRevealTurn: state.turn };
+        }
+        const threshold = (env.size ?? 1) + 3;
+        const campRemoved = revealedStrength >= threshold;
+        if (campRemoved) environs[env.id] = { ...env, hasInsurgentCamp: false };
+        events.push({ kind: "camp.sweep_resolved", data: { environId: env.id, revealedStrength, threshold, campRemoved } });
+      }
+      const remaining = pass ? [] : eligible.filter(eid => eid !== id);
+      return { state: { ...state, units, environs, obsSeq: state.obsSeq + 1, hasActiveDecision: true,
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        activeDecisionOwnerRole: remaining.length ? "hegemony" : state.activeTurnRole,
+        activeDecisionKind: remaining.length ? "camp.sweep" : "missions.assign",
+        campSweepContext: remaining.length ? { eligibleEnvironIds: remaining } : null },
+        events, terminal: false, outcome: null };
+    }
+
     case "missions.assign": {
       const environs = { ...state.environs };
       const role = state.activeTurnRole;
@@ -3250,7 +3284,13 @@ export function step<S extends RulesState>(
           }
 
           envGroupsChanged = true;
-          const nextLetters = grp.accumulatedLetters + (bonus ? bonusHits.get(grp.id) ?? 0 : banking ? 0 : 1);
+          const hits = bonus ? bonusHits.get(grp.id) ?? 0 : banking ? 0 : 1;
+          const loyalty = (nextPlanets ?? state.planets)[env.planetId]?.loyalty;
+          // RUL-13 applies when letters are earned, including reserved bonus draws.
+          const ignored = hits > 0 && grp.role === "insurgent" && grp.missionCode === "R" && loyalty !== -2;
+          if (ignored) events.push({ kind: "mission.letter_ignored_loyalty",
+            data: { groupId: grp.id, missionCode: grp.missionCode, loyalty } });
+          const nextLetters = grp.accumulatedLetters + (ignored ? 0 : hits);
           const mDef = state.missionDefsByKey?.[`${grp.role}:${grp.missionCode}`];
           const minLetters = mDef?.minLetters ?? 3;
           const maxLetters = mDef?.maxLetters ?? minLetters;

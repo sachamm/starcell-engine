@@ -15,7 +15,7 @@ import { CAMP_ALLOWED_MISSIONS } from "../missions/camp-sweep.js";
 import type { ActionPayload, GameAction } from "../../core/actions.js";
 import { canonicalStringify, compareOrdinal, deepCloneJson } from "../../core/canonical.js";
 import type { WireDecisionRequest } from "../../core/session.js";
-import { rebellionAttackChoices, listEligibleViewerItems, buildItemResponseOptions, buildReactionOptions, buildRebellionPurchaseOptions } from "../legal/index.js";
+import { buildCampSweepOptions, rebellionAttackChoices, listEligibleViewerItems, buildItemResponseOptions, buildReactionOptions, buildRebellionPurchaseOptions } from "../legal/index.js";
 import type { ActionBuilder, LegalActionSet } from "../legal/types.js";
 import type {
   ActionCategorySummary,
@@ -1127,6 +1127,14 @@ export function buildLegalActionSpace(
         return createLegalActionSpace(actions);
       }
 
+      case "camp.sweep": {
+        const { options } = buildCampSweepOptions(obs, ctx);
+        for (const option of options) {
+          if (option.enabled && option.data) actions.push({ type: "camp.sweep", data: option.data });
+        }
+        return createLegalActionSpace(actions);
+      }
+
       case "missions.assign": {
         const groups: MissionAssignment[][] = [];
         const dependencies = new Map<MissionAssignment, (prior: readonly string[]) => boolean>();
@@ -1323,6 +1331,12 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
+  if (obs.activeDecisionKind === "missions.assign" && obs.hasActiveDecision) {
+    return buildLegalActionSpace(obs, rules, { kind: "missions.assign", context: {} });
+  }
+  if (obs.activeDecisionKind === "camp.sweep" && obs.campSweepContext) {
+    return buildLegalActionSpace(obs, rules, { kind: "camp.sweep", context: obs.campSweepContext });
+  }
   if (obs.activeDecisionKind === "search.respond" && obs.searchResponseContext) {
     return buildLegalActionSpace(obs, rules, { kind: "search.respond", context: obs.searchResponseContext });
   }

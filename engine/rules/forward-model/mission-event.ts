@@ -122,7 +122,14 @@ export function applyMissionEffects<S extends RulesState>(
         for (const id of target.memberIds.slice(0, e.count === "all" ? undefined : e.count)) killed.add(id);
         break;
       case "wound_operative": {
-        const id = target.memberIds[0];
+        const members = e.target === "any_mission_operative_in_environ"
+          ? [...new Set(missions.filter(g => g.role === role && !g.aborted).flatMap(g => g.memberIds))].sort()
+          : e.target === "active_actor" ? target.memberIds.slice(0, 1) : target.memberIds;
+        const candidates = members.filter(id => !killed.has(id) && ops.some(op =>
+          op.id === id && op.lane === "mission_stack"));
+        if (!candidates.length) break;
+        const id = candidates[e.chooser === "random" && candidates.length > 1
+          ? roll("wound", candidates.length) - 1 : 0]!;
         ops = ops.map(o => {
           if (o.id !== id) return o;
           const wounds = o.wounds + e.wounds;
