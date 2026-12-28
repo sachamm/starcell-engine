@@ -1093,6 +1093,14 @@ function advancePhaseStep<S extends RulesState>(
   let nextEnvirons = state.environs;
   let nextPlanets = state.planets;
 
+  if (next.phase !== state.phase && ["mission", "missions", "active_missions"].includes(state.phase)) {
+    const planets = { ...nextPlanets };
+    for (const planet of Object.values(planets)) {
+      if (planet.popularSurgeEnvironId !== null) planets[planet.id] = { ...planet, popularSurgeEnvironId: null };
+    }
+    nextPlanets = planets;
+  }
+
   // 0. Natural healing before advancing past end-of-turn healing (`turn_end_heal` T1 / `end_of_player_turn` T2-T3)
   if ((state.phase === "turn_end_heal" || state.phase === "end_of_player_turn") &&
       state.activeDecisionKind !== "turn.replaceTransport") {
@@ -1410,6 +1418,22 @@ export function step<S extends RulesState>(
 
   const data = action.data ?? {};
   const events: ForwardModelEvent[] = [];
+
+  function resumeEffects(state: S, envId: string, continuation: NonNullable<RulesState["pendingEffectChoice"]>,
+    effects: NonNullable<RulesState["pendingEffectChoice"]>["remaining"]): ForwardStepResult<S> {
+    const env = state.environs[envId];
+    const target = env?.missionGroups.find(g => g.id === continuation.groupId);
+    if (!env || !target) return { state, events, terminal: false, outcome: null };
+    const cardId = state.pendingMissionCard ?? "";
+    const resumed = applyMissionEffects<S>({ ...state, ...clearDecisionMetadata(state),
+      pendingEffectChoice: null, optionContext: null, pendingMissionCard: null },
+      env, target, effects, chance, events, step, cardId);
+    if (resumed.hasActiveDecision) return { state: { ...resumed, obsSeq: state.obsSeq + 1 },
+      events, terminal: false, outcome: null };
+    const result = step<S>({ ...resumed, pendingMissionCard: cardId || null },
+      { type: "missions.drawOrStop", data: { environId: env.id, decision: cardId ? "letters" : "stop" } }, chance);
+    return { ...result, events: [...events, ...result.events] };
+  }
 
   switch (action.type) {
     case "hq.setupSelect": {
@@ -3480,6 +3504,11 @@ export function step<S extends RulesState>(
         [env.id]: { ...env, missionGroups: env.missionGroups.filter(g => g.id !== groupId) } } },
         { type: "loss.allocate", data: { unitIds: [id] } }, chance);
       if (removed.terminal) return removed;
+      const continuation = state.pendingEffectChoice;
+      if (continuation && continuation.stage !== "outcome") {
+        events.push(...removed.events);
+        return resumeEffects(removed.state, env.id, continuation, continuation.remaining);
+      }
       const resumed = step<S>(removed.state, { type: "missions.drawOrStop", data: {
         environId: env.id, decision: "letters",
         remainingGroupIds: context?.["remainingGroupIds"] ?? (groupId ? [] : undefined),
@@ -3499,18 +3528,7 @@ export function step<S extends RulesState>(
       const continuation = option && state.pendingEffectChoice;
       const picked = continuation?.choices.find(o => o.id === selected);
       if (continuation && picked && continuation.stage !== "outcome") {
-        const env = state.environs[String(option?.["environId"])];
-        const target = env?.missionGroups.find(g => g.id === continuation.groupId);
-        if (!env || !target) return { state, events, terminal: false, outcome: null };
-        const cardId = state.pendingMissionCard ?? "";
-        const resumed = applyMissionEffects<S>({ ...state, ...clearDecisionMetadata(state),
-          pendingEffectChoice: null, optionContext: null, pendingMissionCard: null },
-          env, target, [...picked.effects, ...continuation.remaining], chance, events, step, cardId);
-        if (resumed.hasActiveDecision) return { state: { ...resumed, obsSeq: state.obsSeq + 1 },
-          events, terminal: false, outcome: null };
-        const result = step<S>({ ...resumed, pendingMissionCard: cardId || null },
-          { type: "missions.drawOrStop", data: { environId: env.id, decision: cardId ? "letters" : "stop" } }, chance);
-        return { ...result, events: [...events, ...result.events] };
+        return resumeEffects(state, String(option?.["environId"]), continuation, [...picked.effects, ...continuation.remaining]);
       }
       const selectedGroup = option?.["groupId"];
       const remainingIds = option?.["remainingGroupIds"] ?? data["remainingGroupIds"];

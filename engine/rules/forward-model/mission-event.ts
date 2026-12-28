@@ -118,6 +118,7 @@ export function applyMissionEffects<S extends RulesState>(
   }
   const queue = [...effects];
   let pendingChoice: RulesState["pendingEffectChoice"];
+  let pendingTargets: string[] | undefined;
   let chooser = role;
   let selection = state.optionContext?.["selected"];
   let encounter: Record<string, unknown> | undefined;
@@ -175,7 +176,28 @@ export function applyMissionEffects<S extends RulesState>(
         planet = recomputePlanetsControl(state, { ...state.planets, [planet.id]: { ...planet, pdbStatus: e.status } },
           state.environs, state.units, [planet.id])[planet.id]!;
         break;
-      case "eliminate_enemy_units": losses.push(...military.slice(0, e.maxUnits)); break;
+      case "eliminate_enemy_units": {
+        if (e.maxUnits <= 0) break;
+        const areas = e.targetScope === "planet" ? planet.environIds : [env.id];
+        const candidates = areas.flatMap(id => state.environs[id]?.unitIds ?? []).filter(id => {
+          const unit = state.units[id];
+          return unit?.role === enemy && !losses.includes(id) &&
+            (!e.staticMilitiaOnly || (!unit.mobile && unit.environCombat === 1));
+        });
+        if (e.chooser === "random") {
+          for (let i = 0; i < e.maxUnits && candidates.length; i++) {
+            const index = candidates.length === 1 ? 0 : roll("unit_" + i, candidates.length) - 1;
+            losses.push(candidates.splice(index, 1)[0]!);
+          }
+        } else if (candidates.length > e.maxUnits) {
+          chooser = e.chooser === "non_phasing" ? enemy : role;
+          pendingTargets = candidates.sort();
+          if (e.maxUnits > 1) queue.unshift({ ...e, maxUnits: e.maxUnits - 1 });
+          pendingChoice = { groupId: target.id, choices: [], remaining: queue.splice(0),
+            stage: cardId ? "event" : "failure" };
+        } else losses.push(...candidates);
+        break;
+      }
       case "record_popular_surge": planet = { ...planet, popularSurgeEnvironId: env.id }; break;
       case "set_mission_phase_flag": {
         if (e.flag === "grant_extra_bonus_draw") {
@@ -303,10 +325,14 @@ export function applyMissionEffects<S extends RulesState>(
   let next: S = { ...state, ...(used.size && { oncePerGameCreaturesUsed: [...used] }), missionEventHistory: history, eliminatedOperativesByRole: eliminated,
     planets: { ...state.planets, [planet.id]: planet },
     environs };
-  if (losses.length || search) {
-    const result = step(next, search ? { type: "search.declare", data: { environId: env.id,
-      targetGroupId: search, searchingRole: enemy, searchType: military.length ? "military" : "operative" } } :
-      { type: "loss.allocate", data: { unitIds: losses } }, chance);
+  if (losses.length) {
+    const result = step(next, { type: "loss.allocate", data: { unitIds: losses } }, chance);
+    events.push(...result.events);
+    next = result.state;
+  }
+  if (search) {
+    const result = step(next, { type: "search.declare", data: { environId: env.id,
+      targetGroupId: search, searchingRole: enemy, searchType: next.environs[env.id]!.unitIds.some(id => next.units[id]?.role === enemy) ? "military" : "operative" } }, chance);
     events.push(...result.events);
     next = result.state;
   }
@@ -320,9 +346,10 @@ export function applyMissionEffects<S extends RulesState>(
     next = { ...next, environs: { ...next.environs, [env.id]: { ...after, missionGroups } } };
   }
   if (pendingChoice) return { ...next, pendingMissionCard: cardId || null, pendingEffectChoice: pendingChoice,
-    hasActiveDecision: true, activeDecisionOwnerRole: chooser, activeDecisionKind: "event.chooseOption",
+    hasActiveDecision: true, activeDecisionOwnerRole: chooser, activeDecisionKind: pendingTargets ? "missions.chooseTarget" : "event.chooseOption",
     activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
-    optionContext: { environId: env.id, ...(event && { eventId: event.id }),
+    optionContext: pendingTargets ? { environId: env.id, eligibleTargetIds: pendingTargets } :
+      { environId: env.id, ...(event && { eventId: event.id }),
       options: pendingChoice.choices.map(o => o.id) } };
   if (search && next.activeDecisionKind === "opcombat.engage") return { ...next, pendingMissionCard: cardId };
   if (chooseForce && target.memberIds.some(id => !killed.has(id))) {

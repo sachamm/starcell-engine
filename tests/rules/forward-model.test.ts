@@ -7087,10 +7087,40 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       const acted = step(decision, option, chance).state;
       const base = option.data?.["optionId"] === "base_down";
       assert.equal(acted.planets[planet.id]!.pdbStatus, base ? "down" : "up");
-      assert.equal(acted.environs[env.id]!.unitIds.length, env.unitIds.length - Number(!base));
+      assert.deepEqual(acted.environs[env.id]!.unitIds, env.unitIds);
       assert.equal(acted.missionDraw?.drawCount, 1);
-      assert.equal(acted.pendingEffectChoice, null);
+      if (base) {
+        assert.equal(acted.pendingEffectChoice, null);
+        continue;
+      }
+      assert.equal(acted.activeDecisionKind, "missions.chooseTarget");
+      assert.equal(acted.activeDecisionOwnerRole, "hegemony");
+      assert.equal(projectSimStateForSide(acted, "insurgent", rules).optionContext, null);
+      const targets = buildLegalActionSpace(projectSimStateForSide(acted, "hegemony", rules), rules).enumerate();
+      assert.equal(targets.length, 2);
+      for (const target of targets) {
+        const resolved = step(acted, target, chance).state;
+        assert.deepEqual(resolved.environs[env.id]!.unitIds, env.unitIds.filter(id => id !== target.data?.["targetId"]));
+        assert.equal(resolved.missionDraw?.drawCount, 1);
+        assert.equal(resolved.pendingEffectChoice, null);
+      }
     }
+    const surgeRaid = step<SimState>({ ...both, cardEvents: [{ ...card, urban: { ...card.urban,
+      event: { ...card.urban.event, effects: [
+        { kind: "eliminate_enemy_units", maxUnits: 1, targetScope: "environ", chooser: "phasing" },
+        { kind: "record_popular_surge" },
+      ] } } }] }, draw, chance).state;
+    assert.equal(surgeRaid.activeDecisionOwnerRole, "insurgent");
+    assert.equal(surgeRaid.planets[planet.id]!.popularSurgeEnvironId, null);
+    const surged = step(surgeRaid, { type: "missions.chooseTarget", data: { targetId: env.unitIds[1] } }, chance).state;
+    assert.equal(surged.planets[planet.id]!.popularSurgeEnvironId, env.id);
+    assert.equal(surged.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 1);
+    assert.equal(surged.missionDraw?.drawCount, 1);
+    assert.equal(surged.activeDecisionKind, "missions.bankOrContinue");
+    const ended = step(surged, { type: "missions.bankOrContinue", data: { decision: "bank" } }, chance).state;
+    assert.equal(ended.phase, "turn_end_heal");
+    assert.equal(ended.planets[planet.id]!.popularSurgeEnvironId, null);
+    assert.equal(surged.planets[planet.id]!.popularSurgeEnvironId, env.id);
     const equipped = { ...member, transportId: "exclusive", ownedPossessionIds: ["personal_shield"], possessionCount: 1 };
     const fatal = applyMissionEffects<SimState>({ ...both, transports: [{ ...catalog.transports[0]!,
       id: "exclusive", exclusivePilotId: member.id }] }, { ...defendedArea, operatives: [equipped, enemy] },
