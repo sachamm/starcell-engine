@@ -2772,6 +2772,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const obs: ObservedStateV2 = {
       ...baseObs,
       phase: "missions",
+      missionDraw: { environId: "env_1_a", drawCount: 0, drawLimit: 3 },
       activeTurnRole: "insurgent",
       deckSummary: {
         drawPileCount: 3,
@@ -4795,6 +4796,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     ).state;
     assert.equal(sim.environs["env_1_b"]!.operatives.find((o) => o.id === "op_escorted")!.actedThisTurn, false);
 
+    const own = projectSimStateForSide(sim, "insurgent", rules);
+    assert.deepEqual(own.movedOperativeIds, ["op_pilot", "op_passenger", "op_escorted"]);
+    assert.deepEqual(projectSimStateForSide(sim, "hegemony", rules).movedOperativeIds, []);
+    assert.deepEqual(determinize(own, rules, {}, deriveDecisionRng("moved", 1, 1)).movedOperativeIds, own.movedOperativeIds);
+    for (const space of [buildLegalActionSpace(own, rules), buildLegalActionSpace(own, rules,
+      { kind: "ops.move", context: {} })]) {
+      assert.ok(!space.enumerate().some(a => a.data?.["passengerIds"]));
+    }
+
     // 3. Advance through turn_end_heal -> both passive passengers heal to 0 wounds, active pilot stays wounded!
     while (sim.phase !== "turn_end_heal") {
       sim = step(sim, { type: "advance_phase" }, chance).state;
@@ -5190,6 +5200,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const obs: ObservedStateV2 = {
       ...baseObs,
       phase: "mission",
+      missionDraw: { environId: envId, drawCount: 0, drawLimit: 2 },
       activeTurnRole: "insurgent",
       deckSummary: {
         drawPileCount: 2,
@@ -5250,12 +5261,33 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const bank = step(first, choices.find(a => a.data?.["decision"] === "bank")!, chance).state;
     assert.equal(bank.planets["planet_1"]!.loyalty, -1);
     assert.equal(bank.environs[envId]!.missionGroups.length, 0);
-    assert.deepEqual(bank.deck, first.deck);
+    assert.equal(bank.deck?.drawPile.length, 2);
+    assert.equal(bank.phase, "turn_end_heal");
     const more = step(first, choices.find(a => a.data?.["decision"] === "continue")!, chance).state;
     assert.deepEqual(more.deck, first.deck);
     const maximum = step(more, draw, chance).state;
     assert.equal(maximum.planets["planet_1"]!.loyalty, -2);
     assert.equal(maximum.environs[envId]!.missionGroups.length, 0);
+
+    // The last ordinary draw misses. The matching card is only reachable with a bonus.
+    const lastDraw = determinize({ ...obs, missionDraw: { environId: envId, drawCount: 1, drawLimit: 2 } },
+      rules, { actionDeckOrder: ["card_miss", "card_hit"] }, deriveDecisionRng("last-draw", 1, 1));
+    const capped = step(lastDraw, draw, chance);
+    assert.equal(capped.state.phase, "turn_end_heal");
+    assert.equal(capped.state.missionDraw, null);
+    assert.equal(capped.state.planets["planet_1"]!.loyalty, 1);
+    assert.equal(step(capped.state, draw, chance).state, capped.state);
+    const bonusRules = { ...rules, catalog: { ...rules.catalog, missions: rules.catalog.missions.map(m =>
+      ({ ...m, bonusDrawFormula: { terms: [{ kind: "constant" as const, value: 1 }] } })) } };
+    const bonusSim = determinize({ ...obs, missionDraw: null }, bonusRules,
+      { actionDeckOrder: ["card_miss", "card_hit"] }, deriveDecisionRng("bonus", 1, 1));
+    const limited = step(bonusSim, draw, chance).state;
+    assert.equal(limited.activeDecisionKind, "missions.bonusOrder");
+    const bonus = buildLegalActionSpace(projectSimStateForSide(limited, "insurgent", bonusRules), bonusRules).enumerate()[0]!;
+    assert.equal(bonus.type, "missions.bonusOrder");
+    const finished = step(limited, bonus, chance).state;
+    assert.equal(finished.planets["planet_1"]!.loyalty, 0);
+    assert.equal(finished.phase, "turn_end_heal");
 
     // 1. Non-matching card ("R" vs mission "D") leaves accumulatedLetters=1 and loyalty=1 untouched!
     const afterMiss = step(sim, { type: "missions.drawOrStop", data: { decision: "draw" } }, chance);
@@ -5348,6 +5380,20 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     };
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("mil-search-leader-seed", 1, 1));
+    const searches = (view: ObservedStateV2) => buildLegalActionSpace(view, rules).enumerate()
+      .filter(a => a.type === "search.declare");
+    assert.deepEqual(searches(obs).map(a => a.data?.["searchType"]), ["military", "operative"]);
+    const miss = step(sim, searches(obs)[1]!, EnumeratingChanceSource.withFixedChoices([5]));
+    const remaining = searches(projectSimStateForSide(miss.state, "hegemony", rules));
+    assert.deepEqual(remaining.map(a => a.data?.["searchType"]), ["military"]);
+    for (const persist of [false, true]) {
+      const searched = step({ ...miss.state, persistInspectedMobileVisibility: persist },
+        remaining[0]!, EnumeratingChanceSource.withFixedChoices([5]));
+      const later = step(searched.state, { type: "advance_phase" }, EnumeratingChanceSource.withFixedChoices([]));
+      const enemy = projectSimStateForSide(later.state, "insurgent", rules);
+      assert.equal(enemy.planets[0]!.environs[0]!.military[0]!.kind, persist ? "revealed_unit" : "concealed_stack");
+    }
+
     // Military strength 3 + leader leadership 3 = searchValue 6; hidingValue = 2 (row "2-3", col "4-6" => threshold 2).
     // Die 2 (index 1) MUST SUCCEED (without leader, SV 3 => col "2-3" threshold 1 would fail)!
     const res = step(
@@ -5569,6 +5615,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const obs: ObservedStateV2 = {
       ...baseObs,
       phase: "mission",
+      missionDraw: { environId: envId, drawCount: 0, drawLimit: 2 },
       activeTurnRole: "insurgent",
       deckSummary: { drawPileCount: 1, discardPileCount: 0, resolvingCount: 0, reservedBonusCount: 0 },
       planets: [

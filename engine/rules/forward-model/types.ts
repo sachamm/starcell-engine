@@ -68,6 +68,7 @@ export interface RulesEnvironState {
   readonly hasInsurgentCamp: boolean;
   readonly reactionStatus: "available" | "used" | "not_eligible";
   readonly size?: number;
+  readonly coupRating?: number | null;
   readonly hidingCapacity?: number;
   readonly searchModifier?: number;
   readonly environType?: string;
@@ -153,6 +154,7 @@ export interface RulesState {
   readonly intelObjective: Readonly<Record<Role, boolean>>;
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
   readonly movedUnitIds?: readonly UnitId[];
+  readonly missionDraw?: NonNullable<ObservedStateV2["missionDraw"]> | null;
   readonly movedOperativeIds?: readonly OperativeId[];
   readonly resolvedCombatEnvironIds?: readonly EnvironId[];
   readonly phasingDeclinedCombatEnvironIds?: readonly EnvironId[];
@@ -168,6 +170,7 @@ export interface RulesState {
         readonly combat: number;
         readonly endurance: number;
         readonly intelligence: number;
+        readonly diplomacy?: number;
         readonly leadership?: number;
       }
     >
@@ -195,6 +198,7 @@ export interface RulesState {
       {
         readonly minLetters: number;
         readonly maxLetters: number;
+        readonly bonusDrawFormula?: import("../../core/campaign.js").BonusDrawFormula;
         readonly multiLetterBehavior: "immediate_single" | "bank_or_continue";
         readonly outcomesByLetterCount: Readonly<Record<string, readonly Effect[]>>;
       }

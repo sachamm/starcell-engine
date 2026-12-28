@@ -1884,7 +1884,16 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
             .filter((u) => u.role === role && u.status === "on_map" && u.movedThisSegment)
             .map((u) => u.id)
         : undefined;
+    const movedOperativeIds = Object.values(this.#state.board?.operatives ?? {})
+      .filter(op => op.role === role && op.movedThisSegment)
+      .map(op => op.id);
+    const mission = this.#state.frameStack?.find(frame =>
+      frame.kind === "mission_environ" && frame.phasingRole === role);
     const baseV2 = toObservedStateV2(legacy, {
+      movedOperativeIds,
+      missionDraw: mission?.kind === "mission_environ" ? {
+        environId: mission.environId, drawCount: mission.drawCount, drawLimit: mission.drawLimit,
+      } : null,
       obsSeq,
       tier: ruleset.tier,
       hqMode: ruleset.hqMode ?? "disabled",

@@ -130,6 +130,7 @@ export function determinize(
     string,
     {
       readonly size?: number;
+      readonly coupRating?: number | null;
       readonly hidingCapacity?: number;
       readonly searchModifier?: number;
       readonly environType?: string;
@@ -192,6 +193,7 @@ export function determinize(
             : undefined;
         environMetaById.set(eDef.id, {
           environType: eDef.environType,
+          coupRating: eDef.coupRating ?? null,
           ...(typeof eDef.size === "number" ? { size: eDef.size } : {}),
           ...(typeof eDef.hidingCapacity === "number"
             ? { hidingCapacity: eDef.hidingCapacity }
@@ -213,6 +215,7 @@ export function determinize(
       readonly combat: number;
       readonly endurance: number;
       readonly intelligence: number;
+      readonly diplomacy?: number;
       readonly leadership?: number;
     }
   > = {};
@@ -223,6 +226,7 @@ export function determinize(
     if (typeof ch.combat === "number" && typeof ch.endurance === "number") {
       operativeStatsById[ch.id] = {
         combat: ch.combat,
+        diplomacy: ch.diplomacy ?? 0,
         endurance: ch.endurance,
         intelligence: typeof ch.intelligence === "number" ? ch.intelligence : 1,
         ...(typeof ch.leadership === "number" ? { leadership: ch.leadership } : {}),
@@ -250,6 +254,7 @@ export function determinize(
     {
       readonly minLetters: number;
       readonly maxLetters: number;
+      readonly bonusDrawFormula?: import("../../core/campaign.js").BonusDrawFormula;
       readonly multiLetterBehavior: "immediate_single" | "bank_or_continue";
       readonly outcomesByLetterCount: Readonly<
         Record<string, readonly import("../../core/campaign.js").Effect[]>
@@ -260,6 +265,7 @@ export function determinize(
     missionDefsByKey[`${mDef.role}:${mDef.code}`] = {
       minLetters: mDef.minLetters,
       maxLetters: mDef.maxLetters,
+      ...(mDef.bonusDrawFormula?.terms ? { bonusDrawFormula: deepCloneJson(mDef.bonusDrawFormula) } : {}),
       multiLetterBehavior: mDef.multiLetterBehavior,
       outcomesByLetterCount: mDef.outcomesByLetterCount,
     };
@@ -342,6 +348,7 @@ export function determinize(
         missionGroups: deepCloneJson(env.missionGroups),
         hasInsurgentCamp: env.hasInsurgentCamp,
         reactionStatus: env.reactionStatus,
+        coupRating: envMeta?.coupRating ?? null,
         ...(envMeta?.size !== undefined ? { size: envMeta.size } : {}),
         ...(envMeta?.hidingCapacity !== undefined
           ? { hidingCapacity: envMeta.hidingCapacity }
@@ -460,6 +467,8 @@ export function determinize(
           },
         }
       : {}),
+    ...(obs.movedOperativeIds !== undefined ? { movedOperativeIds: [...obs.movedOperativeIds] } : {}),
+    ...(obs.missionDraw !== undefined ? { missionDraw: obs.missionDraw && { ...obs.missionDraw } } : {}),
     ...(obs.movedUnitIds !== undefined ? { movedUnitIds: [...obs.movedUnitIds] } : {}),
     ...(obs.resolvedCombatEnvironIds !== undefined
       ? { resolvedCombatEnvironIds: [...obs.resolvedCombatEnvironIds] }
@@ -801,6 +810,13 @@ export function projectSimStateForSide(
           },
         }
       : {}),
+    ...(state.movedOperativeIds !== undefined ? {
+      movedOperativeIds: state.movedOperativeIds.filter(id =>
+        planets.some(p => p.environs.some(e => e.operatives.some(op => op.role === viewerRole && op.id === id)))),
+    } : {}),
+    ...(state.missionDraw !== undefined ? {
+      missionDraw: viewerRole === state.activeTurnRole && state.missionDraw ? { ...state.missionDraw } : null,
+    } : {}),
     ...(state.movedUnitIds !== undefined
       ? {
           movedUnitIds: state.movedUnitIds.filter((uid) => state.units[uid]?.role === viewerRole),

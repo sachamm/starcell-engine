@@ -16,7 +16,7 @@
 import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../core/config.js";
-import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
+import { evaluateBonusDrawFormula, isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
 import type { EnvironId, LoyaltyLevel, PdbLevel, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../../core/planet-control.js";
@@ -2432,7 +2432,11 @@ export function step<S extends RulesState>(
         for (const uid of env.unitIds) {
           const u = unitCopy[uid];
           if (u !== undefined && u.role === searchingRole && !u.revealed) {
-            unitCopy[uid] = { ...u, revealed: true };
+            // End-of-search grants expire before the next decision.
+            unitCopy[uid] = u.mobile && (state.persistInspectedMobileVisibility || state.variantFlags.keepMobileRevealed)
+              ? { ...u, revealed: true }
+              : { ...u, concealedHandle: (u.concealedHandle ?? "c") + "_r" + (state.obsSeq + 1),
+                  concealedFirstObservedSeq: state.obsSeq + 1 };
             unitsChanged = true;
           }
         }
@@ -2763,8 +2767,10 @@ export function step<S extends RulesState>(
       };
     }
 
+    case "missions.bonusOrder":
     case "missions.bankOrContinue":
     case "missions.drawOrStop": {
+      const bonus = action.type === "missions.bonusOrder";
       const banking = action.type === "missions.bankOrContinue";
       const groupId = banking ? state.pendingBankGroupIds?.[0] ?? data["groupId"] ??
         Object.values(state.environs).flatMap(env => env.missionGroups).find(group => {
@@ -2777,11 +2783,20 @@ export function step<S extends RulesState>(
         return { state, events, terminal: false, outcome: null };
       }
       const pending = banking ? (state.pendingBankGroupIds ?? []).slice(1) : [];
-      const decision = typeof data["decision"] === "string" ? data["decision"] : "stop";
-      const targetEnvironId = typeof data["environId"] === "string" ? data["environId"] :
+      const decision = bonus ? "bonus" : typeof data["decision"] === "string" ? data["decision"] : "stop";
+      const targetEnvironId = typeof data["environId"] === "string" ? data["environId"] : state.missionDraw?.environId ??
         Object.values(state.environs).find(env =>
           env.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted &&
             (groupId === undefined || groupId === g.id)))?.id;
+      const current = targetEnvironId ? state.environs[targetEnvironId] : undefined;
+      const progress = state.missionDraw?.environId === targetEnvironId ? state.missionDraw : null;
+      const drawLimit = progress?.drawLimit ?? current?.size ?? 1;
+      const drawCount = progress?.drawCount ?? 0;
+      if (decision === "draw" && (!current || drawCount >= drawLimit ||
+          (state.missionDraw && !progress) ||
+          !current.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted))) {
+        return { state, events, terminal: false, outcome: null };
+      }
       if (decision === "stop") {
         const nextEnvirons = { ...state.environs };
         const env = targetEnvironId && nextEnvirons[targetEnvironId];
@@ -2804,42 +2819,70 @@ export function step<S extends RulesState>(
         if (Object.values(nextEnvirons).some(e =>
           e.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted))) {
           return {
-            state: { ...state, ...clearDecisionMetadata(state), deck: nextDeck, environs: nextEnvirons, obsSeq: state.obsSeq + 1 },
+            state: { ...state, ...clearDecisionMetadata(state), missionDraw: null, deck: nextDeck, environs: nextEnvirons, obsSeq: state.obsSeq + 1 },
             events, terminal: false, outcome: null,
           };
         }
         const cleanedState = {
           ...state,
+          missionDraw: null,
           environs: nextEnvirons ?? state.environs,
           deck: nextDeck,
         } as S;
         return advancePhaseStep(cleanedState, chance, events);
       }
 
-      // decision === "draw": draw from deck (or chance source when empty), advance active mission
-      // group progress, and STAY in the missions phase (5068733136).
-      let drawnCardId: string | undefined;
       let nextDeck = state.deck;
-      if (!banking && state.deck !== null && state.deck.drawPile.length > 0) {
-        const pile = state.deck.drawPile;
-        const index = state.deck.shuffled && pile.length > 1
+      const takeCard = (): string | undefined => {
+        if (!nextDeck) return "draw_" + chance.resolve(makeDieRollNode("mission_draw_card", 6));
+        const pile = nextDeck.drawPile;
+        if (!pile.length) return undefined;
+        const index = nextDeck.shuffled && pile.length > 1
           ? chance.resolve(makeDieRollNode("mission_shuffled_card", pile.length)) - 1 : 0;
-        drawnCardId = pile[index]!;
+        const id = pile[index]!;
         nextDeck = {
-          ...state.deck,
-          drawPile: [...pile.slice(0, index), ...pile.slice(index + 1)],
-          outsideDrawPile: [...state.deck.outsideDrawPile, drawnCardId],
-          discardPileCount: state.deck.discardPileCount + 1,
+          ...nextDeck, drawPile: [...pile.slice(0, index), ...pile.slice(index + 1)],
+          outsideDrawPile: [...nextDeck.outsideDrawPile, id],
+          discardPileCount: nextDeck.discardPileCount + 1,
         };
-      } else if (!banking) {
-        const roll = chance.resolve(makeDieRollNode("mission_draw_card", 6));
-        drawnCardId = `draw_${roll}`;
-        if (state.deck !== null) {
-          nextDeck = {
-            ...state.deck,
-            outsideDrawPile: [...state.deck.outsideDrawPile, drawnCardId],
-            discardPileCount: state.deck.discardPileCount + 1,
-          };
+        return id;
+      };
+      const drawnCardId = decision === "draw" ? takeCard() : undefined;
+      const missionDraw = targetEnvironId ? { environId: targetEnvironId, drawLimit,
+        drawCount: decision === "draw" ? (drawnCardId === undefined ? drawLimit : drawCount + 1) : drawCount,
+      } : null;
+      const bonusCount = (group: RulesEnvironState["missionGroups"][number]) => {
+        const formula = state.missionDefsByKey?.[group.role + ":" + group.missionCode]?.bonusDrawFormula;
+        if (!current || !formula || group.isCamp) return 0;
+        return evaluateBonusDrawFormula(formula, {
+          role: group.role, isCamp: false, groupSize: group.memberIds.length,
+          loyalty: (state.planets[current.planetId]?.loyalty ?? 0) as LoyaltyLevel,
+          coupRating: current.coupRating ?? null,
+          maxGroupStat: stat => Math.max(0, ...group.memberIds.map(id => {
+            const stats = state.operativeStatsById?.[id];
+            if (stat === "navigation") return state.pilotNavigationById[id] ?? 0;
+            if (stat === "combat") return (stats?.combat ?? 0) - (current.operatives.find(o => o.id === id)?.wounds ?? 0);
+            if (stat === "intelligence" || stat === "leadership" || stat === "endurance" || stat === "diplomacy") {
+              return stats?.[stat] ?? 0;
+            }
+            return 0;
+          })),
+        });
+      };
+      const bonusHits = new Map<string, number>();
+      if (bonus && current) {
+        const ids = Array.isArray(data["groupIds"]) ? data["groupIds"] : [];
+        for (const id of new Set(ids)) {
+          const group = current.missionGroups.find(g => g.id === id && g.role === state.activeTurnRole && !g.aborted);
+          if (!group) continue;
+          const count = bonusCount(group);
+          for (let i = 0; i < count; i++) {
+            const card = takeCard();
+            if (card === undefined) break;
+            if (state.actionCardLettersById?.[card]?.[current.actionSection ?? "urban"]?.includes(group.missionCode)) {
+              bonusHits.set(id, (bonusHits.get(id) ?? 0) + 1);
+            }
+          }
         }
       }
 
@@ -2872,17 +2915,17 @@ export function step<S extends RulesState>(
           const matchesCard = hasCatalogCards
             ? sectionLetters !== undefined && sectionLetters.includes(grp.missionCode)
             : true;
-          if (!banking && !matchesCard) {
+          if (!bonus && !banking && !matchesCard) {
             remainingGroups.push(grp);
             continue;
           }
 
           envGroupsChanged = true;
-          const nextLetters = grp.accumulatedLetters + (banking ? 0 : 1);
+          const nextLetters = grp.accumulatedLetters + (bonus ? bonusHits.get(grp.id) ?? 0 : banking ? 0 : 1);
           const mDef = state.missionDefsByKey?.[`${grp.role}:${grp.missionCode}`];
           const minLetters = mDef?.minLetters ?? 3;
           const maxLetters = mDef?.maxLetters ?? minLetters;
-          const needsChoice = !banking && mDef?.multiLetterBehavior === "bank_or_continue" &&
+          const needsChoice = !bonus && !banking && mDef?.multiLetterBehavior === "bank_or_continue" &&
             nextLetters >= minLetters && nextLetters < maxLetters;
           if (needsChoice) pending.push(grp.id);
           const completed = !needsChoice && nextLetters >= minLetters;
@@ -2965,6 +3008,7 @@ export function step<S extends RulesState>(
         environs: nextEnvirons ?? state.environs,
         planets: nextPlanets ?? state.planets,
         intelObjective: nextIntelObjective,
+        missionDraw,
         pendingBankGroupIds: pending,
         ...(pending.length ? {
           hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
@@ -2974,13 +3018,33 @@ export function step<S extends RulesState>(
       if (banking) {
         events.push({ kind: "missions.bankOrContinue", data: { decision, groupId, completedGroupIds } });
       } else events.push({
-        kind: "missions.drawn",
+        kind: bonus ? "missions.bonusResolved" : "missions.drawn",
         data: {
           cardId: drawnCardId,
           remainingDrawPile: nextDeck?.drawPile.length ?? 0,
           completedGroupIds,
         },
       });
+      const remaining = missionDraw ? nextState.environs[missionDraw.environId]?.missionGroups
+        .filter(g => g.role === state.activeTurnRole && !g.aborted) ?? [] : [];
+      if (!pending.length && missionDraw && (bonus || !remaining.length || missionDraw.drawCount >= drawLimit)) {
+        if (!bonus && remaining.some(g => bonusCount(g) > 0)) {
+          return { state: { ...nextState, hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
+            activeDecisionKind: "missions.bonusOrder", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          } as S, events, terminal: false, outcome: null };
+        }
+        // Continuing at the limit still earns the deferred result at the accumulated letter count.
+        if (!bonus && remaining.some(g => {
+          const def = state.missionDefsByKey?.[g.role + ":" + g.missionCode];
+          return def && g.accumulatedLetters >= def.minLetters;
+        })) {
+          const deferred = step(nextState, { type: "missions.bonusOrder", data: { groupIds: [] } }, chance);
+          return { ...deferred, events: [...events, ...deferred.events] };
+        }
+        const cleanup = step(nextState, { type: "missions.drawOrStop",
+          data: { decision: "stop", environId: missionDraw.environId } }, chance);
+        return { ...cleanup, events: [...events, ...cleanup.events] };
+      }
       return { state: nextState, events, terminal: false, outcome: null };
     }
 

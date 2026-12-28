@@ -549,7 +549,7 @@ export function buildLegalActionSpace(
           }
         }
         actions.push(...enumerateMilitaryMoveActions(allEnvirons, movedSet, role));
-        actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, movedSet, role));
+        actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
         actions.push({ type: "ops.move", data: { pass: true } });
         return createLegalActionSpace(actions);
       }
@@ -928,7 +928,11 @@ export function buildLegalActionSpace(
 
       case "missions.drawOrStop": {
         const target = typeof ctx["environId"] === "string" ? { environId: ctx["environId"] } : {};
-        actions.push({ type: "missions.drawOrStop", data: { ...target, decision: "draw" } });
+        const count = ctx["drawCount"] ?? obs.missionDraw?.drawCount;
+        const limit = ctx["drawLimit"] ?? obs.missionDraw?.drawLimit;
+        if (typeof count !== "number" || typeof limit !== "number" || count < limit) {
+          actions.push({ type: "missions.drawOrStop", data: { ...target, decision: "draw" } });
+        }
         if (ctx["canStopEarly"] === true) {
           actions.push({ type: "missions.drawOrStop", data: { ...target, decision: "stop" } });
         }
@@ -1152,10 +1156,16 @@ export function buildLegalActionSpace(
     });
   }
   if (role === obs.activeTurnRole && ["mission", "missions", "active_missions"].includes(obs.phase)) {
-    const current = allEnvirons.find(env => env.missionGroups.some(g => g.role === role && !g.aborted));
+    const current = obs.missionDraw ? allEnvirons.find(env => env.id === obs.missionDraw?.environId)
+      : allEnvirons.find(env => env.missionGroups.some(g => g.role === role && !g.aborted));
+    if (current && (obs.activeDecisionKind === "missions.bonusOrder" ||
+        (obs.missionDraw && obs.missionDraw.drawCount >= obs.missionDraw.drawLimit))) {
+      const groupIds = current.missionGroups.filter(g => g.role === role && !g.aborted && !g.isCamp).map(g => g.id);
+      return buildLegalActionSpace(obs, rules, { kind: "missions.bonusOrder", context: { groupIds } });
+    }
     if (current) {
       return buildLegalActionSpace(obs, rules, {
-        kind: "missions.drawOrStop", context: { environId: current.id, canStopEarly: true },
+        kind: "missions.drawOrStop", context: { environId: current.id, canStopEarly: (obs.missionDraw?.drawCount ?? 0) > 0 },
       });
     }
   }
@@ -1168,7 +1178,7 @@ export function buildLegalActionSpace(
   ) {
     const movedSet = new Set<string>(obs.movedUnitIds ?? []);
     actions.push(...enumerateMilitaryMoveActions(allEnvirons, movedSet, role));
-    actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, movedSet, role));
+    actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
   }
 
   // 2. Military combat declarations where both sides have presence in an unresolved environ
@@ -1200,13 +1210,14 @@ export function buildLegalActionSpace(
     const resolvedSearches = new Set<string>(obs.resolvedSearchKeys ?? []);
     for (const env of allEnvirons) {
       const hasOwnMilitary = env.military.some((m) => m.role === role);
-      const hasOwnOperative = env.operatives.some((o) => o.role === role && o.lane !== "eliminated");
+      const hasOwnOperative = env.operatives.some(o => o.role === role && !o.disabledThisPhase &&
+        (o.lane === "mission_stack" || o.lane === "military_stack"));
       const hasDetectedEnemyOp = env.operatives.some(
-        (o) => o.role !== role && o.detected && o.lane !== "eliminated",
+        (o) => o.role !== role && o.detected && o.lane === "mission_stack",
       );
 
-      if ((hasOwnMilitary || hasOwnOperative) && hasDetectedEnemyOp) {
-        const searchType = hasOwnOperative ? "operative" : "military";
+      for (const searchType of ["military", "operative"] as const) {
+        if (!hasDetectedEnemyOp || !(searchType === "military" ? hasOwnMilitary : hasOwnOperative)) continue;
         if (!resolvedSearches.has(`${env.id}::${searchType}`)) {
           actions.push({
             type: "search.declare",

@@ -797,12 +797,16 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     const afterDecline = {
       ...base,
       obsSeq: base.obsSeq + 1,
+      movedOperativeIds: ["passenger"],
+      missionDraw: { environId: "env_1_a", drawCount: 1, drawLimit: 2 },
       phasingDeclinedCombatEnvironIds: ["env_1_a"],
     };
     const afterAdvance = {
       ...afterDecline,
       obsSeq: afterDecline.obsSeq + 1,
       phase: "search",
+      movedOperativeIds: [],
+      missionDraw: null,
       phasingDeclinedCombatEnvironIds: [] as readonly string[],
     };
 
