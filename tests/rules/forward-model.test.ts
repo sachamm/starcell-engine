@@ -3790,4 +3790,254 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       "Advancing from military_combat to search must clear disabledThisPhase",
     );
   });
+
+  it("5068952585: limits search.declare pass to the selected environ while keeping other searchable environs open", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
+      phase: "search",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_heg_1",
+                  role: "hegemony",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_ins_1",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: true,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: null,
+                  possessionCount: null,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+            {
+              id: "env_1_b",
+              planetId: "planet_1",
+              military: [],
+              operatives: [
+                {
+                  id: "op_heg_2",
+                  role: "hegemony",
+                  environId: "env_1_b",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_ins_2",
+                  role: "insurgent",
+                  environId: "env_1_b",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: true,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: null,
+                  possessionCount: null,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("search-pass-env-seed", 1, 1));
+    // Passing on env_1_a consumes ONLY env_1_a and stays in "search" so env_1_b can still be searched!
+    const afterPass1 = step(
+      sim,
+      { type: "search.declare", data: { pass: true, environId: "env_1_a" } },
+      new RngChanceSource(deriveDecisionRng("search-pass-env-seed", 2, 1)),
+    );
+    assert.equal(afterPass1.state.phase, "search", "Must remain in search while env_1_b is still searchable");
+    assert.equal(afterPass1.state.resolvedSearchKeys?.includes("env_1_a::operative"), true);
+    assert.equal(afterPass1.state.resolvedSearchKeys?.includes("env_1_b::operative") ?? false, false);
+
+    // Searching env_1_b still executes cleanly
+    const afterSearch2 = step(
+      afterPass1.state,
+      { type: "search.declare", data: { environId: "env_1_b", searchType: "operative" } },
+      EnumeratingChanceSource.withFixedChoices([0]),
+    );
+    assert.equal(afterSearch2.events.some((e) => e.kind === "search.resolved" && e.data["environId"] === "env_1_b"), true);
+  });
+
+  it("5068952589: records detected_transport_arrival on unrevealed HQ relocation without confirming HQ", () => {
+    const rules = makeRules("province", "relocatable_extension");
+    const baseObs = makeObservedFixture("province", "relocatable_extension", "insurgent", 2);
+    const envOrigin = baseObs.planets[0]!.environs[0]!;
+    const envDest = baseObs.planets[1]!.environs[0]!;
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "end_of_player_turn",
+      activeTurnRole: "hegemony",
+      hq: {
+        mode: "relocatable_extension",
+        role: "insurgent",
+        destroyed: false,
+        locationEnvironId: envOrigin.id,
+        locationPlanetId: envOrigin.planetId,
+        hqRevealed: false,
+        inTransitDestinationPlanetId: envDest.planetId,
+        cooldownRemainingPlayerTurns: 4,
+        privateBalance: 4,
+      },
+      planets: baseObs.planets.map((p, idx) =>
+        idx === 1 ? { ...p, environs: p.environs.map((e) => ({ ...e, military: [] })) } : p,
+      ),
+    };
+    const sim = determinize(
+      obs,
+      rules,
+      {
+        hqLocationEnvironId: envOrigin.id,
+        hqLocationPlanetId: envOrigin.planetId,
+        hqRevealed: false,
+        hqInTransitDestinationEnvironId: envDest.id,
+        hqInTransitDestinationPlanetId: envDest.planetId,
+      },
+      deriveDecisionRng("hq-arr-detect-seed", 1, 1),
+    );
+
+    // Force arrivalDetected = true (Bernoulli outcome index 0 = true)
+    const res = step(
+      sim,
+      { type: "advance_phase" },
+      EnumeratingChanceSource.withFixedChoices([0]),
+    );
+    assert.equal(res.state.hq.hqRevealed, false, "Unrevealed HQ must stay unrevealed");
+    const hegView = projectSimStateForSide(res.state, "hegemony");
+    assert.equal(hegView.hq.mode, "relocatable_extension");
+    if (hegView.hq.mode === "relocatable_extension" && hegView.hq.role === "hegemony") {
+      const arrFact = hegView.hq.immutableFacts.find((f) => f.kind === "detected_transport_arrival");
+      assert.ok(arrFact !== undefined, "Hegemony must receive detected_transport_arrival fact");
+      assert.equal(arrFact.planetId, envDest.planetId);
+      assert.equal(
+        hegView.hq.immutableFacts.some((f) => f.kind === "hq_confirmed"),
+        false,
+        "Unrevealed HQ arrival must NOT emit hq_confirmed",
+      );
+    }
+  });
+
+  it("5068952595: applies active healing on turn.heal with medicOperativeId and skips healing on pass", () => {
+    const rules = makeRules("star_system", "disabled");
+    const baseObs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const envId = baseObs.planets[0]!.environs[0]!.id;
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "turn_start_heal",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          ...baseObs.planets[0]!,
+          environs: [
+            {
+              ...baseObs.planets[0]!.environs[0]!,
+              operatives: [
+                {
+                  id: "op_medic",
+                  role: "insurgent",
+                  environId: envId,
+                  lane: "mission_stack",
+                  wounds: 1,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_wounded",
+                  role: "insurgent",
+                  environId: envId,
+                  lane: "mission_stack",
+                  wounds: 2,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("turn-heal-seed", 1, 1));
+
+    // 1. turn.heal with medicOperativeId heals same-stack friendly operatives and advances to movement
+    const healRes = step(
+      sim,
+      { type: "turn.heal", data: { medicOperativeId: "op_medic" } },
+      new RngChanceSource(deriveDecisionRng("turn-heal-seed", 2, 1)),
+    );
+    assert.equal(healRes.state.phase, "movement");
+    assert.equal(healRes.state.environs[envId]!.operatives.find((o) => o.id === "op_medic")!.wounds, 0);
+    assert.equal(healRes.state.environs[envId]!.operatives.find((o) => o.id === "op_wounded")!.wounds, 0);
+    assert.equal(healRes.events.some((e) => e.kind === "turn.active_healing"), true);
+
+    // 2. turn.heal with pass: true leaves wounds untouched and advances to movement
+    const passRes = step(
+      sim,
+      { type: "turn.heal", data: { pass: true } },
+      new RngChanceSource(deriveDecisionRng("turn-heal-seed", 3, 1)),
+    );
+    assert.equal(passRes.state.phase, "movement");
+    assert.equal(passRes.state.environs[envId]!.operatives.find((o) => o.id === "op_medic")!.wounds, 1);
+    assert.equal(passRes.state.environs[envId]!.operatives.find((o) => o.id === "op_wounded")!.wounds, 2);
+  });
 });

@@ -129,12 +129,13 @@ const T3_PT4_PHASES = [
   "end_of_turn_checkpoint",
 ] as const;
 
-function appendHqConfirmedFact(
+function appendHqConfirmedFactFrom(
+  facts: readonly ObservedHqImmutableFactV2[],
   state: RulesState,
   environId: EnvironId,
   planetId: PlanetId | null,
 ): readonly ObservedHqImmutableFactV2[] {
-  const nextIdx = state.hq.immutableFacts.length + 1;
+  const nextIdx = facts.length + 1;
   const fact: ObservedHqImmutableFactV2 = {
     id: `fact_hq_confirmed_${state.turn}_${state.obsSeq}_${nextIdx}`,
     kind: "hq_confirmed",
@@ -144,7 +145,36 @@ function appendHqConfirmedFact(
     environId,
     text: `HQ confirmed at ${environId}, T${state.turn}`,
   };
-  return [...state.hq.immutableFacts, fact];
+  return [...facts, fact];
+}
+
+function appendHqConfirmedFact(
+  state: RulesState,
+  environId: EnvironId,
+  planetId: PlanetId | null,
+): readonly ObservedHqImmutableFactV2[] {
+  return appendHqConfirmedFactFrom(state.hq.immutableFacts, state, environId, planetId);
+}
+
+function appendHqTransportFact(
+  facts: readonly ObservedHqImmutableFactV2[],
+  state: RulesState,
+  kind: "detected_transport_departure" | "detected_transport_arrival",
+  planetId: PlanetId | null,
+): readonly ObservedHqImmutableFactV2[] {
+  const nextIdx = facts.length + 1;
+  const fact: ObservedHqImmutableFactV2 = {
+    id: `fact_${kind}_${state.turn}_${state.obsSeq}_${nextIdx}`,
+    kind,
+    turn: state.turn,
+    playerTurnOrdinal: state.galactic?.playerTurnOrdinal ?? state.turn,
+    ...(planetId !== null ? { planetId } : {}),
+    text:
+      kind === "detected_transport_departure"
+        ? `Transport departure detected${planetId !== null ? ` at ${planetId}` : ""}, T${state.turn}`
+        : `Transport arrival detected${planetId !== null ? ` at ${planetId}` : ""}, T${state.turn}`,
+  };
+  return [...facts, fact];
 }
 
 /**
@@ -981,8 +1011,8 @@ function advancePhaseStep<S extends RulesState>(
   let nextEnvirons = state.environs;
   let nextPlanets = state.planets;
 
-  // 0. Natural healing before advancing past `turn_end_heal` (T1) or `active_healing` (T2/T3)
-  if (state.phase === "turn_end_heal" || state.phase === "active_healing") {
+  // 0. Natural healing before advancing past end-of-turn healing (`turn_end_heal` T1 / `end_of_player_turn` T2-T3)
+  if (state.phase === "turn_end_heal" || state.phase === "end_of_player_turn") {
     nextEnvirons = applyForwardModelNaturalHealing(nextEnvirons, state.activeTurnRole);
   }
 
@@ -1015,9 +1045,24 @@ function advancePhaseStep<S extends RulesState>(
     } else {
       const arrivalDetected = chance.resolve(makeBernoulliNode(`hq_arr_${dstEnvId}`, 0.25));
       const keepRevealed = state.hq.hqRevealed && (state.hq.departureDetected || arrivalDetected);
-      const nextFacts = keepRevealed
-        ? appendHqConfirmedFact(state, dstEnvId, state.hq.inTransitDestinationPlanetId)
-        : state.hq.immutableFacts;
+      let nextFacts = state.hq.immutableFacts;
+      // Record generic planet-level arrival detection independently of HQ confirmation (5068952589)
+      if (arrivalDetected) {
+        nextFacts = appendHqTransportFact(
+          nextFacts,
+          state,
+          "detected_transport_arrival",
+          state.hq.inTransitDestinationPlanetId,
+        );
+      }
+      if (keepRevealed) {
+        nextFacts = appendHqConfirmedFactFrom(
+          nextFacts,
+          state,
+          dstEnvId,
+          state.hq.inTransitDestinationPlanetId,
+        );
+      }
       nextHq = {
         ...state.hq,
         locationEnvironId: dstEnvId,
@@ -1803,10 +1848,146 @@ export function step<S extends RulesState>(
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
+    case "turn.heal": {
+      if (data["pass"] === true) {
+        return advancePhaseStep(state, chance, events);
+      }
+      const medicId =
+        typeof data["medicOperativeId"] === "string" ? data["medicOperativeId"] : undefined;
+      const possessionId =
+        typeof data["possessionId"] === "string" ? data["possessionId"] : undefined;
+
+      let healerEnvId: EnvironId | null = null;
+      let healerRole: Role | null = null;
+      let healerLane: "mission_stack" | "military_stack" | null = null;
+      let healerId: string | null = null;
+
+      for (const [eid, env] of Object.entries(state.environs)) {
+        for (const op of env.operatives) {
+          if (
+            op.role !== state.activeTurnRole ||
+            (op.lane !== "mission_stack" && op.lane !== "military_stack")
+          ) {
+            continue;
+          }
+          if (
+            (medicId !== undefined && op.id === medicId) ||
+            (possessionId !== undefined && op.ownedPossessionIds?.includes(possessionId))
+          ) {
+            healerEnvId = eid;
+            healerRole = op.role;
+            healerLane = op.lane;
+            healerId = op.id;
+            break;
+          }
+        }
+        if (healerEnvId !== null) break;
+      }
+
+      let workingState: S = state;
+      if (healerEnvId !== null && healerRole !== null && healerLane !== null && healerId !== null) {
+        const env = state.environs[healerEnvId]!;
+        const healedIds: string[] = [];
+        const nextOps = env.operatives.map((op) => {
+          if (op.role === healerRole && op.lane === healerLane && op.wounds > 0) {
+            healedIds.push(op.id);
+            return { ...op, wounds: 0 };
+          }
+          return op;
+        });
+        if (healedIds.length > 0) {
+          workingState = {
+            ...state,
+            environs: {
+              ...state.environs,
+              [healerEnvId]: { ...env, operatives: nextOps },
+            },
+          } as S;
+          events.push({
+            kind: "turn.active_healing",
+            data: { healerId, environId: healerEnvId, healedIds },
+          });
+        }
+      }
+      return advancePhaseStep(workingState, chance, events);
+    }
+
     case "search.declare":
     case "hq.sweep": {
       if (data["pass"] === true) {
-        return advancePhaseStep(state, chance, events);
+        const passEnvId = data["environId"] as EnvironId | undefined;
+        if (passEnvId === undefined) {
+          return advancePhaseStep(state, chance, events);
+        }
+        // Limit pass to the selected environ; advance out of search only if no other searchable environ remains (5068952585)
+        const existingKeys = new Set<string>(state.resolvedSearchKeys ?? []);
+        existingKeys.add(`${passEnvId}::operative`);
+        existingKeys.add(`${passEnvId}::military`);
+        if (action.type === "hq.sweep") {
+          existingKeys.add(`${passEnvId}::hq_sweep::character`);
+          existingKeys.add(`${passEnvId}::hq_sweep::military`);
+        }
+        const nextResolvedSearchKeys = [...existingKeys];
+
+        const searchRole: Role =
+          action.type === "hq.sweep"
+            ? "hegemony"
+            : ((data["searchingRole"] as Role | undefined) ??
+                (state.activeTurnRole === "insurgent" ? "hegemony" : "insurgent"));
+
+        let hasOtherSearchableEnviron = false;
+        for (const [eid, e] of Object.entries(state.environs)) {
+          if (eid === passEnvId) continue;
+          const hasOwnMil = e.unitIds.some((uid) => state.units[uid]?.role === searchRole);
+          const hasOwnOp = e.operatives.some(
+            (o) =>
+              o.role === searchRole &&
+              (o.lane === "mission_stack" || o.lane === "military_stack") &&
+              !o.disabledThisPhase,
+          );
+          if (!hasOwnMil && !hasOwnOp) continue;
+          if (action.type === "hq.sweep") {
+            if (
+              (hasOwnOp && !existingKeys.has(`${eid}::hq_sweep::character`)) ||
+              (hasOwnMil && !existingKeys.has(`${eid}::hq_sweep::military`))
+            ) {
+              hasOtherSearchableEnviron = true;
+              break;
+            }
+          } else {
+            const hasDetectedEnemy = e.operatives.some(
+              (o) => o.role !== searchRole && o.detected && o.lane === "mission_stack",
+            );
+            if (
+              hasDetectedEnemy &&
+              ((hasOwnOp && !existingKeys.has(`${eid}::operative`)) ||
+                (hasOwnMil && !existingKeys.has(`${eid}::military`)))
+            ) {
+              hasOtherSearchableEnviron = true;
+              break;
+            }
+          }
+        }
+
+        events.push({ kind: "search.passed", data: { environId: passEnvId } });
+        if (hasOtherSearchableEnviron) {
+          return {
+            state: {
+              ...state,
+              ...clearDecisionMetadata(state),
+              obsSeq: state.obsSeq + 1,
+              resolvedSearchKeys: nextResolvedSearchKeys,
+            } as S,
+            events,
+            terminal: false,
+            outcome: null,
+          };
+        }
+        return advancePhaseStep(
+          { ...state, resolvedSearchKeys: nextResolvedSearchKeys } as S,
+          chance,
+          events,
+        );
       }
       const environId = data["environId"] as EnvironId | undefined;
       if (environId === undefined) {
@@ -2134,6 +2315,14 @@ export function step<S extends RulesState>(
       const cost = state.tier === "galactic" ? 4 : 2;
       const cooldown = state.tier === "galactic" ? 8 : 4;
       const departureDetected = chance.resolve(makeBernoulliNode(`hq_dep_${dstEnvId}`, 0.25));
+      const nextFacts = departureDetected
+        ? appendHqTransportFact(
+            state.hq.immutableFacts,
+            state,
+            "detected_transport_departure",
+            state.hq.locationPlanetId,
+          )
+        : state.hq.immutableFacts;
 
       const nextState = {
         ...state,
@@ -2145,6 +2334,7 @@ export function step<S extends RulesState>(
           departureDetected,
           cooldownRemainingPlayerTurns: cooldown,
           insurgentPrivateBalance: Math.max(0, state.hq.insurgentPrivateBalance - cost),
+          immutableFacts: nextFacts,
         },
       } as S;
 
