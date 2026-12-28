@@ -457,6 +457,7 @@ export function buildGalacticPrompt(
         planetId: pendingSecret.planetId,
         choiceKind: choice.kind,
         requiredCount: choice.requiredCount,
+        ...(choice.allowedCounts !== undefined ? { allowedCounts: choice.allowedCounts } : {}),
         // Never the raw feasible IDs: they would identify concealed units to the other seat.
         options: Object.freeze(getSeatVisibleSecretChoiceOptions(state, choice)),
       }),

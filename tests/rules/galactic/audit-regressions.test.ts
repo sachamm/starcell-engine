@@ -198,6 +198,60 @@ describe("Galactic audit — Planetary Secret choices stay with the entitled sea
     assert.equal(statuses.filter((s) => s === "eliminated").length, 1);
   });
 
+  it("projects both subversion counts only to the owner and resolves either alternative", () => {
+    const base = searchState([{
+      kind: "subvert_enemy_units",
+      chooser: "non_phasing",
+      removeOptions: [{ unitCategory: "line", count: 1 }, { unitCategory: "militia", count: 2 }],
+      spawnUnitCategory: "insurgent_garrison",
+      matchEnvironType: true,
+      onOverStack: "withhold",
+    }]);
+    const pending = revealExpectingChoice({
+      ...base,
+      unitTemplates: {
+        ...base.unitTemplates,
+        heg_elite: { ...base.unitTemplates["heg_elite"]!, category: "line" },
+        heg_vet: { ...base.unitTemplates["heg_vet"]!, category: "militia" },
+      },
+      units: {
+        u_line: unit("u_line", "heg_elite", "hegemony", "p_18", false),
+        u_m1: unit("u_m1", "heg_vet", "hegemony", "p_18", false),
+        u_m2: unit("u_m2", "heg_vet", "hegemony", "p_18", false),
+      },
+    }, REVEAL, { role: "hegemony", choiceKind: "subvert_enemy_units" });
+    const prompt = buildGalacticPrompt(pending, "secret")!;
+    assert.deepEqual(prompt.context["allowedCounts"], [1, 2]);
+    const game = {
+      ...createInitialGameState({ campaignId: "test", scenarioId: "scn", seed: 1 }),
+      activeDecisionWindow: { mode: "single" as const, prompt },
+    };
+    const ctx = projectPrompts(game, "hegemony").visiblePrompts[0]!.context;
+    assert.equal(ctx["requiredCount"], 1);
+    assert.deepEqual(ctx["allowedCounts"], [1, 2]);
+    assert.deepEqual(ctx["options"], ["u_line", "u_m1", "u_m2"]);
+    const other = projectPrompts(game, "insurgent");
+    assert.equal(other.visiblePrompts.length, 0);
+    assert.doesNotMatch(JSON.stringify(other), /allowedCounts|u_line|u_m1|u_m2/);
+    for (const chosenUnitIds of [["u_line"], ["u_m1", "u_m2"]]) {
+      const action = { ...REVEAL, chosenUnitIds };
+      assert.equal(validateGalacticAction(pending, action, "hegemony").valid, true);
+      const done = applyGalacticAction(pending, action, "hegemony").state;
+      assert.equal(done.pendingSecretResolution, null);
+      for (const id of Object.keys(pending.units)) {
+        assert.equal(done.units[id]?.status, chosenUnitIds.includes(id) ? "eliminated" : "on_map");
+      }
+    }
+  });
+
+  it("falls back to requiredCount when alternative counts are missing or malformed", () => {
+    for (const allowedCounts of [undefined, [], "2", [0], [-1], [1.5], [1, "u_hidden"], [Infinity]]) {
+      assert.deepEqual(projectPromptContext("galactic.revealSecret", {
+        requiredCount: 1, allowedCounts,
+      }), { requiredCount: 1 });
+    }
+  });
+
   it("samples concealed secret targets within the selected subversion alternative", () => {
     // Exercise the executor's phasing chooser path directly. Authored subversion
     // currently binds the non-phasing owner, who can see their own units.
@@ -221,7 +275,9 @@ describe("Galactic audit — Planetary Secret choices stay with the entitled sea
         c: unit("c", "heg_vet", "hegemony", "p_18", false),
       },
     }, REVEAL, { role: "insurgent", choiceKind: "subvert_enemy_units" });
-    assert.deepEqual(buildGalacticPrompt(pending, "p")?.context["options"], ["concealed"]);
+    const projected = projectPromptContext("galactic.revealSecret", buildGalacticPrompt(pending, "p")!.context);
+    assert.deepEqual(projected["allowedCounts"], [1, 2]);
+    assert.deepEqual(projected["options"], ["concealed"]);
     for (const expected of [["a"], ["b", "c"]]) {
       const action = { ...REVEAL, chosenUnitIds: expected.map(() => "concealed") };
       assert.equal(validateGalacticAction(pending, action, "insurgent").valid, true);
@@ -556,6 +612,7 @@ describe("Galactic audit — Planetary Secret choices stay with the entitled sea
     const ctx = insurgentProjected.visiblePrompts[0]!.context;
     assert.equal(ctx["planetId"], "p_18");
     assert.equal(ctx["choiceKind"], "eliminate_enemy_units");
+    assert.equal("allowedCounts" in ctx, false);
     assert.equal(ctx["requiredCount"], 1);
     assert.deepEqual(ctx["options"], [CONCEALED_CHOICE_ID]);
     assert.equal("feasibleOptionIds" in ctx, false);

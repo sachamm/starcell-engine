@@ -164,7 +164,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "galactic.revealAssignment": new Set(["turn", "exhausted", "willLiftRestrictions"]),
   "galactic.reconstructAssignments": new Set(["turn", "exhausted", "willLiftRestrictions"]),
   "galactic.emergencyMove": new Set(["turn", "provinceId", "eligibleUnitIds"]),
-  "galactic.revealSecret": new Set(["planetId", "environId", "choiceKind", "requiredCount", "options"]),
+  "galactic.revealSecret": new Set(["planetId", "environId", "choiceKind", "requiredCount", "allowedCounts", "options"]),
   "galactic.archiveRemoveTrap": new Set(["planetId"]),
   "galactic.declareAtrocity": new Set(["planetId", "environId", "turn"]),
   "galactic.questionPrisoner": new Set(["interrogatorId", "prisonerId", "mode"]),
@@ -258,6 +258,17 @@ function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unk
   }
 
   // Enforce strict expected runtime type per prompt key BEFORE any recursive processing.
+  if (key === "allowedCounts") {
+    if (!Array.isArray(value) || value.length === 0) return undefined;
+    // Reject the entire list if malformed so clients can fall back to requiredCount.
+    const counts: number[] = [];
+    for (const count of value) {
+      if (!Number.isSafeInteger(count) || count < 1) return undefined;
+      counts.push(count);
+    }
+    return counts;
+  }
+
   if (NUMBER_PROMPT_KEYS.has(key)) {
     if (typeof value !== "number") {
       return undefined;
