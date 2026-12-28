@@ -72,7 +72,7 @@ export function resolveCardEvent<S extends RulesState>(
 export function applyMissionEffects<S extends RulesState>(
   state: S, env: RulesEnvironState, target: RulesEnvironState["missionGroups"][number], effects: readonly Effect[],
   chance: ChanceSource, events: ForwardModelEvent[], step: typeof import("./step.js").step,
-  cardId = "", event?: ActionEventDef, woundTarget?: string,
+  cardId = "", event?: ActionEventDef, operativeTargets?: readonly string[],
 ): S {
   const role = target.role;
   const enemy = role === "insurgent" ? "hegemony" : "insurgent";
@@ -136,6 +136,7 @@ export function applyMissionEffects<S extends RulesState>(
   let pendingChoice: RulesState["pendingEffectChoice"];
   let pendingTargets: string[] | undefined;
   let targetKind: "unit" | "operative" = "unit";
+  let requiredCount = 1;
   let chooser = role;
   let selection = state.optionContext?.["selected"];
   let encounter: Record<string, unknown> | undefined;
@@ -266,9 +267,32 @@ export function applyMissionEffects<S extends RulesState>(
           state = { ...state, unavailablePossessionIds: [...confiscated] };
         }
         break;
-      case "kill_operatives":
-        for (const id of target.memberIds.slice(0, e.count === "all" ? undefined : e.count)) killed.add(id);
+      case "kill_operatives": {
+        const ids = e.scope === "designated_target" ? [target.targetOperativeId] : target.memberIds;
+        const candidates = ops.filter(o => ids.includes(o.id) && !killed.has(o.id)).map(o => o.id).sort();
+        const count = e.count === "all" ? candidates.length : Math.min(e.count, candidates.length);
+        if (!count) break;
+        if (count < candidates.length && e.chooser !== "random" && !operativeTargets) {
+          chooser = e.chooser === "non_phasing" ? enemy : role;
+          pendingTargets = candidates;
+          requiredCount = count;
+          targetKind = "operative";
+          pendingChoice = { groupId: target.id, choices: [], remaining: [e, ...queue.splice(0)],
+            stage: cardId ? "event" : "failure" };
+          break;
+        }
+        if (operativeTargets) {
+          for (const id of operativeTargets) killed.add(id);
+          operativeTargets = undefined;
+        } else {
+          for (let i = 0; i < count; i++) {
+            const index = e.chooser === "random" && e.count !== "all" && candidates.length > 1
+              ? roll("kill_" + i, candidates.length) - 1 : 0;
+            killed.add(candidates.splice(index, 1)[0]!);
+          }
+        }
         break;
+      }
       case "wound_operative": {
         const members = e.target === "any_mission_operative_in_environ"
           ? [...new Set(missions.filter(g => g.role === role && !g.aborted).flatMap(g => g.memberIds))].sort()
@@ -276,7 +300,7 @@ export function applyMissionEffects<S extends RulesState>(
         const candidates = members.filter(id => !killed.has(id) && ops.some(op =>
           op.id === id && op.lane === "mission_stack"));
         if (!candidates.length) break;
-        if (e.chooser !== "random" && candidates.length > 1 && !woundTarget) {
+        if (e.chooser !== "random" && candidates.length > 1 && !operativeTargets) {
           chooser = e.chooser === "non_phasing" ? enemy : role;
           pendingTargets = [...candidates].sort();
           targetKind = "operative";
@@ -284,9 +308,9 @@ export function applyMissionEffects<S extends RulesState>(
             stage: cardId ? "event" : "failure" };
           break;
         }
-        const id = woundTarget ?? candidates[e.chooser === "random" && candidates.length > 1
+        const id = operativeTargets?.[0] ?? candidates[e.chooser === "random" && candidates.length > 1
           ? roll("wound", candidates.length) - 1 : 0]!;
-        woundTarget = undefined;
+        operativeTargets = undefined;
         ops = ops.map(o => {
           if (o.id !== id) return o;
           const wounds = o.wounds + e.wounds;
@@ -348,7 +372,7 @@ export function applyMissionEffects<S extends RulesState>(
     ops = result.operatives;
   }
   const eliminated = { ...(state.eliminatedOperativesByRole ?? { insurgent: 0, hegemony: 0 }) };
-  eliminated[role] += killed.size;
+  for (const op of env.operatives) if (killed.has(op.id)) eliminated[op.role]++;
   const environs = { ...state.environs, [env.id]: { ...env, operatives: ops, missionGroups: missions } };
   if (removeCamps) removePlanetCamps(environs, planet.environIds);
   let next: S = { ...state, ...(used.size && { oncePerGameCreaturesUsed: [...used] }), missionEventHistory: history, eliminatedOperativesByRole: eliminated,
@@ -371,7 +395,7 @@ export function applyMissionEffects<S extends RulesState>(
   if (pendingChoice) return { ...next, pendingMissionCard: cardId || null, pendingEffectChoice: pendingChoice,
     hasActiveDecision: true, activeDecisionOwnerRole: chooser, activeDecisionKind: pendingTargets ? "missions.chooseTarget" : "event.chooseOption",
     activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
-    optionContext: pendingTargets ? { environId: env.id, eligibleTargetIds: pendingTargets, targetKind } :
+    optionContext: pendingTargets ? { environId: env.id, eligibleTargetIds: pendingTargets, targetKind, ...(requiredCount > 1 && { requiredCount }) } :
       { environId: env.id, ...(event && { eventId: event.id }),
       options: pendingChoice.choices.map(o => o.id) } };
   if (search) return { ...next, pendingMissionCard: cardId || null, hasActiveDecision: true,

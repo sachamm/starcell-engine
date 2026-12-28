@@ -1425,7 +1425,7 @@ export function buildLegalActionSpace(
           ? (ctx["eligibleTargetIds"] as readonly string[])
           : [];
         const required = ctx["requiredCount"];
-        if (ctx["targetKind"] === "prisoner" && typeof required === "number" && required > 0) {
+        if ((ctx["targetKind"] === "prisoner" || ctx["targetKind"] === "operative") && typeof required === "number" && required > 0) {
           const visit = (start: number, operativeIds: string[]) => {
             if (operativeIds.length === required) {
               actions.push({ type: "missions.chooseTarget", data: { operativeIds } });

@@ -2639,6 +2639,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.equal(projectSimStateForSide(boosted, "hegemony", rules).planets.flatMap(p => p.environs)
         .find(e => e.id === env.id)!.operatives[1]!.statModifiers, undefined);
     }
+    for (const delta of [-1, 1]) {
+      const modified: SimState = { ...shielded, operativeStatsById: {
+        ...shielded.operativeStatsById, op_inferior_def: { combat: 3, intelligence: 2, endurance: 2 } },
+        environs: { ...shielded.environs, [env.id]: { ...env, operatives: env.operatives.map(o =>
+          o.role === "insurgent" ? { ...o, statModifiers: [{ stat: "endurance", delta }] } : o) } } };
+      const result = step(modified, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([3, 5]));
+      assert.equal(result.state.environs[env.id]!.operatives.some(o => o.id === "op_inferior_def"), delta > 0);
+    }
     const guarded: typeof shielded = { ...shielded, environs: { ...shielded.environs, [env.id]: {
       ...env, operatives: env.operatives.map(o => ({ ...o, ownedPossessionIds: o.role === "insurgent" ? ["bodyguard_bot"] : [] })),
     } } };
@@ -3501,6 +3509,20 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const jam = buildLegalActionSpace(projectSimStateForSide(declared, "insurgent", jamRules), jamRules).enumerate().find(a =>
       (a.data?.["declaredItemIds"] as string[]).includes("ecm_scrambler"));
     assert.ok(jam);
+    const jamArea = declared.environs["env_1_a"]!;
+    const owner = jamArea.operatives.find(o => o.id === "op_target")!;
+    const item = declared.possessions!.find(p => p.id === "ecm_scrambler")!;
+    for (const appliesTo of ["owner", "owner_force"] as const) {
+      const group: SimState = { ...declared, operativeStatsById: {
+        op_target: { intelligence: 1, combat: 2, endurance: 3 }, other: { intelligence: 6, combat: 2, endurance: 3 } },
+        environs: { ...declared.environs, [jamArea.id]: { ...jamArea, size: 2, operatives: [...jamArea.operatives,
+          { ...owner, id: "other", ownedPossessionIds: [] }] } },
+        possessions: [{ ...item, modes: [{ ...item.modes[0]!, effects: [{ kind: "modify_stat",
+          stat: "intelligence", delta: 4, appliesTo, duration: "phase" }] }] }] };
+      const result: ReturnType<typeof step<SimState>> = step(group, jam, EnumeratingChanceSource.withFixedChoices([5, 0]));
+      assert.equal(result.events.find(e => e.kind === "search.resolved")?.data["hidingValue"],
+        appliesTo === "owner" ? 6 : 10);
+    }
     const jammed = step(declared, jam,
       EnumeratingChanceSource.withFixedChoices([5, 0]));
     assert.equal(jammed.events.find(e => e.kind === "search.resolved")?.data["hidingValue"],
@@ -6743,6 +6765,11 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const prompt = { kind: "ops.reorganize" as const, context: { eligibleEnvironIds: ["env_1_a"] } };
     const join = { type: "ops.reorganize", data: { environId: "env_1_a", militaryStackOperativeIds: ["guard"] } };
     assert.ok(buildLegalActionSpace(obs, rules, prompt).contains(join));
+    const original = sim.environs["env_1_a"]!;
+    const confirmed = step<SimState>({ ...sim, environs: { ...sim.environs, [original.id]: {
+      ...original, operatives: original.operatives.map(o => o.id === "guard" ? { ...o, detected: true } : o) } } },
+      { type: "ops.reorganize", data: { environId: original.id, missionStackOperativeIds: ["guard"] } }, chance);
+    assert.equal(confirmed.state.environs[original.id]!.operatives[1]!.detected, true);
     const joined = step(sim, join, chance).state;
     assert.equal(joined.environs["env_1_a"]!.operatives[1]!.lane, "military_stack");
     const pair: SimState = { ...joined, phase: "movement", activeTurnRole: "hegemony",
@@ -7311,6 +7338,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         then: [{ kind: "set_loyalty", level: -2, allowTriggerRebellion: false }] }], chance, [], step);
     assert.equal(gate(false).planets[planet.id]!.loyalty, -2);
     assert.equal(gate(true).planets[planet.id]!.loyalty, defended.planets[planet.id]!.loyalty);
+    const party = { ...searchArea, operatives: [...searchArea.operatives, { ...member, id: "third" }],
+      missionGroups: [{ ...searchArea.missionGroups[0]!, memberIds: ["op", "other", "third"] }] };
+    const kill = (chooser: "random" | "non_phasing") => applyMissionEffects<SimState>(
+      defended, party, party.missionGroups[0]!, [
+        { kind: "kill_operatives", scope: "mission_group", count: 2, chooser },
+        { kind: "set_loyalty", level: -2, allowTriggerRebellion: false },
+      ], EnumeratingChanceSource.withFixedChoices([2, 1]), [], step, card.id);
+    const choice = kill("non_phasing");
+    assert.equal(choice.activeDecisionOwnerRole, "hegemony");
+    assert.equal(choice.planets[planet.id]!.loyalty, 0);
+    const killOptions = buildLegalActionSpace(projectSimStateForSide(choice, "hegemony", rules), rules).enumerate();
+    assert.equal(killOptions.length, 3);
+    const chosen = step(choice, { type: "missions.chooseTarget", data: { operativeIds: ["other", "third"] } }, chance).state;
+    assert.deepEqual(chosen.environs[env.id]!.operatives.map(o => o.id), ["op"]);
+    assert.equal(chosen.planets[planet.id]!.loyalty, -2);
+    assert.deepEqual(kill("random").environs[env.id]!.operatives.map(o => o.id), ["op"]);
     const wound = applyMissionEffects<SimState>(defended, searchArea, searchArea.missionGroups[0]!, [
       { kind: "wound_operative", target: "any_mission_operative_in_environ", wounds: 1, chooser: "non_phasing" },
       { kind: "set_loyalty", level: -2, allowTriggerRebellion: false },

@@ -1,3 +1,4 @@
+import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import { allowsSameCardRebellion } from "../policies/index.js";
 import { detectionBaseDelta } from "../../core/catalog.js";
 /**
@@ -1440,14 +1441,14 @@ export function step<S extends RulesState>(
   }
 
   function resumeEffects(state: S, envId: string, continuation: NonNullable<RulesState["pendingEffectChoice"]>,
-    effects: NonNullable<RulesState["pendingEffectChoice"]>["remaining"], woundTarget?: string): ForwardStepResult<S> {
+    effects: NonNullable<RulesState["pendingEffectChoice"]>["remaining"], operativeTargets?: readonly string[]): ForwardStepResult<S> {
     const env = state.environs[envId];
     const target = env?.missionGroups.find(g => g.id === continuation.groupId);
     if (!env || !target) return { state, events, terminal: false, outcome: null };
     const cardId = state.pendingMissionCard ?? "";
     const resumed = applyMissionEffects<S>({ ...state, ...clearDecisionMetadata(state),
       pendingEffectChoice: null, optionContext: null, pendingMissionCard: null },
-      env, target, effects, chance, events, step, cardId, undefined, woundTarget);
+      env, target, effects, chance, events, step, cardId, undefined, operativeTargets);
     if (resumed.hasActiveDecision) return { state: { ...resumed, obsSeq: state.obsSeq + 1 },
       events, terminal: false, outcome: null };
     const result = step<S>({ ...resumed, pendingMissionCard: cardId || null },
@@ -1929,7 +1930,7 @@ export function step<S extends RulesState>(
         const ops = env.operatives.map(op => {
           if (op.role !== state.activeTurnRole || (op.lane !== "mission_stack" && op.lane !== "military_stack")) return op;
           if (Array.isArray(military) && military.includes(op.id)) return { ...op, lane: "military_stack" as const };
-          if (Array.isArray(mission) && mission.includes(op.id)) return { ...op, lane: "mission_stack" as const, detected: false };
+          if (op.lane !== "mission_stack" && Array.isArray(mission) && mission.includes(op.id)) return { ...op, lane: "mission_stack" as const, detected: false };
           return op;
         });
         environs[env.id] = { ...env, operatives: applyMissionStackContagion(ops, state.activeTurnRole) };
@@ -3047,30 +3048,9 @@ export function step<S extends RulesState>(
       const group = env?.missionGroups.find(g => g.id === data["targetGroupId"]);
       const hidingOps = env?.operatives.filter(op => op.role !== searchingRole && op.lane === "mission_stack" &&
         (!group?.memberIds || group.memberIds.includes(op.id))) ?? [];
-      let computedHidingValue: number;
-      if (typeof data["hidingValue"] === "number") {
-        computedHidingValue = data["hidingValue"];
-      } else if (action.type === "hq.sweep") {
-        computedHidingValue = (env?.hidingCapacity ?? 2) + 2;
-      } else if (env !== undefined) {
-        // 5069363208: Match buildSearchProfile() exact formula:
-        // max(hider.intelligence) + environ.size - hidingOperativeCount
-        let maxIntelligence = 0;
-        for (const op of hidingOps) {
-          const effInt =
-            state.operativeStatsById?.[op.id]?.intelligence ??
-            state.operativeIntelligenceById?.[op.id] ??
-            1;
-          if (effInt > maxIntelligence) {
-            maxIntelligence = effInt;
-          }
-        }
-        const environSize = env.size ?? env.hidingCapacity ?? 1;
-        computedHidingValue = maxIntelligence + environSize - hidingOps.length;
-      } else {
-        computedHidingValue = 1;
-      }
-
+      let hidingBonus = 0;
+      let forceIntelligence = 0;
+      const ownerIntelligence = new Map<string, number>();
       const spentItems = new Set<string>();
       const declared = responding ? action.data?.["declaredItemIds"] : undefined;
       const declaredItemIds = Array.isArray(declared) ? [...new Set(declared.filter((id): id is string =>
@@ -3082,7 +3062,12 @@ export function step<S extends RulesState>(
           for (const effect of mode.effects) {
             if (effect.kind === "modify_stat" && (effect.stat === "intelligence" || effect.stat === "hiding") &&
                 (!effect.searcherKinds || effect.searcherKinds.includes(isMilitarySearch ? "military" : "operative"))) {
-              computedHidingValue += effect.delta;
+              if (effect.stat === "hiding") hidingBonus += effect.delta;
+              else if (effect.appliesTo === "owner_force") forceIntelligence += effect.delta;
+              else {
+                const owner = hidingOps.find(op => op.ownedPossessionIds?.includes(id))!;
+                ownerIntelligence.set(owner.id, (ownerIntelligence.get(owner.id) ?? 0) + effect.delta);
+              }
             }
           }
         }
@@ -3096,6 +3081,31 @@ export function step<S extends RulesState>(
           events.push({ kind: "possession.breakdown_roll", data: { possessionId: id, modeId: mode.id, roll, brokeDown } });
         }
       }
+      let computedHidingValue: number;
+      if (typeof data["hidingValue"] === "number") {
+        computedHidingValue = data["hidingValue"];
+      } else if (action.type === "hq.sweep") {
+        computedHidingValue = (env?.hidingCapacity ?? 2) + 2;
+      } else if (env !== undefined) {
+        // 5069363208: Match buildSearchProfile() exact formula:
+        // max(hider.intelligence) + environ.size - hidingOperativeCount
+        let maxIntelligence = 0;
+        for (const op of hidingOps) {
+          const base = state.operativeStatsById?.[op.id]?.intelligence ?? state.operativeIntelligenceById?.[op.id] ?? 1;
+          const effInt = getEffectiveOperativeStat({ wounds: op.wounds, activeModifiers: op.statModifiers ?? [] },
+            base, "intelligence", { searcherKind: isMilitarySearch ? "military" : "operative" }) +
+            (ownerIntelligence.get(op.id) ?? 0) + forceIntelligence;
+          if (effInt > maxIntelligence) {
+            maxIntelligence = effInt;
+          }
+        }
+        const environSize = env.size ?? env.hidingCapacity ?? 1;
+        computedHidingValue = maxIntelligence + environSize - hidingOps.length;
+      } else {
+        computedHidingValue = 1;
+      }
+
+      computedHidingValue += hidingBonus;
       const searchCell = lookupSearchCell(
         computedSearchValue,
         computedHidingValue,
@@ -3562,9 +3572,13 @@ export function step<S extends RulesState>(
       const id = data["targetId"];
       const eligible = context?.["eligibleTargetIds"];
       const env = state.environs[String(context?.["environId"])];
-      if (env && Array.isArray(eligible) && context?.["targetKind"] === "operative" && state.pendingEffectChoice &&
-          typeof id === "string" && eligible.includes(id)) {
-        return resumeEffects(state, env.id, state.pendingEffectChoice, state.pendingEffectChoice.remaining, id);
+      if (env && Array.isArray(eligible) && context?.["targetKind"] === "operative" && state.pendingEffectChoice) {
+        const ids = Array.isArray(data["operativeIds"]) ? data["operativeIds"] : [id];
+        if (ids.length !== (context["requiredCount"] ?? 1) || new Set(ids).size !== ids.length ||
+            !ids.every(uid => typeof uid === "string" && eligible.includes(uid))) {
+          return { state, events, terminal: false, outcome: null };
+        }
+        return resumeEffects(state, env.id, state.pendingEffectChoice, state.pendingEffectChoice.remaining, ids);
       }
       if (env && Array.isArray(eligible) && context?.["targetKind"] === "prisoner") {
         const ids = Array.isArray(data["operativeIds"]) ? data["operativeIds"] : [id];

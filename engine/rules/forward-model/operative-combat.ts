@@ -279,7 +279,9 @@ export function stepOperativeCombat<S extends RulesState>(
   for (const op of active) wounds.set(op.id, allocations?.[op.id] ?? (active.length === 1 ? defenderLoss : 0));
   for (const [id, count] of wounds) {
     const op = ops.find(o => o.id === id);
-    if (op && op.wounds + count >= (state.operativeStatsById?.[id]?.endurance ?? 3)) dispose(id, true);
+    if (op && op.wounds + count >= getEffectiveOperativeStat(
+      { wounds: op.wounds, activeModifiers: op.statModifiers ?? [] },
+      state.operativeStatsById?.[id]?.endurance ?? 3, "endurance")) dispose(id, true);
   }
   if (creature?.selfWoundColumn !== undefined) {
     attackerLoss += lookupOperativeCrtCell(creature.selfWoundColumn, roll("self"), state.tableOverrides).attackerWounds;
