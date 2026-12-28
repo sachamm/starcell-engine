@@ -13,6 +13,7 @@
  *   and `EnumeratingChanceSource`).
  */
 
+import { computeMaxFeasibleLossRemoval } from "../politics/state-helpers.js";
 import { applyMissionEffects, removePlanetCamps, resolveCardEvent } from "./mission-event.js";
 import { stepOperativeCombat } from "./operative-combat.js";
 import type { ActionPayload } from "../../core/actions.js";
@@ -345,7 +346,8 @@ export function evaluateForwardModelInstantVictory(
   state: RulesState,
   timing: "active_turn" | "interphase",
 ): ObservedTerminalOutcome | null {
-  if (state.instantVictory !== undefined) {
+  const suppressInstant = state.tier === "galactic" && state.variantFlags.graduatedEndgameWithoutInstantVictory;
+  if (!suppressInstant && state.instantVictory !== undefined) {
     const insWin =
       state.instantVictory.insurgent !== undefined &&
       evaluateForwardInstantPredicate(state, state.instantVictory.insurgent);
@@ -376,7 +378,7 @@ export function evaluateForwardModelInstantVictory(
   // Galactic normative checkpoint victory precedence:
   // instant_all_operatives_neutralized > instant_exposed_hq_zero_planets > insurgent_territorial_threshold
   if (state.tier === "galactic") {
-    const allOpsNeutralized = evaluateForwardInstantPredicate(state, {
+    const allOpsNeutralized = !suppressInstant && evaluateForwardInstantPredicate(state, {
       kind: "min_operatives_neutralized",
       targetRole: "insurgent",
       count: "all",
@@ -393,7 +395,7 @@ export function evaluateForwardModelInstantVictory(
     const insControlledCount = state.planetOrder.filter(
       (pid) => state.planets[pid]?.actualController === "insurgent",
     ).length;
-    if (!state.variantFlags.disableExposedHqInstantDefeat && state.hq.mode !== "disabled" &&
+    if (!suppressInstant && !state.variantFlags.disableExposedHqInstantDefeat && state.hq.mode !== "disabled" &&
         state.hq.hqRevealed && insControlledCount === 0) {
       const base = evaluateForwardModelVictory(state, "instant_victory");
       return {
@@ -2463,23 +2465,19 @@ export function step<S extends RulesState>(
       const attackerLossPoints = crtCell.attackerLoss;
 
       const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
-      const removedIds = new Set<UnitId>();
-
-      // Whole-unit casualty fulfillment: maximize fulfilled strength without exceeding lossPoints.
-      for (const victimId of selectWholeUnitCasualties(defenderUnits, defenderLossPoints)) {
-        removedIds.add(victimId);
-        delete nextUnits[victimId];
-      }
-      for (const victimId of selectWholeUnitCasualties(attackerUnits, attackerLossPoints)) {
-        removedIds.add(victimId);
-        delete nextUnits[victimId];
-      }
+      const allocations = (["insurgent", "hegemony"] as const).flatMap(role => {
+        const units = role === "insurgent" ? insUnits : hegUnits;
+        const lossCeiling = role === attackerRole ? attackerLossPoints : defenderLossPoints;
+        const eligibleUnitStrengths = Object.fromEntries(units.map(u => [u.id, u.environCombat]));
+        const maxFeasibleRemoval = computeMaxFeasibleLossRemoval(Object.values(eligibleUnitStrengths), lossCeiling);
+        return maxFeasibleRemoval ? [{ role, context: { context: "military_combat", environId,
+          eligibleUnitIds: units.map(u => u.id), eligibleUnitStrengths, lossCeiling, maxFeasibleRemoval } }] : [];
+      });
 
       // Expire temporary combat disclosure on surviving originally-concealed units (5068849386):
       // reconceal with a rotated handle unless `persistInspectedMobileVisibility && unit.mobile`.
       const nextSeq = state.obsSeq + 1;
       for (const u of [...insUnits, ...hegUnits]) {
-        if (removedIds.has(u.id)) continue;
         if (!u.revealed) {
           if (state.persistInspectedMobileVisibility === true && u.mobile) {
             nextUnits[u.id] = { ...u, revealed: true };
@@ -2494,12 +2492,10 @@ export function step<S extends RulesState>(
         }
       }
 
-      const remainingUnitIds = env.unitIds.filter(id => !removedIds.has(id));
       const nextEnvOps = env.operatives.map(op =>
         leaders[op.role] === op.id ? { ...op, actedThisTurn: true } : op);
       const nextEnv: RulesEnvironState = {
         ...env,
-        unitIds: remainingUnitIds,
         operatives: nextEnvOps,
       };
 
@@ -2507,16 +2503,10 @@ export function step<S extends RulesState>(
         ...state.environs,
         [environId]: nextEnv,
       };
-      const nextPlanets =
-        removedIds.size > 0
-          ? recomputePlanetsControl(state, state.planets, nextEnvirons, nextUnits, [env.planetId])
-          : state.planets;
-
       const nextState = {
         ...state,
         ...clearDecisionMetadata(state),
         obsSeq: state.obsSeq + 1,
-        planets: nextPlanets,
         units: nextUnits,
         environs: nextEnvirons,
         resolvedCombatEnvironIds: state.rebellion?.inCombat ? state.resolvedCombatEnvironIds ?? [] : [...(state.resolvedCombatEnvironIds ?? []), environId],
@@ -2538,9 +2528,14 @@ export function step<S extends RulesState>(
           combatRoll,
           attackerLossPoints,
           defenderLossPoints,
-          removedCount: removedIds.size,
+          pendingLossRoles: allocations.map(a => a.role),
         },
       });
+      const [first, ...remaining] = allocations;
+      if (first) return { state: { ...nextState, hasActiveDecision: true, activeDecisionKind: "loss.allocate",
+        activeDecisionOwnerRole: first.role, activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        lossContext: first.context, pendingCombatLosses: { remaining, selected: [] } },
+        events, terminal: false, outcome: null };
       return resumeBattle(nextState, nextEnv, state.activeDecisionOrdinal, chance, events);
     }
 
@@ -2732,6 +2727,13 @@ export function step<S extends RulesState>(
         action.type === "hq.sweep"
           ? "hegemony"
           : (explicitSearcherRole ?? (hasDetectedOfActive ? opposingRole : state.activeTurnRole));
+
+      if (action.type === "search.declare" && env && !data["targetGroupId"]) {
+        return { state: { ...state, obsSeq: state.obsSeq + 1, hasActiveDecision: true,
+          activeDecisionOwnerRole: searchingRole === "insurgent" ? "hegemony" : "insurgent",
+          activeDecisionKind: "search.respond", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          searchResponseContext: { ...data, environId, searchType } }, events, terminal: false, outcome: null };
+      }
 
       // Compute searchValue & hidingValue via shared Search Table (5068566663)
       // Restrict operative search strength, auto-detection, and combat strictly to selected searcherIds (5068790370)
@@ -3752,9 +3754,9 @@ export function step<S extends RulesState>(
             } else if (effect.kind === "stop_rebellion") {
               const curPlanets = nextPlanets ?? state.planets;
               const planet = curPlanets[env.planetId];
-              if (planet !== undefined && planet.controlState !== "rebellion_stopped") {
+              if (planet && ["rebellion", "insurgent_controlled"].includes(normalizePlanetControlState(planet.controlState))) {
                 if (nextPlanets === null) nextPlanets = { ...state.planets };
-                nextPlanets[env.planetId] = { ...planet, controlState: "rebellion_stopped" };
+                nextPlanets[env.planetId] = { ...planet, controlState: "rebellion_stopped", loyalty: -2 };
               }
             } else if (effect.kind === "reveal_enemy_military") {
               const areas = effect.scope === "planet" ? planet?.environIds ?? [] : [eid];
@@ -3883,9 +3885,25 @@ export function step<S extends RulesState>(
 
     case "loss.allocate":
     case "stack.overflow": {
-      const requestedIds = Array.isArray(data["unitIds"])
+      let requestedIds = Array.isArray(data["unitIds"])
         ? (data["unitIds"] as readonly UnitId[])
         : [];
+      if (action.type === "loss.allocate" && state.pendingCombatLosses) {
+        const { selected, remaining } = state.pendingCombatLosses;
+        const eligible = state.lossContext?.["eligibleUnitIds"];
+        const strength = requestedIds.reduce((sum, id) => sum + (state.units[id]?.environCombat ?? 0), 0);
+        if (!Array.isArray(eligible) || requestedIds.some(id => !eligible.includes(id)) ||
+            new Set(requestedIds).size !== requestedIds.length || strength !== state.lossContext?.["maxFeasibleRemoval"]) {
+          return { state, events, terminal: false, outcome: null };
+        }
+        requestedIds = [...selected, ...requestedIds];
+        const [next, ...rest] = remaining;
+        if (next) return { state: { ...state, obsSeq: state.obsSeq + 1,
+          activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1, activeDecisionOwnerRole: next.role,
+          lossContext: next.context, pendingCombatLosses: { selected: requestedIds, remaining: rest } },
+          events, terminal: false, outcome: null };
+        state = { ...state, pendingCombatLosses: null };
+      }
       const removedIds: UnitId[] = [];
       const affectedPlanetIds: PlanetId[] = [];
       let nextUnits: Record<UnitId, RulesUnitState> | null = null;

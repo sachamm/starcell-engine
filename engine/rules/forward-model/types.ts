@@ -251,6 +251,11 @@ export interface RulesState {
     readonly units: readonly RulesUnitState[];
     readonly passengers: readonly ObservedOperative[];
   } | null;
+  /** Private simultaneous selections, never projected to the other player. */
+  readonly pendingCombatLosses?: {
+    readonly selected: readonly UnitId[];
+    readonly remaining: readonly { role: Role; context: Readonly<Record<string, unknown>> }[];
+  } | null;
   readonly lossContext?: Readonly<Record<string, unknown>> | null;
   readonly optionContext?: Readonly<Record<string, unknown>> | null;
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;

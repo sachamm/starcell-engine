@@ -41,6 +41,22 @@ import {
   type SimState,
 } from "../../engine/rules/forward-model/index.js";
 
+function resolveBattle(rules: PublicRules, state: SimState, action: Parameters<typeof step>[1], chance: Parameters<typeof step>[2]) {
+  let result = step(state, action, chance);
+  for (let i = 0; i < 2 && result.state.activeDecisionKind === "loss.allocate"; i++) {
+    const view = projectSimStateForSide(result.state, result.state.activeDecisionOwnerRole!, rules);
+    const next = step(result.state, buildLegalActionSpace(view, rules).enumerate()[0]!, chance);
+    result = { ...next, events: [...result.events, ...next.events] };
+  }
+  return result;
+}
+
+function searchWithoutItems(state: SimState, action: Parameters<typeof step>[1], chance: Parameters<typeof step>[2]) {
+  const pending = step(state, action, EnumeratingChanceSource.withFixedChoices([]));
+  assert.equal(pending.state.activeDecisionKind, "search.respond");
+  return step(pending.state, { type: "search.respond", data: { declaredItemIds: [] } }, chance);
+}
+
 function makeRules(tier: RulesTier, hqMode: HqMode): PublicRules {
   return {
     rulesHash: `rules_${tier}_${hqMode}`,
@@ -764,7 +780,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const expectedDefenderLoss = (sim: SimState): number => {
       const initHeg = Object.values(sim.units).filter((u) => u.role === "hegemony").length;
       const branches = enumerator.enumerateBranches((ch) =>
-        step(sim, { type: "combat.declare", data: { environId: "env_1_a", attack: true } }, ch),
+        resolveBattle(rules, sim, { type: "combat.declare", data: { environId: "env_1_a", attack: true } }, ch),
       );
       return branches.reduce((acc, b) => {
         const remHeg = Object.values(b.result.state.units).filter((u) => u.role === "hegemony").length;
@@ -1252,7 +1268,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("search-conseq-seed", 1, 1));
     const forcedChance = EnumeratingChanceSource.withFixedChoices([0]);
-    const res = step(
+    const res = searchWithoutItems(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "operative" } },
       forcedChance,
@@ -1601,7 +1617,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("single-crt-seed", 1, 1));
     const branches = enumerator.enumerateBranches((ch) =>
-      step(sim, { type: "combat.declare", data: { environId: "env_1_a", attack: true } }, ch),
+      resolveBattle(rules, sim, { type: "combat.declare", data: { environId: "env_1_a", attack: true } }, ch),
     );
 
     assert.equal(branches.length, 6, "Single CRT roll must yield exactly 6 branches (not 36)");
@@ -1711,7 +1727,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       resolvedSearchKeys: [],
     };
     const simS = determinize(searchObs, rules, {}, rng);
-    const afterS1 = step(
+    const afterS1 = searchWithoutItems(
       simS,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "military", searchValue: 4, hidingValue: 2 } },
       EnumeratingChanceSource.withFixedChoices([5]),
@@ -1766,7 +1782,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         possessionCount: 0, transportId: null, guardedById: null,
       }] } } };
     for (const [searchType, strength] of [["operative", 2], ["military", 3]] as const) {
-      const result = step(modified, { type: "search.declare", data: {
+      const result = searchWithoutItems(modified, { type: "search.declare", data: {
         environId: area.id, searchingRole: "hegemony", searchType, hidingValue: 4,
       } }, EnumeratingChanceSource.withFixedChoices([1]));
       assert.equal(result.events.find(e => e.kind === "search.resolved")!.data["searchValue"], strength);
@@ -1776,7 +1792,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(cell11.kind, "roll");
     assert.equal(cell11.threshold, 1);
     const branches = enumerator.enumerateBranches((ch) =>
-      step(
+      searchWithoutItems(
         sim,
         { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 1, hidingValue: 1 } },
         ch,
@@ -1797,7 +1813,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         return node.outcomes[0]!.value;
       },
     };
-    const autoRes = step(
+    const autoRes = searchWithoutItems(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 23, hidingValue: 1 } },
       spyChance,
@@ -1805,7 +1821,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(calls, 0, "auto_found must consume 0 chance draws");
     assert.equal(autoRes.events[0]!.data["found"], true);
 
-    const impRes = step(
+    const impRes = searchWithoutItems(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 1, hidingValue: 5 } },
       spyChance,
@@ -2585,7 +2601,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const search = { type: "search.declare", data: {
       environId: "env_1_a", searchType: "operative", searchValue: 23, hidingValue: 1,
     } };
-    const paired = step<SimState>(stack, search, EnumeratingChanceSource.withFixedChoices([]));
+    const paired = searchWithoutItems(stack, search, EnumeratingChanceSource.withFixedChoices([]));
     assert.deepEqual(paired.state.operativeCombatContext?.["defenderIds"], ["op_inferior_def", "second"]);
     assert.equal(paired.state.environs["env_1_a"]!.operatives[0]!.wounds, 0);
     const declined = step(paired.state, { type: "opcombat.engage", data: { pass: true } },
@@ -2596,7 +2612,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     for (const [id, die, eliminated] of [
       ["op_superior_def", 0, "op_weak_searcher"], ["op_inferior_def", 5, "op_inferior_def"],
     ] as const) {
-      const hit = step(makeSearchSim(id), search, EnumeratingChanceSource.withFixedChoices([]));
+      const hit = searchWithoutItems(makeSearchSim(id), search, EnumeratingChanceSource.withFixedChoices([]));
       const attack = step(hit.state, { type: "opcombat.engage", data: { mode: "hand_to_hand", objective: "kill" } },
         EnumeratingChanceSource.withFixedChoices([]));
       assert.equal(attack.state.activeDecisionKind, "opcombat.posture");
@@ -3332,10 +3348,16 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       ...e, operatives: e.operatives.map(op => op.id === "op_target"
         ? { ...op, ownedPossessionIds: ["ecm_scrambler"], possessionCount: 1 } : op),
     })) })) };
-    const jam = buildLegalActionSpace(jamObs, jamRules).enumerate().find(a =>
+    const declared = step<SimState>({ ...determinize(jamObs, jamRules, {}, deriveDecisionRng("jam", 1, 1)),
+      activeDecisionKind: "search.declare", activeDecisionOwnerRole: "hegemony", searchResponseContext: null },
+      { type: "search.declare", data: { ...pending.searchResponseContext, searchingRole: "hegemony" } },
+      EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(declared.activeDecisionOwnerRole, "insurgent");
+    assert.equal(declared.activeDecisionKind, "search.respond");
+    const jam = buildLegalActionSpace(projectSimStateForSide(declared, "insurgent", jamRules), jamRules).enumerate().find(a =>
       (a.data?.["declaredItemIds"] as string[]).includes("ecm_scrambler"));
     assert.ok(jam);
-    const jammed = step(determinize(jamObs, jamRules, {}, deriveDecisionRng("jam", 1, 1)), jam,
+    const jammed = step(declared, jam,
       EnumeratingChanceSource.withFixedChoices([5, 0]));
     assert.equal(jammed.events.find(e => e.kind === "search.resolved")?.data["hidingValue"],
       Number(hit.events.find(e => e.kind === "search.resolved")?.data["hidingValue"]) + 4);
@@ -3351,7 +3373,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("selected-searcher-seed", 1, 1));
     // Select ONLY op_a (int 1, combat 1); op_b (int 5, combat 9) is NOT selected!
-    const res = step(
+    const res = searchWithoutItems(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searcherIds: ["op_a"] } },
       EnumeratingChanceSource.withFixedChoices([5, 0]),
@@ -3496,14 +3518,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       })) })),
     } };
     const affinity = determinize(obs, affinityRules, {}, deriveDecisionRng("affinity", 1, 1));
-    const shifted = step(affinity, { type: "combat.declare", data: { environId: "env_special", attack: true } },
+    const shifted = resolveBattle(rules, affinity, { type: "combat.declare", data: { environId: "env_special", attack: true } },
       EnumeratingChanceSource.withFixedChoices([3]));
     assert.equal(shifted.events.find(e => e.kind === "combat.resolved")?.data["columnKey"], "2-1");
     assert.equal(shifted.state.units["u_heg_str3"], undefined);
 
     // Equal strength 3 vs 3, Insurgent attacking in "special" environ without Hegemony leader -> shifted +1 to "2-1".
     // On die 5 (index 4), column "2-1" is "1/3" -> Hegemony strength-3 unit is ELIMINATED!
-    const res = step(
+    const res = resolveBattle(rules,
       sim,
       { type: "combat.declare", data: { environId: "env_special", attack: true } },
       EnumeratingChanceSource.withFixedChoices([4]),
@@ -3675,8 +3697,30 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     };
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("override-crt-seed", 1, 1));
+    const area = sim.environs["env_1_a"]!;
+    const units = ["insurgent", "hegemony"].flatMap(role => [true, false].map(mobile => ({
+      ...sim.units[area.unitIds[0]!]!, role: role as "insurgent" | "hegemony", mobile,
+      environCombat: 1, id: role + (mobile ? "_mobile" : "_static"),
+    })));
+    const pending = step<SimState>({ ...sim, tableOverrides: { militaryCrt: { "1-1:1": "1/1" } },
+      units: Object.fromEntries(units.map(u => [u.id, u])),
+      environs: { [area.id]: { ...area, unitIds: units.map(u => u.id) } } },
+      { type: "combat.declare", data: { environId: area.id, attack: true } },
+      EnumeratingChanceSource.withFixedChoices([0])).state;
+    const choices = (s: SimState) => buildLegalActionSpace(
+      projectSimStateForSide(s, s.activeDecisionOwnerRole!, rules), rules).enumerate();
+    assert.equal(pending.activeDecisionKind, "loss.allocate");
+    assert.equal(pending.activeDecisionOwnerRole, "insurgent");
+    assert.equal(choices(pending).length, 2);
+    const chooseStatic = (s: SimState) => step(s, choices(s).find(a =>
+      (a.data?.["unitIds"] as string[])[0]?.endsWith("_static"))!, EnumeratingChanceSource.withFixedChoices([])).state;
+    const second = chooseStatic(pending);
+    assert.equal(second.activeDecisionOwnerRole, "hegemony");
+    assert.equal(choices(second).length, 2);
+    assert.equal(Object.keys(second.units).length, 4);
+    assert.deepEqual(Object.keys(chooseStatic(second).units).sort(), ["hegemony_mobile", "insurgent_mobile"]);
     // Equal strength 3 vs 3 on die 1 (index 0): default 1-1:1 is "4/0", override is "0/9"!
-    const res = step(
+    const res = resolveBattle(rules,
       sim,
       { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
       EnumeratingChanceSource.withFixedChoices([0]),
@@ -4355,7 +4399,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(afterPass1.state.resolvedSearchKeys?.includes("env_1_b::operative") ?? false, false);
 
     // Searching env_1_b still executes cleanly
-    const afterSearch2 = step(
+    const afterSearch2 = searchWithoutItems(
       afterPass1.state,
       { type: "search.declare", data: { environId: "env_1_b", searchType: "operative" } },
       EnumeratingChanceSource.withFixedChoices([0]),
@@ -4594,6 +4638,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       })) }, rules, {}, deriveDecisionRng("rebel", 1, 1));
     const chance = EnumeratingChanceSource.withFixedChoices([3, 3, 3]);
     const urban = sim.environs["env_urban"]!;
+    const stopped = step<SimState>({ ...sim, activeTurnRole: "hegemony",
+      planets: { planet_01: { ...sim.planets["planet_01"]!, controlState: "rebellion", loyalty: 0 } },
+      missionDefsByKey: { "hegemony:R": { ...sim.missionDefsByKey!["insurgent:R"]!, minLetters: 2, maxLetters: 2,
+        outcomesByLetterCount: { "2": [{ kind: "stop_rebellion" }] } } },
+      environs: { ...sim.environs, env_urban: { ...urban, missionGroups: [
+        { ...urban.missionGroups[0]!, role: "hegemony", accumulatedLetters: 2 }] } } },
+      { type: "missions.bankOrContinue", data: { groupId: "reb", decision: "bank" } }, chance).state;
+    assert.equal(stopped.planets["planet_01"]!.loyalty, -2);
     const rebelDef = sim.missionDefsByKey!["insurgent:R"]!;
     for (const loyalty of [0, -2]) {
       const candidate: SimState = { ...sim, planets: { planet_01: { ...sim.planets["planet_01"]!, loyalty } },
@@ -4639,7 +4691,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const skipped = step(attack, actions(attack).find(a => a.data?.["pass"])!, chance);
     assert.equal(skipped.state.rebellion, null);
     assert.ok(!skipped.events.some(e => e.kind === "combat.resolved"));
-    const battle = step(attack, actions(attack).find(a => a.data?.["attack"] === true)!, chance);
+    const battle = resolveBattle(rules, attack, actions(attack).find(a => a.data?.["attack"] === true)!, chance);
     assert.ok(battle.events.some(e => e.kind === "combat.resolved"));
     assert.equal(battle.state.rebellion, null);
     assert.equal(battle.state.missionDraw, null);
@@ -5432,7 +5484,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         return rolls === 1 ? node.outcomes[5]!.value : node.outcomes[0]!.value;
       },
     };
-    const res = step(
+    const res = resolveBattle(rules,
       sim,
       { type: "combat.declare", data: { environId: "env_1_a", attack: true } },
       twoRollChance,
@@ -5518,15 +5570,16 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
   it("respects the Galactic exposed HQ defeat switch", () => {
     const rules = makeRules("galactic", "relocatable_extension");
     const obs = makeObservedFixture("galactic", "relocatable_extension", "hegemony", 1);
-    const run = (disabled: boolean) => {
+    const run = (disabled: boolean, graduated = false) => {
       const sim = determinize({ ...obs, turn: 3, turnSlot: 2, phase: "mid_turn_checkpoint" },
         { ...rules, ruleset: { ...rules.ruleset, variantFlags: {
-          ...rules.ruleset.variantFlags, disableExposedHqInstantDefeat: disabled,
+          ...rules.ruleset.variantFlags, disableExposedHqInstantDefeat: disabled, graduatedEndgameWithoutInstantVictory: graduated,
         } } }, { hqRevealed: true }, deriveDecisionRng("exposed", 1, 1));
       return step(sim, { type: "advance_phase" }, new RngChanceSource(deriveDecisionRng("exposed", 2, 1)));
     };
     assert.equal(run(false).outcome?.reason, "instant_exposed_hq_zero_planets");
     assert.equal(run(true).terminal, false);
+    assert.equal(run(false, true).terminal, false);
   });
 
   it("5069363191: preserves in_transit unit strengths when enumerating loss.allocateTransit and passes validateRoleSelection()", () => {
@@ -5734,7 +5787,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const sim = determinize(obs, rules, {}, deriveDecisionRng("intel-hiding-seed", 1, 1));
     // Search value = 4, Hiding value = max(6) + size(2) - count(1) = 7 (row "6-7", col "4-6" => threshold 1).
     // Die 2 (index 1) MUST FAIL (found: false)!
-    const res = step(
+    const res = searchWithoutItems(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searcherIds: ["op_searcher"] } },
       EnumeratingChanceSource.withFixedChoices([1]),
@@ -5979,11 +6032,11 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const searches = (view: ObservedStateV2) => buildLegalActionSpace(view, rules).enumerate()
       .filter(a => a.type === "search.declare");
     assert.deepEqual(searches(obs).map(a => a.data?.["searchType"]), ["military", "operative"]);
-    const miss = step(sim, searches(obs)[1]!, EnumeratingChanceSource.withFixedChoices([5]));
+    const miss = searchWithoutItems(sim, searches(obs)[1]!, EnumeratingChanceSource.withFixedChoices([5]));
     const remaining = searches(projectSimStateForSide(miss.state, "hegemony", rules));
     assert.deepEqual(remaining.map(a => a.data?.["searchType"]), ["military"]);
     for (const persist of [false, true]) {
-      const searched = step({ ...miss.state, persistInspectedMobileVisibility: persist },
+      const searched = searchWithoutItems({ ...miss.state, persistInspectedMobileVisibility: persist },
         remaining[0]!, EnumeratingChanceSource.withFixedChoices([5]));
       const later = step(searched.state, { type: "advance_phase" }, EnumeratingChanceSource.withFixedChoices([]));
       const enemy = projectSimStateForSide(later.state, "insurgent", rules);
@@ -5992,7 +6045,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     // Military strength 3 + leader leadership 3 = searchValue 6; hidingValue = 2 (row "2-3", col "4-6" => threshold 2).
     // Die 2 (index 1) MUST SUCCEED (without leader, SV 3 => col "2-3" threshold 1 would fail)!
-    const res = step(
+    const res = searchWithoutItems(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "military", leaderId: "op_ldr", hidingValue: 2 } },
       EnumeratingChanceSource.withFixedChoices([1, 0]),
