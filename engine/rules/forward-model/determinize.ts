@@ -1,3 +1,4 @@
+import { computeMaxFeasibleLossRemoval } from "../politics/state-helpers.js";
 /**
  * Phase 3.0 `determinize(obs, rules, particle, rng): SimState` & `projectSimStateForSide`.
  *
@@ -527,7 +528,22 @@ export function determinize(
         environCombat: template?.environCombat ?? 1, mobile: true, revealed: false };
     }),
   } : null;
+  let pendingCombatLosses: RulesState["pendingCombatLosses"];
+  const lossCeiling = obs.lossContext?.["opposingLossCeiling"];
+  const lossEnv = obs.lossContext?.["environId"];
+  if (obs.activeDecisionKind === "loss.allocate" && obs.lossContext?.["context"] === "military_combat" &&
+      typeof lossCeiling === "number" && lossCeiling > 0 && typeof lossEnv === "string") {
+    const role = obs.viewerRole === "insurgent" ? "hegemony" : "insurgent";
+    const opposing = Object.values(units).filter(u => u.role === role && u.environId === lossEnv);
+    const eligibleUnitStrengths = Object.fromEntries(opposing.map(u => [u.id, u.environCombat]));
+    const maxFeasibleRemoval = computeMaxFeasibleLossRemoval(Object.values(eligibleUnitStrengths), lossCeiling);
+    if (maxFeasibleRemoval) pendingCombatLosses = { selected: [], remaining: [{ role, context: {
+      context: "military_combat", environId: lossEnv, eligibleUnitIds: opposing.map(u => u.id),
+      eligibleUnitStrengths, lossCeiling, maxFeasibleRemoval,
+    } }] };
+  }
   const state: RulesState = {
+    ...(pendingCombatLosses && { pendingCombatLosses }),
     optionalDetection: rules.ruleset.corrections.detectionDeclineMode === "optional_decline_clears_on_departure",
     ...(obs.transit !== undefined && { transit }),
     reserveOperatives,

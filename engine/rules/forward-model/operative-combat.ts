@@ -90,7 +90,20 @@ export function stepOperativeCombat<S extends RulesState>(
       transportId: null, transportDamaged: false, ownedPossessionIds: ownedPossessionIds === null ? null : [],
       possessionCount: possessionCount === null ? null : 0 } : op.id === recipient ? { ...op, transportId, transportDamaged: !!captive.transportDamaged } : op);
   };
+  const declaredItemModes = { ...(ctx["declaredItemModes"] as Record<string, string> | undefined) };
+  const requestedModes = data["declaredItemModes"] as Record<string, string> | undefined;
+  for (const id of ids(data["declaredItemIds"])) {
+    if (requestedModes?.[id] && (engaging ? attackers : defenders).some(op => op.ownedPossessionIds?.includes(id))) {
+      declaredItemModes[id] = requestedModes[id];
+    }
+  }
+  const combatModeFor = (id: string) => {
+    const modes = state.possessions?.find(p => p.id === id)?.modes.filter(m => m.trigger === "on_character_combat");
+    return declaredItemModes[id] ? modes?.find(m => m.id === declaredItemModes[id])
+      : modes?.find(m => m.durability.kind !== "single_use") ?? modes?.[0];
+  };
   const context = {
+    declaredItemModes,
     ...(typeof ctx["groupId"] === "string" && { groupId: ctx["groupId"] }),
     declaredAttackerItemIds: declarations("attacker", attackers),
     declaredDefenderItemIds: declarations("defender", defenders),
@@ -107,8 +120,7 @@ export function stepOperativeCombat<S extends RulesState>(
     for (const id of new Set([...context.declaredAttackerItemIds, ...context.declaredDefenderItemIds])) {
       if (cadence === "per_use" && activated.has(id)) continue;
       const holder = ops.find(op => op.ownedPossessionIds?.includes(id));
-      const item = state.possessions?.find(p => p.id === id)?.modes.find(m =>
-        m.trigger === "on_character_combat");
+      const item = combatModeFor(id);
       if (!holder || !item) continue;
       if (item.durability.kind === "single_use" && cadence === "per_use") {
         if (!item.durability.returnToDeck) state = { ...state,
@@ -193,9 +205,15 @@ export function stepOperativeCombat<S extends RulesState>(
   };
   if (action.type === "opcombat.posture") {
     // The declared effect still applies to this round if the item breaks.
+    const absorption = (items: string[]) => items.reduce((total, id) => total + (activated.has(id) ? 0 :
+      combatModeFor(id)?.effects.reduce((sum, e) => sum + (e.kind === "absorb_wounds" ? e.count : 0), 0) ?? 0), 0);
+    const absorbedAtt = absorption(context.declaredAttackerItemIds);
+    const absorbedDef = absorption(context.declaredDefenderItemIds);
     resolveDurability("per_use");
     const modifiers = (declared: string[], side: "attacker" | "defender") => combatItemModifiers(
-      (state.possessions ?? []).filter(def => declared.includes(def.id)).map(def => ({ def })), side, mode);
+      (state.possessions ?? []).filter(def => declared.includes(def.id)).map(def => ({
+        def: { ...def, modes: def.modes.filter(m => m.trigger === "passive" || m === combatModeFor(def.id)) },
+      })), side, mode);
     const att = modifiers(context.declaredAttackerItemIds, "attacker");
     const def = modifiers(context.declaredDefenderItemIds, "defender");
     let power = squadProfile?.combat ?? residents?.combat ?? (strength(attackers) + att.combatBonus);
@@ -238,6 +256,8 @@ export function stepOperativeCombat<S extends RulesState>(
       attackerLoss = applyShieldAndMode(counter.attackerWounds, att.woundReductionBeforeFirefight, mode).finalWounds;
       if (objective === "capture" && counter.attackerCapture) captures++;
     }
+    defenderLoss = Math.max(0, defenderLoss - absorbedDef);
+    attackerLoss = Math.max(0, attackerLoss - absorbedAtt);
     if (active.length > 1 && defenderLoss > 0) {
       return result("opcombat.rolled", "opcombat.allocateWounds", {
         requiredWounds: defenderLoss, targetOperativeIds: active.map(op => op.id), attackerLoss, captures,

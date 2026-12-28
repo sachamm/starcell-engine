@@ -841,7 +841,15 @@ export function buildLegalActionSpace(
         for (const action of [...actions]) {
           if (action.data?.["pass"]) continue;
           const prior = action.data?.["declaredItemIds"] as string[] | undefined;
-          actions.push({ ...action, data: { ...action.data, declaredItemIds: [...(prior ?? []), id] } });
+          const data = { ...action.data, declaredItemIds: [...(prior ?? []), id] };
+          actions.push({ ...action, data });
+          const modes = rules.catalog.possessions.find(p => p.id === id)?.modes.filter(m =>
+            m.trigger === "on_character_combat") ?? [];
+          const standard = modes.find(m => m.durability.kind !== "single_use") ?? modes[0];
+          for (const mode of modes) if (mode !== standard) {
+            const selected = action.data?.["declaredItemModes"] as Record<string, string> | undefined;
+            actions.push({ ...action, data: { ...data, declaredItemModes: { ...selected, [id]: mode.id } } });
+          }
         }
       }
     };

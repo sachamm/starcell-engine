@@ -1913,6 +1913,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       .map(op => op.id);
     const mission = this.#state.frameStack?.find(frame =>
       frame.kind === "mission_environ" && frame.phasingRole === role);
+    const losses = wireReq?.kind === "loss.allocate" ? this.#state.frameStack?.find(frame =>
+      frame.kind === "loss_allocation" && frame.context === "military_combat" &&
+      frame.environId === wireReq.context["environId"]) : undefined;
     const interrupted = mission?.kind === "mission_environ" && wireReq?.kind.startsWith("opcombat.")
       ? this.#state.frameStack?.find(frame => frame.kind === "mission_card" &&
           frame.environId === mission.environId && frame.letterCursor === 0) : undefined;
@@ -1982,7 +1985,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
           }),
         }),
       } : null,
-      lossContext: wireReq?.kind === "loss.allocate" || wireReq?.kind === "loss.allocateTransit" ? wireReq.context : null,
+      // Both ceilings are public in military_combat.rolled. Never copy the peer's selection.
+      lossContext: losses?.kind === "loss_allocation" && wireReq
+        ? { ...wireReq.context, opposingLossCeiling: losses.lossCeiling[role === "insurgent" ? "hegemony" : "insurgent"] }
+        : wireReq?.kind === "loss.allocate" || wireReq?.kind === "loss.allocateTransit" ? wireReq.context : null,
       optionContext: (wireReq?.kind === "event.chooseOption" || wireReq?.kind === "missions.chooseTarget") ? {
         ...wireReq.context,
         ...(optionGroup?.role === role && { missionCode: optionGroup.missionCode,

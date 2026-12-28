@@ -2626,6 +2626,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       EnumeratingChanceSource.withFixedChoices([3, 5])).state.environs[env.id]!.operatives[1]!.wounds;
     assert.equal(firefight(false), 2);
     assert.equal(firefight(true), 0);
+    const guarded: typeof shielded = { ...shielded, environs: { ...shielded.environs, [env.id]: {
+      ...env, operatives: env.operatives.map(o => ({ ...o, ownedPossessionIds: o.role === "insurgent" ? ["bodyguard_bot"] : [] })),
+    } } };
+    const sacrifice = buildLegalActionSpace(projectSimStateForSide(guarded, "insurgent", rules), { ...rules, catalog })
+      .enumerate().find(a => a.data?.["declaredItemModes"] && a.data["breakOff"] === "none");
+    assert.deepEqual(sacrifice?.data?.["declaredItemModes"], { bodyguard_bot: "mode_bodyguard_absorb" });
+    const saved = step(guarded, sacrifice!, EnumeratingChanceSource.withFixedChoices([3, 5])).state.environs[env.id]!.operatives[1]!;
+    assert.equal(saved.wounds, 1);
+    assert.deepEqual(saved.ownedPossessionIds, []);
     const mental: typeof engaged.state = {
       ...engaged.state,
       creatures: [{ id: "wisp", combat: 5, endurance: 8, attackStat: "intelligence" }] as never,
@@ -5744,6 +5753,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       { type: "ops.move", data: { done: true } }, EnumeratingChanceSource.withFixedChoices([])).state;
     assert.ok(buildLegalActionSpace(projectSimStateForSide(ended, "hegemony", rules), rules)
       .enumerate().some(a => a.data?.["unitId"] === "u_hegemony_1" && a.data["destinationEnvironId"] === dst.id));
+    const src = sim.environs["env_1_a"]!;
+    const escorted = step<SimState>({ ...sim, environs: { ...sim.environs, [src.id]: { ...src, operatives: [{
+      id: "leader", role: "hegemony", environId: src.id, lane: "military_stack", wounds: 0,
+      disabledThisPhase: false, actedThisTurn: false, detected: false, transportId: null, guardedById: null,
+      ownedPossessionIds: [], possessionCount: 0,
+    }] } } }, { ...action!, data: { ...action!.data, operativeId: "leader" } }, EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(escorted.environs[src.id]!.operatives.length, 0);
+    assert.equal(escorted.environs[dst.id]!.operatives[0]?.environId, dst.id);
+    assert.deepEqual(escorted.reactionContext?.["usedMoverIds"], ["u_hegemony_1", "leader"]);
     const first = step(sim, action!, EnumeratingChanceSource.withFixedChoices([])).state;
     const view = projectSimStateForSide(first, "hegemony", rules);
     assert.deepEqual(view.reactionContext, { eligibleDestinationIds: ["env_2_b"], usedMoverIds: ["u_hegemony_1"] });
@@ -6733,6 +6751,18 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       for (const phase of ["interplanetary_movement", "surface_movement_and_landings"] as const) {
         assert.ok(!buildLegalActionSpace({ ...walking, phase }, rules).enumerate().some(a => a.data?.["mode"] === "foot"));
       }
+      const both = determinize({ ...obs, phase: "environ_military_combat", activeDecisionKind: "loss.allocate",
+        hasActiveDecision: true, lossContext: { environId: "env_1_a", context: "military_combat",
+          eligibleUnitIds: ["u_insurgent_1"], maxFeasibleRemoval: 3, opposingLossCeiling: 12 } },
+        rules, {}, deriveDecisionRng("loss", 1, 1));
+      const waiting = step(both, { type: "loss.allocate", data: { unitIds: ["u_insurgent_1"] } },
+        EnumeratingChanceSource.withFixedChoices([])).state;
+      assert.equal(waiting.activeDecisionOwnerRole, "hegemony");
+      assert.equal(waiting.activeDecisionKind, "loss.allocate");
+      assert.deepEqual(waiting.units, both.units);
+      const completed = step(waiting, { type: "loss.allocate", data: { unitIds: waiting.lossContext?.["eligibleUnitIds"] } },
+        EnumeratingChanceSource.withFixedChoices([])).state;
+      assert.deepEqual(completed.environs["env_1_a"]!.unitIds, []);
       const battle = determinize({ ...obs, phase: "environ_military_combat", activeDecisionKind: "loss.allocate",
         hasActiveDecision: true, lossContext: { environId: "env_1_a", context: "military_combat" } },
         rules, {}, deriveDecisionRng("loss", 1, 1));

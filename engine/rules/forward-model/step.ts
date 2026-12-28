@@ -2286,9 +2286,10 @@ export function step<S extends RulesState>(
       }
 
       // Collect any accompanying operatives in cohortIds / passengerIds
-      const movedEscortOpSet = new Set<string>(state.movedOperativeIds ?? []);
+      const movedEscortOpSet = new Set<string>(reaction ? used : state.movedOperativeIds ?? []);
       const movingOpIdSet = new Set<string>();
       const rawCohortOps = [
+        ...(action.type === "reaction.move" ? [data["operativeId"]] : []),
         ...(Array.isArray(data["cohortIds"]) ? data["cohortIds"] : []),
         ...(Array.isArray(data["passengerIds"]) ? data["passengerIds"] : []),
       ];
