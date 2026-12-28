@@ -255,6 +255,9 @@ function bindAuthoritativeSeatAction(
 ):
   | { readonly ok: true; readonly action: GalacticAction }
   | { readonly ok: false; readonly reason: string } {
+  if (!Object.hasOwn(GALACTIC_DECISION_REGISTRY, action.kind)) {
+    return { ok: false, reason: "Unknown Galactic action kind." };
+  }
   if (submittingRole === undefined) {
     return { ok: true, action };
   }

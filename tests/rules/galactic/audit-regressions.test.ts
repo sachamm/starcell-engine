@@ -1068,6 +1068,17 @@ describe("Galactic audit — Atrocity opportunities", () => {
 });
 
 describe("Galactic audit — missions", () => {
+  it("rejects unknown and inherited action kinds before seat lookup", () => {
+    const state = createGalacticTestState({ stage: "pt2_hegemony", setupStage: "complete" });
+    for (const kind of ["galactic.unknown", "constructor"]) {
+      const malformed = { kind } as RevealSecretAction;
+      assert.deepEqual(validateGalacticAction(state, malformed, "hegemony"), {
+        valid: false, reason: "Unknown Galactic action kind.",
+      });
+      assert.throws(() => applyGalacticAction(state, malformed, "hegemony"), /Unknown Galactic/);
+    }
+  });
+
   it("binds unprompted questioning to the authenticated Hegemony seat", () => {
     const state: GalacticState = {
       ...createGalacticTestState({ turn: 3, stage: "pt2_hegemony", setupStage: "complete" }),
