@@ -1,3 +1,4 @@
+import { projectPromptContext } from "../../engine/core/projection/prompts.js";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -2795,7 +2796,11 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(partial.state.phase, "missions");
     assert.equal(partial.state.environs["other"]!.missionGroups.length, 0);
     assert.deepEqual(partial.state.environs[envId], first);
-    assert.deepEqual(partial.state.deck, drawRes.state.deck);
+    assert.deepEqual(partial.state.deck?.drawPile.slice().sort(), ["card_a", "card_b", "card_c"]);
+    assert.equal(partial.state.deck?.discardPileCount, 0);
+    const branches = new EnumeratingChanceSource().enumerateBranches(chance =>
+      step(partial.state, { type: "missions.drawOrStop", data: { decision: "draw" } }, chance));
+    assert.equal(branches.length, 3);
 
     // 2. decision: "stop" clears mission groups, reshuffles deck, and advances to turn_end_heal!
     const stopRes = step(
@@ -2806,6 +2811,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(stopRes.state.phase, "turn_end_heal");
     assert.equal(stopRes.state.environs[envId]!.missionGroups.length, 0);
     assert.equal(stopRes.state.deck?.discardPileCount, 0);
+    assert.equal(stopRes.state.deck?.drawPile.length, 3);
     assert.equal(stopRes.events.some((e) => e.kind === "missions.stopped"), true);
 
     // 3. Proactive loss.allocate removes selected unitIds without advancing the phase!
@@ -3122,6 +3128,19 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("special-terrain-seed", 1, 1));
     assert.equal(sim.environs["env_special"]!.actionSection, "special");
+
+    const affinityRules: PublicRules = { ...rules, catalog: {
+      ...rules.catalog,
+      units: [{ ...rules.catalog.units[0]!, id: "tpl_ins_heavy", environAffinity: "urban" }],
+      systems: rules.catalog.systems.map(sys => ({ ...sys, planets: sys.planets.map(p => ({
+        ...p, environs: p.environs.map(e => ({ ...e, actionSection: "urban", environType: "urban" })),
+      })) })),
+    } };
+    const affinity = determinize(obs, affinityRules, {}, deriveDecisionRng("affinity", 1, 1));
+    const shifted = step(affinity, { type: "combat.declare", data: { environId: "env_special", attack: true } },
+      EnumeratingChanceSource.withFixedChoices([3]));
+    assert.equal(shifted.events.find(e => e.kind === "combat.resolved")?.data["columnKey"], "2-1");
+    assert.equal(shifted.state.units["u_heg_str3"], undefined);
 
     // Equal strength 3 vs 3, Insurgent attacking in "special" environ without Hegemony leader -> shifted +1 to "2-1".
     // On die 5 (index 4), column "2-1" is "1/3" -> Hegemony strength-3 unit is ELIMINATED!
@@ -4726,6 +4745,44 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(exposedOp.detected, true);
   });
 
+  it("projects only eligible, nonnegative integer strengths", () => {
+    const values = { a: 3, b: -1, c: 1.5, d: Infinity, e: {}, hidden: 2 };
+    for (const key of ["eligibleUnitStrengths", "unitStrengthById"]) {
+      const projected = projectPromptContext("loss.allocateTransit", {
+        eligibleUnitIds: ["a", "b", "c", "d", "e"], [key]: values,
+      });
+      assert.deepEqual(projected[key], { a: 3 });
+    }
+  });
+
+  it("offers and applies unused same-planet reactions", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs = makeObservedFixture("star_system", "disabled", "hegemony", 2);
+    const moves = (usedMoverIds: string[]) => buildLegalActionSpace(obs, rules, {
+      kind: "reaction.move", context: { eligibleDestinationIds: ["env_1_b"], usedMoverIds },
+    }).enumerate();
+    const action = moves([]).find(a => a.data?.["unitId"]);
+    assert.deepEqual(action?.data, { unitId: "u_hegemony_1", destinationEnvironId: "env_1_b" });
+    assert.equal(moves(["u_hegemony_1"]).length, 1);
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("reaction", 1, 1));
+    assert.equal(step(sim, action!, EnumeratingChanceSource.withFixedChoices([]))
+      .state.units["u_hegemony_1"]?.environId, "env_1_b");
+  });
+
+  it("respects the Galactic exposed HQ defeat switch", () => {
+    const rules = makeRules("galactic", "relocatable_extension");
+    const obs = makeObservedFixture("galactic", "relocatable_extension", "hegemony", 1);
+    const run = (disabled: boolean) => {
+      const sim = determinize({ ...obs, turn: 3, turnSlot: 2, phase: "mid_turn_checkpoint" },
+        { ...rules, ruleset: { ...rules.ruleset, variantFlags: {
+          ...rules.ruleset.variantFlags, disableExposedHqInstantDefeat: disabled,
+        } } }, { hqRevealed: true }, deriveDecisionRng("exposed", 1, 1));
+      return step(sim, { type: "advance_phase" }, new RngChanceSource(deriveDecisionRng("exposed", 2, 1)));
+    };
+    assert.equal(run(false).outcome?.reason, "instant_exposed_hq_zero_planets");
+    assert.equal(run(true).terminal, false);
+  });
+
   it("5069363191: preserves in_transit unit strengths when enumerating loss.allocateTransit and passes validateRoleSelection()", () => {
     const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
     const loaded = loadCampaignPackFromDir(campaignDir);
@@ -4748,13 +4805,13 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const obsV2 = host.getObservedStateV2("insurgent");
     const space = buildLegalActionSpace(obsV2, rules, {
       kind: "loss.allocateTransit",
-      context: {
+      context: projectPromptContext("loss.allocateTransit", {
         context: "defense_fire",
         lossCeiling: unitStrength,
         maxFeasibleRemoval: unitStrength,
         eligibleUnitIds: ["u_transit_1"],
         eligibleUnitStrengths: { u_transit_1: unitStrength },
-      },
+      }),
     });
     const actions = space.enumerate();
     assert.equal(actions.length, 1);
@@ -5367,6 +5424,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       { actionDeckOrder: ["second"] },
       deriveDecisionRng("partial-order", 1, 1),
     ).deck!.drawPile;
+    const split = determinize(
+      { ...obs, deckSummary: { drawPileCount: 0, discardPileCount: 1, resolvingCount: 1, reservedBonusCount: 1 } },
+      { ...rules, catalog: largerCatalog }, {}, deriveDecisionRng("split-zones", 1, 1),
+    );
+    const restored = step(split, { type: "missions.drawOrStop", data: { decision: "stop" } },
+      EnumeratingChanceSource.withFixedChoices([])).state.deck!;
+    assert.deepEqual(restored.drawPile.slice().sort(), ["real_card_d", "second", "third"]);
+    assert.equal(restored.discardPileCount + restored.resolvingCount + restored.reservedBonusCount, 0);
     const pile = sample();
     assert.equal(pile[0], "second");
     assert.deepEqual(new Set(pile), new Set(["real_card_d", "second", "third"]));

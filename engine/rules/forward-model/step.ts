@@ -394,7 +394,8 @@ export function evaluateForwardModelInstantVictory(
     const insControlledCount = state.planetOrder.filter(
       (pid) => state.planets[pid]?.actualController === "insurgent",
     ).length;
-    if (state.hq.mode !== "disabled" && state.hq.hqRevealed && insControlledCount === 0) {
+    if (!state.variantFlags.disableExposedHqInstantDefeat && state.hq.mode !== "disabled" &&
+        state.hq.hqRevealed && insControlledCount === 0) {
       const base = evaluateForwardModelVictory(state, "instant_victory");
       return {
         winner: "hegemony",
@@ -1313,6 +1314,7 @@ export function step<S extends RulesState>(
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
+    case "reaction.move":
     case "ops.move":
     case "move_unit": {
       if (data["pass"] === true || data["done"] === true) {
@@ -1360,6 +1362,7 @@ export function step<S extends RulesState>(
             rawOpIds.push(id);
           }
         };
+        if (action.type === "reaction.move") pushOpId(data["operativeId"]);
         if (typeof data["pilotId"] === "string") pushOpId(data["pilotId"]);
         if (Array.isArray(data["passengerIds"])) {
           for (const id of data["passengerIds"]) pushOpId(id);
@@ -1413,7 +1416,7 @@ export function step<S extends RulesState>(
           if (opSrcEnv.planetId !== dstEnv.planetId) {
             return { state, events, terminal: false, outcome: null };
           }
-          if (sameRoleOps.every((o) => o.actedThisTurn)) {
+          if (action.type !== "reaction.move" && sameRoleOps.every((o) => o.actedThisTurn)) {
             return { state, events, terminal: false, outcome: null };
           }
         }
@@ -1536,7 +1539,8 @@ export function step<S extends RulesState>(
             return {
               ...o,
               environId: toEnvironId,
-              actedThisTurn: nextActedThisTurn,
+              ...(action.type === "reaction.move" ? { lane: "mission_stack" as const } : {}),
+              actedThisTurn: action.type === "reaction.move" ? o.actedThisTurn : nextActedThisTurn,
               detected: mode === "foot" ? false : detectedOnArrival,
               ...(losesTransport ? { transportId: null } : {}),
             };
@@ -1880,7 +1884,8 @@ export function step<S extends RulesState>(
         defenderStrength,
         attackerLeaderRating: attackerRole === "insurgent" ? insLeaderRating : hegLeaderRating,
         defenderLeaderRating: attackerRole === "insurgent" ? hegLeaderRating : insLeaderRating,
-        insurgentMatchesEnvironType: false,
+        insurgentMatchesEnvironType: env.environType !== undefined &&
+          insUnits.some(unit => unit.environAffinity === env.environType),
         environActionSection: env.actionSection ?? "urban",
         hegemonyHasLeader: hegLeaderRating > 0,
         isRebellionCombat: false,
@@ -2743,22 +2748,24 @@ export function step<S extends RulesState>(
             ...env, missionGroups: env.missionGroups.filter(g => g.role !== state.activeTurnRole),
           };
         }
+        // Sample the shuffle lazily, one uniform choice per draw. Enumerating
+        // a full permutation at cleanup would create factorially many branches.
+        const nextDeck = state.deck === null ? null : {
+          drawPile: [...state.deck.drawPile, ...state.deck.outsideDrawPile],
+          outsideDrawPile: [],
+          shuffled: true,
+          discardPileCount: 0,
+          resolvingCount: 0,
+          reservedBonusCount: 0,
+        };
         events.push({ kind: "missions.stopped", data: { role: state.activeTurnRole, environId: targetEnvironId } });
         if (Object.values(nextEnvirons).some(e =>
           e.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted))) {
           return {
-            state: { ...state, ...clearDecisionMetadata(state), environs: nextEnvirons, obsSeq: state.obsSeq + 1 },
+            state: { ...state, ...clearDecisionMetadata(state), deck: nextDeck, environs: nextEnvirons, obsSeq: state.obsSeq + 1 },
             events, terminal: false, outcome: null,
           };
         }
-        const nextDeck =
-          state.deck !== null
-            ? {
-                ...state.deck,
-                discardPileCount: 0,
-                resolvingCount: 0,
-              }
-            : null;
         const cleanedState = {
           ...state,
           environs: nextEnvirons ?? state.environs,
@@ -2772,10 +2779,14 @@ export function step<S extends RulesState>(
       let drawnCardId: string;
       let nextDeck = state.deck;
       if (state.deck !== null && state.deck.drawPile.length > 0) {
-        drawnCardId = state.deck.drawPile[0]!;
+        const pile = state.deck.drawPile;
+        const index = state.deck.shuffled && pile.length > 1
+          ? chance.resolve(makeDieRollNode("mission_shuffled_card", pile.length)) - 1 : 0;
+        drawnCardId = pile[index]!;
         nextDeck = {
           ...state.deck,
-          drawPile: state.deck.drawPile.slice(1),
+          drawPile: [...pile.slice(0, index), ...pile.slice(index + 1)],
+          outsideDrawPile: [...state.deck.outsideDrawPile, drawnCardId],
           discardPileCount: state.deck.discardPileCount + 1,
         };
       } else {
@@ -2784,6 +2795,7 @@ export function step<S extends RulesState>(
         if (state.deck !== null) {
           nextDeck = {
             ...state.deck,
+            outsideDrawPile: [...state.deck.outsideDrawPile, drawnCardId],
             discardPileCount: state.deck.discardPileCount + 1,
           };
         }

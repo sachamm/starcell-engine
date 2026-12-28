@@ -335,6 +335,20 @@ export function projectPromptContext(
     if (!allowedKeys.has(key) || value === undefined) {
       continue;
     }
+    if (key === "eligibleUnitStrengths" || key === "unitStrengthById") {
+      const ids = rawContext["eligibleUnitIds"];
+      if (!Array.isArray(ids) || !value || typeof value !== "object" || Array.isArray(value)) continue;
+      const strengths = new Map<string, number>();
+      for (const id of ids) {
+        if (typeof id !== "string" || !Object.hasOwn(value, id)) continue;
+        const strength = (value as Record<string, unknown>)[id];
+        if (typeof strength === "number" && Number.isSafeInteger(strength) && strength >= 0) {
+          strengths.set(id, strength);
+        }
+      }
+      projected[key] = Object.fromEntries(strengths);
+      continue;
+    }
     const sanitized = sanitizePromptContextValue(key, value, 0);
     if (sanitized !== undefined) {
       projected[key] = deepCloneJson(sanitized);

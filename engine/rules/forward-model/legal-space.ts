@@ -13,6 +13,7 @@ import { CAMP_ALLOWED_MISSIONS } from "../missions/camp-sweep.js";
 import type { ActionPayload, GameAction } from "../../core/actions.js";
 import { canonicalStringify, compareOrdinal, deepCloneJson } from "../../core/canonical.js";
 import type { WireDecisionRequest } from "../../core/session.js";
+import { buildReactionOptions } from "../legal/index.js";
 import type { ActionBuilder, LegalActionSet } from "../legal/types.js";
 import type {
   ActionCategorySummary,
@@ -870,6 +871,14 @@ export function buildLegalActionSpace(
           }
         } else {
           actions.push({ type: "opcombat.allocateWounds", data: { allocations: {} } });
+        }
+        return createLegalActionSpace(actions);
+      }
+
+      case "reaction.move": {
+        const { options } = buildReactionOptions(obs, rules.catalog, ctx);
+        for (const option of options) {
+          if (option.enabled && option.data) actions.push({ type: "reaction.move", data: option.data });
         }
         return createLegalActionSpace(actions);
       }

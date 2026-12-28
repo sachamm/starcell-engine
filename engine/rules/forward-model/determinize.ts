@@ -132,6 +132,7 @@ export function determinize(
       readonly size?: number;
       readonly hidingCapacity?: number;
       readonly searchModifier?: number;
+      readonly environType?: string;
       readonly actionSection?: "urban" | "wild" | "special";
       readonly isHqEligible?: boolean;
     }
@@ -190,6 +191,7 @@ export function determinize(
             ? rawSection
             : undefined;
         environMetaById.set(eDef.id, {
+          environType: eDef.environType,
           ...(typeof eDef.size === "number" ? { size: eDef.size } : {}),
           ...(typeof eDef.hidingCapacity === "number"
             ? { hidingCapacity: eDef.hidingCapacity }
@@ -290,6 +292,7 @@ export function determinize(
           units[mil.unitId] = {
             id: mil.unitId,
             templateId: mil.templateId,
+            ...(tpl?.environAffinity ? { environAffinity: tpl.environAffinity } : {}),
             role: mil.role,
             environId: env.id,
             environCombat: mil.environCombat,
@@ -312,9 +315,11 @@ export function determinize(
             const synthId: UnitId = `sim_c_${mil.role}_${syntheticUnitSeq}`;
             syntheticUnitSeq += 1;
             unitIds.push(synthId);
+            const affinity = templateMap.get(tpl.id)?.environAffinity;
             units[synthId] = {
               id: synthId,
               templateId: tpl.id,
+              ...(affinity ? { environAffinity: affinity } : {}),
               role: mil.role,
               environId: env.id,
               environCombat: tpl.environCombat,
@@ -343,6 +348,7 @@ export function determinize(
         ...(envMeta?.searchModifier !== undefined
           ? { searchModifier: envMeta.searchModifier }
           : {}),
+        ...(envMeta?.environType ? { environType: envMeta.environType } : {}),
         ...(envMeta?.actionSection !== undefined
           ? { actionSection: envMeta.actionSection }
           : {}),
@@ -385,11 +391,13 @@ export function determinize(
   if (obs.deckSummary !== null) {
     const drawCount = obs.deckSummary.drawPileCount;
     const drawPile = (particle.actionDeckOrder ?? []).slice(0, drawCount);
-    if (drawPile.length < drawCount) {
+    const total = drawCount + obs.deckSummary.discardPileCount + obs.deckSummary.resolvingCount +
+      obs.deckSummary.reservedBonusCount;
+    if (drawPile.length < total) {
       const ids = (rules.catalog.actionCards ?? []).map(card => card.id);
       const pinned = new Set(drawPile);
       let pool = ids.filter(id => !pinned.has(id));
-      while (drawPile.length < drawCount) {
+      while (drawPile.length < total) {
         if (ids.length === 0) {
           drawPile.push(`sim_card_${drawPile.length + 1}`);
           continue;
@@ -403,7 +411,8 @@ export function determinize(
       }
     }
     deck = {
-      drawPile,
+      drawPile: drawPile.slice(0, drawCount),
+      outsideDrawPile: drawPile.slice(drawCount),
       discardPileCount: obs.deckSummary.discardPileCount,
       resolvingCount: obs.deckSummary.resolvingCount,
       reservedBonusCount: obs.deckSummary.reservedBonusCount,

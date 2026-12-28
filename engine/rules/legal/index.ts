@@ -85,10 +85,10 @@ function listAllEnvironOptions(view: ObservedState): DecisionOptionEntry[] {
   return entries;
 }
 
-function findObservedEnviron(
-  view: ObservedState,
+function findObservedEnviron<P extends Pick<ObservedPlanet, "environs">>(
+  view: { readonly planets?: readonly P[] },
   environId: string,
-): { readonly planet: ObservedPlanet; readonly environ: ObservedEnviron } | null {
+): { readonly planet: P; readonly environ: ObservedEnviron } | null {
   for (const p of view.planets ?? []) {
     const e = p.environs.find((x) => x.id === environId);
     if (e !== undefined) return { planet: p, environ: e };
@@ -117,6 +117,75 @@ function getEnvironDef(catalog: PublicCatalog, environId: string) {
     }
   }
   return undefined;
+}
+
+export function buildReactionOptions(
+  view: Pick<ObservedState, "viewerRole"> & { readonly planets?: readonly Pick<ObservedPlanet, "environs">[] },
+  catalog: PublicCatalog,
+  ctx: Readonly<Record<string, unknown>>,
+) {
+  const remainingDestinations = Array.isArray(ctx["eligibleDestinationIds"])
+    ? (ctx["eligibleDestinationIds"] as readonly string[])
+    : Array.isArray(ctx["remainingDestinations"])
+      ? (ctx["remainingDestinations"] as readonly string[])
+      : [];
+  const destSet = new Set(remainingDestinations);
+  const usedMoverIds = new Set<string>(
+    Array.isArray(ctx["usedMoverIds"]) ? (ctx["usedMoverIds"] as readonly string[]) : [],
+  );
+  const options: DecisionOptionEntry[] = [
+    { id: "pass", label: "Pass Reaction", enabled: true, data: { pass: true } },
+  ];
+
+  for (const destId of remainingDestinations) {
+    const destFound = findObservedEnviron(view, destId);
+    if (destFound === null) continue;
+    const destDef = getEnvironDef(catalog, destId);
+    const destSize = destDef?.size ?? 1;
+    const destUnitCount = destFound.environ.military.reduce(
+      (sum, m) =>
+        m.role === view.viewerRole ? sum + (m.kind === "revealed_unit" ? 1 : m.count) : sum,
+      0,
+    );
+
+    for (const env of destFound.planet.environs) {
+      if (env.id === destId) continue;
+      if (destUnitCount < destSize) {
+        for (const m of env.military) {
+          if (
+            m.kind === "revealed_unit" &&
+            m.role === view.viewerRole &&
+            m.mobile &&
+            !usedMoverIds.has(m.unitId)
+          ) {
+            options.push({
+              id: `react_unit_${m.unitId}_to_${destId}`,
+              label: `React ${m.unitId} -> ${destId}`,
+              enabled: true,
+              data: { destinationEnvironId: destId, unitId: m.unitId },
+            });
+          }
+        }
+      }
+      for (const op of env.operatives) {
+        if (
+          op.role === view.viewerRole &&
+          (op.lane === "mission_stack" || op.lane === "military_stack") &&
+          !op.disabledThisPhase &&
+          !usedMoverIds.has(op.id)
+        ) {
+          options.push({
+            id: `react_op_${op.id}_to_${destId}`,
+            label: `React ${op.id} (foot) -> ${destId}`,
+            enabled: true,
+            data: { destinationEnvironId: destId, operativeId: op.id, targetLane: "mission_stack" },
+          });
+        }
+      }
+    }
+  }
+
+  return { options, destSet, usedMoverIds };
 }
 
 function findUnitLossWeight(
@@ -1256,67 +1325,7 @@ export function createIntentKernel(): IntentKernel {
 
         // RC2-P2-3: Structural composed builder for reaction.move (unit, unit+leader, op-on-foot, own-transport, uncapped)
         case "reaction.move": {
-          const remainingDestinations = Array.isArray(ctx["eligibleDestinationIds"])
-            ? (ctx["eligibleDestinationIds"] as readonly string[])
-            : Array.isArray(ctx["remainingDestinations"])
-              ? (ctx["remainingDestinations"] as readonly string[])
-              : [];
-          const destSet = new Set(remainingDestinations);
-          const usedMoverIds = new Set<string>(
-            Array.isArray(ctx["usedMoverIds"]) ? (ctx["usedMoverIds"] as readonly string[]) : [],
-          );
-          const options: DecisionOptionEntry[] = [
-            { id: "pass", label: "Pass Reaction", enabled: true, data: { pass: true } },
-          ];
-
-          for (const destId of remainingDestinations) {
-            const destFound = findObservedEnviron(view, destId);
-            if (destFound === null) continue;
-            const destDef = getEnvironDef(catalog, destId);
-            const destSize = destDef?.size ?? 1;
-            const destUnitCount = destFound.environ.military.reduce(
-              (sum, m) =>
-                m.role === prompt.role ? sum + (m.kind === "revealed_unit" ? 1 : m.count) : sum,
-              0,
-            );
-
-            for (const env of destFound.planet.environs) {
-              if (env.id === destId) continue;
-              if (destUnitCount < destSize) {
-                for (const m of env.military) {
-                  if (
-                    m.kind === "revealed_unit" &&
-                    m.role === prompt.role &&
-                    m.mobile &&
-                    !usedMoverIds.has(m.unitId)
-                  ) {
-                    options.push({
-                      id: `react_unit_${m.unitId}_to_${destId}`,
-                      label: `React ${m.unitId} -> ${destId}`,
-                      enabled: true,
-                      data: { destinationEnvironId: destId, unitId: m.unitId },
-                    });
-                  }
-                }
-              }
-              for (const op of env.operatives) {
-                if (
-                  op.role === prompt.role &&
-                  (op.lane === "mission_stack" || op.lane === "military_stack") &&
-                  !op.disabledThisPhase &&
-                  !usedMoverIds.has(op.id)
-                ) {
-                  options.push({
-                    id: `react_op_${op.id}_to_${destId}`,
-                    label: `React ${op.id} (foot) -> ${destId}`,
-                    enabled: true,
-                    data: { destinationEnvironId: destId, operativeId: op.id, targetLane: "mission_stack" },
-                  });
-                }
-              }
-            }
-          }
-
+          const { options, destSet, usedMoverIds } = buildReactionOptions(view, catalog, ctx);
           return makeSimpleBuilder("reaction.move", "select_reaction", options, (draft) => {
             if (draft["pass"] === true) return null;
             const destId = draft["destinationEnvironId"];

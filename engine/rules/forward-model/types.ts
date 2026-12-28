@@ -50,6 +50,7 @@ export interface RulesUnitState {
   readonly templateId: UnitTemplateId;
   readonly role: Role;
   readonly environId: EnvironId;
+  readonly environAffinity?: string;
   readonly environCombat: number;
   readonly mobile: boolean;
   readonly revealed: boolean;
@@ -69,6 +70,7 @@ export interface RulesEnvironState {
   readonly size?: number;
   readonly hidingCapacity?: number;
   readonly searchModifier?: number;
+  readonly environType?: string;
   readonly actionSection?: "urban" | "wild" | "special";
   readonly isHqEligible?: boolean;
 }
@@ -112,6 +114,9 @@ export interface RulesHqState {
 }
 
 export interface RulesDeckState {
+  /** Sampled identities in discard, resolving and reserved zones, never projected. */
+  readonly outsideDrawPile: readonly string[];
+  readonly shuffled?: boolean;
   readonly drawPile: readonly string[];
   readonly discardPileCount: number;
   readonly resolvingCount: number;
