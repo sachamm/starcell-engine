@@ -238,12 +238,70 @@ function enumerateLossSubsets(
   return results;
 }
 
+interface ItemView {
+  readonly phase: string;
+  readonly turnContext?: { readonly activeTurnRole: string };
+  readonly planets?: readonly (Pick<ObservedPlanet, "id" | "environs"> & {
+    readonly pdbStatus: string;
+    readonly actualController: string;
+  })[];
+}
+
+export function buildItemResponseOptions(
+  view: ItemView,
+  catalog: PublicCatalog,
+  role: string,
+  ctx: Readonly<Record<string, unknown>>,
+) {
+  const triggerKey = typeof ctx["triggerKey"] === "string" ? ctx["triggerKey"] : "generic";
+  const trigger =
+    typeof ctx["trigger"] === "string" ? ctx["trigger"] : "on_action_card_drawn";
+  const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+  const planetId = typeof ctx["planetId"] === "string" ? ctx["planetId"] : null;
+  const eventTags = Array.isArray(ctx["eventTags"])
+    ? (ctx["eventTags"] as readonly string[])
+    : undefined;
+  const missionCode = typeof ctx["missionCode"] === "string" ? ctx["missionCode"] : null;
+  const allowedTriggers =
+    trigger === "on_action_card_drawn"
+      ? ["on_action_card_drawn", "passive"]
+      : trigger === "on_opponent_mission_success"
+        ? ["on_opponent_mission_success"]
+        : [trigger, "on_activated_use"];
+
+  const eligibleItems = listEligibleViewerItems(view, catalog, role, allowedTriggers, {
+    ...(trigger === "on_activated_use" && planetId !== null
+      ? { planetId }
+      : { environId: envId }),
+    ...(eventTags !== undefined ? { eventTags } : {}),
+    ...(missionCode !== null ? { missionCode } : {}),
+  });
+
+  const options: DecisionOptionEntry[] = [
+    { id: "pass", label: "Pass", enabled: true, data: { pass: true } },
+    {
+      id: "pass_opt_out",
+      label: "Pass & Don't Ask Again This Turn",
+      enabled: true,
+      data: { pass: true, optOut: true, optOutTriggerKey: triggerKey },
+    },
+    ...eligibleItems.map((item) => ({
+      id: `use_${item.possessionId}_${item.modeId}`,
+      label: `Activate ${item.label}`,
+      enabled: true,
+      data: { possessionId: item.possessionId, modeId: item.modeId },
+    })),
+  ];
+
+  return { options, eligibleItems };
+}
+
 /**
  * Collects viewer-owned possessions on active operatives in `environId` (or planetId)
  * that have at least one mode matching `allowedTriggers`.
  */
 function listEligibleViewerItems(
-  view: ObservedState,
+  view: ItemView,
   catalog: PublicCatalog,
   role: string,
   allowedTriggers: readonly string[],
@@ -1725,46 +1783,7 @@ export function createIntentKernel(): IntentKernel {
 
         // R2-P1-6 & R3-P1-2: item.respond exposes Pass, Pass+OptOut, AND real eligible item declarations!
         case "item.respond": {
-          const triggerKey = typeof ctx["triggerKey"] === "string" ? ctx["triggerKey"] : "generic";
-          const trigger =
-            typeof ctx["trigger"] === "string" ? ctx["trigger"] : "on_action_card_drawn";
-          const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
-          const planetId = typeof ctx["planetId"] === "string" ? ctx["planetId"] : null;
-          const eventTags = Array.isArray(ctx["eventTags"])
-            ? (ctx["eventTags"] as readonly string[])
-            : undefined;
-          const missionCode = typeof ctx["missionCode"] === "string" ? ctx["missionCode"] : null;
-          const allowedTriggers =
-            trigger === "on_action_card_drawn"
-              ? ["on_action_card_drawn", "passive"]
-              : trigger === "on_opponent_mission_success"
-                ? ["on_opponent_mission_success"]
-                : [trigger, "on_activated_use"];
-
-          const eligibleItems = listEligibleViewerItems(view, catalog, prompt.role, allowedTriggers, {
-            ...(trigger === "on_activated_use" && planetId !== null
-              ? { planetId }
-              : { environId: envId }),
-            ...(eventTags !== undefined ? { eventTags } : {}),
-            ...(missionCode !== null ? { missionCode } : {}),
-          });
-
-          const options: DecisionOptionEntry[] = [
-            { id: "pass", label: "Pass", enabled: true, data: { pass: true } },
-            {
-              id: "pass_opt_out",
-              label: "Pass & Don't Ask Again This Turn",
-              enabled: true,
-              data: { pass: true, optOut: true, optOutTriggerKey: triggerKey },
-            },
-            ...eligibleItems.map((item) => ({
-              id: `use_${item.possessionId}_${item.modeId}`,
-              label: `Activate ${item.label}`,
-              enabled: true,
-              data: { possessionId: item.possessionId, modeId: item.modeId },
-            })),
-          ];
-
+          const { options, eligibleItems } = buildItemResponseOptions(view, catalog, prompt.role, ctx);
           return makeSimpleBuilder("item.respond", "respond_with_item", options, (draft) => {
             if (draft["pass"] === true) return null;
             const posId = draft["possessionId"];

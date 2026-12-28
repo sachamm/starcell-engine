@@ -13,7 +13,7 @@ import { CAMP_ALLOWED_MISSIONS } from "../missions/camp-sweep.js";
 import type { ActionPayload, GameAction } from "../../core/actions.js";
 import { canonicalStringify, compareOrdinal, deepCloneJson } from "../../core/canonical.js";
 import type { WireDecisionRequest } from "../../core/session.js";
-import { buildReactionOptions } from "../legal/index.js";
+import { buildItemResponseOptions, buildReactionOptions } from "../legal/index.js";
 import type { ActionBuilder, LegalActionSet } from "../legal/types.js";
 import type {
   ActionCategorySummary,
@@ -142,6 +142,48 @@ export function createLegalActionSpace(actions: readonly ActionPayload[]): Legal
       }));
     },
   };
+}
+
+function enumerateMilitaryMoveActions(
+  allEnvirons: readonly ObservedStateV2["planets"][number]["environs"][number][],
+  movedSet: ReadonlySet<string>,
+  role: ObservedStateV2["viewerRole"],
+): ActionPayload[] {
+  const out: ActionPayload[] = [];
+  for (const srcEnv of allEnvirons) {
+    const ownUnits = srcEnv.military.filter(
+      (m) =>
+        m.kind === "revealed_unit" &&
+        m.role === role &&
+        m.mobile &&
+        !movedSet.has(m.unitId),
+    );
+    if (ownUnits.length === 0) {
+      continue;
+    }
+    for (const unit of ownUnits) {
+      if (unit.kind !== "revealed_unit") {
+        continue;
+      }
+      for (const dstEnv of allEnvirons) {
+        if (dstEnv.id === srcEnv.id) {
+          continue;
+        }
+        out.push({
+          type: "ops.move",
+          data: {
+            unitId: unit.unitId,
+            originEnvironId: srcEnv.id,
+            destinationEnvironId: dstEnv.id,
+            escortUnitIds: [unit.unitId],
+            cohortIds: [unit.unitId],
+            mode: "military_escort",
+          },
+        });
+      }
+    }
+  }
+  return out;
 }
 
 function enumerateOperativeMoveActions(
@@ -492,32 +534,7 @@ export function buildLegalActionSpace(
             if (typeof id === "string") movedSet.add(id);
           }
         }
-        for (const srcEnv of allEnvirons) {
-          const ownUnits = srcEnv.military.filter(
-            (m) =>
-              m.kind === "revealed_unit" &&
-              m.role === role &&
-              m.mobile &&
-              !movedSet.has(m.unitId),
-          );
-          for (const unit of ownUnits) {
-            if (unit.kind !== "revealed_unit") continue;
-            for (const dstEnv of allEnvirons) {
-              if (dstEnv.id === srcEnv.id || dstEnv.planetId !== srcEnv.planetId) continue;
-              actions.push({
-                type: "ops.move",
-                data: {
-                  unitId: unit.unitId,
-                  originEnvironId: srcEnv.id,
-                  destinationEnvironId: dstEnv.id,
-                  escortUnitIds: [unit.unitId],
-                  cohortIds: [unit.unitId],
-                  mode: "military_escort",
-                },
-              });
-            }
-          }
-        }
+        actions.push(...enumerateMilitaryMoveActions(allEnvirons, movedSet, role));
         actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, movedSet, role));
         actions.push({ type: "ops.move", data: { pass: true } });
         return createLegalActionSpace(actions);
@@ -875,6 +892,18 @@ export function buildLegalActionSpace(
         return createLegalActionSpace(actions);
       }
 
+      case "item.respond": {
+        const { options } = buildItemResponseOptions({
+          phase: obs.phase,
+          turnContext: { activeTurnRole: obs.activeTurnRole },
+          planets: obs.planets,
+        }, rules.catalog, role, ctx);
+        for (const option of options) {
+          if (option.enabled && option.data) actions.push({ type: "item.respond", data: option.data });
+        }
+        return createLegalActionSpace(actions);
+      }
+
       case "reaction.move": {
         const { options } = buildReactionOptions(obs, rules.catalog, ctx);
         for (const option of options) {
@@ -1105,39 +1134,7 @@ export function buildLegalActionSpace(
     obs.phase === "interplanetary_movement"
   ) {
     const movedSet = new Set<string>(obs.movedUnitIds ?? []);
-    for (const srcEnv of allEnvirons) {
-      const ownUnits = srcEnv.military.filter(
-        (m) =>
-          m.kind === "revealed_unit" &&
-          m.role === role &&
-          m.mobile &&
-          !movedSet.has(m.unitId),
-      );
-      if (ownUnits.length === 0) {
-        continue;
-      }
-      for (const unit of ownUnits) {
-        if (unit.kind !== "revealed_unit") {
-          continue;
-        }
-        for (const dstEnv of allEnvirons) {
-          if (dstEnv.id === srcEnv.id) {
-            continue;
-          }
-          actions.push({
-            type: "ops.move",
-            data: {
-              unitId: unit.unitId,
-              originEnvironId: srcEnv.id,
-              destinationEnvironId: dstEnv.id,
-              escortUnitIds: [unit.unitId],
-              cohortIds: [unit.unitId],
-              mode: "military_escort",
-            },
-          });
-        }
-      }
-    }
+    actions.push(...enumerateMilitaryMoveActions(allEnvirons, movedSet, role));
     actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, movedSet, role));
   }
 

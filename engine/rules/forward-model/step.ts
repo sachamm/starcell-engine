@@ -1421,6 +1421,10 @@ export function step<S extends RulesState>(
           }
         }
 
+        const usedTransportId =
+          typeof data["transportId"] === "string" ? data["transportId"] : undefined;
+        const usedPilotId =
+          typeof data["pilotId"] === "string" ? data["pilotId"] : sameRoleOps[0]?.id;
         let detectedOnArrival = false;
         let eliminatedInTransit = false;
         let shipDamaged = false;
@@ -1439,20 +1443,24 @@ export function step<S extends RulesState>(
               : [{ leg: "intra_planet", planetId: dstEnv.planetId }];
 
           const evasion = typeof data["evasion"] === "number" ? data["evasion"] : 3;
-          const maneuver =
+          const ship = usedTransportId ?? sameRoleOps.find(op => op.id === usedPilotId)?.transportId;
+          const shipStats = ship ? state.transportStatsById[ship] : undefined;
+          const navigation = usedPilotId ? state.pilotNavigationById[usedPilotId] : undefined;
+          // Retain explicit stats for synthetic positions without catalog entries.
+          const maneuver = shipStats?.maneuver ?? (
             typeof data["maneuver"] === "number"
               ? data["maneuver"]
               : evasion >= 2
                 ? Math.ceil(evasion / 2)
-                : 0;
-          const pilotNavigation =
+                : 0);
+          const pilotNavigation = navigation ?? (
             typeof data["pilotNavigation"] === "number"
               ? Math.max(1, data["pilotNavigation"])
               : evasion >= 2
                 ? Math.floor(evasion / 2)
-                : 1;
+                : 1);
           const evasionExtraShift =
-            typeof data["maneuver"] !== "number" && evasion <= 0 ? -1 : 0;
+            shipStats?.maneuver === undefined && typeof data["maneuver"] !== "number" && evasion <= 0 ? -1 : 0;
 
           for (const { leg, planetId } of legs) {
             if (eliminatedInTransit) break;
@@ -1466,6 +1474,7 @@ export function step<S extends RulesState>(
               const profile = buildDetectionProfile({
                 maneuver,
                 pilotNavigation,
+                ignorePilotNavCap: shipStats?.ignorePilotNavCap ?? false,
                 baseLevel: Math.max(0, Math.min(2, planet.pdbLevel)) as PdbLevel,
                 alreadyDetected: detectedOnArrival,
                 ...(evasionExtraShift !== 0 ? { extraColumnShift: evasionExtraShift } : {}),
@@ -1518,10 +1527,6 @@ export function step<S extends RulesState>(
               curElim.hegemony + (moverRole === "hegemony" ? sameRoleOps.length : 0),
           };
         } else {
-          const usedTransportId =
-            typeof data["transportId"] === "string" ? data["transportId"] : undefined;
-          const usedPilotId =
-            typeof data["pilotId"] === "string" ? data["pilotId"] : sameRoleOps[0]?.id;
           const arrivedOps = sameRoleOps.map((o) => {
             const losesTransport =
               shipDamaged &&

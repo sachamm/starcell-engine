@@ -476,6 +476,10 @@ export function determinize(
       ? { operativeIntelligenceById }
       : {}),
     ...(Object.keys(operativeStatsById).length > 0 ? { operativeStatsById } : {}),
+    transportStatsById: Object.fromEntries(rules.catalog.transports.map(t => [t.id, {
+      maneuver: t.maneuver, ignorePilotNavCap: t.ignorePilotNavCap ?? false,
+    }])),
+    pilotNavigationById: Object.fromEntries(rules.catalog.characters.map(c => [c.id, c.navigation])),
     variantFlags: deepCloneJson(rules.ruleset.variantFlags),
     ...(rules.ruleset.tableOverrides !== undefined
       ? { tableOverrides: deepCloneJson(rules.ruleset.tableOverrides) }

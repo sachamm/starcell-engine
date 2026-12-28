@@ -1426,6 +1426,18 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(res.outcome.reason, "instant_victory");
   });
 
+  it("offers interplanetary escorts in bound prompts and respects movedEntityIds", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs = makeObservedFixture("star_system", "disabled", "insurgent", 2);
+    const moves = (movedEntityIds: string[]) => buildLegalActionSpace(obs, rules, {
+      kind: "ops.move", context: { movedEntityIds },
+    }).enumerate().filter(a => a.data?.["unitId"] === "u_insurgent_1");
+    const escort = moves([]).find(a => a.data?.["destinationEnvironId"] === "env_2_a");
+    assert.equal(escort?.data?.["mode"], "military_escort");
+    assert.deepEqual(escort?.data?.["escortUnitIds"], ["u_insurgent_1"]);
+    assert.equal(moves(["u_insurgent_1"]).length, 0);
+  });
+
   it("5068510475: encodes selected mover z in authoritative ops.move payload fields (originEnvironId, destinationEnvironId, escortUnitIds, cohortIds, mode)", async () => {
     const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
     const loaded = loadCampaignPackFromDir(campaignDir);
@@ -4365,6 +4377,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       ],
     };
 
+    const catalogRules: PublicRules = { ...rules, catalog: {
+      ...rules.catalog,
+      characters: [{ id: "op_pilot", navigation: 4 }] as never,
+      transports: [{ id: "tr_damaged", name: "Test", role: "insurgent", maneuver: 4, passengers: 1 }],
+    } };
+    const levelOne = { ...obs, planets: obs.planets.map(p => ({ ...p, pdbLevel: 1 })) };
+    const flight = buildLegalActionSpace(levelOne, catalogRules, { kind: "ops.move", context: {} })
+      .enumerate().find(a => a.data?.["mode"] === "transport");
+    assert.ok(flight);
+    const highEvasion = step(determinize(levelOne, catalogRules, {}, deriveDecisionRng("flight", 1, 1)),
+      flight, EnumeratingChanceSource.withFixedChoices([4]));
+    const detection = highEvasion.events.find(e => e.kind === "detection.resolved");
+    assert.equal(detection?.data["columnKey"], "7-8");
+    assert.equal(detection?.data["outcome"], "D");
+    assert.equal(highEvasion.state.environs["env_2_a"]!.operatives[0]?.transportId, "tr_damaged");
+
     const sim = determinize(obs, rules, {}, deriveDecisionRng("lvl2-dd-seed", 1, 1));
     // Evasion 3 on Level 2 PDB shifts col 3 ("3") by -2 => col 1 ("1"), where die 3 (index 2) is "Dd" (NOT "D*")!
     const res = step(
@@ -4504,6 +4532,45 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         roleView.catalog,
       );
       assert.equal(v.valid, true, `IntentKernel rejected ${JSON.stringify(act.data)}: ${v.valid ? "ok" : v.reason}`);
+    }
+  });
+
+  it("enumerates matching owned event and mission counters through the live item validator", () => {
+    const loaded = loadCampaignPackFromDir(path.resolve(process.cwd(), "examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "item-options");
+    const { observed, catalog } = host.getRoleView("insurgent");
+    const base = host.getObservedStateV2("insurgent");
+    const item = { ...catalog.possessions[0]!, id: "counter", modes: [
+      { id: "shield", label: "Shield", trigger: "on_action_card_drawn", durability: { kind: "permanent" },
+        effects: [{ kind: "ignore_event", eventTags: ["storm"], uses: "first" }] },
+      { id: "block", label: "Block", trigger: "on_opponent_mission_success", durability: { kind: "permanent" },
+        effects: [{ kind: "negate_mission", codes: ["D"], scope: "same_environ" }] },
+    ] } as const;
+    const rules: PublicRules = { rulesHash: "items", ruleset: catalog.ruleset,
+      catalog: { ...catalog, possessions: [item] } };
+    const environId = base.planets[0]!.environs[0]!.id;
+    const obs: ObservedStateV2 = { ...base, planets: base.planets.map(p => ({
+      ...p, environs: p.environs.map(e => ({ ...e, operatives: e.id === environId ? [{
+        id: "owner", role: "insurgent", environId, lane: "mission_stack", wounds: 0, detected: false,
+        actedThisTurn: false, disabledThisPhase: false, ownedPossessionIds: ["counter"],
+        possessionCount: 1, transportId: null, guardedById: null,
+      }] : [] })),
+    })) };
+    const view = { ...observed, planets: obs.planets } as typeof observed;
+    for (const [modeId, context] of [
+      ["shield", { environId, trigger: "on_action_card_drawn", eventTags: ["storm"] }],
+      ["block", { environId, trigger: "on_opponent_mission_success", missionCode: "D" }],
+      [null, { environId, trigger: "on_action_card_drawn", eventTags: ["other"] }],
+    ] as const) {
+      const prompt = { promptId: "items", kind: "item.respond", role: "insurgent", context } as const;
+      const actions = buildLegalActionSpace(obs, rules, prompt).enumerate();
+      assert.deepEqual(actions.filter(a => !a.data?.["pass"]).map(a => a.data),
+        modeId ? [{ possessionId: "counter", modeId }] : []);
+      for (const action of actions) {
+        assert.ok(createIntentKernel().validateIntent(view, prompt,
+          { kind: prompt.kind, payload: action.data! }, rules.catalog).valid);
+      }
     }
   });
 
