@@ -91,6 +91,9 @@ export function buildPublicCatalog(
     turnLimit: scenario.turnLimit,
     ruleset: deepCloneJson(ruleset ?? scenario.ruleset),
     systems: deepCloneJson(systems),
+    ...(campaign.galaxy.populationHomeworlds && {
+      populationHomeworldIds: [...new Set(Object.values(campaign.galaxy.populationHomeworlds).flat())],
+    }),
     ...(campaign.galaxy.provinces && { provinces: campaign.galaxy.provinces.map(publicProvinceSummary) }),
     speciesProfiles: deepCloneJson(campaign.galaxy.speciesProfiles),
     creatures: deepCloneJson(campaign.galaxy.creatures),

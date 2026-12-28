@@ -200,9 +200,8 @@ export function determinize(
             ? { searchModifier: eDef.searchModifier }
             : {}),
           ...(actionSection !== undefined ? { actionSection } : {}),
-          ...(typeof eRec["isHqEligible"] === "boolean"
-            ? { isHqEligible: eRec["isHqEligible"] }
-            : {}),
+          isHqEligible: !sys.hqForbidden && !rules.catalog.populationHomeworldIds?.includes(pDef.id) &&
+            eDef.isHqEligible !== false,
         });
       }
     }
@@ -251,6 +250,7 @@ export function determinize(
     {
       readonly minLetters: number;
       readonly maxLetters: number;
+      readonly multiLetterBehavior: "immediate_single" | "bank_or_continue";
       readonly outcomesByLetterCount: Readonly<
         Record<string, readonly import("../../core/campaign.js").Effect[]>
       >;
@@ -260,6 +260,7 @@ export function determinize(
     missionDefsByKey[`${mDef.role}:${mDef.code}`] = {
       minLetters: mDef.minLetters,
       maxLetters: mDef.maxLetters,
+      multiLetterBehavior: mDef.multiLetterBehavior,
       outcomesByLetterCount: mDef.outcomesByLetterCount,
     };
   }
@@ -648,7 +649,7 @@ export function projectSimStateForSide(
   state: RulesState,
   viewerRole: Role,
   rules?: PublicRules,
-): ObservedStateV2 {
+): ObservedStateV2 & { readonly decisionTargetId?: string } {
   const possessionCountsVisible = rules?.ruleset.visibility.possessionCountsVisible ?? false;
   const planets: ObservedPlanetV2[] = state.planetOrder.map((planetId) => {
     const planet = state.planets[planetId]!;
@@ -831,6 +832,8 @@ export function projectSimStateForSide(
     hasActiveDecision: state.hasActiveDecision,
     ...(state.activeDecisionOwnerRole === viewerRole
       ? {
+          ...(state.orderedCombatEnvironId ? { decisionTargetId: state.orderedCombatEnvironId } : {}),
+          ...(state.pendingBankGroupIds?.length ? { decisionTargetId: state.pendingBankGroupIds[0]! } : {}),
           ...(state.activeDecisionKind !== undefined
             ? { activeDecisionKind: state.activeDecisionKind }
             : {}),

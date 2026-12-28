@@ -40,6 +40,7 @@ export interface PublicCatalog {
   readonly turnLimit: number;
   readonly ruleset: RulesetConfig;
   readonly systems: readonly StarSystemDef[];
+  readonly populationHomeworldIds?: readonly string[];
   /** Public Galactic province definitions (including taxScheduleSlot & capitalPlanetId). */
   readonly provinces?: readonly PublicProvinceSummary[];
   readonly speciesProfiles: readonly SpeciesProfileDef[];

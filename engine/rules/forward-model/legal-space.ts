@@ -244,6 +244,20 @@ function enumerateOperativeMoveActions(
   return out;
 }
 
+function eligibleHqDestinations(obs: ObservedStateV2, rules: PublicRules, allowed?: unknown) {
+  const excluded = new Set<string>();
+  for (const system of rules.catalog.systems) {
+    for (const planet of system.planets) {
+      const forbidden = system.hqForbidden || rules.catalog.populationHomeworldIds?.includes(planet.id);
+      for (const env of planet.environs) {
+        if (forbidden || env.isHqEligible === false) excluded.add(env.id);
+      }
+    }
+  }
+  return obs.planets.flatMap(p => p.environs).filter(env =>
+    !excluded.has(env.id) && (!Array.isArray(allowed) || allowed.includes(env.id)));
+}
+
 function enumerateEligibleHqTransports(
   obs: ObservedStateV2,
   rules: PublicRules,
@@ -431,7 +445,7 @@ function enumerateTaxationActions(
  *   where Hegemony has eligible searchers — completely independent of actual HQ location (V4).
  */
 export function buildLegalActionSpace(
-  obs: ObservedStateV2,
+  obs: ObservedStateV2 & { readonly decisionTargetId?: string },
   rules: PublicRules,
   activePrompt?: ActivePromptHint | null,
 ): LegalActionSpace {
@@ -673,7 +687,7 @@ export function buildLegalActionSpace(
           const balance = obs.hq.privateBalance ?? cost;
           const transports = enumerateEligibleHqTransports(obs, rules, ctx);
           if (balance >= cost && transports.length > 0) {
-            for (const env of allEnvirons) {
+            for (const env of eligibleHqDestinations(obs, rules, ctx["eligibleEnvironIds"])) {
               const hasHegemonyMilitary = env.military.some((m) => m.role === "hegemony");
               if (!hasHegemonyMilitary && env.id !== obs.hq.locationEnvironId) {
                 for (const tr of transports) {
@@ -922,8 +936,9 @@ export function buildLegalActionSpace(
       }
 
       case "missions.bankOrContinue": {
-        actions.push({ type: "missions.bankOrContinue", data: { decision: "bank" } });
-        actions.push({ type: "missions.bankOrContinue", data: { decision: "continue" } });
+        const target = typeof ctx["groupId"] === "string" ? { groupId: ctx["groupId"] } : {};
+        actions.push({ type: "missions.bankOrContinue", data: { ...target, decision: "bank" } });
+        actions.push({ type: "missions.bankOrContinue", data: { ...target, decision: "continue" } });
         return createLegalActionSpace(actions);
       }
 
@@ -1118,6 +1133,16 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
+  if (obs.activeDecisionKind === "combat.declare" && obs.decisionTargetId) {
+    return buildLegalActionSpace(obs, rules, {
+      kind: "combat.declare", context: { environId: obs.decisionTargetId },
+    });
+  }
+  if (obs.activeDecisionKind === "missions.bankOrContinue") {
+    return buildLegalActionSpace(obs, rules, {
+      kind: "missions.bankOrContinue", context: { groupId: obs.decisionTargetId },
+    });
+  }
   if (role === obs.activeTurnRole && ["mission", "missions", "active_missions"].includes(obs.phase)) {
     const current = allEnvirons.find(env => env.missionGroups.some(g => g.role === role && !g.aborted));
     if (current) {
@@ -1215,7 +1240,7 @@ export function buildLegalActionSpace(
     const balance = obs.hq.privateBalance ?? cost;
     const transports = enumerateEligibleHqTransports(obs, rules);
     if (balance >= cost && transports.length > 0) {
-      for (const env of allEnvirons) {
+      for (const env of eligibleHqDestinations(obs, rules)) {
         const hasHegemonyMilitary = env.military.some((m) => m.role === "hegemony");
         if (!hasHegemonyMilitary && env.id !== obs.hq.locationEnvironId) {
           for (const tr of transports) {

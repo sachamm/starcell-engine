@@ -1516,6 +1516,24 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     );
   });
 
+  it("keeps the selected battle pending through the attack declaration", () => {
+    const rules = makeRules("star_system", "disabled");
+    const obs: ObservedStateV2 = { ...makeObservedFixture("star_system", "disabled", "insurgent", 2),
+      phase: "military_combat", activeTurnRole: "insurgent" };
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("combat-order", 1, 1));
+    const order = buildLegalActionSpace(obs, rules, { kind: "combat.order",
+      context: { eligibleEnvironIds: ["env_1_a", "env_2_a"] } }).enumerate()[1]!;
+    const chance = EnumeratingChanceSource.withFixedChoices([]);
+    const selected = step(sim, order, chance).state;
+    assert.equal(selected.phase, obs.phase);
+    assert.equal(selected.activeDecisionKind, "combat.declare");
+    const actions = buildLegalActionSpace(projectSimStateForSide(selected, "insurgent", rules), rules).enumerate();
+    assert.equal(actions.length, 2);
+    assert.ok(actions.every(a => a.type === "combat.declare" && a.data?.["environId"] === "env_2_a"));
+    const declined = step(selected, actions.find(a => a.data?.["attack"] === false)!, chance);
+    assert.deepEqual(declined.state.phasingDeclinedCombatEnvironIds, ["env_2_a"]);
+  });
+
   it("5068510482: resolves both military combat losses from ONE CRT roll (6 branches, 0 no-casualty branches at 1:1)", () => {
     const rules = makeRules("star_system", "disabled");
     const enumerator = new EnumeratingChanceSource();
@@ -2334,6 +2352,27 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         {},
         deriveDecisionRng("op-crt-search-seed", 1, 1),
       );
+
+    const one = makeSearchSim("op_inferior_def");
+    const env = one.environs["env_1_a"]!;
+    const stack = { ...one, environs: { ...one.environs, env_1_a: {
+      ...env, operatives: [...env.operatives, { ...env.operatives[1]!, id: "second" }],
+    } }, operativeStatsById: {
+      op_weak_searcher: { combat: 4, intelligence: 2, endurance: 5 },
+      op_inferior_def: { combat: 3, intelligence: 2, endurance: 5 },
+      second: { combat: 3, intelligence: 2, endurance: 5 },
+    } };
+    const search = { type: "search.declare", data: {
+      environId: "env_1_a", searchType: "operative", searchValue: 23, hidingValue: 1,
+    } };
+    const paired = step(stack, search, EnumeratingChanceSource.withFixedChoices([3]));
+    const searcher = paired.state.environs.env_1_a.operatives[0]!;
+    assert.equal(searcher.wounds, 2);
+    assert.equal(searcher.lane, "prisoner");
+    const even = step({ ...stack, operativeStatsById: { ...stack.operativeStatsById,
+      op_weak_searcher: { combat: 6, intelligence: 2, endurance: 5 },
+    } }, search, EnumeratingChanceSource.withFixedChoices([5]));
+    assert.deepEqual(even.state.environs.env_1_a.operatives.slice(1).map(o => o.wounds), [1, 1]);
 
     // Against superior defender (diff = 1 - 9 = -8 => col <=-7): on combat die 1 (4/0), searcher (endurance 2) is ELIMINATED!
     const superiorRes = step(
@@ -3417,6 +3456,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       kind: "hq.initiateRelocation",
       context: {},
     }).enumerate();
+    const blocked: PublicRules = { ...rules, catalog: { ...rules.catalog, systems: [{
+      id: "sys", planets: [{ id: envDest.planetId, environs: [{ id: envDest.id, isHqEligible: false }] }],
+    }] as never } };
+    const prompt = { kind: "hq.initiateRelocation" as const, context: { eligibleEnvironIds: [] } };
+    for (const space of [buildLegalActionSpace(obs, rules, prompt), buildLegalActionSpace(obs, blocked),
+      buildLegalActionSpace(obs, blocked, { ...prompt, context: { eligibleEnvironIds: [envDest.id] } })]) {
+      assert.ok(!space.enumerate().some(a => a.type === prompt.kind && !a.data?.["pass"]));
+    }
     const relocAction = actions.find((a) => a.type === "hq.initiateRelocation" && a.data?.["pass"] !== true);
     assert.ok(relocAction !== undefined, "Expected non-pass hq.initiateRelocation action");
     assert.equal(relocAction.data?.["transportId"], "tr_courier");
@@ -5088,7 +5135,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
             assignPrerequisites: [],
             bonusDrawFormula: { kind: "none" },
             outcomesByLetterCount: {
-              "2": [{ kind: "shift_loyalty", delta: -1 }],
+              "2": [{ kind: "shift_loyalty", allowTriggerRebellion: false, delta: 1, direction: "toward_actor" }],
             },
             availableTiers: ["star_system"],
           },
@@ -5140,6 +5187,33 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       deriveDecisionRng("mission-letter-seed", 1, 1),
     );
     const chance = new RngChanceSource(deriveDecisionRng("mission-letter-seed", 2, 1));
+
+    const multiRules: PublicRules = { ...rules, catalog: { ...rules.catalog,
+      missions: [{ ...rules.catalog.missions[0]!, minLetters: 1, multiLetterBehavior: "bank_or_continue",
+        outcomesByLetterCount: {
+          "1": [{ kind: "shift_loyalty", allowTriggerRebellion: false, direction: "toward_actor", delta: 1 }],
+          "2": [{ kind: "shift_loyalty", allowTriggerRebellion: false, direction: "toward_actor", delta: 2 }],
+        } }],
+    } };
+    const fresh = determinize({ ...obs, planets: obs.planets.map(p => ({ ...p, loyalty: 0,
+      environs: p.environs.map(e => ({ ...e, missionGroups: e.missionGroups.map(g =>
+        ({ ...g, accumulatedLetters: 0 })) })),
+    })) }, multiRules, { actionDeckOrder: ["card_hit", "card_hit"] }, deriveDecisionRng("bank", 1, 1));
+    const draw = { type: "missions.drawOrStop", data: { decision: "draw" } };
+    const first = step(fresh, draw, chance).state;
+    assert.equal(first.planets["planet_1"]!.loyalty, 0);
+    assert.equal(first.environs[envId]!.missionGroups[0]!.accumulatedLetters, 1);
+    const choices = buildLegalActionSpace(projectSimStateForSide(first, "insurgent", multiRules), multiRules).enumerate();
+    assert.ok(choices.every(a => a.type === "missions.bankOrContinue"));
+    const bank = step(first, choices.find(a => a.data?.["decision"] === "bank")!, chance).state;
+    assert.equal(bank.planets["planet_1"]!.loyalty, -1);
+    assert.equal(bank.environs[envId]!.missionGroups.length, 0);
+    assert.deepEqual(bank.deck, first.deck);
+    const more = step(first, choices.find(a => a.data?.["decision"] === "continue")!, chance).state;
+    assert.deepEqual(more.deck, first.deck);
+    const maximum = step(more, draw, chance).state;
+    assert.equal(maximum.planets["planet_1"]!.loyalty, -2);
+    assert.equal(maximum.environs[envId]!.missionGroups.length, 0);
 
     // 1. Non-matching card ("R" vs mission "D") leaves accumulatedLetters=1 and loyalty=1 untouched!
     const afterMiss = step(sim, { type: "missions.drawOrStop", data: { decision: "draw" } }, chance);
@@ -5442,7 +5516,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
             multiLetterBehavior: "immediate_single",
             assignPrerequisites: [],
             bonusDrawFormula: { kind: "none" },
-            outcomesByLetterCount: { "3": [{ kind: "shift_loyalty", delta: -1 }] },
+            outcomesByLetterCount: { "3": [{ kind: "shift_loyalty", allowTriggerRebellion: false, delta: 1, direction: "toward_actor" }] },
             availableTiers: ["star_system"],
           },
         ] as never,

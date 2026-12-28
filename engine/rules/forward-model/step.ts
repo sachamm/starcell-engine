@@ -16,6 +16,7 @@
 import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../core/config.js";
+import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
 import type { EnvironId, LoyaltyLevel, PdbLevel, PdbStatus, PlanetControlState, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../../core/planet-control.js";
@@ -1017,6 +1018,7 @@ function clearDecisionMetadata(state: RulesState): Partial<RulesState> {
   }
   return {
     hasActiveDecision: false,
+    ...(state.orderedCombatEnvironId ? { orderedCombatEnvironId: null } : {}),
     activeDecisionKind: null,
     activeDecisionOrdinal: null,
   };
@@ -1767,6 +1769,22 @@ export function step<S extends RulesState>(
       return { state: nextState, events, terminal: false, outcome: null };
     }
 
+    case "combat.order": {
+      const id = data["environId"];
+      if (typeof id !== "string" || !state.environs[id] || state.resolvedCombatEnvironIds?.includes(id)) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      events.push({ kind: "combat.ordered", data: { environId: id } });
+      return {
+        state: {
+          ...state, obsSeq: state.obsSeq + 1, orderedCombatEnvironId: id,
+          hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
+          activeDecisionKind: "combat.declare", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        } as S,
+        events, terminal: false, outcome: null,
+      };
+    }
+
     case "combat.declare":
     case "military_combat": {
       if (data["pass"] === true) {
@@ -1774,7 +1792,7 @@ export function step<S extends RulesState>(
       }
       const opposingRole: Role = state.activeTurnRole === "insurgent" ? "hegemony" : "insurgent";
       if (data["attack"] === false) {
-        const declEnvId = data["environId"] as EnvironId | undefined;
+        const declEnvId = state.orderedCombatEnvironId ?? data["environId"] as EnvironId | undefined;
         if (declEnvId === undefined) {
           return advancePhaseStep(state, chance, events);
         }
@@ -1827,7 +1845,7 @@ export function step<S extends RulesState>(
           outcome: null,
         };
       }
-      const environId = data["environId"] as EnvironId | undefined;
+      const environId = state.orderedCombatEnvironId ?? data["environId"] as EnvironId | undefined;
       if (environId === undefined) {
         return { state, events, terminal: false, outcome: null };
       }
@@ -2438,14 +2456,12 @@ export function step<S extends RulesState>(
       // On successful search, resolve operative combat via shared Operative CRT (5068650970)
       // using real operative combat/endurance profiles for BOTH defender and searching operatives.
       if (found) {
-        const targetIdx = nextOps.findIndex(
-          (op) => op.role !== searchingRole && op.detected && op.lane === "mission_stack",
-        );
-        if (targetIdx >= 0) {
-          const target = nextOps[targetIdx]!;
-          const targetStats = state.operativeStatsById?.[target.id];
-          const targetEndurance = targetStats?.endurance ?? 3;
-          const defenderRating = Math.max(0, (targetStats?.combat ?? 2) - target.wounds);
+        const defenders = nextOps.flatMap((op, index) =>
+          op.role !== searchingRole && op.detected && op.lane === "mission_stack" && !op.disabledThisPhase
+            ? [{ op, index }] : []).sort((a, b) => a.op.id < b.op.id ? -1 : a.op.id > b.op.id ? 1 : 0);
+        if (defenders.length > 0) {
+          const defenderRating = defenders.reduce((sum, { op }) =>
+            sum + Math.max(0, (state.operativeStatsById?.[op.id]?.combat ?? 2) - op.wounds), 0);
 
           const searcherIndices: number[] = [];
           let attackerRating = 0;
@@ -2484,20 +2500,25 @@ export function step<S extends RulesState>(
           let elimIns = curElim.insurgent;
           let elimHeg = curElim.hegemony;
 
-          // Apply defender losses (target)
-          if (crtCell.defenderWounds > 0 || crtCell.defenderCapture) {
-            const nextWounds = target.wounds + crtCell.defenderWounds;
-            if (nextWounds >= targetEndurance) {
-              removedOpIds.add(target.id);
-              if (target.role === "insurgent") elimIns += 1;
+          // Match the default round-robin allocation in applyWoundsToOperatives.
+          let capture = crtCell.defenderCapture;
+          for (const [i, { op, index }] of defenders.entries()) {
+            const added = Math.floor(crtCell.defenderWounds / defenders.length) +
+              (i < crtCell.defenderWounds % defenders.length ? 1 : 0);
+            if (!added && !capture) continue;
+            const wounds = op.wounds + added;
+            if (wounds >= (state.operativeStatsById?.[op.id]?.endurance ?? 3)) {
+              removedOpIds.add(op.id);
+              if (op.role === "insurgent") elimIns += 1;
               else elimHeg += 1;
               combatOutcome = "eliminated";
-            } else if (crtCell.defenderCapture) {
-              updatedOps[targetIdx] = { ...target, wounds: nextWounds, lane: "prisoner" as const };
+            } else if (capture) {
+              updatedOps[index] = { ...op, wounds, lane: "prisoner" };
               combatOutcome = "captured";
+              capture = false;
             } else {
-              updatedOps[targetIdx] = { ...target, wounds: nextWounds };
-              combatOutcome = "wounded";
+              updatedOps[index] = { ...op, wounds };
+              combatOutcome ??= "wounded";
             }
           }
 
@@ -2572,6 +2593,7 @@ export function step<S extends RulesState>(
       if (
         dstEnvId === undefined ||
         dstPlanetId === undefined ||
+        state.environs[dstEnvId]?.isHqEligible === false ||
         state.hq.mode !== "relocatable_extension" ||
         state.hq.destroyed
       ) {
@@ -2740,11 +2762,25 @@ export function step<S extends RulesState>(
       };
     }
 
+    case "missions.bankOrContinue":
     case "missions.drawOrStop": {
+      const banking = action.type === "missions.bankOrContinue";
+      const groupId = banking ? state.pendingBankGroupIds?.[0] ?? data["groupId"] ??
+        Object.values(state.environs).flatMap(env => env.missionGroups).find(group => {
+          const def = state.missionDefsByKey?.[group.role + ":" + group.missionCode];
+          return group.role === state.activeTurnRole && !group.aborted &&
+            def?.multiLetterBehavior === "bank_or_continue" &&
+            group.accumulatedLetters >= def.minLetters && group.accumulatedLetters < def.maxLetters;
+        })?.id : undefined;
+      if ((banking && !groupId) || (!banking && state.pendingBankGroupIds?.length)) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      const pending = banking ? (state.pendingBankGroupIds ?? []).slice(1) : [];
       const decision = typeof data["decision"] === "string" ? data["decision"] : "stop";
       const targetEnvironId = typeof data["environId"] === "string" ? data["environId"] :
         Object.values(state.environs).find(env =>
-          env.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted))?.id;
+          env.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted &&
+            (groupId === undefined || groupId === g.id)))?.id;
       if (decision === "stop") {
         const nextEnvirons = { ...state.environs };
         const env = targetEnvironId && nextEnvirons[targetEnvironId];
@@ -2781,9 +2817,9 @@ export function step<S extends RulesState>(
 
       // decision === "draw": draw from deck (or chance source when empty), advance active mission
       // group progress, and STAY in the missions phase (5068733136).
-      let drawnCardId: string;
+      let drawnCardId: string | undefined;
       let nextDeck = state.deck;
-      if (state.deck !== null && state.deck.drawPile.length > 0) {
+      if (!banking && state.deck !== null && state.deck.drawPile.length > 0) {
         const pile = state.deck.drawPile;
         const index = state.deck.shuffled && pile.length > 1
           ? chance.resolve(makeDieRollNode("mission_shuffled_card", pile.length)) - 1 : 0;
@@ -2794,7 +2830,7 @@ export function step<S extends RulesState>(
           outsideDrawPile: [...state.deck.outsideDrawPile, drawnCardId],
           discardPileCount: state.deck.discardPileCount + 1,
         };
-      } else {
+      } else if (!banking) {
         const roll = chance.resolve(makeDieRollNode("mission_draw_card", 6));
         drawnCardId = `draw_${roll}`;
         if (state.deck !== null) {
@@ -2813,7 +2849,7 @@ export function step<S extends RulesState>(
 
       // 5069412719: Match mission progress strictly against the drawn card's section letters
       // and apply only the mission's configured outcome effects on completion.
-      const cardSections = state.actionCardLettersById?.[drawnCardId];
+      const cardSections = drawnCardId === undefined ? undefined : state.actionCardLettersById?.[drawnCardId];
 
       for (const [eid, env] of Object.entries(state.environs)) {
         if (targetEnvironId !== undefined && eid !== targetEnvironId) continue;
@@ -2827,24 +2863,28 @@ export function step<S extends RulesState>(
         const remainingGroups: RulesEnvironState["missionGroups"][number][] = [];
 
         for (const grp of env.missionGroups) {
-          if (grp.role !== state.activeTurnRole) {
+          if (grp.role !== state.activeTurnRole || grp.aborted ||
+            (banking && (decision !== "bank" || grp.id !== groupId))) {
             remainingGroups.push(grp);
             continue;
           }
           const matchesCard = hasCatalogCards
             ? sectionLetters !== undefined && sectionLetters.includes(grp.missionCode)
             : true;
-          if (!matchesCard) {
+          if (!banking && !matchesCard) {
             remainingGroups.push(grp);
             continue;
           }
 
           envGroupsChanged = true;
-          const nextLetters = grp.accumulatedLetters + 1;
+          const nextLetters = grp.accumulatedLetters + (banking ? 0 : 1);
           const mDef = state.missionDefsByKey?.[`${grp.role}:${grp.missionCode}`];
           const minLetters = mDef?.minLetters ?? 3;
           const maxLetters = mDef?.maxLetters ?? minLetters;
-          const completed = nextLetters >= minLetters;
+          const needsChoice = !banking && mDef?.multiLetterBehavior === "bank_or_continue" &&
+            nextLetters >= minLetters && nextLetters < maxLetters;
+          if (needsChoice) pending.push(grp.id);
+          const completed = !needsChoice && nextLetters >= minLetters;
 
           if (!completed) {
             remainingGroups.push({ ...grp, accumulatedLetters: nextLetters });
@@ -2863,7 +2903,8 @@ export function step<S extends RulesState>(
               const curPlanets = nextPlanets ?? state.planets;
               const planet = curPlanets[env.planetId];
               if (planet !== undefined && planet.loyalty !== null) {
-                const nextLoyalty = Math.max(-2, Math.min(2, planet.loyalty + effect.delta));
+                if (isLoyaltyLocked(normalizePlanetControlState(planet.controlState))) continue;
+                const nextLoyalty = shiftLoyaltyValue(planet.loyalty as LoyaltyLevel, effect.delta, effect.direction, grp.role);
                 if (nextLoyalty !== planet.loyalty) {
                   if (nextPlanets === null) nextPlanets = { ...state.planets };
                   nextPlanets[env.planetId] = { ...planet, loyalty: nextLoyalty };
@@ -2923,8 +2964,15 @@ export function step<S extends RulesState>(
         environs: nextEnvirons ?? state.environs,
         planets: nextPlanets ?? state.planets,
         intelObjective: nextIntelObjective,
+        pendingBankGroupIds: pending,
+        ...(pending.length ? {
+          hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
+          activeDecisionKind: "missions.bankOrContinue", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        } : {}),
       } as S;
-      events.push({
+      if (banking) {
+        events.push({ kind: "missions.bankOrContinue", data: { decision, groupId, completedGroupIds } });
+      } else events.push({
         kind: "missions.drawn",
         data: {
           cardId: drawnCardId,

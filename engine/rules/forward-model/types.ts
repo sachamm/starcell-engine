@@ -195,6 +195,7 @@ export interface RulesState {
       {
         readonly minLetters: number;
         readonly maxLetters: number;
+        readonly multiLetterBehavior: "immediate_single" | "bank_or_continue";
         readonly outcomesByLetterCount: Readonly<Record<string, readonly Effect[]>>;
       }
     >
@@ -207,6 +208,8 @@ export interface RulesState {
   readonly waitingOn: readonly { readonly role: Role; readonly waiting: true }[];
   readonly hasActiveDecision: boolean;
   /** Role that owns `activeDecisionKind`/`activeDecisionOrdinal` (never projected to opponent). */
+  readonly orderedCombatEnvironId?: string | null;
+  readonly pendingBankGroupIds?: readonly string[];
   readonly activeDecisionOwnerRole?: Role;
   readonly activeDecisionKind?: DecisionKind | null;
   readonly activeDecisionOrdinal?: number | null;
