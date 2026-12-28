@@ -138,7 +138,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "missions.drawOrStop": new Set(["environId", "planetId", "groupId", "canStopEarly", "drawCount", "drawLimit"]),
   "missions.bankOrContinue": new Set(["environId", "planetId", "groupId", "missionCode", "accumulatedLetters", "maxLetters"]),
   "missions.bonusOrder": new Set(["environId", "planetId", "groupIds"]),
-  "missions.chooseTarget": new Set(["environId", "planetId", "groupId", "missionCode", "eligibleTargetIds", "subvertOptions", "requiredCount"]),
+  "missions.chooseTarget": new Set(["environId", "planetId", "groupId", "missionCode", "eligibleTargetIds", "subvertOptions", "requiredCount", "targetKind"]),
   "rebellion.purchase": new Set(["environId", "planetId", "availableFp", "remainingPlacementEnvironIds"]),
   "rebellion.attack": new Set(["planetId", "eligibleCombatEnvironIds", "environId"]),
   "turn.replaceTransport": new Set(["eligibleOperativeIds", "planetId", "environId"]),
@@ -326,6 +326,10 @@ function sanitizeDueReinforcements(value: unknown): unknown {
 function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unknown {
   if (depth > 4) {
     return undefined;
+  }
+
+  if (key === "targetKind") {
+    return value === "unit" || value === "operative" || value === "prisoner" ? value : undefined;
   }
 
   if (key === "subvertOptions") {

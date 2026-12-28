@@ -47,6 +47,18 @@ interface MutableChoiceBox {
   current: EffectChoices | undefined;
 }
 
+function requireCompleteSelection(
+  ids: readonly string[],
+  candidates: readonly string[],
+  count: number,
+): void {
+  const eligible = new Set(candidates);
+  if (ids.length !== Math.min(count, eligible.size) || new Set(ids).size !== ids.length ||
+      Array.from(ids).some((id) => !eligible.has(id))) {
+    throw new RangeError("Expected a complete selection of distinct eligible targets.");
+  }
+}
+
 function cloneEffectChoices(choices: EffectChoices | undefined): EffectChoices | undefined {
   if (choices === undefined) {
     return undefined;
@@ -674,7 +686,7 @@ function executeSingleEffect(
 
       if (
         ctx.deferPlayerChoices === true &&
-        (ctx.choices?.chosenUnitIds === undefined || ctx.choices.chosenUnitIds.length === 0) &&
+        ctx.choices?.chosenUnitIds === undefined &&
         effect.chooser !== "random" &&
         candidates.length > effect.maxUnits
       ) {
@@ -708,6 +720,7 @@ function executeSingleEffect(
               kind: "choose_target_prompt",
               chooserRole,
               targetKind: "unit",
+              requiredCount: effect.maxUnits,
               eligibleTargetIds: candidates.map((c) => c.id).sort(compareOrdinal),
               ...(revealScopeId !== undefined ? { revealScopeId } : {}),
             },
@@ -719,13 +732,9 @@ function executeSingleEffect(
 
       const selectedIds: UnitId[] = [];
       let nextState = state;
-      if (ctx.choices?.chosenUnitIds !== undefined && ctx.choices.chosenUnitIds.length > 0) {
-        const candSet = new Set(candidates.map((c) => c.id));
-        for (const id of ctx.choices.chosenUnitIds) {
-          if (candSet.has(id) && selectedIds.length < effect.maxUnits) {
-            selectedIds.push(id);
-          }
-        }
+      if (ctx.choices?.chosenUnitIds !== undefined) {
+        requireCompleteSelection(ctx.choices.chosenUnitIds, candidates.map((c) => c.id), effect.maxUnits);
+        selectedIds.push(...ctx.choices.chosenUnitIds);
         consumeChoiceKeys(choiceBox, ["chosenUnitIds", "chosenOperativeIds", "chosenSubvertOptionIndex"]);
       } else if (effect.chooser === "random") {
         const pool = [...candidates];
@@ -1444,7 +1453,7 @@ function executeSingleEffect(
       // R-P2-7: Prompt actor when >1 candidate prisoner exists and not all can be freed
       if (
         ctx.deferPlayerChoices === true &&
-        (ctx.choices?.chosenOperativeIds === undefined || ctx.choices.chosenOperativeIds.length === 0) &&
+        ctx.choices?.chosenOperativeIds === undefined &&
         prisoners.length > effect.maxCount
       ) {
         return {
@@ -1466,11 +1475,7 @@ function executeSingleEffect(
       const required = Math.min(effect.maxCount, prisoners.length);
       const chosenIds = ctx.choices?.chosenOperativeIds ?? prisoners.slice(0, required).map((p) => p.id);
       if (ctx.choices?.chosenOperativeIds !== undefined) {
-        const eligible = new Set(prisoners.map((p) => p.id));
-        if (chosenIds.length !== required || new Set(chosenIds).size !== required ||
-            Array.from(chosenIds).some((id) => !eligible.has(id))) {
-          throw new RangeError("Rescue requires a complete selection of distinct eligible prisoners.");
-        }
+        requireCompleteSelection(chosenIds, prisoners.map((p) => p.id), required);
         consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
       }
 
@@ -1526,7 +1531,7 @@ function executeSingleEffect(
         ctx.deferPlayerChoices === true &&
         effect.count !== "all" &&
         effect.chooser !== "random" &&
-        (ctx.choices?.chosenOperativeIds === undefined || ctx.choices.chosenOperativeIds.length === 0) &&
+        ctx.choices?.chosenOperativeIds === undefined &&
         candidates.length > effect.count
       ) {
         const chooserRole = resolveChooserRole(effect.chooser, ctx.actorRole);
@@ -1537,6 +1542,7 @@ function executeSingleEffect(
               kind: "choose_target_prompt",
               chooserRole,
               targetKind: "operative",
+              requiredCount: effect.count,
               eligibleTargetIds: [...candidates].sort(compareOrdinal),
             },
           ],
@@ -1549,16 +1555,10 @@ function executeSingleEffect(
       let toKill: OperativeId[] = [];
       if (effect.count === "all") {
         toKill = [...candidates];
-      } else if (ctx.choices?.chosenOperativeIds !== undefined && ctx.choices.chosenOperativeIds.length > 0) {
-        const cSet = new Set(candidates);
-        for (const id of ctx.choices.chosenOperativeIds) {
-          if (cSet.has(id) && toKill.length < effect.count) toKill.push(id);
-        }
+      } else if (ctx.choices?.chosenOperativeIds !== undefined) {
+        requireCompleteSelection(ctx.choices.chosenOperativeIds, candidates, effect.count);
+        toKill = [...ctx.choices.chosenOperativeIds];
         consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
-        for (const id of candidates) {
-          if (toKill.length >= effect.count) break;
-          if (!toKill.includes(id)) toKill.push(id);
-        }
       } else if (effect.chooser === "random") {
         const pool = [...candidates].sort(compareOrdinal);
         while (toKill.length < effect.count && pool.length > 0) {

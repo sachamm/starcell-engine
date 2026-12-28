@@ -49,7 +49,10 @@ export interface ObservedOperative {
   readonly actedThisTurn: boolean;
   readonly disabledThisPhase: boolean;
   /** Owner only. Omitted when the viewer cannot determine effective stats. */
-  readonly statModifiers?: readonly CombatStatModifier[];
+  readonly statModifiers?: readonly (CombatStatModifier & {
+    /** Null excludes an owned source. Older projections may omit this information. */
+    readonly ownedPossessionId?: PossessionId | null;
+  })[];
   readonly ownedPossessionIds: readonly PossessionId[] | null;
   readonly possessionCount: number | null;
   readonly transportId: TransportId | null;

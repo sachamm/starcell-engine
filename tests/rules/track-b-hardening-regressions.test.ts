@@ -4152,8 +4152,8 @@ test("PR #9 Codex P2 (f9dc0a1): previewBreakOff uses creature.attackStat for def
                   actedThisTurn: false,
                   disabledThisPhase: false,
                   statModifiers: [],
-                  ownedPossessionIds: [],
-                  possessionCount: 0,
+                  ownedPossessionIds: ["pos_split_mods"],
+                  possessionCount: 1,
                   guardedById: null,
                   transportId: null,
                 },
@@ -4415,23 +4415,40 @@ test("Break-off projects only own stat changes and respects combat filters and w
   }
 });
 
-test("Rescue selects two of three prisoners through the projected mission cleanup prompt", () => {
-  const campaign = loadSandbox();
+function checkMissionSubset(kind: "prisoner" | "operative" | "unit") {
+  const sandbox = loadSandbox();
+  const effects: CampaignPack["missions"][number]["outcomesByLetterCount"][string] = kind === "unit"
+    ? [{ kind: "eliminate_enemy_units", maxUnits: 2, targetScope: "environ", chooser: "phasing" }]
+    : kind === "operative"
+      ? [{ kind: "kill_operatives", scope: "mission_group", count: 2, chooser: "phasing" }]
+      : [{ kind: "free_prisoners", maxCount: 2, scope: "environ" }];
+  const campaign: CampaignPack = {
+    ...sandbox,
+    missions: sandbox.missions.map((mission) => mission.code === "F" && mission.role === "insurgent"
+      ? { ...mission, outcomesByLetterCount: { "2": effects } }
+      : mission),
+  };
   const kernel = createStarSystemKernel(campaign);
   const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
   const base = createStarSystemSession(campaign, "scn_flashpoint", "rescue").host.getStateSnapshot();
   const board = base.board!;
   const actor = { ...board.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" as const };
-  const prisoner = (id: string) => ({ ...actor, id, lane: "prisoner" as const });
+  const member = (id: string) => ({ ...actor, id, lane: kind === "prisoner" ? "prisoner" as const : "mission_stack" as const });
+  const unit = (id: string) => ({
+    ...Object.values(board.units)[0]!, id, role: "hegemony" as const, status: "on_map" as const,
+    environId: "env_01", templateId: campaign.units.find((u) => u.role === "hegemony")!.id,
+  });
   const state: GameState = {
     ...base, activeTurnRole: "insurgent", phase: "mission",
     board: {
       ...board,
-      operatives: { [actor.id]: actor, a: prisoner("a"), b: prisoner("b"), c: prisoner("c") },
+      units: kind === "unit" ? { a: unit("a"), b: unit("b"), c: unit("c") } : {},
+      operatives: kind === "unit" ? { [actor.id]: actor }
+        : { [actor.id]: actor, a: member("a"), b: member("b"), c: member("c") },
       missionGroups: {
         group: {
           id: "group", role: "insurgent", environId: "env_01", missionCode: "F",
-          memberIds: [actor.id], isCamp: false, targetOperativeId: null, declaredPossessionIds: [],
+          memberIds: kind === "operative" ? ["a", "b", "c"] : [actor.id], isCamp: false, targetOperativeId: null, declaredPossessionIds: [],
           accumulatedLetters: 2, banked: false, aborted: false, searchedThisPhase: false, completed: false,
         },
       },
@@ -4456,11 +4473,14 @@ test("Rescue selects two of three prisoners through the projected mission cleanu
   assert.equal(next.canCommit, false);
   assert.deepEqual(next.options.map((o) => o.id), ["a", "c"]);
   const action = legal.builder.build(next.options.find((o) => o.id === "c")!.data!)!;
-  assert.deepEqual(action.payload, { operativeIds: ["b", "c"] });
+  assert.equal(prompt.context["targetKind"], kind);
+  const field = kind === "unit" ? "unitIds" : "operativeIds";
+  assert.deepEqual(action.payload, { [field]: ["b", "c"] });
   assert.ok(kernel.intents.validateIntent(view, prompt, action, catalog).valid);
   for (const payload of [
-    { targetId: "b" }, { operativeIds: ["b"] }, { operativeIds: ["b", "b"] },
-    { operativeIds: ["a", "b", "c"] }, { operativeIds: ["b", actor.id] }, { unitIds: ["b", "c"] },
+    { targetId: "b" }, { [field]: ["b"] }, { [field]: ["b", "b"] },
+    { [field]: ["a", "b", "c"] }, { [field]: ["b", actor.id] },
+    { [kind === "unit" ? "operativeIds" : "unitIds"]: ["b", "c"] },
   ]) {
     assert.equal(legal.builder.build(payload), null);
     assert.equal(kernel.intents.validateIntent(view, prompt, { ...action, payload }, catalog).valid, false);
@@ -4469,7 +4489,74 @@ test("Rescue selects two of three prisoners through the projected mission cleanu
   const resume = (payload: typeof action.payload) => handleMissionCleanupFrame(result.state, frame, services, {
     kind: "action", role: "insurgent", action: { ...action, payload },
   });
-  assert.throws(() => resume({ operativeIds: ["b"] }), /complete selection/);
-  const ops = resume(action.payload).state.board!.operatives;
-  assert.deepEqual(["a", "b", "c"].map((id) => ops[id]!.lane), ["prisoner", "mission_stack", "mission_stack"]);
+  assert.throws(() => resume({ [field]: [] }), /complete selection/);
+  assert.throws(() => resume({ [field]: ["b"] }), /complete selection/);
+  assert.throws(() => resume({ [field]: ["b", "b"] }), /complete selection/);
+  const after = resume(action.payload).state.board!;
+  const ids = ["a", "b", "c"];
+  if (kind === "unit") {
+    assert.deepEqual(ids.map((id) => after.units[id]!.status), ["on_map", "eliminated", "eliminated"]);
+  } else {
+    assert.deepEqual(ids.map((id) => after.operatives[id]!.lane), kind === "prisoner"
+      ? ["prisoner", "mission_stack", "mission_stack"] : ["mission_stack", "eliminated", "eliminated"]);
+  }
+}
+
+for (const kind of ["prisoner", "operative", "unit"] as const) {
+  test(`Mission cleanup selects b and c from three eligible ${kind} targets`, () => checkMissionSubset(kind));
+}
+
+test("Break-off counts a declared combat bonus once and keeps unrelated modifier sources private", () => {
+  const sandbox = loadSandbox();
+  const item = "sniper_weapon";
+  const id = "op_ins_01";
+  const species = { ...sandbox.galaxy.speciesProfiles[0]!, combat: 5 };
+  const campaign: CampaignPack = {
+    ...sandbox,
+    characters: sandbox.characters.map((c) => c.id === id ? { ...c, combat: 4 } : c),
+    galaxy: { ...sandbox.galaxy, speciesProfiles: [species] },
+  };
+  const kernel = createStarSystemKernel(campaign);
+  const base = createStarSystemSession(campaign, "scn_flashpoint", "bonus").host.getStateSnapshot();
+  const board = base.board!;
+  const catalog = {
+    ...createSyntheticPublicCatalog(), characters: campaign.characters, possessions: campaign.possessions.possessions,
+    speciesProfiles: [{ ...species, id: "species_urban" }],
+  };
+  const params = {
+    source: "hostile_residents" as const, environId: "env_01", activeDefenderIds: [id], attempt: "all" as const,
+  };
+  for (const sourceId of [item, "private_effect", null]) {
+    const state: GameState = {
+      ...base, board: {
+        ...board,
+        possessions: {
+          ...board.possessions, [item]: { ...board.possessions[item]!, zone: "owned", ownerOperativeId: id },
+        },
+        operatives: {
+          ...board.operatives, [id]: {
+            ...board.operatives[id]!, environId: "env_01", lane: "mission_stack", wounds: 0,
+            activeModifiers: sourceId === null ? [] : [{
+              id: "bonus", sourceId, stat: "combat", delta: 1, duration: "combat", appliesTo: "owner",
+            }],
+          },
+        },
+      },
+    };
+    const host = new LocalGameHost(state, { kernel });
+    const own = host.getObservedState("insurgent");
+    const enemy = host.getObservedState("hegemony");
+    assert.ok(!JSON.stringify(own).includes("private_effect"));
+    const opponentView = enemy.planets!.flatMap((p) => p.environs).flatMap((e) => e.operatives).find((o) => o.id === id)!;
+    assert.equal(opponentView.statModifiers, undefined);
+    assert.equal(opponentView.ownedPossessionIds, null);
+    const live = buildOperativeCombatProfile(state, {
+      ...params, speciesId: species.id, defenderDeclaredItemIds: [item, item],
+    }, kernel.context);
+    const preview = createRulesQuerySet().previewBreakOff(own, catalog, { ...params, declaredItemIds: [item, item] });
+    assert.equal(preview.kind, "exact");
+    assert.deepEqual([preview.value.activeThreshold, preview.value.inactiveThreshold],
+      [live.breakActiveThreshold, live.breakInactiveThreshold]);
+    assert.equal(preview.value.inactiveThreshold, sourceId === "private_effect" ? 5 : 4);
+  }
 });

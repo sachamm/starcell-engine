@@ -984,7 +984,7 @@ export function createRulesQuerySet(
             );
           }
         }
-        for (const itemId of params.declaredItemIds ?? []) {
+        for (const itemId of new Set(params.declaredItemIds ?? [])) {
           const def = findPossession(catalog, itemId);
           if (def === undefined) continue;
           for (const m of def.modes) {
@@ -996,6 +996,14 @@ export function createRulesQuerySet(
                 (eff.combatSide === undefined || eff.combatSide === "any" || eff.combatSide === "defender") &&
                 (eff.combatModeFilter === undefined || eff.combatModeFilter === "any" || eff.combatModeFilter === mode)
               ) {
+                // Match the live owner/source check without projecting arbitrary source IDs.
+                const owner = loc.environ.operatives.find((op) => op.ownedPossessionIds?.includes(itemId));
+                if (owner?.statModifiers === undefined) return { kind: "unknown", reason: "incomplete_draft" };
+                const active = owner.statModifiers.filter((mod) => mod.stat === eff.stat);
+                if (active.some((mod) => mod.ownedPossessionId === itemId)) continue;
+                if (active.some((mod) => mod.ownedPossessionId === undefined)) {
+                  return { kind: "unknown", reason: "incomplete_draft" };
+                }
                 defenderCombat += eff.delta;
               } else if (eff.kind === "scale_stat" && eff.target === "hostile_residents_combat") {
                 residentScale = eff;

@@ -3396,13 +3396,18 @@ export function createIntentKernel(): IntentKernel {
             : [];
           const required = ctx["requiredCount"];
           if (typeof required === "number" || Array.isArray(ctx["subvertOptions"])) {
-            const rescue = typeof required === "number";
-            const field = rescue ? "operativeIds" : "unitIds";
-            const groups = rescue
+            const targetKind = ctx["targetKind"];
+            const field = typeof required === "number" && targetKind !== "unit" ? "operativeIds" : "unitIds";
+            const groups = typeof required === "number"
               ? [{ count: required, unitIds: eligibleTargets }]
               : ctx["subvertOptions"] as readonly { count: number; unitIds: readonly string[] }[];
             // A complete subset identifies its option by membership and count.
             const describe = (draft: Readonly<Record<string, unknown>>): DecisionOptions => {
+              // Preserve single-target actions recorded before counted casualty prompts.
+              if (required === 1 && typeof draft["targetId"] === "string" &&
+                  Object.keys(draft).every((key) => key === "targetId" || key === "choose_mission_target")) {
+                return { step: field, options: [], canCommit: eligibleTargets.includes(draft["targetId"]) };
+              }
               const raw = draft[field];
               const ids: readonly string[] = Array.isArray(raw) ? Array.from(raw) : [];
               const valid = Object.keys(draft).every((key) => key === field) &&
@@ -3417,8 +3422,8 @@ export function createIntentKernel(): IntentKernel {
                 const counts = matching.filter((g) => ids.length < g.count && g.unitIds.includes(id))
                   .map((g) => g.count);
                 if (counts.length === 0) continue;
-                const target = rescue
-                  ? `Free ${catalog.characters.find((c) => c.id === id)?.name ?? id}`
+                const target = field === "operativeIds"
+                  ? `${targetKind === "operative" ? "Eliminate" : "Free"} ${catalog.characters.find((c) => c.id === id)?.name ?? id}`
                   : `Remove ${resolveUnitLabel(catalog, view, id)}`;
                 options.push({
                   id,
@@ -3433,7 +3438,7 @@ export function createIntentKernel(): IntentKernel {
               };
             };
             return makeComposedBuilder("missions.chooseTarget", describe, (draft) =>
-              describe(draft).canCommit ? { kind: "missions.chooseTarget", payload: { [field]: draft[field] } } : null,
+              describe(draft).canCommit ? { kind: "missions.chooseTarget", payload: { ...draft } } : null,
             );
           }
           const options: DecisionOptionEntry[] = eligibleTargets.map((tid) => {
