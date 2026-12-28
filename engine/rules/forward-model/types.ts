@@ -263,6 +263,8 @@ export interface RulesState {
   readonly optionContext?: Readonly<Record<string, unknown>> | null;
   readonly rewardContext?: Readonly<Record<string, unknown>> | null;
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
+  /** Deferred until other choices from the same card have finished. */
+  readonly pendingIntelResponse?: { environId: EnvironId; groupId: string; bonus: boolean } | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   /** Private to a simulated encounter. Only negation can restore confiscated possessions. */

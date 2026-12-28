@@ -41,6 +41,17 @@ import {
   type SimState,
 } from "../../engine/rules/forward-model/index.js";
 
+function fireAtMove(rules: PublicRules, state: SimState, action: Parameters<typeof step>[1], chance: Parameters<typeof step>[2]) {
+  const offered = step(state, action, EnumeratingChanceSource.withFixedChoices([])).state;
+  assert.equal(offered.activeDecisionKind, "base.fire");
+  assert.equal(offered.activeDecisionOwnerRole, "hegemony");
+  const fired = step(offered, { type: "base.fire", data: { fire: true } }, chance);
+  if (fired.state.activeDecisionKind !== "loss.allocateTransit") return fired;
+  const view = projectSimStateForSide(fired.state, "insurgent", rules);
+  const allocated = step(fired.state, buildLegalActionSpace(view, rules).enumerate()[0]!, chance);
+  return { ...allocated, events: [...fired.events, ...allocated.events] };
+}
+
 function resolveBattle(rules: PublicRules, state: SimState, action: Parameters<typeof step>[1], chance: Parameters<typeof step>[2]) {
   let result = step(state, action, chance);
   for (let i = 0; i < 2 && result.state.activeDecisionKind === "loss.allocate"; i++) {
@@ -2200,8 +2211,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       {},
       deriveDecisionRng("pdb-arr-seed", 1, 1),
     );
+    const noRoll = EnumeratingChanceSource.withFixedChoices([]);
+    const offered = step(simArrivalFire, { type: "ops.move",
+      data: { unitId: "u_ins_raider", destinationEnvironId: "env_2_a" } }, noRoll).state;
+    assert.equal(offered.units["u_ins_raider"], undefined);
+    const declined = step(offered, { type: "base.fire", data: { fire: false } }, noRoll).state;
+    assert.equal(declined.units["u_ins_raider"]?.environId, "env_2_a");
+    assert.equal(declined.activeDecisionKind, "ops.move");
     const arrivalBranches = enumerator.enumerateBranches((ch) =>
-      step(
+      fireAtMove(rules,
         simArrivalFire,
         { type: "ops.move", data: { unitId: "u_ins_raider", destinationEnvironId: "env_2_a" } },
         ch,
@@ -2222,7 +2240,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       deriveDecisionRng("pdb-dep-seed", 1, 1),
     );
     const depBranches = enumerator.enumerateBranches((ch) =>
-      step(
+      fireAtMove(rules,
         simDepartureFire,
         { type: "ops.move", data: { unitId: "u_ins_raider", destinationEnvironId: "env_2_a" } },
         ch,
@@ -3013,7 +3031,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         return node.outcomes[1]!.value;
       },
     };
-    const interRes = step(
+    const interRes = fireAtMove(rules,
       simSame,
       {
         type: "ops.move",
@@ -3555,11 +3573,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.ok(unled.events.some(e => e.kind === "combat.resolved"));
     assert.equal(unled.state.environs["env_special"]!.operatives[0]!.lane, "mission_stack");
 
-    const led = step<SimState>({ ...sim, environs: { env_special: { ...sim.environs["env_special"]!,
+    const nominations = step<SimState>({ ...sim, environs: { env_special: { ...sim.environs["env_special"]!,
       operatives: [officer, { ...officer, id: "other" }] } }, operativeStatsById: {
         leader: { leadership: 4, combat: 1, intelligence: 1, endurance: 3 },
         other: { leadership: 1, combat: 1, intelligence: 1, endurance: 3 },
       } }, { type: "combat.declare", data: { environId: "env_special", attack: true } },
+      EnumeratingChanceSource.withFixedChoices([2])).state;
+    assert.equal(nominations.activeDecisionKind, "combat.nameLeader");
+    assert.equal(nominations.activeDecisionOwnerRole, "insurgent");
+    const led = step(name(nominations, "leader").state, { type: "item.respond", data: { pass: true } },
       EnumeratingChanceSource.withFixedChoices([2])).state;
     const healed = step({ ...led, phase: "turn_end_heal" }, { type: "advance_phase" },
       EnumeratingChanceSource.withFixedChoices([])).state;
@@ -4230,7 +4252,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("escort-destroyed-seed", 1, 1));
     // Arrival PDB Level 1 (1-1), die 2 (index 1) => 1 movingUnitLoss destroys u_esc_1
-    const res = step(
+    const res = fireAtMove(rules,
       sim,
       {
         type: "ops.move",
@@ -6919,6 +6941,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         ...card.urban, event: { ...card.urban.event, effects: [{ kind: "found_attack", attackers: "non_phasing_choice" }] },
       } }] };
     const secondArea = sim.environs["env_1_b"]!;
+    const intelPrompt = step<SimState>({ ...both, activeTurnRole: "hegemony", environs: { ...both.environs,
+      [env.id]: { ...defendedArea, operatives: [
+        { ...member, ownedPossessionIds: ["valuables_cache"], possessionCount: 1, detected: false }, enemy],
+        missionGroups: [{ ...defendedArea.missionGroups[0]!, role: "hegemony", memberIds: [enemy.id],
+          missionCode: "I", accumulatedLetters: 1 }] },
+    } }, { type: "missions.bankOrContinue", data: { decision: "bank", groupId: "group" } }, chance).state;
+    assert.equal(intelPrompt.activeDecisionKind, "item.respond");
+    assert.equal(intelPrompt.activeDecisionOwnerRole, "insurgent");
+    assert.equal(intelPrompt.environs[env.id]!.operatives[0]!.detected, false);
+    const intelActions = buildLegalActionSpace(projectSimStateForSide(intelPrompt, "insurgent", rules), rules).enumerate();
+    assert.equal(intelActions.length, 2);
+    for (const response of intelActions) {
+      const result = step(intelPrompt, response, chance).state;
+      assert.equal(result.environs[env.id]!.operatives[0]!.detected, !!response.data?.["pass"]);
+      assert.notEqual(result.activeDecisionKind, "item.respond");
+    }
     const intel = step<SimState>({ ...both, environs: { ...both.environs,
       [env.id]: { ...both.environs[env.id]!, missionGroups: [{ ...defendedArea.missionGroups[0]!,
         missionCode: "I", accumulatedLetters: 1 }] },

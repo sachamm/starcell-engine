@@ -1504,6 +1504,9 @@ export function step<S extends RulesState>(
       let survivors = crossing.units;
       if (action.type === "loss.allocateTransit") {
         const removed = new Set(Array.isArray(data["unitIds"]) ? data["unitIds"] : []);
+        for (const u of survivors) if (removed.has(u.id)) {
+          events.push({ kind: "unit.eliminated_in_transit", data: { unitId: u.id, planetId: planet.id } });
+        }
         survivors = survivors.filter(u => !removed.has(u.id));
         events.push({ kind: "losses.allocated", data: { kind: action.type, removedUnitIds: [...removed] } });
       } else if (data["fire"] && (planet.pdbLevel === 1 || planet.pdbLevel === 2)) {
@@ -1529,6 +1532,7 @@ export function step<S extends RulesState>(
           arrival.pdbStatus === "up" && (arrival.pdbLevel === 1 || arrival.pdbLevel === 2)) {
         return { state: { ...next, planets, hasActiveDecision: true, activeDecisionKind: "base.fire",
           activeDecisionOwnerRole: enemy, activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          movedUnitIds: [...(state.movedUnitIds ?? []), ...crossing.units.filter(u => !survivors.includes(u)).map(u => u.id)],
           transit: { ...crossing, units: survivors, planetId: dst.planetId } }, events, terminal: false, outcome: null };
       }
       const units = { ...state.units };
@@ -1542,7 +1546,7 @@ export function step<S extends RulesState>(
       events.push({ kind: "unit.moved", data: { unitIds: ids, toEnvironId: dst.id } });
       return { state: { ...next, transit: null, units, environs,
         planets: recomputePlanetsControl(state, planets, environs, units, [dst.planetId]),
-        movedUnitIds: [...(state.movedUnitIds ?? []), ...ids],
+        movedUnitIds: [...(state.movedUnitIds ?? []), ...crossing.units.map(u => u.id)],
         movedOperativeIds: [...(state.movedOperativeIds ?? []), ...passengers.map(o => o.id)],
         hasActiveDecision: true, activeDecisionKind: "ops.move", activeDecisionOwnerRole: role,
         activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 }, events, terminal: false, outcome: null };
@@ -1637,13 +1641,15 @@ export function step<S extends RulesState>(
         return resume({ type: "missions.drawOrStop", data: { environId: envId, decision: ignored ? "letters" : "event" } });
       }
       if (env && ctx["trigger"] === "on_opponent_mission_success") {
-        const group = env.missionGroups.find(g => !g.aborted && g.role !== role && g.missionCode === ctx["missionCode"]);
+        const group = env.missionGroups.find(g => !g.aborted && g.role !== role && (!ctx["groupId"] || g.id === ctx["groupId"]) && g.missionCode === ctx["missionCode"]);
         if (group) {
           const current = environs[envId]!;
           environs[envId] = { ...current, missionGroups: current.missionGroups.map(g => g !== group ? g : {
             ...g, aborted: negated, accumulatedLetters: g.accumulatedLetters + Number(ctx["completingLetter"] === true),
           }) };
-          return resume({ type: "missions.bankOrContinue", data: { environId: envId, groupId: group.id, decision: "bank" } });
+          next = { ...next, pendingBankGroupIds: [group.id, ...(state.pendingBankGroupIds ?? []).filter(id => id !== group.id)] };
+          return resume({ type: "missions.bankOrContinue", data: { environId: envId, groupId: group.id,
+            decision: "bank", respondedGroupId: group.id, bonusResolved: ctx["bonus"] === true } });
         }
       }
       return { state: next, events, terminal: false, outcome: null };
@@ -1710,6 +1716,13 @@ export function step<S extends RulesState>(
         obsSeq: state.obsSeq + 1, environs: { ...state.environs, [area.id]: grantPossession(area, recipient, id) } };
       events.push({ kind: "possession.acquired", data: { operativeId: recipient, possessionId: id } });
       const more = Array.isArray(remaining) && remaining.length > 0;
+      if (!more && state.pendingIntelResponse) {
+        return { state: { ...next, hasActiveDecision: true, activeDecisionOwnerRole: "insurgent",
+          activeDecisionKind: "item.respond", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          pendingIntelResponse: null, itemResponseContext: { ...state.pendingIntelResponse,
+            trigger: "on_opponent_mission_success", triggerKey: "mission:hegemony_I", missionCode: "I" } },
+          events, terminal: false, outcome: null };
+      }
       const spawn = ctx["spawn"] as RulesState["rebellion"];
       if (!more && spawn) return continueRebellion<S>({ ...next, rebellion: { ...spawn,
         ...(!!ctx["cleanup"] && { cleanupEnvironId: area.id, bonusPending: !!ctx["bonusPending"] }) } }, chance, events);
@@ -2173,84 +2186,28 @@ export function step<S extends RulesState>(
         if (op !== undefined) movingOpIdSet.add(op.id);
       }
 
-      // Interplanetary movement: resolve opposing up Level 1–2 PDB defense fire on departure
-      // and arrival against the COMBINED moving escort cohort (5068612870 & 5068733133).
-      let workingPlanets: RulesState["planets"] = state.planets;
-      let survivingUnits: RulesUnitState[] = [...movingUnits];
-      const eliminatedUnitIds = new Set<UnitId>();
-
+      const movingUnitIdSet = new Set(movingUnits.map(u => u.id));
+      const nextUnits = { ...state.units };
       if (srcEnv.planetId !== dstEnv.planetId) {
-        const legs: readonly { readonly leg: "departure" | "arrival"; readonly planetId: PlanetId }[] =
-          [
-            { leg: "departure", planetId: srcEnv.planetId },
-            { leg: "arrival", planetId: dstEnv.planetId },
-          ];
-        for (const { leg, planetId } of legs) {
-          if (survivingUnits.length === 0) break;
-          const planet = workingPlanets[planetId];
-          if (
-            planet !== undefined &&
-            planet.actualController !== moverRole &&
-            planet.actualController !== "neither" &&
-            planet.pdbStatus === "up" &&
-            (planet.pdbLevel === 1 || planet.pdbLevel === 2)
-          ) {
-            const die = chance.resolve(makeDieRollNode(`pdb_fire_${leg}_${planetId}`, 6));
-            const df = resolveDefenseFireRoll(planet.pdbLevel as PdbLevel, die, state.tableOverrides);
-            if (
-              df.resultingBaseLevel !== planet.pdbLevel ||
-              df.resultingBaseStatus !== planet.pdbStatus
-            ) {
-              workingPlanets = {
-                ...workingPlanets,
-                [planetId]: {
-                  ...planet,
-                  pdbLevel: df.resultingBaseLevel,
-                  pdbStatus: df.resultingBaseStatus,
-                },
-              };
-            }
-            const victims = selectWholeUnitCasualties(survivingUnits, df.movingUnitLosses);
-            const victimSet = new Set<UnitId>(victims);
-            for (const vid of victims) {
-              eliminatedUnitIds.add(vid);
-            }
-            if (victims.length > 0) {
-              survivingUnits = survivingUnits.filter((u) => !victimSet.has(u.id));
-            }
-            events.push({
-              kind: "defense_fire.resolved",
-              data: {
-                leg,
-                planetId,
-                unitId: movingUnits[0]!.id,
-                unitIds: movingUnits.map((u) => u.id),
-                die,
-                movingUnitLosses: df.movingUnitLosses,
-                eliminatedUnitIds: victims,
-                baseDamageEffect: df.baseDamageEffect,
-              },
-            });
-            for (const vid of victims) {
-              events.push({
-                kind: "unit.eliminated_in_transit",
-                data: { unitId: vid, leg, planetId },
-              });
-            }
-          }
+        const base = [state.planets[srcEnv.planetId], state.planets[dstEnv.planetId]].find(p =>
+          p && p.actualController !== moverRole && p.actualController !== "neither" &&
+          p.pdbStatus === "up" && (p.pdbLevel === 1 || p.pdbLevel === 2));
+        if (base) {
+          for (const id of movingUnitIdSet) delete nextUnits[id];
+          const environs = { ...state.environs, [srcEnv.id]: { ...srcEnv,
+            unitIds: srcEnv.unitIds.filter(id => !movingUnitIdSet.has(id)),
+            operatives: srcEnv.operatives.filter(o => !movingOpIdSet.has(o.id)) } };
+          return { state: { ...state, ...clearDecisionMetadata(state), units: nextUnits, environs,
+            planets: recomputePlanetsControl(state, state.planets, environs, nextUnits, [srcEnv.planetId]),
+            transit: { planetId: base.id, destinationEnvironId: dstEnv.id, units: movingUnits,
+              passengers: srcEnv.operatives.filter(o => movingOpIdSet.has(o.id)) },
+            obsSeq: state.obsSeq + 1, hasActiveDecision: true, activeDecisionKind: "base.fire",
+            activeDecisionOwnerRole: base.actualController,
+            activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 }, events, terminal: false, outcome: null };
         }
       }
-
-      const movingUnitIdSet = new Set<UnitId>(movingUnits.map((u) => u.id));
-      const survivingUnitIds = survivingUnits.map((u) => u.id);
-      const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
-      for (const vid of eliminatedUnitIds) {
-        delete nextUnits[vid];
-      }
-      for (const su of survivingUnits) {
-        nextUnits[su.id] = { ...su, environId: toEnvironId };
-      }
-
+      const survivingUnitIds = [...movingUnitIdSet];
+      for (const u of movingUnits) nextUnits[u.id] = { ...u, environId: toEnvironId };
       const nextSrcUnitIds = srcEnv.unitIds.filter((id) => !movingUnitIdSet.has(id));
       const nextDstUnitIds =
         survivingUnitIds.length > 0 ? [...dstEnv.unitIds, ...survivingUnitIds] : dstEnv.unitIds;
@@ -2258,18 +2215,12 @@ export function step<S extends RulesState>(
       let nextSrcOps = srcEnv.operatives;
       let nextDstOps = dstEnv.operatives;
       if (movingOpIdSet.size > 0) {
-        const escortDestroyed = survivingUnits.length === 0;
         const movedOps = srcEnv.operatives
           .filter((o) => movingOpIdSet.has(o.id))
           .map((o) => ({
             ...o,
             environId: toEnvironId,
-            // 5069319753: Military-escort passengers are passive — preserve existing `actedThisTurn`!
-            // When escort is completely destroyed by PDB defense fire, accompanying operatives
-            // still land at dstEnv in mission_stack with detected: true (5068903246).
-            ...(escortDestroyed
-              ? { lane: "mission_stack" as const, detected: true }
-              : { lane: "military_stack" as const }),
+            lane: "military_stack" as const,
           }));
         nextSrcOps = srcEnv.operatives.filter((o) => !movingOpIdSet.has(o.id));
         nextDstOps = applyMissionStackContagion([...dstEnv.operatives, ...movedOps], moverRole);
@@ -2284,7 +2235,7 @@ export function step<S extends RulesState>(
       };
       const nextPlanets = recomputePlanetsControl(
         state,
-        workingPlanets,
+        state.planets,
         nextEnvirons,
         nextUnits,
         [srcEnv.planetId, dstEnv.planetId],
@@ -2522,6 +2473,17 @@ export function step<S extends RulesState>(
           : undefined;
       const attackerRole: Role =
         declarer ?? explicitAttacker ?? (wasPhasingDeclined ? opposingRole : state.activeTurnRole);
+      if (action.type === "combat.declare" && !("attackerLeaderId" in data) && !("defenderLeaderId" in data)) {
+        const eligible = env.operatives.filter(op => !op.disabledThisPhase &&
+          (op.lane === "mission_stack" || op.lane === "military_stack") &&
+          (state.operativeStatsById?.[op.id]?.leadership ?? 0) >= 1);
+        const first = eligible.find(op => op.role === attackerRole) ?? eligible[0];
+        if (first) return { state: { ...state, ...clearDecisionMetadata(state),
+          obsSeq: state.obsSeq + 1, hasActiveDecision: true, activeDecisionKind: "combat.nameLeader",
+          activeDecisionOwnerRole: first.role, activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          leaderContext: { environId, side: first.role === attackerRole ? "attacker" : "defender" } },
+          events, terminal: false, outcome: null };
+      }
       const attackerUnits = attackerRole === "insurgent" ? insUnits : hegUnits;
       const defenderUnits = attackerRole === "insurgent" ? hegUnits : insUnits;
 
@@ -3673,6 +3635,7 @@ export function step<S extends RulesState>(
       const rewards: { environId: string; possessionId: string; eligibleOperativeIds: string[] }[] = [];
       let eliminated = state.eliminatedOperativesByRole;
       const completedGroupIds: string[] = [];
+      let intelResponse = state.pendingIntelResponse;
 
       // 5069412719: Match mission progress strictly against the drawn card's section letters
       // and apply only the mission's configured outcome effects on completion.
@@ -3737,6 +3700,13 @@ export function step<S extends RulesState>(
             continue;
           }
 
+          if (grp.role === "hegemony" && grp.missionCode === "I" && !choosing &&
+              data["respondedGroupId"] !== grp.id && env.operatives.some(op => op.role === "insurgent" &&
+                !op.disabledThisPhase && (op.lane === "mission_stack" || op.lane === "military_stack"))) {
+            intelResponse = { environId: eid, groupId: grp.id, bonus };
+            remainingGroups.push({ ...grp, accumulatedLetters: nextLetters });
+            continue;
+          }
           completedGroupIds.push(grp.id);
           const outcomeKey = String(Math.min(nextLetters, maxLetters));
           const configuredEffects =
@@ -3787,7 +3757,7 @@ export function step<S extends RulesState>(
                     missionGroups: [...remainingGroups, { ...grp, accumulatedLetters: nextLetters }, ...rest] } },
                   hasActiveDecision: true, activeDecisionKind: "event.chooseOption", activeDecisionOwnerRole: owner,
                   activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
-                  pendingBankGroupIds: pending,
+                  pendingBankGroupIds: pending, pendingIntelResponse: intelResponse,
                   pendingEffectChoice: { stage: "outcome", groupId: grp.id, choices: feasible, remaining: queue },
                   optionContext: { environId: eid, groupId: grp.id, options: feasible.map(o => o.id),
                     remainingGroupIds: rest.filter(g => !banking && !bonus && (Array.isArray(remainingIds)
@@ -4047,14 +4017,21 @@ export function step<S extends RulesState>(
           completedGroupIds,
         },
       });
+      if (intelResponse && !rewards.length) {
+        return { state: { ...nextState, hasActiveDecision: true, activeDecisionOwnerRole: "insurgent",
+          activeDecisionKind: "item.respond", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          pendingIntelResponse: null, itemResponseContext: { ...intelResponse, trigger: "on_opponent_mission_success",
+            triggerKey: "mission:hegemony_I", missionCode: "I" } }, events, terminal: false, outcome: null };
+      }
       const remaining = missionDraw ? nextState.environs[missionDraw.environId]?.missionGroups
         .filter(g => g.role === state.activeTurnRole && !g.aborted) ?? [] : [];
-      const shouldCleanUp = missionDraw && (bonus || !remaining.length || missionDraw.drawCount >= drawLimit);
-      const bonusPending = !!shouldCleanUp && !bonus && remaining.some(g => bonusCount(g) > 0);
+      const finishedBonus = bonus || (banking && data["bonusResolved"] === true);
+      const shouldCleanUp = missionDraw && (finishedBonus || !remaining.length || missionDraw.drawCount >= drawLimit);
+      const bonusPending = !!shouldCleanUp && !finishedBonus && remaining.some(g => bonusCount(g) > 0);
       if (rewards.length) {
         return { state: { ...nextState, hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
           activeDecisionKind: "reward.assign", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
-          rewardContext: { ...rewards[0], remaining: rewards.slice(1), bonusPending,
+          pendingIntelResponse: intelResponse, rewardContext: { ...rewards[0], remaining: rewards.slice(1), bonusPending,
             cleanup: !!shouldCleanUp, spawn } }, events, terminal: false, outcome: null };
       }
       if (spawn) {
