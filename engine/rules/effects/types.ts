@@ -115,6 +115,7 @@ export type EffectSideEffect =
       readonly chooserRole: Role;
       readonly targetKind: "unit" | "operative" | "prisoner";
       readonly eligibleTargetIds: readonly EntityId[];
+      readonly requiredCount?: number;
       readonly subvertOptions?: readonly { readonly count: number; readonly unitIds: readonly UnitId[] }[];
       readonly revealScopeId?: EntityId;
     }

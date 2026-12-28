@@ -283,7 +283,9 @@ export function purchaseProvinceUnits(
       state.hq.locationEnvironId !== null &&
       input.targetEnvironId === state.hq.locationEnvironId);
   const resolvedSource: ForcePointDeploymentSource =
-    input.role === "insurgent" && targetsHqSite ? "hq_origin" : input.deploymentSource;
+    input.role === "insurgent" && targetsHqSite && input.deploymentSource !== "uprising_militia"
+      ? "hq_origin"
+      : input.deploymentSource;
 
   if (
     input.role === "insurgent" &&

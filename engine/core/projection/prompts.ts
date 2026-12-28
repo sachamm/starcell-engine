@@ -138,7 +138,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "missions.drawOrStop": new Set(["environId", "planetId", "groupId", "canStopEarly", "drawCount", "drawLimit"]),
   "missions.bankOrContinue": new Set(["environId", "planetId", "groupId", "missionCode", "accumulatedLetters", "maxLetters"]),
   "missions.bonusOrder": new Set(["environId", "planetId", "groupIds"]),
-  "missions.chooseTarget": new Set(["environId", "planetId", "groupId", "missionCode", "eligibleTargetIds", "subvertOptions"]),
+  "missions.chooseTarget": new Set(["environId", "planetId", "groupId", "missionCode", "eligibleTargetIds", "subvertOptions", "requiredCount"]),
   "rebellion.purchase": new Set(["environId", "planetId", "availableFp", "remainingPlacementEnvironIds"]),
   "rebellion.attack": new Set(["planetId", "eligibleCombatEnvironIds", "environId"]),
   "turn.replaceTransport": new Set(["eligibleOperativeIds", "planetId", "environId"]),

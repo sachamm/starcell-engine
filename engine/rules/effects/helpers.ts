@@ -1,3 +1,4 @@
+import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import { checkedIncrementSafeInt } from "../../core/allocators.js";
 import type {
   CampaignPack,
@@ -8,7 +9,6 @@ import type {
   PlanetDef,
   PossessionDef,
   SpeciesProfileDef,
-  StatKey,
   TransportDef,
   UnitTemplateDef,
 } from "../../core/campaign.js";
@@ -158,78 +158,7 @@ export function getActualController(
   return computeActualController(planet.controlState, planet.pdbStatus, counts.hegemony, counts.insurgent);
 }
 
-export function getBaseStat(charDef: CharacterDef, stat: StatKey): number {
-  switch (stat) {
-    case "combat":
-      return charDef.combat;
-    case "endurance":
-      return charDef.endurance;
-    case "intelligence":
-      return charDef.intelligence;
-    case "leadership":
-      return charDef.leadership;
-    case "diplomacy":
-      return charDef.diplomacy;
-    case "navigation":
-      return charDef.navigation;
-    default:
-      return 0;
-  }
-}
-
-export function getEffectiveOperativeStat(
-  op: OperativeState,
-  charDef: CharacterDef,
-  stat: StatKey,
-  options?: {
-    readonly combatSide?: "attacker" | "defender";
-    readonly combatMode?: "hand_to_hand" | "firefight";
-    readonly searcherKind?: "military" | "operative";
-    readonly missionCode?: MissionCode;
-  },
-): number {
-  let base = getBaseStat(charDef, stat);
-  if (stat === "combat") {
-    // Effective Combat Order: Math.max(0, baseCombat - wounds) + possessionCombatBonus
-    base = Math.max(0, base - op.wounds);
-  }
-  let bonus = 0;
-  for (const mod of op.activeModifiers) {
-    if (mod.stat !== stat) continue;
-    if (
-      mod.combatSide !== undefined &&
-      mod.combatSide !== "any" &&
-      options?.combatSide !== undefined &&
-      mod.combatSide !== options.combatSide
-    ) {
-      continue;
-    }
-    if (
-      mod.combatModeFilter !== undefined &&
-      mod.combatModeFilter !== "any" &&
-      options?.combatMode !== undefined &&
-      mod.combatModeFilter !== options.combatMode
-    ) {
-      continue;
-    }
-    if (
-      mod.searcherKinds !== undefined &&
-      options?.searcherKind !== undefined &&
-      !mod.searcherKinds.includes(options.searcherKind)
-    ) {
-      continue;
-    }
-    if (
-      mod.missionCodeFilter !== undefined &&
-      options?.missionCode !== undefined &&
-      !mod.missionCodeFilter.includes(options.missionCode)
-    ) {
-      continue;
-    }
-    bonus += mod.delta;
-  }
-  return Math.max(0, base + bonus);
-}
+export { getBaseStat, getEffectiveOperativeStat } from "../../core/operative-stats.js";
 
 export function getEffectiveEndurance(op: OperativeState, charDef: CharacterDef): number {
   return getEffectiveOperativeStat(op, charDef, "endurance");

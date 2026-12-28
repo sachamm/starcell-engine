@@ -3394,13 +3394,18 @@ export function createIntentKernel(): IntentKernel {
           const eligibleTargets = Array.isArray(ctx["eligibleTargetIds"])
             ? (ctx["eligibleTargetIds"] as readonly string[])
             : [];
-          if (Array.isArray(ctx["subvertOptions"])) {
-            const groups = ctx["subvertOptions"] as readonly { count: number; unitIds: readonly string[] }[];
-            // A complete subset identifies its removal option by membership and count.
+          const required = ctx["requiredCount"];
+          if (typeof required === "number" || Array.isArray(ctx["subvertOptions"])) {
+            const rescue = typeof required === "number";
+            const field = rescue ? "operativeIds" : "unitIds";
+            const groups = rescue
+              ? [{ count: required, unitIds: eligibleTargets }]
+              : ctx["subvertOptions"] as readonly { count: number; unitIds: readonly string[] }[];
+            // A complete subset identifies its option by membership and count.
             const describe = (draft: Readonly<Record<string, unknown>>): DecisionOptions => {
-              const raw = draft["unitIds"];
+              const raw = draft[field];
               const ids: readonly string[] = Array.isArray(raw) ? Array.from(raw) : [];
-              const valid = Object.keys(draft).every((key) => key === "unitIds") &&
+              const valid = Object.keys(draft).every((key) => key === field) &&
                 new Set(ids).size === ids.length && ids.every((id) => eligibleTargets.includes(id));
               const matching = valid ? groups.filter((group) =>
                 ids.length <= group.count && ids.every((id) => group.unitIds.includes(id)),
@@ -3412,20 +3417,23 @@ export function createIntentKernel(): IntentKernel {
                 const counts = matching.filter((g) => ids.length < g.count && g.unitIds.includes(id))
                   .map((g) => g.count);
                 if (counts.length === 0) continue;
+                const target = rescue
+                  ? `Free ${catalog.characters.find((c) => c.id === id)?.name ?? id}`
+                  : `Remove ${resolveUnitLabel(catalog, view, id)}`;
                 options.push({
                   id,
-                  label: `Remove ${resolveUnitLabel(catalog, view, id)} (${ids.length + 1} of ${counts.join(" or ")})`,
+                  label: `${target} (${ids.length + 1} of ${counts.join(" or ")})`,
                   enabled: true,
-                  data: { unitIds: [...ids, id] },
+                  data: { [field]: [...ids, id] },
                 });
               }
               return {
-                step: "unitIds", options, canCommit,
-                ...(!canCommit ? { commitDisabledReason: "Select a complete group of eligible units." } : {}),
+                step: field, options, canCommit,
+                ...(!canCommit ? { commitDisabledReason: "Select a complete group of eligible targets." } : {}),
               };
             };
             return makeComposedBuilder("missions.chooseTarget", describe, (draft) =>
-              describe(draft).canCommit ? { kind: "missions.chooseTarget", payload: { unitIds: draft["unitIds"] } } : null,
+              describe(draft).canCommit ? { kind: "missions.chooseTarget", payload: { [field]: draft[field] } } : null,
             );
           }
           const options: DecisionOptionEntry[] = eligibleTargets.map((tid) => {

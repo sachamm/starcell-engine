@@ -1,3 +1,4 @@
+import { getBaseStat, getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import type {
   CharacterDef,
   Effect,
@@ -150,25 +151,6 @@ function findOperative(view: ObservedState, opId: OperativeId): ObservedOperativ
     }
   }
   return undefined;
-}
-
-function getBaseStat(charDef: CharacterDef, stat: StatKey): number {
-  switch (stat) {
-    case "combat":
-      return charDef.combat;
-    case "endurance":
-      return charDef.endurance;
-    case "intelligence":
-      return charDef.intelligence;
-    case "leadership":
-      return charDef.leadership;
-    case "diplomacy":
-      return charDef.diplomacy;
-    case "navigation":
-      return charDef.navigation;
-    default:
-      return 0;
-  }
 }
 
 function maxSubsetSumAtMost(weights: readonly number[], ceiling: number): number {
@@ -991,10 +973,15 @@ export function createRulesQuerySet(
         for (const id of defenderIds) {
           const op = loc.environ.operatives.find((o) => o.id === id);
           const c = findChar(catalog, id);
-          if (op !== undefined) defenderRole = op.role;
-          if (op !== undefined && c !== undefined && !op.disabledThisPhase) {
-            const raw = getBaseStat(c, attackStat);
-            defenderCombat += attackStat === "combat" ? Math.max(0, raw - op.wounds) : raw;
+          if (op?.statModifiers === undefined || c === undefined) {
+            return { kind: "unknown", reason: "incomplete_draft" };
+          }
+          defenderRole = op.role;
+          if (!op.disabledThisPhase) {
+            defenderCombat += getEffectiveOperativeStat(
+              { wounds: op.wounds, activeModifiers: op.statModifiers }, c, attackStat,
+              { combatSide: "defender", combatMode: mode },
+            );
           }
         }
         for (const itemId of params.declaredItemIds ?? []) {
@@ -1040,11 +1027,17 @@ export function createRulesQuerySet(
           if (milStr <= 0) {
             return { kind: "unknown", reason: "incomplete_draft" };
           }
-          const hasLeader = loc.environ.operatives.some((o) => {
-            if (o.role !== enemyRole || o.lane !== "military_stack" || o.disabledThisPhase) return false;
-            const c = findChar(catalog, o.id);
-            return c !== undefined && c.leadership >= 1;
-          });
+          let hasLeader = false;
+          for (const op of loc.environ.operatives) {
+            if (op.role !== enemyRole || op.lane !== "military_stack") continue;
+            const c = findChar(catalog, op.id);
+            if (op.statModifiers === undefined || c === undefined) {
+              return { kind: "unknown", reason: "incomplete_draft" };
+            }
+            hasLeader ||= getEffectiveOperativeStat(
+              { wounds: op.wounds, activeModifiers: op.statModifiers }, c, "leadership",
+            ) >= 1;
+          }
           attackerCombat = lookupSquadProfile(
             milStr,
             hasLeader,
@@ -1063,8 +1056,14 @@ export function createRulesQuerySet(
           for (const id of attIds) {
             const op = loc.environ.operatives.find((o) => o.id === id);
             const c = findChar(catalog, id);
-            if (op !== undefined && c !== undefined && !op.disabledThisPhase) {
-              sum += Math.max(0, c.combat - op.wounds);
+            if (op?.statModifiers === undefined || c === undefined) {
+              return { kind: "unknown", reason: "incomplete_draft" };
+            }
+            if (!op.disabledThisPhase) {
+              sum += getEffectiveOperativeStat(
+                { wounds: op.wounds, activeModifiers: op.statModifiers }, c, "combat",
+                { combatSide: "attacker", combatMode: mode },
+              );
             }
           }
           attackerCombat = sum;
@@ -1129,8 +1128,10 @@ export function createRulesQuerySet(
               const c = findChar(catalog, id);
               if (op !== undefined && c !== undefined) {
                 const statKey = creature.strengthReducedByGroupStat;
-                const rawVal = getBaseStat(c, statKey);
-                const effVal = statKey === "combat" ? Math.max(0, rawVal - op.wounds) : rawVal;
+                if (op.statModifiers === undefined) return { kind: "unknown", reason: "incomplete_draft" };
+                const effVal = getEffectiveOperativeStat(
+                  { wounds: op.wounds, activeModifiers: op.statModifiers }, c, statKey,
+                );
                 if (effVal > maxStat) maxStat = effVal;
               }
             }

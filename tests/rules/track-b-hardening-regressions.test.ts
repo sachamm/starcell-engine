@@ -1524,6 +1524,25 @@ test("R-P2-13, R-P2-15 & R-P2-16: Orbital detection doubly_suppressed restrictio
   // Authoritative balance under relocatable_extension is hq.insurgentPrivateBalance (4), NOT 99!
   assert.equal(getAuthoritativeForcePoints(provState, "insurgent"), 4);
 
+  const localHq = { ...provState.hq, locationEnvironId: "e1", insurgentPrivateBalance: 0 };
+  for (const hq of [localHq, destroyHqTier2(localHq)]) {
+    const local = purchaseProvinceUnits({
+      ...provState, hq,
+      economy: {
+        ...provState.economy, forcePointsByRole: { insurgent: 0, hegemony: 0 },
+        poolRemainingByTemplate: { militia: 2 },
+      },
+    }, {
+      role: "insurgent", unitTemplateId: "militia", count: 1, unitForcePointCost: 3,
+      deploymentSource: "uprising_militia", targetEnvironId: "e1",
+      unitTemplate: { id: "militia", role: "insurgent", category: "militia", forcePointCost: 3 },
+    });
+    assert.ok(local.ok);
+    assert.equal(local.resolvedSource, "uprising_militia");
+    assert.equal(local.totalCost, 0);
+    assert.equal(local.economy.poolRemainingByTemplate["militia"], 1);
+  }
+
   // Hegemony cannot spoof uprising_militia for 0 FP
   const hegMilitia = purchaseProvinceUnits(provState, {
     role: "hegemony",
@@ -3709,6 +3728,7 @@ test("Codex P2-4: previewBreakOff matches computeCreatureEffectiveStats, returns
                   detected: true,
                   actedThisTurn: false,
                   disabledThisPhase: false,
+                  statModifiers: [],
                   ownedPossessionIds: [],
                   possessionCount: 0,
                   guardedById: null,
@@ -4131,6 +4151,7 @@ test("PR #9 Codex P2 (f9dc0a1): previewBreakOff uses creature.attackStat for def
                   detected: true,
                   actedThisTurn: false,
                   disabledThisPhase: false,
+                  statModifiers: [],
                   ownedPossessionIds: [],
                   possessionCount: 0,
                   guardedById: null,
@@ -4254,7 +4275,7 @@ test("previewBreakOff scales hostile residents only for declared items, rounding
         operatives: [{
           id: defender.id, role: defender.role, environId: env.id, lane: "mission_stack" as const,
           wounds: 0, detected: true, actedThisTurn: false, disabledThisPhase: false,
-          ownedPossessionIds: ["ecm_scrambler"], possessionCount: 1, guardedById: null, transportId: null,
+          statModifiers: [], ownedPossessionIds: ["ecm_scrambler"], possessionCount: 1, guardedById: null, transportId: null,
         }],
       })),
     })),
@@ -4350,4 +4371,105 @@ test("Subversion lets the non-phasing player choose two specific militia or one 
   const units = resume(action.payload).state.board!.units;
   assert.deepEqual(["a", "b", "c", "p"].map((id) => units[id]!.status),
     ["on_map", "eliminated", "eliminated", "on_map"]);
+});
+
+test("Break-off projects only own stat changes and respects combat filters and wounds", () => {
+  const campaign = loadSandbox();
+  const kernel = createStarSystemKernel(campaign);
+  const base = createStarSystemSession(campaign, "scn_flashpoint", "break-off").host.getStateSnapshot();
+  const op = base.board!.operatives["op_ins_01"]!;
+  const bonus = {
+    id: "private_modifier", sourceId: "private_source", stat: "combat" as const, delta: 4,
+    duration: "combat" as const, appliesTo: "owner" as const,
+    combatSide: "defender" as const, combatModeFilter: "hand_to_hand" as const,
+  };
+  const host = new LocalGameHost({
+    ...base, board: {
+      ...base.board!, operatives: {
+        ...base.board!.operatives,
+        [op.id]: { ...op, lane: "mission_stack", environId: "env_01", wounds: 1,
+          activeModifiers: [bonus, { ...bonus, id: "other_side", combatSide: "attacker" }] },
+      },
+    },
+  }, { kernel });
+  const catalog = createSyntheticPublicCatalog();
+  const modified = {
+    ...catalog, characters: [{ ...campaign.characters.find((c) => c.id === op.id)!, combat: 5 }],
+    speciesProfiles: [{ ...catalog.speciesProfiles[0]!, combat: 8 }],
+  };
+  const params = {
+    source: "hostile_residents" as const, activeDefenderIds: [op.id], environId: "env_01", attempt: "all" as const,
+  };
+  const queries = createRulesQuerySet();
+  const own = host.getObservedState("insurgent");
+  const enemy = host.getObservedState("hegemony");
+  assert.ok(!JSON.stringify(own).includes("private_source"));
+  const visible = enemy.planets!.flatMap((p) => p.environs).flatMap((e) => e.operatives).find((o) => o.id === op.id)!;
+  assert.equal(visible.statModifiers, undefined);
+  assert.equal(queries.previewBreakOff(enemy, modified, params).kind, "unknown");
+  for (const mode of ["hand_to_hand", "firefight"] as const) {
+    const preview = queries.previewBreakOff(own, modified, { ...params, mode });
+    assert.equal(preview.kind, "exact");
+    assert.deepEqual([preview.value.activeThreshold, preview.value.inactiveThreshold],
+      mode === "hand_to_hand" ? [3, 4] : [2, 3]);
+  }
+});
+
+test("Rescue selects two of three prisoners through the projected mission cleanup prompt", () => {
+  const campaign = loadSandbox();
+  const kernel = createStarSystemKernel(campaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const base = createStarSystemSession(campaign, "scn_flashpoint", "rescue").host.getStateSnapshot();
+  const board = base.board!;
+  const actor = { ...board.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" as const };
+  const prisoner = (id: string) => ({ ...actor, id, lane: "prisoner" as const });
+  const state: GameState = {
+    ...base, activeTurnRole: "insurgent", phase: "mission",
+    board: {
+      ...board,
+      operatives: { [actor.id]: actor, a: prisoner("a"), b: prisoner("b"), c: prisoner("c") },
+      missionGroups: {
+        group: {
+          id: "group", role: "insurgent", environId: "env_01", missionCode: "F",
+          memberIds: [actor.id], isCamp: false, targetOperativeId: null, declaredPossessionIds: [],
+          accumulatedLetters: 2, banked: false, aborted: false, searchedThisPhase: false, completed: false,
+        },
+      },
+    },
+  };
+  const result = handleMissionCleanupFrame(state, {
+    kind: "mission_cleanup", frameId: "cleanup_rescue", environId: "env_01",
+    deferredCompletionGroupIds: ["group"], outstandingFailureRollGroupIds: [],
+    cardsRestored: false, finalReshuffleDone: false,
+  }, services, { kind: "enter" });
+  assert.ok(result.step.kind === "await" && result.step.decision.mode === "single");
+  const host = new LocalGameHost({ ...result.state, activeDecisionWindow: result.step.decision }, { kernel });
+  const view = host.getObservedState("insurgent");
+  const prompt = view.visiblePrompts![0]!;
+  assert.equal(prompt.kind, "missions.chooseTarget");
+  assert.equal(prompt.context["requiredCount"], 2);
+  const catalog = host.getRoleView("insurgent").catalog;
+  const legal = kernel.intents.legalFor(view, prompt, catalog);
+  assert.equal(legal.mode, "composed");
+  const first = legal.builder.describe({}).options.find((o) => o.id === "b")!.data!;
+  const next = legal.builder.describe(first);
+  assert.equal(next.canCommit, false);
+  assert.deepEqual(next.options.map((o) => o.id), ["a", "c"]);
+  const action = legal.builder.build(next.options.find((o) => o.id === "c")!.data!)!;
+  assert.deepEqual(action.payload, { operativeIds: ["b", "c"] });
+  assert.ok(kernel.intents.validateIntent(view, prompt, action, catalog).valid);
+  for (const payload of [
+    { targetId: "b" }, { operativeIds: ["b"] }, { operativeIds: ["b", "b"] },
+    { operativeIds: ["a", "b", "c"] }, { operativeIds: ["b", actor.id] }, { unitIds: ["b", "c"] },
+  ]) {
+    assert.equal(legal.builder.build(payload), null);
+    assert.equal(kernel.intents.validateIntent(view, prompt, { ...action, payload }, catalog).valid, false);
+  }
+  const frame = result.step.frame as MissionCleanupFrame;
+  const resume = (payload: typeof action.payload) => handleMissionCleanupFrame(result.state, frame, services, {
+    kind: "action", role: "insurgent", action: { ...action, payload },
+  });
+  assert.throws(() => resume({ operativeIds: ["b"] }), /complete selection/);
+  const ops = resume(action.payload).state.board!.operatives;
+  assert.deepEqual(["a", "b", "c"].map((id) => ops[id]!.lane), ["prisoner", "mission_stack", "mission_stack"]);
 });

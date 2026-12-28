@@ -1454,6 +1454,7 @@ function executeSingleEffect(
               kind: "choose_target_prompt",
               chooserRole: ctx.actorRole,
               targetKind: "prisoner",
+              requiredCount: effect.maxCount,
               eligibleTargetIds: prisoners.map((p) => p.id).sort(compareOrdinal),
             },
           ],
@@ -1462,19 +1463,15 @@ function executeSingleEffect(
         };
       }
 
-      const chosenIds: OperativeId[] = [];
-      if (ctx.choices?.chosenOperativeIds !== undefined && ctx.choices.chosenOperativeIds.length > 0) {
-        const pSet = new Set(prisoners.map((p) => p.id));
-        for (const id of ctx.choices.chosenOperativeIds) {
-          if (pSet.has(id) && chosenIds.length < effect.maxCount) {
-            chosenIds.push(id);
-          }
+      const required = Math.min(effect.maxCount, prisoners.length);
+      const chosenIds = ctx.choices?.chosenOperativeIds ?? prisoners.slice(0, required).map((p) => p.id);
+      if (ctx.choices?.chosenOperativeIds !== undefined) {
+        const eligible = new Set(prisoners.map((p) => p.id));
+        if (chosenIds.length !== required || new Set(chosenIds).size !== required ||
+            Array.from(chosenIds).some((id) => !eligible.has(id))) {
+          throw new RangeError("Rescue requires a complete selection of distinct eligible prisoners.");
         }
         consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
-      }
-      for (const p of prisoners) {
-        if (chosenIds.length >= effect.maxCount) break;
-        if (!chosenIds.includes(p.id)) chosenIds.push(p.id);
       }
 
       const existingMissionOps = getOperativesInEnviron(

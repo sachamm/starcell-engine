@@ -243,8 +243,7 @@ test("All 18 RulesQuerySet methods return structured previews, exact popular_sur
     attackerIds: ["op_heg_1"],
     source: "operatives",
   });
-  assert.equal(bo.kind, "exact");
-  assert.equal(bo.value.failedActivePenaltyShift, 1);
+  assert.equal(bo.kind, "unknown"); // Opposing modifiers are private.
 
   // 8. previewMissionSummary
   const ms = queries.previewMissionSummary(view, catalog, {

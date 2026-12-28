@@ -1,3 +1,4 @@
+import type { CombatStatModifier } from "../operative-stats.js";
 import type { PendingDecision, VisiblePrompt } from "../decisions.js";
 import type { LastKnownSnapshot } from "../events.js";
 import type {
@@ -47,6 +48,8 @@ export interface ObservedOperative {
   readonly detected: boolean;
   readonly actedThisTurn: boolean;
   readonly disabledThisPhase: boolean;
+  /** Owner only. Omitted when the viewer cannot determine effective stats. */
+  readonly statModifiers?: readonly CombatStatModifier[];
   readonly ownedPossessionIds: readonly PossessionId[] | null;
   readonly possessionCount: number | null;
   readonly transportId: TransportId | null;

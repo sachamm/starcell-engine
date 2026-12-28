@@ -91,6 +91,13 @@ export function projectEnvironOperatives(
       detected: op.detected,
       actedThisTurn: op.actedThisTurn,
       disabledThisPhase: op.disabledThisPhase,
+      ...(isOwn ? {
+        statModifiers: op.activeModifiers.map(({ stat, delta, combatSide, combatModeFilter }) => ({
+          stat, delta,
+          ...(combatSide !== undefined ? { combatSide } : {}),
+          ...(combatModeFilter !== undefined ? { combatModeFilter } : {}),
+        })),
+      } : {}),
       ownedPossessionIds: isOwn ? [...owned] : null,
       possessionCount: isOwn ? owned.length : countsVisible ? owned.length : null,
       transportId: op.transportId,
