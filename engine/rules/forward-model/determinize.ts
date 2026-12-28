@@ -761,7 +761,8 @@ export function projectSimStateForSide(
         planetId: env.planetId,
         military,
         operatives: projectedOperatives,
-        missionGroups: deepCloneJson(env.missionGroups),
+        missionGroups: deepCloneJson(env.missionGroups.map(({ targetOperativeId, ...group }) =>
+          group.role === viewerRole && targetOperativeId ? { ...group, targetOperativeId } : group)),
         hasInsurgentCamp: env.hasInsurgentCamp,
         reactionStatus: env.reactionStatus,
       };

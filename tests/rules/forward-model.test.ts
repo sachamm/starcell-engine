@@ -2425,6 +2425,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(survivors.find(op => op.id === "prior")?.lane, "prisoner");
     assert.equal(lastRound.operativeCombatContext, null);
 
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { catalog } = createStarSystemSession(loaded.value, "scn_flashpoint", "shields").host.getRoleView("insurgent");
+    const shielded: typeof engaged.state = { ...engaged.state, possessions: catalog.possessions,
+      environs: { ...engaged.state.environs, [env.id]: { ...env, operatives: env.operatives.map(o =>
+        ({ ...o, ownedPossessionIds: o.role === "insurgent" ? ["personal_shield"] : [] })) } },
+      operativeStatsById: { op_weak_searcher: { combat: 3, intelligence: 2, endurance: 5 },
+        op_inferior_def: { combat: 3, intelligence: 2, endurance: 5 } },
+      operativeCombatContext: { ...engaged.state.operativeCombatContext, mode: "firefight", defenderIds: ["op_inferior_def"] },
+    };
+    const declare = { type: "opcombat.posture", data: { breakOff: "none", declaredItemIds: ["personal_shield"] } };
+    assert.ok(buildLegalActionSpace(projectSimStateForSide(shielded, "insurgent", rules), { ...rules, catalog }).contains(declare));
+    const firefight = (shield: boolean) => step(shielded, shield ? declare : posture.enumerate()[0]!,
+      EnumeratingChanceSource.withFixedChoices([3, 5])).state.environs[env.id]!.operatives[1]!.wounds;
+    assert.equal(firefight(false), 2);
+    assert.equal(firefight(true), 0);
     const mental: typeof engaged.state = {
       ...engaged.state,
       creatures: [{ id: "wisp", combat: 5, endurance: 8, attackStat: "intelligence" }] as never,
@@ -4673,8 +4689,8 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const envB = p0.environs[1]!;
 
     const insChars = roleView.catalog.characters.filter((c) => c.role === "insurgent");
-    const opFootId = insChars[0]!.id;
     const opPilot = insChars.find((c) => c.navigation >= 1) ?? insChars[1]!;
+    const opFootId = insChars.find(c => c.id !== opPilot.id)!.id;
     const transportId = roleView.catalog.transports[0]!.id;
 
     // Board with ZERO mobile military units, only 2 Insurgent operatives in envA
@@ -4741,6 +4757,17 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.ok(footMove !== undefined, "Expected prompt-bound foot move for operative without military units");
     assert.ok(transportMove !== undefined, "Expected prompt-bound transport move for operative with transport");
 
+    const party = actions.find(a => a.data?.["mode"] === "transport" &&
+      a.data["destinationEnvironId"] === baseObs.planets[1]!.environs[0]!.id &&
+      (a.data["passengerIds"] as string[]).length === 2);
+    assert.ok(party);
+    assert.deepEqual(party.data?.["passengerIds"], [opPilot.id, opFootId]);
+    assert.ok(buildLegalActionSpace(opsOnlyObs, rules).contains(party));
+    const limited = { ...rules, catalog: { ...rules.catalog,
+      transports: rules.catalog.transports.map(t => ({ ...t, passengers: 1 })) } };
+    assert.ok(!buildLegalActionSpace(opsOnlyObs, limited).contains(party));
+    assert.ok(!buildLegalActionSpace({ ...opsOnlyObs, movedOperativeIds: [opFootId] }, rules).contains(party));
+
     // Validate both against authoritative IntentKernel
     const intentKernel = createIntentKernel();
     const compatObserved = {
@@ -4754,7 +4781,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       })),
     } as typeof roleView.observed;
     const prompt = { promptId: "p_op_move", role: "insurgent" as const, kind: "ops.move" as const, context: {} };
-    for (const act of [footMove, transportMove]) {
+    for (const act of [footMove, transportMove, party]) {
       const v = intentKernel.validateIntent(
         compatObserved,
         prompt,
@@ -5945,6 +5972,47 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(drawRes.state.environs[envId]!.missionGroups[0]!.accumulatedLetters, 1);
   });
 
+  it("retains the designated assassination target and resolves sentry fallback before letters", () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "target");
+    const { catalog } = host.getRoleView("insurgent");
+    assert.deepEqual(catalog.sentryFallbacks, loaded.value.galaxy.sentryFallbacks);
+    const rules = { rulesHash: "target", ruleset: catalog.ruleset, catalog };
+    const base = host.getObservedStateV2("insurgent");
+    const obs: ObservedStateV2 = { ...base, activeTurnRole: "insurgent", phase: "mission",
+      deckSummary: { drawPileCount: 1, discardPileCount: 0, resolvingCount: 0, reservedBonusCount: 0 },
+      planets: base.planets.map(p => ({ ...p, actualController: "hegemony",
+        environs: p.environs.map(e => ({ ...e, operatives: e.id !== "env_01" ? [] :
+          ["actor", "other", "target"].map(id => ({ id, role: id === "actor" ? "insurgent" : "hegemony",
+            lane: "mission_stack", environId: e.id, disabledThisPhase: false, wounds: 0, detected: true,
+            actedThisTurn: false, transportId: null, guardedById: null, ownedPossessionIds: [], possessionCount: 0 })),
+        })),
+      })),
+    };
+    const assignment = { type: "missions.assign", data: { assignments: [{
+      missionCode: "A", memberIds: ["actor"], environId: "env_01", targetOperativeId: "target",
+    }] } };
+    assert.ok(buildLegalActionSpace(obs, rules, { kind: "missions.assign", context: {} }).contains(assignment));
+    const run = (card: string) => {
+      const chance = EnumeratingChanceSource.withFixedChoices([]);
+      const assigned = step(determinize(obs, rules, { actionDeckOrder: [card] },
+        deriveDecisionRng("target", 1, 1)), assignment, chance).state;
+      const targetFor = (role: "insurgent" | "hegemony") => projectSimStateForSide(assigned, role, rules)
+        .planets.flatMap(p => p.environs).find(e => e.id === "env_01")!.missionGroups[0]!.targetOperativeId;
+      assert.equal(targetFor("insurgent"), "target");
+      assert.equal(targetFor("hegemony"), undefined);
+      return step(assigned, { type: "missions.drawOrStop", data: { decision: "draw" } }, chance).state;
+    };
+    const success = run("card_01");
+    assert.deepEqual(success.environs["env_01"]!.operatives.map(o => o.id), ["actor", "other"]);
+    assert.equal(success.eliminatedOperativesByRole?.hegemony, (obs.eliminatedOperativesByRole?.hegemony ?? 0) + 1);
+    const interrupted = run("card_02");
+    assert.equal(interrupted.activeDecisionKind, "opcombat.posture");
+    assert.equal(interrupted.operativeCombatContext?.["creatureId"], "cr_sentry_one");
+    assert.equal(interrupted.environs["env_01"]!.operatives.length, 3);
+  });
+
   it("resolves sandbox Action Card events before letters and places Coup markers at the loyalty limit", () => {
     const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
     assert.ok(loaded.ok);
@@ -6090,6 +6158,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     };
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("province-slots", 1, 1));
+    const taxed = step<typeof sim>({ ...sim, planets: { ...sim.planets,
+      planet_1: { ...sim.planets["planet_1"]!, loyalty: 0, controlState: "hegemony_controlled" } },
+      environs: Object.fromEntries(Object.entries(sim.environs).map(([id, e]) => [id, { ...e, hasInsurgentCamp: true }])),
+    }, { type: "galactic.declareTaxation", data: { provinceId: "prov_1", taxRate: "full" } },
+    EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(taxed.planets["planet_1"]!.loyalty, -1);
+    assert.equal(taxed.environs["env_1_a"]!.hasInsurgentCamp, false);
+    assert.equal(taxed.environs["env_2_a"]!.hasInsurgentCamp, true);
     assert.equal(sim.planets["planet_1"]!.taxScheduleSlot, 1);
     assert.equal(sim.planets["planet_2"]!.taxScheduleSlot, 2);
     const actions = buildLegalActionSpace(obs, rules, { kind: "galactic.declareTaxation", context: {} }).enumerate();

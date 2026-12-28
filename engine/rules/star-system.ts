@@ -96,6 +96,7 @@ export function buildPublicCatalog(
     }),
     ...(campaign.galaxy.provinces && { provinces: campaign.galaxy.provinces.map(publicProvinceSummary) }),
     speciesProfiles: deepCloneJson(campaign.galaxy.speciesProfiles),
+    sentryFallbacks: deepCloneJson(campaign.galaxy.sentryFallbacks),
     creatures: deepCloneJson(campaign.galaxy.creatures),
     factions: deepCloneJson(campaign.factions.factions),
     characters: deepCloneJson(campaign.characters),

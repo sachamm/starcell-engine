@@ -1,3 +1,4 @@
+import { combatItemModifiers } from "./combat-modifiers.js";
 import type { CombatMode, MissionCode, PossessionId } from "../../core/ids.js";
 import type { GameState } from "../../core/state.js";
 import type { ModifierProvider, RuleContext } from "../contracts.js";
@@ -113,74 +114,15 @@ export const operativeCombatPossessionModifier: ModifierProvider = {
     const combatMode = params["combatMode"] as CombatMode | undefined;
     const declaredIds = getOwnedDeclaredIds(state, extractDeclaredIds(params));
 
-    let combatBonus = 0;
-    let woundReductionBeforeFirefight = 0;
-    let residentsScaleNumerator: number | null = null;
-    let residentsScaleDenominator: number | null = null;
-    let residentsScaleRounding: "down" | "up" = "down";
-    let negateCreatureSurprise = false;
-    let immuneToMentalCreatures = false;
-
     const board = requireBoard(state);
-    for (const id of declaredIds) {
+    const items = declaredIds.flatMap(id => {
       const def = findPossessionDef(context.campaign, id);
-      if (def === undefined) continue;
-      const pos = board.possessions[id];
-      const owner = pos?.ownerOperativeId !== null && pos?.ownerOperativeId !== undefined
-        ? board.operatives[pos.ownerOperativeId]
-        : undefined;
-      for (const mode of def.modes) {
-        if (mode.trigger !== "on_character_combat" && mode.trigger !== "passive") continue;
-        for (const eff of mode.effects) {
-          if (eff.kind === "modify_stat") {
-            if (
-              eff.combatSide !== undefined &&
-              eff.combatSide !== "any" &&
-              combatSide !== undefined &&
-              eff.combatSide !== combatSide
-            ) {
-              continue;
-            }
-            if (
-              eff.combatModeFilter !== undefined &&
-              eff.combatModeFilter !== "any" &&
-              combatMode !== undefined &&
-              eff.combatModeFilter !== combatMode
-            ) {
-              continue;
-            }
-            // R2-P2-1: Avoid double-counting `combat` if already active on owner.activeModifiers.
-            // RC2-P2-1: `wound_reduction` is read exclusively from this modifier evaluation (not getEffectiveOperativeStat),
-            // so always count static/declared `wound_reduction` (e.g. personal_shield).
-            const alreadyAppliedOnOwner =
-              owner !== undefined &&
-              owner.activeModifiers.some((m) => m.sourceId === id && m.stat === eff.stat);
-            if (eff.stat === "combat" && !alreadyAppliedOnOwner) {
-              combatBonus += eff.delta;
-            } else if (eff.stat === "wound_reduction") {
-              woundReductionBeforeFirefight += eff.delta;
-            }
-          } else if (eff.kind === "scale_stat" && eff.target === "hostile_residents_combat") {
-            residentsScaleNumerator = eff.numerator;
-            residentsScaleDenominator = eff.denominator;
-            residentsScaleRounding = eff.rounding;
-          } else if (eff.kind === "override_rule_flag") {
-            if (eff.flag === "negate_creature_surprise") negateCreatureSurprise = true;
-            if (eff.flag === "immune_to_mental_creatures") immuneToMentalCreatures = true;
-          }
-        }
-      }
-    }
-
-    return {
-      combatBonus,
-      woundReductionBeforeFirefight,
-      residentsScaleNumerator,
-      residentsScaleDenominator,
-      residentsScaleRounding,
-      negateCreatureSurprise,
-      immuneToMentalCreatures,
-    };
+      if (!def) return [];
+      const ownerId = board.possessions[id]?.ownerOperativeId;
+      const owner = ownerId ? board.operatives[ownerId] : undefined;
+      return [{ def, combatAlreadyApplied: owner?.activeModifiers.some(m => m.sourceId === id && m.stat === "combat") ?? false }];
+    });
+    return combatItemModifiers(items, combatSide, combatMode);
   },
 };
 

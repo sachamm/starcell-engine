@@ -1,3 +1,4 @@
+import { combatItemModifiers } from "../possessions/combat-modifiers.js";
 import type { Role } from "../../core/ids.js";
 import type { DecisionKind } from "../../core/decisions.js";
 import { applyShieldAndMode, clampOpcColumn, lookupSquadProfile, OPC_BREAK_ACTIVE, OPC_BREAK_INACTIVE, operativeDiffBaseColumn } from "../queries/tables.js";
@@ -49,7 +50,16 @@ export function stepOperativeCombat<S extends RulesState>(
     ? state.speciesProfiles?.find(s => s.id === ctx["speciesId"]) : undefined;
   const priorWounds = Number(ctx["creatureWounds"] ?? ctx["squadWounds"] ?? 0);
   const combatCaptiveIds = ids(ctx["combatCaptiveIds"]);
+  const declarations = (side: "attacker" | "defender", participants: typeof ops) => {
+    const prior = ids(ctx[side === "attacker" ? "declaredAttackerItemIds" : "declaredDefenderItemIds"]);
+    const declaring = side === "attacker" ? engaging : action.type === "opcombat.posture";
+    const submitted = declaring ? ids(data["declaredItemIds"]) : [];
+    return [...new Set([...prior, ...submitted])].filter(id =>
+      participants.some(op => op.ownedPossessionIds?.includes(id)));
+  };
   const context = {
+    declaredAttackerItemIds: declarations("attacker", attackers),
+    declaredDefenderItemIds: declarations("defender", defenders),
     combatCaptiveIds,
     creatureWounds: priorWounds,
     ...(creature && { creatureId: creature.id }),
@@ -110,7 +120,16 @@ export function stepOperativeCombat<S extends RulesState>(
     return Math.max(0, (stats[key] ?? (key === "combat" ? 2 : 0)) - (key === "combat" ? op.wounds : 0));
   };
   if (action.type === "opcombat.posture") {
-    let power = squadProfile?.combat ?? residents?.combat ?? strength(attackers);
+    const modifiers = (declared: string[], side: "attacker" | "defender") => combatItemModifiers(
+      (state.possessions ?? []).filter(def => declared.includes(def.id)).map(def => ({ def })), side, mode);
+    const att = modifiers(context.declaredAttackerItemIds, "attacker");
+    const def = modifiers(context.declaredDefenderItemIds, "defender");
+    let power = squadProfile?.combat ?? residents?.combat ?? (strength(attackers) + att.combatBonus);
+    if (residents && def.residentsScaleNumerator !== null && def.residentsScaleDenominator) {
+      const scaled = power * def.residentsScaleNumerator / def.residentsScaleDenominator;
+      power = Math.max(1, def.residentsScaleRounding === "up" ? Math.ceil(scaled) : Math.floor(scaled));
+    }
+    if (creature?.attackStat === "intelligence" && def.immuneToMentalCreatures) return result("opcombat.finished");
     if (creature) {
       power = creature.combat + growthSteps * (growth?.strength ?? 0);
       if (creature.woundsReduceStrength) {
@@ -120,10 +139,11 @@ export function stepOperativeCombat<S extends RulesState>(
       const stat = creature.strengthReducedByGroupStat;
       if (stat) power -= Math.max(0, ...active.map(op => effectiveStat(op, stat)));
     }
-    const defense = active.reduce((sum, op) => sum + effectiveStat(op, creature?.attackStat ?? "combat"), 0);
+    const defense = active.reduce((sum, op) => sum + effectiveStat(op, creature?.attackStat ?? "combat"),
+      creature?.attackStat === "intelligence" ? 0 : def.combatBonus);
     const base = creature?.fixedColumn ?? operativeDiffBaseColumn(Math.max(0, power) - defense);
     let col = clampOpcColumn(base - (objective === "capture" ? 2 : 0) +
-      (round === 1 ? creature?.surpriseShift ?? 0 : 0));
+      (round === 1 && !def.negateCreatureSurprise ? creature?.surpriseShift ?? 0 : 0));
     if ((data["breakOff"] === "all" || data["breakOff"] === "inactive_only") && context.breakOffPolicy !== "never" &&
         !(round === 1 && context.breakOffPolicy === "not_first_round")) {
       const die = roll("break") - (creature?.breakOffModifier ?? 0);
@@ -136,12 +156,12 @@ export function stepOperativeCombat<S extends RulesState>(
     defenderLoss = creature?.autoWoundsPerRound ?? 0;
     for (let i = 0; i < (creature?.attackDicePerRound ?? 1); i++) {
       const attack = lookupOperativeCrtCell(col, roll(i ? "attack2" : "attack"), state.tableOverrides);
-      defenderLoss += applyShieldAndMode(attack.defenderWounds, 0, mode).finalWounds;
+      defenderLoss += applyShieldAndMode(attack.defenderWounds, def.woundReductionBeforeFirefight, mode).finalWounds;
       if (objective === "capture" && attack.defenderCapture) captures++;
     }
     if (creature?.defendersCanFightBack !== false) {
       const counter = lookupOperativeCrtCell(col, roll("defense"), state.tableOverrides);
-      attackerLoss = applyShieldAndMode(counter.attackerWounds, 0, mode).finalWounds;
+      attackerLoss = applyShieldAndMode(counter.attackerWounds, att.woundReductionBeforeFirefight, mode).finalWounds;
       if (objective === "capture" && counter.attackerCapture) captures++;
     }
     if (active.length > 1 && defenderLoss > 0) {

@@ -11,7 +11,7 @@ import type { ObservedMissionGroup } from "./types.js";
 export function projectEnvironMissionGroups(
   board: StarSystemBoardState,
   environId: EnvironId,
-  _viewerRole: Role,
+  viewerRole: Role,
 ): ObservedMissionGroup[] {
   return Object.values(board.missionGroups)
     .filter((group) => group.environId === environId && !group.completed)
@@ -21,6 +21,7 @@ export function projectEnvironMissionGroups(
       role: group.role,
       environId: group.environId,
       missionCode: group.missionCode,
+      ...(group.role === viewerRole && group.targetOperativeId && { targetOperativeId: group.targetOperativeId }),
       memberIds: [...group.memberIds].sort(compareOrdinal),
       isCamp: group.isCamp,
       accumulatedLetters: group.accumulatedLetters,

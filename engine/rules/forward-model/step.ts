@@ -2848,6 +2848,7 @@ export function step<S extends RulesState>(
         );
 
       let totalCollected = 0;
+      let taxedEnvirons: Record<EnvironId, RulesEnvironState> | undefined;
       let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
 
       if (!provincialCapitalLost) {
@@ -2873,6 +2874,15 @@ export function step<S extends RulesState>(
               ...planet,
               loyalty: breakdown.loyaltyAfter,
             };
+            if (breakdown.loyaltyAfter <= -1 || isLoyaltyLocked(normalizePlanetControlState(planet.controlState)) ||
+                planet.controlState === "destroyed") {
+              for (const eid of planet.environIds) {
+                const env = state.environs[eid];
+                if (!env?.hasInsurgentCamp) continue;
+                taxedEnvirons ??= { ...state.environs };
+                taxedEnvirons[eid] = { ...env, hasInsurgentCamp: false };
+              }
+            }
           }
         }
       }
@@ -2893,6 +2903,7 @@ export function step<S extends RulesState>(
             hegemony: nextHegResources,
           },
         },
+        environs: taxedEnvirons ?? state.environs,
         taxationResolvedThisTurn: true,
       } as S;
       events.push({
@@ -2920,7 +2931,12 @@ export function step<S extends RulesState>(
           (assignment.memberIds === undefined || assignment.memberIds.includes(op.id)) &&
           !active.some(g => g.memberIds.includes(op.id))).map(op => op.id);
         if (!isCamp && !memberIds.length) continue;
+        const target = missionCode === "A" ? env.operatives.find(op =>
+          op.role !== role && (op.lane === "military_stack" || (op.lane === "mission_stack" && op.detected)) &&
+          (assignment.targetOperativeId == null || assignment.targetOperativeId === op.id)) : undefined;
+        if (missionCode === "A" && !target) continue;
         const group = {
+          ...(target && { targetOperativeId: target.id }),
           id: ["sim", state.obsSeq, role, env.id, missionCode].join("_"),
           role, environId: env.id, missionCode, memberIds, isCamp,
           accumulatedLetters: 0, aborted: false,
@@ -3108,6 +3124,7 @@ export function step<S extends RulesState>(
       let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
       let nextUnits: Record<UnitId, RulesUnitState> | null = null;
       let nextIntelObjective = state.intelObjective;
+      let eliminated = state.eliminatedOperativesByRole;
       const completedGroupIds: string[] = [];
 
       // 5069412719: Match mission progress strictly against the drawn card's section letters
@@ -3184,6 +3201,17 @@ export function step<S extends RulesState>(
                 return false;
               });
               if (option) queue.unshift(...option.effects);
+            } else if (effect.kind === "kill_operatives") {
+              const origin = (nextEnvirons ?? state.environs)[eid]!;
+              const targets = effect.scope === "designated_target" ? [grp.targetOperativeId] : grp.memberIds;
+              const victims = origin.operatives.filter(op => targets.includes(op.id))
+                .slice(0, effect.count === "all" ? undefined : effect.count);
+              if (!victims.length) continue;
+              const counts = { ...(eliminated ?? { insurgent: 0, hegemony: 0 }) };
+              for (const victim of victims) counts[victim.role]++;
+              eliminated = counts;
+              nextEnvirons ??= { ...state.environs };
+              nextEnvirons[eid] = { ...origin, operatives: origin.operatives.filter(op => !victims.includes(op)) };
             } else if (effect.kind === "eliminate_enemy_units") {
               const candidates = effect.targetScope === "environ" ? enemies :
                 Object.values(nextUnits ?? state.units).filter(u => u.role !== grp.role &&
@@ -3266,6 +3294,7 @@ export function step<S extends RulesState>(
           : nextPlanets ?? state.planets,
         units: nextUnits ?? state.units,
         intelObjective: nextIntelObjective,
+        ...(eliminated && { eliminatedOperativesByRole: eliminated }),
         missionDraw,
         pendingBankGroupIds: pending,
         ...(pending.length ? {

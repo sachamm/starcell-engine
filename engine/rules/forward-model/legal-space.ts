@@ -342,20 +342,29 @@ function enumerateOperativeMoveActions(
       if (op.transportId !== null) {
         const ch = rules.catalog.characters.find((c) => c.id === op.id);
         if (ch === undefined || ch.navigation >= 1) {
+          const capacity = rules.catalog.transports.find(t => t.id === op.transportId)?.passengers ?? 4;
+          const parties = [[op.id]];
+          for (const other of srcEnv.operatives) {
+            if (other.role !== role || other.lane !== "mission_stack" || other.transportId !== null ||
+                other.id === op.id || other.disabledThisPhase || other.actedThisTurn || movedSet.has(other.id)) continue;
+            const prior = parties.length;
+            for (let i = 0; i < prior; i++) {
+              const party = parties[i]!;
+              if (party.length < capacity) parties.push([...party, other.id]);
+            }
+          }
           for (const dstEnv of allEnvirons) {
-            if (dstEnv.id === srcEnv.id) continue;
-            out.push({
-              type: "ops.move",
-              data: {
-                originEnvironId: srcEnv.id,
-                destinationEnvironId: dstEnv.id,
-                transportId: op.transportId,
-                pilotId: op.id,
-                passengerIds: [op.id],
-                cohortIds: [op.id],
-                mode: "transport",
-              },
-            });
+            if (dstEnv.id === srcEnv.id || capacity < 1) continue;
+            for (const party of parties) {
+              out.push({
+                type: "ops.move",
+                data: {
+                  originEnvironId: srcEnv.id, destinationEnvironId: dstEnv.id,
+                  transportId: op.transportId, pilotId: op.id,
+                  passengerIds: party, cohortIds: party, mode: "transport",
+                },
+              });
+            }
           }
         }
       }
@@ -583,6 +592,21 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   if (activePrompt !== undefined && activePrompt !== null) {
     const ctx = activePrompt.context;
+    const includeShields = (participants: unknown) => {
+      if (!Array.isArray(participants)) return;
+      const shields = allEnvirons.flatMap(e => e.operatives.filter(op =>
+        op.role === role && participants.includes(op.id)).flatMap(op => op.ownedPossessionIds ?? []))
+        .filter(id => rules.catalog.possessions.find(p => p.id === id)?.modes.some(m =>
+          (m.trigger === "on_character_combat" || m.trigger === "passive") &&
+          m.effects.some(effect => effect.kind === "modify_stat" && effect.stat === "wound_reduction")));
+      for (const id of new Set(shields)) {
+        for (const action of [...actions]) {
+          if (action.data?.["pass"]) continue;
+          const prior = action.data?.["declaredItemIds"] as string[] | undefined;
+          actions.push({ ...action, data: { ...action.data, declaredItemIds: [...(prior ?? []), id] } });
+        }
+      }
+    };
     switch (activePrompt.kind) {
       case "setup.placeForces": {
         const controlledPlanetIds = new Set(
@@ -971,6 +995,7 @@ export function buildLegalActionSpace(
             data: { mode, objective: "capture" },
           });
         }
+        includeShields(ctx["attackerIds"]);
         return createLegalActionSpace(actions);
       }
 
@@ -1000,6 +1025,7 @@ export function buildLegalActionSpace(
           };
           visit(0, []);
         }
+        includeShields(defenders);
         return createLegalActionSpace(actions);
       }
 
