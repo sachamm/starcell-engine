@@ -99,6 +99,7 @@ export function buildPublicCatalog(
     missions: deepCloneJson(campaign.missions),
     possessions: deepCloneJson(campaign.possessions.possessions),
     transports: deepCloneJson(campaign.possessions.transports),
+    actionCards: deepCloneJson(campaign.events),
     victorySchedule: deepCloneJson(scenario.victorySchedule),
     ...(scenario.instantVictory !== undefined
       ? { instantVictory: deepCloneJson(scenario.instantVictory) }

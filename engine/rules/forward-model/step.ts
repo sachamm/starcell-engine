@@ -2268,6 +2268,23 @@ export function step<S extends RulesState>(
             milSum += Math.max(0, u.environCombat);
           }
         }
+        // 5069412722: Include selected leader's leadership rating in military search strength
+        const leaderId = typeof data["leaderId"] === "string" ? data["leaderId"] : null;
+        if (leaderId !== null) {
+          const leaderOp = env.operatives.find(
+            (o) =>
+              o.id === leaderId &&
+              o.role === searchingRole &&
+              (o.lane === "mission_stack" || o.lane === "military_stack") &&
+              !o.disabledThisPhase,
+          );
+          if (leaderOp !== undefined) {
+            const leadership = state.operativeStatsById?.[leaderOp.id]?.leadership ?? 0;
+            if (leadership >= 1) {
+              milSum += leadership;
+            }
+          }
+        }
         computedSearchValue = milSum + (env.searchModifier ?? 0);
       } else {
         let opSum = 0;
@@ -2735,34 +2752,109 @@ export function step<S extends RulesState>(
         typeof data["environId"] === "string" ? data["environId"] : undefined;
       let nextEnvirons: Record<EnvironId, RulesEnvironState> | null = null;
       let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
+      let nextIntelObjective = state.intelObjective;
       const completedGroupIds: string[] = [];
+
+      // 5069412719: Match mission progress strictly against the drawn card's section letters
+      // and apply only the mission's configured outcome effects on completion.
+      const cardSections = state.actionCardLettersById?.[drawnCardId];
 
       for (const [eid, env] of Object.entries(state.environs)) {
         if (targetEnvironId !== undefined && eid !== targetEnvironId) continue;
-        const activeIdx = env.missionGroups.findIndex((g) => g.role === state.activeTurnRole);
-        if (activeIdx < 0) continue;
-        const grp = env.missionGroups[activeIdx]!;
-        const nextLetters = grp.accumulatedLetters + 1;
-        const completed = nextLetters >= 3;
-        const updatedGroups = completed
-          ? env.missionGroups.filter((_, i) => i !== activeIdx)
-          : env.missionGroups.map((g, i) =>
-              i === activeIdx ? { ...g, accumulatedLetters: nextLetters } : g,
-            );
-        if (nextEnvirons === null) nextEnvirons = { ...state.environs };
-        nextEnvirons[eid] = { ...env, missionGroups: updatedGroups };
+        if (!env.missionGroups.some((g) => g.role === state.activeTurnRole)) continue;
 
-        if (completed) {
+        const sectionKey = env.actionSection ?? "urban";
+        const sectionLetters = cardSections?.[sectionKey];
+        const hasCatalogCards = state.actionCardLettersById !== undefined;
+
+        let envGroupsChanged = false;
+        const remainingGroups: RulesEnvironState["missionGroups"][number][] = [];
+
+        for (const grp of env.missionGroups) {
+          if (grp.role !== state.activeTurnRole) {
+            remainingGroups.push(grp);
+            continue;
+          }
+          const matchesCard = hasCatalogCards
+            ? sectionLetters !== undefined && sectionLetters.includes(grp.missionCode)
+            : true;
+          if (!matchesCard) {
+            remainingGroups.push(grp);
+            continue;
+          }
+
+          envGroupsChanged = true;
+          const nextLetters = grp.accumulatedLetters + 1;
+          const mDef = state.missionDefsByKey?.[`${grp.role}:${grp.missionCode}`];
+          const minLetters = mDef?.minLetters ?? 3;
+          const maxLetters = mDef?.maxLetters ?? minLetters;
+          const completed = nextLetters >= minLetters;
+
+          if (!completed) {
+            remainingGroups.push({ ...grp, accumulatedLetters: nextLetters });
+            continue;
+          }
+
           completedGroupIds.push(grp.id);
-          const planet = (nextPlanets ?? state.planets)[env.planetId];
-          if (planet !== undefined && planet.loyalty !== null) {
-            const delta = state.activeTurnRole === "insurgent" ? -1 : 1;
-            const nextLoyalty = Math.max(-3, Math.min(3, planet.loyalty + delta));
-            if (nextLoyalty !== planet.loyalty) {
-              if (nextPlanets === null) nextPlanets = { ...state.planets };
-              nextPlanets[env.planetId] = { ...planet, loyalty: nextLoyalty };
+          const outcomeKey = String(Math.min(nextLetters, maxLetters));
+          const configuredEffects =
+            mDef?.outcomesByLetterCount[outcomeKey] ??
+            mDef?.outcomesByLetterCount[String(minLetters)] ??
+            [];
+
+          for (const effect of configuredEffects) {
+            if (effect.kind === "shift_loyalty") {
+              const curPlanets = nextPlanets ?? state.planets;
+              const planet = curPlanets[env.planetId];
+              if (planet !== undefined && planet.loyalty !== null) {
+                const nextLoyalty = Math.max(-2, Math.min(2, planet.loyalty + effect.delta));
+                if (nextLoyalty !== planet.loyalty) {
+                  if (nextPlanets === null) nextPlanets = { ...state.planets };
+                  nextPlanets[env.planetId] = { ...planet, loyalty: nextLoyalty };
+                }
+              }
+            } else if (effect.kind === "start_rebellion") {
+              const curPlanets = nextPlanets ?? state.planets;
+              const planet = curPlanets[env.planetId];
+              if (planet !== undefined && planet.controlState !== "rebellion") {
+                if (nextPlanets === null) nextPlanets = { ...state.planets };
+                nextPlanets[env.planetId] = { ...planet, controlState: "rebellion" };
+              }
+            } else if (effect.kind === "stop_rebellion") {
+              const curPlanets = nextPlanets ?? state.planets;
+              const planet = curPlanets[env.planetId];
+              if (planet !== undefined && planet.controlState !== "rebellion_stopped") {
+                if (nextPlanets === null) nextPlanets = { ...state.planets };
+                nextPlanets[env.planetId] = { ...planet, controlState: "rebellion_stopped" };
+              }
+            } else if (effect.kind === "set_intel_objective") {
+              if (!nextIntelObjective[grp.role]) {
+                nextIntelObjective = { ...nextIntelObjective, [grp.role]: true };
+              }
+            } else if (effect.kind === "set_pdb_status") {
+              const curPlanets = nextPlanets ?? state.planets;
+              const planet = curPlanets[env.planetId];
+              if (planet !== undefined && planet.pdbStatus !== effect.status) {
+                if (nextPlanets === null) nextPlanets = { ...state.planets };
+                nextPlanets[env.planetId] = { ...planet, pdbStatus: effect.status };
+              }
+            } else if (effect.kind === "modify_pdb_level") {
+              const curPlanets = nextPlanets ?? state.planets;
+              const planet = curPlanets[env.planetId];
+              if (planet !== undefined) {
+                const nextLvl = Math.max(0, Math.min(2, planet.pdbLevel + effect.delta));
+                if (nextLvl !== planet.pdbLevel) {
+                  if (nextPlanets === null) nextPlanets = { ...state.planets };
+                  nextPlanets[env.planetId] = { ...planet, pdbLevel: nextLvl };
+                }
+              }
             }
           }
+        }
+
+        if (envGroupsChanged) {
+          if (nextEnvirons === null) nextEnvirons = { ...state.environs };
+          nextEnvirons[eid] = { ...env, missionGroups: remainingGroups };
         }
         break;
       }
@@ -2774,6 +2866,7 @@ export function step<S extends RulesState>(
         deck: nextDeck,
         environs: nextEnvirons ?? state.environs,
         planets: nextPlanets ?? state.planets,
+        intelObjective: nextIntelObjective,
       } as S;
       events.push({
         kind: "missions.drawn",

@@ -238,6 +238,7 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
     missions: deepCloneJson(campaign.missions),
     possessions: deepCloneJson(campaign.possessions.possessions),
     transports: deepCloneJson(campaign.possessions.transports),
+    actionCards: deepCloneJson(campaign.events),
     victorySchedule: scenario?.victorySchedule
       ? deepCloneJson(scenario.victorySchedule)
       : {

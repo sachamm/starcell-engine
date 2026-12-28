@@ -364,6 +364,49 @@ export function buildLegalActionSpace(
         return createLegalActionSpace(actions);
       }
 
+      case "turn.heal": {
+        actions.push({ type: "turn.heal", data: { pass: true } });
+        for (const env of allEnvirons) {
+          for (const op of env.operatives) {
+            if (
+              op.role !== role ||
+              (op.lane !== "mission_stack" && op.lane !== "military_stack")
+            ) {
+              continue;
+            }
+            const hasWoundedInStack = env.operatives.some(
+              (o) => o.role === role && o.lane === op.lane && o.wounds > 0,
+            );
+            if (!hasWoundedInStack) continue;
+            const charDef = rules.catalog.characters.find((c) => c.id === op.id);
+            if (
+              charDef?.traits?.some(
+                (t) =>
+                  t.trigger === "turn_start" &&
+                  t.effects.some((ef) => ef.kind === "heal_operatives"),
+              )
+            ) {
+              actions.push({ type: "turn.heal", data: { medicOperativeId: op.id } });
+            }
+            for (const posId of op.ownedPossessionIds ?? []) {
+              const pDef = rules.catalog.possessions.find((d) => d.id === posId);
+              const healMode = pDef?.modes.find(
+                (m) =>
+                  m.trigger === "turn_start" &&
+                  m.effects.some((ef) => ef.kind === "heal_operatives"),
+              );
+              if (healMode !== undefined) {
+                actions.push({
+                  type: "turn.heal",
+                  data: { possessionId: posId, modeId: healMode.id },
+                });
+              }
+            }
+          }
+        }
+        return createLegalActionSpace(actions);
+      }
+
       case "ops.begin_movement": {
         actions.push({ type: "ops.begin_movement", data: { pass: true } });
         return createLegalActionSpace(actions);

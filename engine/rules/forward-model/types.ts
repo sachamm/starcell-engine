@@ -9,7 +9,7 @@
  */
 
 import type { ActionPayload } from "../../core/actions.js";
-import type { PlanetClassWeightsDef, ScenarioDef, VictoryScheduleDef } from "../../core/campaign.js";
+import type { Effect, PlanetClassWeightsDef, ScenarioDef, VictoryScheduleDef } from "../../core/campaign.js";
 import type { PublicCatalog } from "../../core/catalog.js";
 import type { HqMode, RuleTableMap, RulesetConfig, RulesTier } from "../../core/config.js";
 import type { DecisionKind } from "../../core/decisions.js";
@@ -169,6 +169,28 @@ export interface RulesState {
   readonly galacticPlanetClassWeights?: PlanetClassWeightsDef;
   readonly tableOverrides?: Partial<RuleTableMap>;
   readonly persistInspectedMobileVisibility?: boolean;
+  /** Shared immutable lookup of Action Card section letters by cardId (5069412719). */
+  readonly actionCardLettersById?: Readonly<
+    Record<
+      string,
+      {
+        readonly urban: readonly string[];
+        readonly special: readonly string[];
+        readonly wild: readonly string[];
+      }
+    >
+  >;
+  /** Shared immutable lookup of Mission completion rules by `${role}:${code}` (5069412719). */
+  readonly missionDefsByKey?: Readonly<
+    Record<
+      string,
+      {
+        readonly minLetters: number;
+        readonly maxLetters: number;
+        readonly outcomesByLetterCount: Readonly<Record<string, readonly Effect[]>>;
+      }
+    >
+  >;
   readonly planetOrder: readonly PlanetId[];
   readonly planets: Readonly<Record<PlanetId, RulesPlanetState>>;
   readonly environs: Readonly<Record<EnvironId, RulesEnvironState>>;

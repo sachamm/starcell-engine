@@ -221,6 +221,39 @@ export function determinize(
     }
   }
 
+  const actionCardLettersById: Record<
+    string,
+    {
+      readonly urban: readonly string[];
+      readonly special: readonly string[];
+      readonly wild: readonly string[];
+    }
+  > = {};
+  for (const card of rules.catalog.actionCards ?? []) {
+    actionCardLettersById[card.id] = {
+      urban: card.urban.letters,
+      special: card.special.letters,
+      wild: card.wild.letters,
+    };
+  }
+  const missionDefsByKey: Record<
+    string,
+    {
+      readonly minLetters: number;
+      readonly maxLetters: number;
+      readonly outcomesByLetterCount: Readonly<
+        Record<string, readonly import("../../core/campaign.js").Effect[]>
+      >;
+    }
+  > = {};
+  for (const mDef of rules.catalog.missions ?? []) {
+    missionDefsByKey[`${mDef.role}:${mDef.code}`] = {
+      minLetters: mDef.minLetters,
+      maxLetters: mDef.maxLetters,
+      outcomesByLetterCount: mDef.outcomesByLetterCount,
+    };
+  }
+
   const planetOrder: PlanetId[] = [];
   const planets: Record<PlanetId, RulesPlanetState> = {};
   const environs: Record<EnvironId, RulesEnvironState> = {};
@@ -418,6 +451,8 @@ export function determinize(
     ...(rules.ruleset.variantFlags.persistInspectedMobileVisibility === true
       ? { persistInspectedMobileVisibility: true }
       : {}),
+    ...(Object.keys(actionCardLettersById).length > 0 ? { actionCardLettersById } : {}),
+    ...(Object.keys(missionDefsByKey).length > 0 ? { missionDefsByKey } : {}),
     planetOrder,
     planets,
     environs,

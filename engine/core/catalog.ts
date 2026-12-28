@@ -1,4 +1,5 @@
 import type {
+  ActionCardDef,
   CampaignManifest,
   CharacterDef,
   CreatureDef,
@@ -35,6 +36,8 @@ export interface PublicCatalog {
   readonly missions: readonly MissionDef[];
   readonly possessions: readonly PossessionDef[];
   readonly transports: readonly TransportDef[];
+  /** Public Action Deck card definitions (card IDs & section letters; NEVER private draw order). */
+  readonly actionCards?: readonly ActionCardDef[];
   readonly victorySchedule: VictoryScheduleDef;
   readonly instantVictory?: ScenarioDef["instantVictory"];
 }

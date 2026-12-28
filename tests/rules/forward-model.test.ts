@@ -4899,4 +4899,289 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(evt.data["hidingValue"], 7, "Hiding value must be max(6) + size(2) - count(1) = 7");
     assert.equal(evt.data["found"], false, "Die 2 against threshold 1 (SV 4, HV 7) must fail");
   });
+
+  it("5069412719: matches mission progress strictly against drawn card section letters and applies configured mission outcomes", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        actionCards: [
+          {
+            id: "card_miss",
+            urban: { letters: ["R"], event: { id: "e1", tags: [], targetScope: "environ", effects: [] } },
+            special: { letters: [], event: { id: "e2", tags: [], targetScope: "environ", effects: [] } },
+            wild: { letters: [], event: { id: "e3", tags: [], targetScope: "environ", effects: [] } },
+          },
+          {
+            id: "card_hit",
+            urban: { letters: ["D"], event: { id: "e4", tags: [], targetScope: "environ", effects: [] } },
+            special: { letters: [], event: { id: "e5", tags: [], targetScope: "environ", effects: [] } },
+            wild: { letters: [], event: { id: "e6", tags: [], targetScope: "environ", effects: [] } },
+          },
+        ] as never,
+        missions: [
+          {
+            id: "mis_ins_d",
+            code: "D",
+            role: "insurgent",
+            name: "Diplomacy",
+            allowedForCamp: false,
+            minLetters: 2,
+            maxLetters: 2,
+            multiLetterBehavior: "immediate_single",
+            assignPrerequisites: [],
+            bonusDrawFormula: { kind: "none" },
+            outcomesByLetterCount: {
+              "2": [{ kind: "shift_loyalty", delta: -1 }],
+            },
+            availableTiers: ["star_system"],
+          },
+        ] as never,
+      },
+    };
+
+    const baseObs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const envId = baseObs.planets[0]!.environs[0]!.id;
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "mission",
+      activeTurnRole: "insurgent",
+      deckSummary: {
+        drawPileCount: 2,
+        discardPileCount: 0,
+        resolvingCount: 0,
+        reservedBonusCount: 0,
+      },
+      planets: [
+        {
+          ...baseObs.planets[0]!,
+          loyalty: 1,
+          environs: [
+            {
+              ...baseObs.planets[0]!.environs[0]!,
+              missionGroups: [
+                {
+                  id: "grp_d",
+                  role: "insurgent",
+                  environId: envId,
+                  missionCode: "D",
+                  memberIds: ["op_ins_1"],
+                  isCamp: false,
+                  accumulatedLetters: 1,
+                  aborted: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(
+      obs,
+      rules,
+      { actionDeckOrder: ["card_miss", "card_hit"] },
+      deriveDecisionRng("mission-letter-seed", 1, 1),
+    );
+    const chance = new RngChanceSource(deriveDecisionRng("mission-letter-seed", 2, 1));
+
+    // 1. Non-matching card ("R" vs mission "D") leaves accumulatedLetters=1 and loyalty=1 untouched!
+    const afterMiss = step(sim, { type: "missions.drawOrStop", data: { decision: "draw" } }, chance);
+    assert.equal(afterMiss.state.environs[envId]!.missionGroups[0]!.accumulatedLetters, 1);
+    assert.equal(afterMiss.state.planets["planet_1"]!.loyalty, 1);
+
+    // 2. Matching card ("D" vs mission "D") reaches minLetters=2, completes group, and applies shift_loyalty (-1 => 0)!
+    const afterHit = step(afterMiss.state, { type: "missions.drawOrStop", data: { decision: "draw" } }, chance);
+    assert.equal(afterHit.state.environs[envId]!.missionGroups.length, 0);
+    assert.equal(afterHit.state.planets["planet_1"]!.loyalty, 0);
+  });
+
+  it("5069412722: includes selected leader's leadership rating in military search strength", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        characters: [
+          { id: "op_ldr", name: "Commander", role: "hegemony", combat: 2, endurance: 3, intelligence: 2, leadership: 3 },
+          { id: "op_hider", name: "Hider", role: "insurgent", combat: 1, endurance: 3, intelligence: 2, leadership: 0 },
+        ] as never,
+      },
+    };
+    const obs: ObservedStateV2 = {
+      ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
+      phase: "search",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          id: "planet_1",
+          controlState: "hegemony_controlled",
+          actualController: "hegemony",
+          loyalty: 1,
+          coupMarker: false,
+          pdbLevel: 1,
+          pdbStatus: "up",
+          popularSurgeEnvironId: null,
+          environs: [
+            {
+              id: "env_1_a",
+              planetId: "planet_1",
+              military: [
+                {
+                  kind: "revealed_unit",
+                  unitId: "u_heg_3",
+                  templateId: "tpl_heg_heavy",
+                  role: "hegemony",
+                  environCombat: 3,
+                  mobile: true,
+                },
+              ],
+              operatives: [
+                {
+                  id: "op_ldr",
+                  role: "hegemony",
+                  environId: "env_1_a",
+                  lane: "military_stack",
+                  wounds: 0,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: [],
+                  possessionCount: 0,
+                  transportId: null,
+                  guardedById: null,
+                },
+                {
+                  id: "op_hider",
+                  role: "insurgent",
+                  environId: "env_1_a",
+                  lane: "mission_stack",
+                  wounds: 0,
+                  detected: true,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: null,
+                  possessionCount: null,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+              missionGroups: [],
+              hasInsurgentCamp: false,
+              reactionStatus: "available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const sim = determinize(obs, rules, {}, deriveDecisionRng("mil-search-leader-seed", 1, 1));
+    // Military strength 3 + leader leadership 3 = searchValue 6; hidingValue = 2 (row "2-3", col "4-6" => threshold 2).
+    // Die 2 (index 1) MUST SUCCEED (without leader, SV 3 => col "2-3" threshold 1 would fail)!
+    const res = step(
+      sim,
+      { type: "search.declare", data: { environId: "env_1_a", searchType: "military", leaderId: "op_ldr", hidingValue: 2 } },
+      EnumeratingChanceSource.withFixedChoices([1, 0]),
+    );
+    const evt = res.events.find((e) => e.kind === "search.resolved");
+    assert.ok(evt !== undefined);
+    assert.equal(evt.data["searchValue"], 6);
+    assert.equal(evt.data["found"], true);
+  });
+
+  it("5069412724: enumerates active healing choices (medicOperativeId & healing possession) alongside pass for turn.heal", () => {
+    const baseRules = makeRules("star_system", "disabled");
+    const rules: PublicRules = {
+      ...baseRules,
+      catalog: {
+        ...baseRules.catalog,
+        characters: [
+          {
+            id: "op_medic",
+            name: "Field Medic",
+            role: "insurgent",
+            combat: 2,
+            endurance: 3,
+            intelligence: 2,
+            navigation: 0,
+            leadership: 0,
+            traits: [
+              {
+                id: "trait_medic",
+                name: "Medic",
+                trigger: "turn_start",
+                effects: [{ kind: "heal_operatives" }],
+              },
+            ],
+          },
+        ] as never,
+        possessions: [
+          {
+            id: "pos_medikit",
+            name: "Field Medikit",
+            modes: [
+              {
+                id: "mode_heal",
+                label: "Heal Stack",
+                trigger: "turn_start",
+                effects: [{ kind: "heal_operatives" }],
+              },
+            ],
+          },
+        ] as never,
+      },
+    };
+    const baseObs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const envId = baseObs.planets[0]!.environs[0]!.id;
+    const obs: ObservedStateV2 = {
+      ...baseObs,
+      phase: "turn_start_heal",
+      activeTurnRole: "insurgent",
+      planets: [
+        {
+          ...baseObs.planets[0]!,
+          environs: [
+            {
+              ...baseObs.planets[0]!.environs[0]!,
+              operatives: [
+                {
+                  id: "op_medic",
+                  role: "insurgent",
+                  environId: envId,
+                  lane: "mission_stack",
+                  wounds: 1,
+                  detected: false,
+                  actedThisTurn: false,
+                  disabledThisPhase: false,
+                  ownedPossessionIds: ["pos_medikit"],
+                  possessionCount: 1,
+                  transportId: null,
+                  guardedById: null,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const actions = buildLegalActionSpace(obs, rules, { kind: "turn.heal", context: {} }).enumerate();
+    assert.equal(actions.some((a) => a.type === "turn.heal" && a.data?.["pass"] === true), true);
+    assert.equal(
+      actions.some((a) => a.type === "turn.heal" && a.data?.["medicOperativeId"] === "op_medic"),
+      true,
+      "Expected medicOperativeId choice for eligible medic",
+    );
+    assert.equal(
+      actions.some(
+        (a) =>
+          a.type === "turn.heal" &&
+          a.data?.["possessionId"] === "pos_medikit" &&
+          a.data?.["modeId"] === "mode_heal",
+      ),
+      true,
+      "Expected healing possession choice for owned medikit",
+    );
+  });
 });
