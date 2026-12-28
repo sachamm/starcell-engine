@@ -9,6 +9,17 @@ export function normalizePlanetControlState(raw: string): PlanetControlState {
   return "rebellion_stopped";
 }
 
+export function canRepairBase(turn: number, role: "insurgent" | "hegemony",
+  planet: { controlState: string; pdbStatus: string }, hasHeg: boolean, hasIns: boolean,
+  config: Pick<RulesState, "variantFlags" | "tableOverrides">): boolean {
+  if (planet.pdbStatus !== "down" || planet.controlState === "destroyed") return false;
+  const control = normalizePlanetControlState(planet.controlState);
+  const cell = lookupPlanetControlCell(control, "down", classifyMilitaryPresence(hasHeg, hasIns), config);
+  return role === "insurgent"
+    ? turn % 2 === 1 && (control === "insurgent_controlled" || cell.note2InsurgentOddRepair)
+    : turn % 2 === 0 && cell.actualController === "hegemony";
+}
+
 function normalizePdbStatus(raw: string): PdbStatus {
   return raw === "down" ? "down" : "up";
 }

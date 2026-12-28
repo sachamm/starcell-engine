@@ -21,7 +21,7 @@ import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../core/config.js";
 import { evaluateBonusDrawFormula, isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
 import type { EnvironId, LoyaltyLevel, PdbLevel, PlanetId, Role, UnitId } from "../../core/ids.js";
 import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
-import { normalizePlanetControlState, recomputePlanetsControl } from "./control.js";
+import { canRepairBase, normalizePlanetControlState, recomputePlanetsControl } from "./control.js";
 import {
   computePlanetTaxation,
   DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
@@ -1624,6 +1624,18 @@ export function step<S extends RulesState>(
         activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 }, events, terminal: false, outcome: null };
     }
     case "ops.begin_movement": {
+      const id = data["repairBaseId"];
+      const planet = typeof id === "string" ? state.planets[id] : undefined;
+      if (planet) {
+        const military = planet.environIds.flatMap(eid => state.environs[eid]?.unitIds ?? []);
+        if (canRepairBase(state.turn, state.activeTurnRole, planet,
+            military.some(uid => state.units[uid]?.role === "hegemony"),
+            military.some(uid => state.units[uid]?.role === "insurgent"), state)) {
+          state = { ...state, planets: recomputePlanetsControl(state, { ...state.planets,
+            [planet.id]: { ...planet, pdbStatus: "up" } }, state.environs, state.units, [planet.id]) };
+          events.push({ kind: "pdb.repaired", data: { planetId: planet.id, pdbLevel: planet.pdbLevel } });
+        }
+      }
       // 5069363202: Keep movement phase active after ops.begin_movement and transition prompt to ops.move
       const nextState = {
         ...state,
@@ -2676,7 +2688,7 @@ export function step<S extends RulesState>(
             }
           }
         }
-        computedSearchValue = milSum + (responding ? 0 : env.searchModifier ?? 0);
+        computedSearchValue = milSum + (action.type === "hq.sweep" ? env.searchModifier ?? 0 : 0);
       } else {
         let opSum = 0;
         for (const op of env.operatives) {
@@ -2689,7 +2701,7 @@ export function step<S extends RulesState>(
             opSum += state.operativeIntelligenceById?.[op.id] ?? 1;
           }
         }
-        computedSearchValue = opSum + (responding ? 0 : env.searchModifier ?? 0);
+        computedSearchValue = opSum + (action.type === "hq.sweep" ? env.searchModifier ?? 0 : 0);
       }
 
       const group = env?.missionGroups.find(g => g.id === data["targetGroupId"]);
@@ -3150,6 +3162,22 @@ export function step<S extends RulesState>(
           !Array.isArray(option["options"]) || !option["options"].includes(selected))) {
         return { state, events, terminal: false, outcome: null };
       }
+      const continuation = option && state.pendingEffectChoice;
+      const picked = continuation?.choices.find(o => o.id === selected);
+      if (continuation && picked && continuation.stage !== "outcome") {
+        const env = state.environs[String(option?.["environId"])];
+        const target = env?.missionGroups.find(g => g.id === continuation.groupId);
+        if (!env || !target) return { state, events, terminal: false, outcome: null };
+        const cardId = state.pendingMissionCard ?? "";
+        const resumed = applyMissionEffects<S>({ ...state, ...clearDecisionMetadata(state),
+          pendingEffectChoice: null, optionContext: null, pendingMissionCard: null },
+          env, target, [...picked.effects, ...continuation.remaining], chance, events, step, cardId);
+        if (resumed.hasActiveDecision) return { state: { ...resumed, obsSeq: state.obsSeq + 1 },
+          events, terminal: false, outcome: null };
+        const result = step<S>({ ...resumed, pendingMissionCard: cardId || null },
+          { type: "missions.drawOrStop", data: { environId: env.id, decision: cardId ? "letters" : "stop" } }, chance);
+        return { ...result, events: [...events, ...result.events] };
+      }
       const selectedGroup = option?.["groupId"];
       const remainingIds = option?.["remainingGroupIds"];
       if (option) {
@@ -3212,6 +3240,11 @@ export function step<S extends RulesState>(
             const def = state.missionDefsByKey?.[group.role + ":" + group.missionCode];
             if (def?.onFailureEffects?.length && group.accumulatedLetters < def.minLetters) {
               state = applyMissionEffects(state, env, group, def.onFailureEffects, chance, events, step);
+              const updated = state.environs[env.id]!;
+              state = { ...state, environs: { ...state.environs, [env.id]: { ...updated,
+                missionGroups: updated.missionGroups.map(g => g.id === group.id ? { ...g, aborted: true } : g) } } };
+              if (state.pendingEffectChoice) return { state: { ...state, obsSeq: state.obsSeq + 1 },
+                events, terminal: false, outcome: null };
             }
           }
         }
@@ -3279,7 +3312,7 @@ export function step<S extends RulesState>(
         const event = card?.[current.actionSection ?? "urban"].event;
         if (event) {
           state = resolveCardEvent(state, current, drawnCardId, event, chance, events, step);
-          if (option) state = { ...state, optionContext: null };
+          if (option && !state.pendingEffectChoice) state = { ...state, optionContext: null };
           if (state.pendingMissionCard) {
             return { state: { ...state, deck: nextDeck, missionDraw,
               obsSeq: state.obsSeq + 1 }, events, terminal: false, outcome: null };
@@ -3397,7 +3430,8 @@ export function step<S extends RulesState>(
             mDef?.outcomesByLetterCount[String(minLetters)] ??
             [];
 
-          const queue = [...configuredEffects];
+          const queue = choosing && continuation && picked
+            ? [...picked.effects, ...continuation.remaining] : [...configuredEffects];
           while (queue.length) {
             const effect = queue.shift()!;
             const planet = (nextPlanets ?? state.planets)[env.planetId];
@@ -3418,6 +3452,24 @@ export function step<S extends RulesState>(
                 }
                 return false;
               });
+              if (effect.chooser !== "random" && feasible.length > 1 &&
+                  !(choosing && !continuation && feasible.some(o => o.id === selected))) {
+                const rest = groups.slice(groups.indexOf(grp) + 1);
+                const area = (nextEnvirons ?? state.environs)[eid]!;
+                const owner = effect.chooser === "non_phasing"
+                  ? (grp.role === "insurgent" ? "hegemony" : "insurgent") : grp.role;
+                return { state: { ...state, deck: nextDeck, missionDraw, obsSeq: state.obsSeq + 1,
+                  planets: nextPlanets ?? state.planets, units: nextUnits ?? state.units,
+                  environs: { ...(nextEnvirons ?? state.environs), [eid]: { ...area,
+                    missionGroups: [...remainingGroups, { ...grp, accumulatedLetters: nextLetters }, ...rest] } },
+                  hasActiveDecision: true, activeDecisionKind: "event.chooseOption", activeDecisionOwnerRole: owner,
+                  activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+                  pendingEffectChoice: { stage: "outcome", groupId: grp.id, choices: feasible, remaining: queue },
+                  optionContext: { environId: eid, groupId: grp.id, options: feasible.map(o => o.id),
+                    remainingGroupIds: rest.filter(g => !banking && !bonus && (Array.isArray(remainingIds)
+                      ? remainingIds.includes(g.id) : !hasCatalogCards || sectionLetters?.includes(g.missionCode))).map(g => g.id) },
+                }, events, terminal: false, outcome: null };
+              }
               const option = effect.chooser === "random" && feasible.length > 1
                 ? feasible[chance.resolve(makeDieRollNode("mission_choice_" + grp.id, feasible.length)) - 1]
                 : (choosing ? feasible.find(o => o.id === selected) : undefined) ?? feasible[0];
@@ -3595,7 +3647,7 @@ export function step<S extends RulesState>(
         ...(reserves && { reserveOperatives: reserves }),
         ...(eliminated && { eliminatedOperativesByRole: eliminated }),
         missionDraw,
-        ...(option && { optionContext: null }),
+        ...(option && { optionContext: null, pendingEffectChoice: null }),
         ...(bonus && { bonusOrderContext: null }),
         pendingBankGroupIds: pending,
         ...(pending.length ? {

@@ -160,6 +160,13 @@ export interface RulesState {
   readonly withheldRebels?: readonly RulesUnitState[];
   readonly encounterSystems?: PublicCatalog["systems"];
   readonly sentryFallbacks?: PublicCatalog["sentryFallbacks"];
+  /** Internal continuation, never projected onto the deciding seat. */
+  readonly pendingEffectChoice?: {
+    readonly groupId: string;
+    readonly choices: Extract<Effect, { kind: "choose_one" }>["options"];
+    readonly remaining: readonly Effect[];
+    readonly stage: "event" | "outcome" | "failure";
+  } | null;
   readonly pendingMissionCard?: string | null;
   readonly missionEventHistory?: readonly string[];
   readonly missionDraw?: NonNullable<ObservedStateV2["missionDraw"]> | null;

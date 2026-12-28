@@ -10,6 +10,7 @@ import type { Condition, MissionDef } from "../../core/campaign.js";
 import type { ObservedPlanetV2, ObservedEnvironV2 } from "../../core/observation.js";
 import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
 import type { LoyaltyLevel, PlanetControlState } from "../../core/ids.js";
+import { canRepairBase } from "./control.js";
 import { getBaseStat } from "../effects/helpers.js";
 import { CAMP_ALLOWED_MISSIONS } from "../missions/camp-sweep.js";
 import type { ActionPayload, GameAction } from "../../core/actions.js";
@@ -727,6 +728,13 @@ export function buildLegalActionSpace(
 
       case "ops.begin_movement": {
         actions.push({ type: "ops.begin_movement", data: { pass: true } });
+        for (const planet of obs.planets) {
+          const military = planet.environs.flatMap(e => e.military);
+          if (canRepairBase(obs.turn, role, planet, military.some(m => m.role === "hegemony"),
+              military.some(m => m.role === "insurgent"), rules.ruleset)) {
+            actions.push({ type: "ops.begin_movement", data: { repairBaseId: planet.id } });
+          }
+        }
         return createLegalActionSpace(actions);
       }
 
@@ -1409,6 +1417,9 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
+  if (obs.activeDecisionKind === "ops.begin_movement") {
+    return buildLegalActionSpace(obs, rules, { kind: "ops.begin_movement", context: {} });
+  }
   if (obs.activeDecisionKind === "ops.reorganize") {
     return buildLegalActionSpace(obs, rules, { kind: "ops.reorganize", context: {} });
   }

@@ -1758,6 +1758,19 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     };
     const sim = determinize(obs, rules, {}, deriveDecisionRng("search-tbl-seed", 1, 1));
 
+    const area = sim.environs["env_1_a"]!;
+    const modified: SimState = { ...sim, operativeIntelligenceById: { scout: 2 },
+      environs: { ...sim.environs, [area.id]: { ...area, searchModifier: 5, operatives: [{
+        id: "scout", role: "hegemony", lane: "mission_stack", environId: area.id, detected: false,
+        disabledThisPhase: false, actedThisTurn: false, wounds: 0, ownedPossessionIds: [],
+        possessionCount: 0, transportId: null, guardedById: null,
+      }] } } };
+    for (const [searchType, strength] of [["operative", 2], ["military", 3]] as const) {
+      const result = step(modified, { type: "search.declare", data: {
+        environId: area.id, searchingRole: "hegemony", searchType, hidingValue: 4,
+      } }, EnumeratingChanceSource.withFixedChoices([1]));
+      assert.equal(result.events.find(e => e.kind === "search.resolved")!.data["searchValue"], strength);
+    }
     // Verify searchValue=1 vs hidingValue=1 matches lookupSearchCell(1, 1) -> 1/6 probability
     const cell11 = lookupSearchCell(1, 1);
     assert.equal(cell11.kind, "roll");
@@ -5496,6 +5509,18 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       activeDecisionKind: "ops.begin_movement",
       activeDecisionOrdinal: 1,
     };
+    const heg = makeObservedFixture("star_system", "disabled", "hegemony", 1);
+    const repairView: ObservedStateV2 = { ...heg, phase: "movement", activeTurnRole: "hegemony", turn: 2,
+      hasActiveDecision: true, activeDecisionKind: "ops.begin_movement", planets: heg.planets.map(p => ({
+        ...p, controlState: "hegemony_controlled", pdbStatus: "down", environs: p.environs.map(e => ({
+          ...e, military: e.military.filter(m => m.role === "hegemony") })) })) };
+    const repair = { type: "ops.begin_movement", data: { repairBaseId: "planet_1" } };
+    assert.ok(buildLegalActionSpace(repairView, rules).contains(repair));
+    assert.ok(!buildLegalActionSpace({ ...repairView, turn: 1 }, rules).contains(repair));
+    const restored = step(determinize(repairView, rules, {}, deriveDecisionRng("repair", 1, 1)),
+      repair, EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(restored.planets["planet_1"]!.pdbStatus, "up");
+    assert.equal(restored.activeDecisionKind, "ops.move");
     const sim = determinize(obs, rules, {}, deriveDecisionRng("begin-move-seed", 1, 1));
     const res = step(
       sim,
@@ -6590,6 +6615,36 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       ...defendedArea, operatives: [member, enemy] } }, cardEvents: [{ ...card, urban: {
         ...card.urban, event: { ...card.urban.event, effects: [{ kind: "found_attack", attackers: "non_phasing_choice" }] },
       } }] };
+    const raid = catalog.actionCards!.find(c => c.id === "card_26")!;
+    const raidState: SimState = { ...both, cardEvents: [raid], actionCardLettersById: {
+      [raid.id]: { urban: ["I"], wild: [], special: [] } }, deck: { ...both.deck!, drawPile: [raid.id] } };
+    const decision = step(raidState, draw, chance).state;
+    assert.equal(decision.activeDecisionKind, "event.chooseOption");
+    assert.equal(decision.activeDecisionOwnerRole, "hegemony");
+    assert.equal(decision.planets[planet.id]!.pdbStatus, "up");
+    const options = buildLegalActionSpace(projectSimStateForSide(decision, "hegemony", rules), rules).enumerate();
+    assert.equal(options.length, 2);
+    for (const option of options) {
+      const acted = step(decision, option, chance).state;
+      const base = option.data?.["optionId"] === "base_down";
+      assert.equal(acted.planets[planet.id]!.pdbStatus, base ? "down" : "up");
+      assert.equal(acted.environs[env.id]!.unitIds.length, env.unitIds.length - Number(!base));
+      assert.equal(acted.missionDraw?.drawCount, 1);
+      assert.equal(acted.pendingEffectChoice, null);
+    }
+    const equipped = { ...member, transportId: "exclusive", ownedPossessionIds: ["personal_shield"], possessionCount: 1 };
+    const captured = applyMissionEffects<SimState>({ ...both, transports: [{ ...catalog.transports[0]!,
+      id: "exclusive", exclusivePilotId: member.id }] }, { ...defendedArea, operatives: [equipped, enemy] },
+      defendedArea.missionGroups[0]!, [{ kind: "capture_mission_group", requireEnemyPresenceInEnviron: true }],
+      chance, [], step);
+    const captive = captured.environs[env.id]!.operatives[0]!;
+    assert.equal(captive.lane, "prisoner");
+    assert.equal(captive.guardedById, "enemy");
+    assert.equal(captive.transportId, null);
+    assert.deepEqual(captive.ownedPossessionIds, []);
+    assert.equal(captive.possessionCount, 0);
+    assert.ok(captured.unavailablePossessionIds?.includes("personal_shield"));
+    assert.deepEqual(captured.transports, []);
     const force = step(both, draw, chance).state;
     assert.equal(force.activeDecisionKind, "event.chooseForce");
     assert.equal(force.activeDecisionOwnerRole, "hegemony");
@@ -6701,7 +6756,10 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(resolve(false).planets[env.planetId]!.pdbStatus, "down");
     assert.equal(resolve(false).planets[env.planetId]!.pdbLevel, 0);
     assert.equal(resolve(false).planets[env.planetId]!.actualController, "neither");
-    const hit = resolve(true);
+    const pending = resolve(true);
+    assert.equal(pending.activeDecisionKind, "event.chooseOption");
+    const hit = step(pending, { type: "event.chooseOption", data: { optionId: "sabotage_any_unit" } },
+      EnumeratingChanceSource.withFixedChoices([])).state;
     assert.equal(hit.units[unit.id], undefined);
     assert.deepEqual(hit.environs[env.id]!.unitIds, []);
     assert.equal(hit.planets[env.planetId]!.pdbStatus, "up");
