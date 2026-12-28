@@ -1620,8 +1620,8 @@ export function buildLegalActionSpace(
   if (obs.activeDecisionKind === "base.detect" || obs.activeDecisionKind === "base.fire" || obs.activeDecisionKind === "loss.allocateTransit") {
     return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.lossContext ?? {} });
   }
-  if (obs.activeDecisionKind === "loss.allocate" && obs.lossContext) {
-    return buildLegalActionSpace(obs, rules, { kind: "loss.allocate", context: obs.lossContext });
+  if ((obs.activeDecisionKind === "loss.allocate" || obs.activeDecisionKind === "stack.overflow") && obs.lossContext) {
+    return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.lossContext });
   }
   if ((obs.activeDecisionKind === "event.chooseOption" || obs.activeDecisionKind === "missions.chooseTarget") && obs.optionContext) {
     return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.optionContext });

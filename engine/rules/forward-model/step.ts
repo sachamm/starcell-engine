@@ -1063,20 +1063,19 @@ function advancePhaseStep<S extends RulesState>(
   chance: ChanceSource,
   events: ForwardModelEvent[],
 ): ForwardStepResult<S> {
-  // Stabilize before reaction. Prefer keeping the strongest units in simulated stacks.
+  // Resolve one stack at a time before movement ends.
   if (["movement", "surface_movement_and_landings", "interplanetary_movement"].includes(state.phase)) {
-    const excess: UnitId[] = [];
-    for (const env of Object.values(state.environs)) {
+    for (const id of Object.keys(state.environs).sort()) {
+      const env = state.environs[id]!;
       if (env.size === undefined) continue;
       const friendly = env.unitIds.filter(id => state.units[id]?.role === state.activeTurnRole);
       if (friendly.length <= env.size) continue;
-      friendly.sort((a, b) => state.units[b]!.environCombat - state.units[a]!.environCombat);
-      excess.push(...friendly.slice(env.size));
-    }
-    if (excess.length) {
-      const removed = step(state, { type: "stack.overflow", data: { unitIds: excess } }, chance);
-      state = removed.state;
-      events.push(...removed.events);
+      const count = friendly.length - env.size;
+      return { state: { ...state, ...clearDecisionMetadata(state), obsSeq: state.obsSeq + 1,
+        hasActiveDecision: true, activeDecisionKind: "stack.overflow", activeDecisionOwnerRole: state.activeTurnRole,
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        lossContext: { context: "stack_overflow", environId: env.id, eligibleUnitIds: friendly,
+          lossCeiling: count, maxFeasibleRemoval: count } }, events, terminal: false, outcome: null };
     }
   }
   const next = nextPhaseForTier(state);
@@ -1299,6 +1298,7 @@ function advancePhaseStep<S extends RulesState>(
     ...(state.phasingDeclinedCombatEnvironIds !== undefined && next.phase !== state.phase
       ? { phasingDeclinedCombatEnvironIds: [] }
       : {}),
+    ...(state.eventOptOuts && next.activeTurnRole !== state.activeTurnRole && { eventOptOuts: [] }),
     ...(state.consumedSearcherIds && next.phase !== state.phase && { consumedSearcherIds: [] }),
     ...(state.resolvedSearchKeys !== undefined && next.phase !== state.phase
       ? { resolvedSearchKeys: [] }
@@ -1752,6 +1752,10 @@ export function step<S extends RulesState>(
           operativeCombatContext: ctx }, events, terminal: false, outcome: null };
       }
       if (env && ctx["trigger"] === "on_action_card_drawn" && state.pendingMissionCard) {
+        const key = data["optOutTriggerKey"] ?? (data["optOut"] ? ctx["triggerKey"] : null);
+        if (typeof key === "string" && key.startsWith("event:")) {
+          next = { ...next, eventOptOuts: [...new Set([...(state.eventOptOuts ?? []), key])] };
+        }
         const deck = state.deck;
         if (deck?.resolvingCount) next = { ...next, deck: { ...deck, resolvingCount: deck.resolvingCount - 1,
           outsideDrawPile: [...deck.outsideDrawPile.slice(1), ...deck.outsideDrawPile.slice(0, 1)],
@@ -2931,6 +2935,19 @@ export function step<S extends RulesState>(
           : (explicitSearcherRole ?? (hasDetectedOfActive ? opposingRole : state.activeTurnRole));
 
       if (action.type === "search.declare" && env) {
+        if (searchType === "operative") {
+          const detach = new Set(Array.isArray(data["detachOperativeIds"]) ? data["detachOperativeIds"] : []);
+          const party = new Set(Array.isArray(data["searcherIds"]) ? data["searcherIds"] : []);
+          const ops = env.operatives.map(op => {
+            if (op.role !== searchingRole || state.consumedSearcherIds?.includes(op.id)) return op;
+            if (detach.has(op.id) && op.lane === "military_stack") {
+              return { ...op, lane: "mission_stack" as const, detected: true };
+            }
+            return party.has(op.id) && !op.disabledThisPhase ? { ...op, detected: true } : op;
+          });
+          state = { ...state, environs: { ...state.environs, [env.id]: { ...env,
+            operatives: applyMissionStackContagion(ops, searchingRole) } } };
+        }
         return { state: { ...state, obsSeq: state.obsSeq + 1, hasActiveDecision: true,
           activeDecisionOwnerRole: searchingRole === "insurgent" ? "hegemony" : "insurgent",
           activeDecisionKind: "search.respond", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
@@ -3691,7 +3708,14 @@ export function step<S extends RulesState>(
         const card = state.cardEvents?.find(c => c.id === drawnCardId);
         const event = card?.[current.actionSection ?? "urban"].event;
         if (event) {
-          state = resolveCardEvent(state, current, drawnCardId, event, chance, events, step);
+          state = resolveCardEvent(state, current, drawnCardId, event, chance, events, step, decision === "draw");
+          if (decision === "draw" && state.activeDecisionKind === "item.respond" && nextDeck &&
+              state.itemResponseContext?.["trigger"] === "on_action_card_drawn") {
+            // Keep the card out of the discard pile until the response resumes it.
+            nextDeck = { ...nextDeck, resolvingCount: nextDeck.resolvingCount + 1,
+              discardPileCount: nextDeck.discardPileCount - 1,
+              outsideDrawPile: [drawnCardId, ...nextDeck.outsideDrawPile.slice(0, -1)] };
+          }
           if (option && !state.pendingEffectChoice) state = { ...state, optionContext: null };
           if (state.pendingMissionCard) {
             return { state: { ...state, deck: nextDeck, missionDraw,
@@ -4210,6 +4234,13 @@ export function step<S extends RulesState>(
       let requestedIds = Array.isArray(data["unitIds"])
         ? (data["unitIds"] as readonly UnitId[])
         : [];
+      if (action.type === "stack.overflow" && state.lossContext) {
+        const eligible = state.lossContext["eligibleUnitIds"];
+        if (!Array.isArray(eligible) || requestedIds.length !== state.lossContext["maxFeasibleRemoval"] ||
+            new Set(requestedIds).size !== requestedIds.length || requestedIds.some(id => !eligible.includes(id))) {
+          return { state, events, terminal: false, outcome: null };
+        }
+      }
       if (action.type === "loss.allocate" && state.pendingCombatLosses) {
         const { selected, remaining } = state.pendingCombatLosses;
         const eligible = state.lossContext?.["eligibleUnitIds"];
@@ -4270,6 +4301,10 @@ export function step<S extends RulesState>(
         kind: "losses.allocated",
         data: { kind: action.type, removedUnitIds: removedIds },
       });
+      if (action.type === "stack.overflow" && state.lossContext?.["context"] === "stack_overflow" &&
+          ["movement", "surface_movement_and_landings", "interplanetary_movement"].includes(state.phase)) {
+        return advancePhaseStep<S>({ ...nextState, lossContext: null }, chance, events);
+      }
       if (action.type === "loss.allocate" && (state.lossContext?.["context"] === "military_combat" ||
           state.phase === "military_combat" || state.phase === "environ_military_combat")) {
         const id = state.lossContext?.["environId"] ?? data["environId"] ?? state.units[removedIds[0]!]?.environId;

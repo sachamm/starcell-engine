@@ -169,6 +169,7 @@ export interface RulesState {
     readonly stage: "event" | "outcome" | "failure";
   } | null;
   readonly pendingMissionCard?: string | null;
+  readonly eventOptOuts?: readonly string[];
   readonly missionEventHistory?: readonly string[];
   readonly missionDraw?: NonNullable<ObservedStateV2["missionDraw"]> | null;
   readonly movedOperativeIds?: readonly OperativeId[];

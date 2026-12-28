@@ -43,17 +43,25 @@ export function removePlanetCamps(environs: Record<string, RulesEnvironState>, i
 /** Resolve the event before freezing letter recipients. Combat suspends this card. */
 export function resolveCardEvent<S extends RulesState>(
   state: S, env: RulesEnvironState, cardId: string, event: ActionEventDef, chance: ChanceSource,
-  events: ForwardModelEvent[], step: typeof import("./step.js").step,
+  events: ForwardModelEvent[], step: typeof import("./step.js").step, offerResponse: boolean,
 ): S {
   const role = state.activeTurnRole;
   const history = [...(state.missionEventHistory ?? [])];
-  const groups = env.missionGroups.filter(g => g.role === role && !g.aborted && !g.isCamp);
+  const groups = env.missionGroups.filter(g => g.role === role && !g.aborted && !g.isCamp &&
+    g.memberIds.some(id => env.operatives.some(op => op.id === id && op.lane === "mission_stack")));
   const matching = groups.filter(g => !event.onlyIfMissionCodesActive || event.onlyIfMissionCodesActive.includes(g.missionCode));
   if (!matching.length || (event.availableTiers && !event.availableTiers.includes(state.tier)) ||
       (!event.repeatableForDistinctGroups && history.includes("event:" + event.id)) ||
       (event.conflictGroup && history.includes("conflict:" + event.conflictGroup)) ||
       (history.includes("block_creatures") && event.tags.includes("creature")) ||
       (history.includes("block_enemy_search") && event.effects.some(e => e.kind === "trigger_search"))) return state;
+  const tag = event.tags.find(t => t === "creature" || t === "abort_diplomacy");
+  if (offerResponse && role === "insurgent" && tag && !state.eventOptOuts?.includes("event:" + tag)) {
+    return { ...state, hasActiveDecision: true, activeDecisionKind: "item.respond", activeDecisionOwnerRole: role,
+      activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1, pendingMissionCard: cardId,
+      itemResponseContext: { environId: env.id, eventId: event.id, eventTags: event.tags,
+        trigger: "on_action_card_drawn", triggerKey: "event:" + tag } };
+  }
   const roll = (key: string, count: number) => chance.resolve(makeDieRollNode(event.id + "_" + key, count));
   const target = event.targetScope === "random_mission_group" && groups.length > 1
     ? groups[roll("target", groups.length) - 1]! : matching[0]!;

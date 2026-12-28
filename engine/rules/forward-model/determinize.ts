@@ -584,6 +584,7 @@ export function determinize(
     ...(obs.reorganizationContext !== undefined ? { reorganizationContext: deepCloneJson(obs.reorganizationContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
     ...(obs.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(obs.operativeCombatContext) } : {}),
+    ...(obs.eventOptOuts && { eventOptOuts: [...obs.eventOptOuts] }),
     ...(obs.missionEventHistory && { missionEventHistory: [...obs.missionEventHistory] }),
     ...(obs.missionDraw !== undefined ? { missionDraw: obs.missionDraw && { environId: obs.missionDraw.environId,
       drawCount: obs.missionDraw.drawCount, drawLimit: obs.missionDraw.drawLimit } } : {}),
@@ -1018,6 +1019,8 @@ export function projectSimStateForSide(
       operativeCombatContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.operativeCombatContext ? projectPromptContext(state.activeDecisionKind, state.operativeCombatContext) : null,
     } : {}),
+    ...(state.eventOptOuts && { eventOptOuts:
+      viewerRole === "insurgent" ? [...state.eventOptOuts] : [] }),
     ...(state.missionEventHistory && { missionEventHistory:
       viewerRole === state.activeTurnRole ? [...state.missionEventHistory] : [] }),
     ...(state.missionDraw !== undefined ? {

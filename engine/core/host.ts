@@ -2882,7 +2882,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       // Both ceilings are public in military_combat.rolled. Never copy the peer's selection.
       lossContext: losses?.kind === "loss_allocation" && wireReq
         ? { ...wireReq.context, opposingLossCeiling: losses.lossCeiling[role === "insurgent" ? "hegemony" : "insurgent"] }
-        : wireReq?.kind === "loss.allocate" || wireReq?.kind === "loss.allocateTransit" ? wireReq.context : null,
+        : wireReq?.kind === "stack.overflow" || wireReq?.kind === "loss.allocate" || wireReq?.kind === "loss.allocateTransit" ? wireReq.context : null,
       optionContext: (wireReq?.kind === "event.chooseOption" || wireReq?.kind === "missions.chooseTarget") ? {
         ...wireReq.context,
         ...(optionGroup?.role === role && { missionCode: optionGroup.missionCode,
@@ -2928,6 +2928,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       reorganizationContext: wireReq?.kind === "ops.reorganize" ? wireReq.context : null,
       reactionContext: wireReq?.kind === "reaction.move" ? wireReq.context : null,
       operativeCombatContext: wireReq?.kind.startsWith("opcombat.") || wireReq?.kind === "event.chooseForce" ? wireReq.context : null,
+      eventOptOuts: role === "insurgent" ? board?.itemRespondOptOutsByRole.insurgent.filter(k => k.startsWith("event:")) ?? [] : [],
       missionEventHistory: mission?.kind === "mission_environ" ? [
         ...mission.seenEventIds.map(id => "event:" + id),
         ...mission.resolvedConflictGroups.map(id => "conflict:" + id),

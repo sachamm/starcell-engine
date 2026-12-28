@@ -193,6 +193,7 @@ export interface ObservedStateV2 {
   readonly reorganizationContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
+  readonly eventOptOuts?: readonly string[];
   readonly missionEventHistory?: readonly string[];
   readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number; readonly interruptedCardId?: string } | null;
   /** Environs whose military combat has already been resolved in the current combat phase. */
@@ -454,6 +455,7 @@ export interface ToObservedStateV2Options {
   readonly reorganizationContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
+  readonly eventOptOuts?: readonly string[];
   readonly missionEventHistory?: readonly string[];
   readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number; readonly interruptedCardId?: string } | null;
   readonly resolvedCombatEnvironIds?: readonly string[];
@@ -615,6 +617,7 @@ export function toObservedStateV2(
       : {}),
     ...(options.movedUnitIds !== undefined ? { movedUnitIds: [...options.movedUnitIds] } : {}),
     ...(options.movedOperativeIds !== undefined ? { movedOperativeIds: [...options.movedOperativeIds] } : {}),
+    ...(options.eventOptOuts && { eventOptOuts: [...options.eventOptOuts] }),
     ...(options.missionEventHistory && { missionEventHistory: [...options.missionEventHistory] }),
     ...(options.missionDraw !== undefined ? { missionDraw: options.missionDraw && { ...options.missionDraw } } : {}),
     ...(options.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(options.searchResponseContext) } : {}),
@@ -748,6 +751,7 @@ function applyObservationPatch(
       : {}),
     ...(patch.movedUnitIds !== undefined ? { movedUnitIds: [...patch.movedUnitIds] } : {}),
     ...(patch.movedOperativeIds !== undefined ? { movedOperativeIds: [...patch.movedOperativeIds] } : {}),
+    ...(patch.eventOptOuts && { eventOptOuts: [...patch.eventOptOuts] }),
     ...(patch.missionEventHistory && { missionEventHistory: [...patch.missionEventHistory] }),
     ...(patch.missionDraw !== undefined ? { missionDraw: patch.missionDraw && { ...patch.missionDraw } } : {}),
     ...(patch.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(patch.searchResponseContext) } : {}),
@@ -989,6 +993,9 @@ export function createObservationDeltaEvent(
   if (next.operativeCombatContext !== undefined &&
       JSON.stringify(prev.operativeCombatContext) !== JSON.stringify(next.operativeCombatContext)) {
     patch["operativeCombatContext"] = deepCloneJson(next.operativeCombatContext);
+  }
+  if (next.eventOptOuts && JSON.stringify(prev.eventOptOuts) !== JSON.stringify(next.eventOptOuts)) {
+    patch["eventOptOuts"] = [...next.eventOptOuts];
   }
   if (next.missionEventHistory && JSON.stringify(prev.missionEventHistory) !== JSON.stringify(next.missionEventHistory)) {
     patch["missionEventHistory"] = [...next.missionEventHistory];

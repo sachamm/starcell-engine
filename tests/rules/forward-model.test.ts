@@ -3506,6 +3506,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(miss.state.hasActiveDecision, false);
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("selected-searcher-seed", 1, 1));
+    const area = sim.environs["env_1_a"]!;
+    const detached = step<SimState>({ ...sim, environs: { ...sim.environs, [area.id]: {
+      ...area, operatives: area.operatives.map(op => op.id === "op_a" ? { ...op, lane: "military_stack" } : op),
+    } } }, { type: "search.declare", data: { environId: area.id, searchType: "operative",
+      searcherIds: ["op_a"], detachOperativeIds: ["op_a"] } }, EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(detached.activeDecisionKind, "search.respond");
+    assert.equal(detached.environs[area.id]!.operatives.find(o => o.id === "op_a")?.lane, "mission_stack");
+    assert.ok(detached.environs[area.id]!.operatives.every(op => op.detected));
     // Select ONLY op_a (int 1, combat 1); op_b (int 5, combat 9) is NOT selected!
     const res = searchWithoutItems(
       sim,
@@ -3517,7 +3525,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(evt.data["searchValue"], 1, "Search value must only count selected op_a (1, not 6)");
     const opB = res.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_b");
     assert.ok(opB !== undefined, "Unselected op_b must remain untouched");
-    assert.equal(opB.detected, false, "Unselected op_b must remain undetected");
+    assert.equal(opB.detected, true, "Detection spreads across the mission stack");
     assert.equal(opB.wounds, 0, "Unselected op_b must not take search combat wounds");
   });
 
@@ -5725,7 +5733,16 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       environs: { ...sim.environs, [dst.id]: { ...dst, size: 1, unitIds: ["weak", "enemy"] } } },
       { type: "ops.move", data: { unitId: "u_insurgent_1", toEnvironId: dst.id } }, chance);
     assert.equal(moved.state.environs[dst.id]!.unitIds.length, 3);
-    const done = step(moved.state, { type: "ops.move", data: { done: true } }, chance);
+    const pending = step(moved.state, { type: "ops.move", data: { done: true } }, chance);
+    assert.equal(pending.state.activeDecisionKind, "stack.overflow");
+    assert.equal(pending.state.phase, "movement");
+    assert.equal(pending.state.environs[dst.id]!.unitIds.length, 3);
+    const choices = buildLegalActionSpace(projectSimStateForSide(pending.state, "insurgent", rules), rules).enumerate();
+    assert.equal(choices.length, 2);
+    const remove = (id: string) => step(pending.state, choices.find(a =>
+      (a.data?.["unitIds"] as string[]).includes(id))!, chance);
+    assert.deepEqual(remove("u_insurgent_1").state.environs[dst.id]!.unitIds, ["weak", "enemy"]);
+    const done = remove("weak");
     assert.equal(done.state.phase, "reaction");
     assert.deepEqual(done.state.environs[dst.id]!.unitIds, ["enemy", "u_insurgent_1"]);
     assert.equal(done.state.units["weak"], undefined);
@@ -6875,10 +6892,13 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.equal(targetFor("insurgent"), "target");
       assert.equal(targetFor("hegemony"), undefined);
       const area = assigned.environs["env_01"]!;
-      return step<SimState>({ ...assigned, environs: { ...assigned.environs, [area.id]: {
+      const drawn = step<SimState>({ ...assigned, environs: { ...assigned.environs, [area.id]: {
         ...area, operatives: area.operatives.map(op => op.id === "target" ? { ...op,
           transportId: "shared", transportDamaged: true, ownedPossessionIds: ["weapon"], possessionCount: 1 } : op),
       } } }, { type: "missions.drawOrStop", data: { decision: "draw" } }, chance).state;
+      assert.equal(drawn.activeDecisionKind, "item.respond");
+      assert.equal(drawn.pendingMissionCard, card);
+      return step(drawn, { type: "item.respond", data: { pass: true } }, chance).state;
     };
     const success = run("card_01");
     assert.ok(success.unavailablePossessionIds?.includes("weapon"));
@@ -6958,7 +6978,30 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const passed = step(suspended, responses.find(a => a.data?.["pass"])!, chance);
     assert.equal(passed.state.planets[planet.id]!.loyalty, 1);
     assert.ok(passed.events.some(e => e.kind === "mission.aborted"));
-    const aborted = step(setup("D", 0), draw, chance);
+    const offered = step(setup("D", 0), draw, chance);
+    assert.equal(offered.state.activeDecisionKind, "item.respond");
+    assert.equal(offered.state.itemResponseContext?.["triggerKey"], "event:abort_diplomacy");
+    assert.equal(offered.state.deck?.resolvingCount, 1);
+    assert.equal(offered.state.deck?.discardPileCount, 0);
+    assert.equal(offered.state.planets[planet.id]!.loyalty, 0);
+    const equippedDraw = step<SimState>({ ...prior, possessions: [counter], environs: {
+      ...prior.environs, [env.id]: { ...prior.environs[env.id]!, operatives: [{ ...holder,
+        ownedPossessionIds: [counter.id], possessionCount: 1 }] },
+    } }, draw, chance).state;
+    const equipment = buildLegalActionSpace(projectSimStateForSide(equippedDraw, "insurgent", itemRules), itemRules)
+      .enumerate().find(a => a.data?.["modeId"] === "mode_protocol_abort");
+    assert.ok(equipment);
+    const protectedGroup = step(equippedDraw, equipment, chance).state;
+    assert.equal(protectedGroup.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 1);
+    assert.equal(protectedGroup.deck?.discardPileCount, 1);
+    assert.equal(protectedGroup.missionDraw?.drawCount, 1);
+    assert.equal(protectedGroup.pendingMissionCard, null);
+    const aborted = step(offered.state, { type: "item.respond", data: { pass: true, optOut: true } }, chance);
+    assert.equal(aborted.state.deck?.resolvingCount, 0);
+    assert.deepEqual(aborted.state.deck?.drawPile, [card.id]);
+    assert.deepEqual(aborted.state.eventOptOuts, ["event:abort_diplomacy"]);
+    const optedOut = step<SimState>({ ...prior, eventOptOuts: ["event:abort_diplomacy"] }, draw, chance);
+    assert.ok(optedOut.events.some(e => e.kind === "mission.aborted"));
     assert.equal(aborted.state.planets[planet.id]!.loyalty, 1);
     assert.ok(aborted.events.some(e => e.kind === "mission.aborted"));
     assert.equal(aborted.state.environs[env.id]!.missionGroups.length, 0);
@@ -7032,7 +7075,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(failure(5, true)[0]?.lane, "mission_stack");
     const hazard: SimState = { ...setup("D", 0), creatures: createTestCampaign().galaxy.creatures,
       sentryFallbacks: { one: "creature_noncombat", two: "sentry_1" },
-      cardEvents: [{ ...card, urban: { ...card.urban, event: { ...card.urban.event, effects: [{
+      cardEvents: [{ ...card, urban: { ...card.urban, event: { ...card.urban.event, tags: [], effects: [{
         kind: "trigger_creature_encounter", fallbackDroneCount: 1, fallbackRequiresOpponentControl: false,
       }] } } }] };
     const encounter = (environType: string, creatureId: string) => step<SimState>({
@@ -7094,7 +7137,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const enemy = { ...member, role: "hegemony" as const, id: "enemy" };
     const both: SimState = { ...defended, environs: { ...defended.environs, [env.id]: {
       ...defendedArea, operatives: [member, enemy] } }, cardEvents: [{ ...card, urban: {
-        ...card.urban, event: { ...card.urban.event, effects: [{ kind: "found_attack", attackers: "non_phasing_choice" }] },
+        ...card.urban, event: { ...card.urban.event, tags: [], effects: [{ kind: "found_attack", attackers: "non_phasing_choice" }] },
       } }] };
     const secondArea = sim.environs["env_1_b"]!;
     const intelPrompt = step<SimState>({ ...both, activeTurnRole: "hegemony", environs: { ...both.environs,
@@ -7162,7 +7205,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       }
     }
     const surgeRaid = step<SimState>({ ...both, cardEvents: [{ ...card, urban: { ...card.urban,
-      event: { ...card.urban.event, effects: [
+      event: { ...card.urban.event, tags: [], effects: [
         { kind: "eliminate_enemy_units", maxUnits: 1, targetScope: "environ", chooser: "phasing" },
         { kind: "record_popular_surge" },
       ] } } }] }, draw, chance).state;
@@ -7258,7 +7301,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(step<SimState>({ ...replacement, rewardContext: { replacementTransportIds: [] } }, choices[1]!, chance)
       .state.environs[env.id]!.operatives[1]!.transportId, null);
     const interrupted = step<typeof sim>({ ...setup("D", 0), cardEvents: [{ ...card, urban: {
-      ...card.urban, event: { ...card.urban.event, effects: [{ kind: "found_attack", attackers: "squad" }] },
+      ...card.urban, event: { ...card.urban.event, tags: [], effects: [{ kind: "found_attack", attackers: "squad" }] },
     } }] }, draw, chance);
     assert.equal(interrupted.state.activeDecisionKind, "opcombat.engage");
     assert.equal(interrupted.state.activeDecisionOwnerRole, "hegemony");
