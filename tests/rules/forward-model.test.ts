@@ -3142,6 +3142,13 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     );
 
     // 1. decision: "draw" draws top card, increments accumulatedLetters, and STAYS in missions!
+    const recycled = step<SimState>({ ...sim, deck: {
+      drawPile: [], outsideDrawPile: ["held", "reserved", "match"], resolvingCount: 1,
+      reservedBonusCount: 1, discardPileCount: 1,
+    } }, { type: "missions.drawOrStop", data: { decision: "draw" } }, EnumeratingChanceSource.withFixedChoices([]));
+    assert.equal(recycled.events.find(e => e.kind === "missions.drawn")?.data["cardId"], "match");
+    assert.equal(recycled.state.missionDraw?.drawCount, 1);
+    assert.deepEqual(recycled.state.deck?.outsideDrawPile, ["held", "reserved", "match"]);
     const drawRes = step(
       sim,
       { type: "missions.drawOrStop", data: { decision: "draw" } },
@@ -3923,6 +3930,27 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     }] as never } };
     const setupSites = buildLegalActionSpace(obs, blocked, { kind: "hq.setupSelect", context: {} }).enumerate();
     assert.ok(setupSites.length > 0);
+    for (const tier of ["province", "galactic"] as const) {
+      const start = determinize({ ...obs, tier, turn: 1, phase: "setup_hq_select", activeDecisionKind: "hq.setupSelect",
+        hasActiveDecision: true }, blocked, {}, deriveDecisionRng("hq-start", 1, 1));
+      const placed = step<SimState>({ ...start, hq: { ...start.hq, locationEnvironId: null, locationPlanetId: null } },
+        setupSites[0]!, EnumeratingChanceSource.withFixedChoices([])).state;
+      assert.equal(placed.hq.locationEnvironId, setupSites[0]!.data?.["environId"]);
+      assert.equal(placed.hq.locationPlanetId, placed.environs[placed.hq.locationEnvironId!]!.planetId);
+      assert.equal(placed.turn, 1);
+      assert.equal(placed.phase, tier === "province" ? "reinforcements_and_fp" : "setup_deploy_hegemony");
+      if (tier === "galactic") {
+        let current = placed;
+        for (const role of ["hegemony", "insurgent"] as const) {
+          const view = projectSimStateForSide(current, role, blocked);
+          const deploy = buildLegalActionSpace(view, blocked).enumerate()[0]!;
+          assert.equal(deploy.type, "galactic.setupDeploy");
+          current = step(current, deploy, EnumeratingChanceSource.withFixedChoices([])).state;
+        }
+        assert.equal(current.phase, "galactic_event");
+        assert.equal(current.hq.locationEnvironId, placed.hq.locationEnvironId);
+      }
+    }
     assert.ok(setupSites.every(a => a.data?.["environId"] !== envDest.id));
     const prompt = { kind: "hq.initiateRelocation" as const, context: { eligibleEnvironIds: [] } };
     for (const space of [buildLegalActionSpace(obs, rules, prompt), buildLegalActionSpace(obs, blocked),
@@ -4190,9 +4218,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const confirm = buildLegalActionSpace(projectSimStateForSide(rearrange, pilot.role, rules), rules).enumerate()[0]!;
     assert.equal(confirm.type, "missions.rearrange");
     assert.equal(step(rearrange, confirm, detectHitChance).state.activeDecisionKind, "missions.assign");
-    const assigned = step(rearrange, { type: "missions.rearrange", data: {
+    const transfers = buildLegalActionSpace(projectSimStateForSide(rearrange, pilot.role, rules), rules);
+    const both = { type: "missions.rearrange", data: {
       possessionAssignments: { weapon: partner.id }, transportAssignments: { tr_1: partner.id },
-    } }, detectHitChance).state;
+    } };
+    assert.ok(transfers.contains(both));
+    assert.equal(transfers.enumerate().length, 4);
+    assert.ok(transfers.enumerate().every(a => transfers.contains(a)));
+    const swapView = projectSimStateForSide({ ...rearrange, environs: { ...rearrange.environs,
+      [origin.id]: { ...origin, operatives: [pilot, { ...partner, transportId: "tr_2" }] } } }, pilot.role, rules);
+    const swap = { type: "missions.rearrange", data: { possessionAssignments: {},
+      transportAssignments: { tr_1: partner.id, tr_2: pilot.id } } };
+    assert.ok(buildLegalActionSpace(swapView, rules).contains(swap));
+    const locked = { ...rules, catalog: { ...rules.catalog, transports: [
+      { id: "tr_1", exclusivePilotId: pilot.id } as never] } };
+    assert.ok(!buildLegalActionSpace(swapView, locked).contains(swap));
+    const assigned = step(rearrange, both, detectHitChance).state;
     assert.equal(assigned.phase, "mission");
     const recipient = assigned.environs[origin.id]!.operatives[1]!;
     assert.deepEqual(recipient.ownedPossessionIds, ["weapon"]);
@@ -6910,6 +6951,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     } }, { type: "missions.bonusOrder", data: { groupIds: ["group"] } }, chance);
     assert.equal(penalty.state.planets[planet.id]!.loyalty, funded.planets[planet.id]!.loyalty);
     assert.equal(penalty.state.deck?.drawPile.length, 2);
+    const oneCard = step<SimState>({ ...funded, deck: { ...funded.deck!, drawPile: ["diplomacy"],
+      outsideDrawPile: [], discardPileCount: 0 } },
+      { type: "missions.bonusOrder", data: { groupIds: ["group"] } }, chance);
+    assert.equal(oneCard.state.planets[planet.id]!.loyalty, -1);
+    const refill = step<SimState>({ ...funded, deck: { ...funded.deck!, drawPile: ["diplomacy"],
+      outsideDrawPile: ["diplomacy"], discardPileCount: 1 } },
+      { type: "missions.bonusOrder", data: { groupIds: ["group"] } }, chance);
+    assert.equal(refill.state.planets[planet.id]!.loyalty, -2);
     const spent = step(funded, { type: "missions.bonusOrder", data: { groupIds: ["group"] } }, chance);
     assert.equal(spent.state.planets[planet.id]!.loyalty, -2);
     assert.deepEqual(spent.state.environs[env.id]!.operatives[0]!.ownedPossessionIds, []);

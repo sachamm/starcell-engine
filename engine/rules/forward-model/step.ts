@@ -1412,6 +1412,62 @@ export function step<S extends RulesState>(
   const events: ForwardModelEvent[] = [];
 
   switch (action.type) {
+    case "hq.setupSelect": {
+      const site = state.environs[String(data["environId"])];
+      if (!site || site.isHqEligible === false || state.hq.mode === "disabled" ||
+          state.hq.locationEnvironId !== null || state.hq.destroyed) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      const galactic = state.tier === "galactic";
+      const hq = { ...state.hq, exists: true, locationEnvironId: site.id, locationPlanetId: site.planetId,
+        hqRevealed: false, inTransitDestinationEnvironId: null, inTransitDestinationPlanetId: null,
+        departureDetected: false };
+      return { state: { ...state, ...clearDecisionMetadata(state), hq, obsSeq: state.obsSeq + 1,
+        turn: 1, phase: galactic ? "setup_deploy_hegemony" : "reinforcements_and_fp",
+        activeTurnRole: galactic ? "hegemony" : "insurgent", hasActiveDecision: galactic,
+        activeDecisionOwnerRole: galactic ? "hegemony" : "insurgent",
+        activeDecisionKind: galactic ? "galactic.setupDeploy" : null,
+        activeDecisionOrdinal: galactic ? (state.activeDecisionOrdinal ?? 0) + 1 : null },
+        events, terminal: false, outcome: null };
+    }
+    case "galactic.setupDeploy": {
+      const role = state.activeDecisionOwnerRole ?? state.activeTurnRole;
+      const finished = role === "insurgent";
+      const units = { ...state.units };
+      const environs = { ...state.environs };
+      const pool = [...(state.setupPool ?? [])];
+      const affected = new Set<PlanetId>();
+      for (const p of Array.isArray(data["unitPlacements"]) ? data["unitPlacements"] : []) {
+        const area = environs[p.environId];
+        const template = state.unitTemplates?.find(t => t.id === p.unitTemplateId && t.role === role);
+        const index = pool.findIndex(u => u.templateId === p.unitTemplateId);
+        if (!area || !template || index < 0 || area.planetId !== p.planetId ||
+            area.unitIds.filter(id => units[id]?.role === role).length >= (area.size ?? Infinity)) {
+          return { state, events, terminal: false, outcome: null };
+        }
+        const id = pool.splice(index, 1)[0]!.id;
+        units[id] = { id, role, templateId: template.id, environId: area.id, revealed: false,
+          mobile: template.mobile, environCombat: template.environCombat };
+        environs[area.id] = { ...area, unitIds: [...area.unitIds, id] };
+        affected.add(area.planetId);
+      }
+      for (const p of Array.isArray(data["operativePlacements"]) ? data["operativePlacements"] : []) {
+        const source = Object.values(environs).find(e => e.operatives.some(o => o.id === p.operativeId && o.role === role));
+        const op = source?.operatives.find(o => o.id === p.operativeId);
+        if (!source || !op || environs[p.environId]?.planetId !== p.planetId) return { state, events, terminal: false, outcome: null };
+        environs[source.id] = { ...source, operatives: source.operatives.filter(o => o !== op) };
+        const dest = environs[p.environId]!;
+        environs[dest.id] = { ...dest, operatives: [...dest.operatives, { ...op, environId: dest.id, lane: "mission_stack" }] };
+      }
+      const nextRole = finished ? "hegemony" : "insurgent";
+      return { state: { ...state, units, environs, setupPool: finished ? [] : pool,
+        planets: recomputePlanetsControl(state, state.planets, environs, units, [...affected]),
+        obsSeq: state.obsSeq + 1, phase: finished ? "galactic_event" : "setup_deploy_insurgent",
+        activeTurnRole: nextRole, activeDecisionOwnerRole: nextRole, hasActiveDecision: !finished,
+        activeDecisionKind: finished ? null : "galactic.setupDeploy",
+        activeDecisionOrdinal: finished ? null : (state.activeDecisionOrdinal ?? 0) + 1 },
+        events, terminal: false, outcome: null };
+    }
     case "setup.placeForces":
     case "setup.assignPossessions": {
       const role = state.activeDecisionOwnerRole ?? state.activeTurnRole;
@@ -1673,6 +1729,7 @@ export function step<S extends RulesState>(
       if (env && ctx["trigger"] === "on_action_card_drawn" && state.pendingMissionCard) {
         const deck = state.deck;
         if (deck?.resolvingCount) next = { ...next, deck: { ...deck, resolvingCount: deck.resolvingCount - 1,
+          outsideDrawPile: [...deck.outsideDrawPile.slice(1), ...deck.outsideDrawPile.slice(0, 1)],
           discardPileCount: deck.discardPileCount + 1 } };
         return resume({ type: "missions.drawOrStop", data: { environId: envId, decision: ignored ? "letters" : "event" } });
       }
@@ -3266,7 +3323,7 @@ export function step<S extends RulesState>(
       const environs = { ...state.environs };
       const role = state.activeTurnRole;
       const profile = state.possessionClassification ?? "faq";
-      let valid = true;
+      let valid = role !== "hegemony" || items.size === 0;
       // Resolve the complete map before checking limits so swaps remain legal.
       for (const env of Object.values(environs)) {
         const party = env.operatives.filter(op => op.role === role &&
@@ -3565,8 +3622,14 @@ export function step<S extends RulesState>(
       }
 
       let nextDeck = state.deck;
-      const takeCard = (): string | undefined => {
+      const takeCard = (batch?: string[]): string | undefined => {
         if (!nextDeck) return "draw_" + chance.resolve(makeDieRollNode("mission_draw_card", 6));
+        if (!nextDeck.drawPile.length && nextDeck.discardPileCount > 0) {
+          const held = nextDeck.resolvingCount + nextDeck.reservedBonusCount;
+          nextDeck = { ...nextDeck, shuffled: true, discardPileCount: 0,
+            drawPile: nextDeck.outsideDrawPile.slice(held),
+            outsideDrawPile: nextDeck.outsideDrawPile.slice(0, held) };
+        }
         const pile = nextDeck.drawPile;
         if (!pile.length) return undefined;
         const index = nextDeck.shuffled && pile.length > 1
@@ -3574,9 +3637,10 @@ export function step<S extends RulesState>(
         const id = pile[index]!;
         nextDeck = {
           ...nextDeck, drawPile: [...pile.slice(0, index), ...pile.slice(index + 1)],
-          outsideDrawPile: [...nextDeck.outsideDrawPile, id],
-          discardPileCount: nextDeck.discardPileCount + 1,
+          outsideDrawPile: batch ? nextDeck.outsideDrawPile : [...nextDeck.outsideDrawPile, id],
+          discardPileCount: nextDeck.discardPileCount + Number(!batch),
         };
+        batch?.push(id);
         return id;
       };
       const drawnCardId = decision === "draw" ? takeCard() : state.pendingMissionCard ?? undefined;
@@ -3714,11 +3778,15 @@ export function step<S extends RulesState>(
           let hits = bonus || banking || choosing ? 0 : 1;
           if (bonus && ordered.has(grp.id)) {
             const count = bonusCount(grp, true);
+            const batch: string[] = [];
             for (let i = 0; i < count; i++) {
-              const card = takeCard();
+              const card = takeCard(batch);
               if (card === undefined) break;
               if (state.actionCardLettersById?.[card]?.[sectionKey]?.includes(grp.missionCode)) hits++;
             }
+            if (nextDeck && batch.length) nextDeck = { ...nextDeck,
+              outsideDrawPile: [...nextDeck.outsideDrawPile, ...batch],
+              discardPileCount: nextDeck.discardPileCount + batch.length };
           }
           const loyalty = (nextPlanets ?? state.planets)[env.planetId]?.loyalty;
           // RUL-13 applies when letters are earned, including reserved bonus draws.

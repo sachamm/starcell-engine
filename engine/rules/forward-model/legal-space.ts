@@ -381,6 +381,97 @@ function movementSpace(
   };
 }
 
+// Each equipment class in an environ is independent. Count final allocations
+// before emitting transfers, allowing simultaneous swaps at the ownership cap.
+function rearrangementSpace(environs: readonly ObservedEnvironV2[], role: ObservedStateV2["viewerRole"],
+  rules: PublicRules): LegalActionSpace {
+  type Asset = { id: string; owner: string; ship: boolean; limit: number; fixed: boolean };
+  const profile = rules.ruleset.corrections.possessionClassification;
+  const groups = environs.flatMap(env => {
+    const party = env.operatives.filter(o => o.role === role &&
+      (o.lane === "military_stack" || o.lane === "mission_stack"));
+    if (party.length < 2) return [];
+    const byClass = new Map<string, Asset[]>();
+    const add = (key: string, asset: Asset) => {
+      const group = byClass.get(key) ?? [];
+      group.push(asset);
+      byClass.set(key, group);
+    };
+    for (const op of party) {
+      if (role === "insurgent") for (const id of op.ownedPossessionIds ?? []) {
+        const cls = rules.catalog.possessions.find(p => p.id === id)?.classificationByProfile[profile];
+        add("item:" + cls?.kind, { id, owner: op.id, ship: false, limit: cls?.maxPerOperative ?? Infinity, fixed: false });
+      }
+      if (op.transportId) {
+        const ship = rules.catalog.transports.find(t => t.id === op.transportId);
+        add("ship", { id: op.transportId, owner: op.id, ship: true, limit: 1, fixed: !!ship?.exclusivePilotId });
+      }
+    }
+    return [...byClass.values()].map(assets => {
+      const choices = assets.map(a => [a.owner, ...(a.fixed ? [] : party.map(o => o.id).filter(id => id !== a.owner))]);
+      const memo = new Map<string, bigint>();
+      const limited = assets.some(a => a.limit < Infinity);
+      function count(i: number, assigned: string[]): bigint {
+        if (i === assets.length) return 1n;
+        const key = limited ? JSON.stringify(party.map(o => {
+          const held = assets.slice(0, i).filter((_, j) => assigned[j] === o.id);
+          return [held.length, Math.min(...held.map(a => a.limit))];
+        })) : String(i);
+        const cached = memo.get(key);
+        if (cached !== undefined) return cached;
+        const n = choices[i]!.reduce((sum, id) => sum + branch(i, assigned, id), 0n);
+        memo.set(key, n);
+        return n;
+      }
+      function branch(i: number, assigned: string[], id: string): bigint {
+        const held = assets.slice(0, i).filter((_, j) => assigned[j] === id);
+        if (held.length >= Math.min(assets[i]!.limit, ...held.map(a => a.limit))) return 0n;
+        return count(i + 1, [...assigned, id]);
+      }
+      return { assets, choices, branch, size: count(0, []) };
+    });
+  });
+  const total = groups.reduce((n, g) => n * g.size, 1n);
+  if (!total) return createLegalActionSpace([{ type: "missions.rearrange", data: { possessionAssignments: {}, transportAssignments: {} } }]);
+  function build(rank: bigint, requested?: Record<string, unknown>): ActionPayload | undefined {
+    const possessionAssignments: Record<string, string> = {};
+    const transportAssignments: Record<string, string> = {};
+    for (const group of groups) {
+      let local = rank % group.size;
+      rank /= group.size;
+      const assigned: string[] = [];
+      for (const [i, a] of group.assets.entries()) {
+        const key = a.ship ? "transportAssignments" : "possessionAssignments";
+        const target = (requested?.[key] as Record<string, unknown> | undefined)?.[a.id] ?? a.owner;
+        const owner = group.choices[i]!.find(id => {
+          const size = group.branch(i, assigned, id);
+          if (requested) return id === target && size > 0n;
+          if (local < size) return true;
+          local -= size;
+          return false;
+        });
+        if (!owner) return undefined;
+        assigned.push(owner);
+        if (owner !== a.owner) (a.ship ? transportAssignments : possessionAssignments)[a.id] = owner;
+      }
+    }
+    return { type: "missions.rearrange", data: { possessionAssignments, transportAssignments } };
+  }
+  return {
+    enumerate(limit = Number(total)) {
+      if (!Number.isInteger(limit) || limit < 0) throw new RangeError("limit must be a non-negative integer.");
+      return Array.from({ length: Math.min(limit, Number(total)) }, (_, i) => build(BigInt(i))!);
+    },
+    contains(action) {
+      if (!action.data) return false;
+      const expected = build(0n, action.data);
+      return !!expected && canonicalStringify(expected) === canonicalStringify(action);
+    },
+    sample: rng => build(sampleRank(rng, total))!,
+    categories: () => [{ category: "missions.rearrange", count: Number(total) }],
+  };
+}
+
 function enumerateOperativeMoveActions(
   allEnvirons: readonly ObservedStateV2["planets"][number]["environs"][number][],
   rules: PublicRules,
@@ -705,6 +796,28 @@ export function buildLegalActionSpace(
       }
     };
     switch (activePrompt.kind) {
+      case "galactic.setupDeploy": {
+        actions.push({ type: "galactic.setupDeploy", data: { role, unitPlacements: [], operativePlacements: [] } });
+        const templates = new Set(obs.setupPool?.map(u => u.templateId));
+        const own = allEnvirons.flatMap(e => e.operatives.filter(o => o.role === role && o.lane === "mission_stack"));
+        for (const env of allEnvirons) {
+          const site = { planetId: env.planetId, environId: env.id };
+          const planet = obs.planets.find(p => p.id === env.planetId);
+          if (planet?.controlState === "destroyed") continue;
+          const size = rules.catalog.systems.flatMap(sys => sys.planets).find(p => p.id === env.planetId)
+            ?.environs.find(e => e.id === env.id)?.size ?? Infinity;
+          if (env.military.filter(m => m.role === role).length < size) {
+            for (const unitTemplateId of templates) {
+              if (!rules.catalog.units.some(t => t.id === unitTemplateId && t.role === role)) continue;
+              actions.push({ type: "galactic.setupDeploy", data: { role,
+                unitPlacements: [{ unitTemplateId, ...site }], operativePlacements: [] } });
+            }
+          }
+          for (const op of own) if (op.environId !== env.id) actions.push({ type: "galactic.setupDeploy",
+            data: { role, unitPlacements: [], operativePlacements: [{ operativeId: op.id, ...site }] } });
+        }
+        return createLegalActionSpace(actions);
+      }
       case "setup.placeForces": {
         const controlledPlanetIds = new Set(
           obs.planets.filter((p) => p.actualController === role).map((p) => p.id),
@@ -1182,13 +1295,7 @@ export function buildLegalActionSpace(
         return createLegalActionSpace(actions);
       }
 
-      case "missions.rearrange": {
-        actions.push({
-          type: "missions.rearrange",
-          data: { possessionAssignments: {}, transportAssignments: {} },
-        });
-        return createLegalActionSpace(actions);
-      }
+      case "missions.rearrange": return rearrangementSpace(allEnvirons, role, rules);
 
       case "camp.sweep": {
         const { options } = buildCampSweepOptions(obs, ctx);
@@ -1455,7 +1562,7 @@ export function buildLegalActionSpace(
   if (obs.activeDecisionKind === "ops.begin_movement") {
     return buildLegalActionSpace(obs, rules, { kind: "ops.begin_movement", context: {} });
   }
-  if (obs.activeDecisionKind === "setup.placeForces" || obs.activeDecisionKind === "setup.assignPossessions") {
+  if (obs.activeDecisionKind === "galactic.setupDeploy" || obs.activeDecisionKind === "hq.setupSelect" || obs.activeDecisionKind === "setup.placeForces" || obs.activeDecisionKind === "setup.assignPossessions") {
     return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: {} });
   }
   if (obs.activeDecisionKind === "ops.reorganize") {

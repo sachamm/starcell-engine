@@ -448,11 +448,13 @@ export function determinize(
     }) ?? [];
     if (candidates.length) {
       pendingMissionCard = candidates[candidates.length === 1 ? 0 : rng.nextInt(candidates.length)]!.id;
-      if (deck && deck.resolvingCount && !deck.outsideDrawPile.includes(pendingMissionCard)) {
+      if (deck && deck.resolvingCount && deck.outsideDrawPile[0] !== pendingMissionCard) {
         const drawPile = [...deck.drawPile];
         const outsideDrawPile = [...deck.outsideDrawPile];
         const index = drawPile.indexOf(pendingMissionCard);
         if (index >= 0) drawPile[index] = outsideDrawPile[0]!;
+        const outsideIndex = outsideDrawPile.indexOf(pendingMissionCard);
+        if (outsideIndex > 0) outsideDrawPile[outsideIndex] = outsideDrawPile[0]!;
         outsideDrawPile[0] = pendingMissionCard;
         deck = { ...deck, drawPile, outsideDrawPile };
       }

@@ -117,7 +117,7 @@ export interface RulesHqState {
 }
 
 export interface RulesDeckState {
-  /** Sampled identities in discard, resolving and reserved zones, never projected. */
+  /** Sampled identities ordered resolving, reserved, then discarded. Never projected. */
   readonly outsideDrawPile: readonly string[];
   readonly shuffled?: boolean;
   readonly drawPile: readonly string[];
