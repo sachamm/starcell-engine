@@ -1,6 +1,7 @@
 import type { Condition, MissionDef } from "../../core/campaign.js";
 import type { ObservedState, PublicCatalog } from "../../core/client.js";
 import type { EnvironId, MissionCode, OperativeId, Role } from "../../core/ids.js";
+import { getBaseStat, getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import { isLoyaltyLocked, oppositeRole, shiftLoyaltyValue } from "../queries/tables.js";
 
 const CAMP_ALLOWED_MISSION_CODES: ReadonlySet<MissionCode> = new Set([
@@ -53,31 +54,6 @@ function findObservedLocation(
     if (e !== undefined) return { planet: p, environ: e };
   }
   return null;
-}
-
-function getBaseCharStat(
-  catalog: PublicCatalog,
-  opId: OperativeId,
-  stat: string,
-): number {
-  const c = catalog.characters.find((x) => x.id === opId);
-  if (c === undefined) return 0;
-  switch (stat) {
-    case "combat":
-      return c.combat;
-    case "endurance":
-      return c.endurance;
-    case "intelligence":
-      return c.intelligence;
-    case "leadership":
-      return c.leadership;
-    case "diplomacy":
-      return c.diplomacy;
-    case "navigation":
-      return c.navigation;
-    default:
-      return 0;
-  }
 }
 
 function evaluateObservedCondition(
@@ -249,27 +225,21 @@ function evaluateObservedCondition(
       return candidate.role === "insurgent" ? shifted <= cond.level : shifted >= cond.level;
     }
 
-    case "actor_min_stat": {
-      if (primaryOpId === undefined) return false;
-      const op = environ.operatives.find((o) => o.id === primaryOpId);
-      let val = getBaseCharStat(catalog, primaryOpId, cond.stat);
-      if (cond.stat === "combat" && op !== undefined) {
-        val = Math.max(0, val - op.wounds);
-      }
-      return val >= cond.min;
-    }
-
+    case "actor_min_stat":
     case "group_any_min_stat": {
-      // R-P2-2: Check ALL memberIds independently of ordering!
-      for (const opId of candidate.memberIds) {
-        const op = environ.operatives.find((o) => o.id === opId);
-        let val = getBaseCharStat(catalog, opId, cond.stat);
-        if (cond.useEffective && cond.stat === "combat" && op !== undefined) {
-          val = Math.max(0, val - op.wounds);
-        }
-        if (val >= cond.min) return true;
-      }
-      return false;
+      const members = cond.kind === "actor_min_stat" ? candidate.memberIds.slice(0, 1) : candidate.memberIds;
+      const effective = cond.kind === "actor_min_stat" || cond.useEffective;
+      return members.some((id) => {
+        const op = environ.operatives.find((o) => o.id === id);
+        const character = catalog.characters.find((c) => c.id === id);
+        if (op === undefined || character === undefined) return false;
+        const value = effective
+          ? getEffectiveOperativeStat(
+              { wounds: op.wounds, activeModifiers: op.statModifiers ?? [] }, character, cond.stat,
+            )
+          : getBaseStat(character, cond.stat);
+        return value >= cond.min;
+      });
     }
 
     case "actor_has_tag": {

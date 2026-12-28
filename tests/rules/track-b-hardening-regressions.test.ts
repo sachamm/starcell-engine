@@ -16,6 +16,7 @@ import { projectPrompts } from "../../engine/core/projection/prompts.js";
 import type { GameState } from "../../engine/core/state.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { compileRuleset, RulesCompilationError } from "../../engine/rules/compile.js";
+import { evaluateCondition } from "../../engine/rules/effects/conditions.js";
 import { executeEffects } from "../../engine/rules/effects/interpreter.js";
 import { createInitialHqState, destroyHqTier2, initiateHqRelocation } from "../../engine/rules/hq/relocatable.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
@@ -4575,5 +4576,66 @@ test("Break-off counts a declared combat bonus once and keeps unrelated modifier
     assert.deepEqual([preview.value.activeThreshold, preview.value.inactiveThreshold],
       [live.breakActiveThreshold, live.breakInactiveThreshold]);
     assert.equal(preview.value.inactiveThreshold, sourceId === "private_effect" ? 5 : 4);
+  }
+});
+
+test("missions.assign options and intents match live stat prerequisites with bonuses, penalties and wounds", () => {
+  const sandbox = loadSandbox();
+  const id = "op_ins_01";
+  const environId = "env_01";
+  for (const [stat, base, wounds, delta, effective, baseOnly] of [
+    ["intelligence", 1, 0, 3, true, false],
+    ["intelligence", 4, 0, -2, false, true],
+    ["combat", 4, 2, 0, false, true],
+    ["combat", 4, 2, 1, true, true],
+  ] as const) {
+    const prerequisites = {
+      I: { kind: "actor_min_stat", stat, min: 3 },
+      D: { kind: "group_any_min_stat", stat, min: 3, useEffective: true },
+      S: { kind: "group_any_min_stat", stat, min: 3, useEffective: false },
+    } as const;
+    const campaign: CampaignPack = {
+      ...sandbox,
+      characters: sandbox.characters.map((c) => c.id === id ? { ...c, [stat]: base } : c),
+      missions: sandbox.missions.map((m) =>
+        m.role === "insurgent" && (m.code === "I" || m.code === "D" || m.code === "S")
+          ? { ...m, assignPrerequisites: [prerequisites[m.code]] } : m),
+    };
+    const kernel = createStarSystemKernel(campaign);
+    const snap = createStarSystemSession(campaign, "scn_flashpoint", "mission-stats").host.getStateSnapshot();
+    const state: GameState = {
+      ...snap, phase: "mission", activeTurnRole: "insurgent",
+      activeDecisionWindow: {
+        mode: "single",
+        prompt: { kind: "missions.assign", role: "insurgent", promptId: "assign_stats", context: { environId } },
+      },
+      board: {
+        ...snap.board!,
+        operatives: {
+          [id]: {
+            ...snap.board!.operatives[id]!, environId, lane: "mission_stack", wounds,
+            activeModifiers: [{ id: "mod", sourceId: "effect", stat, delta, duration: "phase", appliesTo: "owner" }],
+          },
+        },
+      },
+    };
+    const host = new LocalGameHost(state, { kernel });
+    const view = host.getObservedState("insurgent");
+    const prompt = view.visiblePrompts![0]!;
+    const catalog = host.getRoleView("insurgent").catalog;
+    const legal = kernel.intents.legalFor(view, prompt, catalog);
+    assert.equal(legal.mode, "composed");
+    const menu = legal.builder.describe({});
+    for (const missionCode of ["I", "D", "S"] as const) {
+      const expected = missionCode === "S" ? baseOnly : effective;
+      const live = evaluateCondition(prerequisites[missionCode], state, {
+        ruleContext: kernel.context, actorRole: "insurgent", actorOperativeId: id, memberIds: [id], environId,
+      });
+      const label = [missionCode, stat, base, wounds, delta].join(" ");
+      assert.equal(live, expected, label);
+      assert.equal(menu.options.find((o) => o.id === "mission_" + missionCode)?.enabled, live, label);
+      const payload = { assignments: [{ missionCode, environId, memberIds: [id] }] };
+      assert.equal(kernel.intents.validateIntent(view, prompt, { kind: "missions.assign", payload }, catalog).valid, live, label);
+    }
   }
 });
