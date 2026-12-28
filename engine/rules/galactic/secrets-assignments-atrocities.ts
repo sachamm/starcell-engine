@@ -6,7 +6,6 @@
 import type { PlanetarySecretDef, StatKey } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
 import type { EntityId, EnvironId, OperativeId, PlanetId, Role, UnitId } from "../../core/ids.js";
-import { nextInt, type SeededRngState } from "../../core/rng.js";
 import { clampLoyalty } from "../queries/galactic-queries.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import {
@@ -25,7 +24,7 @@ import {
   getEffectiveGalacticOperativeStat,
   getSeatVisibleChoiceOptions,
   isAtrocityWindow,
-  isChoiceCandidateConcealedAtPause,
+  isLegalSeatChoice,
   isPlanetarySecretExecutable,
   makeGalacticStageEventKey,
   normalizeGalacticTargetPhase,
@@ -317,7 +316,6 @@ type SecretAdvance =
   | { readonly done: true; readonly exec: GalacticEffectExecutionResult }
   | {
       readonly done: false;
-      readonly rng: SeededRngState;
       readonly selections: SecretResolutionSelections;
       readonly choice: RequiredPlayerChoice;
       readonly answeredCount: number;
@@ -336,56 +334,24 @@ function advanceSecretResolution(
   action: RevealSecretAction,
 ): SecretAdvance {
   const nextAnswer = createSelectionQueue(action);
-  let working = state;
   let selections = startSelections;
   let answeredCount = 0;
-  let exec = runSecretEffects(working, secretDef, context, selections);
+  let exec = runSecretEffects(state, secretDef, context, selections);
 
   while (exec.pendingChoice !== undefined) {
     const choice = exec.pendingChoice;
-    const stop = { done: false, rng: working.rng, selections, choice, answeredCount } as const;
+    const stop = { done: false, selections, choice, answeredCount } as const;
     if (choice.chooserRole !== submittingRole) {
       return stop;
     }
     const answer = nextAnswer(choice);
-    if (answer === undefined) {
+    if (answer === undefined || !isLegalSeatChoice(state, choice, answer)) {
       return stop;
     }
-    const named = answer.filter((id) => id !== CONCEALED_CHOICE_ID);
-    // Naming a concealed candidate is as invalid as naming a nonexistent one.
-    if (named.some((id) => isChoiceCandidateConcealedAtPause(working, choice, id))) {
-      return stop;
-    }
-    let ids = named;
-    if (named.length < answer.length) {
-      // Any `requiredCount` (or legal alternative count) distinct candidates are legal.
-      const allowedCounts = choice.allowedCounts ?? [choice.requiredCount];
-      if (!allowedCounts.includes(answer.length)) {
-        return stop;
-      }
-      // The dedicated `setup` stream keeps this draw from changing dice the effects already used.
-      let rng = working.rng;
-      const pool =
-        choice.concealedOptionIds !== undefined
-          ? [...choice.concealedOptionIds]
-          : choice.feasibleOptionIds.filter((id) =>
-              isChoiceCandidateConcealedAtPause(working, choice, id),
-            );
-      const neededConcealed = answer.length - named.length;
-      if (pool.length < neededConcealed) {
-        return stop;
-      }
-      for (let i = pool.length - 1; i > 0; i -= 1) {
-        const draw = nextInt(rng, 0, i, "setup");
-        rng = draw.next;
-        [pool[i], pool[draw.value]] = [pool[draw.value]!, pool[i]!];
-      }
-      working = { ...working, rng };
-      ids = [...named, ...pool.slice(0, neededConcealed)];
-    }
-
-    const nextSelections = appendSecretSelection(selections, choice.kind, ids);
-    const nextExec = runSecretEffects(working, secretDef, context, nextSelections);
+    // Replay opaque answers from the original RNG. Only the executor knows which
+    // subversion alternative matches the count and any explicitly named units.
+    const nextSelections = appendSecretSelection(selections, choice.kind, [...answer]);
+    const nextExec = runSecretEffects(state, secretDef, context, nextSelections);
     if (
       nextExec.pendingChoice?.kind === choice.kind &&
       nextExec.pendingChoice.choiceIndex === choice.choiceIndex
@@ -715,7 +681,6 @@ function applyPendingSecretSelection(
     return {
       state: {
         ...state,
-        rng: advance.rng,
         pendingSecretResolution: Object.freeze({
           ...pending,
           selections: advance.selections,
@@ -789,7 +754,6 @@ export function applyRevealSecret(
       appliedEffectKinds = advance.exec.appliedEffectKinds;
       eliminatedUnitDisclosures = advance.exec.eliminatedUnits ?? [];
     } else {
-      workingState = { ...state, rng: advance.rng };
       pendingSecretResolution = Object.freeze({
         ...context,
         selections: advance.selections,

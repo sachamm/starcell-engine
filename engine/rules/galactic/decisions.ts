@@ -285,10 +285,16 @@ function bindAuthoritativeSeatAction(
     return { ok: true, action: { ...action, actorRole: submittingRole } };
   }
   const activePrompt = buildGalacticPrompt(state, "auth");
-  if (activePrompt !== null && activePrompt.kind === action.kind && activePrompt.role !== submittingRole) {
+  const { defaultRole } = GALACTIC_DECISION_REGISTRY[action.kind];
+  const entitledRole = activePrompt?.kind === action.kind
+    ? activePrompt.role
+    : action.kind === "galactic.orbitalStrike"
+      ? state.pendingOrbitalStrike?.actorRole
+      : defaultRole === "active" ? state.activeRole : defaultRole;
+  if (entitledRole !== submittingRole) {
     return {
       ok: false,
-      reason: `Action "${action.kind}" is bound to the ${activePrompt.role} seat, not ${submittingRole}.`,
+      reason: `Action "${action.kind}" is bound to the ${entitledRole ?? "pending"} seat, not ${submittingRole}.`,
     };
   }
   return { ok: true, action };

@@ -198,6 +198,80 @@ describe("Galactic audit — Planetary Secret choices stay with the entitled sea
     assert.equal(statuses.filter((s) => s === "eliminated").length, 1);
   });
 
+  it("samples concealed secret targets within the selected subversion alternative", () => {
+    // Exercise the executor's phasing chooser path directly. Authored subversion
+    // currently binds the non-phasing owner, who can see their own units.
+    const effect = {
+      kind: "subvert_enemy_units", chooser: "phasing",
+      removeOptions: [{ unitCategory: "line", count: 1 }, { unitCategory: "militia", count: 2 }],
+      spawnUnitCategory: "insurgent_garrison", matchEnvironType: true, onOverStack: "withhold",
+    } as unknown as Effect;
+    const base = searchState([effect]);
+    const pending = revealExpectingChoice({
+      ...base,
+      rng: createGalacticTestState({ seed: 1 }).rng,
+      unitTemplates: {
+        ...base.unitTemplates,
+        heg_elite: { ...base.unitTemplates["heg_elite"]!, category: "line" },
+        heg_vet: { ...base.unitTemplates["heg_vet"]!, category: "militia" },
+      },
+      units: {
+        a: unit("a", "heg_elite", "hegemony", "p_18", false),
+        b: unit("b", "heg_vet", "hegemony", "p_18", false),
+        c: unit("c", "heg_vet", "hegemony", "p_18", false),
+      },
+    }, REVEAL, { role: "insurgent", choiceKind: "subvert_enemy_units" });
+    assert.deepEqual(buildGalacticPrompt(pending, "p")?.context["options"], ["concealed"]);
+    for (const expected of [["a"], ["b", "c"]]) {
+      const action = { ...REVEAL, chosenUnitIds: expected.map(() => "concealed") };
+      assert.equal(validateGalacticAction(pending, action, "insurgent").valid, true);
+      const done = applyGalacticAction(pending, action, "insurgent").state;
+      assert.equal(done.pendingSecretResolution, null);
+      assert.deepEqual(["a", "b", "c"].filter(id => done.units[id]?.status === "eliminated"), expected);
+      assert.deepEqual(applyGalacticAction(pending, action, "insurgent").state, done);
+    }
+  });
+
+  it("accepts a visible concealed option ID in both secret and event choices", () => {
+    const effect: Effect = {
+      kind: "choose_one", chooser: "phasing", onNoneFeasible: "skip",
+      options: [
+        { id: "concealed", effects: [
+          { kind: "adjust_resource", target: "insurgent", currency: "resources", delta: 1 },
+        ] },
+        { id: "visible", effects: [SHIFT] },
+      ],
+    };
+    const state = searchState([effect]);
+    const pending = revealExpectingChoice(state, REVEAL, { role: "insurgent", choiceKind: "choose_one" });
+    const result = applyGalacticAction(pending, { ...REVEAL, chosenOptionId: "concealed" }, "insurgent");
+    assert.equal(result.state.resources.insurgent, state.resources.insurgent + 1);
+    const def: GalacticEventDef = {
+      id: "ge_visible", name: "Visible", duration: "immediate", visibility: "public",
+      targetPhase: "galactic_event", effects: [effect],
+    };
+    const session = beginGalacticEventChoiceSession(state, def, { planetId: "p_18" });
+    assert.deepEqual(buildSeatGalacticEventPrompt(state, session)?.options, ["concealed", "visible"]);
+    const answer = submitGalacticEventSeatChoice(state, def, session, {
+      chooserRole: "insurgent", selectedIds: ["concealed"],
+    });
+    assert.ok(answer.ok);
+    assert.equal(answer.session.result?.state.resources.insurgent, state.resources.insurgent + 1);
+  });
+
+  it("distinguishes a visible unit named concealed from an opaque target", () => {
+    const pending = revealExpectingChoice({
+      ...searchState([eliminateOne("phasing")]),
+      units: { ...units, concealed: unit("concealed", "heg_vet", "hegemony", "p_18", true) },
+    }, REVEAL, { role: "insurgent", choiceKind: "eliminate_enemy_units" });
+    assert.deepEqual(buildGalacticPrompt(pending, "p")?.context["options"], ["concealed", "@concealed"]);
+    for (const id of ["concealed", "@concealed"]) {
+      const done = applyGalacticAction(pending, { ...REVEAL, chosenUnitIds: [id] }).state;
+      assert.equal(done.units["concealed"]?.status, id === "concealed" ? "eliminated" : "on_map");
+      assert.equal(Object.values(done.units).filter(u => u.status === "eliminated").length, 1);
+    }
+  });
+
   it("answers an oversized concealed selection without searching combinations", () => {
     const many = Object.fromEntries(
       Array.from({ length: 24 }, (_, i) => {
@@ -994,6 +1068,22 @@ describe("Galactic audit — Atrocity opportunities", () => {
 });
 
 describe("Galactic audit — missions", () => {
+  it("binds unprompted questioning to the authenticated Hegemony seat", () => {
+    const state: GalacticState = {
+      ...createGalacticTestState({ turn: 3, stage: "pt2_hegemony", setupStage: "complete" }),
+      activeRole: "hegemony", subPhase: "missions",
+    };
+    const action = {
+      kind: "galactic.questionPrisoner", mode: "start",
+      interrogatorId: "op_heg_1", prisonerId: "op_ins_prisoner",
+    } as const;
+    assert.equal(buildGalacticPrompt(state, "p"), null);
+    assert.equal(validateGalacticAction(state, action, "insurgent").valid, false);
+    assert.throws(() => applyGalacticAction(state, action, "insurgent"));
+    assert.equal(validateGalacticAction(state, action, "hegemony").valid, true);
+    assert.deepEqual(applyGalacticAction(state, action, "hegemony"), applyGalacticAction(state, action));
+  });
+
   const questioning = (): GalacticState => {
     const base = createGalacticTestState({ turn: 3, stage: "pt2_hegemony", setupStage: "complete" });
     return applyGalacticAction(

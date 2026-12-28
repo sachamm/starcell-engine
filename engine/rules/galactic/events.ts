@@ -42,6 +42,13 @@ import type {
 /** Selects one concealed candidate the chooser cannot identify; the host samples which. */
 export const CONCEALED_CHOICE_ID = "concealed";
 
+// Outside the EntityId grammar. Use only when a visible ID occupies the usual token.
+export const ALTERNATE_CONCEALED_CHOICE_ID = "@concealed";
+
+function opaqueChoiceId(hasVisibleCollision: boolean): string {
+  return hasVisibleCollision ? ALTERNATE_CONCEALED_CHOICE_ID : CONCEALED_CHOICE_ID;
+}
+
 export interface RequiredPlayerChoice {
   readonly kind:
     | "choose_one"
@@ -72,7 +79,7 @@ export interface RequiredPlayerChoice {
   readonly concealedOptionIds?: readonly string[];
   /**
    * Execution-point seat-visible options recorded at pause time: identifiable candidates plus at
-   * most one opaque `CONCEALED_CHOICE_ID` entry when any candidate is concealed.
+   * most one opaque entry when any candidate is concealed.
    */
   readonly seatVisibleOptionIds?: readonly string[];
   /** Safe for either seat: never names units or possessions. */
@@ -134,7 +141,7 @@ export function attachExecutionPointChoiceVisibility(
   }
   const seatVisibleOptionIds =
     concealedOptionIds.length > 0
-      ? [...visibleOptionIds, CONCEALED_CHOICE_ID]
+      ? [...visibleOptionIds, opaqueChoiceId(visibleOptionIds.includes(CONCEALED_CHOICE_ID))]
       : visibleOptionIds;
   return Object.freeze({
     ...choice,
@@ -175,6 +182,25 @@ export function isChoiceCandidateConcealedAtPause(
   );
 }
 
+/** Validate only what the seat can name. The effect executor checks alternative membership. */
+export function isLegalSeatChoice(
+  state: GalacticState,
+  choice: RequiredPlayerChoice,
+  answer: readonly string[],
+): boolean {
+  if (!(choice.allowedCounts ?? [choice.requiredCount]).includes(answer.length)) return false;
+  const hidden = choice.concealedOptionIds ?? choice.feasibleOptionIds.filter(
+    (id) => isChoiceCandidateConcealedAtPause(state, choice, id),
+  );
+  const opaque = opaqueChoiceId(
+    !isChoiceCandidateConcealedAtPause(state, choice, CONCEALED_CHOICE_ID),
+  );
+  const named = hidden.length ? answer.filter((id) => id !== opaque) : answer;
+  return answer.length - named.length <= hidden.length &&
+    new Set(named).size === named.length &&
+    named.every((id) => !isChoiceCandidateConcealedAtPause(state, choice, id));
+}
+
 /**
  * Resolves a submitted selection that may include opaque `CONCEALED_CHOICE_ID` entries against
  * execution-point visibility, sampling concealed candidates deterministically on the `"setup"`
@@ -193,11 +219,12 @@ function resolveConcealedSelectionIds(
   feasibleOptionIds: readonly string[],
   requiredCount: number,
   selectedIds: readonly string[] | undefined,
+  choiceIds: readonly string[] = feasibleOptionIds,
 ): { readonly ids: readonly string[]; readonly rng: SeededRngState } | null {
   if (selectedIds === undefined || selectedIds.length !== requiredCount) {
     return null;
   }
-  if (!selectedIds.includes(CONCEALED_CHOICE_ID)) {
+  if (!selectedIds.includes(CONCEALED_CHOICE_ID) && !selectedIds.includes(ALTERNATE_CONCEALED_CHOICE_ID)) {
     const feasibleSet = new Set(feasibleOptionIds);
     if (
       new Set(selectedIds).size !== requiredCount ||
@@ -225,7 +252,12 @@ function resolveConcealedSelectionIds(
       visibleSet.add(id);
     }
   }
-  const named = selectedIds.filter((id) => id !== CONCEALED_CHOICE_ID);
+  // The token belongs to the whole prompt, even when testing one removal alternative.
+  const opaque = opaqueChoiceId(
+    choiceIds.includes(CONCEALED_CHOICE_ID) &&
+      !isChoiceCandidateConcealed(state, choiceStub, CONCEALED_CHOICE_ID),
+  );
+  const named = selectedIds.filter((id) => id !== opaque);
   if (new Set(named).size !== named.length || !named.every((id) => visibleSet.has(id))) {
     return null;
   }
@@ -233,6 +265,7 @@ function resolveConcealedSelectionIds(
   if (concealedPool.length < neededConcealed) {
     return null;
   }
+  if (neededConcealed === 0) return { ids: named, rng };
   let nextRng = rng;
   for (let i = concealedPool.length - 1; i > 0; i -= 1) {
     const draw = nextInt(nextRng, 0, i, "setup");
@@ -2809,6 +2842,7 @@ function applySingleGalacticEffect(
         let resolvedSubvert: { readonly ids: readonly string[]; readonly rng: SeededRngState } | null =
           null;
         if (selectedGroup !== undefined) {
+          const choiceIds = feasibleOptions.flatMap((fo) => fo.matching);
           for (const fo of feasibleOptions) {
             const attempt = resolveConcealedSelectionIds(
               state,
@@ -2818,6 +2852,7 @@ function applySingleGalacticEffect(
               fo.matching,
               fo.opt.count,
               selectedGroup,
+              choiceIds,
             );
             if (attempt !== null) {
               resolvedSubvert = attempt;
@@ -4875,38 +4910,11 @@ export function submitGalacticEventSeatChoice(
     };
   }
   const answer = submission.selectedIds;
-  const allowedCounts = choice.allowedCounts ?? [choice.requiredCount];
-  if (!allowedCounts.includes(answer.length)) {
+  if (!isLegalSeatChoice(state, choice, answer)) {
     return {
       ok: false,
       reason: "The submitted selection does not satisfy the pending Galactic Event choice.",
     };
-  }
-  const named = answer.filter((id) => id !== CONCEALED_CHOICE_ID);
-  if (
-    new Set(named).size !== named.length ||
-    named.some((id) => isChoiceCandidateConcealedAtPause(state, choice, id))
-  ) {
-    return {
-      ok: false,
-      reason: "The submitted selection does not satisfy the pending Galactic Event choice.",
-    };
-  }
-
-  if (named.length < answer.length) {
-    const pool =
-      choice.concealedOptionIds !== undefined
-        ? choice.concealedOptionIds
-        : choice.feasibleOptionIds.filter((id) =>
-            isChoiceCandidateConcealedAtPause(state, choice, id),
-          );
-    const neededConcealed = answer.length - named.length;
-    if (pool.length < neededConcealed) {
-      return {
-        ok: false,
-        reason: "The submitted selection does not satisfy the pending Galactic Event choice.",
-      };
-    }
   }
 
   const nextSelections = appendEventChoiceSelection(session.selections, choice.kind, [...answer]);

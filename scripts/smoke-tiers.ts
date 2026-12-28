@@ -32,6 +32,7 @@ import {
   buildGalacticPrompt,
   clearPhaseDisabledOperatives,
   collectGalacticEventChoicesPerSeat,
+  ALTERNATE_CONCEALED_CHOICE_ID,
   CONCEALED_CHOICE_ID,
   enforceGalacticCampRemovalForPlanets,
   expireGalacticOperativeStatModifiers,
@@ -1035,12 +1036,12 @@ function decideSeatRedactedEventChoice(
   if (prompt.choiceKind === "choose_one" || prompt.choiceKind === "modify_stat") {
     return prompt.options.length > 0 ? [prompt.options[0]!] : [];
   }
-  const visibleNamed = prompt.options.filter((id) => id !== CONCEALED_CHOICE_ID);
-  const picks: string[] = visibleNamed.slice(0, prompt.requiredCount);
-  if (picks.length < prompt.requiredCount && prompt.options.includes(CONCEALED_CHOICE_ID)) {
-    while (picks.length < prompt.requiredCount) {
-      picks.push(CONCEALED_CHOICE_ID);
-    }
+  const opaque = prompt.options.includes(ALTERNATE_CONCEALED_CHOICE_ID)
+    ? ALTERNATE_CONCEALED_CHOICE_ID
+    : CONCEALED_CHOICE_ID;
+  const picks = prompt.options.slice(0, prompt.requiredCount);
+  if (prompt.options.includes(opaque)) {
+    while (picks.length < prompt.requiredCount) picks.push(opaque);
   }
   return picks;
 }
