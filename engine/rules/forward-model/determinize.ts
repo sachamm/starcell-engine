@@ -562,6 +562,7 @@ export function determinize(
     ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
     ...(obs.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(obs.operativeCombatContext) } : {}),
+    ...(obs.missionEventHistory && { missionEventHistory: [...obs.missionEventHistory] }),
     ...(obs.missionDraw !== undefined ? { missionDraw: obs.missionDraw && { ...obs.missionDraw } } : {}),
     ...(obs.movedUnitIds !== undefined ? { movedUnitIds: [...obs.movedUnitIds] } : {}),
     ...(obs.resolvedCombatEnvironIds !== undefined
@@ -988,6 +989,8 @@ export function projectSimStateForSide(
       operativeCombatContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.operativeCombatContext ? projectPromptContext(state.activeDecisionKind, state.operativeCombatContext) : null,
     } : {}),
+    ...(state.missionEventHistory && { missionEventHistory:
+      viewerRole === state.activeTurnRole ? [...state.missionEventHistory] : [] }),
     ...(state.missionDraw !== undefined ? {
       missionDraw: viewerRole === state.activeTurnRole && state.missionDraw ? { ...state.missionDraw } : null,
     } : {}),

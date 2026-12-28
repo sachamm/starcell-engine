@@ -103,13 +103,22 @@ export function stepOperativeCombat<S extends RulesState>(
     breakOffPolicy: creature?.breakOff ?? ctx["breakOffPolicy"] ?? "normal",
   };
   const activated = new Set(ids(ctx["activatedCombatItemIds"]));
-  function resolveBreakdowns(cadence: "per_use" | "per_combat") {
+  function resolveDurability(cadence: "per_use" | "per_combat") {
     for (const id of new Set([...context.declaredAttackerItemIds, ...context.declaredDefenderItemIds])) {
       if (cadence === "per_use" && activated.has(id)) continue;
       const holder = ops.find(op => op.ownedPossessionIds?.includes(id));
       const item = state.possessions?.find(p => p.id === id)?.modes.find(m =>
-        m.trigger === "on_character_combat" && m.durability.kind !== "single_use");
-      if (!holder || item?.durability.kind !== "breakdown" || item.durability.rollCadence !== cadence) continue;
+        m.trigger === "on_character_combat");
+      if (!holder || !item) continue;
+      if (item.durability.kind === "single_use" && cadence === "per_use") {
+        if (!item.durability.returnToDeck) state = { ...state,
+          unavailablePossessionIds: [...new Set([...(state.unavailablePossessionIds ?? []), id])] };
+        const ownedPossessionIds = holder.ownedPossessionIds!.filter(pid => pid !== id);
+        ops = ops.map(op => op !== holder ? op : { ...op, ownedPossessionIds,
+          possessionCount: op.possessionCount === null ? null : ownedPossessionIds.length });
+        continue;
+      }
+      if (item.durability.kind !== "breakdown" || item.durability.rollCadence !== cadence) continue;
       activated.add(id);
       const roll = chance.resolve(makeDieRollNode("combat_breakdown_" + id, 6));
       const brokeDown = item.durability.failOn.includes(roll);
@@ -125,7 +134,7 @@ export function stepOperativeCombat<S extends RulesState>(
   }
   function result(kind: string, next: DecisionKind | null = null,
     extra: Record<string, unknown> = {}, role: Role = defender): ForwardStepResult<S> {
-    if (!next) resolveBreakdowns("per_combat");
+    if (!next) resolveDurability("per_combat");
     return {
       state: {
         ...state, obsSeq: state.obsSeq + 1, eliminatedOperativesByRole: eliminated,
@@ -184,7 +193,7 @@ export function stepOperativeCombat<S extends RulesState>(
   };
   if (action.type === "opcombat.posture") {
     // The declared effect still applies to this round if the item breaks.
-    resolveBreakdowns("per_use");
+    resolveDurability("per_use");
     const modifiers = (declared: string[], side: "attacker" | "defender") => combatItemModifiers(
       (state.possessions ?? []).filter(def => declared.includes(def.id)).map(def => ({ def })), side, mode);
     const att = modifiers(context.declaredAttackerItemIds, "attacker");

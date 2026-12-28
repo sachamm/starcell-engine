@@ -1918,6 +1918,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const detection = wireReq?.kind === "base.detect" ? this.#state.frameStack?.find(f => f.kind === "detection") : undefined;
     const move = (fire || detection) && this.#state.frameStack?.find(f => f.kind === "movement");
     const board = this.#state.board;
+    const flags = mission?.kind === "mission_environ" ? board?.environs[mission.environId]?.missionPhaseFlags : undefined;
     const optionFrame = (wireReq?.kind === "event.chooseOption" || wireReq?.kind === "missions.chooseTarget") ? this.#state.frameStack?.at(-1) : undefined;
     const optionGroup = (wireReq?.kind === "event.chooseOption" || wireReq?.kind === "missions.chooseTarget") && typeof wireReq.context["groupId"] === "string"
       ? this.#state.board?.missionGroups[wireReq.context["groupId"]] : undefined;
@@ -2023,6 +2024,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       campSweepContext: wireReq?.kind === "camp.sweep" ? wireReq.context : null,
       reactionContext: wireReq?.kind === "reaction.move" ? wireReq.context : null,
       operativeCombatContext: wireReq?.kind.startsWith("opcombat.") || wireReq?.kind === "event.chooseForce" ? wireReq.context : null,
+      missionEventHistory: mission?.kind === "mission_environ" ? [
+        ...mission.seenEventIds.map(id => "event:" + id),
+        ...mission.resolvedConflictGroups.map(id => "conflict:" + id),
+        ...(flags?.blockCreatures ? ["block_creatures"] : []),
+        ...(flags?.blockEnemySearch ? ["block_enemy_search"] : []),
+        ...(flags?.blockBonusDraws ? ["block_bonus_draws"] : []),
+        ...Array.from({ length: flags?.extraBonusDraws ?? 0 }, () => "grant_extra_bonus_draw"),
+      ] : [],
       missionDraw: mission?.kind === "mission_environ" ? {
         environId: mission.environId, drawCount: mission.drawCount, drawLimit: mission.drawLimit,
       } : null,

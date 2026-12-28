@@ -177,7 +177,14 @@ export function applyMissionEffects<S extends RulesState>(
         break;
       case "eliminate_enemy_units": losses.push(...military.slice(0, e.maxUnits)); break;
       case "record_popular_surge": planet = { ...planet, popularSurgeEnvironId: env.id }; break;
-      case "set_mission_phase_flag": if (e.value) history.push(e.flag); break;
+      case "set_mission_phase_flag": {
+        if (e.flag === "grant_extra_bonus_draw") {
+          const amount = typeof e.value === "number" ? e.value : 1;
+          for (let i = 0; i < amount; i++) history.push(e.flag);
+        } else if (e.value && !history.includes(e.flag)) history.push(e.flag);
+        else if (!e.value && history.includes(e.flag)) history.splice(history.indexOf(e.flag), 1);
+        break;
+      }
       case "detect_operatives":
         ops = ops.map(o => o.lane === "mission_stack" && (e.scope === "mission_group" ? target.memberIds.includes(o.id) :
           o.role === (e.scope === "phasing_in_environ" ? role : enemy)) ? { ...o, detected: true } : o);
@@ -324,6 +331,12 @@ export function applyMissionEffects<S extends RulesState>(
       operativeCombatContext: { environId: env.id, groupId: target.id, options: ["squad", "operatives"] } };
   }
   if (!encounter || !target.memberIds.some(id => !killed.has(id))) return next;
+  if (encounter["source"] === "squad" || encounter["source"] === "operatives") {
+    return { ...next, pendingMissionCard: cardId, hasActiveDecision: true, activeDecisionOwnerRole: enemy,
+      activeDecisionKind: "opcombat.engage", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+      operativeCombatContext: { ...encounter, groupId: target.id, environId: env.id, defenderIds: target.memberIds,
+        round: 1, passAllowed: false, allowedModes: encounter["source"] === "squad" ? ["firefight"] : ["hand_to_hand", "firefight"] } };
+  }
   return { ...next, pendingMissionCard: cardId, hasActiveDecision: true, activeDecisionOwnerRole: role,
     activeDecisionKind: "opcombat.posture", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
     operativeCombatContext: { ...encounter, groupId: target.id, environId: env.id, defenderIds: target.memberIds, round: 1, objective: "kill" } };

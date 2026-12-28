@@ -160,6 +160,21 @@ export function createLegalActionSpace(actions: readonly ActionPayload[]): Legal
   };
 }
 
+function sampleRank(rng: AgentRng, size: bigint): bigint {
+  const radix = 0x100000000n;
+  if (size <= radix) return BigInt(rng.nextInt(Number(size)));
+  // Draw the high word first, rejecting the incomplete final block for uniform ranks.
+  let block = 1n;
+  while (block * radix < size) block *= radix;
+  for (;;) {
+    let rank = BigInt(rng.nextInt(Number((size - 1n) / block + 1n)));
+    for (let scale = block; scale > 1n; scale /= radix) {
+      rank = rank * radix + BigInt(rng.nextInt(Number(radix)));
+    }
+    if (rank < size) return rank;
+  }
+}
+
 interface MissionAssignment {
   readonly environId: string;
   readonly missionCode: string;
@@ -218,20 +233,6 @@ function missionAssignmentSpace(groups: MissionAssignment[][],
     return { length: countFrom(0, 0n), at };
   });
   const count = Number(choices.reduce((n, options) => n * options.length, 1n));
-  function sampleRank(rng: AgentRng, size: bigint): bigint {
-    const radix = 0x100000000n;
-    if (size <= radix) return BigInt(rng.nextInt(Number(size)));
-    // Draw the high word first, rejecting the incomplete final block for uniform ranks.
-    let block = 1n;
-    while (block * radix < size) block *= radix;
-    for (;;) {
-      let rank = BigInt(rng.nextInt(Number((size - 1n) / block + 1n)));
-      for (let scale = block; scale > 1n; scale /= radix) {
-        rank = rank * radix + BigInt(rng.nextInt(Number(radix)));
-      }
-      if (rank < size) return rank;
-    }
-  }
   const payload = (assignments: MissionAssignment[]): ActionPayload =>
     ({ type: "missions.assign", data: { assignments } });
   return {
@@ -307,51 +308,77 @@ function bonusOrderSpace(ids: readonly string[]): LegalActionSpace {
   };
 }
 
-function enumerateMilitaryMoveActions(
-  allEnvirons: readonly ObservedStateV2["planets"][number]["environs"][number][],
+// Index nonempty escort subsets by bit mask so bounded callers never expand a large stack.
+function movementSpace(
+  allEnvirons: readonly ObservedEnvironV2[],
   movedSet: ReadonlySet<string>,
   role: ObservedStateV2["viewerRole"],
-): ActionPayload[] {
-  const out: ActionPayload[] = [];
-  for (const srcEnv of allEnvirons) {
-    const ownUnits = srcEnv.military.filter(
-      (m) =>
-        m.kind === "revealed_unit" &&
-        m.role === role &&
-        m.mobile &&
-        !movedSet.has(m.unitId),
-    );
-    if (ownUnits.length === 0) {
-      continue;
-    }
-    const passengers = srcEnv.operatives.filter(op => op.role === role && !op.disabledThisPhase &&
+  other: LegalActionSpace,
+): LegalActionSpace {
+  const origins = allEnvirons.flatMap(src => {
+    const units = src.military.flatMap(m => m.kind === "revealed_unit" && m.role === role &&
+      m.mobile && !movedSet.has(m.unitId) ? [m.unitId] : []);
+    if (!units.length || allEnvirons.length < 2) return [];
+    const passengers = src.operatives.filter(op => op.role === role && !op.disabledThisPhase &&
       !movedSet.has(op.id) && (op.lane === "mission_stack" || op.lane === "military_stack")).map(op => op.id);
     const parties = [[], ...passengers.map(id => [id])];
     if (passengers.length > 1) parties.push(passengers);
-    for (const unit of ownUnits) {
-      if (unit.kind !== "revealed_unit") {
-        continue;
-      }
-      for (const dstEnv of allEnvirons) {
-        if (dstEnv.id === srcEnv.id) {
-          continue;
-        }
-        for (const party of parties) out.push({
-          type: "ops.move",
-          data: {
-            unitId: unit.unitId,
-            originEnvironId: srcEnv.id,
-            destinationEnvironId: dstEnv.id,
-            escortUnitIds: [unit.unitId],
-            cohortIds: [unit.unitId, ...party],
-            ...(party.length && { passengerIds: party }),
-            mode: "military_escort",
-          },
-        });
-      }
+    const destinations = allEnvirons.filter(e => e.id !== src.id).map(e => e.id);
+    const stride = BigInt(destinations.length * parties.length);
+    const count = ((1n << BigInt(units.length)) - 1n) * stride;
+    function at(index: bigint): ActionPayload {
+      const mask = index / stride + 1n;
+      const offset = Number(index % stride);
+      const cohort = units.filter((_, i) => mask & (1n << BigInt(i)));
+      const party = parties[offset % parties.length]!;
+      return { type: "ops.move", data: {
+        ...(cohort.length === 1 && { unitId: cohort[0] }),
+        originEnvironId: src.id, destinationEnvironId: destinations[Math.floor(offset / parties.length)],
+        escortUnitIds: cohort, cohortIds: [...cohort, ...party],
+        ...(party.length && { passengerIds: party }), mode: "military_escort",
+      } };
     }
-  }
-  return out;
+    return [{ id: src.id, units, count, stride, parties, destinations, at }];
+  });
+  if (!origins.length) return other;
+  const total = origins.reduce((n, o) => n + o.count, 0n);
+  const rest = other.enumerate();
+  return {
+    enumerate(limit = Number(total) + rest.length) {
+      if (!Number.isInteger(limit) || limit < 0) throw new RangeError("limit must be a non-negative integer.");
+      const result: ActionPayload[] = [];
+      for (const origin of origins) {
+        for (let i = 0n; i < origin.count && result.length < limit; i++) result.push(origin.at(i));
+        if (result.length === limit) return result;
+      }
+      return result.concat(rest.slice(0, limit - result.length));
+    },
+    contains(action) {
+      if (other.contains(action)) return true;
+      const data = action.data;
+      const ids = data?.["escortUnitIds"];
+      const src = origins.find(o => o.id === data?.["originEnvironId"]);
+      if (!src || !Array.isArray(ids)) return false;
+      const mask = src.units.reduce((n, id, i) => ids.includes(id) ? n | (1n << BigInt(i)) : n, 0n);
+      const dst = src.destinations.findIndex(id => id === data?.["destinationEnvironId"]);
+      if (!mask || dst < 0) return false;
+      const start = (mask - 1n) * src.stride + BigInt(dst * src.parties.length);
+      return src.parties.some((_, i) => canonicalStringify(src.at(start + BigInt(i))) === canonicalStringify(action));
+    },
+    sample(rng) {
+      let rank = sampleRank(rng, total + BigInt(rest.length));
+      for (const origin of origins) {
+        if (rank < origin.count) return origin.at(rank);
+        rank -= origin.count;
+      }
+      return rest[Number(rank)]!;
+    },
+    categories() {
+      const categories = other.categories();
+      return [{ category: "ops.move", count: Number(total) + (categories.find(c => c.category === "ops.move")?.count ?? 0) },
+        ...categories.filter(c => c.category !== "ops.move")];
+    },
+  };
 }
 
 function enumerateOperativeMoveActions(
@@ -769,11 +796,12 @@ export function buildLegalActionSpace(
             if (typeof id === "string") movedSet.add(id);
           }
         }
-        if (obs.phase !== "character_movement") actions.push(...enumerateMilitaryMoveActions(allEnvirons, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
         if (obs.phase !== "interplanetary_movement" && obs.phase !== "surface_movement_and_landings")
           actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
         actions.push({ type: "ops.move", data: { pass: true } });
-        return createLegalActionSpace(actions);
+        const other = createLegalActionSpace(actions);
+        return obs.phase === "character_movement" ? other :
+          movementSpace(allEnvirons, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role, other);
       }
 
       case "combat.declare": {
@@ -1520,15 +1548,6 @@ export function buildLegalActionSpace(
     }
   }
 
-  // 1. Movement micro-actions for viewer's own revealed unmoved mobile units
-  if (
-    obs.phase === "movement" ||
-    obs.phase === "surface_movement_and_landings" ||
-    obs.phase === "interplanetary_movement"
-  ) {
-    const movedSet = new Set<string>(obs.movedUnitIds ?? []);
-    actions.push(...enumerateMilitaryMoveActions(allEnvirons, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
-  }
   if (obs.phase === "movement" || obs.phase === "character_movement") {
     const movedSet = new Set<string>(obs.movedUnitIds ?? []);
     actions.push(...enumerateOperativeMoveActions(allEnvirons, rules, new Set([...movedSet, ...(obs.movedOperativeIds ?? [])]), role));
@@ -1645,7 +1664,10 @@ export function buildLegalActionSpace(
     data: { fromPhase: obs.phase },
   });
 
-  return createLegalActionSpace(actions);
+  const other = createLegalActionSpace(actions);
+  return obs.phase === "movement" || obs.phase === "surface_movement_and_landings" || obs.phase === "interplanetary_movement"
+    ? movementSpace(allEnvirons, new Set([...(obs.movedUnitIds ?? []), ...(obs.movedOperativeIds ?? [])]), role, other)
+    : other;
 }
 
 /**

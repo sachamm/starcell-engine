@@ -3647,7 +3647,7 @@ export function step<S extends RulesState>(
         }
         return evaluateBonusDrawFormula(formula, {
           extraBonusDraws: extra + (group.bonusDrawDelta ?? 0) +
-            Number(state.missionEventHistory?.includes("grant_extra_bonus_draw") ?? false),
+            (state.missionEventHistory?.filter(flag => flag === "grant_extra_bonus_draw").length ?? 0),
           role: group.role, isCamp: false, groupSize: group.memberIds.length,
           loyalty: ((nextPlanets ?? state.planets)[current.planetId]?.loyalty ?? 0) as LoyaltyLevel,
           coupRating: current.coupRating ?? null,
