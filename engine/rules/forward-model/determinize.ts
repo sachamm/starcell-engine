@@ -467,6 +467,7 @@ export function determinize(
       ? { operativeIntelligenceById }
       : {}),
     ...(Object.keys(operativeStatsById).length > 0 ? { operativeStatsById } : {}),
+    variantFlags: deepCloneJson(rules.ruleset.variantFlags),
     ...(rules.ruleset.tableOverrides !== undefined
       ? { tableOverrides: deepCloneJson(rules.ruleset.tableOverrides) }
       : {}),

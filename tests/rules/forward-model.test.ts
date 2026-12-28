@@ -1133,6 +1133,13 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       new RngChanceSource(deriveDecisionRng("ctrl-recomp-seed", 2, 1)),
     ).state;
 
+    const overridden = step(
+      { ...sim, tableOverrides: { planetControl: { "hegemony_controlled:down:insurgent_only": "insurgent" } } },
+      { type: "ops.move", data: { unitId: "u_ins_sole", destinationEnvironId: "env_2_a" } },
+      new RngChanceSource(deriveDecisionRng("ctrl-recomp-seed", 2, 1)),
+    );
+    assert.equal(overridden.state.planets["planet_2"]!.actualController, "insurgent");
+
     // Authoritative reference check via computeActualController()
     const authOrigin = computeActualController(
       {
@@ -2374,6 +2381,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       new RngChanceSource(deriveDecisionRng("gal-deadline-vp-seed", 2, 1)),
     );
 
+    const contested = step({
+      ...sim, tableOverrides: { planetControl: { "insurgent_controlled:up:zero": "neither",
+        "insurgent_controlled:down:zero": "neither" } },
+      planets: Object.fromEntries(Object.entries(sim.planets).map(([id, planet]) =>
+        [id, { ...planet, actualController: "neither", isCentralGovernmentSeat: true }])),
+    }, { type: "advance_phase" }, new RngChanceSource(deriveDecisionRng("gal-deadline-vp-seed", 2, 1)));
+    assert.equal(contested.outcome?.finalVp.insurgent, 0);
+
     // Build matching authoritative GalacticState for evaluateGalacticVictory() parity check
     const authGalactic = {
       turn: 20,
@@ -2765,6 +2780,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const envId = baseObs.planets[0]!.environs[0]!.id;
     assert.equal(drawRes.state.environs[envId]!.missionGroups[0]!.accumulatedLetters, 2);
     assert.equal(drawRes.events.some((e) => e.kind === "missions.drawn"), true);
+
+    const first = drawRes.state.environs[envId]!;
+    const other = { ...first, id: "other", missionGroups: [
+      { ...first.missionGroups[0]!, id: "other_group", environId: "other" },
+    ] };
+    const stopOther = buildLegalActionSpace(obs, rules, {
+      kind: "missions.drawOrStop", context: { environId: "other", canStopEarly: true },
+    }).enumerate().find(a => a.data?.["decision"] === "stop")!;
+    const partial = step<typeof drawRes.state>(
+      { ...drawRes.state, environs: { ...drawRes.state.environs, other } },
+      stopOther, new RngChanceSource(deriveDecisionRng("missions-draw-seed", 3, 1)),
+    );
+    assert.equal(partial.state.phase, "missions");
+    assert.equal(partial.state.environs["other"]!.missionGroups.length, 0);
+    assert.deepEqual(partial.state.environs[envId], first);
+    assert.deepEqual(partial.state.deck, drawRes.state.deck);
 
     // 2. decision: "stop" clears mission groups, reshuffles deck, and advances to turn_end_heal!
     const stopRes = step(
@@ -5243,6 +5274,17 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     }
     const choice = actions.find(a => (a.data?.["assignments"] as unknown[]).length > 0);
     assert.ok(choice);
+    const sim = determinize(snapshot, rules, {}, deriveDecisionRng("assignment", 1, 1));
+    const chance = new RngChanceSource(deriveDecisionRng("assignment", 2, 1));
+    const assigned = step(sim, choice, chance);
+    const group = Object.values(assigned.state.environs).flatMap(e => e.missionGroups)[0]!;
+    assert.equal(assigned.state.phase, sim.phase);
+    assert.ok(group.memberIds.length > 0);
+    assert.equal(group.accumulatedLetters, 0);
+    const projected = projectSimStateForSide(assigned.state, "insurgent", rules);
+    assert.ok(buildLegalActionSpace(projected, rules).enumerate().some(a =>
+      a.type === "missions.drawOrStop" && a.data?.["environId"] === group.environId));
+    assert.notEqual(step(sim, { type: "missions.assign", data: { assignments: [] } }, chance).state.phase, sim.phase);
     const result = await ins.submitDecision({
       decisionToken: req.decisionToken, action: { kind: req.kind, payload: choice.data! },
     });

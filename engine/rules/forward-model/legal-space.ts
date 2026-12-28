@@ -875,9 +875,10 @@ export function buildLegalActionSpace(
       }
 
       case "missions.drawOrStop": {
-        actions.push({ type: "missions.drawOrStop", data: { decision: "draw" } });
+        const target = typeof ctx["environId"] === "string" ? { environId: ctx["environId"] } : {};
+        actions.push({ type: "missions.drawOrStop", data: { ...target, decision: "draw" } });
         if (ctx["canStopEarly"] === true) {
-          actions.push({ type: "missions.drawOrStop", data: { decision: "stop" } });
+          actions.push({ type: "missions.drawOrStop", data: { ...target, decision: "stop" } });
         }
         return createLegalActionSpace(actions);
       }
@@ -1079,6 +1080,15 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
+  if (role === obs.activeTurnRole && ["mission", "missions", "active_missions"].includes(obs.phase)) {
+    const current = allEnvirons.find(env => env.missionGroups.some(g => g.role === role && !g.aborted));
+    if (current) {
+      return buildLegalActionSpace(obs, rules, {
+        kind: "missions.drawOrStop", context: { environId: current.id, canStopEarly: true },
+      });
+    }
+  }
+
   // 1. Movement micro-actions for viewer's own revealed unmoved mobile units
   if (
     obs.phase === "movement" ||

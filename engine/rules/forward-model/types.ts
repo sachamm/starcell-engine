@@ -167,6 +167,7 @@ export interface RulesState {
   >;
   readonly galacticVpThreshold?: number;
   readonly galacticPlanetClassWeights?: PlanetClassWeightsDef;
+  readonly variantFlags: RulesetConfig["variantFlags"];
   readonly tableOverrides?: Partial<RuleTableMap>;
   readonly persistInspectedMobileVisibility?: boolean;
   /** Shared immutable lookup of Action Card section letters by cardId (5069412719). */
