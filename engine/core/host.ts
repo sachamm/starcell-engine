@@ -2081,12 +2081,21 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     if (prompt === undefined) {
       return null;
     }
+    let context = prompt.context;
+    // Older saves persisted posture prompts without the attack source.
+    if (prompt.kind === "opcombat.posture" && context["source"] === undefined) {
+      const frame = this.#state.frameStack?.find(f => f.frameId === context["frameId"]);
+      if (frame?.kind === "operative_combat" && frame.defenderRole === role &&
+          frame.environId === context["environId"]) {
+        context = { ...context, source: frame.source };
+      }
+    }
     return {
       promptOrdinal: tokenInfo.promptOrdinal,
       decisionToken: tokenInfo.decisionToken,
       kind: prompt.kind,
       deadlinePhase: this.#state.phase,
-      context: projectPromptContext(prompt.kind, prompt.context),
+      context: projectPromptContext(prompt.kind, context),
     };
   }
 

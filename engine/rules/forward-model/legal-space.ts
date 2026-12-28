@@ -1177,6 +1177,11 @@ export function buildLegalActionSpace(
         kind: "missions.drawOrStop", context: { environId: current.id, canStopEarly: (obs.missionDraw?.drawCount ?? 0) > 0 },
       });
     }
+    if (!obs.missionDraw && !allEnvirons.some(env => env.missionGroups.some(g => g.role === role))) {
+      const assignments = buildLegalActionSpace(obs, rules, { kind: "missions.assign", context: {} });
+      // The first option skips assignment. Keep normal phase advancement if it is the only one.
+      if (assignments.enumerate(2).length > 1) return assignments;
+    }
   }
 
   // 1. Movement micro-actions for viewer's own revealed unmoved mobile units

@@ -5613,7 +5613,9 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     }
     const choice = actions.find(a => (a.data?.["assignments"] as unknown[]).length > 0);
     assert.ok(choice);
-    const sim = determinize(snapshot, rules, {}, deriveDecisionRng("assignment", 1, 1));
+    const entry = { ...snapshot, activeDecisionKind: null, hasActiveDecision: false };
+    assert.ok(buildLegalActionSpace(entry, rules).contains(choice));
+    const sim = determinize(entry, rules, {}, deriveDecisionRng("assignment", 1, 1));
     const chance = new RngChanceSource(deriveDecisionRng("assignment", 2, 1));
     const assigned = step(sim, choice, chance);
     const group = Object.values(assigned.state.environs).flatMap(e => e.missionGroups)[0]!;
@@ -5623,6 +5625,10 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const projected = projectSimStateForSide(assigned.state, "insurgent", rules);
     assert.ok(buildLegalActionSpace(projected, rules).enumerate().some(a =>
       a.type === "missions.drawOrStop" && a.data?.["environId"] === group.environId));
+    const stopped = step(assigned.state, {
+      type: "missions.drawOrStop", data: { decision: "stop", environId: group.environId },
+    }, chance);
+    assert.notEqual(stopped.state.phase, sim.phase);
     assert.notEqual(step(sim, { type: "missions.assign", data: { assignments: [] } }, chance).state.phase, sim.phase);
     const result = await ins.submitDecision({
       decisionToken: req.decisionToken, action: { kind: req.kind, payload: choice.data! },

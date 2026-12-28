@@ -587,6 +587,30 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.deepEqual(folded, insBatch.snapshot);
   });
 
+  it("projects the squad source from a saved posture frame only to the defender", async () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "saved-posture");
+    const { catalog } = host.getRoleView("insurgent");
+    const context = { frameId: "combat1", environId: "env_04", round: 1, defenderIds: ["def1"] };
+    const restored = new LocalGameHost({
+      ...host.getStateSnapshot(),
+      activeDecisionWindow: { mode: "single", prompt: {
+        promptId: "posture1", role: "insurgent", kind: "opcombat.posture", context,
+      } },
+      frameStack: [{
+        ...context, kind: "operative_combat", source: "squad", returnStage: "posture",
+        attackerRole: "hegemony", defenderRole: "insurgent", attackerIds: [],
+        activeDefenderIds: [], inactiveDefenderIds: [], weaponMode: null, objective: null,
+        posture: null, modifiers: {}, rolls: null, pendingWoundAllocations: {}, combatCaptiveIds: [],
+      }],
+    }, { catalog });
+    const defender = await restored.createPlayerSession("insurgent").getSnapshot();
+    assert.equal(defender.operativeCombatContext?.["source"], "squad");
+    assert.equal(defender.operativeCombatContext?.["frameId"], undefined);
+    assert.equal((await restored.createPlayerSession("hegemony").getSnapshot()).operativeCombatContext, null);
+  });
+
   it("5068456338: isolates decisionToken counters per seat so extra opponent private prompts produce bit-identical peer decisionTokens", async () => {
     const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
     const loaded = loadCampaignPackFromDir(campaignDir);

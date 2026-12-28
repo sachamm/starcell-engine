@@ -934,6 +934,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         role: frame.defenderRole,
         kind: "opcombat.posture",
         context: {
+          source: frame.source,
           frameId: frame.frameId,
           environId: frame.environId,
           round: frame.round,
