@@ -212,6 +212,7 @@ export interface RulesState {
   readonly waitingOn: readonly { readonly role: Role; readonly waiting: true }[];
   readonly hasActiveDecision: boolean;
   /** Role that owns `activeDecisionKind`/`activeDecisionOrdinal` (never projected to opponent). */
+  readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly orderedCombatEnvironId?: string | null;
   readonly pendingBankGroupIds?: readonly string[];
   readonly activeDecisionOwnerRole?: Role;

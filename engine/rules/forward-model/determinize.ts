@@ -11,6 +11,7 @@
  */
 
 import { deepCloneJson } from "../../core/canonical.js";
+import { projectPromptContext } from "../../core/projection/prompts.js";
 import type { UnitTemplateDef, VictoryScheduleDef } from "../../core/campaign.js";
 import type { HqMode } from "../../core/config.js";
 import type { EnvironId, PlanetId, Role, UnitId, UnitTemplateId } from "../../core/ids.js";
@@ -468,6 +469,7 @@ export function determinize(
         }
       : {}),
     ...(obs.movedOperativeIds !== undefined ? { movedOperativeIds: [...obs.movedOperativeIds] } : {}),
+    ...(obs.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(obs.operativeCombatContext) } : {}),
     ...(obs.missionDraw !== undefined ? { missionDraw: obs.missionDraw && { ...obs.missionDraw } } : {}),
     ...(obs.movedUnitIds !== undefined ? { movedUnitIds: [...obs.movedUnitIds] } : {}),
     ...(obs.resolvedCombatEnvironIds !== undefined
@@ -813,6 +815,10 @@ export function projectSimStateForSide(
     ...(state.movedOperativeIds !== undefined ? {
       movedOperativeIds: state.movedOperativeIds.filter(id =>
         planets.some(p => p.environs.some(e => e.operatives.some(op => op.role === viewerRole && op.id === id)))),
+    } : {}),
+    ...(state.operativeCombatContext !== undefined ? {
+      operativeCombatContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.operativeCombatContext ? projectPromptContext(state.activeDecisionKind, state.operativeCombatContext) : null,
     } : {}),
     ...(state.missionDraw !== undefined ? {
       missionDraw: viewerRole === state.activeTurnRole && state.missionDraw ? { ...state.missionDraw } : null,

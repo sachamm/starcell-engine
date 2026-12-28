@@ -1,0 +1,142 @@
+import type { Role } from "../../core/ids.js";
+import type { DecisionKind } from "../../core/decisions.js";
+import { applyShieldAndMode, clampOpcColumn, lookupSquadProfile, OPC_BREAK_ACTIVE, operativeDiffBaseColumn } from "../queries/tables.js";
+import { lookupOperativeCrtCell } from "../tables/operative-crt.js";
+import { makeDieRollNode } from "./chance.js";
+import type { ActionPayload, ChanceSource, ForwardStepResult, RulesState } from "./types.js";
+
+function ids(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
+/** Resume an encounter from the deciding seat's projected prompt. Keep rolls
+ * and participant lists in the simulation until the round has been settled. */
+export function stepOperativeCombat<S extends RulesState>(
+  state: S, action: ActionPayload, chance: ChanceSource,
+): ForwardStepResult<S> {
+  const data = action.data ?? {};
+  const ctx = state.operativeCombatContext ?? {};
+  const owner = state.activeDecisionOwnerRole ?? state.viewerRole;
+  const engaging = action.type === "opcombat.engage";
+  const attacking = engaging || action.type === "opcombat.resolveDisabled";
+  const defender: Role = attacking ? (owner === "insurgent" ? "hegemony" : "insurgent") : owner;
+  const attacker = defender === "insurgent" ? "hegemony" : "insurgent";
+  const targets = ids(ctx["targetOperativeIds"] ?? ctx["disabledOperativeIds"] ?? ctx["defenderIds"]);
+  const location = ctx["environId"] ?? data["environId"];
+  const env = typeof location === "string" ? state.environs[location] :
+    Object.values(state.environs).find(e => e.operatives.some(o => targets.length
+      ? targets.includes(o.id) : o.role === defender && o.lane === "mission_stack"));
+  const round = typeof ctx["round"] === "number" ? ctx["round"] : 1;
+  const mode = (engaging ? data["mode"] : ctx["mode"]) === "firefight" ? "firefight" : "hand_to_hand";
+  const objective = (engaging ? data["objective"] : ctx["objective"]) === "capture" ? "capture" : "kill";
+  const eliminated = { ...(state.eliminatedOperativesByRole ?? { insurgent: 0, hegemony: 0 }) };
+  let ops = [...(env?.operatives ?? [])];
+  const participants = (role: Role, selected: string[]) => ops.filter(op =>
+    op.role === role && (op.lane === "mission_stack" || op.lane === "military_stack") &&
+    (selected.length ? selected.includes(op.id) : role === attacker || op.lane === "mission_stack"));
+  const attackers = participants(attacker, ids(ctx["attackerIds"])).filter(op => !op.disabledThisPhase);
+  const defenders = participants(defender, targets);
+  const active = defenders.filter(op => !op.disabledThisPhase);
+  const squad = ctx["source"] === "squad";
+  const squadWounds = Number(ctx["squadWounds"] ?? 0);
+  const context = {
+    squadWounds,
+    environId: env?.id, round, mode, objective, source: squad ? "squad" : "operatives",
+    attackerIds: attackers.map(op => op.id), defenderIds: defenders.map(op => op.id),
+    breakOffPolicy: ctx["breakOffPolicy"] ?? "normal",
+  };
+  function result(kind: string, next: DecisionKind | null = null,
+    extra: Record<string, unknown> = {}, role: Role = defender): ForwardStepResult<S> {
+    return {
+      state: {
+        ...state, obsSeq: state.obsSeq + 1, eliminatedOperativesByRole: eliminated,
+        environs: env ? { ...state.environs, [env.id]: { ...env, operatives: ops } } : state.environs,
+        hasActiveDecision: next !== null, activeDecisionOwnerRole: role, activeDecisionKind: next,
+        activeDecisionOrdinal: next ? (state.activeDecisionOrdinal ?? 0) + 1 : null,
+        operativeCombatContext: next ? { ...context, ...extra } : null,
+      } as S,
+      events: [{ kind, data: { environId: env?.id, mode, objective, round } }],
+      terminal: false, outcome: null,
+    };
+  }
+  if (!env || !defenders.length || data["pass"] === true) return result("opcombat.finished");
+  if (action.type === "opcombat.resolveDisabled") {
+    const target = defenders.find(op => op.disabledThisPhase);
+    if (target) {
+      if (data["choice"] === "kill") {
+        ops = ops.filter(op => op.id !== target.id);
+        eliminated[target.role]++;
+      } else {
+        ops = ops.map(op => op.id === target.id ? { ...op, lane: "prisoner" } : op);
+      }
+    }
+    return result("opcombat.disabledResolved");
+  }
+  if (engaging) {
+    if (!active.length) return result("opcombat.engaged", "opcombat.resolveDisabled",
+      { targetOperativeIds: context.defenderIds }, attacker);
+    return result("opcombat.engaged", "opcombat.posture");
+  }
+
+  const strength = (group: typeof ops) => group.reduce((sum, op) =>
+    sum + Math.max(0, (state.operativeStatsById?.[op.id]?.combat ?? 2) - op.wounds), 0);
+  const roll = (label: string) => chance.resolve(makeDieRollNode("opcombat_" + label + "_" + round, 6));
+  let attackerLoss = Number(ctx["attackerLoss"] ?? 0);
+  let defenderLoss = Number(ctx["requiredWounds"] ?? 0);
+  let captures = Number(ctx["captures"] ?? 0);
+  const mil = env.unitIds.reduce((n, id) => n + (state.units[id]?.role === attacker
+    ? state.units[id]!.environCombat : 0), 0);
+  const leader = ops.some(op => op.role === attacker && op.lane === "military_stack" &&
+    !op.disabledThisPhase && (state.operativeStatsById?.[op.id]?.leadership ?? 0) > 0);
+  const squadProfile = squad ? lookupSquadProfile(mil, leader) : null;
+  if (action.type === "opcombat.posture") {
+    const power = squadProfile?.combat ?? strength(attackers);
+    let col = clampOpcColumn(operativeDiffBaseColumn(power - strength(active)) - (objective === "capture" ? 2 : 0));
+    if (data["breakOff"] === "all") {
+      if (roll("break") <= OPC_BREAK_ACTIVE[col]!) return result("opcombat.disengaged");
+      col = clampOpcColumn(col + 1);
+    }
+    const attack = lookupOperativeCrtCell(col, roll("attack"), state.tableOverrides);
+    const counter = lookupOperativeCrtCell(col, roll("defense"), state.tableOverrides);
+    defenderLoss = applyShieldAndMode(attack.defenderWounds, 0, mode).finalWounds;
+    attackerLoss = applyShieldAndMode(counter.attackerWounds, 0, mode).finalWounds;
+    captures = objective === "capture" ? Number(attack.defenderCapture) + Number(counter.attackerCapture) : 0;
+    if (active.length > 1 && defenderLoss > 0) {
+      return result("opcombat.rolled", "opcombat.allocateWounds", {
+        requiredWounds: defenderLoss, targetOperativeIds: active.map(op => op.id), attackerLoss, captures,
+      });
+    }
+  }
+  const allocations = data["allocations"] as Record<string, number> | undefined;
+  const wounds = new Map<string, number>();
+  for (const [i, op] of attackers.entries()) {
+    if (!squad) wounds.set(op.id, Math.floor(attackerLoss / attackers.length) + Number(i < attackerLoss % attackers.length));
+  }
+  for (const op of active) wounds.set(op.id, allocations?.[op.id] ?? (active.length === 1 ? defenderLoss : 0));
+  ops = ops.filter(op => {
+    const killed = wounds.has(op.id) && op.wounds + wounds.get(op.id)! >= (state.operativeStatsById?.[op.id]?.endurance ?? 3);
+    if (killed) eliminated[op.role]++;
+    return !killed;
+  });
+  const alive = squadProfile ? squadWounds + attackerLoss < squadProfile.endurance :
+    attackers.some(a => ops.includes(a));
+  const pool = active.filter(op => ops.includes(op));
+  const captured = new Set<string>();
+  while (alive && captures > 0 && pool.length) {
+    const index = pool.length === 1 ? 0 : chance.resolve(makeDieRollNode("opcombat_capture_" + captures, pool.length)) - 1;
+    captured.add(pool.splice(index, 1)[0]!.id);
+    captures--;
+  }
+  ops = ops.map(op => {
+    if (!wounds.has(op.id)) return op;
+    const captive = captured.has(op.id);
+    return { ...op, wounds: op.wounds + wounds.get(op.id)!, ...(captive ? { lane: "prisoner" as const } : {}) };
+  });
+  const survivors = participants(defender, context.defenderIds);
+  if (!alive || !survivors.length) return result("opcombat.finished");
+  return result("opcombat.roundResolved", "opcombat.posture", {
+    squadWounds: squad ? squadWounds + attackerLoss : 0,
+    round: round + 1, defenderIds: survivors.map(op => op.id),
+    attackerIds: participants(attacker, context.attackerIds).map(op => op.id),
+  });
+}

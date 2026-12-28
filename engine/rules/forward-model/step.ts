@@ -13,6 +13,7 @@
  *   and `EnumeratingChanceSource`).
  */
 
+import { stepOperativeCombat } from "./operative-combat.js";
 import type { ActionPayload } from "../../core/actions.js";
 import type { InstantVictoryPredicate } from "../../core/campaign.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../core/config.js";
@@ -1296,6 +1297,11 @@ export function step<S extends RulesState>(
   const events: ForwardModelEvent[] = [];
 
   switch (action.type) {
+    case "opcombat.engage":
+    case "opcombat.posture":
+    case "opcombat.allocateWounds":
+    case "opcombat.resolveDisabled":
+      return stepOperativeCombat(state, action, chance);
     case "ops.begin_movement": {
       // 5069363202: Keep movement phase active after ops.begin_movement and transition prompt to ops.move
       const nextState = {
@@ -1892,14 +1898,17 @@ export function step<S extends RulesState>(
       );
 
       // Compute best military-stack leader rating per role for CRT leadership & terrain checks (5068790372)
+      const leaders: Partial<Record<Role, string>> = {};
       let insLeaderRating = 0;
       let hegLeaderRating = 0;
       for (const op of env.operatives) {
         if (op.lane !== "military_stack" || op.disabledThisPhase) continue;
         const rating = state.operativeStatsById?.[op.id]?.leadership ?? 0;
         if (rating <= 0) continue;
-        if (op.role === "insurgent") insLeaderRating = Math.max(insLeaderRating, rating);
-        else hegLeaderRating = Math.max(hegLeaderRating, rating);
+        if (rating <= (op.role === "insurgent" ? insLeaderRating : hegLeaderRating)) continue;
+        leaders[op.role] = op.id;
+        if (op.role === "insurgent") insLeaderRating = rating;
+        else hegLeaderRating = rating;
       }
 
       const profile = buildMilitaryCombatProfile({
@@ -1966,7 +1975,8 @@ export function step<S extends RulesState>(
       const remInsCount = remainingUnitIds.filter((id) => nextUnits[id]?.role === "insurgent").length;
       const remHegCount = remainingUnitIds.filter((id) => nextUnits[id]?.role === "hegemony").length;
 
-      let nextEnvOps = env.operatives;
+      let nextEnvOps: RulesEnvironState["operatives"] = env.operatives.map(op =>
+        leaders[op.role] === op.id ? { ...op, actedThisTurn: true } : op);
       let nextEliminated = state.eliminatedOperativesByRole;
 
       for (const exposedRole of ["insurgent", "hegemony"] as const) {
@@ -2798,6 +2808,14 @@ export function step<S extends RulesState>(
         return { state, events, terminal: false, outcome: null };
       }
       if (decision === "stop") {
+        // Resolve earned results through the same completion path as end-of-limit
+        // cleanup, without reserving any bonus cards.
+        if (current?.missionGroups.some(g => {
+          const def = state.missionDefsByKey?.[g.role + ":" + g.missionCode];
+          return g.role === state.activeTurnRole && !g.aborted && def && g.accumulatedLetters >= def.minLetters;
+        })) {
+          return step(state, { type: "missions.bonusOrder", data: { environId: current.id, groupIds: [] } }, chance);
+        }
         const nextEnvirons = { ...state.environs };
         const env = targetEnvironId && nextEnvirons[targetEnvironId];
         if (env) {

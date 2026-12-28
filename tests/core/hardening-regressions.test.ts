@@ -548,7 +548,7 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
                 kind: "ops.reorganize_done",
                 actorRole: "insurgent" as const,
                 visibility: "insurgent" as const,
-                payload: { summary: "Reorganized" },
+                payload: { summary: "Reorganized", ...(nextSeq > 1 ? { causalParentGlobalSeq: 1 } : {}) },
               },
             ],
           },
@@ -594,6 +594,22 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
     ).ok,
     true,
   );
+
+  // A child emitted after reload must point at the same viewer-local parent.
+  const savedParent = host.exportSave();
+  const resumed = new LocalGameHost(makeState(), { kernel, sessionMode: "solo", humanRole: "insurgent" });
+  resumed.importSave(savedParent);
+  const resumedSeat = resumed.createSeatClient("insurgent");
+  const resumedView = await resumedSeat.getView();
+  assert.ok((await resumedSeat.submit({
+    expectedView: resumedView.view,
+    promptId: resumedView.observed.visiblePrompts![0]!.promptId,
+    action: { kind: "ops.reorganize", payload: {} },
+  })).ok);
+  const linked = resumed.getObservationBatch("insurgent", 0).events.filter(e => e.kind === "ops.reorganize_done");
+  assert.equal(linked.length, 2);
+  assert.equal(linked[1]!.causeSeq, linked[0]!.seq);
+  assert.ok(!resumed.getObservationBatch("hegemony", 0).events.some(e => e.kind === "ops.reorganize_done"));
 
   // Undo -> undo event seq 2, allocator nextEventSeq = 3
   const v1 = await ins.getView();

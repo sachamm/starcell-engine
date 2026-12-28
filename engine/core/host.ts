@@ -1425,7 +1425,19 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#v2ActiveDecisionTokensByRole = stagedV2.activeDecisionTokensByRole;
       this.#v2TokenCounterByRole = stagedV2.tokenCounterByRole;
       this.#v2ForwardedEventCountByRole = stagedV2.forwardedEventCountByRole;
-      this.#v2DomainSeqToV2SeqByRole = { insurgent: new Map(), hegemony: new Map() };
+      // Forwarded domain events have a summary and actorRole. Snapshot and
+      // delta events interleave with them but do not consume a domain sequence.
+      for (const role of CANONICAL_ROLE_ORDER) {
+        const mapping = new Map<number, number>();
+        const projected = this.#projectedEventsByRole[role];
+        for (const event of stagedV2.eventsByRole[role]) {
+          if (mapping.size >= stagedV2.forwardedEventCountByRole[role]) break;
+          if (!Object.hasOwn(event.body, "actorRole") || !Object.hasOwn(event.body, "summary")) continue;
+          const entry = projected[mapping.size];
+          if (entry) mapping.set(entry.seq, event.seq);
+        }
+        this.#v2DomainSeqToV2SeqByRole[role] = mapping;
+      }
       this.#concessionOutcome = stagedV2.concessionOutcome;
       this.#notifyRoles(CANONICAL_ROLE_ORDER, beforeEventCursors);
       // Notify V2 session subscribers for BOTH roles with the restored batch (5068566668).
@@ -1891,6 +1903,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       frame.kind === "mission_environ" && frame.phasingRole === role);
     const baseV2 = toObservedStateV2(legacy, {
       movedOperativeIds,
+      operativeCombatContext: wireReq?.kind.startsWith("opcombat.") ? wireReq.context : null,
       missionDraw: mission?.kind === "mission_environ" ? {
         environId: mission.environId, drawCount: mission.drawCount, drawLimit: mission.drawLimit,
       } : null,

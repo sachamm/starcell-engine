@@ -49,8 +49,14 @@ function mayMeetMissionPrerequisites(
       case "actor_role": return role === c.role;
       case "actor_kind": return c.is === (members.length ? "operative_group" : "camp");
       case "actor_has_tag": return actor?.tags?.includes(c.tag) ?? false;
-      case "actor_min_stat":
-      case "group_any_min_stat": return actor !== undefined && getBaseStat(actor, c.stat) >= c.min;
+      case "actor_min_stat": return actor !== undefined && getBaseStat(actor, c.stat) >= c.min;
+      case "group_any_min_stat": return members.some(id => {
+        const member = rules.catalog.characters.find(ch => ch.id === id);
+        if (!member) return false;
+        const wounds = c.useEffective && c.stat === "combat"
+          ? env.operatives.find(op => op.id === id)?.wounds ?? 0 : 0;
+        return Math.max(0, getBaseStat(member, c.stat) - wounds) >= c.min;
+      });
       case "mission_code_in": return c.codes.includes(mission.code);
       case "planet_control_state": return c.states.some(s => s === planet.controlState);
       case "planet_controlled_by": return planet.actualController ===
@@ -1145,6 +1151,9 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
+  if (obs.activeDecisionKind?.startsWith("opcombat.") && obs.operativeCombatContext) {
+    return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.operativeCombatContext });
+  }
   if (obs.activeDecisionKind === "combat.declare" && obs.decisionTargetId) {
     return buildLegalActionSpace(obs, rules, {
       kind: "combat.declare", context: { environId: obs.decisionTargetId },
