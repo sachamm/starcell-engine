@@ -44,7 +44,9 @@ export function stepOperativeCombat<S extends RulesState>(
   const residents = source === "hostile_residents"
     ? state.speciesProfiles?.find(s => s.id === ctx["speciesId"]) : undefined;
   const priorWounds = Number(ctx["creatureWounds"] ?? ctx["squadWounds"] ?? 0);
+  const combatCaptiveIds = ids(ctx["combatCaptiveIds"]);
   const context = {
+    combatCaptiveIds,
     creatureWounds: priorWounds,
     ...(creature && { creatureId: creature.id }),
     ...(residents && { speciesId: residents.id }),
@@ -166,13 +168,17 @@ export function stepOperativeCombat<S extends RulesState>(
     captures--;
   }
   ops = ops.map(op => {
+    if (!alive && op.role === defender && op.lane === "prisoner" && combatCaptiveIds.includes(op.id)) {
+      return { ...op, lane: "mission_stack" as const, guardedById: null };
+    }
     if (!wounds.has(op.id)) return op;
     const captive = captured.has(op.id);
-    return { ...op, wounds: op.wounds + wounds.get(op.id)!, ...(captive ? { lane: "prisoner" as const } : {}) };
+    return { ...op, wounds: op.wounds + wounds.get(op.id)!, ...(captive ? { lane: "prisoner" as const, detected: false } : {}) };
   });
   const survivors = participants(defender, context.defenderIds);
   if (!alive || !survivors.length || (creature?.maxRounds !== undefined && round >= creature.maxRounds)) return result("opcombat.finished");
   return result("opcombat.roundResolved", "opcombat.posture", {
+    combatCaptiveIds: [...combatCaptiveIds, ...captured],
     creatureWounds: endurance !== undefined ? priorWounds + attackerLoss : 0,
     round: round + 1, defenderIds: survivors.map(op => op.id),
     attackerIds: attackers.filter(a => ops.some(op => op.id === a.id)).map(op => op.id),

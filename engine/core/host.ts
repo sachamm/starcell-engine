@@ -2092,6 +2092,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         context = {
           ...context, source: frame.source, mode: frame.weaponMode, objective: frame.objective,
           creatureId: frame.modifiers["creatureId"], speciesId: frame.modifiers["speciesId"],
+          ...(frame.combatCaptiveIds.length ? { combatCaptiveIds: frame.combatCaptiveIds } : {}),
           creatureWounds: frame.modifiers["creatureWounds"],
           attackerLoss: pending?.["totalAttWounds"], captures: pending?.["totalCaptures"],
         };

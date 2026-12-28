@@ -150,6 +150,62 @@ export function createLegalActionSpace(actions: readonly ActionPayload[]): Legal
   };
 }
 
+interface MissionAssignment {
+  readonly environId: string;
+  readonly missionCode: string;
+  readonly memberIds: readonly string[];
+  readonly isCamp?: boolean;
+  readonly targetOperativeId?: string;
+}
+
+// Each environ independently commits its stack, its camp, both (different codes),
+// or neither. Keep the product implicit for bounded search and random sampling.
+function missionAssignmentSpace(groups: MissionAssignment[][]): LegalActionSpace {
+  const choices = groups.map(group => {
+    const pairs = group.filter(a => !a.isCamp).flatMap(stack =>
+      group.filter(a => a.isCamp && a.missionCode !== stack.missionCode).map(camp => [stack, camp]));
+    return [...pairs, ...group.map(a => [a]), []];
+  });
+  const count = choices.reduce((n, options) => n * options.length, 1);
+  const payload = (assignments: MissionAssignment[]): ActionPayload =>
+    ({ type: "missions.assign", data: { assignments } });
+  return {
+    enumerate(limit = count) {
+      if (!Number.isInteger(limit) || limit < 0) throw new RangeError("limit must be a non-negative integer.");
+      if (!limit) return [];
+      // Skip first, then full plans before partial ones. The last product entry is all-skip.
+      const result = [payload([])];
+      for (let index = 0; result.length < Math.min(count, limit); index++) {
+        let cursor = index;
+        result.push(payload(choices.flatMap(options => {
+          const choice = options[cursor % options.length]!;
+          cursor = Math.floor(cursor / options.length);
+          return choice;
+        })));
+      }
+      return result;
+    },
+    contains(action) {
+      const assignments = action.data?.["assignments"];
+      if (!Array.isArray(assignments)) return false;
+      const plan: MissionAssignment[] = [];
+      for (const options of choices) {
+        const id = options[0]![0]!.environId;
+        const local = assignments.filter(a => a?.environId === id);
+        const key = canonicalStringify(local);
+        const match = options.find(option => canonicalStringify(option) === key);
+        if (!match) return false;
+        plan.push(...match);
+      }
+      return canonicalStringify(action) === canonicalStringify(payload(plan));
+    },
+    sample(rng) {
+      return payload(choices.flatMap(options => options[rng.nextInt(options.length)]!));
+    },
+    categories: () => [{ category: "missions.assign", count }],
+  };
+}
+
 function enumerateMilitaryMoveActions(
   allEnvirons: readonly ObservedStateV2["planets"][number]["environs"][number][],
   movedSet: ReadonlySet<string>,
@@ -961,7 +1017,7 @@ export function buildLegalActionSpace(
       }
 
       case "missions.assign": {
-        actions.push({ type: "missions.assign", data: { assignments: [] } });
+        const groups: MissionAssignment[][] = [];
         const camps = ctx["usableCampEnvironIds"];
         const missions = rules.catalog.missions.filter(m =>
           m.role === role && m.availableTiers.includes(rules.ruleset.tier));
@@ -972,6 +1028,7 @@ export function buildLegalActionSpace(
             const camp = role === "insurgent" && env.hasInsurgentCamp &&
               (!Array.isArray(camps) || camps.includes(env.id));
             if (!members.length && !camp) continue;
+            const options: MissionAssignment[] = [];
             const targets = env.operatives.filter(o => o.role !== role &&
               (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected)));
             for (const mission of missions) {
@@ -988,13 +1045,14 @@ export function buildLegalActionSpace(
                     ...(isCamp && { isCamp }),
                     ...(target && { targetOperativeId: target.id }),
                   };
-                  actions.push({ type: "missions.assign", data: { assignments: [assignment] } });
+                  options.push(assignment);
                 }
               }
             }
+            if (options.length) groups.push(options);
           }
         }
-        return createLegalActionSpace(actions);
+        return missionAssignmentSpace(groups);
       }
 
       case "missions.chooseEnviron": {

@@ -2375,6 +2375,32 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const posture = buildLegalActionSpace(projectSimStateForSide(engaged.state, "insurgent", rules), rules);
     const rolled = step(engaged.state, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([5, 5]));
     assert.equal(rolled.state.activeDecisionKind, "opcombat.allocateWounds");
+    // Resume a capture round, then eliminate its sole attacker in the next round.
+    const current = rolled.state.environs[env.id]!;
+    const firstRound = step<typeof rolled.state>({
+      ...rolled.state, environs: { ...rolled.state.environs, [env.id]: { ...current, operatives: [
+        ...current.operatives, { ...env.operatives[1]!, id: "prior", lane: "prisoner" },
+      ] } },
+      operativeCombatContext: { ...rolled.state.operativeCombatContext, objective: "capture",
+        attackerLoss: 0, captures: 1, requiredWounds: 1 },
+    }, { type: "opcombat.allocateWounds", data: { allocations: { op_inferior_def: 1 } } },
+    EnumeratingChanceSource.withFixedChoices([0])).state;
+    assert.equal(firstRound.activeDecisionKind, "opcombat.posture");
+    const resumed = projectSimStateForSide(firstRound, "insurgent", rules);
+    assert.deepEqual(resumed.operativeCombatContext?.["combatCaptiveIds"], ["op_inferior_def"]);
+    assert.equal(projectSimStateForSide(firstRound, "hegemony", rules).operativeCombatContext, null);
+    const lastRound = step({ ...firstRound,
+      operativeStatsById: { op_weak_searcher: { combat: 1, intelligence: 1, endurance: 1 },
+        second: { combat: 8, intelligence: 1, endurance: 5 } },
+    }, { type: "opcombat.posture", data: { breakOff: "none" } },
+    EnumeratingChanceSource.withFixedChoices([0, 0])).state;
+    const survivors = lastRound.environs[env.id]!.operatives;
+    assert.ok(!survivors.some(op => op.id === "op_weak_searcher"));
+    assert.equal(survivors.find(op => op.id === "op_inferior_def")?.lane, "mission_stack");
+    assert.equal(survivors.find(op => op.id === "op_inferior_def")?.wounds, 1);
+    assert.equal(survivors.find(op => op.id === "prior")?.lane, "prisoner");
+    assert.equal(lastRound.operativeCombatContext, null);
+
     const mental: typeof engaged.state = {
       ...engaged.state,
       creatures: [{ id: "wisp", combat: 5, endurance: 8, attackStat: "intelligence" }] as never,
@@ -5653,6 +5679,32 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.ok(buildLegalActionSpace(view, groupRules, req).enumerate().some(a =>
         (a.data?.["assignments"] as { memberIds: string[] }[])[0]?.memberIds.length === 2));
     }
+    const jointRules: PublicRules = { ...groupRules, catalog: { ...groupRules.catalog,
+      missions: [{ ...groupRules.catalog.missions[0]!, assignPrerequisites: [] }],
+    } };
+    const base = snapshot.planets[0]!;
+    const jointView: ObservedStateV2 = { ...snapshot, planets: [{ ...base,
+      environs: jointRules.catalog.characters.map((c, i) => ({
+        ...base.environs[0]!, id: "env" + i, hasInsurgentCamp: false, missionGroups: [], military: [],
+        operatives: [{ id: c.id, role: "insurgent", environId: "env" + i, lane: "mission_stack",
+          wounds: 0, detected: false, actedThisTurn: false, disabledThisPhase: false,
+          ownedPossessionIds: [], possessionCount: 0, transportId: null, guardedById: null }],
+      })),
+    }] };
+    const space = buildLegalActionSpace(jointView, jointRules, req);
+    assert.deepEqual(space.categories(), [{ category: "missions.assign", count: 4 }]);
+    const plans = space.enumerate();
+    assert.equal(plans.length, 4);
+    assert.deepEqual(space.enumerate(2), plans.slice(0, 2));
+    assert.ok(plans.every(plan => space.contains(plan)));
+    assert.ok(space.contains(space.sample(deriveDecisionRng("joint", 1, 1))));
+    const both = plans[1]!;
+    const orders = both.data?.["assignments"] as { environId: string }[];
+    assert.deepEqual(orders.map(o => o.environId), ["env0", "env1"]);
+    assert.ok(!space.contains({ type: both.type, data: { assignments: [orders[0], orders[0]] } }));
+    const committed = step(determinize(jointView, jointRules, {}, deriveDecisionRng("joint", 2, 1)),
+      both, EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.deepEqual(Object.values(committed.environs).map(e => e.missionGroups.length), [1, 1]);
     const campView = {
       ...snapshot,
       planets: snapshot.planets.map(p => ({

@@ -230,7 +230,10 @@ export function adaptV1Agent(
           v1Memory: starAgent.snapshotMemory(),
         };
       } else {
-        const candidates = request.legalActions.enumerate();
+        const candidates = request.legalActions.enumerate(
+          request.legalActions.categories().some(c => c.category === "missions.assign")
+            ? Math.max(2, ctx.work.maxSearchNodes) : undefined,
+        );
         if (candidates.length === 0) {
           selected = { type: "advance_phase", data: { fromPhase: request.observed.phase } };
         } else if (request.legacyObserved !== undefined) {
