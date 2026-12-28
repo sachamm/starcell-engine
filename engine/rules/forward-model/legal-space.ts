@@ -175,6 +175,56 @@ function sampleRank(rng: AgentRng, size: bigint): bigint {
   }
 }
 
+// Count weak compositions by remaining targets and wounds. Unrank just the
+// requested candidates, trying a balanced split first at each position.
+function woundAllocationSpace(targets: readonly string[], wounds: number): LegalActionSpace {
+  const type = "opcombat.allocateWounds";
+  const ways: bigint[][] = [Array.from({ length: wounds + 1 }, (_, w) => w === 0 ? 1n : 0n)];
+  for (let n = 1; n <= targets.length; n++) {
+    const row = [1n];
+    for (let w = 1; w <= wounds; w++) row.push(row[w - 1]! + ways[n - 1]![w]!);
+    ways.push(row);
+  }
+  const count = ways[targets.length]![wounds]!;
+  function at(rank: bigint): ActionPayload {
+    let left = wounds;
+    const allocations: Record<string, number> = {};
+    for (const [i, id] of targets.entries()) {
+      const n = targets.length - i;
+      const balanced = Math.ceil(left / n);
+      for (let j = 0; j <= left; j++) {
+        const assigned = (balanced + j) % (left + 1);
+        const size = ways[n - 1]![left - assigned]!;
+        if (rank < size) {
+          if (assigned) allocations[id] = assigned;
+          left -= assigned;
+          break;
+        }
+        rank -= size;
+      }
+    }
+    return { type, data: { allocations } };
+  }
+  return {
+    enumerate(limit = Number(count)) {
+      if (!Number.isInteger(limit) || limit < 0) throw new RangeError("limit must be a non-negative integer.");
+      return Array.from({ length: Math.min(limit, Number(count)) }, (_, i) => at(BigInt(i)));
+    },
+    contains(action) {
+      const map = action.data?.["allocations"];
+      if (action.type !== type || !map || typeof map !== "object" || Array.isArray(map)) return false;
+      let sum = 0;
+      for (const [id, value] of Object.entries(map)) {
+        if (!targets.includes(id) || !Number.isInteger(value) || value < 0) return false;
+        sum += value;
+      }
+      return sum === wounds;
+    },
+    sample: rng => at(sampleRank(rng, count)),
+    categories: () => [{ category: type, count: Number(count) }],
+  };
+}
+
 interface MissionAssignment {
   readonly environId: string;
   readonly missionCode: string;
@@ -1235,24 +1285,7 @@ export function buildLegalActionSpace(
           rawWounds <= 100
             ? rawWounds
             : 0;
-        if (targets.length > 0 && requiredWounds > 0) {
-          const evenMap: Record<string, number> = {};
-          for (const id of targets) evenMap[id] = 0;
-          for (let i = 0; i < requiredWounds; i += 1) {
-            const tid = targets[i % targets.length]!;
-            evenMap[tid] = (evenMap[tid] ?? 0) + 1;
-          }
-          actions.push({ type: "opcombat.allocateWounds", data: { allocations: evenMap } });
-          for (const tid of targets) {
-            actions.push({
-              type: "opcombat.allocateWounds",
-              data: { allocations: { [tid]: requiredWounds } },
-            });
-          }
-        } else {
-          actions.push({ type: "opcombat.allocateWounds", data: { allocations: {} } });
-        }
-        return createLegalActionSpace(actions);
+        return woundAllocationSpace([...new Set(targets)], targets.length ? requiredWounds : 0);
       }
 
       case "item.respond": {

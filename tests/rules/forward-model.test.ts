@@ -2499,6 +2499,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.ok((allocated.operativeCombatContext?.["defenderIds"] as string[]).includes("inactive"));
     const rolled = step(engaged.state, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([5, 5]));
     assert.equal(rolled.state.activeDecisionKind, "opcombat.allocateWounds");
+    const wounds = buildLegalActionSpace(projectSimStateForSide(rolled.state, "insurgent", rules), rules, { kind: "opcombat.allocateWounds", context: {
+      targetOperativeIds: ["injured", "left", "right"], requiredWounds: 2,
+    } });
+    assert.equal(wounds.enumerate().length, 6);
+    assert.ok(wounds.contains({ type: "opcombat.allocateWounds", data: { allocations: { left: 1, right: 1 } } }));
+    assert.ok(wounds.contains({ type: "opcombat.allocateWounds", data: { allocations: { injured: 0, left: 1, right: 1 } } }));
+    assert.ok(wounds.enumerate().every(a => wounds.contains(a)));
+    assert.ok(!wounds.contains({ type: "opcombat.allocateWounds", data: { allocations: { injured: -1, left: 3 } } }));
     // Resume a capture round, then eliminate its sole attacker in the next round.
     const current = rolled.state.environs[env.id]!;
     const interrupted = step<SimState>({ ...engaged.state, environs: { ...engaged.state.environs,
@@ -7074,6 +7082,11 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       .planets[0]!.environs[0]!.military.filter(m => m.role === "hegemony").map(m => m.kind);
     assert.deepEqual(visible(intel.turn), ["revealed_unit", "revealed_unit"]);
     assert.deepEqual(visible(intel.turn + 1), ["concealed_stack"]);
+    const projectedIntel = projectSimStateForSide(intel, "insurgent", rules);
+    const restoredIntel = determinize(projectedIntel, rules, {}, deriveDecisionRng("temporary", 1, 1));
+    const laterIntel = projectSimStateForSide({ ...restoredIntel, turn: intel.turn + 1 }, "insurgent", rules);
+    assert.deepEqual(laterIntel.planets[0]!.environs[0]!.military.filter(m => m.role === "hegemony")
+      .map(m => m.kind), ["concealed_stack"]);
     const raid = catalog.actionCards!.find(c => c.id === "card_26")!;
     const raidState: SimState = { ...both, cardEvents: [raid], actionCardLettersById: {
       [raid.id]: { urban: ["I"], wild: [], special: [] } }, deck: { ...both.deck!, drawPile: [raid.id] } };
@@ -7197,6 +7210,18 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(engagedSquad.activeDecisionKind, "opcombat.posture");
     assert.equal(engagedSquad.operativeCombatContext?.["objective"], "capture");
     assert.equal(interrupted.state.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 0);
+    const live = projectSimStateForSide(engagedSquad, "insurgent", itemRules);
+    assert.equal(live.missionDraw?.interruptedCardId, card.id);
+    assert.equal(projectSimStateForSide(engagedSquad, "hegemony", itemRules).missionDraw, null);
+    const restoredCombat = determinize({ ...live, deckSummary: {
+      drawPileCount: 0, discardPileCount: 0, resolvingCount: 1, reservedBonusCount: 0,
+    } }, itemRules, {}, deriveDecisionRng("live-combat", 1, 1));
+    const afterCombat = step(restoredCombat, { type: "opcombat.posture", data: { breakOff: "all" } },
+      EnumeratingChanceSource.withFixedChoices([0, 0, 0])).state;
+    assert.equal(afterCombat.deck?.resolvingCount, 0);
+    assert.equal(afterCombat.deck?.discardPileCount, 1);
+    assert.equal(afterCombat.activeDecisionKind, "missions.bankOrContinue");
+    assert.equal(afterCombat.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 1);
     const resumed = step(engagedSquad, { type: "opcombat.posture", data: { breakOff: "all" } },
       EnumeratingChanceSource.withFixedChoices([0, 0, 0]));
     assert.equal(resumed.state.missionDraw?.drawCount, 1);

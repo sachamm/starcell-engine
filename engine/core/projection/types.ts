@@ -22,6 +22,7 @@ import type { UndoStatus } from "../undo.js";
 
 export interface ObservedRevealedUnit {
   readonly kind: "revealed_unit";
+  readonly revealedThroughTurn?: number;
   readonly unitId: UnitId;
   readonly templateId: UnitTemplateId;
   readonly role: Role;

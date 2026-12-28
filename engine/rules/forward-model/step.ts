@@ -3640,6 +3640,11 @@ export function step<S extends RulesState>(
       }
 
       let nextDeck = state.deck;
+      if (decision === "resume" && nextDeck?.resolvingCount && nextDeck.outsideDrawPile[0] === state.pendingMissionCard) {
+        nextDeck = { ...nextDeck, resolvingCount: nextDeck.resolvingCount - 1,
+          discardPileCount: nextDeck.discardPileCount + 1,
+          outsideDrawPile: [...nextDeck.outsideDrawPile.slice(1), ...nextDeck.outsideDrawPile.slice(0, 1)] };
+      }
       const takeCard = (batch?: string[]): string | undefined => {
         if (!nextDeck) return "draw_" + chance.resolve(makeDieRollNode("mission_draw_card", 6));
         if (!nextDeck.drawPile.length && nextDeck.discardPileCount > 0) {

@@ -194,6 +194,22 @@ test("mission event history remains private to the phasing seat at a live draw",
   assert.deepEqual(host.getObservedStateV2("hegemony").missionEventHistory, []);
 });
 
+test("live mission combat carries the interrupted card only for the phasing player", () => {
+  const { kernel, makeState } = loadSandbox();
+  const host = new LocalGameHost({
+    ...makeState("encounter"), phase: "mission", activeTurnRole: "insurgent",
+    frameStack: [{ kind: "mission_environ", frameId: "mission", phasingRole: "insurgent",
+      environId: "env_01", remainingGroupIds: ["group"], drawCount: 1, drawLimit: 3, stopReason: null,
+      bonusEligible: true, seenEventIds: [], resolvedConflictGroups: [] },
+      { kind: "mission_card", frameId: "card", cardId: "card_13", environId: "env_01",
+        letterCursor: 0, eventCursor: 1, processedTargetIds: [], pendingMultiGroupCompletionIds: [] }],
+    activeDecisionWindow: { mode: "single", prompt: { kind: "opcombat.posture", role: "insurgent",
+      promptId: "combat", context: { environId: "env_01" } } },
+  }, { kernel });
+  assert.equal(host.getObservedStateV2("insurgent").missionDraw?.interruptedCardId, "card_13");
+  assert.equal(host.getObservedStateV2("hegemony").missionDraw, null);
+});
+
 test("a second live search declaration retains the completed search in the rollout", () => {
   const { kernel, makeState } = loadSandbox();
   const frame: SearchFrame = {

@@ -294,10 +294,10 @@ export function determinize(
         if (mil.kind === "revealed_unit") {
           unitIds.push(mil.unitId);
           const tpl = templateMap.get(mil.templateId);
-          // Preserve military concealment for viewer's OWN units unless publicly non-hidden;
-          // opponent-visible units that are already `revealed_unit` stay revealed.
-          const isPubliclyRevealed =
-            mil.role !== obs.viewerRole || (tpl !== undefined && !tpl.hiddenStrength);
+          const temporary = mil.revealedThroughTurn !== undefined && mil.role !== obs.viewerRole &&
+            !(mil.mobile && (rules.ruleset.variantFlags.keepMobileRevealed ||
+              rules.ruleset.variantFlags.persistInspectedMobileVisibility));
+          const isPubliclyRevealed = !temporary && (mil.role !== obs.viewerRole || (tpl !== undefined && !tpl.hiddenStrength));
           units[mil.unitId] = {
             id: mil.unitId,
             templateId: mil.templateId,
@@ -307,6 +307,7 @@ export function determinize(
             environCombat: mil.environCombat,
             mobile: mil.mobile,
             revealed: isPubliclyRevealed,
+            ...(temporary && { revealedThroughTurn: mil.revealedThroughTurn }),
           };
         } else {
           const stackKey = `${env.id}::${mil.role}`;
@@ -433,7 +434,8 @@ export function determinize(
   const item = obs.itemResponseContext;
   const option = obs.optionContext;
   const force = obs.activeDecisionKind === "event.chooseForce" ? obs.operativeCombatContext : null;
-  let pendingMissionCard: string | undefined;
+  let pendingMissionCard = obs.activeDecisionKind?.startsWith("opcombat.") && obs.viewerRole === obs.activeTurnRole
+    ? obs.missionDraw?.interruptedCardId : undefined;
   const eventTarget = obs.activeDecisionKind === "missions.chooseTarget" && option && !option["groupId"];
   if (force || eventTarget || option?.["eventId"] || (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"]))) {
     const env = environs[String(force?.["environId"] ?? option?.["environId"] ?? item?.["environId"])];
@@ -448,17 +450,17 @@ export function determinize(
     }) ?? [];
     if (candidates.length) {
       pendingMissionCard = candidates[candidates.length === 1 ? 0 : rng.nextInt(candidates.length)]!.id;
-      if (deck && deck.resolvingCount && deck.outsideDrawPile[0] !== pendingMissionCard) {
-        const drawPile = [...deck.drawPile];
-        const outsideDrawPile = [...deck.outsideDrawPile];
-        const index = drawPile.indexOf(pendingMissionCard);
-        if (index >= 0) drawPile[index] = outsideDrawPile[0]!;
-        const outsideIndex = outsideDrawPile.indexOf(pendingMissionCard);
-        if (outsideIndex > 0) outsideDrawPile[outsideIndex] = outsideDrawPile[0]!;
-        outsideDrawPile[0] = pendingMissionCard;
-        deck = { ...deck, drawPile, outsideDrawPile };
-      }
     }
+  }
+  if (pendingMissionCard && deck && deck.resolvingCount && deck.outsideDrawPile[0] !== pendingMissionCard) {
+    const drawPile = [...deck.drawPile];
+    const outsideDrawPile = [...deck.outsideDrawPile];
+    const index = drawPile.indexOf(pendingMissionCard);
+    if (index >= 0) drawPile[index] = outsideDrawPile[0]!;
+    const outsideIndex = outsideDrawPile.indexOf(pendingMissionCard);
+    if (outsideIndex > 0) outsideDrawPile[outsideIndex] = outsideDrawPile[0]!;
+    outsideDrawPile[0] = pendingMissionCard;
+    deck = { ...deck, drawPile, outsideDrawPile };
   }
   const resolvedTurnSlot: 1 | 2 | 3 | 4 =
     obs.turnSlot ?? (obs.activeTurnRole === "insurgent" ? 1 : 2);
@@ -565,7 +567,8 @@ export function determinize(
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
     ...(obs.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(obs.operativeCombatContext) } : {}),
     ...(obs.missionEventHistory && { missionEventHistory: [...obs.missionEventHistory] }),
-    ...(obs.missionDraw !== undefined ? { missionDraw: obs.missionDraw && { ...obs.missionDraw } } : {}),
+    ...(obs.missionDraw !== undefined ? { missionDraw: obs.missionDraw && { environId: obs.missionDraw.environId,
+      drawCount: obs.missionDraw.drawCount, drawLimit: obs.missionDraw.drawLimit } } : {}),
     ...(obs.movedUnitIds !== undefined ? { movedUnitIds: [...obs.movedUnitIds] } : {}),
     ...(obs.resolvedCombatEnvironIds !== undefined
       ? { resolvedCombatEnvironIds: [...obs.resolvedCombatEnvironIds] }
@@ -788,10 +791,12 @@ export function projectSimStateForSide(
         if (unit === undefined) {
           continue;
         }
-        if (unit.role === viewerRole || unit.revealed || unit.revealedThroughTurn === state.turn) {
+        if (unit.role === viewerRole || unit.revealed || (unit.revealedThroughTurn ?? -1) >= state.turn) {
           revealed.push({
             kind: "revealed_unit",
             unitId: unit.id,
+            ...(unit.role !== viewerRole && !unit.revealed && unit.revealedThroughTurn !== undefined &&
+              { revealedThroughTurn: unit.revealedThroughTurn }),
             templateId: unit.templateId,
             role: unit.role,
             environCombat: unit.environCombat,
@@ -994,7 +999,9 @@ export function projectSimStateForSide(
     ...(state.missionEventHistory && { missionEventHistory:
       viewerRole === state.activeTurnRole ? [...state.missionEventHistory] : [] }),
     ...(state.missionDraw !== undefined ? {
-      missionDraw: viewerRole === state.activeTurnRole && state.missionDraw ? { ...state.missionDraw } : null,
+      missionDraw: viewerRole === state.activeTurnRole && state.missionDraw ? { ...state.missionDraw,
+        ...(state.activeDecisionKind?.startsWith("opcombat.") && state.pendingMissionCard &&
+          { interruptedCardId: state.pendingMissionCard }) } : null,
     } : {}),
     ...(state.movedUnitIds !== undefined
       ? {

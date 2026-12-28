@@ -385,6 +385,15 @@ test("Gate A: overlapping RevealGrants reconceal only after final grant expires,
     .planets?.[0]?.environs[0]?.military ?? [];
   assert.equal(milBoth.some((m) => m.kind === "revealed_unit" && m.unitId === "u_heg_1"), true);
 
+  assert.ok(milBoth.some(m => m.kind === "revealed_unit" && m.unitId === "u_heg_1" && m.revealedThroughTurn === 1));
+
+  const permanent = makePhase1State({ hegUnitTemplateId: "heg_line", revealGrants: [
+    ...grants, { ...grants[0]!, id: "forever", expiry: { kind: "permanent" } },
+  ] });
+  const persistent = projectStateForSide(permanent, "insurgent", { unitTemplatesById: templates })
+    .planets?.[0]?.environs[0]?.military ?? [];
+  assert.ok(persistent.some(m => m.kind === "revealed_unit" && m.unitId === "u_heg_1" && m.revealedThroughTurn === undefined));
+
   // Combat ends -> turn grant still active -> STILL revealed
   const afterCombat = expireRevealGrants(grants, { kind: "end_of_combat", combatId: "cbt_1" });
   assert.equal(afterCombat.length, 1);

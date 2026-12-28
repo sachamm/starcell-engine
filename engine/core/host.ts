@@ -1913,6 +1913,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       .map(op => op.id);
     const mission = this.#state.frameStack?.find(frame =>
       frame.kind === "mission_environ" && frame.phasingRole === role);
+    const interrupted = mission?.kind === "mission_environ" && wireReq?.kind.startsWith("opcombat.")
+      ? this.#state.frameStack?.find(frame => frame.kind === "mission_card" &&
+          frame.environId === mission.environId && frame.letterCursor === 0) : undefined;
     const fire = wireReq?.kind === "base.fire" || wireReq?.kind === "loss.allocateTransit"
       ? this.#state.frameStack?.find(f => f.kind === "defense_fire") : undefined;
     const detection = wireReq?.kind === "base.detect" ? this.#state.frameStack?.find(f => f.kind === "detection") : undefined;
@@ -2034,6 +2037,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ] : [],
       missionDraw: mission?.kind === "mission_environ" ? {
         environId: mission.environId, drawCount: mission.drawCount, drawLimit: mission.drawLimit,
+        ...(interrupted?.kind === "mission_card" && { interruptedCardId: interrupted.cardId }),
       } : null,
       obsSeq,
       tier: ruleset.tier,
