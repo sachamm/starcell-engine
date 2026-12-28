@@ -3399,7 +3399,7 @@ export function createIntentKernel(): IntentKernel {
             // A complete subset identifies its removal option by membership and count.
             const describe = (draft: Readonly<Record<string, unknown>>): DecisionOptions => {
               const raw = draft["unitIds"];
-              const ids: readonly string[] = Array.isArray(raw) ? raw : [];
+              const ids: readonly string[] = Array.isArray(raw) ? Array.from(raw) : [];
               const valid = Object.keys(draft).every((key) => key === "unitIds") &&
                 new Set(ids).size === ids.length && ids.every((id) => eligibleTargets.includes(id));
               const matching = valid ? groups.filter((group) =>

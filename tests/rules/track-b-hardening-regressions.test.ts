@@ -4337,7 +4337,7 @@ test("Subversion lets the non-phasing player choose two specific militia or one 
   for (const payload of [
     { targetId: "b" }, { unitIds: [] }, { unitIds: ["b"] }, { unitIds: ["b", "b"] },
     { unitIds: ["a", "p"] }, { unitIds: ["b", "unknown"] }, { unitIds: ["a", "b", "c"] },
-    { unitIds: ["b", "c"], targetId: "a" },
+    { unitIds: ["b", "c"], targetId: "a" }, { unitIds: ["b", ,] },
   ]) {
     assert.equal(builder.build(payload), null);
     assert.equal(kernel.intents.validateIntent(view, prompt, { ...action, payload }, catalog).valid, false);
