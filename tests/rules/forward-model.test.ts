@@ -5273,7 +5273,6 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("squad-combat-seed", 1, 1));
     // Roll 1 (military combat, 1-1 die 6 index 5 => "0/3"): Hegemony str-3 unit eliminated, Insurgent str-3 survives.
-    // Roll 2 (squad combat, diff 0 die 1 index 0 => "2/0"): op_heg_leader survives and moves to mission_stack!
     let rolls = 0;
     const twoRollChance = {
       resolve<T>(node: import("../../engine/rules/forward-model/types.js").ChanceNode<T>): T {
@@ -5287,12 +5286,15 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       twoRollChance,
     );
 
-    assert.equal(rolls, 2, "Eliminating an army with military_stack operatives must consume an additional squad-combat roll");
-    assert.equal(res.events.some((e) => e.kind === "opcombat.squad_resolved"), true);
-    const exposedOp = res.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_heg_leader");
-    assert.ok(exposedOp !== undefined, "Surviving Hegemony operative must remain in environ");
-    assert.equal(exposedOp.lane, "mission_stack", "Surviving exposed operative must move to mission_stack");
-    assert.equal(exposedOp.detected, true);
+    assert.equal(rolls, 1);
+    assert.equal(res.state.activeDecisionKind, "opcombat.engage");
+    assert.equal(res.state.operativeCombatContext?.["source"], "squad");
+    const engaged = step(res.state, { type: "opcombat.engage", data: { mode: "firefight", objective: "kill" } }, twoRollChance);
+    assert.equal(engaged.state.activeDecisionKind, "opcombat.posture");
+    assert.equal(engaged.state.environs["env_1_a"]!.operatives[0]!.lane, "military_stack");
+    const finished = step(engaged.state, { type: "opcombat.posture", data: { breakOff: "all" } }, twoRollChance);
+    assert.equal(finished.state.hasActiveDecision, false);
+    assert.equal(finished.state.environs["env_1_a"]!.operatives[0]!.lane, "mission_stack");
   });
 
   it("projects only eligible, nonnegative integer strengths", () => {
@@ -6202,6 +6204,33 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       })) })),
     };
     const sim = determinize(obs, rules, {}, deriveDecisionRng("guards", 1, 1));
+    const chance = EnumeratingChanceSource.withFixedChoices([]);
+    const move = { type: "ops.move", data: { mode: "foot", originEnvironId: "env_1_a",
+      destinationEnvironId: "env_1_b", passengerIds: ["guard"], cohortIds: ["guard"] } };
+    const done = { type: "ops.move", data: { done: true } };
+    const moved = step(sim, move, chance).state;
+    const pending = step(moved, done, chance).state;
+    assert.equal(pending.activeDecisionKind, "custody.assignGuard");
+    const guards = buildLegalActionSpace(projectSimStateForSide(pending, "hegemony", rules), rules).enumerate();
+    assert.equal(guards.length, 1);
+    const assigned = step(pending, guards[0]!, chance).state;
+    assert.equal(assigned.phase, "reaction");
+    assert.equal(assigned.environs["env_1_a"]!.operatives[0]!.guardedById, "u_hegemony_1");
+    const area = moved.environs["env_1_a"]!;
+    const freed = step<SimState>({ ...moved, environs: { ...moved.environs,
+      env_1_a: { ...area, unitIds: [] } } }, done, chance).state;
+    assert.equal(freed.phase, "reaction");
+    assert.equal(freed.environs["env_1_a"]!.operatives[0]!.lane, "mission_stack");
+    assert.equal(freed.environs["env_1_a"]!.operatives[0]!.guardedById, null);
+    const prompt = { kind: "ops.reorganize" as const, context: { eligibleEnvironIds: ["env_1_a"] } };
+    const join = { type: "ops.reorganize", data: { environId: "env_1_a", militaryStackOperativeIds: ["guard"] } };
+    assert.ok(buildLegalActionSpace(obs, rules, prompt).contains(join));
+    const joined = step(sim, join, chance).state;
+    assert.equal(joined.environs["env_1_a"]!.operatives[1]!.lane, "military_stack");
+    const leave = { type: "ops.reorganize", data: { environId: "env_1_a", missionStackOperativeIds: ["guard"] } };
+    assert.ok(buildLegalActionSpace(projectSimStateForSide(joined, "hegemony", rules), rules, prompt).contains(leave));
+    assert.equal(step<SimState>({ ...joined, phase: "movement" }, leave, chance).state
+      .environs["env_1_a"]!.operatives[1]!.lane, "mission_stack");
     const choices = buildLegalActionSpace(obs, rules).enumerate();
     assert.equal(choices.length, 2);
     for (const action of choices) {

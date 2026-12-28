@@ -1356,6 +1356,23 @@ export function buildLegalActionSpace(
 
       case "ops.reorganize": {
         actions.push({ type: "ops.reorganize", data: {} });
+        const offered = ctx["eligibleEnvironIds"];
+        for (const env of allEnvirons) {
+          if (Array.isArray(offered) ? !offered.includes(env.id) : ctx["environId"] && ctx["environId"] !== env.id) continue;
+          if (!env.military.some(m => m.role === role)) continue;
+          const ops = env.operatives.filter(o => o.role === role &&
+            (o.lane === "mission_stack" || o.lane === "military_stack"));
+          const add = (mission: string[], military: string[]) => actions.push({ type: "ops.reorganize",
+            data: { environId: env.id, ...(mission.length && { missionStackOperativeIds: mission }),
+              ...(military.length && { militaryStackOperativeIds: military }) } });
+          const toMission = ops.filter(o => o.lane === "military_stack").map(o => o.id);
+          const toMilitary = ops.filter(o => o.lane === "mission_stack").map(o => o.id);
+          for (const id of toMission) add([id], []);
+          for (const id of toMilitary) add([], [id]);
+          if (toMission.length > 1) add(toMission, []);
+          if (toMilitary.length > 1) add([], toMilitary);
+          for (const a of toMission) for (const b of toMilitary) add([a], [b]);
+        }
         return createLegalActionSpace(actions);
       }
 
@@ -1374,7 +1391,10 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
-  if (obs.activeDecisionKind === "ops.prisoners" || obs.activeDecisionKind === "ops.move") {
+  if (obs.activeDecisionKind === "ops.reorganize") {
+    return buildLegalActionSpace(obs, rules, { kind: "ops.reorganize", context: {} });
+  }
+  if (obs.activeDecisionKind === "custody.assignGuard" || obs.activeDecisionKind === "ops.prisoners" || obs.activeDecisionKind === "ops.move") {
     return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.prisonerContext ?? {} });
   }
   if (obs.activeDecisionKind === "missions.bonusOrder" && obs.bonusOrderContext) {

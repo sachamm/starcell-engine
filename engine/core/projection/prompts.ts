@@ -34,7 +34,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "fromSpace",
     "movedEntityIds",
   ]),
-  "ops.reorganize": new Set(["environId", "planetId", "step"]),
+  "ops.reorganize": new Set(["eligibleEnvironIds", "environId", "planetId", "step"]),
   "stack.overflow": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds", "eligibleUnitStrengths", "unitStrengthById"]),
   "loss.allocateTransit": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds", "eligibleUnitStrengths", "unitStrengthById"]),
   "loss.allocate": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds", "eligibleUnitStrengths", "unitStrengthById"]),

@@ -38,10 +38,6 @@ import {
   lookupMilitaryCrtCell,
   resolveDefenseFireRoll,
 } from "../tables/military-crt.js";
-import {
-  differentialToOperativeColumnIndex,
-  lookupOperativeCrtCell,
-} from "../tables/operative-crt.js";
 import { lookupSearchCell, resolveSearchCheck } from "../tables/search.js";
 import { makeBernoulliNode, makeDieRollNode } from "./chance.js";
 import type {
@@ -988,6 +984,23 @@ function clearOperativesDisabledThisPhase(
   return nextEnvirons ?? environs;
 }
 
+function resumeBattle<S extends RulesState>(next: S, area: RulesEnvironState,
+  ordinal: RulesState["activeDecisionOrdinal"], chance: ChanceSource, events: ForwardModelEvent[]): ForwardStepResult<S> {
+  const survivors = (["insurgent", "hegemony"] as const).filter(role =>
+    area.unitIds.some(uid => next.units[uid]?.role === role && next.units[uid]!.environCombat > 0));
+  const attacker = survivors[0];
+  const exposed = area.operatives.filter(o => o.lane === "military_stack" && o.role !== attacker);
+  if (survivors.length === 1 && attacker && exposed.length) {
+    return { state: { ...next, postLossEnvironId: area.id, hasActiveDecision: true,
+      activeDecisionKind: "opcombat.engage", activeDecisionOwnerRole: attacker,
+      activeDecisionOrdinal: (ordinal ?? 0) + 1,
+      operativeCombatContext: { source: "squad", environId: area.id, round: 1,
+        attackerIds: ["squad_" + attacker], defenderIds: exposed.map(o => o.id),
+        allowedModes: ["firefight"], passAllowed: false } }, events, terminal: false, outcome: null };
+  }
+  return finishLossCombat(next, area, chance, events);
+}
+
 function finishLossCombat<S extends RulesState>(state: S, area: RulesEnvironState, chance: ChanceSource,
   events: ForwardModelEvent[]): ForwardStepResult<S> {
   let ops = area.operatives;
@@ -1046,6 +1059,31 @@ function clearDecisionMetadata(state: RulesState): Partial<RulesState> {
     activeDecisionKind: null,
     activeDecisionOrdinal: null,
   };
+}
+
+function reconcileCustody<S extends RulesState>(state: S, events: ForwardModelEvent[]): S {
+  for (const area of Object.values(state.environs)) {
+    for (const prisoner of area.operatives) {
+      if (prisoner.lane !== "prisoner") continue;
+      const role = prisoner.role === "insurgent" ? "hegemony" : "insurgent";
+      const env = state.environs[area.id]!;
+      const eligibleGuardIds = [
+        ...env.operatives.filter(op => op.role === role &&
+          (op.lane === "mission_stack" || op.lane === "military_stack")).map(op => op.id),
+        ...env.unitIds.filter(id => state.units[id]?.role === role),
+      ];
+      if (prisoner.guardedById && eligibleGuardIds.includes(prisoner.guardedById)) continue;
+      const context = { prisonerId: prisoner.id, environId: env.id, eligibleGuardIds };
+      if (eligibleGuardIds.length) return { ...state, hasActiveDecision: true,
+        activeDecisionOwnerRole: role, activeDecisionKind: "custody.assignGuard",
+        activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1, prisonerContext: context };
+      const operatives = applyMissionStackContagion(env.operatives.map(op => op.id === prisoner.id
+        ? { ...op, guardedById: null, lane: "mission_stack" } : op), prisoner.role);
+      state = { ...state, environs: { ...state.environs, [env.id]: { ...env, operatives } } };
+      events.push({ kind: "custody.prisoner_freed", data: { ...context, reason: "no_guard_remaining" } });
+    }
+  }
+  return state;
 }
 
 /**
@@ -1288,7 +1326,8 @@ function advancePhaseStep<S extends RulesState>(
       : {}),
   } as S;
   events.push({ kind: "phase.advanced", data: { turn: next.turn, phase: next.phase } });
-  return { state: nextState, events, terminal: false, outcome: null };
+  const moving = ["movement", "character_movement", "surface_movement_and_landings", "interplanetary_movement"].includes(state.phase);
+  return { state: moving ? reconcileCustody(nextState, events) : nextState, events, terminal: false, outcome: null };
 }
 
 /**
@@ -1516,6 +1555,31 @@ export function step<S extends RulesState>(
         return { ...result, events: [...events, ...result.events] };
       }
       return { state: next, events, terminal: false, outcome: null };
+    }
+    case "custody.assignGuard": {
+      const ctx = state.prisonerContext;
+      const env = state.environs[String(ctx?.["environId"])];
+      const guard = data["guardId"];
+      const eligible = ctx?.["eligibleGuardIds"];
+      if (!env || typeof guard !== "string" || !Array.isArray(eligible) || !eligible.includes(guard) ||
+          data["prisonerId"] !== ctx?.["prisonerId"]) return { state, events, terminal: false, outcome: null };
+      const operatives = env.operatives.map(o => o.id === data["prisonerId"] ? { ...o, guardedById: guard } : o);
+      const next: S = { ...state, ...clearDecisionMetadata(state), prisonerContext: null, obsSeq: state.obsSeq + 1,
+        environs: { ...state.environs, [env.id]: { ...env, operatives } } };
+      return { state: reconcileCustody(next, events), events, terminal: false, outcome: null };
+    }
+    case "ops.reorganize": {
+      const env = state.environs[String(data["environId"])];
+      if (!env) return advancePhaseStep(state, chance, events);
+      const mission = data["missionStackOperativeIds"];
+      const military = data["militaryStackOperativeIds"];
+      const operatives = applyMissionStackContagion(env.operatives.map(op => {
+        if (op.role !== state.activeTurnRole || (op.lane !== "mission_stack" && op.lane !== "military_stack")) return op;
+        if (Array.isArray(military) && military.includes(op.id)) return { ...op, lane: "military_stack" };
+        if (Array.isArray(mission) && mission.includes(op.id)) return { ...op, lane: "mission_stack", detected: false };
+        return op;
+      }), state.activeTurnRole);
+      return advancePhaseStep<S>({ ...state, environs: { ...state.environs, [env.id]: { ...env, operatives } } }, chance, events);
     }
     case "ops.prisoners": {
       const role = state.activeTurnRole;
@@ -2315,105 +2379,9 @@ export function step<S extends RulesState>(
         }
       }
 
-      // 5069319760: Resolve immediate squad combat if one side's entire army was eliminated
-      // while it has operatives in `lane: "military_stack"`, and move surviving exposed operatives
-      // into `lane: "mission_stack"`.
-      const remainingUnitIds =
-        removedIds.size > 0 ? env.unitIds.filter((id) => !removedIds.has(id)) : env.unitIds;
-      const remInsCount = remainingUnitIds.filter((id) => nextUnits[id]?.role === "insurgent").length;
-      const remHegCount = remainingUnitIds.filter((id) => nextUnits[id]?.role === "hegemony").length;
-
-      let nextEnvOps: RulesEnvironState["operatives"] = env.operatives.map(op =>
+      const remainingUnitIds = env.unitIds.filter(id => !removedIds.has(id));
+      const nextEnvOps = env.operatives.map(op =>
         leaders[op.role] === op.id ? { ...op, actedThisTurn: true } : op);
-      let nextEliminated = state.eliminatedOperativesByRole;
-
-      for (const exposedRole of ["insurgent", "hegemony"] as const) {
-        const ownRem = exposedRole === "insurgent" ? remInsCount : remHegCount;
-        const oppRem = exposedRole === "insurgent" ? remHegCount : remInsCount;
-        if (ownRem > 0) continue;
-
-        const exposedIndices: number[] = [];
-        for (let i = 0; i < nextEnvOps.length; i += 1) {
-          const op = nextEnvOps[i]!;
-          if (op.role === exposedRole && op.lane === "military_stack") {
-            exposedIndices.push(i);
-          }
-        }
-        if (exposedIndices.length === 0) continue;
-
-        const updatedOps = [...nextEnvOps];
-        const removedOpIds = new Set<string>();
-        const curElim = nextEliminated ?? { insurgent: 0, hegemony: 0 };
-        let elimIns = curElim.insurgent;
-        let elimHeg = curElim.hegemony;
-
-        if (oppRem > 0) {
-          // Surviving opposing army executes immediate squad combat against exposed operatives
-          const oppRole: Role = exposedRole === "insurgent" ? "hegemony" : "insurgent";
-          let squadStrength = 0;
-          for (const uid of remainingUnitIds) {
-            const u = nextUnits[uid];
-            if (u !== undefined && u.role === oppRole) {
-              squadStrength += Math.max(0, u.environCombat);
-            }
-          }
-          const attackerRating = Math.max(1, squadStrength);
-          let defenderRating = 0;
-          for (const idx of exposedIndices) {
-            const op = updatedOps[idx]!;
-            const stats = state.operativeStatsById?.[op.id];
-            defenderRating += Math.max(0, (stats?.combat ?? 2) - op.wounds);
-          }
-          const colIdx = differentialToOperativeColumnIndex(attackerRating - defenderRating);
-          const squadDie = chance.resolve(
-            makeDieRollNode(`squad_combat_${environId}_${exposedRole}`, 6),
-          );
-          const squadCell = lookupOperativeCrtCell(colIdx, squadDie, state.tableOverrides);
-
-          const leadIdx = exposedIndices[0]!;
-          const leadOp = updatedOps[leadIdx]!;
-          const leadStats = state.operativeStatsById?.[leadOp.id];
-          const leadEndurance = leadStats?.endurance ?? 3;
-          const nextWounds = leadOp.wounds + squadCell.defenderWounds;
-
-          if (nextWounds >= leadEndurance) {
-            removedOpIds.add(leadOp.id);
-            if (leadOp.role === "insurgent") elimIns += 1;
-            else elimHeg += 1;
-          } else if (squadCell.defenderCapture) {
-            updatedOps[leadIdx] = { ...leadOp, wounds: nextWounds, lane: "prisoner" as const };
-          } else if (squadCell.defenderWounds > 0) {
-            updatedOps[leadIdx] = { ...leadOp, wounds: nextWounds };
-          }
-
-          events.push({
-            kind: "opcombat.squad_resolved",
-            data: {
-              environId,
-              exposedRole,
-              die: squadDie,
-              defenderWounds: squadCell.defenderWounds,
-              defenderCapture: squadCell.defenderCapture,
-            },
-          });
-        }
-
-        // Move any surviving exposed military_stack operatives to mission_stack
-        for (const idx of exposedIndices) {
-          const op = updatedOps[idx]!;
-          if (removedOpIds.has(op.id) || op.lane !== "military_stack") continue;
-          updatedOps[idx] = { ...op, lane: "mission_stack" as const, detected: true };
-        }
-
-        nextEnvOps =
-          removedOpIds.size > 0
-            ? updatedOps.filter((op) => !removedOpIds.has(op.id))
-            : updatedOps;
-        if (elimIns !== curElim.insurgent || elimHeg !== curElim.hegemony) {
-          nextEliminated = { insurgent: elimIns, hegemony: elimHeg };
-        }
-      }
-
       const nextEnv: RulesEnvironState = {
         ...env,
         unitIds: remainingUnitIds,
@@ -2437,7 +2405,6 @@ export function step<S extends RulesState>(
         units: nextUnits,
         environs: nextEnvirons,
         resolvedCombatEnvironIds: state.rebellion?.inCombat ? state.resolvedCombatEnvironIds ?? [] : [...(state.resolvedCombatEnvironIds ?? []), environId],
-        ...(nextEliminated !== undefined ? { eliminatedOperativesByRole: nextEliminated } : {}),
         ...(wasPhasingDeclined
           ? {
               phasingDeclinedCombatEnvironIds: (
@@ -2459,10 +2426,7 @@ export function step<S extends RulesState>(
           removedCount: removedIds.size,
         },
       });
-      if (state.rebellion?.inCombat) {
-        return continueRebellion<S>({ ...nextState, rebellion: { ...state.rebellion, inCombat: false } }, chance, events);
-      }
-      return { state: nextState, events, terminal: false, outcome: null };
+      return resumeBattle(nextState, nextEnv, state.activeDecisionOrdinal, chance, events);
     }
 
     case "turn.heal": {
@@ -3688,19 +3652,7 @@ export function step<S extends RulesState>(
           const next: S = { ...nextState, lossContext: null,
             resolvedCombatEnvironIds: state.rebellion?.inCombat ? state.resolvedCombatEnvironIds ?? []
               : [...new Set([...(state.resolvedCombatEnvironIds ?? []), area.id])] };
-          const survivors = (["insurgent", "hegemony"] as const).filter(role =>
-            area.unitIds.some(uid => finalUnits[uid]?.role === role && finalUnits[uid]!.environCombat > 0));
-          const attacker = survivors[0];
-          const exposed = area.operatives.filter(o => o.lane === "military_stack" && o.role !== attacker);
-          if (survivors.length === 1 && attacker && exposed.length) {
-            return { state: { ...next, postLossEnvironId: area.id, hasActiveDecision: true,
-              activeDecisionKind: "opcombat.engage", activeDecisionOwnerRole: attacker,
-              activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
-              operativeCombatContext: { source: "squad", environId: area.id, round: 1,
-                attackerIds: ["squad_" + attacker], defenderIds: exposed.map(o => o.id),
-                allowedModes: ["firefight"], passAllowed: false } }, events, terminal: false, outcome: null };
-          }
-          return finishLossCombat(next, area, chance, events);
+          return resumeBattle(next, area, state.activeDecisionOrdinal, chance, events);
         }
       }
       return { state: nextState, events, terminal: false, outcome: null };
