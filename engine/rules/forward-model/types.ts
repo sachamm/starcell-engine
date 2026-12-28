@@ -174,6 +174,7 @@ export interface RulesState {
   readonly movedOperativeIds?: readonly OperativeId[];
   readonly resolvedCombatEnvironIds?: readonly EnvironId[];
   readonly phasingDeclinedCombatEnvironIds?: readonly EnvironId[];
+  readonly consumedSearcherIds?: readonly OperativeId[];
   readonly resolvedSearchKeys?: readonly string[];
   readonly taxationResolvedThisTurn?: boolean;
   readonly transportStatsById: Readonly<Record<string, { readonly maneuver: number; readonly ignorePilotNavCap: boolean }>>;

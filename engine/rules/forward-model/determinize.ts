@@ -278,7 +278,7 @@ export function determinize(
   const planets: Record<PlanetId, RulesPlanetState> = {};
   const environs: Record<EnvironId, RulesEnvironState> = {};
   const units: Record<UnitId, RulesUnitState> = {};
-  const allEnvironPlanetPairs: { readonly environId: EnvironId; readonly planetId: PlanetId }[] = [];
+  const allEnvironPlanetPairs: { readonly environId: EnvironId; readonly planetId: PlanetId; readonly eligible: boolean }[] = [];
 
   let syntheticUnitSeq = 1;
 
@@ -288,7 +288,6 @@ export function determinize(
 
     for (const env of planet.environs) {
       environIds.push(env.id);
-      allEnvironPlanetPairs.push({ environId: env.id, planetId: planet.id });
       const unitIds: UnitId[] = [];
 
       const eligible = obs.activeDecisionKind === "missions.chooseTarget" &&
@@ -347,6 +346,7 @@ export function determinize(
       }
 
       const envMeta = environMetaById.get(env.id);
+      allEnvironPlanetPairs.push({ environId: env.id, planetId: planet.id, eligible: envMeta?.isHqEligible !== false });
       environs[env.id] = {
         id: env.id,
         planetId: planet.id,
@@ -576,6 +576,7 @@ export function determinize(
     ...(obs.phasingDeclinedCombatEnvironIds !== undefined
       ? { phasingDeclinedCombatEnvironIds: [...obs.phasingDeclinedCombatEnvironIds] }
       : {}),
+    ...(obs.consumedSearcherIds && { consumedSearcherIds: [...obs.consumedSearcherIds] }),
     ...(obs.resolvedSearchKeys !== undefined
       ? { resolvedSearchKeys: [...obs.resolvedSearchKeys] }
       : {}),
@@ -652,7 +653,7 @@ function buildDeterminizedHq(
   obs: ObservedStateV2,
   hqMode: HqMode,
   particle: BeliefParticle,
-  allEnvirons: readonly { readonly environId: EnvironId; readonly planetId: PlanetId }[],
+  allEnvirons: readonly { readonly environId: EnvironId; readonly planetId: PlanetId; readonly eligible: boolean }[],
   rng: AgentRng,
 ): RulesHqState {
   const obsHq = obs.hq;
@@ -698,7 +699,8 @@ function buildDeterminizedHq(
 
   // Hegemony viewer
   const excludedSet = new Set<string>(obsHq.excludedPlanetIds);
-  const eligibleCandidates = allEnvirons.filter((e) => !excludedSet.has(e.planetId));
+  const eligibleCandidates = allEnvirons.filter((e) => e.eligible && !excludedSet.has(e.planetId) &&
+    (particle.hqLocationPlanetId == null || particle.hqLocationPlanetId === e.planetId));
 
   let sampledEnvId: EnvironId | null = particle.hqLocationEnvironId ?? null;
   let sampledPlanetId: PlanetId | null = particle.hqLocationPlanetId ?? null;
@@ -1000,6 +1002,8 @@ export function projectSimStateForSide(
     ...(state.phasingDeclinedCombatEnvironIds !== undefined
       ? { phasingDeclinedCombatEnvironIds: [...state.phasingDeclinedCombatEnvironIds] }
       : {}),
+    ...(state.consumedSearcherIds && { consumedSearcherIds: state.consumedSearcherIds.filter(id =>
+      Object.values(state.environs).some(e => e.operatives.some(op => op.id === id && op.role === viewerRole))) }),
     ...(state.resolvedSearchKeys !== undefined
       ? { resolvedSearchKeys: [...state.resolvedSearchKeys] }
       : {}),

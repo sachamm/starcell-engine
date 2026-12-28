@@ -254,6 +254,21 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(typeof _typeCheckGuard, "function");
   });
 
+  it("samples hidden HQ sites only from eligible, unexcluded environs", () => {
+    const obs = makeObservedFixture("province", "relocatable_extension", "hegemony", 4);
+    const base = makeRules("province", "relocatable_extension");
+    const rules: PublicRules = { ...base, catalog: { ...base.catalog, populationHomeworldIds: ["planet_3"],
+      systems: obs.planets.map(p => ({ id: "sys_" + p.id, hqForbidden: p.id === "planet_4",
+        planets: [{ id: p.id, environs: p.environs.map(e => ({
+          id: e.id, isHqEligible: e.id !== "env_2_a",
+        })) }] })) as never } };
+    for (let seed = 1; seed <= 8; seed++) {
+      const sim = determinize(obs, rules, {}, deriveDecisionRng("hidden-hq", seed, 1));
+      assert.equal(sim.hq.locationEnvironId, "env_2_b");
+      assert.equal(sim.hq.locationPlanetId, "planet_2");
+    }
+  });
+
   it("satisfies Projection Consistency Property across T1, T2, T3 and all hqModes including unobservedRelocationDebits", () => {
     const cases: readonly {
       readonly tier: RulesTier;
@@ -2583,6 +2598,22 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         operativeCombatContext: { ...engaged.state.operativeCombatContext, source,
           creatureId: "beast", speciesId: "resident", creatureWounds: 1 },
       };
+      if (source === "hostile_residents") {
+        for (const die of [0, 5]) {
+          const used: ReturnType<typeof step<SimState>> = step<SimState>({ ...encounter, possessions: loaded.value.possessions.possessions,
+            environs: { ...encounter.environs, [env.id]: { ...current, operatives: current.operatives.map(op =>
+              op.id === "second" ? { ...op, ownedPossessionIds: ["ecm_scrambler"], possessionCount: 1 } : op) } } },
+            { type: "opcombat.posture", data: { declaredItemIds: ["ecm_scrambler"], breakOff: "none" } },
+            EnumeratingChanceSource.withFixedChoices([die, 0, 0]));
+          assert.equal(used.events[0]?.kind, "possession.breakdown_roll");
+          assert.equal(used.events[0]?.data["cadence"], "per_use");
+          assert.equal(used.events[0]?.data["brokeDown"], die === 5);
+          assert.equal(used.state.environs[env.id]!.operatives.find(o => o.id === "second")?.possessionCount,
+            die === 5 ? 0 : 1);
+          const again = step(used.state, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([0, 0]));
+          assert.ok(!again.events.some(e => e.kind === "possession.breakdown_roll"));
+        }
+      }
       const next = step(encounter, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([0, 0]));
       assert.equal(next.state.activeDecisionKind, "opcombat.posture", source);
       assert.equal(next.state.operativeCombatContext?.["source"], source);
@@ -6031,8 +6062,29 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const sim = determinize(obs, rules, {}, deriveDecisionRng("mil-search-leader-seed", 1, 1));
     const searches = (view: ObservedStateV2) => buildLegalActionSpace(view, rules).enumerate()
       .filter(a => a.type === "search.declare");
-    assert.deepEqual(searches(obs).map(a => a.data?.["searchType"]), ["military", "operative"]);
-    const miss = searchWithoutItems(sim, searches(obs)[1]!, EnumeratingChanceSource.withFixedChoices([5]));
+    const area = obs.planets[0]!.environs[0]!;
+    const pair = { ...obs, planets: [{ ...obs.planets[0]!, environs: [{ ...area, operatives: [
+      ...area.operatives, { ...area.operatives[0]!, id: "scout" }] }] }] };
+    const pairRules = { ...rules, catalog: { ...rules.catalog, characters: [
+      ...rules.catalog.characters, { ...rules.catalog.characters[0]!, id: "scout" }] } };
+    const prompt = { kind: "search.declare" as const, context: { environId: area.id } };
+    for (const space of [buildLegalActionSpace(pair, pairRules, prompt), buildLegalActionSpace(pair, pairRules)]) {
+      for (const leaderId of [null, "op_ldr", "scout"]) {
+        assert.ok(space.contains({ type: "search.declare", data: { environId: area.id, searchType: "military", leaderId } }));
+      }
+      for (const searcherIds of [["op_ldr"], ["scout"], ["op_ldr", "scout"]]) {
+        assert.ok(space.contains({ type: "search.declare", data: { environId: area.id, searchType: "operative", searcherIds } }));
+      }
+    }
+    const led = searchWithoutItems(determinize(pair, pairRules, {}, deriveDecisionRng("searchers", 1, 1)),
+      { type: "search.declare", data: { environId: area.id, searchType: "military", leaderId: "op_ldr" } },
+      EnumeratingChanceSource.withFixedChoices([5]));
+    const followup = projectSimStateForSide(led.state, "hegemony", pairRules);
+    assert.deepEqual(followup.consumedSearcherIds, ["op_ldr"]);
+    assert.deepEqual(projectSimStateForSide(led.state, "insurgent", pairRules).consumedSearcherIds, []);
+    assert.deepEqual(searches(followup).map(a => a.data?.["searcherIds"]), [["scout"]]);
+    assert.deepEqual(searches(obs).map(a => a.data?.["searchType"]), ["military", "military", "operative"]);
+    const miss = searchWithoutItems(sim, searches(obs)[2]!, EnumeratingChanceSource.withFixedChoices([5]));
     const remaining = searches(projectSimStateForSide(miss.state, "hegemony", rules));
     assert.deepEqual(remaining.map(a => a.data?.["searchType"]), ["military"]);
     for (const persist of [false, true]) {

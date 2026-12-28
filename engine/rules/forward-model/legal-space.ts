@@ -633,6 +633,28 @@ export function buildLegalActionSpace(
   const role = obs.viewerRole;
   const hqMode = rules.ruleset.hqMode ?? "disabled";
   const allEnvirons = obs.planets.flatMap((p) => p.environs);
+  function addSearchChoices(env: typeof allEnvirons[number], remaining: readonly string[], consumed: readonly string[]) {
+    const eligible = env.operatives.filter(op => op.role === role && !op.disabledThisPhase &&
+      (op.lane === "mission_stack" || op.lane === "military_stack") && !consumed.includes(op.id));
+    for (const searchType of remaining) {
+      if (searchType === "military") {
+        const leaders = eligible.filter(op =>
+          rules.catalog.characters.some(c => c.id === op.id && c.leadership >= 1));
+        for (const leaderId of [null, ...leaders.map(op => op.id)]) {
+          actions.push({ type: "search.declare", data: { environId: env.id, searchType, leaderId } });
+        }
+      } else if (searchType === "operative") {
+        const visit = (start: number, party: string[]) => {
+          for (let i = start; i < eligible.length; i++) {
+            const searcherIds = [...party, eligible[i]!.id];
+            actions.push({ type: "search.declare", data: { environId: env.id, searchType, searcherIds } });
+            visit(i + 1, searcherIds);
+          }
+        };
+        visit(0, []);
+      }
+    }
+  }
 
   // -------------------------------------------------------------------------
   // Authoritative Active-Prompt Mode (matches live IntentKernel contracts)
@@ -782,52 +804,9 @@ export function buildLegalActionSpace(
         const remaining = Array.isArray(ctx["remainingSearchTypes"])
           ? (ctx["remainingSearchTypes"] as readonly string[])
           : ["operative", "military"];
-        const consumed = new Set<string>(
-          Array.isArray(ctx["consumedSearcherIds"])
-            ? (ctx["consumedSearcherIds"] as readonly string[])
-            : [],
-        );
-        const env = envId !== undefined ? allEnvirons.find((e) => e.id === envId) : undefined;
-        const eligibleOps =
-          env !== undefined
-            ? env.operatives.filter(
-                (o) =>
-                  o.role === role &&
-                  (o.lane === "mission_stack" || o.lane === "military_stack") &&
-                  !o.disabledThisPhase &&
-                  !consumed.has(o.id),
-              )
-            : [];
-        const searcherIds = eligibleOps.map((o) => o.id);
-        const leaderId =
-          eligibleOps.find((o) => {
-            const c = rules.catalog.characters.find((x) => x.id === o.id);
-            return c !== undefined && c.leadership >= 1;
-          })?.id ?? null;
-
-        for (const st of remaining) {
-          if (st === "operative") {
-            if (searcherIds.length > 0) {
-              actions.push({
-                type: "search.declare",
-                data: {
-                  searchType: "operative",
-                  searcherIds,
-                  ...(envId !== undefined ? { environId: envId } : {}),
-                },
-              });
-            }
-          } else if (st === "military") {
-            actions.push({
-              type: "search.declare",
-              data: {
-                searchType: "military",
-                leaderId,
-                ...(envId !== undefined ? { environId: envId } : {}),
-              },
-            });
-          }
-        }
+        const env = allEnvirons.find(e => e.id === envId);
+        if (env) addSearchChoices(env, remaining, Array.isArray(ctx["consumedSearcherIds"])
+          ? ctx["consumedSearcherIds"] : obs.consumedSearcherIds ?? []);
         actions.push({
           type: "search.declare",
           data: { pass: true, ...(envId !== undefined ? { environId: envId } : {}) },
@@ -1562,10 +1541,7 @@ export function buildLegalActionSpace(
       for (const searchType of ["military", "operative"] as const) {
         if (!hasDetectedEnemyOp || !(searchType === "military" ? hasOwnMilitary : hasOwnOperative)) continue;
         if (!resolvedSearches.has(`${env.id}::${searchType}`)) {
-          actions.push({
-            type: "search.declare",
-            data: { environId: env.id, searchType },
-          });
+          addSearchChoices(env, [searchType], obs.consumedSearcherIds ?? []);
         }
       }
 

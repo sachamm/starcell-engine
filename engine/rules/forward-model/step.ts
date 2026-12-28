@@ -1253,6 +1253,7 @@ function advancePhaseStep<S extends RulesState>(
     ...(state.phasingDeclinedCombatEnvironIds !== undefined && next.phase !== state.phase
       ? { phasingDeclinedCombatEnvironIds: [] }
       : {}),
+    ...(state.consumedSearcherIds && next.phase !== state.phase && { consumedSearcherIds: [] }),
     ...(state.resolvedSearchKeys !== undefined && next.phase !== state.phase
       ? { resolvedSearchKeys: [] }
       : {}),
@@ -2985,7 +2986,13 @@ export function step<S extends RulesState>(
         units: nextUnits,
         environs: nextEnvirons,
         resolvedSearchKeys: nextResolvedSearchKeys,
-        ...(responding && { searchResponseContext: null }),
+        ...(responding && { searchResponseContext: null, consumedSearcherIds: [
+          ...(state.consumedSearcherIds ?? []),
+          ...env.operatives.filter(op => op.role === searchingRole && !op.disabledThisPhase &&
+            (op.lane === "mission_stack" || op.lane === "military_stack") &&
+            (isMilitarySearch ? op.id === data["leaderId"] : !selectedSearcherIds || selectedSearcherIds.has(op.id))
+          ).map(op => op.id),
+        ] }),
         ...(found && defenderIds.length > 0 && {
           hasActiveDecision: true, activeDecisionKind: "opcombat.engage", activeDecisionOwnerRole: searchingRole,
           activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,

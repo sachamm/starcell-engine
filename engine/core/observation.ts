@@ -197,6 +197,7 @@ export interface ObservedStateV2 {
   /** Environs where the phasing side declined combat and the non-phasing side may now attack. */
   readonly phasingDeclinedCombatEnvironIds?: readonly string[];
   /** Search keys (`${environId}::${searchType}` / `${environId}::hq_sweep::${mode}`) already resolved this phase. */
+  readonly consumedSearcherIds?: readonly string[];
   readonly resolvedSearchKeys?: readonly string[];
   /** Whether Tier 3 taxation has already been resolved during the current Game Turn. */
   readonly taxationResolvedThisTurn?: boolean;
@@ -450,6 +451,7 @@ export interface ToObservedStateV2Options {
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number } | null;
   readonly resolvedCombatEnvironIds?: readonly string[];
+  readonly consumedSearcherIds?: readonly string[];
   readonly resolvedSearchKeys?: readonly string[];
   readonly taxationResolvedThisTurn?: boolean;
 }
@@ -623,6 +625,9 @@ export function toObservedStateV2(
     ...(options.resolvedCombatEnvironIds !== undefined
       ? { resolvedCombatEnvironIds: [...options.resolvedCombatEnvironIds] }
       : {}),
+    ...(options.consumedSearcherIds !== undefined
+      ? { consumedSearcherIds: [...options.consumedSearcherIds] }
+      : {}),
     ...(options.resolvedSearchKeys !== undefined
       ? { resolvedSearchKeys: [...options.resolvedSearchKeys] }
       : {}),
@@ -750,6 +755,9 @@ function applyObservationPatch(
       : {}),
     ...(patch.phasingDeclinedCombatEnvironIds !== undefined
       ? { phasingDeclinedCombatEnvironIds: [...patch.phasingDeclinedCombatEnvironIds] }
+      : {}),
+    ...(patch.consumedSearcherIds !== undefined
+      ? { consumedSearcherIds: [...patch.consumedSearcherIds] }
       : {}),
     ...(patch.resolvedSearchKeys !== undefined
       ? { resolvedSearchKeys: [...patch.resolvedSearchKeys] }
@@ -982,6 +990,10 @@ export function createObservationDeltaEvent(
     next.phasingDeclinedCombatEnvironIds !== undefined
   ) {
     patch["phasingDeclinedCombatEnvironIds"] = [...next.phasingDeclinedCombatEnvironIds];
+  }
+  if (next.consumedSearcherIds !== undefined &&
+      JSON.stringify(prev.consumedSearcherIds) !== JSON.stringify(next.consumedSearcherIds)) {
+    patch["consumedSearcherIds"] = [...next.consumedSearcherIds];
   }
   if (
     JSON.stringify(prev.resolvedSearchKeys) !== JSON.stringify(next.resolvedSearchKeys) &&

@@ -1934,6 +1934,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ...wireReq.context,
         ...(searchFrame?.kind === "search" && { targetGroupId: searchFrame.targetGroupId }),
       } : null,
+      consumedSearcherIds: wireReq?.kind === "search.declare" && Array.isArray(wireReq.context["consumedSearcherIds"])
+        ? wireReq.context["consumedSearcherIds"] : [],
       resolvedSearchKeys: searchFrame?.kind === "search"
         ? searchFrame.chosenOrder.slice(0, -1).map(type => searchFrame.targetEnvironId + "::" + type) : [],
       transit: detection && move && board ? {
