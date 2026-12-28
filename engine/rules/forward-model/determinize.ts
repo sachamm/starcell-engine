@@ -354,6 +354,7 @@ export function determinize(
         operatives: deepCloneJson(env.operatives),
         missionGroups: deepCloneJson(env.missionGroups),
         hasInsurgentCamp: env.hasInsurgentCamp,
+        ...(env.hasInsurgentCamp && env.campUsableTurn != null && { campUsableTurn: env.campUsableTurn }),
         reactionStatus: env.reactionStatus,
         coupRating: envMeta?.coupRating ?? null,
         ...(envMeta?.size !== undefined ? { size: envMeta.size } : {}),
@@ -839,6 +840,7 @@ export function projectSimStateForSide(
         missionGroups: deepCloneJson(env.missionGroups.map(({ targetOperativeId, ...group }) =>
           group.role === viewerRole && targetOperativeId ? { ...group, targetOperativeId } : group)),
         hasInsurgentCamp: env.hasInsurgentCamp,
+        ...(env.hasInsurgentCamp && env.campUsableTurn != null && { campUsableTurn: env.campUsableTurn }),
         reactionStatus: env.reactionStatus,
       };
     });
@@ -959,7 +961,10 @@ export function projectSimStateForSide(
     } : {}),
     ...(state.optionContext !== undefined ? {
       optionContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
-        state.optionContext ? projectPromptContext(state.activeDecisionKind, state.optionContext) : null,
+        state.optionContext ? projectPromptContext(state.activeDecisionKind,
+          state.pendingEffectChoice?.stage === "outcome" && viewerRole !== state.activeTurnRole
+            ? { environId: state.optionContext["environId"], options: state.optionContext["options"] }
+            : state.optionContext) : null,
     } : {}),
     ...(state.rewardContext !== undefined ? {
       rewardContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

@@ -75,6 +75,7 @@ export interface ObservedEnviron {
   readonly operatives: readonly ObservedOperative[];
   readonly missionGroups: readonly ObservedMissionGroup[];
   readonly hasInsurgentCamp: boolean;
+  readonly campUsableTurn?: number;
   readonly reactionStatus: "available" | "used" | "not_eligible";
 }
 

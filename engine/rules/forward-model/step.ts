@@ -17,7 +17,7 @@ import { computeMaxFeasibleLossRemoval } from "../politics/state-helpers.js";
 import { applyMissionEffects, removePlanetCamps, resolveCardEvent } from "./mission-event.js";
 import { stepOperativeCombat } from "./operative-combat.js";
 import type { ActionPayload } from "../../core/actions.js";
-import type { InstantVictoryPredicate } from "../../core/campaign.js";
+import type { Effect, InstantVictoryPredicate } from "../../core/campaign.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG } from "../../core/config.js";
 import { evaluateBonusDrawFormula, isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
 import type { EnvironId, LoyaltyLevel, PdbLevel, PlanetId, Role, UnitId } from "../../core/ids.js";
@@ -1297,6 +1297,30 @@ function selectWholeUnitCasualties(
     }
   }
   return bestChoice[cap]!;
+}
+
+function subversionChoices(
+  effect: Extract<Effect, { kind: "subvert_enemy_units" }>,
+  enemies: readonly RulesUnitState[],
+  templates: RulesState["unitTemplates"],
+): Map<string, RulesUnitState[]> {
+  const removals = new Map<string, RulesUnitState[]>();
+  for (const opt of effect.removeOptions) {
+    const matching = enemies.filter(u =>
+      templates?.find(t => t.id === u.templateId)?.category === opt.unitCategory);
+    const collect = (start: number, chosen: RulesUnitState[]) => {
+      if (chosen.length === opt.count) {
+        removals.set(JSON.stringify(chosen.map(u => u.id)), chosen);
+        return;
+      }
+      for (let i = start; i <= matching.length - (opt.count - chosen.length); i++) {
+        collect(i + 1, [...chosen, matching[i]!]);
+      }
+    };
+    collect(0, []);
+  }
+
+  return removals;
 }
 
 function continueRebellion<S extends RulesState>(
@@ -3187,7 +3211,7 @@ export function step<S extends RulesState>(
       const eligibleEnvironIds = role === "insurgent" ? areas.filter(e => e.hasInsurgentCamp &&
         e.unitIds.some(id => state.units[id]?.role === "hegemony")).map(e => e.id).sort() : [];
       const sweep = eligibleEnvironIds.length > 0;
-      if (!sweep && !areas.some(e => (role === "insurgent" && e.hasInsurgentCamp) ||
+      if (!sweep && !areas.some(e => (role === "insurgent" && e.hasInsurgentCamp && state.turn >= (e.campUsableTurn ?? 0)) ||
           e.operatives.some(o => o.role === role && o.lane === "mission_stack" && !o.disabledThisPhase))) {
         return advancePhaseStep(state, chance, events);
       }
@@ -3243,7 +3267,7 @@ export function step<S extends RulesState>(
         const active = env.missionGroups.filter(g => g.role === role && !g.aborted);
         if (active.some(g => g.missionCode === missionCode)) continue;
         const isCamp = assignment.isCamp === true;
-        if (isCamp && (role !== "insurgent" || !env.hasInsurgentCamp || active.some(g => g.isCamp))) continue;
+        if (isCamp && (role !== "insurgent" || !env.hasInsurgentCamp || state.turn < (env.campUsableTurn ?? 0) || active.some(g => g.isCamp))) continue;
         const memberIds = isCamp ? [] : env.operatives.filter(op =>
           op.role === role && op.lane === "mission_stack" && !op.disabledThisPhase &&
           (assignment.memberIds === undefined || assignment.memberIds.includes(op.id)) &&
@@ -3361,10 +3385,10 @@ export function step<S extends RulesState>(
             def?.multiLetterBehavior === "bank_or_continue" &&
             group.accumulatedLetters >= def.minLetters && group.accumulatedLetters < def.maxLetters;
         })?.id : undefined;
-      if ((banking && !groupId) || (!banking && state.pendingBankGroupIds?.length)) {
+      if ((banking && !groupId) || (!banking && !option && state.pendingBankGroupIds?.length)) {
         return { state, events, terminal: false, outcome: null };
       }
-      const pending = banking ? (state.pendingBankGroupIds ?? []).slice(1) : [];
+      const pending = banking ? (state.pendingBankGroupIds ?? []).slice(1) : option ? [...(state.pendingBankGroupIds ?? [])] : [];
       const decision = option ? (selectedGroup ? "letters" : "event") : bonus ? "bonus" : typeof data["decision"] === "string" ? data["decision"] : "stop";
       const bonusEnv = bonus ? state.bonusOrderContext?.["environId"] : undefined;
       const targetEnvironId = typeof option?.["environId"] === "string" ? option["environId"] : typeof bonusEnv === "string" ? bonusEnv :
@@ -3595,23 +3619,32 @@ export function step<S extends RulesState>(
             const planet = (nextPlanets ?? state.planets)[env.planetId];
             const enemies = Object.values(nextUnits ?? state.units).filter(u => u.role !== grp.role &&
               u.environId === eid);
-            if (effect.kind === "choose_one") {
-              const feasible = effect.options.filter(o => {
-                const condition = o.feasibleWhen;
-                if (!condition) return true;
-                if (condition.kind === "base_state") {
-                  return planet?.actualController === (condition.owner === "actor" ? grp.role :
-                    grp.role === "insurgent" ? "hegemony" : "insurgent") &&
-                    planet.pdbStatus === condition.status && planet.pdbLevel >= (condition.minLevel ?? 0);
-                }
-                if (condition.kind === "enemy_present_in_environ") {
-                  return enemies.some(u => o.effects.every(e => e.kind !== "eliminate_enemy_units" ||
-                    !e.staticMilitiaOnly || (!u.mobile && u.environCombat === 1)));
-                }
-                return false;
-              });
+            if (effect.kind === "establish_camp") {
+              nextEnvirons ??= { ...state.environs };
+              const usableTurn = state.turn + 1;
+              nextEnvirons[eid] = { ...nextEnvirons[eid]!, hasInsurgentCamp: true, campUsableTurn: usableTurn };
+              events.push({ kind: "environ.camp_established", data: { environId: eid, usableTurn } });
+            } else if (effect.kind === "choose_one" || effect.kind === "subvert_enemy_units") {
+              const removals = effect.kind === "subvert_enemy_units"
+                ? subversionChoices(effect, enemies, state.unitTemplates) : null;
+              const feasible = effect.kind === "subvert_enemy_units"
+                ? [...removals!.keys()].map(id => ({ id, effects: [effect] }))
+                : effect.options.filter(o => {
+                  const condition = o.feasibleWhen;
+                  if (!condition) return true;
+                  if (condition.kind === "base_state") {
+                    return planet?.actualController === (condition.owner === "actor" ? grp.role :
+                      grp.role === "insurgent" ? "hegemony" : "insurgent") &&
+                      planet.pdbStatus === condition.status && planet.pdbLevel >= (condition.minLevel ?? 0);
+                  }
+                  if (condition.kind === "enemy_present_in_environ") {
+                    return enemies.some(u => o.effects.every(e => e.kind !== "eliminate_enemy_units" ||
+                      !e.staticMilitiaOnly || (!u.mobile && u.environCombat === 1)));
+                  }
+                  return false;
+                });
               if (effect.chooser !== "random" && feasible.length > 1 &&
-                  !(choosing && !continuation && feasible.some(o => o.id === selected))) {
+                  !(choosing && (!continuation || effect.kind === "subvert_enemy_units") && feasible.some(o => o.id === selected))) {
                 const rest = groups.slice(groups.indexOf(grp) + 1);
                 const area = (nextEnvirons ?? state.environs)[eid]!;
                 const owner = effect.chooser === "non_phasing"
@@ -3622,6 +3655,7 @@ export function step<S extends RulesState>(
                     missionGroups: [...remainingGroups, { ...grp, accumulatedLetters: nextLetters }, ...rest] } },
                   hasActiveDecision: true, activeDecisionKind: "event.chooseOption", activeDecisionOwnerRole: owner,
                   activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+                  pendingBankGroupIds: pending,
                   pendingEffectChoice: { stage: "outcome", groupId: grp.id, choices: feasible, remaining: queue },
                   optionContext: { environId: eid, groupId: grp.id, options: feasible.map(o => o.id),
                     remainingGroupIds: rest.filter(g => !banking && !bonus && (Array.isArray(remainingIds)
@@ -3631,7 +3665,37 @@ export function step<S extends RulesState>(
               const option = effect.chooser === "random" && feasible.length > 1
                 ? feasible[chance.resolve(makeDieRollNode("mission_choice_" + grp.id, feasible.length)) - 1]
                 : (choosing ? feasible.find(o => o.id === selected) : undefined) ?? feasible[0];
-              if (option) queue.unshift(...option.effects);
+              if (!option) continue;
+              if (effect.kind === "choose_one") {
+                queue.unshift(...option.effects);
+                continue;
+              }
+              const victims = removals!.get(option.id)!;
+              nextUnits ??= { ...state.units };
+              nextEnvirons ??= { ...state.environs };
+              const area = nextEnvirons[eid]!;
+              for (const victim of victims) delete nextUnits[victim.id];
+              const unitIds = area.unitIds.filter(id => !victims.some(u => u.id === id));
+              const tpl = state.unitTemplates?.find(t => t.role === grp.role && t.category === effect.spawnUnitCategory &&
+                (!t.environAffinity || t.environAffinity === area.environType));
+              let spawnedUnitId: UnitId | null = null;
+              let spawnedStatus = "on_map";
+              if (tpl) {
+                spawnedUnitId = "subvert_" + state.obsSeq + "_" + events.length;
+                const unit: RulesUnitState = { id: spawnedUnitId, role: grp.role, templateId: tpl.id,
+                  environId: eid, environCombat: tpl.environCombat, mobile: tpl.mobile, revealed: true,
+                  ...(tpl.environAffinity && { environAffinity: tpl.environAffinity }) };
+                if (unitIds.filter(id => nextUnits![id]?.role === grp.role).length >= (area.size ?? Infinity)) {
+                  spawnedStatus = "withheld";
+                  state = { ...state, withheldRebels: [...(state.withheldRebels ?? []), unit] };
+                } else {
+                  nextUnits[unit.id] = unit;
+                  unitIds.push(unit.id);
+                }
+              }
+              nextEnvirons[eid] = { ...area, unitIds };
+              events.push({ kind: "units.subverted", data: { environId: eid, spawnedUnitId, spawnedStatus,
+                removedUnits: victims.map(u => ({ unitId: u.id, templateId: u.templateId })) } });
             } else if (effect.kind === "acquire_possession") {
               const defs = state.possessions ?? [];
               const profile = state.possessionClassification ?? "faq";

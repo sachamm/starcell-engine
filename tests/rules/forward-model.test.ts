@@ -6877,6 +6877,84 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(resumed.state.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 1);
   });
 
+  it("establishes a camp now but permits its first mission only next turn", () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { catalog } = createStarSystemSession(loaded.value, "scn_flashpoint", "camp").host.getRoleView("insurgent");
+    const rules = { ...makeRules("star_system", "disabled"), catalog };
+    const obs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const sim = determinize({ ...obs, phase: "mission", activeTurnRole: "insurgent" }, rules, {},
+      deriveDecisionRng("camp", 1, 1));
+    const area = sim.environs["env_1_a"]!;
+    const guard = { ...sim.units["u_insurgent_1"]!, role: "hegemony" as const };
+    const chance = EnumeratingChanceSource.withFixedChoices([]);
+    const result = step<SimState>({ ...sim, units: { [guard.id]: guard }, environs: { ...sim.environs,
+      [area.id]: { ...area, missionGroups: [{ id: "camp", role: "insurgent", missionCode: "B", memberIds: [],
+        environId: area.id, accumulatedLetters: 1, isCamp: false, aborted: false }] } } },
+      { type: "missions.drawOrStop", data: { environId: area.id, decision: "stop" } }, chance).state;
+    assert.equal(result.environs[area.id]!.hasInsurgentCamp, true);
+    assert.equal(result.environs[area.id]!.campUsableTurn, sim.turn + 1);
+    for (const turn of [sim.turn, sim.turn + 1]) {
+      const ready: SimState = { ...result, turn, phase: "mission", activeTurnRole: "insurgent",
+        hasActiveDecision: true, activeDecisionKind: "missions.assign", activeDecisionOwnerRole: "insurgent" };
+      const view = projectSimStateForSide(ready, "insurgent", rules);
+      const offered = buildLegalActionSpace(view, rules).enumerate().some(a =>
+        (a.data?.["assignments"] as { isCamp?: boolean }[])?.some(g => g.isCamp));
+      assert.equal(offered, turn > sim.turn);
+      const assigned = step(ready, { type: "missions.assign", data: { assignments: [
+        { environId: area.id, isCamp: true, missionCode: "T" }] } }, chance).state;
+      assert.equal(assigned.environs[area.id]!.missionGroups.some(g => g.isCamp), turn > sim.turn);
+    }
+  });
+
+  it("subverts eligible troops, offers removal choices and withholds excess replacements", () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { catalog } = createStarSystemSession(loaded.value, "scn_flashpoint", "subvert").host.getRoleView("insurgent");
+    const rules = { ...makeRules("star_system", "disabled"), catalog };
+    const obs = makeObservedFixture("star_system", "disabled", "insurgent", 1);
+    const sim = determinize({ ...obs, phase: "mission", activeTurnRole: "insurgent" }, rules, {},
+      deriveDecisionRng("subvert", 1, 1));
+    const area = sim.environs["env_1_a"]!;
+    const chance = EnumeratingChanceSource.withFixedChoices([]);
+    const bank = (letters: number, categories: string[], size = 4) => {
+      const troops = categories.map((category, i) => {
+        const tpl = catalog.units.find(t => t.category === category)!;
+        return { ...sim.units["u_insurgent_1"]!, id: "u" + i, role: tpl.role, templateId: tpl.id };
+      });
+      return step<SimState>({ ...sim, units: Object.fromEntries(troops.map(u => [u.id, u])),
+        pendingBankGroupIds: ["troops"], environs: { ...sim.environs, [area.id]: { ...area, size,
+          environType: "urban", unitIds: troops.map(u => u.id), missionGroups: [{ id: "troops", role: "insurgent",
+            missionCode: "T", memberIds: [], environId: area.id, accumulatedLetters: letters, isCamp: false, aborted: false }] } } },
+        { type: "missions.bankOrContinue", data: { decision: "bank" } }, chance).state;
+    };
+    const single = bank(1, ["militia", "line"]);
+    assert.equal(single.units["u0"], undefined);
+    assert.ok(single.units["u1"]);
+    const replacement = Object.values(single.units).find(u => u.role === "insurgent")!;
+    assert.equal(replacement.environAffinity, "urban");
+    assert.equal(catalog.units.find(t => t.id === replacement.templateId)?.category, "insurgent_garrison");
+    const full = bank(1, ["militia", "insurgent_mobile"], 1);
+    assert.equal(full.withheldRebels?.length, 1);
+    assert.deepEqual(full.environs[area.id]!.unitIds, ["u1"]);
+    assert.deepEqual(bank(1, ["line"]).environs[area.id]!.unitIds, ["u0"]);
+    const pending = bank(2, ["militia", "militia", "patrol", "line"]);
+    assert.equal(pending.activeDecisionOwnerRole, "hegemony");
+    assert.equal(projectSimStateForSide(pending, "insurgent", rules).optionContext, null);
+    const defending = projectSimStateForSide(pending, "hegemony", rules);
+    assert.deepEqual(Object.keys(defending.optionContext!).sort(), ["environId", "options"]);
+    const choices = buildLegalActionSpace(defending, rules).enumerate();
+    assert.equal(choices.length, 3);
+    const outcomes = choices.map(action => step(pending, action, chance).state);
+    assert.deepEqual(outcomes.map(o => Object.keys(o.units).filter(id => /^u[0-9]/.test(id))),
+      [["u2", "u3"], ["u0", "u1", "u3"], ["u0", "u1", "u2"]]);
+    for (const outcome of outcomes) {
+      assert.equal(outcome.environs[area.id]!.missionGroups.length, 0);
+      const mobile = Object.values(outcome.units).find(u => u.role === "insurgent")!;
+      assert.equal(catalog.units.find(t => t.id === mobile.templateId)?.category, "insurgent_mobile");
+    }
+  });
+
   it("applies the feasible sandbox Sabotage branch before mission cleanup", () => {
     const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
     assert.ok(loaded.ok);

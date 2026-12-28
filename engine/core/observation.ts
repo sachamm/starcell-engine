@@ -79,6 +79,7 @@ export interface ObservedEnvironV2 {
   readonly operatives: readonly ObservedOperative[];
   readonly missionGroups: readonly ObservedMissionGroup[];
   readonly hasInsurgentCamp: boolean;
+  readonly campUsableTurn?: number;
   readonly reactionStatus: "available" | "used" | "not_eligible";
 }
 
@@ -536,6 +537,7 @@ export function toObservedStateV2(
         operatives: sortedOperatives,
         missionGroups: env.missionGroups.map((g) => deepCloneJson(g)),
         hasInsurgentCamp: env.hasInsurgentCamp,
+        ...(env.campUsableTurn !== undefined && { campUsableTurn: env.campUsableTurn }),
         reactionStatus: env.reactionStatus,
       };
     });

@@ -1202,7 +1202,7 @@ export function buildLegalActionSpace(
           for (const env of planet.environs) {
             const members = env.operatives.filter(o =>
               o.role === role && o.lane === "mission_stack" && !o.disabledThisPhase).map(o => o.id);
-            const camp = role === "insurgent" && env.hasInsurgentCamp &&
+            const camp = role === "insurgent" && env.hasInsurgentCamp && obs.turn >= (env.campUsableTurn ?? 0) &&
               (!Array.isArray(camps) || camps.includes(env.id));
             if (!members.length && !camp) continue;
             const options: MissionAssignment[] = [];
