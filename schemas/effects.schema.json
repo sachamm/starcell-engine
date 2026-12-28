@@ -979,6 +979,16 @@
             "currency": { "type": "string", "enum": ["force_points", "resources"] },
             "delta": { "type": "integer" }
           }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "decider"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "open_atrocity_opportunity" },
+            "decider": { "type": "string", "enum": ["actor", "opponent", "insurgent", "hegemony"] },
+            "scope": { "type": "string", "enum": ["planet", "environ"] }
+          }
         }
       ]
     },

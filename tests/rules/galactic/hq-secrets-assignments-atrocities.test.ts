@@ -10,6 +10,7 @@ import {
   applyTier3HqDestruction,
   areStrategicAssignmentRestrictionsActive,
   authorizeArchiveDiscovery,
+  authorizeOrbitalIntelReveal,
   authorizeOrbitalStrikeAttempt,
   buildGalacticPrompt,
   computeGalacticTerritorialVp,
@@ -32,7 +33,12 @@ import {
   validateOperativeAvailableForMission,
 } from "../../../engine/rules/galactic/index.js";
 import { evaluateGalacticVictory } from "../../../engine/rules/galactic/victory.js";
-import { createGalacticTestState } from "./test-fixture.js";
+import {
+  completeResourceAdministration,
+  createGalacticTestState,
+  revealExpectingChoice,
+  withDiscovererAt,
+} from "./test-fixture.js";
 
 describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & Atrocities", () => {
   it("enforces fixed_baseline HQ placement exclusions, automatic 8th vs 9th intel gain disclosure, and PDB restore non-disclosure", () => {
@@ -240,13 +246,23 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       false,
     );
 
-    // Normal Opposing Search reveal (even via orbital intel) does NOT queue mandatory archive trap removal
+    // An orbital-intel claim needs an authorized object or trait
     state = { ...state, subPhase: "opposing_search_start" };
-    const normalRevealState = applyGalacticAction(state, {
+    assert.equal(
+      validateGalacticAction(state, {
+        kind: "galactic.revealSecret",
+        planetId: "p_18",
+        viaOrbitalIntel: true,
+      }).valid,
+      false,
+    );
+    // Normal Opposing Search reveal (even via orbital intel) does NOT queue mandatory archive trap removal
+    const normalRevealState = applyGalacticAction(authorizeOrbitalIntelReveal(state, "p_18").state, {
       kind: "galactic.revealSecret",
       planetId: "p_18",
       viaOrbitalIntel: true,
     }).state;
+    assert.deepEqual(normalRevealState.authorizedOrbitalIntelPlanetIds, []);
     assert.equal(normalRevealState.planetarySecrets["p_18"]?.revealed, true);
     assert.equal(normalRevealState.pendingArchiveTrapPlanetId, null);
     assert.equal(
@@ -258,6 +274,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     );
 
     // Archive discovery (`discoverySource: "archive"`) requires authoritative authorization first
+    state = withDiscovererAt(state, "p_18");
     assert.equal(
       validateGalacticAction(state, {
         kind: "galactic.revealSecret",
@@ -480,6 +497,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
           consumed: false,
         },
       },
+      operatives: withDiscovererAt(base, "p_18").operatives,
     };
 
     const res = applyGalacticAction(state, {
@@ -592,6 +610,13 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       operatives: {
         ...base.operatives,
         op_ins_1: { ...base.operatives["op_ins_1"]!, planetId: "p_18", environId: "env_p_18", intelligence: 3 },
+        op_ins_urban: {
+          ...base.operatives["op_ins_1"]!,
+          id: "op_ins_urban",
+          planetId: "p_19",
+          environId: "env_p_19",
+          intelligence: 3,
+        },
         op_heg_det: {
           ...base.operatives["op_heg_1"]!,
           id: "op_heg_det",
@@ -1785,15 +1810,13 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
         },
       },
     };
-    assert.equal(
-      validateGalacticAction(choiceState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_05",
-      }).valid,
-      false,
+    const pendingChoice = revealExpectingChoice(
+      choiceState,
+      { kind: "galactic.revealSecret", planetId: "p_05" },
+      { role: "insurgent", choiceKind: "choose_one" },
     );
     assert.equal(
-      validateGalacticAction(choiceState, {
+      validateGalacticAction(pendingChoice, {
         kind: "galactic.revealSecret",
         planetId: "p_05",
         chosenOptionId: "opt_nonexistent",
@@ -2039,23 +2062,20 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
         },
       },
     };
-    // Single selection cannot satisfy multiple nodes
-    assert.equal(
-      validateGalacticAction(multiState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_05",
-        chosenOptionId: "a_second",
-      }).valid,
-      false,
+    // A single selection answers only the first node; the rest stay pending
+    const afterFirstNode = revealExpectingChoice(
+      multiState,
+      { kind: "galactic.revealSecret", planetId: "p_05", chosenOptionId: "a_second" },
+      { role: "insurgent", choiceKind: "choose_one" },
     );
-    assert.equal(
-      validateGalacticAction(multiState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_05",
-        chosenOptionIds: ["a_second", "nested_second"],
-      }).valid,
-      false,
-    );
+    assert.equal(afterFirstNode.planets["p_05"]?.loyalty, multiState.planets["p_05"]?.loyalty);
+    const answeredLater = applyGalacticAction(afterFirstNode, {
+      kind: "galactic.revealSecret",
+      planetId: "p_05",
+      chosenOptionIds: ["nested_second", "b_second"],
+    }).state;
+    assert.equal(answeredLater.pendingSecretResolution, null);
+    assert.equal(answeredLater.planets["p_05"]?.loyalty, -1);
     const multiApplied = applyGalacticAction(multiState, {
       kind: "galactic.revealSecret",
       planetId: "p_05",
@@ -2240,17 +2260,15 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       },
     };
 
-    // Preflight evaluates choose_one after set_loyalty(1), so missing selection is rejected
-    assert.equal(
-      validateGalacticAction(state, {
-        kind: "galactic.revealSecret",
-        planetId: "p_05",
-      }).valid,
-      false,
+    // choose_one is evaluated after set_loyalty(1), so the reveal opens a decision
+    const pendingShift = revealExpectingChoice(
+      state,
+      { kind: "galactic.revealSecret", planetId: "p_05" },
+      { role: "insurgent", choiceKind: "choose_one" },
     );
-    // Stale loyalty-0 option is also rejected
+    // Stale loyalty-0 option is rejected
     assert.equal(
-      validateGalacticAction(state, {
+      validateGalacticAction(pendingShift, {
         kind: "galactic.revealSecret",
         planetId: "p_05",
         chosenOptionId: "opt_l0",
@@ -2310,6 +2328,7 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       ...base,
       activeRole: "insurgent" as const,
       subPhase: "opposing_search_start",
+      operatives: withDiscovererAt(base, "p_18").operatives,
       planetarySecretCatalog: {
         ...base.planetarySecretCatalog,
         sec_elim_choice: elimSecret,
@@ -2352,37 +2371,22 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       },
     };
 
-    assert.equal(
-      validateGalacticAction(elimState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_18",
-      }).valid,
-      false,
+    const pendingElim = revealExpectingChoice(
+      elimState,
+      { kind: "galactic.revealSecret", planetId: "p_18" },
+      { role: "hegemony", choiceKind: "eliminate_enemy_units" },
     );
-    assert.equal(
-      validateGalacticAction(elimState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_18",
-        chosenUnitIds: ["u_nonexistent"],
-      }).valid,
-      false,
-    );
-    assert.equal(
-      validateGalacticAction(elimState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_18",
-        chosenUnitIds: ["u_a", "u_b"],
-      }).valid,
-      false,
-    );
-    assert.equal(
-      validateGalacticAction(elimState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_18",
-        chosenUnitIds: ["u_a", "u_a"],
-      }).valid,
-      false,
-    );
+    for (const chosenUnitIds of [["u_nonexistent"], ["u_a", "u_b"], ["u_a", "u_a"]]) {
+      assert.equal(
+        validateGalacticAction(pendingElim, {
+          kind: "galactic.revealSecret",
+          planetId: "p_18",
+          chooserRole: "hegemony",
+          chosenUnitIds,
+        }).valid,
+        false,
+      );
+    }
     assert.throws(() =>
       executePlanetarySecretEffects(elimState, elimSecret, {
         planetId: "p_18",
@@ -2401,9 +2405,10 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     assert.equal(deferredElim.state.units["u_a"]?.status, "on_map");
     assert.equal(deferredElim.state.units["u_b"]?.status, "on_map");
 
-    const appliedElim = applyGalacticAction(elimState, {
+    const appliedElim = applyGalacticAction(pendingElim, {
       kind: "galactic.revealSecret",
       planetId: "p_18",
+      chooserRole: "hegemony",
       chosenUnitIds: ["u_b"],
     }).state;
     assert.equal(appliedElim.units["u_a"]?.status, "on_map");
@@ -2998,19 +3003,12 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
         },
       },
     };
-    assert.equal(
-      validateGalacticAction(woundState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_18",
-        environId: "env_p_18",
-        chosenOperativeIds: ["op_heg_1"],
-      }).valid,
-      false,
-    );
+    // The only legal target is wounded automatically; naming an enemy operative cannot redirect it
     const afterWound = applyGalacticAction(woundState, {
       kind: "galactic.revealSecret",
       planetId: "p_18",
       environId: "env_p_18",
+      chosenOperativeIds: ["op_heg_1"],
     }).state;
     assert.equal(afterWound.operatives["op_ins_1"]?.wounds, 1);
     assert.equal(afterWound.operatives["op_heg_1"]?.wounds, 0);
@@ -3239,14 +3237,15 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
         op_heg_1: { ...base.operatives["op_heg_1"]!, planetId: "p_18", environId: "env_p_18", lane: "mission_stack" as const },
       },
     };
-    assert.equal(
-      validateGalacticAction(killTargetState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_18",
-        environId: "env_p_18",
-      }).valid,
-      false,
-    );
+    // Without a designated target the effect finds nobody, and chosenOperativeIds cannot supply one
+    const unbound = applyGalacticAction(killTargetState, {
+      kind: "galactic.revealSecret",
+      planetId: "p_18",
+      environId: "env_p_18",
+      chosenOperativeIds: ["op_heg_1"],
+    }).state;
+    assert.equal(unbound.operatives["op_heg_1"]?.lane, "mission_stack");
+    assert.equal(unbound.operatives["op_ins_1"]?.lane, "mission_stack");
     assert.equal(
       validateGalacticAction(killTargetState, {
         kind: "galactic.revealSecret",
@@ -3263,14 +3262,6 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       designatedTargetOperativeId: "op_heg_1",
     }).state;
     assert.equal(viaDesignated.operatives["op_heg_1"]?.lane, "eliminated");
-
-    const viaChosenIds = applyGalacticAction(killTargetState, {
-      kind: "galactic.revealSecret",
-      planetId: "p_18",
-      environId: "env_p_18",
-      chosenOperativeIds: ["op_heg_1"],
-    }).state;
-    assert.equal(viaChosenIds.operatives["op_heg_1"]?.lane, "eliminated");
 
     // 2. Atomic base ownership binding across enclosing effect list
     const baseChainSecret = {
@@ -3792,7 +3783,9 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       galacticEvents: { ...durState.galacticEvents, drawPile: [] },
     }).state; // T4 resource_administration
     assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 5);
-    durState = finishResourceAdministrationStage({ ...durState, upkeepCompletedThisTurn: true }).state; // T4 strategic_assignment
+    durState = finishResourceAdministrationStage(
+      completeResourceAdministration({ ...durState, upkeepCompletedThisTurn: true }),
+    ).state; // T4 strategic_assignment
     assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 5);
     durState = applyGalacticAction(durState, { kind: "galactic.revealAssignment" }).state; // T4 pt1_insurgent
     assert.equal(getEffectiveGalacticOperativeStat(durState.operatives["op_ins_1"]!, "navigation"), 3);
@@ -3844,13 +3837,19 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
         p_05: { ...navState.planetarySecrets["p_05"]!, secretId: "sec_owner_choice" },
       },
     };
-    assert.equal(
-      validateGalacticAction(choiceState, {
+    const pendingStat = revealExpectingChoice(
+      choiceState,
+      {
         kind: "galactic.revealSecret",
         planetId: "p_05",
         environId: "env_p_05",
         discovererOperativeId: "op_ins_1",
-      }).valid,
+      },
+      { role: "insurgent", choiceKind: "modify_stat" },
+    );
+    assert.equal(
+      validateGalacticAction(pendingStat, { kind: "galactic.revealSecret", planetId: "p_05" })
+        .valid,
       false,
     );
     const afterChoice = applyGalacticAction(choiceState, {
@@ -4078,7 +4077,9 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
       ...s,
       galacticEvents: { ...s.galacticEvents, drawPile: [] },
     }).state;
-    s = finishResourceAdministrationStage({ ...s, upkeepCompletedThisTurn: true }).state;
+    s = finishResourceAdministrationStage(
+      completeResourceAdministration({ ...s, upkeepCompletedThisTurn: true }),
+    ).state;
     s = applyGalacticAction(s, { kind: "galactic.revealAssignment" }).state;
     assert.equal(s.turn, 3);
     assert.equal(s.stage, "pt1_insurgent");
@@ -4345,43 +4346,26 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
         },
       },
     };
-    // Missing selection -> rejected
-    assert.equal(
-      validateGalacticAction(twoPrisonersState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_01",
-        environId: "env_p_01",
-      }).valid,
-      false,
+    // Missing selection -> decision opens; non-prisoner, wrong count, and duplicates -> rejected
+    const pendingFree = revealExpectingChoice(
+      twoPrisonersState,
+      { kind: "galactic.revealSecret", planetId: "p_01", environId: "env_p_01" },
+      { role: "insurgent", choiceKind: "free_prisoners" },
     );
-    // Non-prisoner, wrong count, and duplicate selections -> rejected
-    assert.equal(
-      validateGalacticAction(twoPrisonersState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_01",
-        environId: "env_p_01",
-        chosenOperativeIds: ["op_ins_det_stack"],
-      }).valid,
-      false,
-    );
-    assert.equal(
-      validateGalacticAction(twoPrisonersState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_01",
-        environId: "env_p_01",
-        chosenOperativeIds: ["op_ins_p1", "op_ins_p2"],
-      }).valid,
-      false,
-    );
-    assert.equal(
-      validateGalacticAction(twoPrisonersState, {
-        kind: "galactic.revealSecret",
-        planetId: "p_01",
-        environId: "env_p_01",
-        chosenOperativeIds: ["op_ins_p2", "op_ins_p2"],
-      }).valid,
-      false,
-    );
+    for (const chosenOperativeIds of [
+      ["op_ins_det_stack"],
+      ["op_ins_p1", "op_ins_p2"],
+      ["op_ins_p2", "op_ins_p2"],
+    ]) {
+      assert.equal(
+        validateGalacticAction(pendingFree, {
+          kind: "galactic.revealSecret",
+          planetId: "p_01",
+          chosenOperativeIds,
+        }).valid,
+        false,
+      );
+    }
     // Later-ID prisoner selected -> freed with inherited detection; earlier-ID remains captive
     const freedSelected = applyGalacticAction(twoPrisonersState, {
       kind: "galactic.revealSecret",
@@ -5228,7 +5212,11 @@ describe("Milestone 2B — Fixed-Baseline HQ, Secrets, Strategic Assignments & A
     };
     const trapBase = {
       ...base,
-      operatives: { ...base.operatives, op_ins_1: opOnP18 },
+      operatives: {
+        ...base.operatives,
+        op_ins_1: opOnP18,
+        op_ins_p19: { ...opOnP18, id: "op_ins_p19", planetId: "p_19", environId: "env_p_19" },
+      },
       planetarySecretCatalog: {
         ...base.planetarySecretCatalog,
         sec_archive_wound_trap: trapSecret,

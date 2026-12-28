@@ -20,6 +20,7 @@ import {
   HEGEMONY_DEFAULT_RESOURCE_CAP,
   INSURGENT_DEFAULT_RESOURCE_CAP,
   resolveLevel2PdbUpkeepCost,
+  validateUpkeepSelection,
 } from "../queries/galactic-queries.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/planet-control.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
@@ -117,6 +118,19 @@ export function isProvincialCapitalLost(state: GalacticState, provinceId: Entity
 }
 
 // --- 2.1 Scheduled Single-Province Taxation (`galactic.declareTaxation`) ---
+
+/** Whether any province can legally be taxed this turn; without one, taxation must be skipped. */
+export function hasTaxableScheduledProvince(state: GalacticState): boolean {
+  if (state.turn <= 1) {
+    return false;
+  }
+  const scheduledSlot = getScheduledTaxSlotForTurn(state);
+  return Object.values(state.provinces).some(
+    (p) =>
+      (scheduledSlot === null || p.taxScheduleSlot === scheduledSlot) &&
+      !isProvincialCapitalLost(state, p.id),
+  );
+}
 
 export function validateDeclareTaxation(
   state: GalacticState,
@@ -285,53 +299,27 @@ export function validatePayUpkeep(
     };
   }
 
-  const available = state.resources.hegemony;
-  let totalCost = 0;
-
-  const seenUnits = new Set<UnitId>();
-  for (const unitId of action.paidUnitIds) {
-    if (seenUnits.has(unitId)) {
-      return { valid: false, reason: `Duplicate unitId "${unitId}" in paidUnitIds.` };
-    }
-    seenUnits.add(unitId);
-    const unit = Object.hasOwn(state.units, unitId) ? state.units[unitId] : undefined;
-    if (unit === undefined || unit.role !== "hegemony" || unit.status !== "on_map") {
-      return { valid: false, reason: `Unit "${unitId}" is not an active Hegemony unit on map.` };
-    }
-    const tpl = Object.hasOwn(state.unitTemplates, unit.templateId)
-      ? state.unitTemplates[unit.templateId]
-      : undefined;
-    if (tpl !== undefined) {
-      totalCost += tpl.upkeepCost;
-    }
-  }
-
-  const seenPdbs = new Set<PlanetId>();
-  for (const planetId of action.paidPdbPlanetIds) {
-    if (seenPdbs.has(planetId)) {
-      return { valid: false, reason: `Duplicate planetId "${planetId}" in paidPdbPlanetIds.` };
-    }
-    seenPdbs.add(planetId);
-    const planet = Object.hasOwn(state.planets, planetId)
-      ? state.planets[planetId]
-      : undefined;
-    if (planet === undefined || !isPlanetEligibleForHegemonyPdbUpkeep(planet)) {
-      return {
-        valid: false,
-        reason: `Planet "${planetId}" does not have an active Hegemony-controlled Level 2 PDB requiring upkeep.`,
-      };
-    }
-    totalCost += planet.pdbUpkeepCost;
-  }
-
-  if (totalCost > available) {
-    return {
-      valid: false,
-      reason: `Selected upkeep cost (${totalCost}) exceeds available Hegemony resources (${available}).`,
-    };
-  }
-
-  return { valid: true };
+  const selection = validateUpkeepSelection({
+    paidUnitIds: action.paidUnitIds,
+    paidPdbPlanetIds: action.paidPdbPlanetIds,
+    availableResources: state.resources.hegemony,
+    unitUpkeepCost: (unitId) => {
+      const unit = Object.hasOwn(state.units, unitId) ? state.units[unitId] : undefined;
+      if (unit === undefined || unit.role !== "hegemony" || unit.status !== "on_map") {
+        return undefined;
+      }
+      return Object.hasOwn(state.unitTemplates, unit.templateId)
+        ? state.unitTemplates[unit.templateId]!.upkeepCost
+        : 0;
+    },
+    pdbUpkeepCost: (planetId) => {
+      const planet = Object.hasOwn(state.planets, planetId) ? state.planets[planetId] : undefined;
+      return planet !== undefined && isPlanetEligibleForHegemonyPdbUpkeep(planet)
+        ? planet.pdbUpkeepCost
+        : undefined;
+    },
+  });
+  return selection.valid ? { valid: true } : selection;
 }
 
 export function applyPayUpkeep(
@@ -876,7 +864,6 @@ export function applyLocalUprisingMilitia(
       spawnedIds,
       appliedCredit,
       secretExemptsCredit,
-      resultingInsurgentResources: nextInsurgentResources,
     },
   });
 
@@ -890,6 +877,43 @@ export function getAuthoritativePdbAdjustmentCost(
 ): number {
   return adjustmentAction === "upgrade_level" ? DEFAULT_PDB_UPGRADE_RESOURCE_COST : 0;
 }
+
+/**
+ * Whether PDB authority follows from public facts alone: planet control, or the Insurgent
+ * odd-turn (Note 2) repair. Any other legal adjustment relies on the hidden HQ location.
+ */
+function hasPublicPdbAuthority(
+  state: GalacticState,
+  role: Role,
+  planet: GalacticPlanetState,
+  adjustmentAction: AdjustPdbPostureAction["adjustments"][number]["action"],
+): boolean {
+  if (planet.actualController === role) {
+    return true;
+  }
+  if (role !== "insurgent" || adjustmentAction !== "restore_down" || state.turn % 2 !== 1) {
+    return false;
+  }
+  let hasHegemonyMil = false;
+  let hasInsurgentMil = false;
+  for (const unit of Object.values(state.units)) {
+    if (unit.status !== "on_map" || unit.planetId !== planet.id) {
+      continue;
+    }
+    if (unit.role === "hegemony") hasHegemonyMil = true;
+    if (unit.role === "insurgent") hasInsurgentMil = true;
+  }
+  return lookupPlanetControlCell(
+    planet.controlState,
+    planet.pdbStatus,
+    classifyMilitaryPresence(hasHegemonyMil, hasInsurgentMil),
+    state.ruleset,
+  ).note2InsurgentOddRepair;
+}
+
+const PDB_ADJUSTMENT_ACTIONS: ReadonlySet<string> = new Set<
+  AdjustPdbPostureAction["adjustments"][number]["action"]
+>(["upgrade_level", "restore_down", "set_up", "set_down"]);
 
 export function validateAdjustPdbPosture(
   state: GalacticState,
@@ -931,6 +955,9 @@ export function validateAdjustPdbPosture(
   const seenPlanets = new Set<PlanetId>();
 
   for (const adj of action.adjustments) {
+    if (!PDB_ADJUSTMENT_ACTIONS.has(adj.action)) {
+      return { valid: false, reason: "Unknown PDB posture adjustment action." };
+    }
     if (seenPlanets.has(adj.planetId)) {
       return {
         valid: false,
@@ -947,28 +974,14 @@ export function validateAdjustPdbPosture(
     }
 
     // Enforce acting role authority over the target planet (with Insurgent HQ and Note 2 odd-turn repair exceptions).
+    // The HQ exception covers only building up or repairing the PDB of a surviving HQ.
     const isInsurgentHqPlanet =
-      action.role === "insurgent" && state.hq.locationPlanetId === adj.planetId;
-    let isNote2RepairEligible = false;
-    if (action.role === "insurgent" && adj.action === "restore_down" && state.turn % 2 === 1) {
-      let hasHegemonyMil = false;
-      let hasInsurgentMil = false;
-      for (const unit of Object.values(state.units)) {
-        if (unit.status !== "on_map" || unit.planetId !== adj.planetId) {
-          continue;
-        }
-        if (unit.role === "hegemony") hasHegemonyMil = true;
-        if (unit.role === "insurgent") hasInsurgentMil = true;
-      }
-      const presence = classifyMilitaryPresence(hasHegemonyMil, hasInsurgentMil);
-      isNote2RepairEligible = lookupPlanetControlCell(
-        planet.controlState,
-        planet.pdbStatus,
-        presence,
-        state.ruleset,
-      ).note2InsurgentOddRepair;
-    }
-    if (planet.actualController !== action.role && !isInsurgentHqPlanet && !isNote2RepairEligible) {
+      action.role === "insurgent" &&
+      state.hq.mode !== "disabled" &&
+      !state.hq.destroyed &&
+      state.hq.locationPlanetId === adj.planetId &&
+      (adj.action === "upgrade_level" || adj.action === "restore_down");
+    if (!hasPublicPdbAuthority(state, action.role, planet, adj.action) && !isInsurgentHqPlanet) {
       return {
         valid: false,
         reason: `${action.role} does not control planet "${adj.planetId}" and cannot adjust its PDB posture.`,
@@ -1022,11 +1035,22 @@ export function applyAdjustPdbPosture(
   const updatedPlanets: Record<PlanetId, GalacticPlanetState> = { ...state.planets };
   let upgradedHqPdb = false;
   let restoredDownHqPdb = false;
+  // The shared beat lists only adjustments that cannot give away a hidden HQ location.
+  const publicPlanetIds: PlanetId[] = [];
+  let publicCost = 0;
 
   for (const adj of action.adjustments) {
     const planet = updatedPlanets[adj.planetId]!;
     const cost = getAuthoritativePdbAdjustmentCost(adj.action);
     totalCost += cost;
+    if (
+      hasPublicPdbAuthority(state, action.role, state.planets[adj.planetId]!, adj.action) ||
+      state.hq.revealed ||
+      (adj.action === "upgrade_level" && state.hq.mode === "fixed_baseline")
+    ) {
+      publicPlanetIds.push(adj.planetId);
+      publicCost += cost;
+    }
 
     if (adj.action === "upgrade_level") {
       const nextLevel = Math.min(2, planet.pdbLevel + 1) as PdbLevel;
@@ -1038,7 +1062,13 @@ export function applyAdjustPdbPosture(
           ? { pdbUpkeepCost: resolveLevel2PdbUpkeepCost(planet.pdbUpkeepCost) }
           : {}),
       };
-      if (action.role === "insurgent" && state.hq.locationPlanetId === adj.planetId) {
+      // Only `fixed_baseline` lists the PDB upgrade as an HQ self-disclosure trigger.
+      if (
+        action.role === "insurgent" &&
+        state.hq.mode === "fixed_baseline" &&
+        !state.hq.destroyed &&
+        state.hq.locationPlanetId === adj.planetId
+      ) {
         upgradedHqPdb = true;
       }
     } else if (adj.action === "restore_down") {
@@ -1093,11 +1123,11 @@ export function applyAdjustPdbPosture(
     kind: "galactic.pdb_posture_adjusted",
     actorRole: action.role,
     procedureRoot: "galactic.resource_administration",
-    summary: `${action.role} adjusted ${action.adjustments.length} PDB posture(s).`,
+    summary: `${action.role} adjusted ${publicPlanetIds.length} PDB posture(s).`,
     detail: {
       role: action.role,
-      totalCost,
-      adjustedPlanetIds: action.adjustments.map((a) => a.planetId),
+      totalCost: publicCost,
+      adjustedPlanetIds: publicPlanetIds,
     },
   });
   nextState = beatRes.state;

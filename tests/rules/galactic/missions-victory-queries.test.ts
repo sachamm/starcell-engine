@@ -199,13 +199,13 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
     }).state;
 
     // 2. Galactic Intelligence role-split: Hegemony gets automatic exclusions (no interactive picker)
-    state = resolveGalacticIntelligenceCompletion(state, "hegemony").state;
+    state = resolveGalacticIntelligenceCompletion(state, "hegemony", { operativeId: "op_heg_1" }).state;
     assert.equal(state.pendingIntelRewardRole, null);
     assert.equal(state.hq.intelGainCount, 2);
     assert.equal(state.hq.excludedPlanetFacts.length, 4);
 
     // Insurgent gets 3-way reward picker: peek next unrevealed Strategic Assignment card ONLY (role-private)
-    state = resolveGalacticIntelligenceCompletion(state, "insurgent").state;
+    state = resolveGalacticIntelligenceCompletion(state, "insurgent", { operativeId: "op_ins_1" }).state;
     assert.equal(state.pendingIntelRewardRole, "insurgent");
     state = applyGalacticAction(state, {
       kind: "galactic.chooseIntelReward",
@@ -221,7 +221,9 @@ describe("Milestone 2B — Galactic Missions, VictoryConditionAST & 5 Pure Queri
       units: {},
       strategicAssignments: { ...state.strategicAssignments, nextIndex: 14 },
     };
-    const noRewardRes = resolveGalacticIntelligenceCompletion(exhaustedIntelState, "insurgent");
+    const noRewardRes = resolveGalacticIntelligenceCompletion(exhaustedIntelState, "insurgent", {
+      operativeId: "op_ins_1",
+    });
     assert.equal(noRewardRes.state.pendingIntelRewardRole, null);
     assert.equal(noRewardRes.detail?.["rewardAvailable"], false);
 
