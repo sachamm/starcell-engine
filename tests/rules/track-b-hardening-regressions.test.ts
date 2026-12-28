@@ -4278,3 +4278,76 @@ test("previewBreakOff scales hostile residents only for declared items, rounding
   assert.deepEqual(thresholds(5, true, 3), [3, 5]); // Rounding up would give equal strengths.
   assert.deepEqual(thresholds(1, true), [3, 5]); // Zero strength would give a -4 differential.
 });
+
+test("Subversion lets the non-phasing player choose two specific militia or one patrol", () => {
+  const campaign = loadSandbox();
+  const kernel = createStarSystemKernel(campaign);
+  const services = { context: kernel.context, profiles: kernel.profiles, modifiers: kernel.modifiers };
+  const base = createStarSystemSession(campaign, "scn_flashpoint", "subvert").host.getStateSnapshot();
+  const board = base.board!;
+  const card = campaign.events.find((c) => c.urban.letters.includes("T"))!;
+  const unit = (id: string, category = "militia") => ({
+    ...Object.values(board.units)[0]!, id, role: "hegemony" as const, environId: "env_01",
+    status: "on_map" as const, templateId: campaign.units.find((u) =>
+      u.role === "hegemony" && u.category === category)!.id,
+  });
+  const state: GameState = {
+    ...base, activeTurnRole: "insurgent", phase: "mission",
+    actionDeck: { drawPile: [], discardPile: [], resolving: [card.id], reservedBonusBatches: {} },
+    board: {
+      ...board,
+      units: { a: unit("a"), b: unit("b"), c: unit("c"), p: unit("p", "patrol") },
+      operatives: {
+        ...board.operatives,
+        op_ins_01: { ...board.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" },
+      },
+      missionGroups: {
+        group: {
+          id: "group", role: "insurgent", environId: "env_01", missionCode: "T",
+          memberIds: ["op_ins_01"], isCamp: false, targetOperativeId: null, declaredPossessionIds: [],
+          accumulatedLetters: 1, banked: false, aborted: false, searchedThisPhase: false, completed: false,
+        },
+      },
+    },
+  };
+  const result = handleMissionCardFrame(state, {
+    kind: "mission_card", frameId: "mc_subvert", environId: "env_01", cardId: card.id,
+    eventCursor: 1, letterCursor: 0, processedTargetIds: [], pendingMultiGroupCompletionIds: [],
+  }, services, { kind: "enter" });
+  assert.ok(result.step.kind === "await" && result.step.decision.mode === "single");
+  const pending = { ...result.state, activeDecisionWindow: result.step.decision };
+  const host = new LocalGameHost(pending, { kernel });
+  const view = host.getObservedState("hegemony");
+  const catalog = host.getRoleView("hegemony").catalog;
+  const prompt = view.visiblePrompts![0]!;
+  assert.equal(prompt.kind, "missions.chooseTarget");
+  assert.equal(prompt.role, "hegemony");
+  assert.equal(projectPrompts(pending, "insurgent").visiblePrompts.length, 0);
+  const legal = kernel.intents.legalFor(view, prompt, catalog);
+  assert.equal(legal.mode, "composed");
+  const builder = legal.builder;
+  const first = builder.describe({}).options.find((o) => o.id === "b")!.data!;
+  const second = builder.describe(first);
+  assert.equal(second.canCommit, false);
+  assert.deepEqual(second.options.map((o) => o.id), ["a", "c"]);
+  const action = builder.build(second.options.find((o) => o.id === "c")!.data!)!;
+  assert.deepEqual(action.payload, { unitIds: ["b", "c"] });
+  assert.ok(kernel.intents.validateIntent(view, prompt, action, catalog).valid);
+  assert.ok(builder.build({ unitIds: ["p"] }));
+  for (const payload of [
+    { targetId: "b" }, { unitIds: [] }, { unitIds: ["b"] }, { unitIds: ["b", "b"] },
+    { unitIds: ["a", "p"] }, { unitIds: ["b", "unknown"] }, { unitIds: ["a", "b", "c"] },
+    { unitIds: ["b", "c"], targetId: "a" },
+  ]) {
+    assert.equal(builder.build(payload), null);
+    assert.equal(kernel.intents.validateIntent(view, prompt, { ...action, payload }, catalog).valid, false);
+  }
+  const frame = result.step.frame as MissionCardFrame;
+  const resume = (payload: typeof action.payload) => handleMissionCardFrame(result.state, frame, services, {
+    kind: "action", role: "hegemony", action: { ...action, payload },
+  });
+  assert.throws(() => resume({ unitIds: ["b"] }), /complete selection/);
+  const units = resume(action.payload).state.board!.units;
+  assert.deepEqual(["a", "b", "c", "p"].map((id) => units[id]!.status),
+    ["on_map", "eliminated", "eliminated", "on_map"]);
+});

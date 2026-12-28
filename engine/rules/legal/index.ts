@@ -3394,6 +3394,40 @@ export function createIntentKernel(): IntentKernel {
           const eligibleTargets = Array.isArray(ctx["eligibleTargetIds"])
             ? (ctx["eligibleTargetIds"] as readonly string[])
             : [];
+          if (Array.isArray(ctx["subvertOptions"])) {
+            const groups = ctx["subvertOptions"] as readonly { count: number; unitIds: readonly string[] }[];
+            // A complete subset identifies its removal option by membership and count.
+            const describe = (draft: Readonly<Record<string, unknown>>): DecisionOptions => {
+              const raw = draft["unitIds"];
+              const ids: readonly string[] = Array.isArray(raw) ? raw : [];
+              const valid = Object.keys(draft).every((key) => key === "unitIds") &&
+                new Set(ids).size === ids.length && ids.every((id) => eligibleTargets.includes(id));
+              const matching = valid ? groups.filter((group) =>
+                ids.length <= group.count && ids.every((id) => group.unitIds.includes(id)),
+              ) : [];
+              const canCommit = matching.some((group) => ids.length === group.count);
+              const options: DecisionOptionEntry[] = [];
+              for (const id of eligibleTargets) {
+                if (ids.includes(id)) continue;
+                const counts = matching.filter((g) => ids.length < g.count && g.unitIds.includes(id))
+                  .map((g) => g.count);
+                if (counts.length === 0) continue;
+                options.push({
+                  id,
+                  label: `Remove ${resolveUnitLabel(catalog, view, id)} (${ids.length + 1} of ${counts.join(" or ")})`,
+                  enabled: true,
+                  data: { unitIds: [...ids, id] },
+                });
+              }
+              return {
+                step: "unitIds", options, canCommit,
+                ...(!canCommit ? { commitDisabledReason: "Select a complete group of eligible units." } : {}),
+              };
+            };
+            return makeComposedBuilder("missions.chooseTarget", describe, (draft) =>
+              describe(draft).canCommit ? { kind: "missions.chooseTarget", payload: { unitIds: draft["unitIds"] } } : null,
+            );
+          }
           const options: DecisionOptionEntry[] = eligibleTargets.map((tid) => {
             const opName = catalog.characters.find((c) => c.id === tid)?.name;
             const label =

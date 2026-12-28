@@ -854,6 +854,10 @@ function executeSingleEffect(
               chooserRole,
               targetKind: "unit",
               eligibleTargetIds: allCandidateUnitIds,
+              subvertOptions: feasibleOptions.map(({ count, matchingUnits }) => ({
+                count,
+                unitIds: matchingUnits.map((u) => u.id).sort(compareOrdinal),
+              })),
               ...(revealScopeId !== undefined ? { revealScopeId } : {}),
             },
           ],
@@ -862,47 +866,23 @@ function executeSingleEffect(
         };
       }
 
-      let chosenOpt =
-        ctx.choices?.chosenSubvertOptionIndex !== undefined
-          ? (feasibleOptions.find((o) => o.index === ctx.choices!.chosenSubvertOptionIndex) ??
-            feasibleOptions[0]!)
-          : feasibleOptions[0]!;
-      if (
-        ctx.choices?.chosenSubvertOptionIndex === undefined &&
-        ctx.choices?.chosenUnitIds !== undefined &&
-        ctx.choices.chosenUnitIds.length > 0
-      ) {
-        const firstChosenId = ctx.choices.chosenUnitIds[0]!;
-        const matchedOpt = feasibleOptions.find((o) =>
-          o.matchingUnits.some((u) => u.id === firstChosenId),
-        );
-        if (matchedOpt !== undefined) {
-          chosenOpt = matchedOpt;
-        }
+      const ids = ctx.choices?.chosenUnitIds;
+      const index = ctx.choices?.chosenSubvertOptionIndex;
+      const selected = ids === undefined ? undefined : new Set(ids);
+      const option = feasibleOptions.find((o) =>
+        (index === undefined || o.index === index) &&
+        (selected === undefined ||
+          (ids!.length === o.count && selected.size === o.count &&
+            o.matchingUnits.filter((u) => selected.has(u.id)).length === o.count)),
+      );
+      if (option === undefined) {
+        throw new RangeError("Subversion requires a complete selection from one removal option.");
       }
-
-      // Select which enemy units to remove (respecting non-phasing chooser's explicit unitIds if valid)
-      const chosenUnits: UnitState[] = [];
-      if (ctx.choices?.chosenUnitIds !== undefined && ctx.choices.chosenUnitIds.length > 0) {
-        const matchMap = new Map(chosenOpt.matchingUnits.map((u) => [u.id, u]));
-        for (const id of ctx.choices.chosenUnitIds) {
-          const u = matchMap.get(id);
-          if (u !== undefined && chosenUnits.length < chosenOpt.count) {
-            chosenUnits.push(u);
-          }
-        }
-      }
-      if (
-        ctx.choices?.chosenSubvertOptionIndex !== undefined ||
-        (ctx.choices?.chosenUnitIds !== undefined && ctx.choices.chosenUnitIds.length > 0)
-      ) {
+      const chosenUnits = selected === undefined
+        ? option.matchingUnits.slice(0, option.count)
+        : option.matchingUnits.filter((u) => selected.has(u.id));
+      if (index !== undefined || ids !== undefined) {
         consumeChoiceKeys(choiceBox, ["chosenUnitIds", "chosenOperativeIds", "chosenSubvertOptionIndex"]);
-      }
-      for (const u of chosenOpt.matchingUnits) {
-        if (chosenUnits.length >= chosenOpt.count) break;
-        if (!chosenUnits.some((x) => x.id === u.id)) {
-          chosenUnits.push(u);
-        }
       }
 
       let nextState = state;

@@ -1078,6 +1078,9 @@ export function formatLegalActionLabel(
       return `Resolve Missions in ${resolveEnvironName(catalog, envId)}`;
     }
     case "missions.chooseTarget": {
+      if (Array.isArray(p["unitIds"])) {
+        return "Targets: " + p["unitIds"].map((id) => resolveUnitOrOperativeName(catalog, id, observed)).join(", ");
+      }
       const targetId = typeof p["targetId"] === "string" ? p["targetId"] : "";
       const planetId = typeof p["planetId"] === "string" ? p["planetId"] : null;
       if (targetId.length > 0) {

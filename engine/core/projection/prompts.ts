@@ -138,7 +138,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "missions.drawOrStop": new Set(["environId", "planetId", "groupId", "canStopEarly", "drawCount", "drawLimit"]),
   "missions.bankOrContinue": new Set(["environId", "planetId", "groupId", "missionCode", "accumulatedLetters", "maxLetters"]),
   "missions.bonusOrder": new Set(["environId", "planetId", "groupIds"]),
-  "missions.chooseTarget": new Set(["environId", "planetId", "groupId", "missionCode", "eligibleTargetIds"]),
+  "missions.chooseTarget": new Set(["environId", "planetId", "groupId", "missionCode", "eligibleTargetIds", "subvertOptions"]),
   "rebellion.purchase": new Set(["environId", "planetId", "availableFp", "remainingPlacementEnvironIds"]),
   "rebellion.attack": new Set(["planetId", "eligibleCombatEnvironIds", "environId"]),
   "turn.replaceTransport": new Set(["eligibleOperativeIds", "planetId", "environId"]),
@@ -323,6 +323,17 @@ function sanitizeDueReinforcements(value: unknown): unknown {
 function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unknown {
   if (depth > 4) {
     return undefined;
+  }
+
+  if (key === "subvertOptions") {
+    if (!Array.isArray(value)) return [];
+    return value.flatMap((option) => {
+      if (option === null || typeof option !== "object" || Array.isArray(option)) return [];
+      const { count, unitIds } = option;
+      if (!Number.isSafeInteger(count) || count < 1 || !Array.isArray(unitIds) ||
+          !unitIds.every((id: unknown) => typeof id === "string" && id.length > 0)) return [];
+      return [{ count, unitIds }];
+    });
   }
 
   if (key === "dueReinforcements") {

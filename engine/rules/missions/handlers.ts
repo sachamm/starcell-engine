@@ -853,6 +853,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
                 environId: frame.environId,
                 targetKind: chooseTarget.targetKind,
                 eligibleTargetIds: chooseTarget.eligibleTargetIds,
+                ...(chooseTarget.subvertOptions !== undefined ? { subvertOptions: chooseTarget.subvertOptions } : {}),
               },
             },
           },
@@ -1055,6 +1056,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
                 groupId: group.id,
                 targetKind: targetPrompt.targetKind,
                 eligibleTargetIds: targetPrompt.eligibleTargetIds,
+                ...(targetPrompt.subvertOptions !== undefined ? { subvertOptions: targetPrompt.subvertOptions } : {}),
               },
             },
           },
@@ -2115,6 +2117,7 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
             groupId: curGroup.id,
             targetKind: targetPrompt.targetKind,
             eligibleTargetIds: targetPrompt.eligibleTargetIds,
+            ...(targetPrompt.subvertOptions !== undefined ? { subvertOptions: targetPrompt.subvertOptions } : {}),
           },
         };
         return {
@@ -2536,6 +2539,7 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
             groupId: group.id,
             targetKind: targetPrompt.targetKind,
             eligibleTargetIds: targetPrompt.eligibleTargetIds,
+            ...(targetPrompt.subvertOptions !== undefined ? { subvertOptions: targetPrompt.subvertOptions } : {}),
           },
         };
         return {
@@ -2983,6 +2987,7 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
                 missionCode: group.missionCode,
                 targetKind: nextTarget.targetKind,
                 eligibleTargetIds: nextTarget.eligibleTargetIds,
+                ...(nextTarget.subvertOptions !== undefined ? { subvertOptions: nextTarget.subvertOptions } : {}),
               },
             },
           },

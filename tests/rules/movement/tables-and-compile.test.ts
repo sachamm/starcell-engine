@@ -212,6 +212,8 @@ test("Search Table (40 cells, 0 RNG on -/Found/0), Operative CRT (60 cells + 20 
   assert.equal(sFound.kind, "auto_found");
   assert.equal(sFound.consumesRng, false);
   assert.equal(resolveSearchCheck(sFound).found, true);
+  assert.deepEqual(lookupSearchCell(1, 1, { search: { "<=1:1": "found" } }), sFound);
+  assert.deepEqual(lookupSearchCell(1, 1, { search: { "<=1": { "1": "found" } } }), sFound);
   const sOverride = lookupSearchCell(1, 8, { search: { ">=8:1": "Found" } });
   assert.equal(sOverride.kind, "auto_found");
 
