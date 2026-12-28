@@ -27,6 +27,7 @@ import { canRepairBase, normalizePlanetControlState, recomputePlanetsControl } f
 import {
   computePlanetTaxation,
   scoreGalacticDeadline,
+  classifyGalacticEndgameLadder,
   type GalacticVictoryPlanetInput,
   DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
   DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD,
@@ -194,10 +195,11 @@ export function evaluateForwardModelVictory(
     const ast = state.victoryConditionAst;
     const running = ast?.runningTerritorialSchedule;
     const weights = running?.weights ?? state.galacticPlanetClassWeights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
-    const scoringRole = running?.role ?? "insurgent";
+    const graduated = state.variantFlags.graduatedEndgameWithoutInstantVictory;
+    const scoringRole = graduated ? "insurgent" : running?.role ?? "insurgent";
     const threshold = running?.threshold ?? state.galacticVpThreshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
     const deadline = ast?.endOfGameScoring;
-    if (reason === "turn_limit_vp" && deadline && state.turn >= deadline.turnDeadline) {
+    if (!graduated && reason === "turn_limit_vp" && deadline && state.turn >= deadline.turnDeadline) {
       const planets = Object.values(state.planets).map((p): GalacticVictoryPlanetInput => ({
         planetId: p.id, isDestroyed: p.controlState === "destroyed",
         controlState: p.controlState as GalacticVictoryPlanetInput["controlState"],
@@ -234,6 +236,11 @@ export function evaluateForwardModelVictory(
       }
     }
 
+    if (graduated && reason === "turn_limit_vp") {
+      const ladder = classifyGalacticEndgameLadder(territorialVp);
+      return { winner: ladder.winner === "none" ? null : ladder.winner, reason: "graduated_endgame_ladder",
+        finalVp: { insurgent: territorialVp, hegemony: 0 } };
+    }
     const opponent = scoringRole === "insurgent" ? "hegemony" : "insurgent";
     const winner: Role = territorialVp >= threshold ? scoringRole : opponent;
     const oppositeVp = territorialVp === 0 ? 0 : -territorialVp;
@@ -434,7 +441,7 @@ export function evaluateForwardModelInstantVictory(
     const ast = state.victoryConditionAst;
     const running = ast?.runningTerritorialSchedule;
     const endOfTurn = state.galactic?.turnSlot === 4;
-    if (timing === "interphase" && (!ast || running) &&
+    if (!suppressInstant && timing === "interphase" && (!ast || running) &&
         (running?.evaluationWindow !== "end_of_game_turn" || endOfTurn)) {
       const role = running?.role ?? "insurgent";
       const threshold = running?.threshold ?? state.galacticVpThreshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;

@@ -2719,6 +2719,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const deadline = evaluateForwardModelVictory({ ...scheduled, hq: { ...scheduled.hq, hqRevealed: true },
       eliminatedOperativesByRole: { insurgent: 2, hegemony: 0 } });
     assert.equal(deadline.finalVp.hegemony, 5);
+    const graduated = evaluateForwardModelVictory({ ...scheduled, planetOrder: scheduled.planetOrder.slice(0, 18),
+      variantFlags: { ...scheduled.variantFlags, graduatedEndgameWithoutInstantVictory: true } });
+    assert.equal(graduated.winner, null);
+    assert.equal(graduated.reason, "graduated_endgame_ladder");
+    const missed = evaluateForwardModelVictory({ ...scheduled, victoryConditionAst: { ...ast,
+      endOfGameScoring: { ...ast.endOfGameScoring!, tieBreaker: "insurgent",
+        deadlineScoreThreshold: { role: "insurgent", minScore: 28 } } } });
+    assert.equal(missed.winner, "hegemony");
     assert.equal(evaluateForwardModelVictory({ ...scheduled, turn: 19 }).finalVp.insurgent, 25);
     assert.equal(deadline.finalVp.insurgent, 27);
     assert.equal(deadline.winner, "insurgent");

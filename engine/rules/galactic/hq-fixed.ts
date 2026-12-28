@@ -351,7 +351,6 @@ export function applyTier3HqDestruction(state: GalacticState): GalacticStepResul
       "Insurgent HQ destroyed: stored Insurgent resources wiped to 0, transit cancelled, and Resource Track unit purchases permanently prohibited.",
     detail: {
       hqMode: nextState.hq.mode,
-      previousInsurgentResources: state.resources.insurgent,
       resourcePurchasesPermanentlyProhibited: true,
       localUprisingMilitiaPreserved: true,
     },

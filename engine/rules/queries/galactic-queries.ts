@@ -171,6 +171,11 @@ export interface ExplainStrategicAssignmentInput {
   readonly turn: number;
   readonly activeCard: StrategicAssignmentDef | null;
   readonly hqDisclosedOnTurn: number | null;
+  /**
+   * Projected authoritative restriction state. Restrictions lift only when the next Game Turn's
+   * Strategic Assignment Stage resolves, so the turn number alone cannot answer on that turn.
+   */
+  readonly restrictionsLifted?: boolean;
   readonly deckExhausted: boolean;
   readonly remainingCardsInQueue: number;
   readonly candidateProvinceId?: EntityId;
@@ -230,12 +235,39 @@ export interface AtrocityBacklashPreview {
   readonly notes: readonly string[];
 }
 
+export type GalacticEndgameLadderTier =
+  | "decisive_insurgent"
+  | "substantive_insurgent"
+  | "marginal_insurgent"
+  | "draw"
+  | "marginal_hegemony"
+  | "substantive_hegemony"
+  | "decisive_hegemony";
+
+/**
+ * Browser-safe mirror of the authoritative `VAR-EO-14` VP ladder. A parity regression test pins
+ * it to `classifyGraduatedVpLadder`.
+ */
+export function classifyGalacticEndgameLadder(insurgentVp: number): {
+  readonly tier: GalacticEndgameLadderTier;
+  readonly winner: Role | "none";
+} {
+  if (insurgentVp >= 30) return { tier: "decisive_insurgent", winner: "insurgent" };
+  if (insurgentVp >= 26) return { tier: "substantive_insurgent", winner: "insurgent" };
+  if (insurgentVp >= 21) return { tier: "marginal_insurgent", winner: "insurgent" };
+  if (insurgentVp >= 16) return { tier: "draw", winner: "none" };
+  if (insurgentVp >= 11) return { tier: "marginal_hegemony", winner: "hegemony" };
+  if (insurgentVp >= 6) return { tier: "substantive_hegemony", winner: "hegemony" };
+  return { tier: "decisive_hegemony", winner: "hegemony" };
+}
+
 export interface GalacticVictoryPlanetInput {
   readonly planetId: PlanetId;
   readonly isDestroyed: boolean;
   readonly controlState: PlanetControlState;
   readonly actualController: Role | "neither";
   readonly loyalty: LoyaltyLevel;
+  /** When omitted, loyalty-delta scoring that could change the winner yields an `unknown` preview. */
   readonly initialLoyalty?: LoyaltyLevel;
   readonly isCentralGovernmentSeat: boolean;
   readonly isFirstProvinceCapital: boolean;
@@ -262,6 +294,7 @@ export interface ExplainGalacticVictoryInput {
   readonly knownHqRevealed: boolean | null;
   readonly planets: readonly GalacticVictoryPlanetInput[];
   readonly operatives: readonly GalacticVictoryOperativeInput[];
+  /** When omitted, intel VP scoring that could change the winner yields an `unknown` preview. */
   readonly intelMissionVpByRole?: Readonly<Record<Role, number>>;
   readonly victoryConditionAst?: VictoryConditionAstDef;
   readonly ruleset?: RulesetConfig;
@@ -284,7 +317,10 @@ export interface GalacticVictoryExplanation {
   readonly allInsurgentOperativesNeutralized: boolean;
   readonly exposedHqZeroPlanetsEligible: boolean | null;
   readonly exposedHqPredicateEnabled: boolean;
-  readonly projectedWinnerNow: Role | null;
+  /** `null` while no terminal outcome applies; `"none"` when the match ends in a graduated draw. */
+  readonly projectedWinnerNow: Role | "none" | null;
+  /** `VAR-EO-14` ladder tier, or `null` when the graduated ladder has not resolved the match. */
+  readonly projectedLadderTier: GalacticEndgameLadderTier | null;
   readonly projectedReasonNow: string | null;
   readonly terminalPrecedence: readonly EntityId[];
   readonly planetBreakdown: readonly PlanetVpEntry[];
@@ -476,6 +512,59 @@ export function previewTaxation(input: PreviewTaxationInput): Preview<TaxationPr
   };
 }
 
+export type UpkeepSelectionResult =
+  | { readonly valid: true; readonly totalCost: number }
+  | { readonly valid: false; readonly reason: string };
+
+/**
+ * Shared upkeep payment rule used by both the authoritative `galactic.payUpkeep` validator and
+ * the preview query: no duplicates, only payable entries, and an affordable total.
+ * Cost lookups return `undefined` for entries that cannot be paid for.
+ */
+export function validateUpkeepSelection(params: {
+  readonly paidUnitIds: readonly UnitId[];
+  readonly paidPdbPlanetIds: readonly PlanetId[];
+  readonly availableResources: number;
+  readonly unitUpkeepCost: (unitId: UnitId) => number | undefined;
+  readonly pdbUpkeepCost: (planetId: PlanetId) => number | undefined;
+}): UpkeepSelectionResult {
+  let totalCost = 0;
+  const seenUnits = new Set<UnitId>();
+  for (const unitId of params.paidUnitIds) {
+    if (seenUnits.has(unitId)) {
+      return { valid: false, reason: `Duplicate unitId "${unitId}" in paidUnitIds.` };
+    }
+    seenUnits.add(unitId);
+    const cost = params.unitUpkeepCost(unitId);
+    if (cost === undefined) {
+      return { valid: false, reason: `Unit "${unitId}" is not an active Hegemony unit on map.` };
+    }
+    totalCost += cost;
+  }
+  const seenPdbs = new Set<PlanetId>();
+  for (const planetId of params.paidPdbPlanetIds) {
+    if (seenPdbs.has(planetId)) {
+      return { valid: false, reason: `Duplicate planetId "${planetId}" in paidPdbPlanetIds.` };
+    }
+    seenPdbs.add(planetId);
+    const cost = params.pdbUpkeepCost(planetId);
+    if (cost === undefined) {
+      return {
+        valid: false,
+        reason: `Planet "${planetId}" does not have an active Hegemony-controlled Level 2 PDB requiring upkeep.`,
+      };
+    }
+    totalCost += cost;
+  }
+  if (totalCost > params.availableResources) {
+    return {
+      valid: false,
+      reason: `Selected upkeep cost (${totalCost}) exceeds available Hegemony resources (${params.availableResources}).`,
+    };
+  }
+  return { valid: true, totalCost };
+}
+
 /**
  * Pure Query 2: `explainUpkeepObligations`
  */
@@ -518,29 +607,27 @@ export function explainUpkeepObligations(
   const shortfall = Math.max(0, totalObligation - available);
   const canPayAll = shortfall === 0;
 
-  const paidUnitSet = new Set<UnitId>(
-    input.selectedPaidUnitIds ?? (canPayAll ? roleUnits.map((u) => u.unitId) : []),
-  );
-  const paidPdbSet = new Set<PlanetId>(
-    input.selectedPaidPdbPlanetIds ?? (canPayAll ? activePdbs.map((p) => p.planetId) : []),
-  );
+  const paidUnitIds =
+    input.selectedPaidUnitIds ?? (canPayAll ? roleUnits.map((u) => u.unitId) : []);
+  const paidPdbPlanetIds =
+    input.selectedPaidPdbPlanetIds ?? (canPayAll ? activePdbs.map((p) => p.planetId) : []);
+  const paidUnitSet = new Set<UnitId>(paidUnitIds);
+  const paidPdbSet = new Set<PlanetId>(paidPdbPlanetIds);
 
-  // Compute aggregate selected cost up front so unaffordable selections match validatePayUpkeep.
-  let aggregateSelectedCost = 0;
-  for (const unit of roleUnits) {
-    if (paidUnitSet.has(unit.unitId)) {
-      aggregateSelectedCost += unit.upkeepCost;
-    }
-  }
-  for (const pdb of activePdbs) {
-    if (paidPdbSet.has(pdb.planetId)) {
-      aggregateSelectedCost += pdb.upkeepCost;
-    }
-  }
-  const selectionValid = aggregateSelectedCost <= available;
-  const selectionInvalidReason = selectionValid
-    ? null
-    : `Selected upkeep cost (${aggregateSelectedCost}) exceeds available resources (${available}).`;
+  // Zero-upkeep units are payable no-ops for the host, so they count as members here too.
+  const unitCostById = new Map(
+    input.units.filter((u) => u.role === input.role).map((u) => [u.unitId, u.upkeepCost]),
+  );
+  const pdbCostByPlanetId = new Map(activePdbs.map((p) => [p.planetId, p.upkeepCost]));
+  const selection = validateUpkeepSelection({
+    paidUnitIds,
+    paidPdbPlanetIds,
+    availableResources: available,
+    unitUpkeepCost: (id) => unitCostById.get(id),
+    pdbUpkeepCost: (id) => pdbCostByPlanetId.get(id),
+  });
+  const selectionValid = selection.valid;
+  const selectionInvalidReason = selection.valid ? null : selection.reason;
 
   const poolMutable = new Map<UnitTemplateId, number>(Object.entries(input.forcePoolCounts));
   const unpaidUnits: UnpaidUnitConsequence[] = [];
@@ -624,8 +711,8 @@ export function explainUpkeepObligations(
       selectionInvalidReason,
       unpaidUnits: Object.freeze(unpaidUnits),
       unpaidPdbs: Object.freeze(unpaidPdbs),
-      remainingResourcesAfterSelected: selectionValid
-        ? Math.max(0, available - aggregateSelectedCost)
+      remainingResourcesAfterSelected: selection.valid
+        ? Math.max(0, available - selection.totalCost)
         : available,
       notes: Object.freeze(notes),
     }),
@@ -638,8 +725,17 @@ export function explainUpkeepObligations(
 export function explainStrategicAssignment(
   input: ExplainStrategicAssignmentInput,
 ): Preview<StrategicAssignmentExplanation> {
+  if (
+    input.restrictionsLifted === undefined &&
+    input.hqDisclosedOnTurn !== null &&
+    input.turn === input.hqDisclosedOnTurn + 1
+  ) {
+    // The answer depends on whether this turn's Strategic Assignment Stage has resolved yet.
+    return { kind: "unknown", reason: "incomplete_draft" };
+  }
   const restrictionsLifted =
-    input.hqDisclosedOnTurn !== null && input.turn > input.hqDisclosedOnTurn;
+    input.restrictionsLifted ??
+    (input.hqDisclosedOnTurn !== null && input.turn > input.hqDisclosedOnTurn + 1);
   const restrictionsActive = !restrictionsLifted;
   const restrictionsLiftTurn =
     input.hqDisclosedOnTurn !== null ? input.hqDisclosedOnTurn + 1 : null;
@@ -677,6 +773,10 @@ export function explainStrategicAssignment(
   } else if (input.hqDisclosedOnTurn === input.turn) {
     notes.push(
       `HQ disclosed on Turn ${input.turn}: Strategic Assignment restrictions remain active through Turn ${input.turn} and lift at Turn ${input.turn + 1} Strategic Assignment Stage.`,
+    );
+  } else if (restrictionsLiftTurn !== null && input.turn >= restrictionsLiftTurn) {
+    notes.push(
+      `Strategic Assignment restrictions remain active until Turn ${input.turn}'s Strategic Assignment Stage resolves.`,
     );
   } else if (input.activeCard !== null) {
     notes.push(
@@ -915,30 +1015,53 @@ type DeadlineInput = Pick<ExplainGalacticVictoryInput, "planets" | "operatives" 
   readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
 };
 
+function deadlineScoreRanges(
+  input: DeadlineInput,
+  eog: NonNullable<VictoryConditionAstDef["endOfGameScoring"]>,
+  hqRevealedValue: boolean,
+  weights: PlanetClassWeightsDef,
+) {
+  const scoresByRole: Record<Role, ScoreRange> = {
+    insurgent: { min: 0, max: 0 },
+    hegemony: { min: 0, max: 0 },
+  };
+  for (const entry of eog.schedules) {
+    const added = evaluateQueryScoringScheduleEntry(input, entry, hqRevealedValue, weights);
+    const prior = scoresByRole[entry.scoringRole];
+    scoresByRole[entry.scoringRole] = {
+      min: prior.min + added.min,
+      max: prior.max + added.max,
+    };
+  }
+  return scoresByRole;
+}
+
+/** Determinized rollouts supply all scoring inputs, so each range is a single score. */
 export function scoreGalacticDeadline(
   input: DeadlineInput,
   eog: NonNullable<VictoryConditionAstDef["endOfGameScoring"]>,
   hqRevealedValue: boolean,
   weights: PlanetClassWeightsDef,
 ) {
-  const scoresByRole: Record<Role, number> = { insurgent: 0, hegemony: 0 };
-  for (const entry of eog.schedules) {
-    scoresByRole[entry.scoringRole] += evaluateQueryScoringScheduleEntry(
-      input,
-      entry,
-      hqRevealedValue,
-      weights,
-    );
+  const scores = deadlineScoreRanges(input, eog, hqRevealedValue, weights);
+  if (scores.insurgent.min !== scores.insurgent.max || scores.hegemony.min !== scores.hegemony.max) {
+    throw new Error("Incomplete Galactic deadline scoring inputs");
   }
+  const [winner] = possibleEndOfGameWinners(eog, scores);
+  return { winner: winner!, scoresByRole: { insurgent: scores.insurgent.min, hegemony: scores.hegemony.min } };
+}
 
-  const threshold = eog.deadlineScoreThreshold;
-  let winner = eog.tieBreaker;
-  if (threshold) {
-    if (scoresByRole[threshold.role] >= threshold.minScore) winner = threshold.role;
-  } else if (scoresByRole.insurgent !== scoresByRole.hegemony) {
-    winner = scoresByRole.insurgent > scoresByRole.hegemony ? "insurgent" : "hegemony";
-  }
-  return { winner, scoresByRole };
+/** Inclusive score bounds; `min === max` whenever every scoring input was supplied. */
+interface ScoreRange {
+  readonly min: number;
+  readonly max: number;
+}
+
+function scaleRange(min: number, max: number, weight: number): ScoreRange {
+  if (weight === 0) return { min: 0, max: 0 };
+  return weight > 0
+    ? { min: min * weight, max: max * weight }
+    : { min: max * weight, max: min * weight };
 }
 
 function evaluateQueryScoringScheduleEntry(
@@ -953,7 +1076,11 @@ function evaluateQueryScoringScheduleEntry(
   },
   hqRevealedValue: boolean,
   fallbackWeights: PlanetClassWeightsDef = DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
-): number {
+): ScoreRange {
+  const capped = (range: ScoreRange): ScoreRange =>
+    entry.cap !== undefined
+      ? { min: Math.min(entry.cap, range.min), max: Math.min(entry.cap, range.max) }
+      : range;
   let raw = 0;
   const weights = entry.planetClassWeights ?? fallbackWeights;
 
@@ -969,14 +1096,21 @@ function evaluateQueryScoringScheduleEntry(
     }
     case "political_loyalty_delta": {
       const planets = selectQueryPlanetsForSubject(input.planets, entry.subject);
+      let min = 0;
+      let max = 0;
       for (const p of planets) {
-        if (!p.isDestroyed) {
-          const init = p.initialLoyalty ?? 0;
-          const delta = entry.scoringRole === "hegemony" ? p.loyalty - init : init - p.loyalty;
-          raw += delta * entry.weight;
-        }
+        if (p.isDestroyed) continue;
+        // A missing initial loyalty can be anything on the loyalty track.
+        const initLow = p.initialLoyalty ?? -2;
+        const initHigh = p.initialLoyalty ?? 2;
+        const range =
+          entry.scoringRole === "hegemony"
+            ? scaleRange(p.loyalty - initHigh, p.loyalty - initLow, entry.weight)
+            : scaleRange(initLow - p.loyalty, initHigh - p.loyalty, entry.weight);
+        min += range.min;
+        max += range.max;
       }
-      break;
+      return capped({ min, max });
     }
     case "operatives_eliminated": {
       const targetRole =
@@ -1006,8 +1140,10 @@ function evaluateQueryScoringScheduleEntry(
     }
     case "intel_mission_vp_capped": {
       const targetRole = entry.subject.kind === "role" ? entry.subject.role : entry.scoringRole;
-      raw = (input.intelMissionVpByRole?.[targetRole] ?? 0) * entry.weight;
-      break;
+      const known = input.intelMissionVpByRole?.[targetRole];
+      return capped(
+        scaleRange(known ?? 0, known ?? Number.POSITIVE_INFINITY, entry.weight),
+      );
     }
     case "named_planet_subset_controlled": {
       const planets = selectQueryPlanetsForSubject(input.planets, entry.subject);
@@ -1031,7 +1167,27 @@ function evaluateQueryScoringScheduleEntry(
     }
   }
 
-  return entry.cap !== undefined ? Math.min(entry.cap, raw) : raw;
+  return capped({ min: raw, max: raw });
+}
+
+/** Every winner still possible given the score bounds. */
+function possibleEndOfGameWinners(
+  eog: NonNullable<VictoryConditionAstDef["endOfGameScoring"]>,
+  scores: Readonly<Record<Role, ScoreRange>>,
+): ReadonlySet<Role> {
+  const winners = new Set<Role>();
+  if (eog.deadlineScoreThreshold !== undefined) {
+    // A missed threshold is a loss for the threshold role; `tieBreaker` only settles tied scores.
+    const { role, minScore } = eog.deadlineScoreThreshold;
+    if (scores[role].max >= minScore) winners.add(role);
+    if (scores[role].min < minScore) winners.add(role === "insurgent" ? "hegemony" : "insurgent");
+    return winners;
+  }
+  const { insurgent, hegemony } = scores;
+  if (insurgent.max > hegemony.min) winners.add("insurgent");
+  if (hegemony.max > insurgent.min) winners.add("hegemony");
+  if (insurgent.max >= hegemony.min && hegemony.max >= insurgent.min) winners.add(eog.tieBreaker);
+  return winners;
 }
 
 function buildDefaultQueryVictoryAst(turnLimit: number): VictoryConditionAstDef {
@@ -1103,20 +1259,21 @@ export function explainGalacticVictory(
 ): Preview<GalacticVictoryExplanation> {
   const ast = input.victoryConditionAst ?? buildDefaultQueryVictoryAst(input.turnLimit);
   const weights = ast.runningTerritorialSchedule?.weights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
-  const scoringRole: Role =
-    ast.runningTerritorialSchedule?.role ??
-    ast.endOfGameScoring?.deadlineScoreThreshold?.role ??
-    ast.endOfGameScoring?.schedules[0]?.scoringRole ??
-    "insurgent";
+  // `VAR-EO-14`: no victory before the deadline, then the graduated Insurgent VP ladder.
+  const graduatedEndgame =
+    input.ruleset?.variantFlags.graduatedEndgameWithoutInstantVictory === true;
+  const scoringRole: Role = graduatedEndgame
+    ? "insurgent"
+    : (ast.runningTerritorialSchedule?.role ??
+      ast.endOfGameScoring?.deadlineScoreThreshold?.role ??
+      ast.endOfGameScoring?.schedules[0]?.scoringRole ??
+      "insurgent");
   const territorialThreshold =
     ast.runningTerritorialSchedule?.threshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
   const turnDeadline = ast.endOfGameScoring?.turnDeadline ?? input.turnLimit;
 
-  const allInstantDisabled = Boolean(
-    input.ruleset?.variantFlags.graduatedEndgameWithoutInstantVictory,
-  );
   const exposedHqDisabledByVariant =
-    Boolean(input.ruleset?.variantFlags.disableExposedHqInstantDefeat) || allInstantDisabled;
+    Boolean(input.ruleset?.variantFlags.disableExposedHqInstantDefeat) || graduatedEndgame;
   const exposedHqPredicateEnabled = !exposedHqDisabledByVariant;
 
   const planetBreakdown: PlanetVpEntry[] = [];
@@ -1161,17 +1318,27 @@ export function explainGalacticVictory(
   const terminalPrecedence: readonly EntityId[] = ast.terminalPrecedence;
   const instantById = new Map(ast.instantPredicates.map((p) => [p.id, p]));
 
-  let projectedWinnerNow: Role | null = null;
+  let projectedWinnerNow: Role | "none" | null = null;
   let projectedReasonNow: string | null = null;
+  let projectedLadderTier: GalacticEndgameLadderTier | null = null;
   let outcomeUncertainDueToHiddenHq = false;
+  let outcomeUncertainDueToMissingInput = false;
 
-  for (const ruleId of terminalPrecedence) {
+  if (
+    graduatedEndgame &&
+    input.evaluationWindow === "end_of_game_turn" &&
+    input.turn >= turnDeadline
+  ) {
+    const ladder = classifyGalacticEndgameLadder(insurgentTerritorialVp);
+    projectedWinnerNow = ladder.winner;
+    projectedReasonNow = "graduated_endgame_ladder";
+    projectedLadderTier = ladder.tier;
+  }
+
+  for (const ruleId of graduatedEndgame ? [] : terminalPrecedence) {
     // 1. Dynamic instant predicates from AST
     const instant = instantById.get(ruleId);
     if (instant !== undefined) {
-      if (allInstantDisabled) {
-        continue;
-      }
       if (exposedHqDisabledByVariant && instant.id === "instant_exposed_hq_zero_planets") {
         continue;
       }
@@ -1214,25 +1381,23 @@ export function explainGalacticVictory(
         isQueryEvaluationWindowMatching(eog.evaluationWindow, input.evaluationWindow) &&
         input.turn >= eog.turnDeadline
       ) {
-        const resolveEogWinner = (hqRevealedValue: boolean): Role => {
-          return scoreGalacticDeadline(input, eog, hqRevealedValue, weights).winner;
+        const resolveEogWinners = (hqRevealedValue: boolean): ReadonlySet<Role> => {
+          const scoresByRole = deadlineScoreRanges(input, eog, hqRevealedValue, weights);
+          return possibleEndOfGameWinners(eog, scoresByRole);
         };
 
         const hqStatusUnknown = hideLiveHq || input.knownHqRevealed === null;
-        if (hqStatusUnknown) {
-          const winnerIfHidden = resolveEogWinner(false);
-          const winnerIfRevealed = resolveEogWinner(true);
-          if (winnerIfHidden === winnerIfRevealed) {
-            projectedWinnerNow = winnerIfHidden;
-            projectedReasonNow = eog.id;
-          } else {
-            outcomeUncertainDueToHiddenHq = true;
-            projectedWinnerNow = null;
-            projectedReasonNow = null;
-          }
-        } else {
-          projectedWinnerNow = resolveEogWinner(input.knownHqRevealed === true);
+        const scenarios = hqStatusUnknown
+          ? [resolveEogWinners(false), resolveEogWinners(true)]
+          : [resolveEogWinners(input.knownHqRevealed === true)];
+        const possible = new Set(scenarios.flatMap((winners) => [...winners]));
+        if (possible.size === 1) {
+          projectedWinnerNow = [...possible][0]!;
           projectedReasonNow = eog.id;
+        } else if (scenarios.every((winners) => winners.size === 1)) {
+          outcomeUncertainDueToHiddenHq = true;
+        } else {
+          outcomeUncertainDueToMissingInput = true;
         }
         break;
       }
@@ -1245,10 +1410,15 @@ export function explainGalacticVictory(
       reason: "unrevealed_target_state",
     };
   }
+  if (outcomeUncertainDueToMissingInput) {
+    return { kind: "unknown", reason: "incomplete_draft" };
+  }
 
   const notes: string[] = [
     "Territorial VP uses highest single matching planet class only (non-stacking).",
-    `Territorial victory threshold (${territorialThreshold} VP) is evaluated at PT2 and PT4 Hegemony checkpoints.`,
+    graduatedEndgame
+      ? `Graduated endgame: no victory is awarded before the Turn ${turnDeadline} deadline, when Insurgent territorial VP is classified on the graduated ladder.`
+      : `Territorial victory threshold (${territorialThreshold} VP) is evaluated at PT2 and PT4 Hegemony checkpoints.`,
   ];
   if (exposedHqPredicateEnabled) {
     notes.push(
@@ -1272,6 +1442,7 @@ export function explainGalacticVictory(
       exposedHqPredicateEnabled,
       projectedWinnerNow,
       projectedReasonNow,
+      projectedLadderTier,
       terminalPrecedence: Object.freeze([...terminalPrecedence]),
       planetBreakdown: Object.freeze(planetBreakdown),
       notes: Object.freeze(notes),
