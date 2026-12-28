@@ -280,7 +280,7 @@ export interface FrameResult {
 
 export interface GameOutcome {
   readonly winner: Role;
-  readonly reason: "instant_victory" | "turn_limit_vp";
+  readonly reason: "instant_victory" | "turn_limit_vp" | "concession";
   readonly insurgentVp: number;
   readonly vpThreshold: number;
   readonly turn: number;

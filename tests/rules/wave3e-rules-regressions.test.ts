@@ -175,6 +175,65 @@ test("RC2-P1-1: 2-letter Sabotage (S) with 2 feasible options prompts event.choo
   }
 });
 
+test("mission event history remains private to the phasing seat at a live draw", () => {
+  const { kernel, makeState } = loadSandbox();
+  const state = makeState("history");
+  const board = state.board!;
+  const env = board.environs["env_01"]!;
+  const host = new LocalGameHost({
+    ...state, phase: "mission", activeTurnRole: "insurgent",
+    board: { ...board, environs: { ...board.environs, env_01: { ...env, missionPhaseFlags: {
+      ...env.missionPhaseFlags, blockCreatures: true, blockEnemySearch: true, blockBonusDraws: true, extraBonusDraws: 2,
+    } } } },
+    frameStack: [{ kind: "mission_environ", frameId: "history", phasingRole: "insurgent",
+      environId: env.id, remainingGroupIds: [], drawCount: 1, drawLimit: 3, stopReason: null,
+      bonusEligible: true, seenEventIds: ["storm"], resolvedConflictGroups: ["weather"] }],
+    activeDecisionWindow: { mode: "single", prompt: { kind: "missions.drawOrStop", role: "insurgent",
+      promptId: "draw", context: { environId: env.id } } },
+  }, { kernel });
+  assert.deepEqual(host.getObservedStateV2("insurgent").missionEventHistory, [
+    "event:storm", "conflict:weather", "block_creatures", "block_enemy_search", "block_bonus_draws",
+    "grant_extra_bonus_draw", "grant_extra_bonus_draw",
+  ]);
+  assert.deepEqual(host.getObservedStateV2("hegemony").missionEventHistory, []);
+});
+
+test("live mission combat carries the interrupted card only for the phasing player", () => {
+  const { kernel, makeState } = loadSandbox();
+  const host = new LocalGameHost({
+    ...makeState("encounter"), phase: "mission", activeTurnRole: "insurgent",
+    frameStack: [{ kind: "mission_environ", frameId: "mission", phasingRole: "insurgent",
+      environId: "env_01", remainingGroupIds: ["group"], drawCount: 1, drawLimit: 3, stopReason: null,
+      bonusEligible: true, seenEventIds: [], resolvedConflictGroups: [] },
+      { kind: "mission_card", frameId: "card", cardId: "card_13", environId: "env_01",
+        letterCursor: 0, eventCursor: 1, processedTargetIds: [], pendingMultiGroupCompletionIds: [] }],
+    activeDecisionWindow: { mode: "single", prompt: { kind: "opcombat.posture", role: "insurgent",
+      promptId: "combat", context: { environId: "env_01" } } },
+  }, { kernel });
+  assert.equal(host.getObservedStateV2("insurgent").missionDraw?.interruptedCardId, "card_13");
+  assert.equal(host.getObservedStateV2("hegemony").missionDraw, null);
+});
+
+test("a second live search declaration retains the completed search in the rollout", () => {
+  const { kernel, makeState } = loadSandbox();
+  const frame: SearchFrame = {
+    kind: "search", frameId: "search", searchingRole: "hegemony",
+    targetEnvironId: "env_01", targetGroupId: null,
+    remainingSearchTypes: ["operative"], chosenOrder: ["military"],
+    consumedSearcherIds: [], detachedOperativeIds: [], revealedMilitaryGrantIds: [],
+    returnStage: "choose_order",
+  };
+  const host = new LocalGameHost({
+    ...makeState("search-history"), phase: "search", activeTurnRole: "insurgent",
+    frameStack: [frame],
+    activeDecisionWindow: { mode: "single", prompt: {
+      kind: "search.declare", role: "hegemony", promptId: "p",
+      context: { environId: "env_01", remainingSearchTypes: ["operative"] },
+    } },
+  }, { kernel });
+  assert.deepEqual(host.getObservedStateV2("hegemony").resolvedSearchKeys, ["env_01::military"]);
+});
+
 test("RC2-P1-2: search.declare rejects prisoner, disabled, enemy, and wrong-environ searchers & leaders in BOTH validateIntent and handleSearchFrame", () => {
   const { ruleContext, kernel, makeState } = loadSandbox();
   let state = makeState("rc2-p1-2");

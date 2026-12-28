@@ -143,7 +143,7 @@ export function parseBenchmarkArgs(
 
 interface SingleMatchOutcome {
   readonly winner: Role | null;
-  readonly reason: "instant_victory" | "turn_limit_vp" | "incomplete";
+  readonly reason: "instant_victory" | "turn_limit_vp" | "concession" | "incomplete";
   readonly insurgentVp: number;
   readonly failureDetail?: string;
 }

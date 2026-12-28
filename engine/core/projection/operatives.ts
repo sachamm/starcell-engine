@@ -92,9 +92,13 @@ export function projectEnvironOperatives(
       actedThisTurn: op.actedThisTurn,
       disabledThisPhase: op.disabledThisPhase,
       ...(isOwn ? {
-        statModifiers: op.activeModifiers.map(({ stat, delta, combatSide, combatModeFilter, sourceId }) => ({
+        statModifiers: op.activeModifiers.map(({ stat, delta, combatSide, combatModeFilter, sourceId,
+          duration, expiresAtTurn, expiresAtPhase }) => ({
           stat, delta,
           ownedPossessionId: owned.includes(sourceId) ? sourceId : null,
+          ...(duration && duration !== "passive" ? { duration } : {}),
+          ...(expiresAtTurn !== undefined ? { expiresAtTurn } : {}),
+          ...(expiresAtPhase !== undefined ? { expiresAtPhase } : {}),
           ...(combatSide !== undefined ? { combatSide } : {}),
           ...(combatModeFilter !== undefined ? { combatModeFilter } : {}),
         })),
@@ -102,6 +106,7 @@ export function projectEnvironOperatives(
       ownedPossessionIds: isOwn ? [...owned] : null,
       possessionCount: isOwn ? owned.length : countsVisible ? owned.length : null,
       transportId: op.transportId,
+      ...(op.transportId && board.transports[op.transportId]?.damaged && { transportDamaged: true }),
       guardedById,
     };
   });

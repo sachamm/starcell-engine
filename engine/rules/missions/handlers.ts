@@ -479,7 +479,8 @@ export const handleMissionEnvironFrame: FrameHandler<"mission_environ"> = (
       }
     }
     const batchAlloc = allocateId(nextState, "frame", "bonus_batch");
-    const reserved = reserveBonusDrawBatch(batchAlloc.state, batchAlloc.id, profile.bonusDraws);
+    const reserved = reserveBonusDrawBatch(batchAlloc.state, batchAlloc.id,
+      Math.max(0, profile.bonusDraws + (group.bonusDrawDelta ?? 0)));
     const batchFrame: BonusDrawBatchFrame = {
       kind: "bonus_draw_batch",
       frameId: batchAlloc.id,
@@ -1884,7 +1885,7 @@ function buildInterruptFrameFromSideEffects(
         weaponMode: null,
         objective: "kill",
         posture: { passAllowed: false },
-        modifiers: { creatureId },
+        modifiers: { creatureId, groupId: targetGroup.id },
         rolls: null,
         pendingWoundAllocations: {},
         combatCaptiveIds: [],

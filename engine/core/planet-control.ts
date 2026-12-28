@@ -118,7 +118,7 @@ export function lookupPlanetControlCell(
   controlState: PlanetControlState,
   pdbStatus: PdbStatus,
   presence: MilitaryPresenceKind,
-  config?: RulesetConfig,
+  config?: Pick<RulesetConfig, "variantFlags" | "tableOverrides">,
 ): PlanetControlCell {
   const tableOverrides: Partial<RuleTableMap> | undefined = config?.tableOverrides;
   const overrides = tableOverrides?.["planetControl"];

@@ -23,6 +23,7 @@ import type { UndoStatus } from "../undo.js";
 
 export interface ObservedRevealedUnit {
   readonly kind: "revealed_unit";
+  readonly revealedThroughTurn?: number;
   readonly unitId: UnitId;
   readonly templateId: UnitTemplateId;
   readonly role: Role;
@@ -52,21 +53,30 @@ export interface ObservedOperative {
   readonly statModifiers?: readonly (CombatStatModifier & {
     /** Null excludes an owned source. Older projections may omit this information. */
     readonly ownedPossessionId?: PossessionId | null;
+    /** Lifetime of a temporary modifier. Omitted or `passive` modifiers never expire. */
+    readonly duration?: "passive" | "combat_round" | "combat" | "phase" | "until_next_same_segment";
+    readonly expiresAtTurn?: number;
+    readonly expiresAtPhase?: string;
   })[];
   readonly ownedPossessionIds: readonly PossessionId[] | null;
   readonly possessionCount: number | null;
   readonly transportId: TransportId | null;
+  readonly transportDamaged?: boolean;
   readonly guardedById: EntityId | null;
 }
 
 export interface ObservedMissionGroup {
+  readonly searchedThisPhase?: boolean;
+  readonly targetOperativeId?: OperativeId;
   readonly id: EntityId;
   readonly role: Role;
   readonly environId: EnvironId;
   readonly missionCode: MissionCode;
   readonly memberIds: readonly OperativeId[];
+  readonly declaredPossessionIds?: readonly string[];
   readonly isCamp: boolean;
   readonly accumulatedLetters: number;
+  readonly bonusDrawDelta?: number;
   readonly aborted: boolean;
 }
 
@@ -77,6 +87,7 @@ export interface ObservedEnviron {
   readonly operatives: readonly ObservedOperative[];
   readonly missionGroups: readonly ObservedMissionGroup[];
   readonly hasInsurgentCamp: boolean;
+  readonly campUsableTurn?: number;
   readonly reactionStatus: "available" | "used" | "not_eligible";
 }
 

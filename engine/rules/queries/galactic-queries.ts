@@ -1011,6 +1011,46 @@ function selectQueryPlanetsForSubject(
   return planets;
 }
 
+type DeadlineInput = Pick<ExplainGalacticVictoryInput, "planets" | "operatives" | "intelMissionVpByRole"> & {
+  readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
+};
+
+function deadlineScoreRanges(
+  input: DeadlineInput,
+  eog: NonNullable<VictoryConditionAstDef["endOfGameScoring"]>,
+  hqRevealedValue: boolean,
+  weights: PlanetClassWeightsDef,
+) {
+  const scoresByRole: Record<Role, ScoreRange> = {
+    insurgent: { min: 0, max: 0 },
+    hegemony: { min: 0, max: 0 },
+  };
+  for (const entry of eog.schedules) {
+    const added = evaluateQueryScoringScheduleEntry(input, entry, hqRevealedValue, weights);
+    const prior = scoresByRole[entry.scoringRole];
+    scoresByRole[entry.scoringRole] = {
+      min: prior.min + added.min,
+      max: prior.max + added.max,
+    };
+  }
+  return scoresByRole;
+}
+
+/** Determinized rollouts supply all scoring inputs, so each range is a single score. */
+export function scoreGalacticDeadline(
+  input: DeadlineInput,
+  eog: NonNullable<VictoryConditionAstDef["endOfGameScoring"]>,
+  hqRevealedValue: boolean,
+  weights: PlanetClassWeightsDef,
+) {
+  const scores = deadlineScoreRanges(input, eog, hqRevealedValue, weights);
+  if (scores.insurgent.min !== scores.insurgent.max || scores.hegemony.min !== scores.hegemony.max) {
+    throw new Error("Incomplete Galactic deadline scoring inputs");
+  }
+  const [winner] = possibleEndOfGameWinners(eog, scores);
+  return { winner: winner!, scoresByRole: { insurgent: scores.insurgent.min, hegemony: scores.hegemony.min } };
+}
+
 /** Inclusive score bounds; `min === max` whenever every scoring input was supplied. */
 interface ScoreRange {
   readonly min: number;
@@ -1025,7 +1065,7 @@ function scaleRange(min: number, max: number, weight: number): ScoreRange {
 }
 
 function evaluateQueryScoringScheduleEntry(
-  input: ExplainGalacticVictoryInput,
+  input: DeadlineInput,
   entry: {
     readonly scoringRole: Role;
     readonly metric: ScoringMetric;
@@ -1079,7 +1119,7 @@ function evaluateQueryScoringScheduleEntry(
           : entry.scoringRole === "insurgent"
             ? "hegemony"
             : "insurgent";
-      const count = input.operatives.filter(
+      const count = input.eliminatedOperativesByRole?.[targetRole] ?? input.operatives.filter(
         (op) => op.role === targetRole && op.lane === "eliminated",
       ).length;
       raw = count * entry.weight;
@@ -1342,18 +1382,7 @@ export function explainGalacticVictory(
         input.turn >= eog.turnDeadline
       ) {
         const resolveEogWinners = (hqRevealedValue: boolean): ReadonlySet<Role> => {
-          const scoresByRole: Record<Role, ScoreRange> = {
-            insurgent: { min: 0, max: 0 },
-            hegemony: { min: 0, max: 0 },
-          };
-          for (const entry of eog.schedules) {
-            const added = evaluateQueryScoringScheduleEntry(input, entry, hqRevealedValue, weights);
-            const prior = scoresByRole[entry.scoringRole];
-            scoresByRole[entry.scoringRole] = {
-              min: prior.min + added.min,
-              max: prior.max + added.max,
-            };
-          }
+          const scoresByRole = deadlineScoreRanges(input, eog, hqRevealedValue, weights);
           return possibleEndOfGameWinners(eog, scoresByRole);
         };
 

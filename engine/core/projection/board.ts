@@ -115,6 +115,7 @@ export function projectPlanets(
         }),
         missionGroups: projectEnvironMissionGroups(board, env.id, viewerRole),
         hasInsurgentCamp: env.hasInsurgentCamp,
+        ...(env.hasInsurgentCamp && env.campUsableTurn != null && { campUsableTurn: env.campUsableTurn }),
         reactionStatus,
       });
     }

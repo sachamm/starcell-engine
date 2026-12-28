@@ -37,7 +37,7 @@ export function getEffectiveOperativeStat(
     readonly wounds: number;
     readonly activeModifiers: readonly StatModifier[];
   },
-  charDef: CharacterDef,
+  characterOrBase: CharacterDef | number,
   stat: StatKey,
   options?: {
     readonly combatSide?: "attacker" | "defender";
@@ -46,7 +46,7 @@ export function getEffectiveOperativeStat(
     readonly missionCode?: MissionCode;
   },
 ): number {
-  let base = getBaseStat(charDef, stat);
+  let base = typeof characterOrBase === "number" ? characterOrBase : getBaseStat(characterOrBase, stat);
   if (stat === "combat") {
     // Effective Combat Order: Math.max(0, baseCombat - wounds) + possessionCombatBonus
     base = Math.max(0, base - op.wounds);

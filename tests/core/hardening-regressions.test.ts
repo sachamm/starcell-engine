@@ -548,7 +548,7 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
                 kind: "ops.reorganize_done",
                 actorRole: "insurgent" as const,
                 visibility: "insurgent" as const,
-                payload: { summary: "Reorganized" },
+                payload: { summary: "Reorganized", ...(state.events?.length ? { causalParentGlobalSeq: state.events[0]!.seq } : {}) },
               },
             ],
           },
@@ -582,7 +582,7 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
   const host = new LocalGameHost(makeState(), { kernel, sessionMode: "solo", humanRole: "insurgent" });
   const ins = host.createSeatClient("insurgent");
 
-  // Submit 1st reversible action -> event seq 1
+  // Submit 1st reversible action -> event seq 10
   const v0 = await ins.getView();
   assert.equal(
     (
@@ -595,11 +595,27 @@ test("R1-P2-6 & R1-P2-7: undo strips authoritative checkpoint revision from proj
     true,
   );
 
-  // Undo -> undo event seq 2, allocator nextEventSeq = 3
+  // A child emitted after reload must point at the same viewer-local parent.
+  const savedParent = host.exportSave();
+  const resumed = new LocalGameHost(makeState(), { kernel, sessionMode: "solo", humanRole: "insurgent" });
+  resumed.importSave(savedParent);
+  const resumedSeat = resumed.createSeatClient("insurgent");
+  const resumedView = await resumedSeat.getView();
+  assert.ok((await resumedSeat.submit({
+    expectedView: resumedView.view,
+    promptId: resumedView.observed.visiblePrompts![0]!.promptId,
+    action: { kind: "ops.reorganize", payload: {} },
+  })).ok);
+  const linked = resumed.getObservationBatch("insurgent", 0).events.filter(e => e.kind === "ops.reorganize_done");
+  assert.equal(linked.length, 2);
+  assert.equal(linked[1]!.causeSeq, linked[0]!.seq);
+  assert.ok(!resumed.getObservationBatch("hegemony", 0).events.some(e => e.kind === "ops.reorganize_done"));
+
+  // Undo -> undo event seq 11, allocator nextEventSeq = 12
   const v1 = await ins.getView();
   assert.equal((await ins.undo(v1.view)).ok, true);
 
-  // Submit another action -> event seq MUST be 3 (NOT duplicate 2!)
+  // Submit another action -> event seq MUST be 12 (NOT duplicate 11!)
   const v2 = await ins.getView();
   assert.equal(
     (

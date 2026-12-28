@@ -1,6 +1,6 @@
 import type { CampaignPack } from "../core/campaign.js";
 import { compareOrdinal, deepCloneJson } from "../core/canonical.js";
-import type { PublicCatalog } from "../core/catalog.js";
+import { publicProvinceSummary, type PublicCatalog } from "../core/catalog.js";
 import type { SeatClient, SessionStorageClient } from "../core/client.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type RulesetConfig } from "../core/config.js";
 import type { DecisionKind } from "../core/decisions.js";
@@ -91,15 +91,34 @@ export function buildPublicCatalog(
     turnLimit: scenario.turnLimit,
     ruleset: deepCloneJson(ruleset ?? scenario.ruleset),
     systems: deepCloneJson(systems),
+    ...(campaign.galaxy.populationHomeworlds && {
+      populationHomeworldIds: [...new Set(Object.values(campaign.galaxy.populationHomeworlds).flat())],
+    }),
+    ...(campaign.galaxy.provinces && { provinces: campaign.galaxy.provinces.map(publicProvinceSummary) }),
     speciesProfiles: deepCloneJson(campaign.galaxy.speciesProfiles),
+    sentryFallbacks: deepCloneJson(campaign.galaxy.sentryFallbacks),
     creatures: deepCloneJson(campaign.galaxy.creatures),
     factions: deepCloneJson(campaign.factions.factions),
+    ...(scenario && { scenarioOperativeIds: [...new Set([
+      ...scenario.startingForces.insurgent.operativeIds, ...scenario.startingForces.hegemony.operativeIds,
+      ...(scenario.reserveOperativeIds ?? []),
+    ])].sort() }),
     characters: deepCloneJson(campaign.characters),
     units: deepCloneJson(campaign.units),
     missions: deepCloneJson(campaign.missions),
     possessions: deepCloneJson(campaign.possessions.possessions),
     transports: deepCloneJson(campaign.possessions.transports),
+    actionCards: deepCloneJson(campaign.events),
     victorySchedule: deepCloneJson(scenario.victorySchedule),
+    ...(scenario?.victoryConditionAst && {
+      victoryConditionAst: deepCloneJson(scenario.victoryConditionAst),
+      initialLoyaltyByPlanet: Object.fromEntries(campaign.galaxy.systems.flatMap(sys =>
+        sys.planets.map(p => [p.id, scenario.planetOverrides?.[p.id]?.loyalty ??
+          (scenario.setupMode === "early_uprising" ? p.earlyStart : p.lateStart)]))),
+    }),
+    ...(scenario.instantVictory !== undefined
+      ? { instantVictory: deepCloneJson(scenario.instantVictory) }
+      : {}),
   };
 }
 

@@ -153,10 +153,10 @@ function listAllEnvironOptions(view: ObservedState, catalog?: PublicCatalog): De
   return entries;
 }
 
-function findObservedEnviron(
-  view: ObservedState,
+function findObservedEnviron<P extends Pick<ObservedPlanet, "environs">>(
+  view: { readonly planets?: readonly P[] },
   environId: string,
-): { readonly planet: ObservedPlanet; readonly environ: ObservedEnviron } | null {
+): { readonly planet: P; readonly environ: ObservedEnviron } | null {
   for (const p of view.planets ?? []) {
     const e = p.environs.find((x) => x.id === environId);
     if (e !== undefined) return { planet: p, environ: e };
@@ -185,6 +185,169 @@ function getEnvironDef(catalog: PublicCatalog, environId: string) {
     }
   }
   return undefined;
+}
+
+export function buildCampSweepOptions(view: Pick<ItemView, "planets">, ctx: Readonly<Record<string, unknown>>, catalog: PublicCatalog) {
+  const eligibleEnvs = Array.isArray(ctx["eligibleEnvironIds"])
+    ? (ctx["eligibleEnvironIds"] as readonly string[])
+    : [];
+  const options: DecisionOptionEntry[] = [
+    { id: "pass", label: "Skip Camp Sweep", enabled: true, data: { pass: true } },
+  ];
+  for (const eid of eligibleEnvs) {
+    const found = findObservedEnviron(view, eid);
+    if (found === null) continue;
+    const hegUnitIds = found.environ.military
+      .filter((m) => m.kind === "revealed_unit" && m.role === "hegemony")
+      .map((m) => (m.kind === "revealed_unit" ? m.unitId : ""))
+      .filter((id) => id.length > 0);
+    if (hegUnitIds.length > 0) {
+      options.push({
+        id: `sweep_${eid}`,
+        label: `Sweep camp in ${resolveEnvironLabel(catalog, found.environ.planetId, eid)} (${hegUnitIds.length} units)`,
+        enabled: true,
+        data: { environId: eid, revealedUnitIds: hegUnitIds },
+      });
+    }
+  }
+  return { eligibleEnvs, options };
+}
+
+export function rebellionAttackChoices(ctx: Readonly<Record<string, unknown>>) {
+  const ids = typeof ctx["environId"] === "string" ? [ctx["environId"]]
+    : Array.isArray(ctx["eligibleCombatEnvironIds"])
+      ? ctx["eligibleCombatEnvironIds"].filter((id): id is string => typeof id === "string") : [];
+  return [{ pass: true }, ...ids.map(environId => ({ environId, pass: false, attack: true }))];
+}
+
+export function buildRebellionPurchaseOptions(
+  catalog: PublicCatalog,
+  ctx: Readonly<Record<string, unknown>>,
+) {
+  const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+  const availableFp = typeof ctx["availableFp"] === "number" && Number.isSafeInteger(ctx["availableFp"])
+    ? ctx["availableFp"] : 0;
+  const envDef = envId !== null ? getEnvironDef(catalog, envId) : undefined;
+  const envType = envDef?.environType ?? null;
+
+  const legalTpls = catalog.units
+    .filter(
+      (u) =>
+        u.role === "insurgent" &&
+        u.availableTiers.includes(catalog.ruleset.tier) &&
+        (u.environAffinity === undefined || envType === null || u.environAffinity === envType) &&
+        u.forcePointCost > 0 &&
+        u.forcePointCost <= availableFp,
+    )
+    .sort((a, b) => b.environCombat - a.environCombat || a.forcePointCost - b.forcePointCost);
+
+  const options: DecisionOptionEntry[] = [];
+  if (envId !== null && availableFp > 0 && legalTpls.length > 0) {
+    let rem = availableFp;
+    const strongIds: string[] = [];
+    for (const tpl of legalTpls) {
+      while (rem >= tpl.forcePointCost) {
+        strongIds.push(tpl.id);
+        rem -= tpl.forcePointCost;
+      }
+    }
+    if (strongIds.length > 0) {
+      options.push({
+        id: "max_strength",
+        label: `Spawn ${strongIds.length} unit(s)`,
+        enabled: true,
+        data: { environId: envId, unitTemplateIds: strongIds },
+      });
+    }
+    const cheapest = [...legalTpls].sort((a, b) => a.forcePointCost - b.forcePointCost)[0]!;
+    const cheapCount = Math.floor(availableFp / cheapest.forcePointCost);
+    const cheapIds = Array.from({ length: cheapCount }, () => cheapest.id);
+    if (cheapIds.length > 0 && cheapIds.join(",") !== strongIds.join(",")) {
+      options.push({
+        id: "max_count",
+        label: `Spawn ${cheapIds.length} garrison(s)`,
+        enabled: true,
+        data: { environId: envId, unitTemplateIds: cheapIds },
+      });
+    }
+  }
+  options.push({
+    id: "skip_purchase",
+    label: "Spawn 0 units",
+    enabled: true,
+    data: { ...(envId !== null ? { environId: envId } : {}), unitTemplateIds: [] },
+  });
+
+  return { envId, envType, availableFp, legalTpls, options };
+}
+
+export function buildReactionOptions(
+  view: Pick<ObservedState, "viewerRole"> & { readonly planets?: readonly Pick<ObservedPlanet, "environs">[] },
+  catalog: PublicCatalog,
+  ctx: Readonly<Record<string, unknown>>,
+) {
+  const remainingDestinations = Array.isArray(ctx["eligibleDestinationIds"])
+    ? (ctx["eligibleDestinationIds"] as readonly string[])
+    : Array.isArray(ctx["remainingDestinations"])
+      ? (ctx["remainingDestinations"] as readonly string[])
+      : [];
+  const destSet = new Set(remainingDestinations);
+  const usedMoverIds = new Set<string>(
+    Array.isArray(ctx["usedMoverIds"]) ? (ctx["usedMoverIds"] as readonly string[]) : [],
+  );
+  const options: DecisionOptionEntry[] = [
+    { id: "pass", label: "Pass Reaction", enabled: true, data: { pass: true } },
+  ];
+
+  for (const destId of remainingDestinations) {
+    const destFound = findObservedEnviron(view, destId);
+    if (destFound === null) continue;
+    const destDef = getEnvironDef(catalog, destId);
+    const destSize = destDef?.size ?? 1;
+    const destUnitCount = destFound.environ.military.reduce(
+      (sum, m) =>
+        m.role === view.viewerRole ? sum + (m.kind === "revealed_unit" ? 1 : m.count) : sum,
+      0,
+    );
+
+    for (const env of destFound.planet.environs) {
+      if (env.id === destId) continue;
+      if (destUnitCount < destSize) {
+        for (const m of env.military) {
+          if (
+            m.kind === "revealed_unit" &&
+            m.role === view.viewerRole &&
+            m.mobile &&
+            !usedMoverIds.has(m.unitId)
+          ) {
+            options.push({
+              id: `react_unit_${m.unitId}_to_${destId}`,
+              label: `React ${resolveUnitTemplateName(catalog, m.templateId)} -> ${resolveEnvironLabel(catalog, destFound.environ.planetId, destId)}`,
+              enabled: true,
+              data: { destinationEnvironId: destId, unitId: m.unitId },
+            });
+          }
+        }
+      }
+      for (const op of env.operatives) {
+        if (
+          op.role === view.viewerRole &&
+          (op.lane === "mission_stack" || op.lane === "military_stack") &&
+          !op.disabledThisPhase &&
+          !usedMoverIds.has(op.id)
+        ) {
+          options.push({
+            id: `react_op_${op.id}_to_${destId}`,
+            label: `React ${resolveOperativeName(catalog, op.id)} (foot) -> ${resolveEnvironLabel(catalog, destFound.environ.planetId, destId)}`,
+            enabled: true,
+            data: { destinationEnvironId: destId, operativeId: op.id, targetLane: "mission_stack" },
+          });
+        }
+      }
+    }
+  }
+
+  return { options, destSet, usedMoverIds };
 }
 
 function findUnitLossWeight(
@@ -237,12 +400,70 @@ function enumerateLossSubsets(
   return results;
 }
 
+interface ItemView {
+  readonly phase: string;
+  readonly turnContext?: { readonly activeTurnRole: string };
+  readonly planets?: readonly (Pick<ObservedPlanet, "id" | "environs"> & {
+    readonly pdbStatus: string;
+    readonly actualController: string;
+  })[];
+}
+
+export function buildItemResponseOptions(
+  view: ItemView,
+  catalog: PublicCatalog,
+  role: string,
+  ctx: Readonly<Record<string, unknown>>,
+) {
+  const triggerKey = typeof ctx["triggerKey"] === "string" ? ctx["triggerKey"] : "generic";
+  const trigger =
+    typeof ctx["trigger"] === "string" ? ctx["trigger"] : "on_action_card_drawn";
+  const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+  const planetId = typeof ctx["planetId"] === "string" ? ctx["planetId"] : null;
+  const eventTags = Array.isArray(ctx["eventTags"])
+    ? (ctx["eventTags"] as readonly string[])
+    : undefined;
+  const missionCode = typeof ctx["missionCode"] === "string" ? ctx["missionCode"] : null;
+  const allowedTriggers =
+    trigger === "on_action_card_drawn"
+      ? ["on_action_card_drawn", "passive"]
+      : trigger === "on_opponent_mission_success"
+        ? ["on_opponent_mission_success"]
+        : [trigger, "on_activated_use"];
+
+  const eligibleItems = listEligibleViewerItems(view, catalog, role, allowedTriggers, {
+    ...(trigger === "on_activated_use" && planetId !== null
+      ? { planetId }
+      : { environId: envId }),
+    ...(eventTags !== undefined ? { eventTags } : {}),
+    ...(missionCode !== null ? { missionCode } : {}),
+  });
+
+  const options: DecisionOptionEntry[] = [
+    { id: "pass", label: "Pass", enabled: true, data: { pass: true } },
+    {
+      id: "pass_opt_out",
+      label: "Pass & Don't Ask Again This Turn",
+      enabled: true,
+      data: { pass: true, optOut: true, optOutTriggerKey: triggerKey },
+    },
+    ...eligibleItems.map((item) => ({
+      id: `use_${item.possessionId}_${item.modeId}`,
+      label: `Activate ${item.label}`,
+      enabled: true,
+      data: { possessionId: item.possessionId, modeId: item.modeId },
+    })),
+  ];
+
+  return { options, eligibleItems };
+}
+
 /**
  * Collects viewer-owned possessions on active operatives in `environId` (or planetId)
  * that have at least one mode matching `allowedTriggers`.
  */
-function listEligibleViewerItems(
-  view: ObservedState,
+export function listEligibleViewerItems(
+  view: ItemView,
   catalog: PublicCatalog,
   role: string,
   allowedTriggers: readonly string[],
@@ -639,18 +860,9 @@ export function createIntentKernel(): IntentKernel {
         }
 
         case "rebellion.attack": {
-          const envIds = Array.isArray(ctx["eligibleCombatEnvironIds"])
-            ? (ctx["eligibleCombatEnvironIds"] as readonly string[])
-            : [];
           return {
             mode: "enumerated",
-            actions: [
-              { kind: "rebellion.attack", payload: { pass: true } },
-              ...envIds.map((environId) => ({
-                kind: "rebellion.attack" as const,
-                payload: { environId, pass: false },
-              })),
-            ],
+            actions: rebellionAttackChoices(ctx).map(payload => ({ kind: "rebellion.attack" as const, payload })),
           };
         }
 
@@ -1735,9 +1947,21 @@ export function createIntentKernel(): IntentKernel {
                   ? "defense_fire"
                   : "military_combat";
 
+          const ctxStrengths =
+            (ctx["eligibleUnitStrengths"] !== null &&
+            typeof ctx["eligibleUnitStrengths"] === "object"
+              ? (ctx["eligibleUnitStrengths"] as Readonly<Record<string, unknown>>)
+              : undefined) ??
+            (ctx["unitStrengthById"] !== null && typeof ctx["unitStrengthById"] === "object"
+              ? (ctx["unitStrengthById"] as Readonly<Record<string, unknown>>)
+              : undefined);
           const weights = new Map<string, number>();
           for (const uid of eligibleUnitIds) {
-            weights.set(uid, findUnitLossWeight(view, catalog, uid, contextKind));
+            if (contextKind !== "stack_overflow" && ctxStrengths !== undefined && typeof ctxStrengths[uid] === "number") {
+              weights.set(uid, ctxStrengths[uid] as number);
+            } else {
+              weights.set(uid, findUnitLossWeight(view, catalog, uid, contextKind));
+            }
           }
 
           const options: DecisionOptionEntry[] = [];
@@ -1789,67 +2013,7 @@ export function createIntentKernel(): IntentKernel {
 
         // RC2-P2-3: Structural composed builder for reaction.move (unit, unit+leader, op-on-foot, own-transport, uncapped)
         case "reaction.move": {
-          const remainingDestinations = Array.isArray(ctx["eligibleDestinationIds"])
-            ? (ctx["eligibleDestinationIds"] as readonly string[])
-            : Array.isArray(ctx["remainingDestinations"])
-              ? (ctx["remainingDestinations"] as readonly string[])
-              : [];
-          const destSet = new Set(remainingDestinations);
-          const usedMoverIds = new Set<string>(
-            Array.isArray(ctx["usedMoverIds"]) ? (ctx["usedMoverIds"] as readonly string[]) : [],
-          );
-          const options: DecisionOptionEntry[] = [
-            { id: "pass", label: "Pass Reaction", enabled: true, data: { pass: true } },
-          ];
-
-          for (const destId of remainingDestinations) {
-            const destFound = findObservedEnviron(view, destId);
-            if (destFound === null) continue;
-            const destDef = getEnvironDef(catalog, destId);
-            const destSize = destDef?.size ?? 1;
-            const destUnitCount = destFound.environ.military.reduce(
-              (sum, m) =>
-                m.role === prompt.role ? sum + (m.kind === "revealed_unit" ? 1 : m.count) : sum,
-              0,
-            );
-
-            for (const env of destFound.planet.environs) {
-              if (env.id === destId) continue;
-              if (destUnitCount < destSize) {
-                for (const m of env.military) {
-                  if (
-                    m.kind === "revealed_unit" &&
-                    m.role === prompt.role &&
-                    m.mobile &&
-                    !usedMoverIds.has(m.unitId)
-                  ) {
-                    options.push({
-                      id: `react_unit_${m.unitId}_to_${destId}`,
-                      label: `React ${resolveUnitTemplateName(catalog, m.templateId)} -> ${resolveEnvironLabel(catalog, destFound.planet.id, destId)}`,
-                      enabled: true,
-                      data: { destinationEnvironId: destId, unitId: m.unitId },
-                    });
-                  }
-                }
-              }
-              for (const op of env.operatives) {
-                if (
-                  op.role === prompt.role &&
-                  (op.lane === "mission_stack" || op.lane === "military_stack") &&
-                  !op.disabledThisPhase &&
-                  !usedMoverIds.has(op.id)
-                ) {
-                  options.push({
-                    id: `react_op_${op.id}_to_${destId}`,
-                    label: `React ${resolveOperativeName(catalog, op.id)} (foot) -> ${resolveEnvironLabel(catalog, destFound.planet.id, destId)}`,
-                    enabled: true,
-                    data: { destinationEnvironId: destId, operativeId: op.id, targetLane: "mission_stack" },
-                  });
-                }
-              }
-            }
-          }
-
+          const { options, destSet, usedMoverIds } = buildReactionOptions(view, catalog, ctx);
           return makeSimpleBuilder("reaction.move", "select_reaction", options, (draft) => {
             if (draft["pass"] === true) return null;
             const destId = draft["destinationEnvironId"];
@@ -2319,46 +2483,7 @@ export function createIntentKernel(): IntentKernel {
 
         // R2-P1-6 & R3-P1-2: item.respond exposes Pass, Pass+OptOut, AND real eligible item declarations!
         case "item.respond": {
-          const triggerKey = typeof ctx["triggerKey"] === "string" ? ctx["triggerKey"] : "generic";
-          const trigger =
-            typeof ctx["trigger"] === "string" ? ctx["trigger"] : "on_action_card_drawn";
-          const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
-          const planetId = typeof ctx["planetId"] === "string" ? ctx["planetId"] : null;
-          const eventTags = Array.isArray(ctx["eventTags"])
-            ? (ctx["eventTags"] as readonly string[])
-            : undefined;
-          const missionCode = typeof ctx["missionCode"] === "string" ? ctx["missionCode"] : null;
-          const allowedTriggers =
-            trigger === "on_action_card_drawn"
-              ? ["on_action_card_drawn", "passive"]
-              : trigger === "on_opponent_mission_success"
-                ? ["on_opponent_mission_success"]
-                : [trigger, "on_activated_use"];
-
-          const eligibleItems = listEligibleViewerItems(view, catalog, prompt.role, allowedTriggers, {
-            ...(trigger === "on_activated_use" && planetId !== null
-              ? { planetId }
-              : { environId: envId }),
-            ...(eventTags !== undefined ? { eventTags } : {}),
-            ...(missionCode !== null ? { missionCode } : {}),
-          });
-
-          const options: DecisionOptionEntry[] = [
-            { id: "pass", label: "Pass", enabled: true, data: { pass: true } },
-            {
-              id: "pass_opt_out",
-              label: "Pass & Don't Ask Again This Turn",
-              enabled: true,
-              data: { pass: true, optOut: true, optOutTriggerKey: triggerKey },
-            },
-            ...eligibleItems.map((item) => ({
-              id: `use_${item.possessionId}_${item.modeId}`,
-              label: `Activate ${item.label}`,
-              enabled: true,
-              data: { possessionId: item.possessionId, modeId: item.modeId },
-            })),
-          ];
-
+          const { options, eligibleItems } = buildItemResponseOptions(view, catalog, prompt.role, ctx);
           return makeSimpleBuilder("item.respond", "respond_with_item", options, (draft) => {
             if (draft["pass"] === true) return null;
             const posId = draft["possessionId"];
@@ -3305,28 +3430,7 @@ export function createIntentKernel(): IntentKernel {
         }
 
         case "camp.sweep": {
-          const eligibleEnvs = Array.isArray(ctx["eligibleEnvironIds"])
-            ? (ctx["eligibleEnvironIds"] as readonly string[])
-            : [];
-          const options: DecisionOptionEntry[] = [
-            { id: "pass", label: "Skip Camp Sweep", enabled: true, data: { pass: true } },
-          ];
-          for (const eid of eligibleEnvs) {
-            const found = findObservedEnviron(view, eid);
-            if (found === null) continue;
-            const hegUnitIds = found.environ.military
-              .filter((m) => m.kind === "revealed_unit" && m.role === "hegemony")
-              .map((m) => (m.kind === "revealed_unit" ? m.unitId : ""))
-              .filter((id) => id.length > 0);
-            if (hegUnitIds.length > 0) {
-              options.push({
-                id: `sweep_${eid}`,
-                label: `Sweep camp in ${resolveEnvironLabel(catalog, found.planet.id, eid)} (${hegUnitIds.length} units)`,
-                enabled: true,
-                data: { environId: eid, revealedUnitIds: hegUnitIds },
-              });
-            }
-          }
+          const { eligibleEnvs, options } = buildCampSweepOptions(view, ctx, catalog);
           return makeSimpleBuilder("camp.sweep", "reveal_units_for_camp_sweep", options, (draft) => {
             if (draft["pass"] === true) return null;
             if (Object.keys(draft).length === 0) return null;
@@ -3476,59 +3580,7 @@ export function createIntentKernel(): IntentKernel {
 
         // R2-P1-2: Composed builder for rebellion.purchase that strictly validates unitTemplateIds & rejects inflated availableFp!
         case "rebellion.purchase": {
-          const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
-          const availableFp = typeof ctx["availableFp"] === "number" ? ctx["availableFp"] : 0;
-          const envDef = envId !== null ? getEnvironDef(catalog, envId) : undefined;
-          const envType = envDef?.environType ?? null;
-
-          const legalTpls = catalog.units
-            .filter(
-              (u) =>
-                u.role === "insurgent" &&
-                u.availableTiers.includes(catalog.ruleset.tier) &&
-                (u.environAffinity === undefined || envType === null || u.environAffinity === envType) &&
-                u.forcePointCost > 0 &&
-                u.forcePointCost <= availableFp,
-            )
-            .sort((a, b) => b.environCombat - a.environCombat || a.forcePointCost - b.forcePointCost);
-
-          const options: DecisionOptionEntry[] = [];
-          if (envId !== null && availableFp > 0 && legalTpls.length > 0) {
-            let rem = availableFp;
-            const strongIds: string[] = [];
-            for (const tpl of legalTpls) {
-              while (rem >= tpl.forcePointCost) {
-                strongIds.push(tpl.id);
-                rem -= tpl.forcePointCost;
-              }
-            }
-            if (strongIds.length > 0) {
-              options.push({
-                id: "max_strength",
-                label: `Spawn ${strongIds.length} unit(s)`,
-                enabled: true,
-                data: { environId: envId, unitTemplateIds: strongIds },
-              });
-            }
-            const cheapest = [...legalTpls].sort((a, b) => a.forcePointCost - b.forcePointCost)[0]!;
-            const cheapCount = Math.floor(availableFp / cheapest.forcePointCost);
-            const cheapIds = Array.from({ length: cheapCount }, () => cheapest.id);
-            if (cheapIds.length > 0 && cheapIds.join(",") !== strongIds.join(",")) {
-              options.push({
-                id: "max_count",
-                label: `Spawn ${cheapIds.length} garrison(s)`,
-                enabled: true,
-                data: { environId: envId, unitTemplateIds: cheapIds },
-              });
-            }
-          }
-          options.push({
-            id: "skip_purchase",
-            label: "Spawn 0 units",
-            enabled: true,
-            data: { ...(envId !== null ? { environId: envId } : {}), unitTemplateIds: [] },
-          });
-
+          const { envId, envType, availableFp, options } = buildRebellionPurchaseOptions(catalog, ctx);
           return makeSimpleBuilder("rebellion.purchase", "purchase_rebellion_units", options, (draft) => {
             if (typeof draft["availableFp"] === "number" && draft["availableFp"] > availableFp) {
               return `Supplied availableFp (${draft["availableFp"]}) exceeds authorized ${availableFp}.`;

@@ -1,3 +1,4 @@
+import { CREATURE_SOAK_FIXTURES } from "../../support/creature-soak-fixtures.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { OperativeCombatFrame, SearchFrame } from "../../../engine/core/frames.js";
@@ -212,6 +213,38 @@ test("OperativeCombatFrame enforces shield-before-firefight, ERR-03, ERR-17, RUL
   assert.equal(nc2.step.kind, "complete");
   assert.equal(nc2.state.board!.operatives["op_ins_1"]!.wounds, 1);
   assert.equal(getTotalDraws(nc2.state.rng), drawsBefore);
+});
+
+test("Creature round hooks affect the encountered mission group before combat ends", () => {
+  const ctx = createTestRuleContext();
+  const services = createTestServices({ ...ctx, campaign: { ...ctx.campaign,
+    galaxy: { ...ctx.campaign.galaxy, creatures: CREATURE_SOAK_FIXTURES } } });
+  const base = createTestGameState().board!;
+  const state = createTestGameState({ operatives: { ...base.operatives,
+    op_ins_1: { ...base.operatives["op_ins_1"]!, environId: "env_wild" },
+  }, missionGroups: { group: {
+    id: "group", role: "insurgent", environId: "env_wild", missionCode: "D",
+    memberIds: ["op_ins_1"], isCamp: false, targetOperativeId: null, declaredPossessionIds: [],
+    accumulatedLetters: 0, banked: false, aborted: false, searchedThisPhase: false, completed: false,
+  } } });
+  for (const [creatureId, round, totalAttWounds] of [
+    ["cr_armored_behemoth", 3, 0], ["cr_swarm_grower", 1, 4],
+  ] as const) {
+    const result = handleOperativeCombatFrame(state, {
+      kind: "operative_combat", frameId: "encounter", source: "creature", environId: "env_wild",
+      attackerRole: null, defenderRole: "insurgent", attackerIds: [creatureId], defenderIds: ["op_ins_1"],
+      activeDefenderIds: ["op_ins_1"], inactiveDefenderIds: [], round, weaponMode: "hand_to_hand",
+      objective: "kill", posture: null, rolls: null, pendingWoundAllocations: {}, combatCaptiveIds: [],
+      returnStage: "allocate_wounds", modifiers: { creatureId, groupId: "group", pendingRoundOutcome: {
+        totalDefWounds: 0, totalAttWounds, totalCaptures: 0, columnLabel: "0", lastAttRoll: 1,
+      } },
+    }, services, { kind: "action", role: "insurgent",
+      action: { kind: "opcombat.allocateWounds", payload: { allocations: { op_ins_1: 0 } } } });
+    assert.equal(result.step.kind, "complete");
+    const group = result.state.board!.missionGroups["group"]!;
+    assert.equal(group.aborted, round === 3);
+    assert.equal(group.bonusDrawDelta ?? 0, round === 1 ? 1 : 0);
+  }
 });
 
 test("Natural healing heals wounded prisoners (ERR-21) and Medic active healing heals same stack only", () => {

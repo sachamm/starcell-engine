@@ -37,10 +37,10 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "movedEntityIds",
     "hasInTransitOperatives",
   ]),
-  "ops.reorganize": new Set(["environId", "planetId", "eligibleEnvironIds", "step"]),
-  "stack.overflow": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
-  "loss.allocateTransit": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
-  "loss.allocate": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds"]),
+  "ops.reorganize": new Set(["eligibleEnvironIds", "environId", "planetId", "step"]),
+  "stack.overflow": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds", "eligibleUnitStrengths", "unitStrengthById"]),
+  "loss.allocateTransit": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds", "eligibleUnitStrengths", "unitStrengthById"]),
+  "loss.allocate": new Set(["environId", "planetId", "context", "lossCeiling", "maxFeasibleRemoval", "eligibleUnitIds", "eligibleUnitStrengths", "unitStrengthById"]),
   "reaction.move": new Set([
     "remainingDestinations",
     "eligibleDestinationIds",
@@ -52,7 +52,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "base.fire": new Set(["planetId", "destinationEnvironId", "environId", "cohortCount"]),
   "combat.order": new Set(["eligibleEnvironIds", "remainingEnvironIds", "planetId"]),
   "combat.declare": new Set(["environId", "planetId", "isRebellionCombat"]),
-  "combat.nameLeader": new Set(["environId", "planetId", "side"]),
+  "combat.nameLeader": new Set(["environId", "planetId", "side", "attackerLeaderId"]),
   "search.declare": new Set([
     "environId",
     "planetId",
@@ -74,6 +74,8 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "attackerIds",
   ]),
   "opcombat.posture": new Set([
+    "attackerIds",
+    "creatureId", "speciesId", "creatureWounds", "combatCaptiveIds",
     "environId",
     "planetId",
     "breakOffPolicy",
@@ -86,9 +88,12 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "creatureWounds",
   ]),
   "opcombat.allocateWounds": new Set([
+    "attackerIds",
+    "creatureId", "speciesId", "creatureWounds", "combatCaptiveIds",
     "environId",
     "planetId",
     "woundsToAllocate",
+    "source", "mode", "objective", "attackerLoss", "captures",
     "requiredWounds",
     "eligibleOperativeIds",
     "targetOperativeIds",
@@ -103,6 +108,10 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "round",
   ]),
   "item.respond": new Set([
+    "attackerIds",
+    "attackerLeaderId", "defenderLeaderId",
+    "attackerRole", "round", "source", "mode", "objective", "defenderIds", "completingLetter",
+    "creatureId", "speciesId", "creatureWounds", "combatCaptiveIds",
     "environId",
     "planetId",
     "trigger",
@@ -115,7 +124,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "contextTag",
   ]),
   "custody.assignGuard": new Set(["environId", "planetId", "prisonerId", "eligibleGuardIds"]),
-  "custody.reassignTransport": new Set(["environId", "planetId", "transportId", "eligibleOwnerIds"]),
+  "custody.reassignTransport": new Set(["environId", "planetId", "transportId", "eligibleOwnerIds", "transportDamaged"]),
   "missions.rearrange": new Set(["environId", "planetId"]),
   "missions.assign": new Set([
     "environId",
@@ -133,15 +142,15 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "reward.assign": new Set(["environId", "planetId", "rewardKind", "possessionId", "transportId", "eligibleOperativeIds"]),
   "camp.sweep": new Set(["environId", "planetId", "threshold", "eligibleEnvironIds"]),
   "event.chooseForce": new Set(["environId", "planetId", "groupId", "options", "cardId"]),
-  "event.chooseOption": new Set(["environId", "planetId", "groupId", "options", "cardId"]),
+  "event.chooseOption": new Set(["missionCode", "memberIds", "accumulatedLetters", "remainingGroupIds", "isCamp", "eventId", "environId", "planetId", "groupId", "options", "cardId"]),
   "missions.chooseEnviron": new Set(["eligibleEnvironIds", "remainingEnvironIds", "planetId"]),
   "missions.drawOrStop": new Set(["environId", "planetId", "groupId", "canStopEarly", "drawCount", "drawLimit"]),
   "missions.bankOrContinue": new Set(["environId", "planetId", "groupId", "missionCode", "accumulatedLetters", "maxLetters", "drawCount", "drawLimit"]),
   "missions.bonusOrder": new Set(["environId", "planetId", "groupIds"]),
-  "missions.chooseTarget": new Set(["environId", "planetId", "groupId", "missionCode", "eligibleTargetIds", "subvertOptions", "requiredCount", "targetKind"]),
+  "missions.chooseTarget": new Set(["remainingGroupIds", "environId", "planetId", "groupId", "missionCode", "eligibleTargetIds", "subvertOptions", "requiredCount", "targetKind"]),
   "rebellion.purchase": new Set(["environId", "planetId", "availableFp", "remainingPlacementEnvironIds"]),
   "rebellion.attack": new Set(["planetId", "eligibleCombatEnvironIds", "environId"]),
-  "turn.replaceTransport": new Set(["eligibleOperativeIds", "planetId", "environId"]),
+  "turn.replaceTransport": new Set(["replacementTransportIds", "eligibleOperativeIds", "planetId", "environId"]),
   // Tier 2 Province & Relocatable Hidden HQ
   "province.purchaseUnits": new Set(["role", "availableFp", "turn"]),
   "province.upgradePdb": new Set(["role", "planetId", "eligiblePdbPlanetIds", "availableFp"]),
@@ -199,11 +208,12 @@ const ALLOWED_OPTION_ITEM_KEYS = new Set([
   "description",
 ]);
 
-const BOUNDED_WOUND_NUMBER_KEYS = new Set(["requiredWounds", "woundsToAllocate", "creatureWounds"]);
+const BOUNDED_WOUND_NUMBER_KEYS = new Set(["requiredWounds", "woundsToAllocate", "creatureWounds", "attackerLoss", "captures"]);
 
 const BOUNDED_POSITIVE_INTEGER_PROMPT_KEYS = new Set(["requiredCount"]);
 
 const NUMBER_PROMPT_KEYS = new Set([
+  "creatureWounds", "attackerLoss", "captures",
   "requiredWounds",
   "woundsToAllocate",
   "creatureWounds",
@@ -227,6 +237,9 @@ const NUMBER_PROMPT_KEYS = new Set([
 ]);
 
 const BOOLEAN_PROMPT_KEYS = new Set([
+  "transportDamaged",
+  "isCamp",
+  "completingLetter",
   "fromSpace",
   "isRebellionCombat",
   "passAllowed",
@@ -240,6 +253,10 @@ const BOOLEAN_PROMPT_KEYS = new Set([
 ]);
 
 const STRING_ARRAY_PROMPT_KEYS = new Set([
+  "replacementTransportIds",
+  "memberIds",
+  "remainingGroupIds",
+  "combatCaptiveIds",
   "possessionIds",
   "operativeIds",
   "eligibleHealerIds",
@@ -252,6 +269,7 @@ const STRING_ARRAY_PROMPT_KEYS = new Set([
   "eligibleDestinationIds",
   "usedMoverIds",
   "eligibleEnvironIds",
+  "usableCampEnvironIds",
   "remainingEnvironIds",
   "remainingSearchTypes",
   "consumedSearcherIds",
@@ -439,6 +457,20 @@ export function projectPromptContext(
   }
   for (const [key, value] of Object.entries(rawContext)) {
     if (!allowedKeys.has(key) || value === undefined) {
+      continue;
+    }
+    if (key === "eligibleUnitStrengths" || key === "unitStrengthById") {
+      const ids = rawContext["eligibleUnitIds"];
+      if (!Array.isArray(ids) || !value || typeof value !== "object" || Array.isArray(value)) continue;
+      const strengths = new Map<string, number>();
+      for (const id of ids) {
+        if (typeof id !== "string" || !Object.hasOwn(value, id)) continue;
+        const strength = (value as Record<string, unknown>)[id];
+        if (typeof strength === "number" && Number.isSafeInteger(strength) && strength >= 0) {
+          strengths.set(id, strength);
+        }
+      }
+      projected[key] = Object.fromEntries(strengths);
       continue;
     }
     const sanitized = sanitizePromptContextValue(key, value, 0);

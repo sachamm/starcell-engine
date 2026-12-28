@@ -216,7 +216,14 @@ export function projectEnvironMilitary(
   for (const unit of unitsInEnviron) {
     const template = options.unitTemplatesById?.get(unit.templateId);
     if (isUnitVisibleToViewer(unit, viewerRole, template, options)) {
+      // Only disclose the lifetime of this viewer's temporary inspection.
+      const grants = unit.role !== viewerRole && !unit.revealed && (template?.hiddenStrength ?? true) &&
+          !(options.keepMobileRevealed && template?.mobile)
+        ? options.revealGrants?.filter(g => g.targetEntityId === unit.id && g.viewerRole === viewerRole) : undefined;
+      const throughTurn = grants && !grants.some(g => g.expiry.kind === "permanent")
+        ? Math.max(...grants.flatMap(g => g.expiry.kind === "end_of_turn" ? [g.expiry.turn] : [])) : undefined;
       revealed.push({
+        ...(throughTurn !== undefined && Number.isFinite(throughTurn) && { revealedThroughTurn: throughTurn }),
         kind: "revealed_unit",
         unitId: unit.id,
         templateId: unit.templateId,

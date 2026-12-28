@@ -5,7 +5,9 @@ import type { OpaqueSaveBlob } from "./client.js";
 import { ALL_DECISION_KINDS, type DecisionKind } from "./decisions.js";
 import type { DomainEvent, EventLogEntry, RevealGrant } from "./events.js";
 import type { EntityId, PromptId, Role, UnitTemplateId } from "./ids.js";
+import type { GameOutcome } from "./frames.js";
 import { checkStateInvariants, type InvariantCheckOptions } from "./invariants.js";
+import type { ObservationEvent, ObservedStateV2 } from "./observation.js";
 import type { PresentationBeat } from "./presentation.js";
 import {
   ALLOWED_BOARD_PATCH_KINDS,
@@ -27,7 +29,7 @@ import type { UndoBarrierReason } from "./undo.js";
 import { DEFAULT_UNDO_ALLOWLIST, type SerializedUndoState } from "./undo-runtime.js";
 
 const VALID_ROLES: ReadonlySet<string> = new Set(["insurgent", "hegemony"]);
-const ALLOWED_UNDO_RECORD_KEYS: ReadonlySet<string> = new Set([
+const ALLOWED_SYSTEM_RECORD_KEYS: ReadonlySet<string> = new Set([
   "revision",
   "turn",
   "phase",
@@ -321,10 +323,20 @@ export function validateRecordedAction(
     };
   }
 
+  if (action["type"] === "session.concede") {
+    const data = action["data"];
+    if (Object.keys(rawRecord).some(key => !ALLOWED_SYSTEM_RECORD_KEYS.has(key)) ||
+        Object.keys(action).some(key => key !== "type" && key !== "data") ||
+        !isPlainRecord(data) || data["concedingRole"] !== role || Object.keys(data).length !== 1) {
+      return { ok: false, code: "INVALID_ACTION", message: `Invalid concession at revision ${revision}.` };
+    }
+    return { ok: true, record: rawRecord as unknown as RecordedAction };
+  }
+
   const isUndo = action["type"] === "system.undo";
   if (isUndo) {
     for (const key of Object.keys(rawRecord)) {
-      if (!ALLOWED_UNDO_RECORD_KEYS.has(key)) {
+      if (!ALLOWED_SYSTEM_RECORD_KEYS.has(key)) {
         return {
           ok: false,
           code: "INVALID_ACTION",
@@ -680,6 +692,41 @@ export interface ProjectedRoleHistorySnapshot {
   readonly projectedEventCount: number;
 }
 
+export interface PersistedV2HandleTableSnapshot {
+  readonly role: Role;
+  readonly nextHandleOrdinal: number;
+  readonly activeByKey: Readonly<
+    Record<
+      string,
+      {
+        readonly handle: string;
+        readonly firstObservedSeq: number;
+        readonly lastCount: number;
+      }
+    >
+  >;
+}
+
+export interface PersistedV2SessionState {
+  readonly eventsByRole: Readonly<Record<Role, readonly ObservationEvent[]>>;
+  readonly latestSnapshotByRole: Readonly<Record<Role, ObservedStateV2>>;
+  readonly handleTablesByRole: Readonly<Record<Role, PersistedV2HandleTableSnapshot>>;
+  readonly promptOrdinalsByRole: Readonly<Record<Role, number>>;
+  readonly activeDecisionTokensByRole: Readonly<
+    Record<
+      Role,
+      {
+        readonly internalPromptId: PromptId;
+        readonly promptOrdinal: number;
+        readonly decisionToken: string;
+      } | null
+    >
+  >;
+  readonly tokenCounterByRole: Readonly<Record<Role, number>>;
+  readonly forwardedEventCountByRole: Readonly<Record<Role, number>>;
+  readonly concessionOutcome: GameOutcome | null;
+}
+
 export interface LegacyEventVisibilityReconstructionContext {
   readonly header: ReplayHeader;
   readonly state: GameState;
@@ -717,6 +764,7 @@ export interface AuthoritativeSaveSnapshot {
   readonly stateHashesByRevision?: Readonly<Record<number, string>>;
   readonly promptTokenState?: SeatPromptTokenSnapshot;
   readonly projectedHistory?: ProjectedRoleHistorySnapshot;
+  readonly v2SessionState?: PersistedV2SessionState;
   readonly agentContinuations?: readonly AgentContinuationState[];
   readonly agentContinuation?: Readonly<Record<string, unknown>>;
 }
@@ -1626,6 +1674,17 @@ export function deserializeSaveBlob(
     };
   }
 
+  let v2SessionState: PersistedV2SessionState | undefined;
+  if (snap["v2SessionState"] !== undefined) {
+    if (!isPlainRecord(snap["v2SessionState"])) {
+      throw new ReplayValidationError(
+        "INVALID_CONTINUATION",
+        "Save snapshot v2SessionState must be a plain JSON object.",
+      );
+    }
+    v2SessionState = deepCloneJson(snap["v2SessionState"] as unknown as PersistedV2SessionState);
+  }
+
   // Validate undoState checkpoint lineage, immediate predecessor, reversibility, and historical hash (C-P1-5, #6, #7).
   let undoState: SerializedUndoState | null = null;
   if (snap["undoState"] !== undefined && snap["undoState"] !== null) {
@@ -2123,6 +2182,7 @@ export function deserializeSaveBlob(
       : {}),
     ...(promptTokenState !== undefined ? { promptTokenState } : {}),
     ...(projectedHistory !== undefined ? { projectedHistory } : {}),
+    ...(v2SessionState !== undefined ? { v2SessionState } : {}),
     ...(agentContinuations !== undefined ? { agentContinuations } : {}),
     ...(agentContinuation !== undefined ? { agentContinuation } : {}),
   };

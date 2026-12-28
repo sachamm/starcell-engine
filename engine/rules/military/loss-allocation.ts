@@ -12,7 +12,7 @@ import {
 
 const CANONICAL_ROLES: readonly Role[] = ["insurgent", "hegemony"];
 
-function validateRoleSelection(
+export function validateRoleSelection(
   state: GameState,
   campaign: Parameters<typeof getUnitEnvironStrength>[1],
   context: "military_combat" | "defense_fire" | "stack_overflow",
@@ -99,11 +99,23 @@ export const lossAllocationFrameHandler: FrameHandler<"loss_allocation"> = (
 
     let nextState = state;
     const prompts: DecisionPrompt[] = [];
+    const boardForPrompt = requireBoard(nextState);
     for (const role of rolesRequiringChoice) {
+      const eligibleUnitStrengths: Record<UnitId, number> = {};
+      for (const uid of frame.eligibleUnitSnapshot[role]) {
+        if (frame.context === "stack_overflow") {
+          eligibleUnitStrengths[uid] = 1;
+        } else {
+          const u = boardForPrompt.units[uid];
+          eligibleUnitStrengths[uid] =
+            u !== undefined ? getUnitEnvironStrength(u, services.context.campaign) : 1;
+        }
+      }
       const prompted = makePrompt(nextState, role, decisionKind, {
         context: frame.context,
         environId: frame.environId,
         eligibleUnitIds: frame.eligibleUnitSnapshot[role],
+        eligibleUnitStrengths,
         lossCeiling: frame.lossCeiling[role],
         maxFeasibleRemoval: frame.maxFeasibleRemoval[role],
       });

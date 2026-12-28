@@ -11,19 +11,23 @@ import type { ObservedMissionGroup } from "./types.js";
 export function projectEnvironMissionGroups(
   board: StarSystemBoardState,
   environId: EnvironId,
-  _viewerRole: Role,
+  viewerRole: Role,
 ): ObservedMissionGroup[] {
   return Object.values(board.missionGroups)
     .filter((group) => group.environId === environId && !group.completed)
     .sort((a, b) => compareOrdinal(a.id, b.id))
     .map((group) => ({
       id: group.id,
+      ...(group.searchedThisPhase && { searchedThisPhase: true }),
       role: group.role,
       environId: group.environId,
       missionCode: group.missionCode,
+      ...(group.role === viewerRole && group.targetOperativeId && { targetOperativeId: group.targetOperativeId }),
       memberIds: [...group.memberIds].sort(compareOrdinal),
+      ...(group.role === viewerRole && group.declaredPossessionIds.length && { declaredPossessionIds: [...group.declaredPossessionIds] }),
       isCamp: group.isCamp,
       accumulatedLetters: group.accumulatedLetters,
+      ...(group.bonusDrawDelta && { bonusDrawDelta: group.bonusDrawDelta }),
       aborted: group.aborted,
     }));
 }
