@@ -47,6 +47,8 @@ export interface PublicCatalog {
   readonly sentryFallbacks?: { readonly one: string; readonly two: string };
   readonly creatures: readonly CreatureDef[];
   readonly factions: readonly FactionDef[];
+  /** Scenario roster without deployment or reserve assignments. */
+  readonly scenarioOperativeIds?: readonly string[];
   readonly characters: readonly CharacterDef[];
   readonly units: readonly UnitTemplateDef[];
   readonly missions: readonly MissionDef[];

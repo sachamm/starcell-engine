@@ -99,6 +99,10 @@ export function buildPublicCatalog(
     sentryFallbacks: deepCloneJson(campaign.galaxy.sentryFallbacks),
     creatures: deepCloneJson(campaign.galaxy.creatures),
     factions: deepCloneJson(campaign.factions.factions),
+    ...(scenario && { scenarioOperativeIds: [...new Set([
+      ...scenario.startingForces.insurgent.operativeIds, ...scenario.startingForces.hegemony.operativeIds,
+      ...(scenario.reserveOperativeIds ?? []),
+    ])].sort() }),
     characters: deepCloneJson(campaign.characters),
     units: deepCloneJson(campaign.units),
     missions: deepCloneJson(campaign.missions),

@@ -3223,6 +3223,46 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       ],
     };
 
+    const pending: ObservedStateV2 = { ...obs, viewerRole: "insurgent", hasActiveDecision: true,
+      activeDecisionKind: "search.respond", searchResponseContext: {
+        environId: "env_1_a", searchType: "operative", searcherIds: ["op_b"],
+      } };
+    const response = buildLegalActionSpace(pending, rules).enumerate()[0]!;
+    assert.equal(response.type, "search.respond");
+    const waiting = determinize(pending, rules, {}, deriveDecisionRng("response", 1, 1));
+    const hit = step(waiting, response, EnumeratingChanceSource.withFixedChoices([0]));
+    assert.equal(hit.state.phase, "search");
+    assert.equal(hit.state.searchResponseContext, null);
+    assert.deepEqual(hit.state.resolvedSearchKeys, ["env_1_a::operative"]);
+    assert.equal(hit.events.find(e => e.kind === "search.resolved")?.data["searchValue"], 5);
+    assert.equal(hit.state.activeDecisionKind, "opcombat.engage");
+    assert.equal(hit.state.activeDecisionOwnerRole, "hegemony");
+    assert.deepEqual(hit.state.operativeCombatContext?.["attackerIds"], ["op_b"]);
+    assert.deepEqual(hit.state.operativeCombatContext?.["defenderIds"], ["op_target"]);
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const jamRules = { ...rules, catalog: { ...rules.catalog, possessions: loaded.value.possessions.possessions } };
+    const jamObs = { ...pending, planets: pending.planets.map(p => ({ ...p, environs: p.environs.map(e => ({
+      ...e, operatives: e.operatives.map(op => op.id === "op_target"
+        ? { ...op, ownedPossessionIds: ["ecm_scrambler"], possessionCount: 1 } : op),
+    })) })) };
+    const jam = buildLegalActionSpace(jamObs, jamRules).enumerate().find(a =>
+      (a.data?.["declaredItemIds"] as string[]).includes("ecm_scrambler"));
+    assert.ok(jam);
+    const jammed = step(determinize(jamObs, jamRules, {}, deriveDecisionRng("jam", 1, 1)), jam,
+      EnumeratingChanceSource.withFixedChoices([5, 0]));
+    assert.equal(jammed.events.find(e => e.kind === "search.resolved")?.data["hidingValue"],
+      Number(hit.events.find(e => e.kind === "search.resolved")?.data["hidingValue"]) + 4);
+    assert.deepEqual(jammed.state.environs["env_1_a"]!.operatives.find(o => o.id === "op_target")?.ownedPossessionIds, []);
+    const miss = step<typeof waiting>({ ...waiting, operativeIntelligenceById: { op_b: 0 },
+      operativeStatsById: { ...waiting.operativeStatsById, op_target: {
+        ...waiting.operativeStatsById!["op_target"]!, intelligence: 12,
+      } } }, { type: "search.respond", data: { declaredItemIds: [], searchValue: 99 } },
+      EnumeratingChanceSource.withFixedChoices([5]));
+    assert.equal(miss.events.find(e => e.kind === "search.resolved")?.data["found"], false);
+    assert.equal(miss.state.phase, "search");
+    assert.equal(miss.state.hasActiveDecision, false);
+
     const sim = determinize(obs, rules, {}, deriveDecisionRng("selected-searcher-seed", 1, 1));
     // Select ONLY op_a (int 1, combat 1); op_b (int 5, combat 9) is NOT selected!
     // Search die index 5 (die 6) on searchValue=1, hidingValue=1 -> found: true;
@@ -5970,6 +6010,37 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       new RngChanceSource(deriveDecisionRng("sample-real-card-seed", 2, 1)),
     );
     assert.equal(drawRes.state.environs[envId]!.missionGroups[0]!.accumulatedLetters, 1);
+  });
+
+  it("banks Gain Allies by deploying a friendly reserve once and preserving stack detection", () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "allies");
+    const { catalog } = host.getRoleView("insurgent");
+    const base = host.getObservedStateV2("insurgent");
+    const obs: ObservedStateV2 = { ...base, phase: "mission", activeTurnRole: "insurgent",
+      planets: base.planets.map(p => ({ ...p, environs: p.environs.map(e => ({ ...e,
+        operatives: e.id === "env_01" ? [{ id: "op_ins_01", role: "insurgent", environId: e.id,
+          lane: "mission_stack", wounds: 0, disabledThisPhase: false, actedThisTurn: true, detected: true,
+          transportId: null, guardedById: null, ownedPossessionIds: [], possessionCount: 0 }] : [],
+        missionGroups: e.id === "env_01" ? [{ id: "group", role: "insurgent", missionCode: "G",
+          memberIds: ["op_ins_01"], isCamp: false, environId: e.id, accumulatedLetters: 1, aborted: false }] : [],
+      })) })),
+    };
+    const rules = { rulesHash: "allies", ruleset: catalog.ruleset, catalog };
+    const sim = determinize(obs, rules, { reserveOperativeIdsByRole: { hegemony: ["op_heg_04"] } },
+      deriveDecisionRng("allies", 1, 1));
+    const bank = { type: "missions.bankOrContinue", data: { decision: "bank", groupId: "group" } };
+    const result = step(sim, bank, EnumeratingChanceSource.withFixedChoices([4]));
+    const env = result.state.environs["env_01"]!;
+    assert.deepEqual(env.operatives.map(op => op.id), ["op_ins_01", "op_ins_06"]);
+    assert.equal(env.operatives[1]!.detected, true);
+    assert.equal(env.missionGroups.length, 0);
+    assert.deepEqual(result.state.reserveOperatives?.map(op => op.id),
+      ["op_ins_02", "op_ins_03", "op_ins_04", "op_ins_05", "op_heg_04"]);
+    assert.equal(sim.reserveOperatives?.length, 6);
+    assert.equal(step<typeof sim>({ ...sim, reserveOperatives: sim.reserveOperatives!.filter(op => op.role === "hegemony") },
+      bank, EnumeratingChanceSource.withFixedChoices([])).state.environs["env_01"]!.operatives.length, 1);
   });
 
   it("retains the designated assassination target and resolves sentry fallback before letters", () => {

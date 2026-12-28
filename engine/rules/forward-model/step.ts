@@ -2339,8 +2339,11 @@ export function step<S extends RulesState>(
       return advancePhaseStep(workingState, chance, events);
     }
 
+    case "search.respond":
     case "search.declare":
     case "hq.sweep": {
+      const responding = action.type === "search.respond";
+      const data = responding ? state.searchResponseContext ?? {} : action.data ?? {};
       if (data["pass"] === true) {
         const passEnvId = data["environId"] as EnvironId | undefined;
         if (passEnvId === undefined) {
@@ -2434,7 +2437,9 @@ export function step<S extends RulesState>(
 
       const env = state.environs[environId];
       const opposingRole: Role = state.activeTurnRole === "insurgent" ? "hegemony" : "insurgent";
-      const explicitSearcherRole = data["searchingRole"] as Role | undefined;
+      const explicitSearcherRole = responding
+        ? ((state.activeDecisionOwnerRole ?? state.viewerRole) === "insurgent" ? "hegemony" : "insurgent")
+        : data["searchingRole"] as Role | undefined;
       const hasDetectedOfActive =
         env !== undefined &&
         env.operatives.some(
@@ -2484,7 +2489,7 @@ export function step<S extends RulesState>(
             }
           }
         }
-        computedSearchValue = milSum + (env.searchModifier ?? 0);
+        computedSearchValue = milSum + (responding ? 0 : env.searchModifier ?? 0);
       } else {
         let opSum = 0;
         for (const op of env.operatives) {
@@ -2497,9 +2502,12 @@ export function step<S extends RulesState>(
             opSum += state.operativeIntelligenceById?.[op.id] ?? 1;
           }
         }
-        computedSearchValue = opSum + (env.searchModifier ?? 0);
+        computedSearchValue = opSum + (responding ? 0 : env.searchModifier ?? 0);
       }
 
+      const group = env?.missionGroups.find(g => g.id === data["targetGroupId"]);
+      const hidingOps = env?.operatives.filter(op => op.role !== searchingRole && op.lane === "mission_stack" &&
+        (!group?.memberIds || group.memberIds.includes(op.id))) ?? [];
       let computedHidingValue: number;
       if (typeof data["hidingValue"] === "number") {
         computedHidingValue = data["hidingValue"];
@@ -2508,9 +2516,6 @@ export function step<S extends RulesState>(
       } else if (env !== undefined) {
         // 5069363208: Match buildSearchProfile() exact formula:
         // max(hider.intelligence) + environ.size - hidingOperativeCount
-        const hidingOps = env.operatives.filter(
-          (op) => op.role !== searchingRole && op.lane === "mission_stack",
-        );
         let maxIntelligence = 0;
         for (const op of hidingOps) {
           const effInt =
@@ -2527,6 +2532,31 @@ export function step<S extends RulesState>(
         computedHidingValue = 1;
       }
 
+      const spentItems = new Set<string>();
+      const declared = responding ? action.data?.["declaredItemIds"] : undefined;
+      const declaredItemIds = Array.isArray(declared) ? [...new Set(declared.filter((id): id is string =>
+        typeof id === "string" && hidingOps.some(op => !op.disabledThisPhase && op.ownedPossessionIds?.includes(id))))] : [];
+      for (const id of declaredItemIds) {
+        const def = state.possessions?.find(p => p.id === id);
+        for (const mode of def?.modes ?? []) {
+          if (mode.trigger !== "on_search_attempt" && mode.trigger !== "passive") continue;
+          for (const effect of mode.effects) {
+            if (effect.kind === "modify_stat" && (effect.stat === "intelligence" || effect.stat === "hiding") &&
+                (!effect.searcherKinds || effect.searcherKinds.includes(isMilitarySearch ? "military" : "operative"))) {
+              computedHidingValue += effect.delta;
+            }
+          }
+        }
+        const mode = def?.modes.find(m => m.trigger === "on_search_attempt");
+        const durability = mode?.durability;
+        if (durability?.kind === "single_use") spentItems.add(id);
+        if (mode && durability?.kind === "breakdown" && durability.rollCadence === "per_use") {
+          const roll = chance.resolve(makeDieRollNode("search_breakdown_" + id, 6));
+          const brokeDown = durability.failOn.includes(roll);
+          if (brokeDown && durability.returnToDeck) spentItems.add(id);
+          events.push({ kind: "possession.breakdown_roll", data: { possessionId: id, modeId: mode.id, roll, brokeDown } });
+        }
+      }
       const searchCell = lookupSearchCell(
         computedSearchValue,
         computedHidingValue,
@@ -2593,6 +2623,11 @@ export function step<S extends RulesState>(
 
       let nextUnits = state.units;
       let nextOps = env.operatives;
+      if (spentItems.size) nextOps = nextOps.map(op => {
+        if (!op.ownedPossessionIds?.some(id => spentItems.has(id))) return op;
+        const ownedPossessionIds = op.ownedPossessionIds.filter(id => !spentItems.has(id));
+        return { ...op, ownedPossessionIds, possessionCount: op.possessionCount === null ? null : ownedPossessionIds.length };
+      });
       let nextEliminated = state.eliminatedOperativesByRole;
       let combatOutcome: string | null = null;
 
@@ -2631,7 +2666,7 @@ export function step<S extends RulesState>(
 
       // On successful search, resolve operative combat via shared Operative CRT (5068650970)
       // using real operative combat/endurance profiles for BOTH defender and searching operatives.
-      if (found) {
+      if (found && !responding) {
         const defenders = nextOps.flatMap((op, index) =>
           op.role !== searchingRole && op.detected && op.lane === "mission_stack" && !op.disabledThisPhase
             ? [{ op, index }] : []).sort((a, b) => a.op.id < b.op.id ? -1 : a.op.id > b.op.id ? 1 : 0);
@@ -2742,6 +2777,18 @@ export function step<S extends RulesState>(
         units: nextUnits,
         environs: nextEnvirons,
         resolvedSearchKeys: nextResolvedSearchKeys,
+        ...(responding && { searchResponseContext: null }),
+        ...(responding && found && hidingOps.length > 0 && {
+          hasActiveDecision: true, activeDecisionKind: "opcombat.engage", activeDecisionOwnerRole: searchingRole,
+          activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          operativeCombatContext: {
+            environId, source: isMilitarySearch ? "squad" : "operatives", round: 1, passAllowed: true,
+            allowedModes: isMilitarySearch ? ["firefight"] : ["hand_to_hand", "firefight"],
+            attackerIds: isMilitarySearch ? env.unitIds.filter(id => state.units[id]?.role === searchingRole) : [...(selectedSearcherIds ?? [])],
+            defenderIds: hidingOps.filter(op => group || op.detected).map(op => op.id),
+            declaredDefenderItemIds: declaredItemIds,
+          },
+        }),
         ...(nextEliminated !== undefined ? { eliminatedOperativesByRole: nextEliminated } : {}),
       } as S;
       events.push({
@@ -3124,6 +3171,7 @@ export function step<S extends RulesState>(
       let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
       let nextUnits: Record<UnitId, RulesUnitState> | null = null;
       let nextIntelObjective = state.intelObjective;
+      let reserves = state.reserveOperatives;
       let eliminated = state.eliminatedOperativesByRole;
       const completedGroupIds: string[] = [];
 
@@ -3201,6 +3249,26 @@ export function step<S extends RulesState>(
                 return false;
               });
               if (option) queue.unshift(...option.effects);
+            } else if (effect.kind === "recruit_operative") {
+              const pool = (reserves ?? []).filter(op => op.role === grp.role);
+              for (let i = 0; i < effect.count && pool.length; i++) {
+                const index = pool.length === 1 ? 0 : chance.resolve(makeDieRollNode("recruit_" + grp.id + "_" + i, pool.length)) - 1;
+                const picked = pool.splice(index, 1)[0]!;
+                reserves = reserves!.filter(op => op.id !== picked.id);
+                nextEnvirons ??= { ...state.environs };
+                const origin = nextEnvirons[eid]!;
+                const signature = picked.signatureTransportId;
+                const transportId = signature && state.transports?.some(t => t.id === signature) &&
+                  !Object.values(nextEnvirons).some(e => e.operatives.some(op => op.transportId === signature))
+                  ? signature : null;
+                const detected = origin.operatives.some(op => op.role === grp.role && op.lane === "mission_stack" && op.detected);
+                nextEnvirons[eid] = { ...origin, operatives: [...origin.operatives, {
+                  id: picked.id, role: grp.role, environId: eid, lane: "mission_stack", wounds: 0, detected,
+                  actedThisTurn: false, disabledThisPhase: false, ownedPossessionIds: [], possessionCount: 0,
+                  transportId, guardedById: null,
+                }] };
+                events.push({ kind: "operative.recruited", data: { operativeId: picked.id, environId: eid, signatureTransportId: transportId } });
+              }
             } else if (effect.kind === "kill_operatives") {
               const origin = (nextEnvirons ?? state.environs)[eid]!;
               const targets = effect.scope === "designated_target" ? [grp.targetOperativeId] : grp.memberIds;
@@ -3294,6 +3362,7 @@ export function step<S extends RulesState>(
           : nextPlanets ?? state.planets,
         units: nextUnits ?? state.units,
         intelObjective: nextIntelObjective,
+        ...(reserves && { reserveOperatives: reserves }),
         ...(eliminated && { eliminatedOperativesByRole: eliminated }),
         missionDraw,
         pendingBankGroupIds: pending,

@@ -587,6 +587,31 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.deepEqual(folded, insBatch.snapshot);
   });
 
+  it("keeps a pending search and its prior attempt private to the responding player", async () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "saved-search");
+    const { catalog } = host.getRoleView("insurgent");
+    const context = { frameId: "s1", environId: "env_04", searchType: "operative", searcherIds: ["op_heg_01"] };
+    const restored = new LocalGameHost({
+      ...host.getStateSnapshot(), phase: "search",
+      activeDecisionWindow: { mode: "single", prompt: {
+        promptId: "response", role: "insurgent", kind: "search.respond", context,
+      } },
+      frameStack: [{
+        kind: "search", frameId: "s1", searchingRole: "hegemony", targetEnvironId: "env_04",
+        targetGroupId: null, remainingSearchTypes: [], chosenOrder: ["military", "operative"],
+        detachedOperativeIds: [], revealedMilitaryGrantIds: [], consumedSearcherIds: context.searcherIds,
+        activeSearcherIds: context.searcherIds, returnStage: "run_search",
+      }],
+    }, { catalog });
+    const defender = await restored.createPlayerSession("insurgent").getSnapshot();
+    assert.deepEqual(defender.searchResponseContext?.["searcherIds"], context.searcherIds);
+    assert.equal(defender.searchResponseContext?.["frameId"], undefined);
+    assert.deepEqual(defender.resolvedSearchKeys, ["env_04::military"]);
+    assert.equal((await restored.createPlayerSession("hegemony").getSnapshot()).searchResponseContext, null);
+  });
+
   it("projects the squad source from a saved posture frame only to the defender", async () => {
     const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
     assert.ok(loaded.ok);

@@ -168,6 +168,7 @@ export interface RulesState {
   readonly transportStatsById: Readonly<Record<string, { readonly maneuver: number; readonly ignorePilotNavCap: boolean }>>;
   readonly pilotNavigationById: Readonly<Record<string, number>>;
   readonly operativeIntelligenceById?: Readonly<Record<string, number>>;
+  readonly reserveOperatives?: readonly Pick<PublicCatalog["characters"][number], "id" | "role" | "signatureTransportId">[];
   readonly transports?: PublicCatalog["transports"];
   readonly combatBoosts?: readonly { id: string; delta: number; turn: number; phase: string }[];
   readonly possessions?: PublicCatalog["possessions"];
@@ -222,6 +223,7 @@ export interface RulesState {
   readonly waitingOn: readonly { readonly role: Role; readonly waiting: true }[];
   readonly hasActiveDecision: boolean;
   /** Role that owns `activeDecisionKind`/`activeDecisionOrdinal` (never projected to opponent). */
+  readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
@@ -247,6 +249,8 @@ export interface RulesState {
 export type SimState = Brand<RulesState, "determinized">;
 
 export interface BeliefParticle {
+  /** Pinned reserve samples for sides with known or inferred recruitment history. */
+  readonly reserveOperativeIdsByRole?: Partial<Record<Role, readonly string[]>>;
   /** Optional pinned unit template assignments per concealed stack key (`${environId}::${role}`). */
   readonly concealedUnits?: Readonly<Record<string, readonly UnitTemplateId[]>>;
   /** Sampled hidden HQ environ & planet for `fixed_baseline` or `relocatable_extension`. */

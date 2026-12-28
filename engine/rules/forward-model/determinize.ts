@@ -468,7 +468,24 @@ export function determinize(
         }
       : null;
 
+  const deployed = new Set(Object.values(environs).flatMap(env => env.operatives.map(op => op.id)));
+  // The public roster does not distinguish reserves from unseen or eliminated characters.
+  const roster = rules.catalog.scenarioOperativeIds;
+  const reserveOperatives = (["insurgent", "hegemony"] as const).flatMap(role => {
+    const pinned = particle.reserveOperativeIdsByRole?.[role];
+    const pool = rules.catalog.characters.filter(op => op.role === role && !deployed.has(op.id) &&
+      (!roster || roster.includes(op.id)) && (!pinned || pinned.includes(op.id))
+    ).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    if (!pinned && obs.eliminatedOperativesByRole?.[role]) {
+      const sample = rng.fork("reserves:" + role);
+      for (let i = 0; i < obs.eliminatedOperativesByRole[role] && pool.length; i++) {
+        pool.splice(sample.nextInt(pool.length), 1);
+      }
+    }
+    return pool;
+  });
   const state: RulesState = {
+    reserveOperatives,
     campaignId: obs.campaignId,
     scenarioId: obs.scenarioId,
     tier: obs.tier,
@@ -492,6 +509,7 @@ export function determinize(
       : {}),
     ...(obs.movedOperativeIds !== undefined ? { movedOperativeIds: [...obs.movedOperativeIds] } : {}),
     ...(pendingMissionCard && { pendingMissionCard }),
+    ...(obs.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(obs.searchResponseContext) } : {}),
     ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
     ...(obs.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(obs.operativeCombatContext) } : {}),
@@ -847,6 +865,10 @@ export function projectSimStateForSide(
     ...(state.movedOperativeIds !== undefined ? {
       movedOperativeIds: state.movedOperativeIds.filter(id =>
         planets.some(p => p.environs.some(e => e.operatives.some(op => op.role === viewerRole && op.id === id)))),
+    } : {}),
+    ...(state.searchResponseContext !== undefined ? {
+      searchResponseContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.searchResponseContext ? projectPromptContext(state.activeDecisionKind, state.searchResponseContext) : null,
     } : {}),
     ...(state.itemResponseContext !== undefined ? {
       itemResponseContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

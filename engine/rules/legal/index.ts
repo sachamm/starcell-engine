@@ -361,7 +361,7 @@ export function buildItemResponseOptions(
  * Collects viewer-owned possessions on active operatives in `environId` (or planetId)
  * that have at least one mode matching `allowedTriggers`.
  */
-function listEligibleViewerItems(
+export function listEligibleViewerItems(
   view: ItemView,
   catalog: PublicCatalog,
   role: string,

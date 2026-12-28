@@ -235,6 +235,10 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
     sentryFallbacks: deepCloneJson(campaign.galaxy.sentryFallbacks),
     creatures: deepCloneJson(campaign.galaxy.creatures),
     factions: deepCloneJson(campaign.factions.factions),
+    ...(scenario && { scenarioOperativeIds: [...new Set([
+      ...scenario.startingForces.insurgent.operativeIds, ...scenario.startingForces.hegemony.operativeIds,
+      ...(scenario.reserveOperativeIds ?? []),
+    ])].sort() }),
     characters: deepCloneJson(campaign.characters),
     units: deepCloneJson(campaign.units),
     missions: deepCloneJson(campaign.missions),
@@ -1902,8 +1906,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       .map(op => op.id);
     const mission = this.#state.frameStack?.find(frame =>
       frame.kind === "mission_environ" && frame.phasingRole === role);
+    const searchFrame = wireReq?.kind === "search.respond" ? this.#state.frameStack?.at(-1) : undefined;
     const itemFrame = wireReq?.kind === "item.respond" ? this.#state.frameStack?.at(-1) : undefined;
     const baseV2 = toObservedStateV2(legacy, {
+      searchResponseContext: wireReq?.kind === "search.respond" ? {
+        ...wireReq.context,
+        ...(searchFrame?.kind === "search" && { targetGroupId: searchFrame.targetGroupId }),
+      } : null,
+      resolvedSearchKeys: searchFrame?.kind === "search"
+        ? searchFrame.chosenOrder.slice(0, -1).map(type => searchFrame.targetEnvironId + "::" + type) : [],
       itemResponseContext: wireReq?.kind === "item.respond" ? {
         ...wireReq.context,
         ...(itemFrame?.kind === "military_combat" && { attackerRole: itemFrame.attackerRole }),
