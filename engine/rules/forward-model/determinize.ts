@@ -488,6 +488,7 @@ export function determinize(
     ...(Object.keys(operativeIntelligenceById).length > 0
       ? { operativeIntelligenceById }
       : {}),
+    possessions: rules.catalog.possessions,
     creatures: rules.catalog.creatures, speciesProfiles: rules.catalog.speciesProfiles,
     ...(Object.keys(operativeStatsById).length > 0 ? { operativeStatsById } : {}),
     transportStatsById: Object.fromEntries(rules.catalog.transports.map(t => [t.id, {

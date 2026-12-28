@@ -163,6 +163,7 @@ export interface RulesState {
   readonly transportStatsById: Readonly<Record<string, { readonly maneuver: number; readonly ignorePilotNavCap: boolean }>>;
   readonly pilotNavigationById: Readonly<Record<string, number>>;
   readonly operativeIntelligenceById?: Readonly<Record<string, number>>;
+  readonly possessions?: PublicCatalog["possessions"];
   readonly creatures?: PublicCatalog["creatures"];
   readonly speciesProfiles?: PublicCatalog["speciesProfiles"];
   readonly operativeStatsById?: Readonly<

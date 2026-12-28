@@ -1741,7 +1741,7 @@ export function step<S extends RulesState>(
             // still land at dstEnv in mission_stack with detected: true (5068903246).
             ...(escortDestroyed
               ? { lane: "mission_stack" as const, detected: true }
-              : {}),
+              : { lane: "military_stack" as const }),
           }));
         nextSrcOps = srcEnv.operatives.filter((o) => !movingOpIdSet.has(o.id));
         nextDstOps = applyMissionStackContagion([...dstEnv.operatives, ...movedOps], moverRole);
@@ -2169,15 +2169,28 @@ export function step<S extends RulesState>(
       let workingState: S = state;
       if (healerEnvId !== null && healerRole !== null && healerLane !== null && healerId !== null) {
         const env = state.environs[healerEnvId]!;
+        const durability = possessionId === undefined ? undefined :
+          state.possessions?.find(p => p.id === possessionId)?.modes.find(m => m.id === data["modeId"])?.durability;
+        let spent = durability?.kind === "single_use";
+        if (durability?.kind === "breakdown" && durability.rollCadence === "per_use") {
+          const roll = chance.resolve(makeDieRollNode("healing_breakdown_" + possessionId, 6));
+          const brokeDown = durability.failOn.includes(roll);
+          spent = brokeDown && durability.returnToDeck;
+          events.push({ kind: "possession.breakdown_roll", data: {
+            possessionId, modeId: data["modeId"], roll, brokeDown,
+          } });
+        }
         const healedIds: string[] = [];
         const nextOps = env.operatives.map((op) => {
-          if (op.role === healerRole && op.lane === healerLane && op.wounds > 0) {
-            healedIds.push(op.id);
-            return { ...op, wounds: 0 };
-          }
-          return op;
+          const heals = op.role === healerRole && op.lane === healerLane && op.wounds > 0;
+          if (heals) healedIds.push(op.id);
+          const healed = heals ? { ...op, wounds: 0 } : op;
+          if (!spent || op.id !== healerId || !op.ownedPossessionIds) return healed;
+          const ownedPossessionIds = op.ownedPossessionIds.filter(id => id !== possessionId);
+          return { ...healed, ownedPossessionIds,
+            possessionCount: op.possessionCount === null ? null : ownedPossessionIds.length };
         });
-        if (healedIds.length > 0) {
+        if (spent || healedIds.length > 0) {
           workingState = {
             ...state,
             environs: {
@@ -2789,6 +2802,24 @@ export function step<S extends RulesState>(
       }
       return {
         state: { ...assigned, ...clearDecisionMetadata(state), obsSeq: state.obsSeq + 1 },
+        events, terminal: false, outcome: null,
+      };
+    }
+
+    case "missions.chooseEnviron": {
+      const id = data["environId"];
+      const env = typeof id === "string" ? state.environs[id] : undefined;
+      if (state.missionDraw || !env?.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted)) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      const missionDraw = { environId: env.id, drawCount: 0, drawLimit: env.size ?? 1 };
+      events.push({ kind: "missions.environChosen", data: missionDraw });
+      return {
+        state: {
+          ...state, obsSeq: state.obsSeq + 1, missionDraw,
+          hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
+          activeDecisionKind: "missions.drawOrStop", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+        } as S,
         events, terminal: false, outcome: null,
       };
     }

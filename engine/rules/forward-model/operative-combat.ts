@@ -101,7 +101,7 @@ export function stepOperativeCombat<S extends RulesState>(
     ? 1 + Math.floor((round - growth.fromRound) / Math.max(1, growth.everyRounds)) : 0;
   const effectiveStat = (op: typeof ops[number], key: string) => {
     const stats: Readonly<Record<string, number | undefined>> = state.operativeStatsById?.[op.id] ?? {};
-    return Math.max(0, (stats[key] ?? (key === "combat" ? 2 : 0)) - op.wounds);
+    return Math.max(0, (stats[key] ?? (key === "combat" ? 2 : 0)) - (key === "combat" ? op.wounds : 0));
   };
   if (action.type === "opcombat.posture") {
     let power = squadProfile?.combat ?? residents?.combat ?? strength(attackers);

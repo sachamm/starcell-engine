@@ -1168,8 +1168,13 @@ export function buildLegalActionSpace(
     });
   }
   if (role === obs.activeTurnRole && ["mission", "missions", "active_missions"].includes(obs.phase)) {
-    const current = obs.missionDraw ? allEnvirons.find(env => env.id === obs.missionDraw?.environId)
-      : allEnvirons.find(env => env.missionGroups.some(g => g.role === role && !g.aborted));
+    const eligible = allEnvirons.filter(env => env.missionGroups.some(g => g.role === role && !g.aborted));
+    if (!obs.missionDraw && eligible.length > 1) {
+      return buildLegalActionSpace(obs, rules, {
+        kind: "missions.chooseEnviron", context: { eligibleEnvironIds: eligible.map(env => env.id) },
+      });
+    }
+    const current = obs.missionDraw ? allEnvirons.find(env => env.id === obs.missionDraw?.environId) : eligible[0];
     if (current && (obs.activeDecisionKind === "missions.bonusOrder" ||
         (obs.missionDraw && obs.missionDraw.drawCount >= obs.missionDraw.drawLimit))) {
       const groupIds = current.missionGroups.filter(g => g.role === role && !g.aborted && !g.isCamp).map(g => g.id);
