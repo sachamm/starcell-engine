@@ -2629,6 +2629,16 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       EnumeratingChanceSource.withFixedChoices([3, 5])).state.environs[env.id]!.operatives[1]!.wounds;
     assert.equal(firefight(false), 2);
     assert.equal(firefight(true), 0);
+    for (const combatSide of ["attacker", "defender"] as const) {
+      const boosted: SimState = { ...shielded, environs: { ...shielded.environs, [env.id]: {
+        ...env, operatives: env.operatives.map(o => o.role !== "insurgent" ? o : { ...o,
+          statModifiers: [{ stat: "combat", delta: 12, combatSide, combatModeFilter: "firefight" }] }),
+      } } };
+      const result = step(boosted, posture.enumerate()[0]!, EnumeratingChanceSource.withFixedChoices([3, 5]));
+      assert.equal(result.state.environs[env.id]!.operatives[1]!.wounds, combatSide === "defender" ? 0 : 2);
+      assert.equal(projectSimStateForSide(boosted, "hegemony", rules).planets.flatMap(p => p.environs)
+        .find(e => e.id === env.id)!.operatives[1]!.statModifiers, undefined);
+    }
     const guarded: typeof shielded = { ...shielded, environs: { ...shielded.environs, [env.id]: {
       ...env, operatives: env.operatives.map(o => ({ ...o, ownedPossessionIds: o.role === "insurgent" ? ["bodyguard_bot"] : [] })),
     } } };
@@ -5250,6 +5260,13 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       .enumerate().find(a => a.data?.["declaredItemIds"]);
     assert.ok(masked);
     for (const optionalDetection of [true, false]) {
+      const shifted = determinize({ ...equipped, planets: equipped.planets.map(p => ({ ...p, pdbLevel: 0 })) },
+        { ...equippedRules, ruleset: { ...equippedRules.ruleset, corrections: {
+          ...equippedRules.ruleset.corrections, scannerVsLevel0Mode: "shift_right_2" } } }, {}, deriveDecisionRng("shift", 1, 1));
+      const fixed = EnumeratingChanceSource.withFixedChoices([4]);
+      const transit: ReturnType<typeof step<SimState>> = step<SimState>({ ...shifted, optionalDetection }, masked, fixed);
+      const check = optionalDetection ? step(transit.state, { type: "base.detect", data: { attempt: true } }, fixed) : transit;
+      assert.equal(check.events.find(e => e.kind === "detection.resolved")?.data["die"], 5);
       const before = determinize(equipped, equippedRules, {}, deriveDecisionRng("scanner", 1, 1));
       const roll = EnumeratingChanceSource.withFixedChoices([4]);
       const moved: ReturnType<typeof step<SimState>> = step<SimState>({ ...before, optionalDetection }, masked, roll);
@@ -6938,7 +6955,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       { actionDeckOrder: [card.id] }, deriveDecisionRng("card13", 1, 1));
     const env = sim.environs["env_1_a"]!;
     const planet = sim.planets[env.planetId]!;
-    const setup = (code: "D" | "C", loyalty: number, camp = false): typeof sim => ({
+    const setup = (code: "D" | "C" | "R", loyalty: number, camp = false): typeof sim => ({
       ...sim, planets: { [planet.id]: { ...planet, loyalty } },
       environs: { ...sim.environs, [env.id]: { ...env, missionGroups: [{
         id: "group", role: "insurgent", missionCode: code, memberIds: camp ? [] : ["op"],
@@ -6950,6 +6967,17 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     });
     const chance = EnumeratingChanceSource.withFixedChoices([]);
     const draw = { type: "missions.drawOrStop", data: { decision: "draw" } };
+    for (const sameCardLoyaltyAndRebellion of ["strictly_subsequent_draw", "same_card_allowed"] as const) {
+      const result = step<SimState>({ ...setup("R", 0),
+        ruleset: { ...rules.ruleset, corrections: { ...rules.ruleset.corrections, sameCardLoyaltyAndRebellion } },
+        actionCardLettersById: { [card.id]: { urban: ["R"], wild: [], special: [] } },
+        cardEvents: [{ ...card, urban: { ...card.urban, event: { ...card.urban.event, tags: [], onlyIfMissionCodesActive: ["R"],
+          effects: [{ kind: "set_loyalty", level: -2, allowTriggerRebellion: false }] } } }],
+      }, draw, chance);
+      assert.equal(result.state.planets[planet.id]!.loyalty, -2);
+      assert.equal(result.events.some(e => e.kind === "mission.letter_ignored_loyalty"),
+        sameCardLoyaltyAndRebellion === "strictly_subsequent_draw");
+    }
     const counter = catalog.possessions.find(p => p.modes.some(m => m.id === "mode_protocol_abort"))!;
     const itemRules = { ...rules, catalog: { ...rules.catalog, missions: catalog.missions,
       actionCards: [card], possessions: [counter] } };
@@ -7268,6 +7296,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const searchArea = { ...defendedArea, size: 1, operatives: [member, { ...member, id: "other" }],
       missionGroups: [{ ...defendedArea.missionGroups[0]!, searchedThisPhase: true },
         { ...defendedArea.missionGroups[0]!, id: "fresh", memberIds: ["other"] }] };
+    for (const lane of ["mission_stack", "military_stack"] as const) {
+      const result = applyMissionEffects<SimState>({ ...both, operativeStatsById: {
+        enemy: { leadership: 1, combat: 1, intelligence: 1, endurance: 4 } } },
+        { ...defendedArea, operatives: [member, { ...enemy, lane }] }, defendedArea.missionGroups[0]!,
+        [{ kind: "conditional", when: { kind: "enemy_leader_with_military", scope: "environ" },
+          then: [{ kind: "set_loyalty", level: -2, allowTriggerRebellion: false }] }], chance, [], step);
+      assert.equal(result.planets[planet.id]!.loyalty, lane === "military_stack" ? -2 : 0);
+    }
     const gate = (useEffective: boolean) => applyMissionEffects<SimState>({ ...defended,
       operativeStatsById: { [member.id]: { combat: 3, intelligence: 1, endurance: 4 } } },
       { ...searchArea, operatives: [{ ...member, wounds: 1 }] }, searchArea.missionGroups[0]!,

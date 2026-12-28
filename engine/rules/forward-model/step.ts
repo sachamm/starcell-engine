@@ -1,3 +1,4 @@
+import { allowsSameCardRebellion } from "../policies/index.js";
 import { detectionBaseDelta } from "../../core/catalog.js";
 /**
  * Phase 3.0 Generic Forward Model Stepper (`step<S extends RulesState>`).
@@ -1588,7 +1589,7 @@ export function step<S extends RulesState>(
         const profile = buildDetectionProfile({
           maneuver: ship?.maneuver ?? 2, pilotNavigation: state.pilotNavigationById[pilotId] ?? 1,
           ignorePilotNavCap: ship?.ignorePilotNavCap ?? false, baseLevel: planet.pdbLevel as PdbLevel,
-          effectivePdbDelta: check.effectivePdbDelta ?? 0, alreadyDetected: passengers.some(op => op.detected), config: DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+          effectivePdbDelta: check.effectivePdbDelta ?? 0, alreadyDetected: passengers.some(op => op.detected), config: state.ruleset ?? DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
         });
         const die = profile.consumesRng ? chance.resolve(makeDieRollNode("detect_" + leg + "_" + planet.id, 6)) : 1;
         const { outcome } = resolveDetectionRoll(profile, die, state.tableOverrides);
@@ -2193,7 +2194,7 @@ export function step<S extends RulesState>(
                 baseLevel: Math.max(0, Math.min(2, planet.pdbLevel)) as PdbLevel,
                 effectivePdbDelta, alreadyDetected: detectedOnArrival,
                 ...(evasionExtraShift !== 0 ? { extraColumnShift: evasionExtraShift } : {}),
-                config: DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+                config: state.ruleset ?? DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
               });
               const detDie = profile.consumesRng
                 ? chance.resolve(makeDieRollNode(`detect_${leg}_${planetId}`, 6))
@@ -3758,7 +3759,10 @@ export function step<S extends RulesState>(
         return id;
       };
       const drawnCardId = decision === "draw" ? takeCard() : state.pendingMissionCard ?? undefined;
+      const drawnPlanetLoyalty = decision === "draw" && current
+        ? state.planets[current.planetId]?.loyalty : progress?.drawnPlanetLoyalty;
       const missionDraw = targetEnvironId ? { environId: targetEnvironId, drawLimit,
+        ...(drawnPlanetLoyalty !== undefined && { drawnPlanetLoyalty }),
         drawCount: decision === "draw" ? (drawnCardId === undefined ? drawLimit : drawCount + 1) : drawCount,
       } : null;
       if (decision === "event" || decision === "letters") state = { ...state, pendingMissionCard: null };
@@ -3911,9 +3915,11 @@ export function step<S extends RulesState>(
           }
           const loyalty = (nextPlanets ?? state.planets)[env.planetId]?.loyalty;
           // RUL-13 applies when letters are earned, including reserved bonus draws.
-          const ignored = hits > 0 && grp.role === "insurgent" && grp.missionCode === "R" && loyalty !== -2;
+          const drawnLoyalty = bonus ? loyalty : drawnPlanetLoyalty ?? loyalty;
+          const ignored = hits > 0 && grp.role === "insurgent" && grp.missionCode === "R" &&
+            (loyalty !== -2 || (drawnLoyalty !== -2 && !allowsSameCardRebellion(state.ruleset ?? DEFAULT_STAR_SYSTEM_RULESET_CONFIG)));
           if (ignored) events.push({ kind: "mission.letter_ignored_loyalty",
-            data: { groupId: grp.id, missionCode: grp.missionCode, loyalty } });
+            data: { groupId: grp.id, missionCode: grp.missionCode, loyalty: drawnLoyalty } });
           const nextLetters = grp.accumulatedLetters + (ignored ? 0 : hits);
           const mDef = state.missionDefsByKey?.[`${grp.role}:${grp.missionCode}`];
           const minLetters = mDef?.minLetters ?? 3;

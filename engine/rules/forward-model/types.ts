@@ -248,6 +248,7 @@ export interface RulesState {
   readonly campSweepContext?: Readonly<Record<string, unknown>> | null;
   readonly prisonerContext?: Readonly<Record<string, unknown>> | null;
   readonly bonusOrderContext?: Readonly<Record<string, unknown>> | null;
+  readonly ruleset?: RulesetConfig;
   readonly optionalDetection?: boolean;
   readonly transit?: {
     readonly detection?: NonNullable<NonNullable<ObservedStateV2["transit"]>["detection"]>;

@@ -1,3 +1,5 @@
+import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
+import type { StatKey } from "../../core/campaign.js";
 import { compareOrdinal } from "../../core/canonical.js";
 import { applyMissionEffects } from "./mission-event.js";
 import { combatItemModifiers } from "../possessions/combat-modifiers.js";
@@ -185,8 +187,15 @@ export function stepOperativeCombat<S extends RulesState>(
     return result("opcombat.engaged", "opcombat.posture");
   }
 
+  const effectiveStat = (op: typeof ops[number], key: StatKey, combatSide: "attacker" | "defender" = "defender") => {
+    const stats: Readonly<Record<string, number | undefined>> = state.operativeStatsById?.[op.id] ?? {};
+    const boost = key === "combat" ? (state.combatBoosts ?? []).reduce((n, b) => n + (b.id === op.id ? b.delta : 0), 0) : 0;
+    return getEffectiveOperativeStat({ wounds: op.wounds, activeModifiers: [
+      ...(op.statModifiers ?? []), { stat: key, delta: boost },
+    ] }, (stats[key] ?? (key === "combat" ? 2 : 0)) - boost, key, { combatSide, combatMode: mode });
+  };
   const strength = (group: typeof ops) => group.reduce((sum, op) =>
-    sum + Math.max(0, (state.operativeStatsById?.[op.id]?.combat ?? 2) - op.wounds), 0);
+    sum + effectiveStat(op, "combat", "attacker"), 0);
   const roll = (label: string) => chance.resolve(makeDieRollNode("opcombat_" + label + "_" + round, 6));
   let attackerLoss = Number(ctx["attackerLoss"] ?? 0);
   let defenderLoss = Number(ctx["requiredWounds"] ?? 0);
@@ -194,15 +203,12 @@ export function stepOperativeCombat<S extends RulesState>(
   const mil = env.unitIds.reduce((n, id) => n + (state.units[id]?.role === attacker
     ? state.units[id]!.environCombat : 0), 0);
   const leader = ops.some(op => op.role === attacker && op.lane === "military_stack" &&
-    !op.disabledThisPhase && (state.operativeStatsById?.[op.id]?.leadership ?? 0) > 0);
+    !op.disabledThisPhase && effectiveStat(op, "leadership", "attacker") > 0);
   const squadProfile = squad ? lookupSquadProfile(mil, leader) : null;
   const growth = creature?.growth;
   const growthSteps = growth && round >= growth.fromRound
     ? 1 + Math.floor((round - growth.fromRound) / Math.max(1, growth.everyRounds)) : 0;
-  const effectiveStat = (op: typeof ops[number], key: string) => {
-    const stats: Readonly<Record<string, number | undefined>> = state.operativeStatsById?.[op.id] ?? {};
-    return Math.max(0, (stats[key] ?? (key === "combat" ? 2 : 0)) - (key === "combat" ? op.wounds : 0));
-  };
+
   if (action.type === "opcombat.posture") {
     // The declared effect still applies to this round if the item breaks.
     const absorption = (items: string[]) => items.reduce((total, id) => total + (activated.has(id) ? 0 :
@@ -212,6 +218,7 @@ export function stepOperativeCombat<S extends RulesState>(
     resolveDurability("per_use");
     const modifiers = (declared: string[], side: "attacker" | "defender") => combatItemModifiers(
       (state.possessions ?? []).filter(def => declared.includes(def.id)).map(def => ({
+        combatAlreadyApplied: ops.some(op => op.statModifiers?.some(m => m.stat === "combat" && m.ownedPossessionId === def.id)),
         def: { ...def, modes: def.modes.filter(m => m.trigger === "passive" || m === combatModeFor(def.id)) },
       })), side, mode);
     const att = modifiers(context.declaredAttackerItemIds, "attacker");

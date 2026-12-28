@@ -2809,10 +2809,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const losses = wireReq?.kind === "loss.allocate" ? this.#state.frameStack?.find(frame =>
       frame.kind === "loss_allocation" && frame.context === "military_combat" &&
       frame.environId === wireReq.context["environId"]) : undefined;
-    const interrupted = mission?.kind === "mission_environ" && (wireReq?.kind.startsWith("opcombat.") ||
-      wireReq?.kind === "search.respond" || wireReq?.context["triggerKey"] === "combat:round_gt_1")
-      ? this.#state.frameStack?.find(frame => frame.kind === "mission_card" &&
-          frame.environId === mission.environId && frame.letterCursor === 0) : undefined;
+    const drawnCard = mission?.kind === "mission_environ" ? this.#state.frameStack?.find(frame =>
+      frame.kind === "mission_card" && frame.environId === mission.environId) : undefined;
+    const interrupted = drawnCard?.kind === "mission_card" && drawnCard.letterCursor === 0 &&
+      (wireReq?.kind.startsWith("opcombat.") || wireReq?.kind === "search.respond" ||
+        wireReq?.context["triggerKey"] === "combat:round_gt_1") ? drawnCard : undefined;
     const fire = wireReq?.kind === "base.fire" || wireReq?.kind === "loss.allocateTransit"
       ? this.#state.frameStack?.find(f => f.kind === "defense_fire") : undefined;
     const detection = wireReq?.kind === "base.detect" ? this.#state.frameStack?.find(f => f.kind === "detection") : undefined;
@@ -2940,6 +2941,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ] : [],
       missionDraw: mission?.kind === "mission_environ" ? {
         environId: mission.environId, drawCount: mission.drawCount, drawLimit: mission.drawLimit,
+        ...(drawnCard && "drawnPlanetLoyalty" in drawnCard && typeof drawnCard.drawnPlanetLoyalty === "number" &&
+          { drawnPlanetLoyalty: drawnCard.drawnPlanetLoyalty }),
         ...(interrupted?.kind === "mission_card" && { interruptedCardId: interrupted.cardId }),
       } : null,
       obsSeq,

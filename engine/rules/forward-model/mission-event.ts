@@ -1,3 +1,4 @@
+import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import type { ActionEventDef, Condition, Effect } from "../../core/campaign.js";
 import type { LoyaltyLevel, PlanetControlState } from "../../core/ids.js";
 import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
@@ -114,7 +115,9 @@ export function applyMissionEffects<S extends RulesState>(
         return (c.useEffective ? Math.max(0, base - op.wounds) + bonus : base) >= c.min;
       });
       case "enemy_leader_with_military": return military.length > 0 &&
-        opponents.some(o => (state.operativeStatsById?.[o.id]?.leadership ?? 0) > 0);
+        ops.some(o => o.role === enemy && o.lane === "military_stack" &&
+          getEffectiveOperativeStat({ wounds: o.wounds, activeModifiers: o.statModifiers ?? [] },
+            state.operativeStatsById?.[o.id]?.leadership ?? 0, "leadership") >= 1);
       case "enemy_present_in_environ": return (c.unitKind !== "operative" && military.length > 0) ||
         (c.unitKind !== "military" && opponents.length > 0);
       case "base_state": return planet.actualController === (c.owner === "actor" ? role : enemy) &&

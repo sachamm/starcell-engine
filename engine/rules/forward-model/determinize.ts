@@ -547,6 +547,7 @@ export function determinize(
   }
   const state: RulesState = {
     ...(pendingCombatLosses && { pendingCombatLosses }),
+    ruleset: rules.ruleset,
     optionalDetection: rules.ruleset.corrections.detectionDeclineMode === "optional_decline_clears_on_departure",
     ...(obs.transit !== undefined && { transit }),
     reserveOperatives,
@@ -589,6 +590,7 @@ export function determinize(
     ...(obs.eventOptOuts && { eventOptOuts: [...obs.eventOptOuts] }),
     ...(obs.missionEventHistory && { missionEventHistory: [...obs.missionEventHistory] }),
     ...(obs.missionDraw !== undefined ? { missionDraw: obs.missionDraw && { environId: obs.missionDraw.environId,
+      ...(obs.missionDraw.drawnPlanetLoyalty !== undefined && { drawnPlanetLoyalty: obs.missionDraw.drawnPlanetLoyalty }),
       drawCount: obs.missionDraw.drawCount, drawLimit: obs.missionDraw.drawLimit } } : {}),
     ...(obs.movedUnitIds !== undefined ? { movedUnitIds: [...obs.movedUnitIds] } : {}),
     ...(obs.resolvedCombatEnvironIds !== undefined
@@ -855,8 +857,9 @@ export function projectSimStateForSide(
         if (cloned.role === viewerRole) {
           return cloned;
         }
+        const { statModifiers: _, ...visible } = cloned;
         return {
-          ...cloned,
+          ...visible,
           ownedPossessionIds: null,
           possessionCount: possessionCountsVisible ? cloned.possessionCount : null,
         };
@@ -981,7 +984,7 @@ export function projectSimStateForSide(
     ...(state.transit !== undefined && { transit: state.transit && state.activeDecisionOwnerRole === viewerRole ? {
       planetId: state.transit.planetId, destinationEnvironId: state.transit.destinationEnvironId,
       cohortCount: state.transit.units.length,
-      ...(state.transit.detection && { detection: state.transit.detection, passengers: state.transit.passengers.map(op =>
+      ...(state.transit.detection && { detection: state.transit.detection, passengers: state.transit.passengers.map(({ statModifiers: _, ...op }) =>
         ({ ...op, ownedPossessionIds: null, possessionCount: null })) }),
       ...(state.activeTurnRole === viewerRole && { units: state.transit.units.map(({ id, templateId }) => ({ id, templateId })),
         passengers: state.transit.passengers }),

@@ -195,7 +195,7 @@ export interface ObservedStateV2 {
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly eventOptOuts?: readonly string[];
   readonly missionEventHistory?: readonly string[];
-  readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number; readonly interruptedCardId?: string } | null;
+  readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number; readonly drawnPlanetLoyalty?: number; readonly interruptedCardId?: string } | null;
   /** Environs whose military combat has already been resolved in the current combat phase. */
   readonly resolvedCombatEnvironIds?: readonly string[];
   /** Environs where the phasing side declined combat and the non-phasing side may now attack. */
@@ -457,7 +457,7 @@ export interface ToObservedStateV2Options {
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly eventOptOuts?: readonly string[];
   readonly missionEventHistory?: readonly string[];
-  readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number; readonly interruptedCardId?: string } | null;
+  readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number; readonly drawnPlanetLoyalty?: number; readonly interruptedCardId?: string } | null;
   readonly resolvedCombatEnvironIds?: readonly string[];
   readonly setupPool?: readonly { readonly id: string; readonly templateId: string }[];
   readonly consumedSearcherIds?: readonly string[];
