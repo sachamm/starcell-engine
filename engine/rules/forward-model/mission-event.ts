@@ -61,6 +61,8 @@ export function resolveCardEvent<S extends RulesState>(
   const queue = [...event.effects];
   let encounter: Record<string, unknown> | undefined;
   let search = false;
+  const encountered = new Set<string>();
+  const used = new Set(state.oncePerGameCreaturesUsed);
   const losses: string[] = [];
   const killed = new Set<string>();
   const def = state.encounterSystems?.flatMap(s => s.planets).find(p => p.id === planet.id)
@@ -127,7 +129,12 @@ export function resolveCardEvent<S extends RulesState>(
         const fallback = e.fallbackDroneCount && (!e.fallbackRequiresOpponentControl || planet.actualController === enemy)
           ? state.sentryFallbacks?.[e.fallbackDroneCount === 2 ? "two" : "one"] : undefined;
         const creature = state.creatures?.find(c => c.id === (def?.creatureId ?? fallback));
-        if (creature && creature.combatMode !== "non_combat") encounter = {
+        if (!creature || encountered.has(creature.id) || used.has(creature.id)) break;
+        if (creature.oncePerGame) used.add(creature.id);
+        if (creature.attackWhen && !matches(creature.attackWhen)) break;
+        encountered.add(creature.id);
+        queue.unshift(...(creature.onEncounter ?? []));
+        if (creature.combatMode !== "non_combat") encounter = {
           source: def?.creatureId ? "creature" : "security_drones", creatureId: creature.id,
           mode: creature.combatMode, breakOffPolicy: creature.breakOff ?? "normal",
         };
@@ -145,7 +152,7 @@ export function resolveCardEvent<S extends RulesState>(
   ops = ops.filter(o => !killed.has(o.id));
   const eliminated = { ...(state.eliminatedOperativesByRole ?? { insurgent: 0, hegemony: 0 }) };
   eliminated[role] += killed.size;
-  let next: S = { ...state, missionEventHistory: history, eliminatedOperativesByRole: eliminated,
+  let next: S = { ...state, ...(used.size && { oncePerGameCreaturesUsed: [...used] }), missionEventHistory: history, eliminatedOperativesByRole: eliminated,
     planets: { ...state.planets, [planet.id]: planet },
     environs: { ...state.environs, [env.id]: { ...env, operatives: ops, missionGroups: missions } } };
   if (losses.length || search) {
@@ -164,7 +171,8 @@ export function resolveCardEvent<S extends RulesState>(
     });
     next = { ...next, environs: { ...next.environs, [env.id]: { ...after, missionGroups } } };
   }
-  if (!encounter) return next;
+  if (search && next.activeDecisionKind === "opcombat.engage") return { ...next, pendingMissionCard: cardId };
+  if (!encounter || !target.memberIds.some(id => !killed.has(id))) return next;
   return { ...next, pendingMissionCard: cardId, hasActiveDecision: true, activeDecisionOwnerRole: role,
     activeDecisionKind: "opcombat.posture", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
     operativeCombatContext: { ...encounter, environId: env.id, defenderIds: target.memberIds, round: 1, objective: "kill" } };

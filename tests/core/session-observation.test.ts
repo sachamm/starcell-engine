@@ -587,6 +587,31 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.deepEqual(folded, insBatch.snapshot);
   });
 
+  it("restores a defender leader decision with the attacker selection and no internal frame data", async () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "saved-leader");
+    const { catalog } = host.getRoleView("insurgent");
+    const restored = new LocalGameHost({
+      ...host.getStateSnapshot(), phase: "military_combat",
+      activeDecisionWindow: { mode: "single", prompt: {
+        promptId: "leader", role: "insurgent", kind: "combat.nameLeader",
+        context: { environId: "env_04", side: "defender", frameId: "battle" },
+      } },
+      frameStack: [{
+        kind: "military_combat", frameId: "battle", phasingRole: "hegemony", attackerRole: "hegemony",
+        currentEnvironId: "env_04", remainingEnvironIds: [], declarationStage: "name_leaders",
+        attackerLeaderId: "op_heg_01", defenderLeaderId: null, revealGrantIds: [],
+        frozenInputs: { leaderStep: "defender" }, rolledLosses: null,
+      }],
+    }, { catalog });
+    const defender = await restored.createPlayerSession("insurgent").getSnapshot();
+    assert.deepEqual(defender.leaderContext, {
+      environId: "env_04", side: "defender", attackerLeaderId: "op_heg_01",
+    });
+    assert.equal((await restored.createPlayerSession("hegemony").getSnapshot()).leaderContext, null);
+  });
+
   it("keeps a pending search and its prior attempt private to the responding player", async () => {
     const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
     assert.ok(loaded.ok);

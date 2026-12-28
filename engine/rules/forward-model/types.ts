@@ -172,6 +172,7 @@ export interface RulesState {
   readonly transports?: PublicCatalog["transports"];
   readonly combatBoosts?: readonly { id: string; delta: number; turn: number; phase: string }[];
   readonly possessions?: PublicCatalog["possessions"];
+  readonly oncePerGameCreaturesUsed?: readonly string[];
   readonly creatures?: PublicCatalog["creatures"];
   readonly speciesProfiles?: PublicCatalog["speciesProfiles"];
   readonly operativeStatsById?: Readonly<
@@ -224,6 +225,7 @@ export interface RulesState {
   readonly hasActiveDecision: boolean;
   /** Role that owns `activeDecisionKind`/`activeDecisionOrdinal` (never projected to opponent). */
   readonly searchResponseContext?: Readonly<Record<string, unknown>> | null;
+  readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;

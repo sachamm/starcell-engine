@@ -49,7 +49,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
   "base.fire": new Set(["planetId", "destinationEnvironId", "environId", "cohortCount"]),
   "combat.order": new Set(["eligibleEnvironIds", "remainingEnvironIds", "planetId"]),
   "combat.declare": new Set(["environId", "planetId", "isRebellionCombat"]),
-  "combat.nameLeader": new Set(["environId", "planetId", "side"]),
+  "combat.nameLeader": new Set(["environId", "planetId", "side", "attackerLeaderId"]),
   "search.declare": new Set([
     "environId",
     "planetId",
@@ -101,6 +101,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "round",
   ]),
   "item.respond": new Set([
+    "attackerLeaderId", "defenderLeaderId",
     "attackerRole", "round", "source", "mode", "objective", "defenderIds", "completingLetter",
     "creatureId", "speciesId", "creatureWounds", "combatCaptiveIds",
     "environId",

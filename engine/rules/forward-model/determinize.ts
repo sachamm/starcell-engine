@@ -510,6 +510,7 @@ export function determinize(
     ...(obs.movedOperativeIds !== undefined ? { movedOperativeIds: [...obs.movedOperativeIds] } : {}),
     ...(pendingMissionCard && { pendingMissionCard }),
     ...(obs.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(obs.searchResponseContext) } : {}),
+    ...(obs.leaderContext !== undefined ? { leaderContext: deepCloneJson(obs.leaderContext) } : {}),
     ...(obs.itemResponseContext !== undefined ? { itemResponseContext: deepCloneJson(obs.itemResponseContext) } : {}),
     ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
     ...(obs.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(obs.operativeCombatContext) } : {}),
@@ -869,6 +870,10 @@ export function projectSimStateForSide(
     ...(state.searchResponseContext !== undefined ? {
       searchResponseContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
         state.searchResponseContext ? projectPromptContext(state.activeDecisionKind, state.searchResponseContext) : null,
+    } : {}),
+    ...(state.leaderContext !== undefined ? {
+      leaderContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.leaderContext ? projectPromptContext(state.activeDecisionKind, state.leaderContext) : null,
     } : {}),
     ...(state.itemResponseContext !== undefined ? {
       itemResponseContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

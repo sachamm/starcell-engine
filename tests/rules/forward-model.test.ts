@@ -1,3 +1,4 @@
+import { createTestCampaign } from "./effects/test-helpers.js";
 import { projectPromptContext } from "../../engine/core/projection/prompts.js";
 import assert from "node:assert/strict";
 import path from "node:path";
@@ -1187,7 +1188,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(moved.planets["planet_2"]!.actualController, "neither");
   });
 
-  it("5068396444: resolves operative-combat consequences on successful search.declare", () => {
+  it("5068396444: opens optional combat on successful search.declare", () => {
     const rules = makeRules("star_system", "disabled");
     const obs: ObservedStateV2 = {
       ...makeObservedFixture("star_system", "disabled", "hegemony", 1),
@@ -1248,8 +1249,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     };
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("search-conseq-seed", 1, 1));
-    // Force search die = 1 (index 0 => found on Search Table) and operative CRT die = 3 (index 2 => "1/0*" capture at diff 0)
-    const forcedChance = EnumeratingChanceSource.withFixedChoices([0, 2]);
+    const forcedChance = EnumeratingChanceSource.withFixedChoices([0]);
     const res = step(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "operative" } },
@@ -1259,7 +1259,9 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const searcher = res.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_heg_searcher")!;
     const target = res.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_ins_target")!;
     assert.equal(searcher.detected, true, "Operative searcher must become auto-detected");
-    assert.equal(target.lane, "prisoner", "Target operative must be captured on combat roll 5");
+    assert.equal(target.lane, "mission_stack");
+    assert.equal(res.state.activeDecisionKind, "opcombat.engage");
+    assert.equal(res.state.activeDecisionOwnerRole, "hegemony");
   });
 
   it("5068396449: applies natural healing before advancing past turn_end_heal for inactive wounded operatives only", () => {
@@ -1415,6 +1417,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     };
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("spark-fm-seed", 1, 1));
+    for (const phase of ["movement", "military_combat", "mission"] as const) {
+      const result = step<SimState>({ ...sim, phase }, phase === "movement"
+        ? { type: "ops.move", data: { pass: true } } : { type: "advance_phase" },
+        EnumeratingChanceSource.withFixedChoices([]));
+      assert.equal(result.state.phase, "game_over");
+      assert.equal(result.outcome?.winner, "insurgent");
+      assert.equal(result.terminal, true);
+    }
     const res = step(
       sim,
       { type: "advance_phase" },
@@ -2477,48 +2487,25 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const search = { type: "search.declare", data: {
       environId: "env_1_a", searchType: "operative", searchValue: 23, hidingValue: 1,
     } };
-    const paired = step(stack, search, EnumeratingChanceSource.withFixedChoices([3]));
-    const searcher = paired.state.environs.env_1_a.operatives[0]!;
-    assert.equal(searcher.wounds, 2);
-    assert.equal(searcher.lane, "prisoner");
-    const even = step({ ...stack, operativeStatsById: { ...stack.operativeStatsById,
-      op_weak_searcher: { combat: 6, intelligence: 2, endurance: 5 },
-    } }, search, EnumeratingChanceSource.withFixedChoices([5]));
-    assert.deepEqual(even.state.environs.env_1_a.operatives.slice(1).map(o => o.wounds), [1, 1]);
-
-    // Against superior defender (diff = 1 - 9 = -8 => col <=-7): on combat die 1 (4/0), searcher (endurance 2) is ELIMINATED!
-    const superiorRes = step(
-      makeSearchSim("op_superior_def"),
-      { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 23, hidingValue: 1 } },
-      EnumeratingChanceSource.withFixedChoices([0]),
-    );
-    assert.equal(
-      superiorRes.state.environs["env_1_a"]!.operatives.some((o) => o.id === "op_weak_searcher"),
-      false,
-      "Superior defender must eliminate weak searcher on die 1",
-    );
-    assert.equal(superiorRes.state.eliminatedOperativesByRole?.hegemony, 1);
-    assert.equal(
-      superiorRes.state.environs["env_1_a"]!.operatives.find((o) => o.id === "op_superior_def")!.wounds,
-      0,
-    );
-
-    // Against inferior defender (diff = 0 => col 0): on combat die 6 (0/2), defender (endurance 2) is ELIMINATED while searcher takes 0 wounds!
-    const inferiorRes = step(
-      makeSearchSim("op_inferior_def"),
-      { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searchValue: 23, hidingValue: 1 } },
-      EnumeratingChanceSource.withFixedChoices([5]),
-    );
-    assert.equal(
-      inferiorRes.state.environs["env_1_a"]!.operatives.some((o) => o.id === "op_weak_searcher"),
-      true,
-    );
-    assert.equal(
-      inferiorRes.state.environs["env_1_a"]!.operatives.some((o) => o.id === "op_inferior_def"),
-      false,
-      "Inferior defender must be eliminated on die 6",
-    );
-    assert.equal(inferiorRes.state.eliminatedOperativesByRole?.insurgent, 1);
+    const paired = step<SimState>(stack, search, EnumeratingChanceSource.withFixedChoices([]));
+    assert.deepEqual(paired.state.operativeCombatContext?.["defenderIds"], ["op_inferior_def", "second"]);
+    assert.equal(paired.state.environs["env_1_a"]!.operatives[0]!.wounds, 0);
+    const declined = step(paired.state, { type: "opcombat.engage", data: { pass: true } },
+      EnumeratingChanceSource.withFixedChoices([]));
+    assert.equal(declined.state.hasActiveDecision, false);
+    assert.equal(declined.state.phase, "search");
+    assert.deepEqual(declined.state.environs["env_1_a"]!.operatives.map(o => o.wounds), [0, 0, 0]);
+    for (const [id, die, eliminated] of [
+      ["op_superior_def", 0, "op_weak_searcher"], ["op_inferior_def", 5, "op_inferior_def"],
+    ] as const) {
+      const hit = step(makeSearchSim(id), search, EnumeratingChanceSource.withFixedChoices([]));
+      const attack = step(hit.state, { type: "opcombat.engage", data: { mode: "hand_to_hand", objective: "kill" } },
+        EnumeratingChanceSource.withFixedChoices([]));
+      assert.equal(attack.state.activeDecisionKind, "opcombat.posture");
+      const round = step(attack.state, { type: "opcombat.posture", data: { breakOff: "none" } },
+        EnumeratingChanceSource.withFixedChoices([die]));
+      assert.equal(round.state.environs["env_1_a"]!.operatives.some(o => o.id === eliminated), false);
+    }
   });
 
   it("5068650978: applies Galactic territorial VP (3 VP < 26 threshold => Hegemony deadline victory) on Turn 20 PT4 matching evaluateGalacticVictory()", () => {
@@ -3265,8 +3252,6 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
 
     const sim = determinize(obs, rules, {}, deriveDecisionRng("selected-searcher-seed", 1, 1));
     // Select ONLY op_a (int 1, combat 1); op_b (int 5, combat 9) is NOT selected!
-    // Search die index 5 (die 6) on searchValue=1, hidingValue=1 -> found: true;
-    // Combat die index 0 (die 1) with diff = 1 - 4 = -3 (NOT 10 - 4 = +6!) wounds/eliminates op_a, leaves op_b untouched & undetected!
     const res = step(
       sim,
       { type: "search.declare", data: { environId: "env_1_a", searchType: "operative", searcherIds: ["op_a"] } },
@@ -3367,6 +3352,33 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       detected: false, disabledThisPhase: false, wounds: 1, actedThisTurn: false, ownedPossessionIds: [],
       possessionCount: 0, transportId: null, guardedById: null,
     };
+    const pendingLeader: SimState = { ...sim, phase: "military_combat", hasActiveDecision: true,
+      activeDecisionOwnerRole: "insurgent", activeDecisionKind: "combat.nameLeader",
+      leaderContext: { environId: "env_special", side: "attacker" },
+      environs: { env_special: { ...sim.environs["env_special"]!, operatives: [
+        { ...officer, lane: "mission_stack" }, { ...officer, id: "opponent", role: "hegemony" },
+      ] } }, operativeStatsById: {
+        leader: { leadership: 4, combat: 1, intelligence: 1, endurance: 3 },
+        opponent: { leadership: 1, combat: 1, intelligence: 1, endurance: 3 },
+      } };
+    const name = (state: SimState, leaderId: string | null) => step(state,
+      { type: "combat.nameLeader", data: { leaderId } }, EnumeratingChanceSource.withFixedChoices([2]));
+    const named = name(pendingLeader, "leader").state;
+    assert.equal(named.activeDecisionOwnerRole, "hegemony");
+    assert.equal(named.leaderContext?.["side"], "defender");
+    assert.equal(named.environs["env_special"]!.operatives[0]!.lane, "military_stack");
+    assert.equal(named.environs["env_special"]!.operatives[0]!.actedThisTurn, true);
+    const item = name(named, null).state;
+    assert.equal(item.activeDecisionKind, "item.respond");
+    const battle = step(item, { type: "item.respond", data: { pass: true } },
+      EnumeratingChanceSource.withFixedChoices([2]));
+    assert.equal(battle.state.phase, "military_combat");
+    assert.equal(battle.events.find(e => e.kind === "combat.resolved")?.data["attackerRole"], "insurgent");
+    assert.equal(battle.state.environs["env_special"]!.operatives[1]!.actedThisTurn, false);
+    const unled = name(name(pendingLeader, null).state, null);
+    assert.ok(unled.events.some(e => e.kind === "combat.resolved"));
+    assert.equal(unled.state.environs["env_special"]!.operatives[0]!.lane, "mission_stack");
+
     const led = step<SimState>({ ...sim, environs: { env_special: { ...sim.environs["env_special"]!,
       operatives: [officer, { ...officer, id: "other" }] } }, operativeStatsById: {
         leader: { leadership: 4, combat: 1, intelligence: 1, endurance: 3 },
@@ -6155,6 +6167,17 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.equal(bank.state.planets[planet.id]!.coupMarker, true);
       assert.equal(bank.state.planets[planet.id]!.loyalty, Math.max(-2, loyalty - 1));
     }
+    const hazard: SimState = { ...setup("D", 0), creatures: createTestCampaign().galaxy.creatures,
+      sentryFallbacks: { one: "creature_noncombat", two: "sentry_1" },
+      cardEvents: [{ ...card, urban: { ...card.urban, event: { ...card.urban.event, effects: [{
+        kind: "trigger_creature_encounter", fallbackDroneCount: 1, fallbackRequiresOpponentControl: false,
+      }] } } }] };
+    const cloud = step(hazard, draw, chance).state;
+    assert.equal(cloud.environs[env.id]!.operatives[0]!.wounds, 1);
+    assert.equal(cloud.environs[env.id]!.missionGroups[0]!.accumulatedLetters, 1);
+    assert.deepEqual(cloud.oncePerGameCreaturesUsed, ["creature_noncombat"]);
+    assert.equal(step<SimState>({ ...hazard, oncePerGameCreaturesUsed: ["creature_noncombat"] }, draw, chance)
+      .state.environs[env.id]!.operatives[0]!.wounds, 0);
     const interrupted = step<typeof sim>({ ...setup("D", 0), cardEvents: [{ ...card, urban: {
       ...card.urban, event: { ...card.urban.event, effects: [{ kind: "found_attack", attackers: "squad" }] },
     } }] }, draw, chance);

@@ -1907,7 +1907,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const mission = this.#state.frameStack?.find(frame =>
       frame.kind === "mission_environ" && frame.phasingRole === role);
     const searchFrame = wireReq?.kind === "search.respond" ? this.#state.frameStack?.at(-1) : undefined;
-    const itemFrame = wireReq?.kind === "item.respond" ? this.#state.frameStack?.at(-1) : undefined;
+    const itemFrame = wireReq?.kind === "item.respond" || wireReq?.kind === "combat.nameLeader"
+      ? this.#state.frameStack?.at(-1) : undefined;
     const baseV2 = toObservedStateV2(legacy, {
       searchResponseContext: wireReq?.kind === "search.respond" ? {
         ...wireReq.context,
@@ -1915,9 +1916,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       } : null,
       resolvedSearchKeys: searchFrame?.kind === "search"
         ? searchFrame.chosenOrder.slice(0, -1).map(type => searchFrame.targetEnvironId + "::" + type) : [],
+      leaderContext: wireReq?.kind === "combat.nameLeader" ? {
+        ...wireReq.context,
+        ...(itemFrame?.kind === "military_combat" && { attackerLeaderId: itemFrame.attackerLeaderId }),
+      } : null,
       itemResponseContext: wireReq?.kind === "item.respond" ? {
         ...wireReq.context,
-        ...(itemFrame?.kind === "military_combat" && { attackerRole: itemFrame.attackerRole }),
+        ...(itemFrame?.kind === "military_combat" && { attackerRole: itemFrame.attackerRole,
+          attackerLeaderId: itemFrame.attackerLeaderId, defenderLeaderId: itemFrame.defenderLeaderId }),
         ...(itemFrame?.kind === "operative_combat" && {
           round: itemFrame.round, mode: itemFrame.weaponMode, objective: itemFrame.objective,
           source: itemFrame.source, defenderIds: itemFrame.defenderIds,

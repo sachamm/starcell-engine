@@ -1332,6 +1332,9 @@ export function buildLegalActionSpace(
   if (obs.activeDecisionKind === "search.respond" && obs.searchResponseContext) {
     return buildLegalActionSpace(obs, rules, { kind: "search.respond", context: obs.searchResponseContext });
   }
+  if (obs.activeDecisionKind === "combat.nameLeader" && obs.leaderContext) {
+    return buildLegalActionSpace(obs, rules, { kind: "combat.nameLeader", context: obs.leaderContext });
+  }
   if (obs.activeDecisionKind === "item.respond" && obs.itemResponseContext) {
     return buildLegalActionSpace(obs, rules, { kind: "item.respond", context: obs.itemResponseContext });
   }
