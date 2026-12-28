@@ -1019,6 +1019,7 @@ function clearDecisionMetadata(state: RulesState): Partial<RulesState> {
   }
   return {
     hasActiveDecision: false,
+    ...(state.reactionContext ? { reactionContext: null } : {}),
     ...(state.orderedCombatEnvironId ? { orderedCombatEnvironId: null } : {}),
     activeDecisionKind: null,
     activeDecisionOrdinal: null,
@@ -1338,8 +1339,23 @@ export function step<S extends RulesState>(
         return { state, events, terminal: false, outcome: null };
       }
 
+      const reaction = action.type === "reaction.move" ? state.reactionContext : null;
+      const used = (reaction?.["usedMoverIds"] ?? []) as readonly string[];
+      function continueReaction(next: S, movers: readonly string[]): S {
+        if (!reaction) return next;
+        const destinations = (reaction["eligibleDestinationIds"] ?? []) as readonly string[];
+        const remaining = destinations.filter(id => id !== toEnvironId);
+        if (!remaining.length) return next;
+        return {
+          ...next, hasActiveDecision: true, activeDecisionKind: "reaction.move",
+          activeDecisionOwnerRole: state.activeDecisionOwnerRole ?? state.viewerRole,
+          activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          reactionContext: { eligibleDestinationIds: remaining, usedMoverIds: [...used, ...movers] },
+        };
+      }
+
       // Collect ALL valid mobile unmoved military units in escortUnitIds / cohortIds / unitId (5068733133)
-      const movedSet = new Set<UnitId>(state.movedUnitIds ?? []);
+      const movedSet = new Set<UnitId>(reaction ? used : state.movedUnitIds ?? []);
       const candidateUnitIds: UnitId[] = [];
       const seenUnitIds = new Set<UnitId>();
       const pushCandidateUnit = (id: unknown): void => {
@@ -1398,7 +1414,7 @@ export function step<S extends RulesState>(
           return { state, events, terminal: false, outcome: null };
         }
 
-        const movedOpIdsSet = new Set<string>(state.movedOperativeIds ?? []);
+        const movedOpIdsSet = new Set<string>(reaction ? used : state.movedOperativeIds ?? []);
         const moverOps = opSrcEnv.operatives.filter(
           (o) =>
             seenOpIds.has(o.id) &&
@@ -1587,7 +1603,7 @@ export function step<S extends RulesState>(
             eliminatedInTransit,
           },
         });
-        return { state: nextState, events, terminal: false, outcome: null };
+        return { state: continueReaction(nextState, sameRoleOps.map(o => o.id)), events, terminal: false, outcome: null };
       }
 
       const requestedOriginId =
@@ -1773,7 +1789,7 @@ export function step<S extends RulesState>(
           },
         });
       }
-      return { state: nextState, events, terminal: false, outcome: null };
+      return { state: continueReaction(nextState, [...movingUnits.map(u => u.id), ...movingOpIdSet]), events, terminal: false, outcome: null };
     }
 
     case "combat.order": {
@@ -2906,6 +2922,7 @@ export function step<S extends RulesState>(
 
       let nextEnvirons: Record<EnvironId, RulesEnvironState> | null = null;
       let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
+      let nextUnits: Record<UnitId, RulesUnitState> | null = null;
       let nextIntelObjective = state.intelObjective;
       const completedGroupIds: string[] = [];
 
@@ -2960,8 +2977,42 @@ export function step<S extends RulesState>(
             mDef?.outcomesByLetterCount[String(minLetters)] ??
             [];
 
-          for (const effect of configuredEffects) {
-            if (effect.kind === "shift_loyalty") {
+          const queue = [...configuredEffects];
+          while (queue.length) {
+            const effect = queue.shift()!;
+            const planet = (nextPlanets ?? state.planets)[env.planetId];
+            const enemies = Object.values(nextUnits ?? state.units).filter(u => u.role !== grp.role &&
+              u.environId === eid);
+            if (effect.kind === "choose_one") {
+              // Simulate the first feasible option in campaign order, including nested choices.
+              const option = effect.options.find(o => {
+                const condition = o.feasibleWhen;
+                if (!condition) return true;
+                if (condition.kind === "base_state") {
+                  return planet?.actualController === (condition.owner === "actor" ? grp.role :
+                    grp.role === "insurgent" ? "hegemony" : "insurgent") &&
+                    planet.pdbStatus === condition.status && planet.pdbLevel >= (condition.minLevel ?? 0);
+                }
+                if (condition.kind === "enemy_present_in_environ") {
+                  return enemies.some(u => o.effects.every(e => e.kind !== "eliminate_enemy_units" ||
+                    !e.staticMilitiaOnly || (!u.mobile && u.environCombat === 1)));
+                }
+                return false;
+              });
+              if (option) queue.unshift(...option.effects);
+            } else if (effect.kind === "eliminate_enemy_units") {
+              const candidates = effect.targetScope === "environ" ? enemies :
+                Object.values(nextUnits ?? state.units).filter(u => u.role !== grp.role &&
+                  state.environs[u.environId]?.planetId === env.planetId);
+              for (const unit of candidates.filter(u => !effect.staticMilitiaOnly ||
+                (!u.mobile && u.environCombat === 1)).slice(0, effect.maxUnits)) {
+                nextUnits ??= { ...state.units };
+                delete nextUnits[unit.id];
+                nextEnvirons ??= { ...state.environs };
+                const origin = nextEnvirons[unit.environId]!;
+                nextEnvirons[unit.environId] = { ...origin, unitIds: origin.unitIds.filter(id => id !== unit.id) };
+              }
+            } else if (effect.kind === "shift_loyalty") {
               const curPlanets = nextPlanets ?? state.planets;
               const planet = curPlanets[env.planetId];
               if (planet !== undefined && planet.loyalty !== null) {
@@ -3013,7 +3064,7 @@ export function step<S extends RulesState>(
 
         if (envGroupsChanged) {
           if (nextEnvirons === null) nextEnvirons = { ...state.environs };
-          nextEnvirons[eid] = { ...env, missionGroups: remainingGroups };
+          nextEnvirons[eid] = { ...nextEnvirons[eid]!, missionGroups: remainingGroups };
         }
         break;
       }
@@ -3025,6 +3076,7 @@ export function step<S extends RulesState>(
         deck: nextDeck,
         environs: nextEnvirons ?? state.environs,
         planets: nextPlanets ?? state.planets,
+        units: nextUnits ?? state.units,
         intelObjective: nextIntelObjective,
         missionDraw,
         pendingBankGroupIds: pending,

@@ -71,6 +71,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "attackerIds",
   ]),
   "opcombat.posture": new Set([
+    "creatureId", "speciesId", "creatureWounds",
     "environId",
     "planetId",
     "breakOffPolicy",
@@ -81,9 +82,11 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "objective",
   ]),
   "opcombat.allocateWounds": new Set([
+    "creatureId", "speciesId", "creatureWounds",
     "environId",
     "planetId",
     "woundsToAllocate",
+    "source", "mode", "objective", "attackerLoss", "captures",
     "requiredWounds",
     "eligibleOperativeIds",
     "targetOperativeIds",
@@ -182,9 +185,10 @@ const ALLOWED_OPTION_ITEM_KEYS = new Set([
   "description",
 ]);
 
-const BOUNDED_WOUND_NUMBER_KEYS = new Set(["requiredWounds", "woundsToAllocate"]);
+const BOUNDED_WOUND_NUMBER_KEYS = new Set(["requiredWounds", "woundsToAllocate", "creatureWounds", "attackerLoss", "captures"]);
 
 const NUMBER_PROMPT_KEYS = new Set([
+  "creatureWounds", "attackerLoss", "captures",
   "requiredWounds",
   "woundsToAllocate",
   "remainingUnits",

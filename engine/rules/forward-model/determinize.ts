@@ -469,6 +469,7 @@ export function determinize(
         }
       : {}),
     ...(obs.movedOperativeIds !== undefined ? { movedOperativeIds: [...obs.movedOperativeIds] } : {}),
+    ...(obs.reactionContext !== undefined ? { reactionContext: deepCloneJson(obs.reactionContext) } : {}),
     ...(obs.operativeCombatContext !== undefined ? { operativeCombatContext: deepCloneJson(obs.operativeCombatContext) } : {}),
     ...(obs.missionDraw !== undefined ? { missionDraw: obs.missionDraw && { ...obs.missionDraw } } : {}),
     ...(obs.movedUnitIds !== undefined ? { movedUnitIds: [...obs.movedUnitIds] } : {}),
@@ -487,6 +488,7 @@ export function determinize(
     ...(Object.keys(operativeIntelligenceById).length > 0
       ? { operativeIntelligenceById }
       : {}),
+    creatures: rules.catalog.creatures, speciesProfiles: rules.catalog.speciesProfiles,
     ...(Object.keys(operativeStatsById).length > 0 ? { operativeStatsById } : {}),
     transportStatsById: Object.fromEntries(rules.catalog.transports.map(t => [t.id, {
       maneuver: t.maneuver, ignorePilotNavCap: t.ignorePilotNavCap ?? false,
@@ -815,6 +817,10 @@ export function projectSimStateForSide(
     ...(state.movedOperativeIds !== undefined ? {
       movedOperativeIds: state.movedOperativeIds.filter(id =>
         planets.some(p => p.environs.some(e => e.operatives.some(op => op.role === viewerRole && op.id === id)))),
+    } : {}),
+    ...(state.reactionContext !== undefined ? {
+      reactionContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&
+        state.reactionContext ? projectPromptContext(state.activeDecisionKind, state.reactionContext) : null,
     } : {}),
     ...(state.operativeCombatContext !== undefined ? {
       operativeCombatContext: state.activeDecisionOwnerRole === viewerRole && state.activeDecisionKind &&

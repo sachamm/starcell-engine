@@ -611,6 +611,35 @@ describe("Phase 3.0 V2 Observation Stream, Rotating Handles, PlayerSession & Con
     assert.equal((await restored.createPlayerSession("hegemony").getSnapshot()).operativeCombatContext, null);
   });
 
+  it("resumes pending wound allocation without exposing raw combat rolls", async () => {
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const { host } = createStarSystemSession(loaded.value, "scn_flashpoint", "saved-allocation");
+    const { catalog } = host.getRoleView("insurgent");
+    const context = { frameId: "combat1", environId: "env_04", round: 2,
+      targetOperativeIds: ["a", "b"], requiredWounds: 1 };
+    const restored = new LocalGameHost({
+      ...host.getStateSnapshot(),
+      activeDecisionWindow: { mode: "single", prompt: {
+        promptId: "allocate1", role: "insurgent", kind: "opcombat.allocateWounds", context,
+      } },
+      frameStack: [{
+        ...context, kind: "operative_combat", source: "squad", returnStage: "allocate_wounds",
+        attackerRole: "hegemony", defenderRole: "insurgent", attackerIds: [], defenderIds: ["a", "b"],
+        activeDefenderIds: ["a", "b"], inactiveDefenderIds: [], weaponMode: "firefight", objective: "capture",
+        posture: null, modifiers: { creatureWounds: 1, pendingRoundOutcome: {
+          totalAttWounds: 2, totalCaptures: 1, lastAttRoll: 6,
+        } }, rolls: null, pendingWoundAllocations: {}, combatCaptiveIds: [],
+      }],
+    }, { catalog });
+    const snapshot = await restored.createPlayerSession("insurgent").getSnapshot();
+    assert.deepEqual(snapshot.operativeCombatContext, {
+      environId: "env_04", round: 2, targetOperativeIds: ["a", "b"], requiredWounds: 1,
+      source: "squad", mode: "firefight", objective: "capture", creatureWounds: 1, attackerLoss: 2, captures: 1,
+    });
+    assert.equal((await restored.createPlayerSession("hegemony").getSnapshot()).operativeCombatContext, null);
+  });
+
   it("5068456338: isolates decisionToken counters per seat so extra opponent private prompts produce bit-identical peer decisionTokens", async () => {
     const campaignDir = path.resolve(process.cwd(), "examples/minimal-sandbox");
     const loaded = loadCampaignPackFromDir(campaignDir);

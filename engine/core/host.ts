@@ -1903,6 +1903,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       frame.kind === "mission_environ" && frame.phasingRole === role);
     const baseV2 = toObservedStateV2(legacy, {
       movedOperativeIds,
+      reactionContext: wireReq?.kind === "reaction.move" ? wireReq.context : null,
       operativeCombatContext: wireReq?.kind.startsWith("opcombat.") ? wireReq.context : null,
       missionDraw: mission?.kind === "mission_environ" ? {
         environId: mission.environId, drawCount: mission.drawCount, drawLimit: mission.drawLimit,
@@ -2082,12 +2083,18 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       return null;
     }
     let context = prompt.context;
-    // Older saves persisted posture prompts without the attack source.
-    if (prompt.kind === "opcombat.posture" && context["source"] === undefined) {
+    // Project only encounter metadata and already settled round totals, never raw rolls or modifiers.
+    if (prompt.kind === "opcombat.posture" || prompt.kind === "opcombat.allocateWounds") {
       const frame = this.#state.frameStack?.find(f => f.frameId === context["frameId"]);
       if (frame?.kind === "operative_combat" && frame.defenderRole === role &&
           frame.environId === context["environId"]) {
-        context = { ...context, source: frame.source };
+        const pending = frame.modifiers["pendingRoundOutcome"] as Record<string, unknown> | undefined;
+        context = {
+          ...context, source: frame.source, mode: frame.weaponMode, objective: frame.objective,
+          creatureId: frame.modifiers["creatureId"], speciesId: frame.modifiers["speciesId"],
+          creatureWounds: frame.modifiers["creatureWounds"],
+          attackerLoss: pending?.["totalAttWounds"], captures: pending?.["totalCaptures"],
+        };
       }
     }
     return {

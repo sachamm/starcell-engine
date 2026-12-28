@@ -34,16 +34,23 @@ export function stepOperativeCombat<S extends RulesState>(
   const participants = (role: Role, selected: string[]) => ops.filter(op =>
     op.role === role && (op.lane === "mission_stack" || op.lane === "military_stack") &&
     (selected.length ? selected.includes(op.id) : role === attacker || op.lane === "mission_stack"));
-  const attackers = participants(attacker, ids(ctx["attackerIds"])).filter(op => !op.disabledThisPhase);
+  const source = ctx["source"] ?? "operatives";
+  const attackers = source !== "operatives" ? [] : participants(attacker, ids(ctx["attackerIds"])).filter(op => !op.disabledThisPhase);
   const defenders = participants(defender, targets);
   const active = defenders.filter(op => !op.disabledThisPhase);
-  const squad = ctx["source"] === "squad";
-  const squadWounds = Number(ctx["squadWounds"] ?? 0);
+  const squad = source === "squad";
+  const creature = source === "creature" || source === "security_drones"
+    ? state.creatures?.find(c => c.id === ctx["creatureId"]) : undefined;
+  const residents = source === "hostile_residents"
+    ? state.speciesProfiles?.find(s => s.id === ctx["speciesId"]) : undefined;
+  const priorWounds = Number(ctx["creatureWounds"] ?? ctx["squadWounds"] ?? 0);
   const context = {
-    squadWounds,
-    environId: env?.id, round, mode, objective, source: squad ? "squad" : "operatives",
+    creatureWounds: priorWounds,
+    ...(creature && { creatureId: creature.id }),
+    ...(residents && { speciesId: residents.id }),
+    environId: env?.id, round, mode, objective, source,
     attackerIds: attackers.map(op => op.id), defenderIds: defenders.map(op => op.id),
-    breakOffPolicy: ctx["breakOffPolicy"] ?? "normal",
+    breakOffPolicy: creature?.breakOff ?? ctx["breakOffPolicy"] ?? "normal",
   };
   function result(kind: string, next: DecisionKind | null = null,
     extra: Record<string, unknown> = {}, role: Role = defender): ForwardStepResult<S> {
@@ -89,18 +96,44 @@ export function stepOperativeCombat<S extends RulesState>(
   const leader = ops.some(op => op.role === attacker && op.lane === "military_stack" &&
     !op.disabledThisPhase && (state.operativeStatsById?.[op.id]?.leadership ?? 0) > 0);
   const squadProfile = squad ? lookupSquadProfile(mil, leader) : null;
+  const growth = creature?.growth;
+  const growthSteps = growth && round >= growth.fromRound
+    ? 1 + Math.floor((round - growth.fromRound) / Math.max(1, growth.everyRounds)) : 0;
+  const effectiveStat = (op: typeof ops[number], key: string) => {
+    const stats: Readonly<Record<string, number | undefined>> = state.operativeStatsById?.[op.id] ?? {};
+    return Math.max(0, (stats[key] ?? (key === "combat" ? 2 : 0)) - op.wounds);
+  };
   if (action.type === "opcombat.posture") {
-    const power = squadProfile?.combat ?? strength(attackers);
-    let col = clampOpcColumn(operativeDiffBaseColumn(power - strength(active)) - (objective === "capture" ? 2 : 0));
-    if (data["breakOff"] === "all") {
-      if (roll("break") <= OPC_BREAK_ACTIVE[col]!) return result("opcombat.disengaged");
+    let power = squadProfile?.combat ?? residents?.combat ?? strength(attackers);
+    if (creature) {
+      power = creature.combat + growthSteps * (growth?.strength ?? 0);
+      if (creature.woundsReduceStrength) {
+        power += Math.max(0, priorWounds - (creature.woundsIgnoredForStrength ?? 0)) *
+          (creature.strengthDeltaPerWound ?? -1);
+      }
+      const stat = creature.strengthReducedByGroupStat;
+      if (stat) power -= Math.max(0, ...active.map(op => effectiveStat(op, stat)));
+    }
+    const defense = active.reduce((sum, op) => sum + effectiveStat(op, creature?.attackStat ?? "combat"), 0);
+    const base = creature?.fixedColumn ?? operativeDiffBaseColumn(Math.max(0, power) - defense);
+    let col = clampOpcColumn(base - (objective === "capture" ? 2 : 0) +
+      (round === 1 ? creature?.surpriseShift ?? 0 : 0));
+    if (data["breakOff"] === "all" && context.breakOffPolicy !== "never" &&
+        !(round === 1 && context.breakOffPolicy === "not_first_round")) {
+      if (roll("break") <= OPC_BREAK_ACTIVE[col]! + (creature?.breakOffModifier ?? 0)) return result("opcombat.disengaged");
       col = clampOpcColumn(col + 1);
     }
-    const attack = lookupOperativeCrtCell(col, roll("attack"), state.tableOverrides);
-    const counter = lookupOperativeCrtCell(col, roll("defense"), state.tableOverrides);
-    defenderLoss = applyShieldAndMode(attack.defenderWounds, 0, mode).finalWounds;
-    attackerLoss = applyShieldAndMode(counter.attackerWounds, 0, mode).finalWounds;
-    captures = objective === "capture" ? Number(attack.defenderCapture) + Number(counter.attackerCapture) : 0;
+    defenderLoss = creature?.autoWoundsPerRound ?? 0;
+    for (let i = 0; i < (creature?.attackDicePerRound ?? 1); i++) {
+      const attack = lookupOperativeCrtCell(col, roll(i ? "attack2" : "attack"), state.tableOverrides);
+      defenderLoss += applyShieldAndMode(attack.defenderWounds, 0, mode).finalWounds;
+      if (objective === "capture" && attack.defenderCapture) captures++;
+    }
+    if (creature?.defendersCanFightBack !== false) {
+      const counter = lookupOperativeCrtCell(col, roll("defense"), state.tableOverrides);
+      attackerLoss = applyShieldAndMode(counter.attackerWounds, 0, mode).finalWounds;
+      if (objective === "capture" && counter.attackerCapture) captures++;
+    }
     if (active.length > 1 && defenderLoss > 0) {
       return result("opcombat.rolled", "opcombat.allocateWounds", {
         requiredWounds: defenderLoss, targetOperativeIds: active.map(op => op.id), attackerLoss, captures,
@@ -118,7 +151,12 @@ export function stepOperativeCombat<S extends RulesState>(
     if (killed) eliminated[op.role]++;
     return !killed;
   });
-  const alive = squadProfile ? squadWounds + attackerLoss < squadProfile.endurance :
+  if (creature?.selfWoundColumn !== undefined) {
+    attackerLoss += lookupOperativeCrtCell(creature.selfWoundColumn, roll("self"), state.tableOverrides).attackerWounds;
+  }
+  const endurance = creature ? creature.endurance + growthSteps * (growth?.endurance ?? 0)
+    : squadProfile?.endurance ?? residents?.endurance;
+  const alive = endurance !== undefined ? priorWounds + attackerLoss < endurance :
     attackers.some(a => ops.includes(a));
   const pool = active.filter(op => ops.includes(op));
   const captured = new Set<string>();
@@ -133,10 +171,10 @@ export function stepOperativeCombat<S extends RulesState>(
     return { ...op, wounds: op.wounds + wounds.get(op.id)!, ...(captive ? { lane: "prisoner" as const } : {}) };
   });
   const survivors = participants(defender, context.defenderIds);
-  if (!alive || !survivors.length) return result("opcombat.finished");
+  if (!alive || !survivors.length || (creature?.maxRounds !== undefined && round >= creature.maxRounds)) return result("opcombat.finished");
   return result("opcombat.roundResolved", "opcombat.posture", {
-    squadWounds: squad ? squadWounds + attackerLoss : 0,
+    creatureWounds: endurance !== undefined ? priorWounds + attackerLoss : 0,
     round: round + 1, defenderIds: survivors.map(op => op.id),
-    attackerIds: participants(attacker, context.attackerIds).map(op => op.id),
+    attackerIds: attackers.filter(a => ops.some(op => op.id === a.id)).map(op => op.id),
   });
 }

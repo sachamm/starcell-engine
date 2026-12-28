@@ -1151,6 +1151,9 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   // Headless Forward-Model Rollout Mode (phase-driven, no bound wire prompt)
   // -------------------------------------------------------------------------
+  if (obs.activeDecisionKind === "reaction.move" && obs.reactionContext) {
+    return buildLegalActionSpace(obs, rules, { kind: "reaction.move", context: obs.reactionContext });
+  }
   if (obs.activeDecisionKind?.startsWith("opcombat.") && obs.operativeCombatContext) {
     return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.operativeCombatContext });
   }
