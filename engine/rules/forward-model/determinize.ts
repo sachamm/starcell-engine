@@ -635,6 +635,10 @@ export function determinize(
     },
     galactic,
     victorySchedule: resolveVictorySchedule(rules),
+    ...(rules.catalog.victoryConditionAst && {
+      victoryConditionAst: deepCloneJson(rules.catalog.victoryConditionAst),
+      initialLoyaltyByPlanet: { ...rules.catalog.initialLoyaltyByPlanet },
+    }),
     ...(rules.catalog.instantVictory !== undefined
       ? { instantVictory: deepCloneJson(rules.catalog.instantVictory) }
       : {}),

@@ -26,6 +26,8 @@ import type { ObservedHqImmutableFactV2 } from "../../core/observation.js";
 import { canRepairBase, normalizePlanetControlState, recomputePlanetsControl } from "./control.js";
 import {
   computePlanetTaxation,
+  scoreGalacticDeadline,
+  type GalacticVictoryPlanetInput,
   DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS,
   DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD,
   HEGEMONY_DEFAULT_RESOURCE_CAP,
@@ -189,14 +191,35 @@ export function evaluateForwardModelVictory(
 ): ObservedTerminalOutcome {
   // Tier 3 Galactic uses Galactic territorial VP (5/5/4/3/1) against threshold 26 (5068650978).
   if (state.tier === "galactic") {
-    const weights = state.galacticPlanetClassWeights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
-    const threshold = state.galacticVpThreshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
+    const ast = state.victoryConditionAst;
+    const running = ast?.runningTerritorialSchedule;
+    const weights = running?.weights ?? state.galacticPlanetClassWeights ?? DEFAULT_GALACTIC_PLANET_CLASS_WEIGHTS;
+    const scoringRole = running?.role ?? "insurgent";
+    const threshold = running?.threshold ?? state.galacticVpThreshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
+    const deadline = ast?.endOfGameScoring;
+    if (reason === "turn_limit_vp" && deadline && state.turn >= deadline.turnDeadline) {
+      const planets = Object.values(state.planets).map((p): GalacticVictoryPlanetInput => ({
+        planetId: p.id, isDestroyed: p.controlState === "destroyed",
+        controlState: p.controlState as GalacticVictoryPlanetInput["controlState"],
+        actualController: p.actualController as GalacticVictoryPlanetInput["actualController"],
+        loyalty: (p.loyalty ?? 0) as LoyaltyLevel,
+        initialLoyalty: (state.initialLoyaltyByPlanet?.[p.id] ?? 0) as LoyaltyLevel,
+        isCentralGovernmentSeat: !!p.isCentralGovernmentSeat, isFirstProvinceCapital: !!p.isFirstProvinceCapital,
+        isProvincialCapital: !!p.isProvincialCapital, isStarFaringHomeworld: !!p.isStarFaringHomeworld,
+      }));
+      const operatives = Object.values(state.environs).flatMap(e => e.operatives);
+      const { winner, scoresByRole } = scoreGalacticDeadline({ planets, operatives,
+        ...(state.eliminatedOperativesByRole && { eliminatedOperativesByRole: state.eliminatedOperativesByRole }),
+        intelMissionVpByRole: { insurgent: Number(state.intelObjective.insurgent), hegemony: Number(state.intelObjective.hegemony) },
+      }, deadline, state.hq.hqRevealed, weights);
+      return { winner, reason, finalVp: scoresByRole };
+    }
     let territorialVp = 0;
 
     for (const planetId of state.planetOrder) {
       const planet = state.planets[planetId];
       if (planet === undefined || planet.controlState === "destroyed") continue;
-      if (planet.actualController !== "insurgent") continue;
+      if (planet.actualController !== scoringRole) continue;
 
       if (planet.isCentralGovernmentSeat) {
         territorialVp += weights.centralSeat;
@@ -211,13 +234,15 @@ export function evaluateForwardModelVictory(
       }
     }
 
-    const winner: Role = territorialVp >= threshold ? "insurgent" : "hegemony";
+    const opponent = scoringRole === "insurgent" ? "hegemony" : "insurgent";
+    const winner: Role = territorialVp >= threshold ? scoringRole : opponent;
+    const oppositeVp = territorialVp === 0 ? 0 : -territorialVp;
     return {
       winner,
       reason,
       finalVp: {
-        insurgent: territorialVp,
-        hegemony: territorialVp === 0 ? 0 : -territorialVp,
+        insurgent: scoringRole === "insurgent" ? territorialVp : oppositeVp,
+        hegemony: scoringRole === "hegemony" ? territorialVp : oppositeVp,
       },
     };
   }
@@ -406,14 +431,18 @@ export function evaluateForwardModelInstantVictory(
       };
     }
 
-    // Running Insurgent territorial VP threshold evaluated at PT2 (mid_turn_checkpoint) and PT4 (end_of_turn_checkpoint)
-    if (timing === "interphase") {
-      const threshold = state.galacticVpThreshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
+    const ast = state.victoryConditionAst;
+    const running = ast?.runningTerritorialSchedule;
+    const endOfTurn = state.galactic?.turnSlot === 4;
+    if (timing === "interphase" && (!ast || running) &&
+        (running?.evaluationWindow !== "end_of_game_turn" || endOfTurn)) {
+      const role = running?.role ?? "insurgent";
+      const threshold = running?.threshold ?? state.galacticVpThreshold ?? DEFAULT_GALACTIC_TERRITORIAL_VP_THRESHOLD;
       const base = evaluateForwardModelVictory(state, "instant_victory");
-      if (base.finalVp.insurgent >= threshold) {
+      if (base.finalVp[role] >= threshold) {
         return {
-          winner: "insurgent",
-          reason: "insurgent_territorial_threshold",
+          winner: role,
+          reason: running?.id ?? "insurgent_territorial_threshold",
           finalVp: base.finalVp,
         };
       }
@@ -516,7 +545,7 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
 
     // End of slot 4 (end_of_turn_checkpoint) -> check turn limit or advance Game Turn to slot 1
     const nextTurn = state.turn + 1;
-    if (nextTurn > state.turnLimit) {
+    if (nextTurn > (state.victoryConditionAst?.endOfGameScoring?.turnDeadline ?? state.turnLimit)) {
       return {
         phase: "game_over",
         turn: state.turn,
@@ -1948,6 +1977,7 @@ export function step<S extends RulesState>(
         const moverRole = moverOps[0]!.role;
         const sameRoleOps = moverOps.filter((o) => o.role === moverRole);
         const mode =
+          action.type === "reaction.move" && typeof data["transportId"] === "string" ? "transport" :
           typeof data["mode"] === "string"
             ? data["mode"]
             : opSrcEnv.planetId === dstEnv.planetId
@@ -3608,7 +3638,9 @@ export function step<S extends RulesState>(
             }
           }
         }
-        return Math.max(0, extra + (group.bonusDrawDelta ?? 0) + Number(state.missionEventHistory?.includes("grant_extra_bonus_draw") ?? false) + evaluateBonusDrawFormula(formula, {
+        return evaluateBonusDrawFormula(formula, {
+          extraBonusDraws: extra + (group.bonusDrawDelta ?? 0) +
+            Number(state.missionEventHistory?.includes("grant_extra_bonus_draw") ?? false),
           role: group.role, isCamp: false, groupSize: group.memberIds.length,
           loyalty: ((nextPlanets ?? state.planets)[current.planetId]?.loyalty ?? 0) as LoyaltyLevel,
           coupRating: current.coupRating ?? null,
@@ -3621,7 +3653,7 @@ export function step<S extends RulesState>(
             }
             return 0;
           }).map(value => value + (statsDelta[stat] ?? 0))),
-        }));
+        });
       };
       const ordered = new Map<string, number>();
       if (bonus && Array.isArray(data["groupIds"])) {

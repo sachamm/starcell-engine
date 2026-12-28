@@ -278,6 +278,8 @@ export interface RulesState {
   readonly hq: RulesHqState;
   readonly economy: RulesEconomyState;
   readonly galactic: RulesGalacticState | null;
+  readonly victoryConditionAst?: ScenarioDef["victoryConditionAst"];
+  readonly initialLoyaltyByPlanet?: Readonly<Record<string, number>>;
   readonly victorySchedule: VictoryScheduleDef;
   readonly instantVictory?: ScenarioDef["instantVictory"];
   readonly terminalOutcome: ObservedTerminalOutcome | null;

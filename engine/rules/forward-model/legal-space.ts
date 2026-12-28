@@ -817,7 +817,7 @@ export function buildLegalActionSpace(
       }
 
       case "hq.setupSelect": {
-        for (const env of allEnvirons) {
+        for (const env of eligibleHqDestinations(obs, rules)) {
           actions.push({ type: "hq.setupSelect", data: { environId: env.id } });
         }
         return createLegalActionSpace(actions);

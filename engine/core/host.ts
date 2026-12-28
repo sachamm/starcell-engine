@@ -261,6 +261,12 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
           insurgentIntelObjective: 1,
           hegemonyIntelObjective: -1,
         },
+    ...(scenario?.victoryConditionAst && {
+      victoryConditionAst: deepCloneJson(scenario.victoryConditionAst),
+      initialLoyaltyByPlanet: Object.fromEntries(campaign.galaxy.systems.flatMap(sys =>
+        sys.planets.map(p => [p.id, scenario.planetOverrides?.[p.id]?.loyalty ??
+          (scenario.setupMode === "early_uprising" ? p.earlyStart : p.lateStart)]))),
+    }),
     ...(scenario?.instantVictory !== undefined
       ? { instantVictory: deepCloneJson(scenario.instantVictory) }
       : {}),

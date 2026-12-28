@@ -2708,6 +2708,20 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       })),
     };
 
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/galactic-stress-sandbox"));
+    assert.ok(loaded.ok);
+    const ast = loaded.value.scenarios.find(s => s.id === "scn_stress_galactic_fixed")!.victoryConditionAst!;
+    const scheduled = determinize({ ...obs, planets: Array.from({ length: 25 }, (_, i) => ({
+      ...obs.planets[0]!, id: i === 0 ? "pln_01" : "ordinary_" + i, environs: [],
+    })) }, { ...rules, catalog: { ...rules.catalog, victoryConditionAst: ast } }, {},
+    deriveDecisionRng("deadline", 1, 1));
+    assert.equal(evaluateForwardModelVictory(scheduled, "instant_victory").finalVp.insurgent, 25);
+    const deadline = evaluateForwardModelVictory({ ...scheduled, hq: { ...scheduled.hq, hqRevealed: true },
+      eliminatedOperativesByRole: { insurgent: 2, hegemony: 0 } });
+    assert.equal(deadline.finalVp.hegemony, 5);
+    assert.equal(evaluateForwardModelVictory({ ...scheduled, turn: 19 }).finalVp.insurgent, 25);
+    assert.equal(deadline.finalVp.insurgent, 27);
+    assert.equal(deadline.winner, "insurgent");
     const homeworld = determinize(obs, { ...rules, catalog: { ...rules.catalog,
       populationHomeworldIds: ["planet_2"] } }, {}, deriveDecisionRng("homeworld", 1, 1));
     assert.equal(homeworld.planets["planet_2"]!.isStarFaringHomeworld, true);
@@ -3888,6 +3902,9 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     const blocked: PublicRules = { ...rules, catalog: { ...rules.catalog, systems: [{
       id: "sys", planets: [{ id: envDest.planetId, environs: [{ id: envDest.id, isHqEligible: false }] }],
     }] as never } };
+    const setupSites = buildLegalActionSpace(obs, blocked, { kind: "hq.setupSelect", context: {} }).enumerate();
+    assert.ok(setupSites.length > 0);
+    assert.ok(setupSites.every(a => a.data?.["environId"] !== envDest.id));
     const prompt = { kind: "hq.initiateRelocation" as const, context: { eligibleEnvironIds: [] } };
     for (const space of [buildLegalActionSpace(obs, rules, prompt), buildLegalActionSpace(obs, blocked),
       buildLegalActionSpace(obs, blocked, { ...prompt, context: { eligibleEnvironIds: [envDest.id] } })]) {
@@ -5151,6 +5168,13 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.equal(resolved.events.find(e => e.kind === "detection.resolved")?.data["outcome"], "D");
       assert.equal(resolved.state.environs["env_2_a"]!.operatives[0]?.transportId, "tr_damaged");
     }
+    const reacting = determinize(equipped, equippedRules, {}, deriveDecisionRng("reaction-flight", 1, 1));
+    const flightResult = step<SimState>({ ...reacting, phase: "reaction", activeTurnRole: "hegemony",
+      reactionContext: { eligibleDestinationIds: ["env_1_b"], usedMoverIds: [] },
+      environs: { ...reacting.environs, env_1_b: { ...reacting.environs["env_1_a"]!, id: "env_1_b", operatives: [] } },
+    }, { type: "reaction.move", data: { operativeId: "op_pilot", transportId: "tr_damaged",
+      destinationEnvironId: "env_1_b" } }, EnumeratingChanceSource.withFixedChoices([2]));
+    assert.ok(flightResult.events.some(e => e.kind === "detection.resolved"));
     const sim = determinize(obs, rules, {}, deriveDecisionRng("lvl2-dd-seed", 1, 1));
     // Evasion 3 on Level 2 PDB shifts col 3 ("3") by -2 => col 1 ("1"), where die 3 (index 2) is "Dd" (NOT "D*")!
     const res = step(
@@ -6854,6 +6878,12 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       .planets[0]!.environs[0]!.missionGroups[0]!.declaredPossessionIds;
     assert.deepEqual(declaration("insurgent"), ["valuables_cache"]);
     assert.equal(declaration("hegemony"), undefined);
+    const penalty = step<SimState>({ ...funded, missionDefsByKey: {
+      "insurgent:D": { ...funded.missionDefsByKey!["insurgent:D"]!,
+        bonusDrawFormula: { terms: [{ kind: "constant", value: -4 }] } },
+    } }, { type: "missions.bonusOrder", data: { groupIds: ["group"] } }, chance);
+    assert.equal(penalty.state.planets[planet.id]!.loyalty, funded.planets[planet.id]!.loyalty);
+    assert.equal(penalty.state.deck?.drawPile.length, 2);
     const spent = step(funded, { type: "missions.bonusOrder", data: { groupIds: ["group"] } }, chance);
     assert.equal(spent.state.planets[planet.id]!.loyalty, -2);
     assert.deepEqual(spent.state.environs[env.id]!.operatives[0]!.ownedPossessionIds, []);

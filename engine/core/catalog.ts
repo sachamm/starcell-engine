@@ -56,6 +56,8 @@ export interface PublicCatalog {
   readonly transports: readonly TransportDef[];
   /** Public Action Deck card definitions (card IDs & section letters; NEVER private draw order). */
   readonly actionCards?: readonly ActionCardDef[];
+  readonly victoryConditionAst?: ScenarioDef["victoryConditionAst"];
+  readonly initialLoyaltyByPlanet?: Readonly<Record<string, number>>;
   readonly victorySchedule: VictoryScheduleDef;
   readonly instantVictory?: ScenarioDef["instantVictory"];
 }

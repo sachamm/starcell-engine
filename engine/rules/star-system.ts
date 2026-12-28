@@ -110,6 +110,12 @@ export function buildPublicCatalog(
     transports: deepCloneJson(campaign.possessions.transports),
     actionCards: deepCloneJson(campaign.events),
     victorySchedule: deepCloneJson(scenario.victorySchedule),
+    ...(scenario?.victoryConditionAst && {
+      victoryConditionAst: deepCloneJson(scenario.victoryConditionAst),
+      initialLoyaltyByPlanet: Object.fromEntries(campaign.galaxy.systems.flatMap(sys =>
+        sys.planets.map(p => [p.id, scenario.planetOverrides?.[p.id]?.loyalty ??
+          (scenario.setupMode === "early_uprising" ? p.earlyStart : p.lateStart)]))),
+    }),
     ...(scenario.instantVictory !== undefined
       ? { instantVictory: deepCloneJson(scenario.instantVictory) }
       : {}),

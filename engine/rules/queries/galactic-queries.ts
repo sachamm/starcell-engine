@@ -911,8 +911,38 @@ function selectQueryPlanetsForSubject(
   return planets;
 }
 
+type DeadlineInput = Pick<ExplainGalacticVictoryInput, "planets" | "operatives" | "intelMissionVpByRole"> & {
+  readonly eliminatedOperativesByRole?: Readonly<Record<Role, number>>;
+};
+
+export function scoreGalacticDeadline(
+  input: DeadlineInput,
+  eog: NonNullable<VictoryConditionAstDef["endOfGameScoring"]>,
+  hqRevealedValue: boolean,
+  weights: PlanetClassWeightsDef,
+) {
+  const scoresByRole: Record<Role, number> = { insurgent: 0, hegemony: 0 };
+  for (const entry of eog.schedules) {
+    scoresByRole[entry.scoringRole] += evaluateQueryScoringScheduleEntry(
+      input,
+      entry,
+      hqRevealedValue,
+      weights,
+    );
+  }
+
+  const threshold = eog.deadlineScoreThreshold;
+  let winner = eog.tieBreaker;
+  if (threshold) {
+    if (scoresByRole[threshold.role] >= threshold.minScore) winner = threshold.role;
+  } else if (scoresByRole.insurgent !== scoresByRole.hegemony) {
+    winner = scoresByRole.insurgent > scoresByRole.hegemony ? "insurgent" : "hegemony";
+  }
+  return { winner, scoresByRole };
+}
+
 function evaluateQueryScoringScheduleEntry(
-  input: ExplainGalacticVictoryInput,
+  input: DeadlineInput,
   entry: {
     readonly scoringRole: Role;
     readonly metric: ScoringMetric;
@@ -955,7 +985,7 @@ function evaluateQueryScoringScheduleEntry(
           : entry.scoringRole === "insurgent"
             ? "hegemony"
             : "insurgent";
-      const count = input.operatives.filter(
+      const count = input.eliminatedOperativesByRole?.[targetRole] ?? input.operatives.filter(
         (op) => op.role === targetRole && op.lane === "eliminated",
       ).length;
       raw = count * entry.weight;
@@ -1185,29 +1215,7 @@ export function explainGalacticVictory(
         input.turn >= eog.turnDeadline
       ) {
         const resolveEogWinner = (hqRevealedValue: boolean): Role => {
-          const scoresByRole: Record<Role, number> = { insurgent: 0, hegemony: 0 };
-          for (const entry of eog.schedules) {
-            scoresByRole[entry.scoringRole] += evaluateQueryScoringScheduleEntry(
-              input,
-              entry,
-              hqRevealedValue,
-              weights,
-            );
-          }
-
-          if (eog.deadlineScoreThreshold !== undefined) {
-            const thresholdRole = eog.deadlineScoreThreshold.role;
-            return scoresByRole[thresholdRole] >= eog.deadlineScoreThreshold.minScore
-              ? thresholdRole
-              : eog.tieBreaker;
-          }
-          if (scoresByRole.insurgent > scoresByRole.hegemony) {
-            return "insurgent";
-          }
-          if (scoresByRole.hegemony > scoresByRole.insurgent) {
-            return "hegemony";
-          }
-          return eog.tieBreaker;
+          return scoreGalacticDeadline(input, eog, hqRevealedValue, weights).winner;
         };
 
         const hqStatusUnknown = hideLiveHq || input.knownHqRevealed === null;
