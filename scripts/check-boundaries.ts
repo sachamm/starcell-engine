@@ -20,6 +20,7 @@ const UI_RUNTIME_PACKAGES = new Set(["preact", "@preact/signals", "vite"]);
 export interface ExtractedSpecifiers {
   readonly specifiers: readonly string[];
   readonly unresolvedDynamicImports: readonly string[];
+  readonly unsupportedModuleLoads: readonly string[];
 }
 
 function normalizeRel(rootDir: string, absPath: string): string {
@@ -46,6 +47,14 @@ function collectSourceFiles(dirPath: string): string[] {
   return out;
 }
 
+function unwrapParens(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  while (ts.isParenthesizedExpression(cur)) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
 export function extractModuleSpecifiersDetailed(
   filePath: string,
   content: string,
@@ -54,6 +63,7 @@ export function extractModuleSpecifiersDetailed(
   const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.ES2023, true, kind);
   const specifiers: string[] = [];
   const unresolvedDynamicImports: string[] = [];
+  const unsupportedModuleLoads: string[] = [];
 
   function visit(node: ts.Node): void {
     if (ts.isImportDeclaration(node)) {
@@ -64,23 +74,69 @@ export function extractModuleSpecifiersDetailed(
       if (ts.isStringLiteral(node.moduleSpecifier) || ts.isNoSubstitutionTemplateLiteral(node.moduleSpecifier)) {
         specifiers.push(node.moduleSpecifier.text);
       }
-    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-      const arg = node.arguments[0];
-      if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
-        specifiers.push(arg.text);
-      } else {
-        unresolvedDynamicImports.push(arg ? arg.getText(sf) : "<empty>");
+    } else if (ts.isImportEqualsDeclaration(node)) {
+      if (ts.isExternalModuleReference(node.moduleReference)) {
+        const expr = unwrapParens(node.moduleReference.expression);
+        if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+          specifiers.push(expr.text);
+        } else {
+          unsupportedModuleLoads.push(node.getText(sf));
+        }
       }
-    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
-      if (ts.isStringLiteral(node.argument.literal) || ts.isNoSubstitutionTemplateLiteral(node.argument.literal)) {
-        specifiers.push(node.argument.literal.text);
+    } else if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression);
+      const firstArg = node.arguments[0] !== undefined ? unwrapParens(node.arguments[0]) : undefined;
+      if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+        if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
+          specifiers.push(firstArg.text);
+        } else {
+          unresolvedDynamicImports.push(firstArg ? firstArg.getText(sf) : "<empty>");
+        }
+      } else if (ts.isIdentifier(callee) && callee.text === "require") {
+        if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
+          specifiers.push(firstArg.text);
+        }
+        unsupportedModuleLoads.push(node.getText(sf));
+      } else if (
+        ts.isPropertyAccessExpression(callee) &&
+        (callee.name.text === "require" ||
+          callee.name.text === "getBuiltinModule" ||
+          callee.name.text === "createRequire")
+      ) {
+        if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
+          specifiers.push(firstArg.text);
+        }
+        unsupportedModuleLoads.push(node.getText(sf));
+      } else if (ts.isElementAccessExpression(callee)) {
+        const keyExpr = unwrapParens(callee.argumentExpression);
+        if (
+          (ts.isStringLiteral(keyExpr) || ts.isNoSubstitutionTemplateLiteral(keyExpr)) &&
+          (keyExpr.text === "require" ||
+            keyExpr.text === "getBuiltinModule" ||
+            keyExpr.text === "createRequire")
+        ) {
+          if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
+            specifiers.push(firstArg.text);
+          }
+          unsupportedModuleLoads.push(node.getText(sf));
+        }
+      }
+    } else if (ts.isImportTypeNode(node)) {
+      if (ts.isLiteralTypeNode(node.argument)) {
+        if (ts.isStringLiteral(node.argument.literal) || ts.isNoSubstitutionTemplateLiteral(node.argument.literal)) {
+          specifiers.push(node.argument.literal.text);
+        } else {
+          unsupportedModuleLoads.push(node.getText(sf));
+        }
+      } else {
+        unsupportedModuleLoads.push(node.getText(sf));
       }
     }
     ts.forEachChild(node, visit);
   }
 
   visit(sf);
-  return { specifiers, unresolvedDynamicImports };
+  return { specifiers, unresolvedDynamicImports, unsupportedModuleLoads };
 }
 
 export function extractModuleSpecifiers(filePath: string, content: string): string[] {
@@ -271,11 +327,13 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
     { readonly specifier: string; readonly resolved: string | null; readonly unresolvedSelfRef?: boolean }[]
   >();
   const dynamicImportsByFile = new Map<string, readonly string[]>();
+  const unsupportedLoadsByFile = new Map<string, readonly string[]>();
 
   for (const absFile of files) {
     const rel = normalizeRel(rootDir, absFile);
     const content = readFileSync(absFile, "utf8");
-    const { specifiers, unresolvedDynamicImports } = extractModuleSpecifiersDetailed(absFile, content);
+    const { specifiers, unresolvedDynamicImports, unsupportedModuleLoads } =
+      extractModuleSpecifiersDetailed(absFile, content);
     directImports.set(
       rel,
       specifiers.map((specifier) => {
@@ -290,24 +348,38 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
     if (unresolvedDynamicImports.length > 0) {
       dynamicImportsByFile.set(rel, unresolvedDynamicImports);
     }
+    if (unsupportedModuleLoads.length > 0) {
+      unsupportedLoadsByFile.set(rel, unsupportedModuleLoads);
+    }
   }
 
   const violations: BoundaryViolation[] = [];
 
   for (const [startRel, edges] of directImports.entries()) {
-    // 0. Reject unresolved dynamic import(...) in isolated UI and simulation modules
+    const isIsolatedModule =
+      (startRel.startsWith("engine/ui/") && startRel !== "engine/ui/app/main.tsx") ||
+      isSimIsolatedFile(startRel);
+
+    // 0. Reject unresolved dynamic import(...) and unsupported module-loading forms in isolated UI and simulation modules
     const unresolvedDynamics = dynamicImportsByFile.get(startRel);
-    if (
-      unresolvedDynamics !== undefined &&
-      ((startRel.startsWith("engine/ui/") && startRel !== "engine/ui/app/main.tsx") ||
-        isSimIsolatedFile(startRel))
-    ) {
+    if (unresolvedDynamics !== undefined && isIsolatedModule) {
       for (const expr of unresolvedDynamics) {
         violations.push({
           file: startRel,
           specifier: `import(${expr})`,
           target: expr,
           reason: "Isolated UI/simulation modules must not use unresolved dynamic import(...).",
+        });
+      }
+    }
+    const unsupportedLoads = unsupportedLoadsByFile.get(startRel);
+    if (unsupportedLoads !== undefined && isIsolatedModule) {
+      for (const expr of unsupportedLoads) {
+        violations.push({
+          file: startRel,
+          specifier: expr,
+          target: expr,
+          reason: "Isolated UI/simulation modules must not use unsupported module-loading forms (require/getBuiltinModule/non-literal import type).",
         });
       }
     }

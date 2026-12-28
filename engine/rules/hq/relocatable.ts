@@ -85,8 +85,8 @@ export function createInitialHqState(params: {
  * Private Insurgent FP/RP balance helpers (never exposed to Hegemony under `relocatable_extension`).
  */
 export function creditInsurgentPrivateBalance(state: HqState, amount: number): HqState {
-  if (amount < 0) {
-    throw new RangeError(`Credit amount must be non-negative, got ${amount}.`);
+  if (!Number.isSafeInteger(amount) || amount < 0) {
+    throw new RangeError(`Credit amount must be a non-negative safe integer, got ${amount}.`);
   }
   return Object.freeze({
     ...state,
@@ -98,8 +98,8 @@ export function debitInsurgentPrivateBalance(
   state: HqState,
   amount: number,
 ): { readonly ok: true; readonly state: HqState } | HqValidationError {
-  if (amount < 0) {
-    return { ok: false, code: "INVALID_AMOUNT", message: "Debit amount must be non-negative." };
+  if (!Number.isSafeInteger(amount) || amount < 0) {
+    return { ok: false, code: "INVALID_AMOUNT", message: "Debit amount must be a non-negative safe integer." };
   }
   if (state.insurgentPrivateBalance < amount) {
     return {

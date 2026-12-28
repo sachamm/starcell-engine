@@ -1,4 +1,5 @@
 import type { StatKey } from "../../core/campaign.js";
+import type { Effect } from "../../core/campaign.js";
 import type { DomainEvent } from "../../core/events.js";
 import type { ResolutionFrame } from "../../core/frames.js";
 import type {
@@ -35,6 +36,8 @@ export interface EffectEvalContext {
   readonly environId?: EnvironId;
   readonly planetId?: PlanetId;
   readonly groupId?: EntityId;
+  readonly memberIds?: readonly OperativeId[];
+  readonly coAssignedCodesInEnviron?: readonly MissionCode[];
   readonly actorOperativeId?: OperativeId;
   readonly missionCode?: MissionCode;
   readonly designatedTargetId?: OperativeId;
@@ -46,6 +49,7 @@ export interface EffectEvalContext {
   readonly eventTags?: readonly string[];
   readonly choices?: EffectChoices;
   readonly deferPlayerChoices?: boolean;
+  readonly deferInterrupts?: boolean;
 }
 
 export type EffectSideEffect =
@@ -111,6 +115,9 @@ export type EffectSideEffect =
       readonly chooserRole: Role;
       readonly targetKind: "unit" | "operative" | "prisoner";
       readonly eligibleTargetIds: readonly EntityId[];
+      readonly requiredCount?: number;
+      readonly subvertOptions?: readonly { readonly count: number; readonly unitIds: readonly UnitId[] }[];
+      readonly revealScopeId?: EntityId;
     }
   | {
       readonly kind: "override_rule_flag";
@@ -155,4 +162,6 @@ export interface EffectExecutionResult {
   readonly sideEffects: readonly EffectSideEffect[];
   readonly pendingFrames: readonly ResolutionFrame[];
   readonly events: readonly DomainEvent[];
+  readonly remainingEffects?: readonly Effect[];
+  readonly boundBaseController?: ActualController;
 }

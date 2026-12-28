@@ -128,7 +128,7 @@
       "transition": "Advance through Province phases and end-of-turn checkpoint.",
       "exceptions": "No Galactic upkeep in Tier 2; unspent FP expire at Game Turn end.",
       "observability": "Public phase rail with static HQ Transit Init label when relocatable_extension is active.",
-      "testIds": [],
+      "testIds": ["rules/province/province-systems-and-queries", "rules/phase2d-assembly"],
       "verificationStatus": "verified"
     },
     {
@@ -141,7 +141,7 @@
       "transition": "Compare stack navigation against jumpDistance + hazardModifier; place in destination or drift staging.",
       "exceptions": "Deep drift restricts recovery destinations.",
       "observability": "Public for military fleets; transport sightings follow detection rules.",
-      "testIds": [],
+      "testIds": ["rules/province/orbital-detection-and-space"],
       "verificationStatus": "verified"
     },
     {
@@ -154,7 +154,7 @@
       "transition": "Compute effective PDB level and non-intercepting orbital strength shifts across boundaries 0,2,3,4,5,7,8,10,11,12,13.",
       "exceptions": "Intercepting orbital forces never contribute to detection strength.",
       "observability": "Public orbital strength counts for revealed fleets; detection outcome projected per role.",
-      "testIds": [],
+      "testIds": ["rules/province/orbital-detection-and-space"],
       "verificationStatus": "verified"
     },
     {
@@ -167,7 +167,7 @@
       "transition": "Resolve mandatory intercepted battles, survivor release, optional battle (mutually exclusive with PDB attack), and mover-chosen landing blockades.",
       "exceptions": "Determined Assault requires attacker-only declaration, >=3 strength per unit, +2 column shift, 2x losses both sides, and excludes PDB targets.",
       "observability": "Space battles reveal participating fleets; carrier cargo loss is disclosed on carrier destruction.",
-      "testIds": [],
+      "testIds": ["rules/province/orbital-detection-and-space"],
       "verificationStatus": "verified"
     },
     {
@@ -180,7 +180,7 @@
       "transition": "Propagate domino respecting populationHomeworlds and capital protection; resolve Sovereign loyalty shift without rebellion; execute nav/intel repair checks.",
       "exceptions": "Sovereign summoning never triggers rebellion or domino cascade.",
       "observability": "Domino shifts, Sovereign activations, and public repairs emit public ObservationEvents.",
-      "testIds": [],
+      "testIds": ["rules/province/province-systems-and-queries", "rules/phase2d-assembly"],
       "verificationStatus": "verified"
     },
     {
@@ -193,7 +193,7 @@
       "transition": "Enter in_transit on initiation; recheck destination before victory at next Hegemony checkpoint; decrement cooldown at every Player Turn end.",
       "exceptions": "Failed destination recheck keeps origin, consumes cost, applies interruption cooldown, rolls no arrival detection, and emits no destination confirmation.",
       "observability": "Insurgent RP/FP balance is private; Hegemony receives only immutable timestamped facts and generic planet-level sightings for unrevealed HQ.",
-      "testIds": [],
+      "testIds": ["rules/hq/relocatable-hq"],
       "verificationStatus": "verified"
     },
     {
@@ -206,7 +206,7 @@
       "transition": "Consume search group for environ; apply character auto-detect or all-in military reveal; resolve against Search Table.",
       "exceptions": "Ordinary operative searches never reveal the hidden HQ.",
       "observability": "Legality never depends on HQ presence; failure emits negative_hq_search(environ, publicSearchStrength).",
-      "testIds": [],
+      "testIds": ["rules/hq/relocatable-hq"],
       "verificationStatus": "verified"
     },
     {
@@ -219,7 +219,7 @@
       "transition": "Advance monotonically through match-wide playerTurnOrdinal and turnSlot 1..4.",
       "exceptions": "Taxation excluded on Turn 1; Galactic Event disclosure is a non-blocking PresentationBeat.",
       "observability": "Public strategic stages; private setup queue and secret HQ strictly seat-scoped.",
-      "testIds": [],
+      "testIds": ["rules/galactic/fsm-and-economy", "rules/phase2d-assembly"],
       "verificationStatus": "verified"
     },
     {
@@ -232,7 +232,7 @@
       "transition": "Collect tax, pay compulsory upkeep, downgrade/remove unpaid elites and L2 PDBs, then allow purchases within caps.",
       "exceptions": "Insurgent is exempt from military upkeep; local capital loss blocks province tax and PDB posture changes.",
       "observability": "Hegemony treasury public; Insurgent RP private under relocatable_extension.",
-      "testIds": [],
+      "testIds": ["rules/galactic/fsm-and-economy"],
       "verificationStatus": "verified"
     },
     {
@@ -245,7 +245,7 @@
       "transition": "Sample 2 non-HQ candidate planets per intel gain; disclose on 9th gain or resource-track HQ deploy/upgrade; wipe stored RP and bar RP unit purchases on destruction.",
       "exceptions": "Restoring a down PDB at HQ does NOT reveal HQ; ordinary searches never exclude HQ candidates.",
       "observability": "Hegemony receives immutable timestamped exclusions without an interactive picker.",
-      "testIds": [],
+      "testIds": ["rules/galactic/hq-secrets-assignments-atrocities"],
       "verificationStatus": "verified"
     },
     {
@@ -258,7 +258,7 @@
       "transition": "Reveal active assignment or reconstruct exhausted deck; reveal/inspect/remove secrets; resolve devastate_environ or irreversible destroy_planet.",
       "exceptions": "Strategic Assignment restrictions remain active through remainder of the Game Turn in which HQ is disclosed.",
       "observability": "Insurgent Galactic Intelligence peek reveals next assignment card only with role-private badge.",
-      "testIds": [],
+      "testIds": ["rules/galactic/hq-secrets-assignments-atrocities"],
       "verificationStatus": "verified"
     },
     {
@@ -271,7 +271,7 @@
       "transition": "Evaluate terminalPrecedence: instant_all_operatives_neutralized > instant_exposed_hq_zero_planets > insurgent_territorial_threshold > turn_deadline_hegemony.",
       "exceptions": "HQ disclosure alone is never automatic victory; VAR-OB-05/VAR-EO-14 disable exposed-HQ predicate.",
       "observability": "Under relocatable_extension, host evaluates HQ conjunction privately without exposing a live HQ checkbox to Hegemony.",
-      "testIds": [],
+      "testIds": ["rules/galactic/missions-victory-queries"],
       "verificationStatus": "verified"
     }
   ],

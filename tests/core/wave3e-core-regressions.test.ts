@@ -134,11 +134,11 @@ function makeBoard(): StarSystemBoardState {
     itemRespondOptOutsByRole: { insurgent: [], hegemony: [] },
     outcome: null,
     allocators: {
-      nextPromptSeq: 2,
-      nextEventSeq: 1,
-      nextFrameSeq: 1,
-      nextGrantSeq: 1,
-      nextEntitySeq: 1,
+      nextPromptSeq: 10,
+      nextEventSeq: 10,
+      nextFrameSeq: 10,
+      nextGrantSeq: 10,
+      nextEntitySeq: 10,
     },
   };
 }
@@ -247,7 +247,6 @@ test("RC1-P1-1: immutable per-role projected events never retroactively mutate o
   assert.deepEqual(insBeats[0]?.patches[0]?.entityIds, ["env_01"]);
 
   // 2. Host materializes per-role events at occurrence: later reveal NEVER retroactively mutates historical survivingUnitIds
-  let step = 0;
   const modA = createMockDomainModuleA();
   const modB = createMockDomainModuleB();
   const kernel = composeRulesKernel(
@@ -256,9 +255,8 @@ test("RC1-P1-1: immutable per-role projected events never retroactively mutate o
         ...modA,
         phaseDriver: {
           advance(state) {
-            step += 1;
             const b = state.board!;
-            if (step === 1) {
+            if ((state.events?.length ?? 0) === 0) {
               // Emit movement.escort_landed while u_heg_1 is CONCEALED
               const evt: DomainEvent = {
                 id: "evt_escort_1",
@@ -603,7 +601,9 @@ test("RC1-P2-6: verifyReplay checks action.type/turn/phase, binds fingerprints w
         turn: 99,
         phase: "wrong_phase",
         role: "insurgent" as const,
-        action: { type: "ops.reorganize", promptId: "prompt_1" },
+        promptId: "prompt_1",
+        gameAction: { kind: "ops.reorganize" as const, payload: {} },
+        action: { type: "ops.reorganize", promptId: "prompt_1", data: {} },
       },
     ],
   };

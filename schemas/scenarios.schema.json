@@ -114,11 +114,155 @@
         "hqRelocationInterruptionCooldownPlayerTurns": { "type": "integer", "minimum": 1 },
         "allowStationaryOrbitalInterception": { "type": "boolean" },
         "purchaseDeploymentMode": { "type": "string", "enum": ["tier_source_specific", "surface_only"] },
-        "tableOverrides": {
-          "type": "object",
-          "additionalProperties": {
+        "tableOverrides": { "$ref": "#/$defs/TableOverrides" }
+      }
+    },
+    "TableOverrideKey": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_+<=.>*:-]+$",
+      "not": {
+        "enum": ["__proto__", "constructor", "prototype"]
+      }
+    },
+    "TableDieKey": {
+      "type": "string",
+      "enum": ["1", "2", "3", "4", "5", "6"]
+    },
+    "NestedDieStringTableMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/TableDieKey" },
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "StringOrNestedDieTableOverrideMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string", "minLength": 1 },
+          { "$ref": "#/$defs/NestedDieStringTableMap" }
+        ]
+      }
+    },
+    "DetectionTableOverrideMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string", "minLength": 1 },
+          {
             "type": "object",
-            "additionalProperties": true
+            "required": ["outcome"],
+            "additionalProperties": false,
+            "properties": {
+              "outcome": { "type": "string", "enum": ["U", "D", "Dd", "E"] },
+              "specialAttack": { "type": "boolean" }
+            }
+          },
+          { "$ref": "#/$defs/NestedDieStringTableMap" }
+        ]
+      }
+    },
+    "MilitaryCrtTableOverrideMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string", "minLength": 1 },
+          {
+            "type": "object",
+            "required": ["attackerLoss", "defenderLoss"],
+            "additionalProperties": false,
+            "properties": {
+              "attackerLoss": { "type": "integer", "minimum": 0 },
+              "defenderLoss": { "type": "integer", "minimum": 0 }
+            }
+          },
+          { "$ref": "#/$defs/NestedDieStringTableMap" }
+        ]
+      }
+    },
+    "SearchTableCellValue": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 6 },
+        { "type": "string", "enum": ["-", "Found", "found", "1", "2", "3", "4", "5", "6"] }
+      ]
+    },
+    "SearchTableOverrideMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+      "additionalProperties": {
+        "oneOf": [
+          { "$ref": "#/$defs/SearchTableCellValue" },
+          {
+            "type": "object",
+            "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+            "additionalProperties": { "$ref": "#/$defs/SearchTableCellValue" }
+          }
+        ]
+      }
+    },
+    "SquadTableOverrideMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string", "minLength": 1 },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "combat": { "type": "integer", "minimum": 0 },
+              "endurance": { "type": "integer", "minimum": 0 }
+            }
+          }
+        ]
+      }
+    },
+    "TableOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "detection": { "$ref": "#/$defs/DetectionTableOverrideMap" },
+        "militaryCrt": { "$ref": "#/$defs/MilitaryCrtTableOverrideMap" },
+        "defenseBaseDamage": { "$ref": "#/$defs/StringOrNestedDieTableOverrideMap" },
+        "search": { "$ref": "#/$defs/SearchTableOverrideMap" },
+        "operativeCrt": { "$ref": "#/$defs/StringOrNestedDieTableOverrideMap" },
+        "operativeBreakOff": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "integer", "minimum": 1, "maximum": 6 },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "active": { "type": "integer", "minimum": 1, "maximum": 6 },
+                  "inactive": { "type": "integer", "minimum": 1, "maximum": 6 }
+                }
+              }
+            ]
+          }
+        },
+        "squad": { "$ref": "#/$defs/SquadTableOverrideMap" },
+        "planetControl": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/TableOverrideKey" },
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string", "enum": ["hegemony", "insurgent", "neither"] },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "actualController": { "type": "string", "enum": ["hegemony", "insurgent", "neither"] },
+                  "note1InterphaseToInsurgent": { "type": "boolean" },
+                  "note2InsurgentOddRepair": { "type": "boolean" },
+                  "note3InstantHegemonyControl": { "type": "boolean" }
+                }
+              }
+            ]
           }
         }
       }
@@ -129,7 +273,7 @@
       "additionalProperties": false,
       "properties": {
         "unitTemplateId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
-        "count": { "type": "integer", "minimum": 1 }
+        "count": { "type": "integer", "minimum": 1, "maximum": 1000 }
       }
     },
     "PlanetOverride": {
@@ -164,7 +308,7 @@
           "additionalProperties": false,
           "properties": {
             "kind": { "const": "on_planet_enters_rebellion" },
-            "countPerOccurrence": { "type": "integer", "minimum": 1 }
+            "countPerOccurrence": { "type": "integer", "minimum": 1, "maximum": 1000 }
           }
         }
       ]
@@ -178,7 +322,7 @@
         "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
         "trigger": { "$ref": "#/$defs/ReinforcementTrigger" },
         "unitTemplateId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
-        "count": { "type": "integer", "minimum": 1 },
+        "count": { "type": "integer", "minimum": 1, "maximum": 1000 },
         "alternateIfPdbRepairedUnitTemplateId": {
           "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId"
         }
@@ -364,6 +508,7 @@
                 },
                 "transportIds": {
                   "type": "array",
+                  "uniqueItems": true,
                   "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
                 }
               }
@@ -381,6 +526,7 @@
                 },
                 "transportIds": {
                   "type": "array",
+                  "uniqueItems": true,
                   "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
                 },
                 "possessionIds": {

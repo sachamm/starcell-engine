@@ -103,7 +103,7 @@ export function discoverJsonFilesDeterministic(
     return { ok: false, error: `Path "${relPath}" is neither a file nor a directory.` };
   }
 
-  const files: string[] = [];
+  const discovered: { readonly relPath: string; readonly absPath: string }[] = [];
   const walk = (dirAbs: string, dirRel: string): string | null => {
     const entries = readdirSync(dirAbs).sort(compareAscii);
     for (const entry of entries) {
@@ -119,7 +119,7 @@ export function discoverJsonFilesDeterministic(
           return nestedErr;
         }
       } else if (childStat.isFile() && entry.endsWith(".json")) {
-        files.push(childAbs);
+        discovered.push({ relPath: childRel, absPath: childAbs });
       }
     }
     return null;
@@ -130,11 +130,13 @@ export function discoverJsonFilesDeterministic(
     return { ok: false, error: err };
   }
 
-  files.sort(compareAscii);
-  if (files.length === 0) {
+  // L-P2-6: Sort strictly by normalized forward-slash campaign-relative paths
+  // so Windows (\) and POSIX (/) produce identical merge order and fingerprints.
+  discovered.sort((a, b) => compareAscii(a.relPath, b.relPath));
+  if (discovered.length === 0) {
     return { ok: false, error: `No .json files found under "${relPath}".` };
   }
-  return { ok: true, files };
+  return { ok: true, files: discovered.map((entry) => entry.absPath) };
 }
 
 export function readJsonFileSafe(

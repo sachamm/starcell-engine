@@ -1,3 +1,4 @@
+import { checkedIncrementSafeInt } from "../core/allocators.js";
 import { compareOrdinal } from "../core/canonical.js";
 import type {
   MilitaryCombatFrame,
@@ -24,10 +25,12 @@ import type {
   MissionGroupState,
   OperativeState,
   PlanetState,
+  StarSystemBoardState,
   TransportState,
   UnitState,
 } from "../core/state.js";
 import type { FrameStepInput, PhaseDriver, RuleContext } from "./contracts.js";
+import { classifyReorganizePayload, pruneMissionGroupsToActiveMembers } from "./effects/helpers.js";
 import { expireModifiersForPhase } from "./effects/interpreter.js";
 import { runInterphase } from "./interphase.js";
 import { isInsurgentCampUsable, resolveCampSweep } from "./missions/camp-sweep.js";
@@ -36,8 +39,20 @@ import {
   applyBeginMovementDecision,
   applyPrisonerReassignment,
   type BeginMovementPayload,
+  canRepairDefenseBase,
+  collectDueReinforcements,
+  isLegalReinforcementEnviron,
   placeWithheldRebellionUnits,
 } from "./movement/begin-movement.js";
+
+type ExtendedBoardState = StarSystemBoardState & {
+  readonly reorganizedEnvironIds?: readonly EnvironId[];
+  readonly currentReorgEnvironId?: EnvironId | null;
+  readonly completedMissionEnvironIds?: readonly EnvironId[];
+  readonly selectedMissionEnvironId?: EnvironId | null;
+  readonly rejectedMissionCodesByEnviron?: Readonly<Record<EnvironId, readonly MissionCode[]>>;
+  readonly missionAssignRetryCount?: number;
+};
 import { computeEligibleReactionDestinations } from "./movement/reaction.js";
 import {
   applyStartOfTurnActiveHealing,
@@ -742,9 +757,29 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             services.context,
             activeRole,
           );
+          const dueReinforcements = collectDueReinforcements(nextState, services.context, activeRole);
+          const eligiblePdbPlanetIds = Object.keys(requireBoard(nextState).planets)
+            .sort(compareOrdinal)
+            .filter((pid) => canRepairDefenseBase(nextState, services.context, activeRole, pid));
+          const eligibleDestinationIds = Object.keys(requireBoard(nextState).environs)
+            .sort(compareOrdinal)
+            .filter((eid) => isLegalReinforcementEnviron(nextState, services.context, activeRole, eid));
+          const queuedReinforcementCount = dueReinforcements.reduce((sum, r) => sum + r.count, 0);
           const prompted = makePrompt(nextState, activeRole, "ops.begin_movement", {
             role: activeRole,
             turn: nextState.turn,
+            eligiblePdbPlanetIds,
+            queuedReinforcementCount,
+            dueReinforcements: dueReinforcements.map((r) => ({
+              id: r.id,
+              unitTemplateId: r.unitTemplateId,
+              count: r.count,
+              ...(r.alternateIfPdbRepairedUnitTemplateId !== undefined
+                ? { alternateIfPdbRepairedUnitTemplateId: r.alternateIfPdbRepairedUnitTemplateId }
+                : {}),
+              source: r.source,
+            })),
+            eligibleDestinationIds,
           });
           const allocated = makePhasePromptFrame(prompted.state);
           return {
@@ -771,10 +806,19 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             return ids.sort(compareOrdinal);
           };
 
+          const hasUnmovedInTransitOps = (st: GameState): boolean => {
+            if (st.turn !== 1) return false;
+            const bCur = requireBoard(st);
+            return Object.values(bCur.operatives).some(
+              (o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment,
+            );
+          };
+
           if (input?.kind === "child_complete") {
             const prompted = makePrompt(state, activeRole, "ops.move", {
               role: activeRole,
               movedEntityIds: listMovedIds(state),
+              hasInTransitOperatives: hasUnmovedInTransitOps(state),
             });
             const allocated = makePhasePromptFrame(prompted.state);
             return {
@@ -828,6 +872,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const prompted = makePrompt(nextState, activeRole, "ops.move", {
                 role: activeRole,
                 movedEntityIds: listMovedIds(nextState),
+                hasInTransitOperatives: hasUnmovedInTransitOps(nextState),
               });
               const allocated = makePhasePromptFrame(prompted.state);
               return {
@@ -849,6 +894,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const prompted = makePrompt(nextState, activeRole, "ops.move", {
                 role: activeRole,
                 movedEntityIds: listMovedIds(nextState),
+                hasInTransitOperatives: hasUnmovedInTransitOps(nextState),
               });
               const allocated = makePhasePromptFrame(prompted.state);
               return {
@@ -932,6 +978,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   const prompted = makePrompt(state, activeRole, "ops.move", {
                     role: activeRole,
                     movedEntityIds: listMovedIds(state),
+                    hasInTransitOperatives: hasUnmovedInTransitOps(state),
                   });
                   const allocated = makePhasePromptFrame(prompted.state);
                   return {
@@ -1057,6 +1104,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 const prompted = makePrompt(state, activeRole, "ops.move", {
                   role: activeRole,
                   movedEntityIds: listMovedIds(state),
+                  hasInTransitOperatives: hasUnmovedInTransitOps(state),
                 });
                 const allocated = makePhasePromptFrame(prompted.state);
                 return {
@@ -1117,7 +1165,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 }
               }
 
-              // R2-P1-9: Wire ops.reorganize when activeRole has an Environ with both operatives & military units
+              // R2-P1-9 / R-P2-4: Wire ops.reorganize when activeRole has an Environ with both operatives & military units
               const reorgEnvs = Object.keys(endMoveBoard.environs)
                 .sort(compareOrdinal)
                 .filter((eid) => {
@@ -1128,9 +1176,19 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   return hasMil && hasOps;
                 });
               if (reorgEnvs.length > 0) {
-                const stateBeforeReorg: GameState = { ...state, board: endMoveBoard };
+                const firstEnvId = reorgEnvs[0]!;
+                const stateBeforeReorg: GameState = {
+                  ...state,
+                  board: {
+                    ...endMoveBoard,
+                    reorganizedEnvironIds: [],
+                    currentReorgEnvironId: firstEnvId,
+                  } as ExtendedBoardState,
+                };
                 const prompted = makePrompt(stateBeforeReorg, activeRole, "ops.reorganize", {
                   role: activeRole,
+                  environId: firstEnvId,
+                  planetId: endMoveBoard.environs[firstEnvId]!.planetId,
                   eligibleEnvironIds: reorgEnvs,
                 });
                 const allocated = makePhasePromptFrame(prompted.state);
@@ -1145,11 +1203,16 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               }
 
               // Done moving -> stabilize stacking overflow & custody -> Reaction phase
+              const {
+                reorganizedEnvironIds: _clearedReorg1,
+                currentReorgEnvironId: _clearedReorgEnv1,
+                ...cleanEndMoveBoard
+              } = endMoveBoard as ExtendedBoardState;
               const stabilizedBase: GameState = resetPhaseScopedState(
                 {
                   ...state,
                   phase: "reaction",
-                  board: { ...endMoveBoard, activeTurnPhase: "reaction" },
+                  board: { ...cleanEndMoveBoard, activeTurnPhase: "reaction" },
                 },
                 services.context,
                 activeRole,
@@ -1162,45 +1225,171 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             }
 
             if (input.action.kind === "ops.reorganize") {
-              const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
-              const envId = input.action.payload["environId"] as EnvironId | undefined;
+              const payload = input.action.payload;
+              const extReorgBoard = board as ExtendedBoardState;
+              const prevDone = extReorgBoard.reorganizedEnvironIds ?? [];
+              const expectedReorgEnvId = extReorgBoard.currentReorgEnvironId ?? null;
+              const envId = payload["environId"] as EnvironId | undefined;
               const missionStackIds =
-                (input.action.payload["missionStackOperativeIds"] as readonly OperativeId[] | undefined) ??
-                [];
+                (payload["missionStackOperativeIds"] as readonly OperativeId[] | undefined) ?? [];
               const militaryStackIds =
-                (input.action.payload["militaryStackOperativeIds"] as readonly OperativeId[] | undefined) ??
-                [];
-              for (const opId of missionStackIds) {
-                const op = nextOps[opId];
-                if (
-                  op !== undefined &&
-                  op.role === activeRole &&
-                  (envId === undefined || op.environId === envId) &&
-                  (op.lane === "military_stack" || op.lane === "mission_stack")
-                ) {
-                  nextOps[opId] = { ...op, lane: "mission_stack", detected: false };
+                (payload["militaryStackOperativeIds"] as readonly OperativeId[] | undefined) ?? [];
+              const reorgClass = classifyReorganizePayload(payload);
+              const confirmAll = reorgClass.kind === "pass";
+
+              // TB-P2-3 & F10: Enforce exact prompted environId and mutually exclusive pass: true
+              // to prevent 2-environ round-trip detection clearing or mixed pass/action bypasses.
+              if (
+                reorgClass.kind === "invalid" ||
+                (!confirmAll &&
+                  (envId === undefined ||
+                    !Object.hasOwn(board.environs, envId) ||
+                    (expectedReorgEnvId !== null && envId !== expectedReorgEnvId) ||
+                    prevDone.includes(envId)))
+              ) {
+                const retryDoneSet = new Set(prevDone);
+                const remainingReorgEnvs = Object.keys(board.environs)
+                  .sort(compareOrdinal)
+                  .filter((eid) => {
+                    if (retryDoneSet.has(eid)) return false;
+                    const hasMil = getOnMapUnitsInEnviron(board, eid, activeRole).length > 0;
+                    const hasOps = getOperativesInEnviron(board, eid, activeRole).some(
+                      (o) => o.lane === "mission_stack" || o.lane === "military_stack",
+                    );
+                    return hasMil && hasOps;
+                  });
+                const retryEnvId =
+                  expectedReorgEnvId !== null && remainingReorgEnvs.includes(expectedReorgEnvId)
+                    ? expectedReorgEnvId
+                    : remainingReorgEnvs[0];
+                if (retryEnvId !== undefined) {
+                  const prompted = makePrompt(state, activeRole, "ops.reorganize", {
+                    role: activeRole,
+                    environId: retryEnvId,
+                    planetId: board.environs[retryEnvId]!.planetId,
+                    eligibleEnvironIds: remainingReorgEnvs,
+                  });
+                  const allocated = makePhasePromptFrame(prompted.state);
+                  return {
+                    state: allocated.state,
+                    step: {
+                      kind: "await",
+                      frame: allocated.frame,
+                      decision: { mode: "single", prompt: prompted.prompt },
+                    },
+                  };
+                }
+                const {
+                  reorganizedEnvironIds: _clearedInvalidReorg,
+                  currentReorgEnvironId: _clearedInvalidReorgEnv,
+                  ...cleanBoardOnInvalidReorg
+                } = board as ExtendedBoardState;
+                const nextState: GameState = resetPhaseScopedState(
+                  {
+                    ...state,
+                    phase: "reaction",
+                    board: { ...cleanBoardOnInvalidReorg, activeTurnPhase: "reaction" },
+                  },
+                  services.context,
+                  activeRole,
+                );
+                const stabBuilt = buildLiveStabilizationFrame(nextState, services.context);
+                return {
+                  state: stabBuilt.state,
+                  step: { kind: "continue", frame: stabBuilt.frame },
+                };
+              }
+
+              const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
+              const touchedEnvIds = new Set<EnvironId>();
+              if (!confirmAll && envId !== undefined) {
+                touchedEnvIds.add(envId);
+                for (const opId of missionStackIds) {
+                  const op = nextOps[opId];
+                  if (
+                    op !== undefined &&
+                    op.role === activeRole &&
+                    op.environId === envId &&
+                    (op.lane === "military_stack" || op.lane === "mission_stack")
+                  ) {
+                    // R-P2-4: Clear detected ONLY when previous lane was military_stack (never erase detection from mission_stack!)
+                    const nextDetected = op.lane === "military_stack" ? false : op.detected;
+                    nextOps[opId] = { ...op, lane: "mission_stack", detected: nextDetected };
+                  }
+                }
+                for (const opId of militaryStackIds) {
+                  const op = nextOps[opId];
+                  if (
+                    op !== undefined &&
+                    op.role === activeRole &&
+                    op.environId === envId &&
+                    (op.lane === "military_stack" || op.lane === "mission_stack")
+                  ) {
+                    nextOps[opId] = { ...op, lane: "military_stack" };
+                  }
                 }
               }
-              for (const opId of militaryStackIds) {
-                const op = nextOps[opId];
-                if (
-                  op !== undefined &&
-                  op.role === activeRole &&
-                  (envId === undefined || op.environId === envId) &&
-                  (op.lane === "military_stack" || op.lane === "mission_stack")
-                ) {
-                  nextOps[opId] = { ...op, lane: "military_stack" };
+              let updatedBoard: StarSystemBoardState = { ...board, operatives: nextOps };
+              for (const tid of [...touchedEnvIds].sort(compareOrdinal)) {
+                updatedBoard = applyMissionStackContagion(updatedBoard, tid, activeRole);
+              }
+              const prunedAfterReorg = pruneMissionGroupsToActiveMembers({
+                ...state,
+                board: updatedBoard,
+              });
+              updatedBoard = requireBoard(prunedAfterReorg);
+
+              if (!confirmAll && envId !== undefined) {
+                const nextDone = prevDone.includes(envId) ? prevDone : [...prevDone, envId];
+                const doneSet = new Set(nextDone);
+                const remainingReorgEnvs = Object.keys(updatedBoard.environs)
+                  .sort(compareOrdinal)
+                  .filter((eid) => {
+                    if (doneSet.has(eid)) return false;
+                    const hasMil = getOnMapUnitsInEnviron(updatedBoard, eid, activeRole).length > 0;
+                    const hasOps = getOperativesInEnviron(updatedBoard, eid, activeRole).some(
+                      (o) => o.lane === "mission_stack" || o.lane === "military_stack",
+                    );
+                    return hasMil && hasOps;
+                  });
+                if (remainingReorgEnvs.length > 0) {
+                  const nextEnvId = remainingReorgEnvs[0]!;
+                  const reorgState: GameState = {
+                    ...prunedAfterReorg,
+                    board: {
+                      ...updatedBoard,
+                      reorganizedEnvironIds: nextDone,
+                      currentReorgEnvironId: nextEnvId,
+                    } as ExtendedBoardState,
+                  };
+                  const prompted = makePrompt(reorgState, activeRole, "ops.reorganize", {
+                    role: activeRole,
+                    environId: nextEnvId,
+                    planetId: updatedBoard.environs[nextEnvId]!.planetId,
+                    eligibleEnvironIds: remainingReorgEnvs,
+                  });
+                  const allocated = makePhasePromptFrame(prompted.state);
+                  return {
+                    state: allocated.state,
+                    step: {
+                      kind: "await",
+                      frame: allocated.frame,
+                      decision: { mode: "single", prompt: prompted.prompt },
+                    },
+                  };
                 }
               }
-              let updatedBoard = { ...board, operatives: nextOps };
-              if (envId !== undefined) {
-                updatedBoard = applyMissionStackContagion(updatedBoard, envId, activeRole);
-              }
+
+              const {
+                reorganizedEnvironIds: _clearedReorg2,
+                currentReorgEnvironId: _clearedReorgEnv2,
+                ...cleanBoardAfterReorg
+              } = updatedBoard as ExtendedBoardState;
               const nextState: GameState = resetPhaseScopedState(
                 {
-                  ...state,
+                  ...prunedAfterReorg,
                   phase: "reaction",
-                  board: { ...updatedBoard, activeTurnPhase: "reaction" },
+                  board: { ...cleanBoardAfterReorg, activeTurnPhase: "reaction" },
                 },
                 services.context,
                 activeRole,
@@ -1220,6 +1409,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           const prompted = makePrompt(state, activeRole, "ops.move", {
             role: activeRole,
             movedEntityIds: listMovedIds(state),
+            hasInTransitOperatives: hasUnmovedInTransitOps(state),
           });
           const allocated = makePhasePromptFrame(prompted.state);
           return {
@@ -1395,12 +1585,19 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           continue;
         }
 
-        // --- MISSION PHASE (R2-P1-7, R2-P1-8, R2-P1-9: rearrange -> camp.sweep -> assign -> chooseEnviron -> stabilize -> reset popular_surge) ---
+        // --- MISSION PHASE (R-P2-6: rearrange -> camp.sweep -> per-Environ loop: chooseEnviron -> C1 assign -> C2 -> C3 -> Cleanup -> stabilize -> next Environ) ---
         if (board.activeTurnPhase === "mission") {
           const finishMissionPhase = (curState: GameState): GameState => {
             const clearedSurge = resetPopularSurgeOnAllPlanets(curState);
-            const clearedBoard = requireBoard(clearedSurge);
-            const { attemptedCampSweepEnvironIds: _clearedSweeps, ...restBoard } = clearedBoard;
+            const clearedBoard = requireBoard(clearedSurge) as ExtendedBoardState;
+            const {
+              attemptedCampSweepEnvironIds: _clearedSweeps,
+              completedMissionEnvironIds: _clearedMissionEnvs,
+              selectedMissionEnvironId: _clearedSelectedEnv,
+              rejectedMissionCodesByEnviron: _clearedRejectedCodes,
+              missionAssignRetryCount: _clearedAssignRetries,
+              ...restBoard
+            } = clearedBoard;
             return resetPhaseScopedState(
               {
                 ...clearedSurge,
@@ -1410,6 +1607,170 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               services.context,
               activeRole,
             );
+          };
+
+          const findEligibleMissionEnvirons = (curState: GameState): readonly EnvironId[] => {
+            const curBoard = requireBoard(curState) as ExtendedBoardState;
+            const completed = new Set(curBoard.completedMissionEnvironIds ?? []);
+            return Object.keys(curBoard.environs)
+              .sort(compareOrdinal)
+              .filter((eid) => {
+                if (completed.has(eid)) return false;
+                const hasOp = getOperativesInEnviron(curBoard, eid, activeRole, "mission_stack").some(
+                  (op) => !op.disabledThisPhase,
+                );
+                if (hasOp) return true;
+                return activeRole === "insurgent" && isInsurgentCampUsable(curState, eid);
+              });
+          };
+
+          const promptAssignForEnviron = (
+            curState: GameState,
+            targetEnvId: EnvironId,
+          ): ReturnType<PhaseDriver["advance"]> => {
+            const curBoard = requireBoard(curState) as ExtendedBoardState;
+            const envOps = getOperativesInEnviron(curBoard, targetEnvId, activeRole, "mission_stack").filter(
+              (op) => !op.disabledThisPhase,
+            );
+            const campUsableHere =
+              activeRole === "insurgent" && isInsurgentCampUsable(curState, targetEnvId);
+            const reservePoolNonEmpty = Object.values(curBoard.operatives).some(
+              (o) => o.role === activeRole && o.lane === "reserve",
+            );
+            const possessionDeckNonEmpty = Object.values(curBoard.possessions).some(
+              (p) => p.zone === "deck",
+            );
+            const activeOpCount = Object.values(curBoard.operatives).filter(
+              (o) => o.role === activeRole && o.lane !== "eliminated" && o.lane !== "reserve",
+            ).length;
+            const activeOperativesLteStartingCount =
+              activeOpCount <= curBoard.startingOperativeCountByRole[activeRole];
+            const excludedMissionCodes = [
+              ...(curBoard.rejectedMissionCodesByEnviron?.[targetEnvId] ?? []),
+            ].sort(compareOrdinal);
+            const excludedSet = new Set<MissionCode>(excludedMissionCodes);
+            const roleMissions = services.context.campaign.missions.filter(
+              (m) => m.role === activeRole && m.availableTiers.includes(services.context.ruleset.config.tier),
+            );
+            const canCoAssign = envOps.length >= 2 || (envOps.length >= 1 && campUsableHere);
+            const baseCoCodes: readonly MissionCode[] = canCoAssign
+              ? roleMissions
+                  .filter((m) => (m.code === "D" || m.code === "C") && !excludedSet.has(m.code))
+                  .filter((m) =>
+                    buildMissionProfile(
+                      curState,
+                      {
+                        environId: targetEnvId,
+                        missionCode: m.code,
+                        role: activeRole,
+                        memberIds: envOps.map((o) => o.id),
+                        isCamp: envOps.length === 0,
+                      },
+                      services.context,
+                    ).eligible,
+                  )
+                  .map((m) => m.code)
+              : [];
+            const eligibleMissionCodes: MissionCode[] = [];
+            const eligibleCampMissionCodes: MissionCode[] = [];
+            for (const m of roleMissions) {
+              if (excludedSet.has(m.code)) continue;
+              const coCodes = baseCoCodes.filter((c) => c !== m.code);
+              if (
+                envOps.length > 0 &&
+                buildMissionProfile(
+                  curState,
+                  {
+                    environId: targetEnvId,
+                    missionCode: m.code,
+                    role: activeRole,
+                    memberIds: envOps.map((o) => o.id),
+                    isCamp: false,
+                    coAssignedCodesInEnviron: coCodes,
+                  },
+                  services.context,
+                ).eligible
+              ) {
+                eligibleMissionCodes.push(m.code);
+              }
+              if (
+                campUsableHere &&
+                m.allowedForCamp &&
+                buildMissionProfile(
+                  curState,
+                  {
+                    environId: targetEnvId,
+                    missionCode: m.code,
+                    role: activeRole,
+                    memberIds: [],
+                    isCamp: true,
+                    coAssignedCodesInEnviron: coCodes,
+                  },
+                  services.context,
+                ).eligible
+              ) {
+                eligibleCampMissionCodes.push(m.code);
+              }
+            }
+            const stateWithSelection: GameState = {
+              ...curState,
+              board: {
+                ...curBoard,
+                selectedMissionEnvironId: targetEnvId,
+              } as ExtendedBoardState,
+            };
+            const prompted = makePrompt(stateWithSelection, activeRole, "missions.assign", {
+              role: activeRole,
+              environId: targetEnvId,
+              planetId: curBoard.environs[targetEnvId]!.planetId,
+              eligibleEnvironIds: [targetEnvId],
+              eligibleOperativeIds: envOps.map((o) => o.id).sort(compareOrdinal),
+              usableCampEnvironIds: campUsableHere ? [targetEnvId] : [],
+              reservePoolNonEmpty,
+              possessionDeckNonEmpty,
+              activeOperativesLteStartingCount,
+              eligibleMissionCodes: eligibleMissionCodes.sort(compareOrdinal),
+              eligibleCampMissionCodes: eligibleCampMissionCodes.sort(compareOrdinal),
+              excludedMissionCodes,
+            });
+            const allocated = makePhasePromptFrame(prompted.state);
+            return {
+              state: allocated.state,
+              step: {
+                kind: "await",
+                frame: allocated.frame,
+                decision: { mode: "single", prompt: prompted.prompt },
+              },
+            };
+          };
+
+          const promptNextMissionEnvironOrAssign = (
+            curState: GameState,
+            chosenEnvId?: EnvironId,
+          ): ReturnType<PhaseDriver["advance"]> | null => {
+            const eligibleEnvs = findEligibleMissionEnvirons(curState);
+            if (eligibleEnvs.length === 0) return null;
+            if (chosenEnvId === undefined && eligibleEnvs.length >= 2) {
+              const prompted = makePrompt(curState, activeRole, "missions.chooseEnviron", {
+                role: activeRole,
+                eligibleEnvironIds: eligibleEnvs,
+                remainingEnvironIds: eligibleEnvs,
+              });
+              const allocated = makePhasePromptFrame(prompted.state);
+              return {
+                state: allocated.state,
+                step: {
+                  kind: "await",
+                  frame: allocated.frame,
+                  decision: { mode: "single", prompt: prompted.prompt },
+                },
+              };
+            }
+            const targetEnvId =
+              chosenEnvId !== undefined && eligibleEnvs.includes(chosenEnvId)
+                ? chosenEnvId
+                : eligibleEnvs[0]!;
+            return promptAssignForEnviron(curState, targetEnvId);
           };
 
           const promptCampSweepOrAssignOrFinish = (
@@ -1483,38 +1844,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               }
             }
 
-            // 3. missions.assign (eligible mission_stack operatives OR usable insurgent_camp)
-            const eligibleMissionOps = Object.values(curBoard.operatives).filter(
-              (op) =>
-                op.role === activeRole &&
-                op.lane === "mission_stack" &&
-                op.environId !== null &&
-                !op.disabledThisPhase,
-            );
-            const usableCampEnvIds =
-              activeRole === "insurgent"
-                ? Object.keys(curBoard.environs)
-                    .sort(compareOrdinal)
-                    .filter((eid) => isInsurgentCampUsable(curState, eid))
-                : [];
-            if (eligibleMissionOps.length > 0 || usableCampEnvIds.length > 0) {
-              const prompted = makePrompt(curState, activeRole, "missions.assign", {
-                role: activeRole,
-                eligibleOperativeIds: eligibleMissionOps.map((o) => o.id).sort(compareOrdinal),
-                usableCampEnvironIds: usableCampEnvIds,
-              });
-              const allocated = makePhasePromptFrame(prompted.state);
-              return {
-                state: allocated.state,
-                step: {
-                  kind: "await",
-                  frame: allocated.frame,
-                  decision: { mode: "single", prompt: prompted.prompt },
-                },
-              };
-            }
-
-            return null;
+            // 3. R-P2-6: Per-Environ Mission Loop (chooseEnviron -> C1 assign for that Environ only)
+            return promptNextMissionEnvironOrAssign(curState);
           };
 
           const launchNextMissionEnviron = (
@@ -1574,8 +1905,10 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           }
 
           if (input?.kind === "child_complete" && input.result.kind === "stabilization") {
-            const nextStep = launchNextMissionEnviron(state);
-            if (nextStep !== null) return nextStep;
+            const nextActiveGroupStep = launchNextMissionEnviron(state);
+            if (nextActiveGroupStep !== null) return nextActiveGroupStep;
+            const nextEnvAssignStep = promptNextMissionEnvironOrAssign(state);
+            if (nextEnvAssignStep !== null) return nextEnvAssignStep;
             state = finishMissionPhase(state);
             input = undefined;
             continue;
@@ -1645,9 +1978,20 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           }
 
           if (input?.kind === "action" && input.action.kind === "missions.chooseEnviron") {
+            if (input.action.payload["pass"] === true) {
+              state = finishMissionPhase(state);
+              input = undefined;
+              continue;
+            }
             const chosenEnvId = input.action.payload["environId"] as EnvironId | undefined;
-            const nextStep = launchNextMissionEnviron(state, chosenEnvId);
-            if (nextStep !== null) return nextStep;
+            // If groups already exist for chosenEnvId (e.g. pre-populated test), launch them; otherwise C1 assign for chosenEnvId only!
+            const activeEnvs = findAllActiveMissionEnvirons(state, activeRole);
+            if (chosenEnvId !== undefined && activeEnvs.some((e) => e.environId === chosenEnvId)) {
+              const nextStep = launchNextMissionEnviron(state, chosenEnvId);
+              if (nextStep !== null) return nextStep;
+            }
+            const nextAssign = promptNextMissionEnvironOrAssign(state, chosenEnvId);
+            if (nextAssign !== null) return nextAssign;
             state = finishMissionPhase(state);
             input = undefined;
             continue;
@@ -1655,6 +1999,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
 
           if (input?.kind === "action" && input.action.kind === "missions.assign") {
             const payload = input.action.payload;
+            const extBoard = board as ExtendedBoardState;
+            const selectedEnvId = extBoard.selectedMissionEnvironId ?? undefined;
             const rawAssignments = payload["assignments"] as
               | readonly {
                   readonly environId: EnvironId;
@@ -1678,18 +2024,53 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             const assignedOpIds = new Set<OperativeId>();
             const usedCodePerEnv = new Set<string>();
             const usedCampPerEnv = new Set<EnvironId>();
+            let attemptedCount = 0;
+            let rejectedCount = 0;
+            let createdCount = 0;
+            const createdEnvIds = new Set<EnvironId>();
+            const rejectedCodes = new Set<MissionCode>();
 
             if (Array.isArray(rawAssignments)) {
+              // TB-P2-2 Pass 1: Validate structural validity & pre-collect co-assigned codes per environ
+              // so [R, D] and [D, R] evaluate identically and the batch commits atomically.
+              interface PreparedAssignment {
+                readonly environId: EnvironId;
+                readonly missionCode: MissionCode;
+                readonly validMembers: readonly OperativeId[];
+                readonly isCamp: boolean;
+                readonly validDeclaredPoss: readonly PossessionId[];
+                readonly targetOpId: OperativeId | null;
+              }
+              const prepared: PreparedAssignment[] = [];
+              const coCodesByEnv = new Map<EnvironId, MissionCode[]>();
+
               for (const asgn of rawAssignments) {
-                if (!validMissionCodes.has(asgn.missionCode)) continue;
+                attemptedCount += 1;
+                if (selectedEnvId !== undefined && asgn.environId !== selectedEnvId) {
+                  rejectedCount += 1;
+                  if (validMissionCodes.has(asgn.missionCode)) rejectedCodes.add(asgn.missionCode);
+                  continue;
+                }
+                if (!validMissionCodes.has(asgn.missionCode)) {
+                  rejectedCount += 1;
+                  continue;
+                }
                 const envCodeKey = `${asgn.environId}:${asgn.missionCode}`;
                 // R2-P1-7: Enforce one-code-per-environ limit!
-                if (usedCodePerEnv.has(envCodeKey)) continue;
+                if (usedCodePerEnv.has(envCodeKey)) {
+                  rejectedCount += 1;
+                  rejectedCodes.add(asgn.missionCode);
+                  continue;
+                }
 
                 const isCamp = asgn.isCamp === true;
                 let validMembers: readonly OperativeId[] = [];
                 if (isCamp) {
-                  if (activeRole !== "insurgent" || usedCampPerEnv.has(asgn.environId)) continue;
+                  if (activeRole !== "insurgent" || usedCampPerEnv.has(asgn.environId)) {
+                    rejectedCount += 1;
+                    rejectedCodes.add(asgn.missionCode);
+                    continue;
+                  }
                 } else {
                   validMembers = (asgn.memberIds ?? []).filter((id: OperativeId) => {
                     if (assignedOpIds.has(id)) return false;
@@ -1702,7 +2083,11 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                       !op.disabledThisPhase
                     );
                   });
-                  if (validMembers.length === 0) continue;
+                  if (validMembers.length === 0) {
+                    rejectedCount += 1;
+                    rejectedCodes.add(asgn.missionCode);
+                    continue;
+                  }
                 }
 
                 // Filter declaredPossessionIds / declaredItemIds to unique owned possessions of group members
@@ -1710,6 +2095,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 const rawAsgnItems =
                   (asgn as { readonly declaredItemIds?: readonly PossessionId[] }).declaredItemIds ??
                   asgn.declaredPossessionIds ??
+                  (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ??
                   [];
                 const validDeclaredPoss = isCamp
                   ? []
@@ -1733,166 +2119,296 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   );
                   if (targetOpId !== null) {
                     if (!detectedEnemies.some((e) => e.id === targetOpId)) {
+                      rejectedCount += 1;
+                      rejectedCodes.add(asgn.missionCode);
                       continue;
                     }
                   } else if (detectedEnemies.length > 0) {
                     targetOpId = detectedEnemies[0]!.id;
                   } else {
+                    rejectedCount += 1;
+                    rejectedCodes.add(asgn.missionCode);
                     continue;
                   }
                 }
 
-                // R2-P1-7: Enforce buildMissionProfile prerequisites!
-                workingState = {
-                  ...workingState,
-                  board: {
-                    ...requireBoard(workingState),
-                    missionGroups: nextGroups,
-                  },
-                };
-                const profile = buildMissionProfile(
-                  workingState,
-                  {
-                    environId: asgn.environId,
-                    missionCode: asgn.missionCode,
-                    role: activeRole,
-                    memberIds: validMembers,
-                    isCamp,
-                    declaredItemIds: validDeclaredPoss,
-                  },
-                  services.context,
-                );
-                if (!profile.eligible) continue;
-
                 for (const id of validMembers) assignedOpIds.add(id);
                 usedCodePerEnv.add(envCodeKey);
                 if (isCamp) usedCampPerEnv.add(asgn.environId);
-
-                const gid = `grp_${activeRole}_${nextEntitySeq}`;
-                nextEntitySeq += 1;
-                nextGroups[gid] = {
-                  id: gid,
-                  role: activeRole,
+                prepared.push({
                   environId: asgn.environId,
                   missionCode: asgn.missionCode,
-                  memberIds: validMembers,
-                  targetOperativeId: targetOpId,
+                  validMembers,
                   isCamp,
-                  declaredPossessionIds: validDeclaredPoss,
-                  accumulatedLetters: 0,
-                  banked: false,
-                  aborted: false,
-                  completed: false,
-                  searchedThisPhase: false,
-                };
+                  validDeclaredPoss,
+                  targetOpId,
+                });
+                const list = coCodesByEnv.get(asgn.environId) ?? [];
+                list.push(asgn.missionCode);
+                coCodesByEnv.set(asgn.environId, list);
               }
-            } else {
-              const targetEnvId = payload["environId"] as EnvironId | undefined;
-              if (targetEnvId !== undefined && board.environs[targetEnvId] !== undefined) {
-                const envOps = getOperativesInEnviron(board, targetEnvId, activeRole, "mission_stack").filter(
-                  (o) => !o.disabledThisPhase,
+
+              // TB-P2-2 Pass 2: Check prerequisites against ALL co-assigned codes in the environ.
+              const approved: PreparedAssignment[] = [];
+              for (const item of prepared) {
+                const coCodes = (coCodesByEnv.get(item.environId) ?? []).filter(
+                  (c) => c !== item.missionCode,
                 );
-                const isCamp = payload["isCamp"] === true;
-                const requestedCode = payload["missionCode"] as MissionCode | undefined;
-                const code =
-                  requestedCode !== undefined && validMissionCodes.has(requestedCode)
-                    ? requestedCode
-                    : selectDefaultMissionCode(state, services.context, targetEnvId, activeRole);
-                const requestedMembers = payload["memberIds"] as readonly OperativeId[] | undefined;
-                const memberIds: readonly OperativeId[] = isCamp
-                  ? []
-                  : Array.isArray(requestedMembers) && requestedMembers.length > 0
-                    ? [...new Set<OperativeId>(requestedMembers)].filter((id) => envOps.some((o) => o.id === id))
-                    : envOps.map((o) => o.id);
-                const memberSet = new Set(memberIds);
-                // RC2-P2-7 & RC3-P1-1: Harmonize declaredItemIds / declaredPossessionIds & filter to group members
-                const rawFallbackItems =
-                  (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ??
-                  (payload["declaredPossessionIds"] as readonly PossessionId[] | undefined) ??
-                  [];
-                const declaredPoss = isCamp
-                  ? []
-                  : [...new Set<PossessionId>(rawFallbackItems)].filter((pid) => {
-                      const pos = board.possessions[pid];
-                      return (
-                        pos !== undefined &&
-                        pos.zone === "owned" &&
-                        pos.ownerOperativeId !== null &&
-                        memberSet.has(pos.ownerOperativeId)
-                      );
-                    });
-                // RC2-P2-7: Validate Assassination targetOperativeId in fallback path (reject remote targets!)
-                let targetOpId = (payload["targetOperativeId"] as OperativeId | null | undefined) ?? null;
-                let targetValid = true;
-                if (code === "A") {
-                  const enemyRole = opponentOf(activeRole);
-                  const detectedEnemies = getOperativesInEnviron(board, targetEnvId, enemyRole).filter(
-                    (o) => o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected),
+                const profile = buildMissionProfile(
+                  workingState,
+                  {
+                    environId: item.environId,
+                    missionCode: item.missionCode,
+                    role: activeRole,
+                    memberIds: item.validMembers,
+                    isCamp: item.isCamp,
+                    declaredItemIds: item.validDeclaredPoss,
+                    coAssignedCodesInEnviron: coCodes,
+                  },
+                  services.context,
+                );
+                if (!profile.eligible) {
+                  rejectedCount += 1;
+                  rejectedCodes.add(item.missionCode);
+                  continue;
+                }
+                approved.push(item);
+              }
+
+              // Commit ONLY if every submitted assignment passed validation & prerequisites.
+              // F9: Canonically sort approved assignments by (environId, missionCode, isCamp)
+              // before allocating generated mission-group IDs so submission order cannot alter RNG.
+              if (rejectedCount === 0) {
+                approved.sort(
+                  (a, b) =>
+                    compareOrdinal(a.environId, b.environId) ||
+                    compareOrdinal(a.missionCode, b.missionCode) ||
+                    Number(a.isCamp) - Number(b.isCamp),
+                );
+                for (const item of approved) {
+                  const gid = `grp_${activeRole}_${nextEntitySeq}`;
+                  if (Object.hasOwn(nextGroups, gid)) {
+                    throw new Error(`Mission group ID collision detected for "${gid}".`);
+                  }
+                  nextEntitySeq = checkedIncrementSafeInt(nextEntitySeq, "nextEntitySeq");
+                  nextGroups[gid] = {
+                    id: gid,
+                    role: activeRole,
+                    environId: item.environId,
+                    missionCode: item.missionCode,
+                    memberIds: item.validMembers,
+                    targetOperativeId: item.targetOpId,
+                    isCamp: item.isCamp,
+                    declaredPossessionIds: item.validDeclaredPoss,
+                    accumulatedLetters: 0,
+                    banked: false,
+                    aborted: false,
+                    completed: false,
+                    searchedThisPhase: false,
+                  };
+                  createdCount += 1;
+                  createdEnvIds.add(item.environId);
+                }
+              }
+            } else if (payload["pass"] !== true) {
+              const targetEnvId =
+                (payload["environId"] as EnvironId | undefined) ?? selectedEnvId;
+              const requestedCode = payload["missionCode"] as MissionCode | undefined;
+              const explicitSingleAttempt =
+                payload["environId"] !== undefined ||
+                requestedCode !== undefined ||
+                payload["isCamp"] === true ||
+                Array.isArray(payload["memberIds"]);
+              if (explicitSingleAttempt) {
+                attemptedCount += 1;
+                if (
+                  targetEnvId === undefined ||
+                  board.environs[targetEnvId] === undefined ||
+                  (selectedEnvId !== undefined && targetEnvId !== selectedEnvId)
+                ) {
+                  rejectedCount += 1;
+                } else {
+                  const envOps = getOperativesInEnviron(board, targetEnvId, activeRole, "mission_stack").filter(
+                    (o) => !o.disabledThisPhase,
                   );
-                  if (targetOpId !== null) {
-                    if (!detectedEnemies.some((e) => e.id === targetOpId)) {
+                  const isCamp = payload["isCamp"] === true;
+                  const code =
+                    requestedCode !== undefined && validMissionCodes.has(requestedCode)
+                      ? requestedCode
+                      : requestedCode === undefined
+                        ? selectDefaultMissionCode(state, services.context, targetEnvId, activeRole)
+                        : null;
+                  const requestedMembers = payload["memberIds"] as readonly OperativeId[] | undefined;
+                  const memberIds: readonly OperativeId[] = isCamp
+                    ? []
+                    : Array.isArray(requestedMembers) && requestedMembers.length > 0
+                      ? [...new Set<OperativeId>(requestedMembers)].filter((id) =>
+                          envOps.some((o) => o.id === id),
+                        )
+                      : envOps.map((o) => o.id);
+                  const memberSet = new Set(memberIds);
+                  // RC2-P2-7 & RC3-P1-1: Harmonize declaredItemIds / declaredPossessionIds & filter to group members
+                  const rawFallbackItems =
+                    (payload["declaredItemIds"] as readonly PossessionId[] | undefined) ??
+                    (payload["declaredPossessionIds"] as readonly PossessionId[] | undefined) ??
+                    [];
+                  const declaredPoss = isCamp
+                    ? []
+                    : [...new Set<PossessionId>(rawFallbackItems)].filter((pid) => {
+                        const pos = board.possessions[pid];
+                        return (
+                          pos !== undefined &&
+                          pos.zone === "owned" &&
+                          pos.ownerOperativeId !== null &&
+                          memberSet.has(pos.ownerOperativeId)
+                        );
+                      });
+                  // RC2-P2-7: Validate Assassination targetOperativeId in fallback path (reject remote targets!)
+                  let targetOpId = (payload["targetOperativeId"] as OperativeId | null | undefined) ?? null;
+                  let targetValid = code !== null;
+                  if (code === "A") {
+                    const enemyRole = opponentOf(activeRole);
+                    const detectedEnemies = getOperativesInEnviron(board, targetEnvId, enemyRole).filter(
+                      (o) => o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected),
+                    );
+                    if (targetOpId !== null) {
+                      if (!detectedEnemies.some((e) => e.id === targetOpId)) {
+                        targetValid = false;
+                      }
+                    } else if (detectedEnemies.length > 0) {
+                      targetOpId = detectedEnemies[0]!.id;
+                    } else {
                       targetValid = false;
                     }
-                  } else if (detectedEnemies.length > 0) {
-                    targetOpId = detectedEnemies[0]!.id;
-                  } else {
-                    targetValid = false;
                   }
-                }
 
-                if (targetValid && (isCamp || memberIds.length > 0)) {
-                  const profile = buildMissionProfile(
-                    state,
-                    {
-                      environId: targetEnvId,
-                      missionCode: code,
-                      role: activeRole,
-                      memberIds,
-                      isCamp,
-                      declaredItemIds: declaredPoss,
-                    },
-                    services.context,
-                  );
-                  if (profile.eligible) {
-                    const gid = `grp_${activeRole}_${nextEntitySeq}`;
-                    nextEntitySeq += 1;
-                    nextGroups[gid] = {
-                      id: gid,
-                      role: activeRole,
-                      environId: targetEnvId,
-                      missionCode: code,
-                      memberIds,
-                      targetOperativeId: targetOpId,
-                      isCamp,
-                      declaredPossessionIds: declaredPoss,
-                      accumulatedLetters: 0,
-                      banked: false,
-                      aborted: false,
-                      completed: false,
-                      searchedThisPhase: false,
-                    };
+                  if (targetValid && code !== null && (isCamp || memberIds.length > 0)) {
+                    const profile = buildMissionProfile(
+                      state,
+                      {
+                        environId: targetEnvId,
+                        missionCode: code,
+                        role: activeRole,
+                        memberIds,
+                        isCamp,
+                        declaredItemIds: declaredPoss,
+                      },
+                      services.context,
+                    );
+                    if (profile.eligible) {
+                      const gid = `grp_${activeRole}_${nextEntitySeq}`;
+                      if (Object.hasOwn(nextGroups, gid)) {
+                        throw new Error(`Mission group ID collision detected for "${gid}".`);
+                      }
+                      nextEntitySeq = checkedIncrementSafeInt(nextEntitySeq, "nextEntitySeq");
+                      nextGroups[gid] = {
+                        id: gid,
+                        role: activeRole,
+                        environId: targetEnvId,
+                        missionCode: code,
+                        memberIds,
+                        targetOperativeId: targetOpId,
+                        isCamp,
+                        declaredPossessionIds: declaredPoss,
+                        accumulatedLetters: 0,
+                        banked: false,
+                        aborted: false,
+                        completed: false,
+                        searchedThisPhase: false,
+                      };
+                      createdCount += 1;
+                      createdEnvIds.add(targetEnvId);
+                    } else {
+                      rejectedCount += 1;
+                      rejectedCodes.add(code);
+                    }
+                  } else {
+                    rejectedCount += 1;
+                    if (code !== null) rejectedCodes.add(code);
                   }
                 }
               }
             }
 
+            // R-P2-3 / TB-P1-2 / TB-P2-2: Atomic rejection with bounded non-looping re-prompt guard.
+            // Never silently drop invalid/ineligible assignments, and never re-issue an identical prompt forever.
+            if (attemptedCount > 0 && rejectedCount > 0) {
+              const retryEnvId = selectedEnvId ?? findEligibleMissionEnvirons(state)[0];
+              if (retryEnvId !== undefined) {
+                const prevRejectedMap = extBoard.rejectedMissionCodesByEnviron ?? {};
+                const prevForEnv = new Set<MissionCode>(prevRejectedMap[retryEnvId] ?? []);
+                for (const c of rejectedCodes) prevForEnv.add(c);
+                const nextRetryCount = (extBoard.missionAssignRetryCount ?? 0) + 1;
+                const retryState: GameState = {
+                  ...state,
+                  board: {
+                    ...board,
+                    rejectedMissionCodesByEnviron: {
+                      ...prevRejectedMap,
+                      [retryEnvId]: [...prevForEnv].sort(compareOrdinal),
+                    },
+                    missionAssignRetryCount: nextRetryCount,
+                  } as ExtendedBoardState,
+                };
+                if (nextRetryCount < 4) {
+                  return promptAssignForEnviron(retryState, retryEnvId);
+                }
+                // Guard tripped after repeated identical rejections -> advance past this environ cleanly.
+              }
+            }
+
+            const prevCompleted = extBoard.completedMissionEnvironIds ?? [];
+            const nextCompletedSet = new Set<EnvironId>(prevCompleted);
+            if (selectedEnvId !== undefined) {
+              nextCompletedSet.add(selectedEnvId);
+            }
+            for (const eid of createdEnvIds) {
+              nextCompletedSet.add(eid);
+            }
+            const nextCompleted = [...nextCompletedSet].sort(compareOrdinal);
+            const {
+              rejectedMissionCodesByEnviron: _prevRejCodes,
+              missionAssignRetryCount: _prevRetries,
+              ...boardWithoutRetryState
+            } = board as ExtendedBoardState;
+            const nextRejectedMap =
+              selectedEnvId !== undefined && _prevRejCodes !== undefined
+                ? Object.fromEntries(
+                    Object.entries(_prevRejCodes).filter(([eid]) => eid !== selectedEnvId),
+                  )
+                : undefined;
+
             const updatedState: GameState = {
               ...state,
               board: {
-                ...board,
+                ...boardWithoutRetryState,
                 missionGroups: nextGroups,
                 allocators: { ...board.allocators, nextEntitySeq },
-              },
+                completedMissionEnvironIds: nextCompleted,
+                selectedMissionEnvironId: null,
+                ...(nextRejectedMap !== undefined && Object.keys(nextRejectedMap).length > 0
+                  ? { rejectedMissionCodesByEnviron: nextRejectedMap }
+                  : {}),
+              } as ExtendedBoardState,
             };
-            const nextStep = launchNextMissionEnviron(updatedState);
-            if (nextStep !== null) return nextStep;
+            const launchEnvId = selectedEnvId ?? [...createdEnvIds].sort(compareOrdinal)[0];
+            if (createdCount > 0) {
+              const nextStep = launchNextMissionEnviron(updatedState, launchEnvId);
+              if (nextStep !== null) return nextStep;
+            }
+
+            // Skipped/passed assigning in this Environ -> advance to next eligible Environ in per-Environ loop!
+            if (selectedEnvId !== undefined) {
+              const nextEnvStep = promptNextMissionEnvironOrAssign(updatedState);
+              if (nextEnvStep !== null) return nextEnvStep;
+            }
 
             state = finishMissionPhase(updatedState);
             input = undefined;
             continue;
           }
 
-          // Entering mission phase: rearrange -> camp.sweep -> missions.assign
+          // Entering mission phase: rearrange -> camp.sweep -> per-Environ loop (chooseEnviron -> assign)
           const entryPrompt = promptCampSweepOrAssignOrFinish(state, false, false);
           if (entryPrompt !== null) return entryPrompt;
 

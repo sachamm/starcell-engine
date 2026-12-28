@@ -3,6 +3,7 @@ import type {
   ActualController,
   CombatMode,
   CombatObjective,
+  CreatureId,
   EntityId,
   EnvironId,
   LoyaltyLevel,
@@ -303,6 +304,16 @@ export interface RulesQuerySet {
     params: {
       readonly environId: EnvironId;
       readonly attempt: "none" | "inactive_only" | "all";
+      readonly activeDefenderIds?: readonly OperativeId[];
+      readonly attackerIds?: readonly OperativeId[];
+      readonly mode?: CombatMode;
+      readonly objective?: CombatObjective;
+      readonly source?: "operatives" | "squad" | "creature" | "hostile_residents" | "security_drones";
+      readonly declaredItemIds?: readonly PossessionId[];
+      readonly column?: number;
+      readonly creatureId?: CreatureId;
+      readonly creatureWounds?: number;
+      readonly round?: number;
     },
   ): Preview<BreakOffPreview>;
 

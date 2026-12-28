@@ -21,7 +21,15 @@ import {
 import { expireRevealGrants } from "../politics/state-helpers.js";
 import { activatePossessionMode } from "../possessions/activation.js";
 import { searchPossessionModifier } from "../possessions/modifiers.js";
-import { lookupSearchTable, oppositeRole } from "../queries/tables.js";
+import { makeFraction, oppositeRole, type SearchTableCell } from "../queries/tables.js";
+import type { Fraction } from "../queries/types.js";
+import {
+  HIDING_ROWS,
+  hidingValueToRowIndex,
+  lookupSearchCell,
+  SEARCH_COLUMNS,
+  searchValueToColumnIndex,
+} from "../tables/search.js";
 
 export interface SearchProfileResult {
   readonly searchValue: number;
@@ -30,10 +38,10 @@ export interface SearchProfileResult {
   readonly environSize: number;
   readonly hidingOperativeCount: number;
   readonly hidingBonus: number;
-  readonly cell: ReturnType<typeof lookupSearchTable>["cell"];
+  readonly cell: SearchTableCell;
   readonly searchColumnLabel: string;
   readonly hidingRowLabel: string;
-  readonly foundProbability: ReturnType<typeof lookupSearchTable>["foundProbability"];
+  readonly foundProbability: Fraction;
   readonly consumesRng: boolean;
 }
 
@@ -117,23 +125,45 @@ export function buildSearchProfile(
     context,
   );
   const hidingBonus = Number(modEval["hidingDelta"] ?? 0);
-  const intelBonus = Number(modEval["intelligenceDelta"] ?? 0);
+  const intelBonusByOwner =
+    (modEval["intelligenceDeltaByOwner"] as Readonly<Record<OperativeId, number>> | undefined) ?? {};
+  const forceIntelBonus = Number(modEval["forceIntelligenceDelta"] ?? 0);
 
+  // R-P2-8: Add owner-keyed item intelligence bonuses to the owner BEFORE taking max() across hiding ops
   let maxIntelligence = 0;
   for (const op of hidingOps) {
     const charDef = findCharacterDef(context.campaign, op.id);
     if (charDef === undefined) continue;
-    const effInt = getEffectiveOperativeStat(op, charDef, "intelligence", {
-      searcherKind: searchType,
-    });
+    const effInt =
+      getEffectiveOperativeStat(op, charDef, "intelligence", {
+        searcherKind: searchType,
+      }) +
+      (intelBonusByOwner[op.id] ?? 0) +
+      forceIntelBonus;
     if (effInt > maxIntelligence) {
       maxIntelligence = effInt;
     }
   }
-  maxIntelligence += intelBonus;
 
   const hidingValue = maxIntelligence + environSize - hidingOperativeCount + hidingBonus;
-  const lookup = lookupSearchTable(searchValue, hidingValue);
+  // R-P2-11: Route live search table lookup through engine/rules/tables/search.ts with tableOverrides
+  const tableCell = lookupSearchCell(searchValue, hidingValue, context.ruleset.config.tableOverrides);
+  const colIdx = searchValueToColumnIndex(searchValue);
+  const rowIdx = hidingValueToRowIndex(hidingValue);
+  const searchColumnLabel = colIdx === null ? "0" : (SEARCH_COLUMNS[colIdx] ?? "23+");
+  const hidingRowLabel = HIDING_ROWS[rowIdx] ?? ">=8";
+  const cell: SearchTableCell =
+    tableCell.kind === "impossible"
+      ? null
+      : tableCell.kind === "auto_found"
+        ? "found"
+        : (tableCell.threshold as 1 | 2 | 3 | 4 | 5 | 6);
+  const foundProbability: Fraction =
+    tableCell.kind === "impossible"
+      ? { numerator: 0, denominator: 1 }
+      : tableCell.kind === "auto_found"
+        ? { numerator: 1, denominator: 1 }
+        : makeFraction(tableCell.threshold, 6);
 
   return {
     searchValue,
@@ -142,11 +172,11 @@ export function buildSearchProfile(
     environSize,
     hidingOperativeCount,
     hidingBonus,
-    cell: lookup.cell,
-    searchColumnLabel: lookup.searchColumnLabel,
-    hidingRowLabel: lookup.hidingRowLabel,
-    foundProbability: lookup.foundProbability,
-    consumesRng: lookup.consumesRng,
+    cell,
+    searchColumnLabel,
+    hidingRowLabel,
+    foundProbability,
+    consumesRng: tableCell.consumesRng,
   };
 }
 
@@ -174,10 +204,14 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
   const board = requireBoard(state);
   const hidingRole = oppositeRole(frame.searchingRole);
 
-  // Check if hiding targets still exist
-  const hidingOps = getOperativesInEnviron(board, frame.targetEnvironId, hidingRole, "mission_stack").filter(
-    (o) => frame.targetGroupId !== null || o.detected,
-  );
+  // R-P2-5: Check if hiding targets still exist, strictly filtered by targetGroupId when searching a group
+  const allMissionOps = getOperativesInEnviron(board, frame.targetEnvironId, hidingRole, "mission_stack");
+  const targetGroup =
+    frame.targetGroupId !== null ? board.missionGroups[frame.targetGroupId] : undefined;
+  const hidingOps =
+    targetGroup !== undefined
+      ? allMissionOps.filter((o) => targetGroup.memberIds.includes(o.id))
+      : allMissionOps.filter((o) => o.detected);
   if (hidingOps.length === 0 || frame.returnStage === "complete") {
     const cleaned = clearSearchRevealGrants(state, services.context, frame.frameId);
     return {
@@ -289,6 +323,9 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
 
       // RC2-P1-2: Validate role, same Environ, non-prisoner lane, and non-disabled status on every searcher AND leader!
       if (searchType === "military") {
+        if (getUnitsInEnviron(board, frame.targetEnvironId, frame.searchingRole).length === 0) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
         if (leaderId !== null) {
           const leaderOp = board.operatives[leaderId];
           const leaderDef = findCharacterDef(services.context.campaign, leaderId);
@@ -404,6 +441,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
         context: {
           frameId: frame.frameId,
           environId: frame.targetEnvironId,
+          targetGroupId: frame.targetGroupId,
           searchType,
           searcherIds,
           leaderId,
@@ -527,7 +565,11 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
     });
     nextState = ev.state;
 
-    if (found) {
+    const squadUnits =
+      searchType === "military"
+        ? getUnitsInEnviron(requireBoard(nextState), frame.targetEnvironId, frame.searchingRole)
+        : [];
+    if (found && (searchType !== "military" || squadUnits.length > 0)) {
       // Push immediate OperativeCombatFrame (optional engage in Search Phase B)
       const combatAlloc = allocateId(nextState, "frame", "opcombat");
       nextState = combatAlloc.state;
@@ -539,10 +581,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
         environId: frame.targetEnvironId,
         attackerRole: frame.searchingRole,
         defenderRole: hidingRole,
-        attackerIds:
-          searchType === "military"
-            ? getUnitsInEnviron(requireBoard(nextState), frame.targetEnvironId, frame.searchingRole).map((u) => u.id)
-            : [...searcherIds],
+        attackerIds: searchType === "military" ? squadUnits.map((u) => u.id) : [...searcherIds],
         defenderIds,
         activeDefenderIds: defenderIds,
         inactiveDefenderIds: [],

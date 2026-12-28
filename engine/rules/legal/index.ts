@@ -5,6 +5,10 @@ import type {
   PublicCatalog,
   VisiblePrompt,
 } from "../../core/client.js";
+import type { MissionCode } from "../../core/ids.js";
+import { classifyReorganizePayload } from "../effects/helpers.js";
+import { oppositeRole } from "../queries/tables.js";
+import { evaluateObservedMissionPrerequisites } from "./mission-prerequisites.js";
 
 type ObservedPlanet = NonNullable<ObservedState["planets"]>[number];
 type ObservedEnviron = ObservedPlanet["environs"][number];
@@ -70,13 +74,77 @@ function makeSimpleBuilder(
   );
 }
 
-function listAllEnvironOptions(view: ObservedState): DecisionOptionEntry[] {
+function resolvePlanetName(catalog: PublicCatalog, planetId: string): string {
+  for (const sys of catalog.systems) {
+    const p = sys.planets.find((x) => x.id === planetId);
+    if (p !== undefined) return p.name;
+  }
+  return planetId;
+}
+
+function resolveEnvironName(catalog: PublicCatalog, environId: string): string {
+  for (const sys of catalog.systems) {
+    for (const p of sys.planets) {
+      const e = p.environs.find((x) => x.id === environId);
+      if (e !== undefined) return e.name;
+    }
+  }
+  return environId;
+}
+
+function resolveEnvironLabel(catalog: PublicCatalog, planetId: string, environId: string): string {
+  return `${resolvePlanetName(catalog, planetId)} — ${resolveEnvironName(catalog, environId)}`;
+}
+
+function resolveOperativeName(catalog: PublicCatalog, operativeId: string): string {
+  return catalog.characters.find((c) => c.id === operativeId)?.name ?? operativeId;
+}
+
+function resolveUnitTemplateName(catalog: PublicCatalog, templateId: string): string {
+  return catalog.units.find((u) => u.id === templateId)?.name ?? templateId;
+}
+
+function resolveUnitLabel(catalog: PublicCatalog, view: ObservedState, unitId: string): string {
+  for (const p of view.planets ?? []) {
+    for (const e of p.environs) {
+      for (const m of e.military) {
+        if (m.kind === "revealed_unit" && m.unitId === unitId) {
+          return `${resolveUnitTemplateName(catalog, m.templateId)} (${unitId})`;
+        }
+      }
+    }
+  }
+  return unitId;
+}
+
+function resolvePossessionName(catalog: PublicCatalog, possessionId: string): string {
+  return catalog.possessions.find((p) => p.id === possessionId)?.name ?? possessionId;
+}
+
+function resolveTransportName(catalog: PublicCatalog, transportId: string): string {
+  return catalog.transports.find((t) => t.id === transportId)?.name ?? transportId;
+}
+
+function stripInternalDraftKeys(
+  draft: Readonly<Record<string, unknown>>,
+  extraStripKeys: readonly string[] = [],
+): Record<string, unknown> {
+  const stripSet = new Set<string>(extraStripKeys);
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(draft)) {
+    if (k.startsWith("_") || stripSet.has(k) || v === undefined) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+function listAllEnvironOptions(view: ObservedState, catalog?: PublicCatalog): DecisionOptionEntry[] {
   const entries: DecisionOptionEntry[] = [];
   for (const p of view.planets ?? []) {
     for (const e of p.environs) {
       entries.push({
         id: e.id,
-        label: `${p.id} / ${e.id}`,
+        label: catalog !== undefined ? resolveEnvironLabel(catalog, p.id, e.id) : `${p.id} / ${e.id}`,
         enabled: true,
         data: { planetId: p.id, environId: e.id },
       });
@@ -604,7 +672,7 @@ export function createIntentKernel(): IntentKernel {
 
         // --- Composed ActionBuilders with real domain validators (R2-P1-1) ---
         case "setup.placeForces": {
-          const allEnvOpts = listAllEnvironOptions(view);
+          const allEnvOpts = listAllEnvironOptions(view, catalog);
           const controlledPlanets = new Set(
             (view.planets ?? [])
               .filter((p) => p.actualController === prompt.role)
@@ -658,26 +726,90 @@ export function createIntentKernel(): IntentKernel {
         case "setup.assignPossessions": {
           const opIds = Array.isArray(ctx["operativeIds"])
             ? (ctx["operativeIds"] as readonly string[])
-            : [];
-          const options: DecisionOptionEntry[] = [
-            { id: "keep_defaults", label: "Keep Starting Possession Assignments", enabled: true, data: { assignments: {} } },
-          ];
-          return makeSimpleBuilder("setup.assignPossessions", "assign_possessions", options, (draft) => {
+            : (view.planets ?? []).flatMap((p) =>
+                p.environs.flatMap((e) =>
+                  e.operatives
+                    .filter((o) => o.role === prompt.role && (o.lane === "mission_stack" || o.lane === "in_transit"))
+                    .map((o) => o.id),
+                ),
+              );
+          const posIds = Array.isArray(ctx["possessionIds"])
+            ? (ctx["possessionIds"] as readonly string[])
+            : [
+                ...new Set(
+                  (view.planets ?? []).flatMap((p) =>
+                    p.environs.flatMap((e) =>
+                      e.operatives
+                        .filter((o) => o.role === prompt.role)
+                        .flatMap((o) => o.ownedPossessionIds ?? []),
+                    ),
+                  ),
+                ),
+              ];
+          const validateAssignPoss = (draft: Readonly<Record<string, unknown>>): string | null => {
             const assignments = draft["assignments"];
             if (assignments !== undefined) {
               if (typeof assignments !== "object" || assignments === null || Array.isArray(assignments)) {
                 return "assignments must be a map of possessionId -> operativeId.";
               }
-              if (opIds.length > 0) {
-                for (const targetOpId of Object.values(assignments as Record<string, unknown>)) {
-                  if (typeof targetOpId !== "string" || !opIds.includes(targetOpId)) {
-                    return `Invalid possession recipient "${String(targetOpId)}".`;
-                  }
+              for (const [pid, targetOpId] of Object.entries(assignments as Record<string, unknown>)) {
+                if (posIds.length > 0 && !posIds.includes(pid)) {
+                  return `Unknown starting possession "${pid}".`;
+                }
+                if (typeof targetOpId !== "string" || (opIds.length > 0 && !opIds.includes(targetOpId))) {
+                  return `Invalid possession recipient "${String(targetOpId)}".`;
                 }
               }
             }
             return null;
-          });
+          };
+          return makeComposedBuilder(
+            "setup.assignPossessions",
+            (draft) => {
+              const err = validateAssignPoss(draft);
+              const existing =
+                typeof draft["assignments"] === "object" &&
+                draft["assignments"] !== null &&
+                !Array.isArray(draft["assignments"])
+                  ? (draft["assignments"] as Readonly<Record<string, string>>)
+                  : {};
+              const options: DecisionOptionEntry[] = [];
+              if (draft["_done"] !== true) {
+                options.push({
+                  id: "confirm",
+                  label:
+                    Object.keys(existing).length === 0
+                      ? "Keep Starting Possession Assignments"
+                      : `Confirm ${Object.keys(existing).length} Possession Assignment(s)`,
+                  enabled: true,
+                  data: { assignments: existing, _done: true },
+                });
+                for (const pid of posIds) {
+                  if (existing[pid] !== undefined) continue;
+                  const posLabel = resolvePossessionName(catalog, pid);
+                  for (const opId of opIds) {
+                    options.push({
+                      id: `assign_${pid}_to_${opId}`,
+                      label: `Assign ${posLabel} to ${resolveOperativeName(catalog, opId)}`,
+                      enabled: true,
+                      data: { assignments: { ...existing, [pid]: opId } },
+                    });
+                  }
+                }
+              }
+              return {
+                step: "assign_possessions",
+                canCommit: err === null,
+                ...(err !== null ? { commitDisabledReason: err } : {}),
+                options,
+              };
+            },
+            (draft) => {
+              if (validateAssignPoss(draft) !== null) return null;
+              const clean = stripInternalDraftKeys(draft, ["assign_possessions"]);
+              return { kind: "setup.assignPossessions", payload: clean };
+            },
+          );
         }
 
         case "turn.heal": {
@@ -747,85 +879,386 @@ export function createIntentKernel(): IntentKernel {
           });
         }
 
-        case "ops.begin_movement":
-          return makeSimpleBuilder(
-            "ops.begin_movement",
-            "begin_movement_composite",
-            listAllEnvironOptions(view),
-            (draft) => {
-              const repairBaseId = draft["repairBaseId"];
-              if (repairBaseId !== undefined && repairBaseId !== null) {
-                if (typeof repairBaseId !== "string") return "repairBaseId must be a planetId or null.";
-                const planet = (view.planets ?? []).find((p) => p.id === repairBaseId);
-                if (planet === undefined) return `Unknown planet "${repairBaseId}".`;
-                if (planet.pdbStatus !== "down") return `Defense base on "${repairBaseId}" is not down.`;
-                const isOdd = view.turn % 2 === 1;
-                if (prompt.role === "insurgent" && !isOdd) {
-                  return "Insurgent may only repair defense bases on odd turns.";
-                }
-                if (prompt.role === "hegemony" && isOdd) {
-                  return "Hegemony may only repair defense bases on even turns.";
-                }
-              }
-              const reductions = draft["voluntaryReductions"];
-              if (reductions !== undefined) {
-                if (!Array.isArray(reductions)) return "voluntaryReductions must be an array.";
-                for (const r of reductions) {
-                  const rec = r as Record<string, unknown>;
-                  const pid = typeof rec?.["planetId"] === "string" ? rec["planetId"] : null;
-                  const lvl = typeof rec?.["newLevel"] === "number" ? rec["newLevel"] : null;
-                  const planet = pid !== null ? (view.planets ?? []).find((p) => p.id === pid) : undefined;
-                  if (planet === undefined || lvl === null) return "Invalid voluntary reduction entry.";
-                  if (planet.actualController !== prompt.role) {
-                    return `Role "${prompt.role}" does not control "${pid}".`;
-                  }
-                  if (lvl < 0 || lvl >= planet.pdbLevel) {
-                    return `Invalid voluntary reduction level ${lvl} for base level ${planet.pdbLevel}.`;
-                  }
-                }
-              }
-              return null;
-            },
-          );
+        case "ops.begin_movement": {
+          interface DueReinfEntry {
+            readonly id: string;
+            readonly unitTemplateId: string;
+            readonly count: number;
+            readonly alternateIfPdbRepairedUnitTemplateId?: string;
+            readonly source?: string;
+          }
+          const rawDue = Array.isArray(ctx["dueReinforcements"])
+            ? (ctx["dueReinforcements"] as readonly Record<string, unknown>[])
+            : [];
+          const dueReinforcements: DueReinfEntry[] = rawDue
+            .filter(
+              (r) =>
+                r !== null &&
+                typeof r === "object" &&
+                typeof r["id"] === "string" &&
+                typeof r["unitTemplateId"] === "string" &&
+                typeof r["count"] === "number" &&
+                r["count"] > 0,
+            )
+            .map((r) => ({
+              id: r["id"] as string,
+              unitTemplateId: r["unitTemplateId"] as string,
+              count: r["count"] as number,
+              ...(typeof r["alternateIfPdbRepairedUnitTemplateId"] === "string"
+                ? { alternateIfPdbRepairedUnitTemplateId: r["alternateIfPdbRepairedUnitTemplateId"] as string }
+                : {}),
+              ...(typeof r["source"] === "string" ? { source: r["source"] as string } : {}),
+            }));
 
-        case "ops.prisoners":
-          return makeSimpleBuilder(
-            "ops.prisoners",
-            "reassign_prisoners",
-            [{ id: "done", label: "Confirm Prisoner Guards", enabled: true, data: { assignments: [] } }],
-            (draft) => {
-              const assignments = draft["assignments"];
-              if (assignments === undefined) return null;
-              if (!Array.isArray(assignments)) return "assignments must be an array.";
-              for (const a of assignments) {
-                const rec = a as Record<string, unknown>;
-                const prisonerId = typeof rec?.["prisonerId"] === "string" ? rec["prisonerId"] : null;
-                const guardId = typeof rec?.["guardId"] === "string" ? rec["guardId"] : null;
-                if (prisonerId === null || guardId === null) return "Invalid prisoner assignment.";
-                const found = findObservedOperative(view, prisonerId);
-                if (found === null || found.op.lane !== "prisoner" || found.op.role === prompt.role) {
-                  return `Invalid prisoner "${prisonerId}".`;
+          const enemyRole = oppositeRole(prompt.role);
+          const legalDestEnvIds = new Set<string>();
+          if (Array.isArray(ctx["eligibleDestinationIds"])) {
+            for (const eid of ctx["eligibleDestinationIds"] as readonly unknown[]) {
+              if (typeof eid === "string") legalDestEnvIds.add(eid);
+            }
+          } else {
+            for (const p of view.planets ?? []) {
+              if (p.actualController === "neither") continue;
+              for (const e of p.environs) {
+                const envDef = getEnvironDef(catalog, e.id);
+                const size = envDef?.size ?? 1;
+                if (p.actualController === enemyRole) {
+                  const hasEnemyMil = e.military.some(
+                    (m) => m.role === enemyRole && (m.kind === "revealed_unit" || m.count > 0),
+                  );
+                  if (hasEnemyMil) continue;
                 }
-                const validOpGuard = found.environ.operatives.some(
-                  (o) =>
-                    o.id === guardId &&
-                    o.role === prompt.role &&
-                    (o.lane === "mission_stack" || o.lane === "military_stack"),
+                const friendlyCount = e.military.reduce(
+                  (sum, m) =>
+                    m.role === prompt.role ? sum + (m.kind === "revealed_unit" ? 1 : m.count) : sum,
+                  0,
                 );
-                const validUnitGuard = found.environ.military.some(
-                  (m) => m.kind === "revealed_unit" && m.unitId === guardId && m.role === prompt.role,
+                if (friendlyCount < size) legalDestEnvIds.add(e.id);
+              }
+            }
+          }
+
+          const isOddTurn = view.turn % 2 === 1;
+          const eligibleRepairPlanetIds = new Set<string>();
+          if (Array.isArray(ctx["eligiblePdbPlanetIds"])) {
+            for (const pid of ctx["eligiblePdbPlanetIds"] as readonly unknown[]) {
+              if (typeof pid === "string") eligibleRepairPlanetIds.add(pid);
+            }
+          } else {
+            for (const p of view.planets ?? []) {
+              if (p.pdbStatus !== "down") continue;
+              if (prompt.role === "insurgent" && isOddTurn) {
+                const hasHegMil = p.environs.some((e) =>
+                  e.military.some((m) => m.role === "hegemony" && (m.kind === "revealed_unit" || m.count > 0)),
                 );
-                if (!validOpGuard && !validUnitGuard) {
-                  return `Guard "${guardId}" is not a valid co-located guard.`;
+                if (p.controlState === "insurgent_controlled" || (p.controlState === "rebellion" && !hasHegMil)) {
+                  eligibleRepairPlanetIds.add(p.id);
+                }
+              } else if (prompt.role === "hegemony" && !isOddTurn && p.actualController === "hegemony") {
+                eligibleRepairPlanetIds.add(p.id);
+              }
+            }
+          }
+
+          const validateBeginMovement = (draft: Readonly<Record<string, unknown>>): string | null => {
+            const repairBaseId = draft["repairBaseId"];
+            if (repairBaseId !== undefined && repairBaseId !== null) {
+              if (typeof repairBaseId !== "string") return "repairBaseId must be a planetId or null.";
+              const planet = (view.planets ?? []).find((p) => p.id === repairBaseId);
+              if (planet === undefined) return `Unknown planet "${repairBaseId}".`;
+              if (planet.pdbStatus !== "down") return `Defense base on "${repairBaseId}" is not down.`;
+              if (prompt.role === "insurgent" && !isOddTurn) {
+                return "Insurgent may only repair defense bases on odd turns.";
+              }
+              if (prompt.role === "hegemony" && isOddTurn) {
+                return "Hegemony may only repair defense bases on even turns.";
+              }
+              if (!eligibleRepairPlanetIds.has(repairBaseId)) {
+                return `Defense base on "${repairBaseId}" is not eligible for repair by ${prompt.role}.`;
+              }
+            }
+            const reductions = draft["voluntaryReductions"];
+            if (reductions !== undefined) {
+              if (!Array.isArray(reductions)) return "voluntaryReductions must be an array.";
+              for (const r of reductions) {
+                const rec = r as Record<string, unknown>;
+                const pid = typeof rec?.["planetId"] === "string" ? rec["planetId"] : null;
+                const lvl = typeof rec?.["newLevel"] === "number" ? rec["newLevel"] : null;
+                const planet = pid !== null ? (view.planets ?? []).find((p) => p.id === pid) : undefined;
+                if (planet === undefined || lvl === null) return "Invalid voluntary reduction entry.";
+                if (planet.actualController !== prompt.role) {
+                  return `Role "${prompt.role}" does not control "${pid}".`;
+                }
+                if (!Number.isInteger(lvl) || lvl < 0 || lvl >= planet.pdbLevel) {
+                  return `Invalid voluntary reduction level ${lvl} for base level ${planet.pdbLevel}.`;
                 }
               }
-              return null;
+            }
+            const placements = draft["placements"];
+            if (placements !== undefined) {
+              if (!Array.isArray(placements)) return "placements must be an array.";
+              const usedByReinf = new Map<string, number>();
+              const addedByEnv = new Map<string, number>();
+              for (const pl of placements) {
+                const rec = pl as Record<string, unknown>;
+                const rid = typeof rec?.["reinforcementId"] === "string" ? rec["reinforcementId"] : null;
+                const eid = typeof rec?.["environId"] === "string" ? rec["environId"] : null;
+                if (rid === null || eid === null) return "Each placement requires reinforcementId and environId.";
+                if (!legalDestEnvIds.has(eid)) {
+                  return `Environ "${eid}" is not a legal reinforcement destination.`;
+                }
+                const envFound = findObservedEnviron(view, eid);
+                const envDef = getEnvironDef(catalog, eid);
+                if (envFound === null || envDef === undefined) return `Unknown environ "${eid}".`;
+                const curFriendly = envFound.environ.military.reduce(
+                  (sum, m) =>
+                    m.role === prompt.role ? sum + (m.kind === "revealed_unit" ? 1 : m.count) : sum,
+                  0,
+                );
+                const nextAdded = (addedByEnv.get(eid) ?? 0) + 1;
+                if (curFriendly + nextAdded > envDef.size) {
+                  return `Placement in "${eid}" exceeds stacking limit (${envDef.size}).`;
+                }
+                addedByEnv.set(eid, nextAdded);
+                if (dueReinforcements.length > 0) {
+                  const def = dueReinforcements.find((d) => d.id === rid);
+                  if (def === undefined) return `Reinforcement "${rid}" is not due this turn.`;
+                  const nextUsed = (usedByReinf.get(rid) ?? 0) + 1;
+                  if (nextUsed > def.count) {
+                    return `Reinforcement "${rid}" placed ${nextUsed} times (max ${def.count}).`;
+                  }
+                  usedByReinf.set(rid, nextUsed);
+                }
+              }
+            }
+            return null;
+          };
+
+          return makeComposedBuilder(
+            "ops.begin_movement",
+            (draft) => {
+              const err = validateBeginMovement(draft);
+              const existingPlacements = Array.isArray(draft["placements"])
+                ? (draft["placements"] as readonly { readonly reinforcementId: string; readonly environId: string }[])
+                : [];
+              const existingReductions = Array.isArray(draft["voluntaryReductions"])
+                ? (draft["voluntaryReductions"] as readonly { readonly planetId: string; readonly newLevel: number }[])
+                : [];
+              const repairBaseId =
+                typeof draft["repairBaseId"] === "string" ? draft["repairBaseId"] : null;
+              const options: DecisionOptionEntry[] = [];
+
+              if (draft["_done"] !== true) {
+                options.push({
+                  id: "confirm",
+                  label:
+                    existingPlacements.length > 0 || repairBaseId !== null || existingReductions.length > 0
+                      ? "Confirm Base & Reinforcement Orders"
+                      : "Confirm Movement Start (No Changes)",
+                  enabled: err === null,
+                  data: { _done: true },
+                });
+
+                // 1. Reinforcement placement options (remaining slots -> legal destinations with stacking room)
+                const placedByReinf = new Map<string, number>();
+                const addedByEnv = new Map<string, number>();
+                for (const pl of existingPlacements) {
+                  placedByReinf.set(pl.reinforcementId, (placedByReinf.get(pl.reinforcementId) ?? 0) + 1);
+                  addedByEnv.set(pl.environId, (addedByEnv.get(pl.environId) ?? 0) + 1);
+                }
+                const nextDue = dueReinforcements.find(
+                  (d) => (placedByReinf.get(d.id) ?? 0) < d.count,
+                );
+                if (nextDue !== undefined) {
+                  const effTplId =
+                    repairBaseId !== null && nextDue.alternateIfPdbRepairedUnitTemplateId !== undefined
+                      ? nextDue.alternateIfPdbRepairedUnitTemplateId
+                      : nextDue.unitTemplateId;
+                  const unitName = resolveUnitTemplateName(catalog, effTplId);
+                  for (const eid of [...legalDestEnvIds].sort()) {
+                    const envFound = findObservedEnviron(view, eid);
+                    const envDef = getEnvironDef(catalog, eid);
+                    if (envFound === null || envDef === undefined) continue;
+                    const curFriendly = envFound.environ.military.reduce(
+                      (sum, m) =>
+                        m.role === prompt.role ? sum + (m.kind === "revealed_unit" ? 1 : m.count) : sum,
+                      0,
+                    );
+                    if (curFriendly + (addedByEnv.get(eid) ?? 0) >= envDef.size) continue;
+                    options.push({
+                      id: `place_${nextDue.id}_in_${eid}`,
+                      label: `Place ${unitName} in ${resolveEnvironLabel(catalog, envFound.planet.id, eid)}`,
+                      enabled: true,
+                      data: {
+                        placements: [...existingPlacements, { reinforcementId: nextDue.id, environId: eid }],
+                      },
+                    });
+                  }
+                }
+
+                // 2. PDB repair options
+                if (repairBaseId === null) {
+                  for (const pid of [...eligibleRepairPlanetIds].sort()) {
+                    options.push({
+                      id: `repair_${pid}`,
+                      label: `Repair Defense Base on ${resolvePlanetName(catalog, pid)}`,
+                      enabled: true,
+                      data: { repairBaseId: pid },
+                    });
+                  }
+                }
+
+                // 3. Voluntary PDB level reduction options (RUL-10)
+                const reducedPlanets = new Set(existingReductions.map((r) => r.planetId));
+                for (const p of view.planets ?? []) {
+                  if (p.actualController !== prompt.role || p.pdbLevel <= 0 || reducedPlanets.has(p.id)) {
+                    continue;
+                  }
+                  const targetLvl = p.pdbLevel - 1;
+                  options.push({
+                    id: `reduce_${p.id}_to_${targetLvl}`,
+                    label: `Voluntarily Reduce ${resolvePlanetName(catalog, p.id)} PDB (${p.pdbLevel} -> ${targetLvl})`,
+                    enabled: true,
+                    data: {
+                      voluntaryReductions: [...existingReductions, { planetId: p.id, newLevel: targetLvl }],
+                    },
+                  });
+                }
+              }
+
+              return {
+                step: "begin_movement_composite",
+                canCommit: err === null,
+                ...(err !== null ? { commitDisabledReason: err } : {}),
+                options,
+              };
+            },
+            (draft) => {
+              if (validateBeginMovement(draft) !== null) return null;
+              const clean = stripInternalDraftKeys(draft, ["begin_movement_composite"]);
+              return { kind: "ops.begin_movement", payload: clean };
             },
           );
+        }
+
+        case "ops.prisoners": {
+          const prisonerIds = Array.isArray(ctx["prisonerIds"])
+            ? (ctx["prisonerIds"] as readonly string[])
+            : (view.planets ?? []).flatMap((p) =>
+                p.environs.flatMap((e) =>
+                  e.operatives
+                    .filter((o) => o.lane === "prisoner" && o.role !== prompt.role)
+                    .map((o) => o.id),
+                ),
+              );
+          const validatePrisoners = (draft: Readonly<Record<string, unknown>>): string | null => {
+            const assignments = draft["assignments"];
+            if (assignments === undefined) return null;
+            if (!Array.isArray(assignments)) return "assignments must be an array.";
+            for (const a of assignments) {
+              const rec = a as Record<string, unknown>;
+              const prisonerId = typeof rec?.["prisonerId"] === "string" ? rec["prisonerId"] : null;
+              const guardId = typeof rec?.["guardId"] === "string" ? rec["guardId"] : null;
+              if (prisonerId === null || guardId === null) return "Invalid prisoner assignment.";
+              const found = findObservedOperative(view, prisonerId);
+              if (found === null || found.op.lane !== "prisoner" || found.op.role === prompt.role) {
+                return `Invalid prisoner "${prisonerId}".`;
+              }
+              const validOpGuard = found.environ.operatives.some(
+                (o) =>
+                  o.id === guardId &&
+                  o.role === prompt.role &&
+                  (o.lane === "mission_stack" || o.lane === "military_stack"),
+              );
+              const validUnitGuard = found.environ.military.some(
+                (m) => m.kind === "revealed_unit" && m.unitId === guardId && m.role === prompt.role,
+              );
+              if (!validOpGuard && !validUnitGuard) {
+                return `Guard "${guardId}" is not a valid co-located guard.`;
+              }
+            }
+            return null;
+          };
+
+          return makeComposedBuilder(
+            "ops.prisoners",
+            (draft) => {
+              const err = validatePrisoners(draft);
+              const existing = Array.isArray(draft["assignments"])
+                ? (draft["assignments"] as readonly { readonly prisonerId: string; readonly guardId: string }[])
+                : [];
+              const assignedPrisoners = new Set(existing.map((a) => a.prisonerId));
+              const options: DecisionOptionEntry[] = [];
+              if (draft["_done"] !== true) {
+                options.push({
+                  id: "done",
+                  label:
+                    existing.length === 0
+                      ? "Keep Current Prisoner Guards"
+                      : `Confirm ${existing.length} Guard Reassignment(s)`,
+                  enabled: true,
+                  data: { assignments: existing, _done: true },
+                });
+                for (const pid of prisonerIds) {
+                  if (assignedPrisoners.has(pid)) continue;
+                  const found = findObservedOperative(view, pid);
+                  if (found === null) continue;
+                  const pName = resolveOperativeName(catalog, pid);
+                  const envLabel = resolveEnvironLabel(catalog, found.planet.id, found.environ.id);
+                  for (const op of found.environ.operatives) {
+                    if (
+                      op.role === prompt.role &&
+                      (op.lane === "mission_stack" || op.lane === "military_stack")
+                    ) {
+                      options.push({
+                        id: `guard_${pid}_by_${op.id}`,
+                        label: `Assign ${resolveOperativeName(catalog, op.id)} to guard ${pName} (${envLabel})`,
+                        enabled: true,
+                        data: {
+                          assignments: [...existing, { prisonerId: pid, guardId: op.id }],
+                        },
+                      });
+                    }
+                  }
+                  for (const m of found.environ.military) {
+                    if (m.kind === "revealed_unit" && m.role === prompt.role) {
+                      options.push({
+                        id: `guard_${pid}_by_${m.unitId}`,
+                        label: `Assign ${resolveUnitTemplateName(catalog, m.templateId)} to guard ${pName} (${envLabel})`,
+                        enabled: true,
+                        data: {
+                          assignments: [...existing, { prisonerId: pid, guardId: m.unitId }],
+                        },
+                      });
+                    }
+                  }
+                }
+              }
+              return {
+                step: "reassign_prisoners",
+                canCommit: err === null,
+                ...(err !== null ? { commitDisabledReason: err } : {}),
+                options,
+              };
+            },
+            (draft) => {
+              if (validatePrisoners(draft) !== null) return null;
+              const clean = stripInternalDraftKeys(draft, ["reassign_prisoners"]);
+              return { kind: "ops.prisoners", payload: clean };
+            },
+          );
+        }
 
         case "ops.move": {
-          const allEnvOpts = listAllEnvironOptions(view);
-          const hasInTransit = (view.planets ?? []).length > 0 && view.turn === 1;
+          const allEnvOpts = listAllEnvironOptions(view, catalog);
+          const hasInTransit =
+            ctx["hasInTransitOperatives"] === true ||
+            (ctx["hasInTransitOperatives"] === undefined &&
+              view.turn === 1 &&
+              prompt.role === "insurgent" &&
+              (view.planets ?? []).every((p) =>
+                p.environs.every((e) => !e.operatives.some((o) => o.role === "insurgent")),
+              ));
           const movedEntityIds = new Set<string>(
             Array.isArray(ctx["movedEntityIds"]) ? (ctx["movedEntityIds"] as readonly string[]) : [],
           );
@@ -1130,43 +1563,155 @@ export function createIntentKernel(): IntentKernel {
         }
 
         case "ops.reorganize": {
+          const promptEnvId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
           const eligibleEnvs = Array.isArray(ctx["eligibleEnvironIds"])
             ? (ctx["eligibleEnvironIds"] as readonly string[])
-            : listAllEnvironOptions(view).map((o) => o.id);
-          return makeSimpleBuilder(
+            : promptEnvId !== null
+              ? [promptEnvId]
+              : listAllEnvironOptions(view, catalog).map((o) => o.id);
+          const targetEnvId = promptEnvId ?? eligibleEnvs[0] ?? null;
+          const targetFound = targetEnvId !== null ? findObservedEnviron(view, targetEnvId) : null;
+          const options: DecisionOptionEntry[] = [];
+
+          if (targetFound !== null) {
+            const envLabel = resolveEnvironLabel(catalog, targetFound.planet.id, targetFound.environ.id);
+            const friendlyOps = targetFound.environ.operatives.filter(
+              (o) => o.role === prompt.role && (o.lane === "mission_stack" || o.lane === "military_stack"),
+            );
+            const curMission = friendlyOps.filter((o) => o.lane === "mission_stack").map((o) => o.id);
+            const curMilitary = friendlyOps.filter((o) => o.lane === "military_stack").map((o) => o.id);
+
+            options.push({
+              id: "keep_env",
+              label: `Keep Current Stacks in ${envLabel}`,
+              enabled: true,
+              data: {
+                environId: targetFound.environ.id,
+                missionStackOperativeIds: curMission,
+                militaryStackOperativeIds: curMilitary,
+              },
+            });
+            for (const op of friendlyOps) {
+              const opName = resolveOperativeName(catalog, op.id);
+              if (op.lane === "military_stack") {
+                options.push({
+                  id: `to_mission_${op.id}`,
+                  label: `Move ${opName} to Mission-Ready in ${envLabel}`,
+                  enabled: true,
+                  data: {
+                    environId: targetFound.environ.id,
+                    missionStackOperativeIds: [...curMission, op.id],
+                    militaryStackOperativeIds: curMilitary.filter((id) => id !== op.id),
+                  },
+                });
+              } else {
+                options.push({
+                  id: `to_military_${op.id}`,
+                  label: `Attach ${opName} to Military Stack in ${envLabel}`,
+                  enabled: true,
+                  data: {
+                    environId: targetFound.environ.id,
+                    missionStackOperativeIds: curMission.filter((id) => id !== op.id),
+                    militaryStackOperativeIds: [...curMilitary, op.id],
+                  },
+                });
+              }
+            }
+            if (friendlyOps.length > 1) {
+              if (curMilitary.length > 0) {
+                options.push({
+                  id: "all_to_mission",
+                  label: `Move All Operatives to Mission-Ready in ${envLabel}`,
+                  enabled: true,
+                  data: {
+                    environId: targetFound.environ.id,
+                    missionStackOperativeIds: friendlyOps.map((o) => o.id),
+                    militaryStackOperativeIds: [],
+                  },
+                });
+              }
+              if (curMission.length > 0) {
+                options.push({
+                  id: "all_to_military",
+                  label: `Attach All Operatives to Military Stack in ${envLabel}`,
+                  enabled: true,
+                  data: {
+                    environId: targetFound.environ.id,
+                    missionStackOperativeIds: [],
+                    militaryStackOperativeIds: friendlyOps.map((o) => o.id),
+                  },
+                });
+              }
+            }
+          }
+          options.push({
+            id: "confirm_all",
+            label: "Confirm All Remaining Stacks",
+            enabled: true,
+            data: { pass: true },
+          });
+
+          const validateReorg = (draft: Readonly<Record<string, unknown>>): string | null => {
+            const reorgClass = classifyReorganizePayload(draft);
+            if (reorgClass.kind === "invalid") return reorgClass.reason;
+            if (reorgClass.kind === "pass") return null;
+            const promptedEnvId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+            const eligibleReorgEnvIds = Array.isArray(ctx["eligibleEnvironIds"])
+              ? (ctx["eligibleEnvironIds"] as readonly unknown[]).filter(
+                  (eid): eid is string => typeof eid === "string",
+                )
+              : null;
+            const envId = typeof draft["environId"] === "string" ? draft["environId"] : null;
+            if (envId === null || envId.length === 0) {
+              return "Reorganize requires the prompted environId or pass: true.";
+            }
+            if (findObservedEnviron(view, envId) === null) {
+              return `Unknown environ "${envId}".`;
+            }
+            if (promptedEnvId !== null && envId !== promptedEnvId) {
+              return `Reorganize must target the prompted environ "${promptedEnvId}".`;
+            }
+            if (eligibleReorgEnvIds !== null && !eligibleReorgEnvIds.includes(envId)) {
+              return `Environ "${envId}" is no longer eligible for reorganization.`;
+            }
+            const mis = Array.isArray(draft["missionStackOperativeIds"])
+              ? (draft["missionStackOperativeIds"] as readonly string[])
+              : [];
+            const mil = Array.isArray(draft["militaryStackOperativeIds"])
+              ? (draft["militaryStackOperativeIds"] as readonly string[])
+              : [];
+            const misSet = new Set(mis);
+            for (const id of mil) {
+              if (misSet.has(id)) {
+                return `Operative "${id}" cannot be in both mission_stack and military_stack.`;
+              }
+            }
+            for (const id of [...mis, ...mil]) {
+              const found = findObservedOperative(view, id);
+              if (found === null || found.op.role !== prompt.role) {
+                return `Operative "${id}" is not a friendly operative.`;
+              }
+              if (found.environ.id !== envId) {
+                return `Operative "${id}" is not in environ "${envId}".`;
+              }
+            }
+            return null;
+          };
+
+          return makeComposedBuilder(
             "ops.reorganize",
-            "reorganize_stacks",
-            [
-              { id: "keep_stacks", label: "Keep Current Stacks", enabled: true, data: {} },
-              ...listAllEnvironOptions(view).filter((o) => eligibleEnvs.includes(o.id)),
-            ],
             (draft) => {
-              const envId = typeof draft["environId"] === "string" ? draft["environId"] : null;
-              if (envId !== null && findObservedEnviron(view, envId) === null) {
-                return `Unknown environ "${envId}".`;
-              }
-              const mis = Array.isArray(draft["missionStackOperativeIds"])
-                ? (draft["missionStackOperativeIds"] as readonly string[])
-                : [];
-              const mil = Array.isArray(draft["militaryStackOperativeIds"])
-                ? (draft["militaryStackOperativeIds"] as readonly string[])
-                : [];
-              const misSet = new Set(mis);
-              for (const id of mil) {
-                if (misSet.has(id)) {
-                  return `Operative "${id}" cannot be in both mission_stack and military_stack.`;
-                }
-              }
-              for (const id of [...mis, ...mil]) {
-                const found = findObservedOperative(view, id);
-                if (found === null || found.op.role !== prompt.role) {
-                  return `Operative "${id}" is not a friendly operative.`;
-                }
-                if (envId !== null && found.environ.id !== envId) {
-                  return `Operative "${id}" is not in environ "${envId}".`;
-                }
-              }
-              return null;
+              const err = validateReorg(draft);
+              return {
+                step: "reorganize_stacks",
+                canCommit: err === null,
+                ...(err !== null ? { commitDisabledReason: err } : {}),
+                options: draft["reorganize_stacks"] !== undefined ? [] : options,
+              };
+            },
+            (draft) => {
+              if (validateReorg(draft) !== null) return null;
+              return { kind: "ops.reorganize", payload: stripInternalDraftKeys(draft, ["reorganize_stacks"]) };
             },
           );
         }
@@ -1280,7 +1825,7 @@ export function createIntentKernel(): IntentKernel {
                   ) {
                     options.push({
                       id: `react_unit_${m.unitId}_to_${destId}`,
-                      label: `React ${m.unitId} -> ${destId}`,
+                      label: `React ${resolveUnitTemplateName(catalog, m.templateId)} -> ${resolveEnvironLabel(catalog, destFound.planet.id, destId)}`,
                       enabled: true,
                       data: { destinationEnvironId: destId, unitId: m.unitId },
                     });
@@ -1296,7 +1841,7 @@ export function createIntentKernel(): IntentKernel {
                 ) {
                   options.push({
                     id: `react_op_${op.id}_to_${destId}`,
-                    label: `React ${op.id} (foot) -> ${destId}`,
+                    label: `React ${resolveOperativeName(catalog, op.id)} (foot) -> ${resolveEnvironLabel(catalog, destFound.planet.id, destId)}`,
                     enabled: true,
                     data: { destinationEnvironId: destId, operativeId: op.id, targetLane: "mission_stack" },
                   });
@@ -1424,9 +1969,13 @@ export function createIntentKernel(): IntentKernel {
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
           const searcherOpIds: string[] = [];
           const eligibleLeaderIds: string[] = [];
+          let hasFriendlyMilitary = envId === null;
           if (envId !== null) {
             const found = findObservedEnviron(view, envId);
             if (found !== null) {
+              hasFriendlyMilitary = found.environ.military.some(
+                (m) => m.role === prompt.role && (m.kind === "revealed_unit" || m.count > 0),
+              );
               for (const op of found.environ.operatives) {
                 if (
                   op.role === prompt.role &&
@@ -1457,11 +2006,13 @@ export function createIntentKernel(): IntentKernel {
             {
               id: "military",
               label: "Military Search (commits all units)",
-              enabled: remaining.includes("military"),
+              enabled: remaining.includes("military") && hasFriendlyMilitary,
               data: { searchType: "military", leaderId: eligibleLeaderIds[0] ?? null },
               ...(!remaining.includes("military")
                 ? { disabledReason: "Military search already conducted in this Environ." }
-                : {}),
+                : !hasFriendlyMilitary
+                  ? { disabledReason: "No friendly military units available in this Environ." }
+                  : {}),
             },
             {
               id: "operative",
@@ -1500,6 +2051,9 @@ export function createIntentKernel(): IntentKernel {
               }
             }
             if (st === "military") {
+              if (!hasFriendlyMilitary) {
+                return "Military search requires at least one friendly military unit in this Environ.";
+              }
               const leaderId = draft["leaderId"];
               if (leaderId !== undefined && leaderId !== null) {
                 if (typeof leaderId !== "string" || consumed.has(leaderId) || !leaderSet.has(leaderId)) {
@@ -1587,26 +2141,10 @@ export function createIntentKernel(): IntentKernel {
             ["on_character_combat", "passive"],
             { environId: envId },
           ).filter((i) => defenderSet.size === 0 || defenderSet.has(i.ownerOperativeId));
-          const validItemIds = new Set(eligibleCombatItems.map((i) => i.possessionId));
+          const uniqueCombatItemIds = [...new Set(eligibleCombatItems.map((i) => i.possessionId))];
+          const validItemIds = new Set(uniqueCombatItemIds);
 
-          const options: DecisionOptionEntry[] = [
-            { id: "none", label: "Stand & Fight", enabled: true, data: { breakOff: "none" } },
-            {
-              id: "inactive_only",
-              label: "Break Off Inactive Only",
-              enabled: breakAllowed,
-              data: { breakOff: "inactive_only" },
-              ...(!breakAllowed ? { disabledReason: "Break-off is prohibited this round." } : {}),
-            },
-            {
-              id: "all",
-              label: "Break Off All (Active + Inactive)",
-              enabled: breakAllowed,
-              data: { breakOff: "all" },
-              ...(!breakAllowed ? { disabledReason: "Break-off is prohibited this round." } : {}),
-            },
-          ];
-          return makeSimpleBuilder("opcombat.posture", "set_combat_posture", options, (draft) => {
+          const validatePosture = (draft: Readonly<Record<string, unknown>>): string | null => {
             const bo = draft["breakOff"];
             if (bo !== undefined && bo !== "none" && bo !== "inactive_only" && bo !== "all") {
               return `Invalid breakOff value "${String(bo)}".`;
@@ -1627,7 +2165,84 @@ export function createIntentKernel(): IntentKernel {
               }
             }
             return validateDeclaredItemIds(draft["declaredItemIds"], validItemIds);
-          });
+          };
+
+          const options: DecisionOptionEntry[] = [
+            {
+              id: "stand_all_active",
+              label: "Stand & Fight (All Active)",
+              enabled: true,
+              data: {
+                breakOff: "none",
+                ...(defenderIds.length > 0 ? { activeDefenderIds: defenderIds } : {}),
+              },
+            },
+            {
+              id: "break_inactive_only",
+              label: "Break Off Inactive Only",
+              enabled: breakAllowed,
+              data: { breakOff: "inactive_only" },
+              ...(!breakAllowed ? { disabledReason: "Break-off is prohibited this round." } : {}),
+            },
+            {
+              id: "break_all",
+              label: "Break Off All (Active + Inactive)",
+              enabled: breakAllowed,
+              data: { breakOff: "all" },
+              ...(!breakAllowed ? { disabledReason: "Break-off is prohibited this round." } : {}),
+            },
+          ];
+
+          // Real Active/Inactive split options when multiple defenders are present
+          if (defenderIds.length > 1) {
+            for (const inactiveId of defenderIds) {
+              const remainingActive = defenderIds.filter((id) => id !== inactiveId);
+              const inactiveName = resolveOperativeName(catalog, inactiveId);
+              options.push({
+                id: `inactive_${inactiveId}`,
+                label: `Keep ${inactiveName} Inactive (${remainingActive.map((id) => resolveOperativeName(catalog, id)).join(", ")} Active)`,
+                enabled: true,
+                data: {
+                  activeDefenderIds: remainingActive,
+                  breakOff: breakAllowed ? "inactive_only" : "none",
+                },
+              });
+            }
+          }
+
+          // Real combat item declaration options
+          for (const posId of uniqueCombatItemIds) {
+            options.push({
+              id: `stand_with_${posId}`,
+              label: `Stand & Fight with ${resolvePossessionName(catalog, posId)}`,
+              enabled: true,
+              data: {
+                breakOff: "none",
+                ...(defenderIds.length > 0 ? { activeDefenderIds: defenderIds } : {}),
+                declaredItemIds: [posId],
+              },
+            });
+          }
+
+          return makeComposedBuilder(
+            "opcombat.posture",
+            (draft) => {
+              const err = validatePosture(draft);
+              return {
+                step: "set_combat_posture",
+                canCommit: err === null,
+                ...(err !== null ? { commitDisabledReason: err } : {}),
+                options: draft["set_combat_posture"] !== undefined ? [] : options,
+              };
+            },
+            (draft) => {
+              if (validatePosture(draft) !== null) return null;
+              return {
+                kind: "opcombat.posture",
+                payload: stripInternalDraftKeys(draft, ["set_combat_posture"]),
+              };
+            },
+          );
         }
 
         // RC1-P1-4 & R2-P1-9: Safe bounded integer validation on requiredWounds (0..100) before iterating!
@@ -1666,7 +2281,7 @@ export function createIntentKernel(): IntentKernel {
             for (const tid of targets) {
               options.push({
                 id: `focus_${tid}`,
-                label: `Assign all ${requiredWounds} wound(s) to ${tid}`,
+                label: `Assign all ${requiredWounds} wound(s) to ${resolveOperativeName(catalog, tid)}`,
                 enabled: true,
                 data: { allocations: { [tid]: requiredWounds } },
               });
@@ -1812,54 +2427,255 @@ export function createIntentKernel(): IntentKernel {
           });
         }
 
-        case "missions.rearrange":
-          return makeSimpleBuilder(
+        case "missions.rearrange": {
+          const computeEffectiveTransportCounts = (
+            trMap: Readonly<Record<string, string>>,
+          ): Map<string, number> => {
+            const ownerByTransport = new Map<string, string>();
+            for (const p of view.planets ?? []) {
+              for (const e of p.environs) {
+                for (const o of e.operatives) {
+                  if (o.role === prompt.role && o.transportId !== null) {
+                    ownerByTransport.set(o.transportId, o.id);
+                  }
+                }
+              }
+            }
+            for (const [trId, targetOpId] of Object.entries(trMap)) {
+              ownerByTransport.set(trId, targetOpId);
+            }
+            const counts = new Map<string, number>();
+            for (const ownerId of ownerByTransport.values()) {
+              counts.set(ownerId, (counts.get(ownerId) ?? 0) + 1);
+            }
+            return counts;
+          };
+
+          const validateRearrange = (draft: Readonly<Record<string, unknown>>): string | null => {
+            const posMap = draft["possessionAssignments"];
+            if (posMap !== undefined) {
+              if (typeof posMap !== "object" || posMap === null || Array.isArray(posMap)) {
+                return "possessionAssignments must be a map.";
+              }
+              if (prompt.role === "hegemony" && Object.keys(posMap).length > 0) {
+                return "Hegemony cannot rearrange possession cards.";
+              }
+              for (const [posId, targetOpId] of Object.entries(posMap as Record<string, unknown>)) {
+                if (typeof targetOpId !== "string") return `Invalid recipient for possession "${posId}".`;
+                const target = findObservedOperative(view, targetOpId);
+                if (
+                  target === null ||
+                  target.op.role !== prompt.role ||
+                  (target.op.lane !== "mission_stack" && target.op.lane !== "military_stack")
+                ) {
+                  return `Operative "${targetOpId}" cannot receive possession "${posId}".`;
+                }
+                const ownerHere = target.environ.operatives.some(
+                  (o) =>
+                    o.role === prompt.role &&
+                    (o.lane === "mission_stack" || o.lane === "military_stack") &&
+                    (o.ownedPossessionIds ?? []).includes(posId),
+                );
+                if (!ownerHere) {
+                  return `Possession "${posId}" is not owned by a co-located friendly operative.`;
+                }
+              }
+            }
+            const trMap = draft["transportAssignments"];
+            if (trMap !== undefined) {
+              if (typeof trMap !== "object" || trMap === null || Array.isArray(trMap)) {
+                return "transportAssignments must be a map.";
+              }
+              const validatedTrMap: Record<string, string> = {};
+              for (const [trId, targetOpId] of Object.entries(trMap as Record<string, unknown>)) {
+                if (typeof targetOpId !== "string") return `Invalid recipient for transport "${trId}".`;
+                const trDef = catalog.transports.find((t) => t.id === trId);
+                if (trDef?.exclusivePilotId !== undefined && trDef.exclusivePilotId !== targetOpId) {
+                  return `Exclusive transport "${trId}" cannot be reassigned.`;
+                }
+                const target = findObservedOperative(view, targetOpId);
+                if (
+                  target === null ||
+                  target.op.role !== prompt.role ||
+                  (target.op.lane !== "mission_stack" && target.op.lane !== "military_stack")
+                ) {
+                  return `Operative "${targetOpId}" cannot receive transport "${trId}".`;
+                }
+                const ownerHere = target.environ.operatives.some(
+                  (o) =>
+                    o.role === prompt.role &&
+                    (o.lane === "mission_stack" || o.lane === "military_stack") &&
+                    o.transportId === trId,
+                );
+                if (!ownerHere) {
+                  return `Transport "${trId}" is not owned by a co-located friendly operative.`;
+                }
+                validatedTrMap[trId] = targetOpId;
+              }
+              const effectiveCounts = computeEffectiveTransportCounts(validatedTrMap);
+              for (const [opId, count] of effectiveCounts.entries()) {
+                if (count > 1) {
+                  return `Operative "${opId}" cannot own more than 1 transport.`;
+                }
+              }
+            }
+            return null;
+          };
+
+          return makeComposedBuilder(
             "missions.rearrange",
-            "rearrange_equipment",
-            [
-              {
-                id: "done",
-                label: "Confirm Equipment",
-                enabled: true,
-                data: { possessionAssignments: {}, transportAssignments: {} },
-              },
-            ],
             (draft) => {
-              const posMap = draft["possessionAssignments"];
-              if (posMap !== undefined) {
-                if (typeof posMap !== "object" || posMap === null || Array.isArray(posMap)) {
-                  return "possessionAssignments must be a map.";
-                }
-                if (prompt.role === "hegemony" && Object.keys(posMap).length > 0) {
-                  return "Hegemony cannot rearrange possession cards.";
+              const err = validateRearrange(draft);
+              const posMap =
+                typeof draft["possessionAssignments"] === "object" &&
+                draft["possessionAssignments"] !== null &&
+                !Array.isArray(draft["possessionAssignments"])
+                  ? (draft["possessionAssignments"] as Readonly<Record<string, string>>)
+                  : {};
+              const trMap =
+                typeof draft["transportAssignments"] === "object" &&
+                draft["transportAssignments"] !== null &&
+                !Array.isArray(draft["transportAssignments"])
+                  ? (draft["transportAssignments"] as Readonly<Record<string, string>>)
+                  : {};
+              const effectiveTransportCounts = computeEffectiveTransportCounts(trMap);
+              const options: DecisionOptionEntry[] = [];
+
+              if (draft["_done"] !== true) {
+                options.push({
+                  id: "done",
+                  label:
+                    Object.keys(posMap).length === 0 && Object.keys(trMap).length === 0
+                      ? "Keep Current Equipment"
+                      : "Confirm Equipment Rearrangement",
+                  enabled: true,
+                  data: { possessionAssignments: posMap, transportAssignments: trMap, _done: true },
+                });
+
+                for (const p of view.planets ?? []) {
+                  for (const e of p.environs) {
+                    const ops = e.operatives.filter(
+                      (o) => o.role === prompt.role && (o.lane === "mission_stack" || o.lane === "military_stack"),
+                    );
+                    if (ops.length < 2) continue;
+                    for (const owner of ops) {
+                      if (prompt.role === "insurgent") {
+                        for (const posId of owner.ownedPossessionIds ?? []) {
+                          if (posMap[posId] !== undefined) continue;
+                          const posName = resolvePossessionName(catalog, posId);
+                          for (const recipient of ops) {
+                            if (recipient.id === owner.id) continue;
+                            options.push({
+                              id: `xfer_pos_${posId}_to_${recipient.id}`,
+                              label: `Transfer ${posName} from ${resolveOperativeName(catalog, owner.id)} to ${resolveOperativeName(catalog, recipient.id)}`,
+                              enabled: true,
+                              data: {
+                                possessionAssignments: { ...posMap, [posId]: recipient.id },
+                                transportAssignments: trMap,
+                              },
+                            });
+                          }
+                        }
+                      }
+                      if (owner.transportId !== null && trMap[owner.transportId] === undefined) {
+                        const trDef = catalog.transports.find((t) => t.id === owner.transportId);
+                        if (trDef !== undefined && trDef.exclusivePilotId === undefined) {
+                          const trName = resolveTransportName(catalog, owner.transportId);
+                          for (const recipient of ops) {
+                            if (
+                              recipient.id === owner.id ||
+                              (effectiveTransportCounts.get(recipient.id) ?? 0) > 0
+                            ) {
+                              continue;
+                            }
+                            options.push({
+                              id: `xfer_tr_${owner.transportId}_to_${recipient.id}`,
+                              label: `Transfer ${trName} from ${resolveOperativeName(catalog, owner.id)} to ${resolveOperativeName(catalog, recipient.id)}`,
+                              enabled: true,
+                              data: {
+                                possessionAssignments: posMap,
+                                transportAssignments: { ...trMap, [owner.transportId]: recipient.id },
+                              },
+                            });
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
-              const trMap = draft["transportAssignments"];
-              if (trMap !== undefined) {
-                if (typeof trMap !== "object" || trMap === null || Array.isArray(trMap)) {
-                  return "transportAssignments must be a map.";
-                }
-              }
-              return null;
+
+              return {
+                step: "rearrange_equipment",
+                canCommit: err === null,
+                ...(err !== null ? { commitDisabledReason: err } : {}),
+                options,
+              };
+            },
+            (draft) => {
+              if (validateRearrange(draft) !== null) return null;
+              return {
+                kind: "missions.rearrange",
+                payload: stripInternalDraftKeys(draft, ["rearrange_equipment"]),
+              };
             },
           );
+        }
 
         case "missions.assign": {
-          const validCodes = new Set(
-            catalog.missions.filter((m) => m.role === prompt.role).map((m) => m.code),
-          );
-          const defaultCode =
+          const tierMissions = catalog.missions
+            .filter((m) => m.role === prompt.role && m.availableTiers.includes(catalog.ruleset.tier))
+            .sort((a, b) => (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
+          const validCodes = new Set(tierMissions.map((m) => m.code));
+          const defaultCode: MissionCode =
             prompt.role === "insurgent"
-              ? (validCodes.has("D" as never) ? "D" : [...validCodes][0] ?? "D")
-              : (validCodes.has("I" as never) ? "I" : [...validCodes][0] ?? "I");
+              ? (validCodes.has("D") ? "D" : tierMissions[0]?.code ?? "D")
+              : (validCodes.has("I") ? "I" : tierMissions[0]?.code ?? "I");
 
-          // RC3-P2-2: Include missionCode & memberIds in missions.assign options so live previews render accurately!
-          const missionOptions: DecisionOptionEntry[] = [
-            { id: "skip", label: "Skip Missions", enabled: true, data: { assignments: [] } },
-          ];
+          const scopedEnvId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
+          const promptEligibleEnvIds = Array.isArray(ctx["eligibleEnvironIds"])
+            ? (ctx["eligibleEnvironIds"] as readonly string[])
+            : scopedEnvId !== null
+              ? [scopedEnvId]
+              : null;
+          const hostReservePoolNonEmpty =
+            typeof ctx["reservePoolNonEmpty"] === "boolean" ? ctx["reservePoolNonEmpty"] : undefined;
+          const hostPossessionDeckNonEmpty =
+            typeof ctx["possessionDeckNonEmpty"] === "boolean" ? ctx["possessionDeckNonEmpty"] : undefined;
+          const hostActiveOpsLteStarting =
+            typeof ctx["activeOperativesLteStartingCount"] === "boolean"
+              ? ctx["activeOperativesLteStartingCount"]
+              : undefined;
+          const hostExcludedMissionCodes = Array.isArray(ctx["excludedMissionCodes"])
+            ? (ctx["excludedMissionCodes"] as readonly MissionCode[])
+            : undefined;
+          const hostPrereqFlags = {
+            ...(hostReservePoolNonEmpty !== undefined
+              ? { reservePoolNonEmpty: hostReservePoolNonEmpty }
+              : {}),
+            ...(hostPossessionDeckNonEmpty !== undefined
+              ? { possessionDeckNonEmpty: hostPossessionDeckNonEmpty }
+              : {}),
+            ...(hostActiveOpsLteStarting !== undefined
+              ? { activeOperativesLteStartingCount: hostActiveOpsLteStarting }
+              : {}),
+            ...(hostExcludedMissionCodes !== undefined
+              ? { excludedMissionCodes: hostExcludedMissionCodes }
+              : {}),
+          };
+
+          const eligibleEnvEntries: {
+            readonly planetId: string;
+            readonly environId: string;
+            readonly opIds: readonly string[];
+            readonly campUsable: boolean;
+          }[] = [];
           for (const p of view.planets ?? []) {
             for (const e of p.environs) {
-              const eligibleOps = e.operatives
+              if (promptEligibleEnvIds !== null && !promptEligibleEnvIds.includes(e.id)) {
+                continue;
+              }
+              const opIds = e.operatives
                 .filter(
                   (o) =>
                     o.role === prompt.role &&
@@ -1867,20 +2683,31 @@ export function createIntentKernel(): IntentKernel {
                     !o.disabledThisPhase,
                 )
                 .map((o) => o.id);
-              if (eligibleOps.length > 0) {
-                missionOptions.push({
-                  id: e.id,
-                  label: `${p.id} / ${e.id} (${defaultCode}, ${eligibleOps.length} op${eligibleOps.length > 1 ? "s" : ""})`,
-                  enabled: true,
-                  data: {
-                    planetId: p.id,
-                    environId: e.id,
-                    missionCode: defaultCode,
-                    memberIds: eligibleOps,
-                  },
+              const usableCampList = Array.isArray(ctx["usableCampEnvironIds"])
+                ? (ctx["usableCampEnvironIds"] as readonly string[])
+                : null;
+              const campUsable =
+                prompt.role === "insurgent" &&
+                e.hasInsurgentCamp &&
+                (usableCampList === null || usableCampList.includes(e.id));
+              if (opIds.length > 0 || campUsable) {
+                eligibleEnvEntries.push({
+                  planetId: p.id,
+                  environId: e.id,
+                  opIds,
+                  campUsable,
                 });
               }
             }
+          }
+
+          interface MissionAssignmentDraft {
+            readonly environId: string;
+            readonly missionCode: MissionCode;
+            readonly memberIds: readonly string[];
+            readonly isCamp?: boolean;
+            readonly targetOperativeId?: string | null;
+            readonly declaredPossessionIds?: readonly string[];
           }
 
           const validateSingleMissionAssignment = (
@@ -1891,10 +2718,14 @@ export function createIntentKernel(): IntentKernel {
             targetOpId: unknown,
             rawItems: unknown,
             usedOps: Set<string>,
+            coAssignedCodesInEnviron: readonly MissionCode[],
           ): string | null => {
+            if (scopedEnvId !== null && eid !== scopedEnvId) {
+              return `Mission assignment must target environ "${scopedEnvId}".`;
+            }
             const envFound = findObservedEnviron(view, eid);
             if (envFound === null) return `Unknown environ "${eid}".`;
-            if (!validCodes.has(code as never)) {
+            if (!validCodes.has(code as MissionCode)) {
               return `Mission code "${code}" is not valid for ${prompt.role}.`;
             }
             const memberSet = new Set<string>();
@@ -1921,20 +2752,9 @@ export function createIntentKernel(): IntentKernel {
                 }
               }
             }
-            // RC2-P2-7: Validate Assassination targetOperativeId (reject remote or undetected targets!)
             if (code === "A" && targetOpId !== undefined && targetOpId !== null) {
               if (typeof targetOpId !== "string") return "Invalid targetOperativeId.";
-              const enemyInEnv = envFound.environ.operatives.find(
-                (o) =>
-                  o.id === targetOpId &&
-                  o.role !== prompt.role &&
-                  (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected)),
-              );
-              if (enemyInEnv === undefined) {
-                return `Assassination target "${targetOpId}" is not a detected enemy in "${eid}".`;
-              }
             }
-            // RC2-P2-6, RC2-P2-7, RC3-P1-1: Validate declaredItemIds / declaredPossessionIds (no duplicates, owned by group member)
             if (rawItems !== undefined) {
               if (isCamp && Array.isArray(rawItems) && rawItems.length > 0) {
                 return "Insurgent camp cannot declare operative possessions.";
@@ -1952,79 +2772,515 @@ export function createIntentKernel(): IntentKernel {
               );
               if (err !== null) return err;
             }
+            // R-P2-3 / U-P1-1: Shared prerequisite evaluation!
+            const prereq = evaluateObservedMissionPrerequisites(view, catalog, {
+              environId: eid,
+              missionCode: code as MissionCode,
+              role: prompt.role,
+              memberIds,
+              isCamp,
+              targetOperativeId: typeof targetOpId === "string" ? targetOpId : null,
+              coAssignedCodesInEnviron,
+              ...hostPrereqFlags,
+            });
+            if (!prereq.eligible) {
+              return prereq.reasons[0] ?? `Mission "${code}" prerequisites are not met.`;
+            }
             return null;
           };
 
-          return makeSimpleBuilder(
-            "missions.assign",
-            "assign_missions",
-            missionOptions,
-            (draft) => {
-              const assignments = draft["assignments"];
-              const usedCodePerEnv = new Set<string>();
-              const usedOps = new Set<string>();
-              if (assignments !== undefined) {
-                if (!Array.isArray(assignments)) return "assignments must be an array.";
-                for (const asgn of assignments) {
-                  const rec = asgn as Record<string, unknown>;
-                  const eid = typeof rec?.["environId"] === "string" ? rec["environId"] : null;
-                  const code = typeof rec?.["missionCode"] === "string" ? rec["missionCode"] : null;
-                  if (eid === null || code === null) {
-                    return "Each assignment requires environId and missionCode.";
-                  }
-                  const envCode = `${eid}:${code}`;
-                  if (usedCodePerEnv.has(envCode)) {
-                    return `Duplicate mission code "${code}" in environ "${eid}".`;
-                  }
-                  usedCodePerEnv.add(envCode);
-                  const memberIds = Array.isArray(rec["memberIds"])
-                    ? (rec["memberIds"] as readonly string[])
-                    : [];
-                  const rawItems = rec["declaredItemIds"] ?? rec["declaredPossessionIds"];
-                  const err = validateSingleMissionAssignment(
-                    eid,
-                    code,
-                    rec["isCamp"] === true,
-                    memberIds,
-                    rec["targetOperativeId"],
-                    rawItems,
-                    usedOps,
-                  );
-                  if (err !== null) return err;
+          const validateMissionAssignDraft = (draft: Readonly<Record<string, unknown>>): string | null => {
+            if (draft["pass"] === true) return null;
+            if (
+              draft["_stage"] === "select_mission" ||
+              draft["_stage"] === "select_members" ||
+              draft["_stage"] === "select_target"
+            ) {
+              return "Finish configuring the current mission group or skip.";
+            }
+            const assignments = draft["assignments"];
+            const usedCodePerEnv = new Set<string>();
+            const usedCampPerEnv = new Set<string>();
+            const usedOps = new Set<string>();
+            if (assignments !== undefined) {
+              if (!Array.isArray(assignments)) return "assignments must be an array.";
+              // Pre-collect co-assigned codes per environ (e.g. D/C paired with R)
+              const codesByEnv = new Map<string, MissionCode[]>();
+              for (const asgn of assignments) {
+                const rec = asgn as Record<string, unknown>;
+                const eid = typeof rec?.["environId"] === "string" ? rec["environId"] : null;
+                const code = typeof rec?.["missionCode"] === "string" ? (rec["missionCode"] as MissionCode) : null;
+                if (eid !== null && code !== null) {
+                  const arr = codesByEnv.get(eid) ?? [];
+                  arr.push(code);
+                  codesByEnv.set(eid, arr);
                 }
-                return null;
+              }
+              for (const asgn of assignments) {
+                const rec = asgn as Record<string, unknown>;
+                const eid = typeof rec?.["environId"] === "string" ? rec["environId"] : null;
+                const code = typeof rec?.["missionCode"] === "string" ? rec["missionCode"] : null;
+                if (eid === null || code === null) {
+                  return "Each assignment requires environId and missionCode.";
+                }
+                const envCode = `${eid}:${code}`;
+                if (usedCodePerEnv.has(envCode)) {
+                  return `Duplicate mission code "${code}" in environ "${eid}".`;
+                }
+                usedCodePerEnv.add(envCode);
+                const isCamp = rec["isCamp"] === true;
+                if (isCamp) {
+                  if (usedCampPerEnv.has(eid)) {
+                    return `Insurgent camp in "${eid}" can only perform one mission.`;
+                  }
+                  usedCampPerEnv.add(eid);
+                }
+                const memberIds = Array.isArray(rec["memberIds"])
+                  ? (rec["memberIds"] as readonly string[])
+                  : [];
+                const rawItems = rec["declaredItemIds"] ?? rec["declaredPossessionIds"];
+                const coCodes = (codesByEnv.get(eid) ?? []).filter((c) => c !== code);
+                const err = validateSingleMissionAssignment(
+                  eid,
+                  code,
+                  isCamp,
+                  memberIds,
+                  rec["targetOperativeId"],
+                  rawItems,
+                  usedOps,
+                  coCodes,
+                );
+                if (err !== null) return err;
+              }
+              return null;
+            }
+
+            // Direct single-assignment fallback payload compatibility
+            const eid = typeof draft["environId"] === "string" ? draft["environId"] : null;
+            if (eid === null) {
+              return "Select an environ and mission or skip missions.";
+            }
+            const envFound = findObservedEnviron(view, eid);
+            if (envFound === null) return `Unknown environ "${eid}".`;
+            const code =
+              typeof draft["missionCode"] === "string" ? draft["missionCode"] : defaultCode;
+            const isCamp = draft["isCamp"] === true;
+            const memberIds = Array.isArray(draft["memberIds"])
+              ? (draft["memberIds"] as readonly string[])
+              : envFound.environ.operatives
+                  .filter(
+                    (o) =>
+                      o.role === prompt.role &&
+                      o.lane === "mission_stack" &&
+                      !o.disabledThisPhase,
+                  )
+                  .map((o) => o.id);
+            const rawItems = draft["declaredItemIds"] ?? draft["declaredPossessionIds"];
+            return validateSingleMissionAssignment(
+              eid,
+              code,
+              isCamp,
+              memberIds,
+              draft["targetOperativeId"],
+              rawItems,
+              usedOps,
+              [],
+            );
+          };
+
+          const autoEnvId =
+            scopedEnvId ?? (eligibleEnvEntries.length === 1 ? eligibleEnvEntries[0]!.environId : null);
+
+          return makeComposedBuilder(
+            "missions.assign",
+            (draft) => {
+              const existingAssignments = Array.isArray(draft["assignments"])
+                ? (draft["assignments"] as readonly MissionAssignmentDraft[])
+                : [];
+              const stage =
+                typeof draft["_stage"] === "string"
+                  ? draft["_stage"]
+                  : Array.isArray(draft["assignments"]) ||
+                      typeof draft["environId"] === "string" ||
+                      draft["pass"] === true
+                    ? "done"
+                    : autoEnvId !== null
+                      ? "select_mission"
+                      : "select_environ";
+
+              if (stage === "done") {
+                const err = validateMissionAssignDraft(draft);
+                return {
+                  step: "confirm_or_add",
+                  canCommit: err === null,
+                  ...(err !== null ? { commitDisabledReason: err } : {}),
+                  options: [],
+                };
               }
 
-              // RC2-P2-7: Validate fallback single-environ missions.assign payload!
-              const eid = typeof draft["environId"] === "string" ? draft["environId"] : null;
-              if (eid === null) {
-                return Object.keys(draft).length === 0 ? "Select an environ or skip missions." : null;
+              // Step 1: Select Environ (skipped automatically when scoped to 1 environ)
+              if (stage === "select_environ") {
+                const envOpts: DecisionOptionEntry[] = [
+                  {
+                    id: "skip",
+                    label: "Skip Missions",
+                    enabled: true,
+                    data: { assignments: [], _stage: "done" },
+                  },
+                  ...eligibleEnvEntries.map((entry) => ({
+                    id: `env_${entry.environId}`,
+                    label: `${resolveEnvironLabel(catalog, entry.planetId, entry.environId)} (${entry.opIds.length} op${entry.opIds.length === 1 ? "" : "s"}${entry.campUsable ? " + Camp" : ""})`,
+                    enabled: true,
+                    data: { _envId: entry.environId, _stage: "select_mission" },
+                  })),
+                ];
+                return {
+                  step: "select_environ",
+                  canCommit: false,
+                  commitDisabledReason: "Select an environ or skip missions.",
+                  options: envOpts,
+                };
               }
-              const envFound = findObservedEnviron(view, eid);
-              if (envFound === null) return `Unknown environ "${eid}".`;
-              const code =
-                typeof draft["missionCode"] === "string" ? draft["missionCode"] : defaultCode;
-              const isCamp = draft["isCamp"] === true;
-              const memberIds = Array.isArray(draft["memberIds"])
-                ? (draft["memberIds"] as readonly string[])
-                : envFound.environ.operatives
-                    .filter(
-                      (o) =>
-                        o.role === prompt.role &&
-                        o.lane === "mission_stack" &&
-                        !o.disabledThisPhase,
-                    )
-                    .map((o) => o.id);
-              const rawItems = draft["declaredItemIds"] ?? draft["declaredPossessionIds"];
-              return validateSingleMissionAssignment(
-                eid,
-                code,
-                isCamp,
-                memberIds,
-                draft["targetOperativeId"],
-                rawItems,
-                usedOps,
+
+              const curEnvId =
+                (typeof draft["_envId"] === "string" ? draft["_envId"] : null) ?? autoEnvId;
+              const envEntry =
+                curEnvId !== null
+                  ? eligibleEnvEntries.find((e) => e.environId === curEnvId)
+                  : undefined;
+
+              if (curEnvId === null || envEntry === undefined) {
+                const err = validateMissionAssignDraft(draft);
+                return {
+                  step: "assign_missions",
+                  canCommit: err === null,
+                  ...(err !== null ? { commitDisabledReason: err } : {}),
+                  options: [
+                    {
+                      id: "skip",
+                      label: "Skip Missions",
+                      enabled: true,
+                      data: { assignments: [], _stage: "done" },
+                    },
+                  ],
+                };
+              }
+
+              const assignedOpIds = new Set(existingAssignments.flatMap((a) => a.memberIds));
+              const assignedCodesHere = new Set(
+                existingAssignments.filter((a) => a.environId === curEnvId).map((a) => a.missionCode),
               );
+              const campAssignedHere = existingAssignments.some(
+                (a) => a.environId === curEnvId && a.isCamp === true,
+              );
+              const remainingOpIds = envEntry.opIds.filter((id) => !assignedOpIds.has(id));
+              const campRemainingHere = envEntry.campUsable && !campAssignedHere;
+              const coAssignedCodesHere = [...assignedCodesHere];
+
+              // Step 2: Select Mission Code (shows EVERY tier-filtered mission code + disabledReason + camp option)
+              if (stage === "select_mission") {
+                const options: DecisionOptionEntry[] = [
+                  {
+                    id: existingAssignments.length > 0 ? "commit" : "skip",
+                    label:
+                      existingAssignments.length > 0
+                        ? `Commit ${existingAssignments.length} Mission Group(s)`
+                        : "Skip Missions in This Environ",
+                    enabled: true,
+                    data: { assignments: existingAssignments, _stage: "done" },
+                  },
+                ];
+
+                for (const mDef of tierMissions) {
+                  const alreadyUsed = assignedCodesHere.has(mDef.code);
+                  let evalOp = alreadyUsed
+                    ? {
+                        eligible: false,
+                        reasons: [`Mission "${mDef.code}" is already assigned in this Environ.`],
+                      }
+                    : evaluateObservedMissionPrerequisites(view, catalog, {
+                        environId: curEnvId,
+                        missionCode: mDef.code,
+                        role: prompt.role,
+                        memberIds: remainingOpIds,
+                        isCamp: false,
+                        coAssignedCodesInEnviron: coAssignedCodesHere,
+                        ...hostPrereqFlags,
+                      });
+                  if (!alreadyUsed && !evalOp.eligible && remainingOpIds.length > 0) {
+                    for (const opId of remainingOpIds) {
+                      const soloEval = evaluateObservedMissionPrerequisites(view, catalog, {
+                        environId: curEnvId,
+                        missionCode: mDef.code,
+                        role: prompt.role,
+                        memberIds: [opId],
+                        isCamp: false,
+                        coAssignedCodesInEnviron: coAssignedCodesHere,
+                        ...hostPrereqFlags,
+                      });
+                      if (soloEval.eligible) {
+                        evalOp = soloEval;
+                        break;
+                      }
+                      if (remainingOpIds.length > 1) {
+                        const reordered = [opId, ...remainingOpIds.filter((id) => id !== opId)];
+                        const reorderedEval = evaluateObservedMissionPrerequisites(view, catalog, {
+                          environId: curEnvId,
+                          missionCode: mDef.code,
+                          role: prompt.role,
+                          memberIds: reordered,
+                          isCamp: false,
+                          coAssignedCodesInEnviron: coAssignedCodesHere,
+                          ...hostPrereqFlags,
+                        });
+                        if (reorderedEval.eligible) {
+                          evalOp = reorderedEval;
+                          break;
+                        }
+                      }
+                    }
+                  }
+
+                  options.push({
+                    id: `mission_${mDef.code}`,
+                    label: `${mDef.code} — ${mDef.name}`,
+                    enabled: evalOp.eligible && remainingOpIds.length > 0,
+                    data: {
+                      _envId: curEnvId,
+                      _code: mDef.code,
+                      _isCamp: false,
+                      _stage: "select_members",
+                    },
+                    ...(!evalOp.eligible || remainingOpIds.length === 0
+                      ? {
+                          disabledReason:
+                            remainingOpIds.length === 0
+                              ? "No unassigned operatives remain in this Environ."
+                              : evalOp.reasons.join(" "),
+                        }
+                      : {}),
+                  });
+
+                  if (campRemainingHere && mDef.allowedForCamp) {
+                    const evalCamp = alreadyUsed
+                      ? {
+                          eligible: false,
+                          reasons: [`Mission "${mDef.code}" is already assigned in this Environ.`],
+                        }
+                      : evaluateObservedMissionPrerequisites(view, catalog, {
+                          environId: curEnvId,
+                          missionCode: mDef.code,
+                          role: prompt.role,
+                          memberIds: [],
+                          isCamp: true,
+                          coAssignedCodesInEnviron: coAssignedCodesHere,
+                          ...hostPrereqFlags,
+                        });
+                    const campAssignment: MissionAssignmentDraft = {
+                      environId: curEnvId,
+                      missionCode: mDef.code,
+                      memberIds: [],
+                      isCamp: true,
+                    };
+                    options.push({
+                      id: `camp_${mDef.code}`,
+                      label: `${mDef.code} — ${mDef.name} (Insurgent Camp)`,
+                      enabled: evalCamp.eligible,
+                      data: {
+                        assignments: [...existingAssignments, campAssignment],
+                        _envId: curEnvId,
+                        _stage: "confirm_or_add",
+                      },
+                      ...(!evalCamp.eligible ? { disabledReason: evalCamp.reasons.join(" ") } : {}),
+                    });
+                  }
+                }
+
+                return {
+                  step: "select_mission",
+                  canCommit: existingAssignments.length > 0 && validateMissionAssignDraft({ assignments: existingAssignments }) === null,
+                  ...(existingAssignments.length === 0
+                    ? { commitDisabledReason: "Select a mission or skip missions." }
+                    : {}),
+                  options,
+                };
+              }
+
+              // Step 3: Select Members
+              if (stage === "select_members") {
+                const chosenCode = draft["_code"] as MissionCode;
+                const memberCandidates: { readonly id: string; readonly label: string; readonly ids: readonly string[] }[] = [];
+                if (remainingOpIds.length > 0) {
+                  memberCandidates.push({
+                    id: "all_remaining",
+                    label:
+                      remainingOpIds.length === 1
+                        ? resolveOperativeName(catalog, remainingOpIds[0]!)
+                        : `All Remaining (${remainingOpIds.map((id) => resolveOperativeName(catalog, id)).join(", ")})`,
+                    ids: remainingOpIds,
+                  });
+                }
+                if (remainingOpIds.length > 1) {
+                  for (const opId of remainingOpIds) {
+                    memberCandidates.push({
+                      id: `solo_${opId}`,
+                      label: `${resolveOperativeName(catalog, opId)} only`,
+                      ids: [opId],
+                    });
+                  }
+                }
+
+                const options: DecisionOptionEntry[] = memberCandidates.map((cand) => {
+                  let candIds = cand.ids;
+                  let evalCand = evaluateObservedMissionPrerequisites(view, catalog, {
+                    environId: curEnvId,
+                    missionCode: chosenCode,
+                    role: prompt.role,
+                    memberIds: candIds,
+                    isCamp: false,
+                    coAssignedCodesInEnviron: coAssignedCodesHere,
+                    ...hostPrereqFlags,
+                  });
+                  if (cand.id === "all_remaining" && !evalCand.eligible && remainingOpIds.length > 1) {
+                    for (const leadId of remainingOpIds) {
+                      if (leadId === remainingOpIds[0]) continue;
+                      const reordered = [leadId, ...remainingOpIds.filter((id) => id !== leadId)];
+                      const reorderedEval = evaluateObservedMissionPrerequisites(view, catalog, {
+                        environId: curEnvId,
+                        missionCode: chosenCode,
+                        role: prompt.role,
+                        memberIds: reordered,
+                        isCamp: false,
+                        coAssignedCodesInEnviron: coAssignedCodesHere,
+                        ...hostPrereqFlags,
+                      });
+                      if (reorderedEval.eligible) {
+                        candIds = reordered;
+                        evalCand = reorderedEval;
+                        break;
+                      }
+                    }
+                  }
+                  if (chosenCode === "A") {
+                    return {
+                      id: cand.id,
+                      label: cand.label,
+                      enabled: evalCand.eligible,
+                      data: {
+                        _envId: curEnvId,
+                        _code: chosenCode,
+                        _memberIds: candIds,
+                        _stage: "select_target",
+                      },
+                      ...(!evalCand.eligible ? { disabledReason: evalCand.reasons.join(" ") } : {}),
+                    };
+                  }
+                  const nextAsgn: MissionAssignmentDraft = {
+                    environId: curEnvId,
+                    missionCode: chosenCode,
+                    memberIds: candIds,
+                  };
+                  return {
+                    id: cand.id,
+                    label: cand.label,
+                    enabled: evalCand.eligible,
+                    data: {
+                      assignments: [...existingAssignments, nextAsgn],
+                      _envId: curEnvId,
+                      _stage: "confirm_or_add",
+                    },
+                    ...(!evalCand.eligible ? { disabledReason: evalCand.reasons.join(" ") } : {}),
+                  };
+                });
+
+                return {
+                  step: "select_members",
+                  canCommit: false,
+                  commitDisabledReason: "Select operative group members for this mission.",
+                  options,
+                };
+              }
+
+              // Step 4: Select Assassination Target (`A`)
+              if (stage === "select_target") {
+                const chosenCode = draft["_code"] as MissionCode;
+                const chosenMembers = Array.isArray(draft["_memberIds"])
+                  ? (draft["_memberIds"] as readonly string[])
+                  : remainingOpIds;
+                const envFound = findObservedEnviron(view, curEnvId);
+                const enemyRole = oppositeRole(prompt.role);
+                const detectedEnemies =
+                  envFound?.environ.operatives.filter(
+                    (o) =>
+                      o.role === enemyRole &&
+                      (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected)),
+                  ) ?? [];
+                const options: DecisionOptionEntry[] = detectedEnemies.map((enemy) => {
+                  const nextAsgn: MissionAssignmentDraft = {
+                    environId: curEnvId,
+                    missionCode: chosenCode,
+                    memberIds: chosenMembers,
+                    targetOperativeId: enemy.id,
+                  };
+                  return {
+                    id: `target_${enemy.id}`,
+                    label: `Target ${resolveOperativeName(catalog, enemy.id)}`,
+                    enabled: true,
+                    data: {
+                      assignments: [...existingAssignments, nextAsgn],
+                      _envId: curEnvId,
+                      _stage: "confirm_or_add",
+                    },
+                  };
+                });
+                return {
+                  step: "select_target",
+                  canCommit: false,
+                  commitDisabledReason: "Select a detected enemy operative target.",
+                  options,
+                };
+              }
+
+              // Step 5: Confirm or Add Another Mission Group
+              const err = validateMissionAssignDraft({ assignments: existingAssignments });
+              const options: DecisionOptionEntry[] = [
+                {
+                  id: "commit",
+                  label: `Commit ${existingAssignments.length} Mission Assignment(s)`,
+                  enabled: err === null,
+                  data: { assignments: existingAssignments, _stage: "done" },
+                },
+              ];
+              if (remainingOpIds.length > 0 || campRemainingHere) {
+                options.push({
+                  id: "add_another",
+                  label: "Add Another Mission Group",
+                  enabled: true,
+                  data: {
+                    assignments: existingAssignments,
+                    _envId: curEnvId,
+                    _stage: "select_mission",
+                  },
+                });
+              }
+              return {
+                step: "confirm_or_add",
+                canCommit: err === null,
+                ...(err !== null ? { commitDisabledReason: err } : {}),
+                options,
+              };
+            },
+            (draft) => {
+              if (validateMissionAssignDraft(draft) !== null) return null;
+              const clean = stripInternalDraftKeys(draft, [
+                "select_environ",
+                "select_mission",
+                "select_members",
+                "select_target",
+                "confirm_or_add",
+                "assign_missions",
+              ]);
+              return { kind: "missions.assign", payload: clean };
             },
           );
         }
@@ -2035,7 +3291,7 @@ export function createIntentKernel(): IntentKernel {
             : [];
           const options: DecisionOptionEntry[] = eligibleOps.map((opId) => ({
             id: opId,
-            label: `Assign to ${opId}`,
+            label: `Assign to ${resolveOperativeName(catalog, opId)}`,
             enabled: true,
             data: { recipientOperativeId: opId },
           }));
@@ -2065,7 +3321,7 @@ export function createIntentKernel(): IntentKernel {
             if (hegUnitIds.length > 0) {
               options.push({
                 id: `sweep_${eid}`,
-                label: `Sweep camp in ${eid} (${hegUnitIds.length} units)`,
+                label: `Sweep camp in ${resolveEnvironLabel(catalog, found.planet.id, eid)} (${hegUnitIds.length} units)`,
                 enabled: true,
                 data: { environId: eid, revealedUnitIds: hegUnitIds },
               });
@@ -2085,8 +3341,8 @@ export function createIntentKernel(): IntentKernel {
         case "missions.chooseEnviron": {
           const eligibleEnvs = Array.isArray(ctx["eligibleEnvironIds"])
             ? (ctx["eligibleEnvironIds"] as readonly string[])
-            : listAllEnvironOptions(view).map((o) => o.id);
-          const options = listAllEnvironOptions(view).filter((o) => eligibleEnvs.includes(o.id));
+            : listAllEnvironOptions(view, catalog).map((o) => o.id);
+          const options = listAllEnvironOptions(view, catalog).filter((o) => eligibleEnvs.includes(o.id));
           return makeSimpleBuilder("missions.chooseEnviron", "choose_mission_environ", options, (draft) => {
             const eid = draft["environId"];
             if (typeof eid !== "string" || !eligibleEnvs.includes(eid)) {
@@ -2138,12 +3394,65 @@ export function createIntentKernel(): IntentKernel {
           const eligibleTargets = Array.isArray(ctx["eligibleTargetIds"])
             ? (ctx["eligibleTargetIds"] as readonly string[])
             : [];
-          const options: DecisionOptionEntry[] = eligibleTargets.map((tid) => ({
-            id: tid,
-            label: `Target ${tid}`,
-            enabled: true,
-            data: { targetId: tid },
-          }));
+          const required = ctx["requiredCount"];
+          if (typeof required === "number" || Array.isArray(ctx["subvertOptions"])) {
+            const targetKind = ctx["targetKind"];
+            const field = typeof required === "number" && targetKind !== "unit" ? "operativeIds" : "unitIds";
+            const groups = typeof required === "number"
+              ? [{ count: required, unitIds: eligibleTargets }]
+              : ctx["subvertOptions"] as readonly { count: number; unitIds: readonly string[] }[];
+            // A complete subset identifies its option by membership and count.
+            const describe = (draft: Readonly<Record<string, unknown>>): DecisionOptions => {
+              // Preserve single-target actions recorded before counted casualty prompts.
+              if (required === 1 && typeof draft["targetId"] === "string" &&
+                  Object.keys(draft).every((key) => key === "targetId" ||
+                    (key === "choose_mission_target" && draft[key] === draft["targetId"]))) {
+                return { step: field, options: [], canCommit: eligibleTargets.includes(draft["targetId"]) };
+              }
+              const raw = draft[field];
+              const ids: readonly string[] = Array.isArray(raw) ? Array.from(raw) : [];
+              const valid = Object.keys(draft).every((key) => key === field) &&
+                new Set(ids).size === ids.length && ids.every((id) => eligibleTargets.includes(id));
+              const matching = valid ? groups.filter((group) =>
+                ids.length <= group.count && ids.every((id) => group.unitIds.includes(id)),
+              ) : [];
+              const canCommit = matching.some((group) => ids.length === group.count);
+              const options: DecisionOptionEntry[] = [];
+              for (const id of eligibleTargets) {
+                if (ids.includes(id)) continue;
+                const counts = matching.filter((g) => ids.length < g.count && g.unitIds.includes(id))
+                  .map((g) => g.count);
+                if (counts.length === 0) continue;
+                const target = field === "operativeIds"
+                  ? `${targetKind === "operative" ? "Eliminate" : "Free"} ${catalog.characters.find((c) => c.id === id)?.name ?? id}`
+                  : `Remove ${resolveUnitLabel(catalog, view, id)}`;
+                options.push({
+                  id,
+                  label: `${target} (${ids.length + 1} of ${counts.join(" or ")})`,
+                  enabled: true,
+                  data: { [field]: [...ids, id] },
+                });
+              }
+              return {
+                step: field, options, canCommit,
+                ...(!canCommit ? { commitDisabledReason: "Select a complete group of eligible targets." } : {}),
+              };
+            };
+            return makeComposedBuilder("missions.chooseTarget", describe, (draft) =>
+              describe(draft).canCommit ? { kind: "missions.chooseTarget", payload: { ...draft } } : null,
+            );
+          }
+          const options: DecisionOptionEntry[] = eligibleTargets.map((tid) => {
+            const opName = catalog.characters.find((c) => c.id === tid)?.name;
+            const label =
+              opName !== undefined ? `Target ${opName}` : `Target ${resolveUnitLabel(catalog, view, tid)}`;
+            return {
+              id: tid,
+              label,
+              enabled: true,
+              data: { targetId: tid },
+            };
+          });
           return makeSimpleBuilder("missions.chooseTarget", "choose_mission_target", options, (draft) => {
             const tid = draft["targetId"];
             if (typeof tid === "string") {

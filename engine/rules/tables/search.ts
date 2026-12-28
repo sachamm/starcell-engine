@@ -25,7 +25,7 @@ function parseSearchCell(token: string | number): SearchCell {
   if (token === "-") {
     return Object.freeze({ kind: "impossible", consumesRng: false });
   }
-  if (token === "Found") {
+  if (token === "Found" || token === "found") {
     return Object.freeze({ kind: "auto_found", consumesRng: false });
   }
   const threshold = typeof token === "number" ? token : Number(token);

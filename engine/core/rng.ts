@@ -149,8 +149,10 @@ function validateStreamState(raw: unknown, name: RngStreamName): RngStreamState 
   if (((parsed[0]! | parsed[1]! | parsed[2]! | parsed[3]!) >>> 0) === 0) {
     throw new RangeError(`Invalid RNG stream "${name}": all-zero xoshiro128** state is forbidden.`);
   }
-  if (typeof draws !== "number" || !Number.isInteger(draws) || draws < 0) {
-    throw new RangeError(`Invalid RNG stream "${name}": draws must be a non-negative integer.`);
+  if (typeof draws !== "number" || !Number.isSafeInteger(draws) || draws < 0) {
+    throw new RangeError(
+      `Invalid RNG stream "${name}": draws must be a non-negative safe integer.`,
+    );
   }
   return {
     s: [parsed[0]!, parsed[1]!, parsed[2]!, parsed[3]!],
@@ -198,14 +200,21 @@ export function restoreRng(snapshot: unknown): SeededRngState {
     throw new TypeError("Invalid RNG snapshot: missing streams object.");
   }
   const streamsRecord = streamsObj as Record<string, unknown>;
+  const setup = validateStreamState(streamsRecord["setup"], "setup");
+  const dice = validateStreamState(streamsRecord["dice"], "dice");
+  const deck = validateStreamState(streamsRecord["deck"], "deck");
+  const totalDraws = setup.draws + dice.draws + deck.draws;
+  if (!Number.isSafeInteger(totalDraws)) {
+    throw new RangeError("Invalid RNG snapshot: total draws exceed Number.MAX_SAFE_INTEGER.");
+  }
   return {
     algorithm: RNG_ALGORITHM,
     initializationVersion: RNG_INITIALIZATION_VERSION,
     seed: canonicalSeed,
     streams: {
-      setup: validateStreamState(streamsRecord["setup"], "setup"),
-      dice: validateStreamState(streamsRecord["dice"], "dice"),
-      deck: validateStreamState(streamsRecord["deck"], "deck"),
+      setup,
+      dice,
+      deck,
     },
   };
 }
@@ -229,6 +238,19 @@ export function nextUint32(rng: SeededRngState, stream: RngStreamName = "dice"):
   s0 = (s0 ^ s3) >>> 0;
   s2 = (s2 ^ t) >>> 0;
   s3 = rotl32(s3, 11);
+
+  if (
+    !Number.isSafeInteger(current.draws) ||
+    current.draws < 0 ||
+    current.draws >= Number.MAX_SAFE_INTEGER
+  ) {
+    throw new RangeError(`RNG stream "${stream}" draw counter overflow.`);
+  }
+  const currentTotal =
+    rng.streams.setup.draws + rng.streams.dice.draws + rng.streams.deck.draws;
+  if (!Number.isSafeInteger(currentTotal) || currentTotal >= Number.MAX_SAFE_INTEGER) {
+    throw new RangeError("Total RNG draw counter overflow.");
+  }
 
   const nextStream: RngStreamState = {
     s: [s0, s1, s2, s3],

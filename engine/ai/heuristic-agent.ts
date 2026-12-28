@@ -481,8 +481,10 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
         if (isPassAction(action)) {
           return 0;
         }
+        // L-P2-11: Production `base.fire` payloads are `{ fire: true | false }` without `unitIds`;
+        // query `previewDefenseFire` whenever `planetId` is known.
         const unitIds = asStringArray(p["unitIds"]);
-        if (queries !== undefined && planetId !== null && unitIds.length > 0) {
+        if (queries !== undefined && planetId !== null) {
           const df = queries.previewDefenseFire(observed, catalog, {
             planetId: planetId as PlanetId,
             unitIds,
@@ -544,11 +546,23 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
         }
         const searchType = p["searchType"] === "military" ? "military" : "operative";
         const searcherIds = asStringArray(p["searcherIds"]);
-        if (queries !== undefined && environId !== null && searcherIds.length > 0) {
+        const leaderId = asString(p["leaderId"]);
+        const declaredItemIds = asStringArray(p["declaredItemIds"]) as readonly PossessionId[];
+        const targetGroupId = asString(p["targetGroupId"]) ?? asString(prompt.context["targetGroupId"]);
+        // L-P2-11: Production military `search.declare` payloads pass `{ searchType: "military", leaderId }`
+        // without `searcherIds`; invoke `previewSearchOdds` with aligned production fields.
+        if (
+          queries !== undefined &&
+          environId !== null &&
+          (searchType === "military" || searcherIds.length > 0)
+        ) {
           const sp = queries.previewSearchOdds(observed, catalog, {
             environId,
             searchType,
             searcherIds,
+            ...(leaderId !== null ? { leaderId: leaderId as OperativeId } : {}),
+            ...(declaredItemIds.length > 0 ? { declaredItemIds } : {}),
+            ...(targetGroupId !== null ? { targetGroupId } : {}),
           });
           const pFound = extractExactOrMidpoint(sp, (v) => fractionToNumber(v.foundProbability));
           if (pFound !== null) {

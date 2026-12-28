@@ -235,6 +235,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
         count: 1,
         unitForcePointCost: 2,
         deploymentSource: "hq_origin",
+        unitTemplate: { id: "inf_1", role: "insurgent", category: "militia", forcePointCost: 2 },
       }).ok,
       false,
     );
@@ -246,6 +247,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
         count: 1,
         unitForcePointCost: 2,
         deploymentSource: "non_hq_purchase",
+        unitTemplate: { id: "inf_1", role: "insurgent", category: "militia", forcePointCost: 2 },
       }).ok,
       true,
     );
@@ -256,6 +258,7 @@ describe("Province FSM, Landings, Determined Assault, Economy, Domino, Sovereign
         count: 1,
         unitForcePointCost: 2,
         deploymentSource: "uprising_militia",
+        unitTemplate: { id: "inf_1", role: "insurgent", category: "militia", forcePointCost: 2 },
       }).ok,
       true,
     );

@@ -16,7 +16,7 @@ Every campaign pack is a self-contained directory (or archive) with a root `camp
 │   ├── units/             # Military unit templates (militia, patrol, line, insurgent garrison/mobile, + 0.2.0 space/upkeep/atrocity capabilities)
 │   ├── missions/          # Mission catalog, prerequisites, typed bonus draw formulas, outcomes (+ 0.2.0 draw modes, sovereign/galactic hooks)
 │   ├── events/            # Action deck cards (+ 0.2.0 Galactic Events, Planetary Secrets, Strategic Assignments)
-│   ├── possessions/       # Declarative possessions (faq/as_printed) & transports (optional on 0.1.0; recommended on 0.2.0)
+│   ├── possessions/       # Declarative possessions (faq/as_printed) & transports (optional on 0.1.0; required on 0.2.0)
 │   └── scenarios/         # Scenario setups, RulesetConfig, starting forces, reinforcements, victory rules (+ 0.2.0 HQ mode, closed VictoryConditionAST)
 └── assets/
     ├── SOURCES.md         # Required 1:1 provenance record for all media & theme assets
@@ -26,7 +26,7 @@ Every campaign pack is a self-contained directory (or archive) with a root `camp
 ```
 
 - `defaultPlayerRole` (formerly `defaultPerspective` in early drafts) is the sole canonical manifest key selecting the campaign's default human side (`"insurgent"` or `"hegemony"`).
-- `paths.possessions` is optional on `schemaVersion: "0.1.0"` for backwards compatibility; when omitted, the loader defaults to an empty possessions and transports catalog (`{ possessions: [], transports: [] }`).
+- `paths.possessions` is optional on `schemaVersion: "0.1.0"` for backwards compatibility and **required** on `schemaVersion: "0.2.0"` (enforced in `schemas/campaign-manifest.schema.json`). The loader defaults to an empty catalog (`{ possessions: [], transports: [] }`) **only** when a `"0.1.0"` manifest omits `paths.possessions`; declared catalogs must be present and non-null.
 
 ## JSON Schema Suite (Draft 2020-12)
 
@@ -34,7 +34,7 @@ All **12** schemas live under `schemas/`, use JSON Schema Draft 2020-12 with Ajv
 
 1. `common.schema.json` — Shared clean-room `$defs` (`EntityId`, `SemVer`, `Role`, `RulesetTier`, `EnvironType`, `ActionDeckSection`, `LoyaltyLevel`, `PlanetControlState`, `PdbLevel`, `PdbStatus`, `CombatMode`, `MissionCode`, `HqMode`, `RelativeAssetPath`, `HexColor`).
 2. `effects.schema.json` — Declarative Condition, Effect, `PossessionMode`, `ModeDurability`, `ActivationWindow`, and `BonusDrawFormula` DSL (zero executable code).
-3. `campaign-manifest.schema.json` — Root `campaign.json` manifest accepting both `schemaVersion: "0.1.0"` and `"0.2.0"` (including optional `paths.possessions` and `paths.assets`).
+3. `campaign-manifest.schema.json` — Root `campaign.json` manifest accepting both `schemaVersion: "0.1.0"` and `"0.2.0"` (`paths.possessions` optional on `0.1.0`, required on `0.2.0`; `paths.assets` optional).
 4. `galaxy.schema.json` — Star systems, planets, environs, `speciesProfiles`, declarative `creatures`, and `sentryFallbacks: { one, two }`. Additive `0.2.0` fields: `provinces`, `provincePolygons`, `populationHomeworlds`, `strategicAssignments`, system `coordinates` / `provinceId` / `spaceRoutes` / `hqForbidden`, planet `taxValue` / `forcePointValue` / `isProvincialCapital` / `isCentralGovernmentSeat` / `starFaringPopulations` / `sovereignId` / `secretEligible` / `assetRefs`, and environ `hidingCapacity` / `searchModifier` / `isHqEligible`.
 5. `factions.schema.json` — `insurgent` and `hegemony` faction definitions, `pdbRepairParity`, `unitPoolLimits`, optional `loyaltyLabels`, optional `rebellionSpawnCostTables`, and hex `theme` tokens. Additive `0.2.0` fields: `resourceCap`, `assetRefs` (`crest`, `banner`, `themeTokens`), and `aiPersonalityPresets`.
 6. `characters.schema.json` — Operatives, ratings, `eliteOfficer`, `signatureTransportId`, `tags`, and declarative `traits` (`boostable: boolean`). Additive `0.2.0` fields: `characterClass` (`operative` | `commander` | `sovereign`), `homePlanetIds`, `royalAffiliationIds`, `sovereignConfig`, `sovereigns` top-level catalog, and `assetRefs`.
@@ -42,7 +42,7 @@ All **12** schemas live under `schemas/`, use JSON Schema Draft 2020-12 with Ajv
 8. `missions.schema.json` — Mission definitions with unique `(code, role)`, `assignPrerequisites`, `completionPrerequisites`, `multiLetterBehavior`, typed `bonusDrawFormula`, `outcomesByLetterCount`, `onFailureEffects`, `onAbortEffects`, and `availableTiers`. Additive `0.2.0` fields: `actionDrawMode`, `checkAttribute`, `triggersRebellionOnAbort`, `triggersRebellionOnAttempt`, `disturbsPrisoner`, and `assetRefs`.
 9. `events.schema.json` — `actionCards` with `urban`, `special`, and `wild` sections. Additive `0.2.0` top-level arrays: `galacticEvents`, `planetarySecrets`, and `strategicAssignments`.
 10. `possessions.schema.json` — Possessions (`classificationByProfile` for `faq` and `as_printed`, plus per-mode `ActivationWindow` and `ModeDurability`) and transports (`passengers: 1..16`, `maneuver`, `ignorePilotNavCap`, `tags`, `ownerOperativeId`, `exclusivePilotId`, `reusableReplacementPool`). Additive `0.2.0` fields: `lifecycleMode`, `canBeDamaged`, `nonRepairable`, `repairCost`, `orbitalSecretDetection`, `shields`, `offense`, and `assetRefs`.
-11. `scenarios.schema.json` — `early_uprising` / `late_uprising` scenarios, `RulesetConfig`, `turnLimit`, `activeSystemIds`, optional `planetOverrides`, optional `reserveOperativeIds`, `startingForces`, `reinforcements`, `victorySchedule`, and composable `instantVictory` predicates. Additive `0.2.0` fields: `activeProvinceIds`, `expectedTurnBand`, `assetRefs`, `RulesetConfig` HQ extensions (`hqMode`, `hqConcealmentModifier`, `hqRelocationCooldownPlayerTurns`, `variantProfile`), and closed `victoryConditionAst` (`instantPredicates`, `runningTerritorialSchedule`, `endOfGameScoring` with required `scoringRole: Role` and optional `planetClassWeights`, `terminalPrecedence`).
+11. `scenarios.schema.json` — `early_uprising` / `late_uprising` scenarios, `RulesetConfig` (including bounded flat/nested `tableOverrides` with prototype-key exclusions), `turnLimit`, `activeSystemIds`, optional `planetOverrides`, optional `reserveOperativeIds`, `startingForces`, `reinforcements`, `victorySchedule`, and composable `instantVictory` predicates. Additive `0.2.0` fields: `activeProvinceIds`, `expectedTurnBand`, `assetRefs`, `RulesetConfig` HQ extensions (`hqMode`, `hqConcealmentModifier`, `hqRelocationCooldownPlayerTurns`, `variantProfile`), and closed `victoryConditionAst` (`instantPredicates`, `runningTerritorialSchedule`, `endOfGameScoring` with required `scoringRole: Role` and optional `planetClassWeights`, `terminalPrecedence`).
 12. `theme-tokens.schema.json` — Strict allowlist for `assets/ui/theme-tokens.json` (`--sc-*` custom properties only, `^#[0-9A-Fa-f]{6}$` hex-only values, forbidding retired `#D64045` and any CSS injection).
 
 ## Browser / Node Loader Split

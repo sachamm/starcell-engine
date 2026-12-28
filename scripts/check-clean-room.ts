@@ -402,10 +402,11 @@ export function scanContentForCleanRoomViolations(
     );
   }
 
+  const lowerNormalizedPath = normalizedPath.toLowerCase();
   if (
-    normalizedPath.endsWith(".json") &&
-    normalizedPath !== "package.json" &&
-    normalizedPath !== "package-lock.json"
+    lowerNormalizedPath.endsWith(".json") &&
+    lowerNormalizedPath !== "package.json" &&
+    lowerNormalizedPath !== "package-lock.json"
   ) {
     try {
       const parsed: unknown = JSON.parse(content);

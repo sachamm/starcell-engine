@@ -49,15 +49,26 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     await page.keyboard.press("Enter");
     await expect(drawer).toBeHidden();
 
+    // U-P2-6: Focus must NEVER drop to <body> immediately after commit (even while beats are playing)
+    const activeAfterCommit1 = await page.evaluate(() => document.activeElement?.tagName ?? "");
+    expect(activeAfterCommit1).not.toBe("BODY");
+
     // Wait until queue drains and next prompt unlocks
     await expect(page.getByRole("button", { name: /Open End-of-Movement Reorganization/i })).toBeEnabled({
       timeout: 5000,
     });
+
+    // U-P2-4: Separate action-status and beat-announcement ARIA live regions never mask each other
+    await expect(page.getByTestId("aria-live-region")).toContainText("Submitted ops.move.");
+    const beatRegionText = (await page.getByTestId("aria-beat-region").innerText()).trim();
+    expect(beatRegionText.length).toBeGreaterThan(0);
+    expect(beatRegionText).not.toContain("Submitted ops.move.");
+
     await page.getByRole("tab", { name: "Log" }).focus();
     await page.keyboard.press("Enter");
     const normalLogTexts = await page.locator('[data-testid="causal-event-log"] li').allInnerTexts();
 
-    // Run 2: Skip speed
+    // Run 2: Skip speed + U-P2-16 multi-kind keyboard-only completion (ops.move -> ops.reorganize -> missions.assign)
     await page.goto("/?mode=fixtures&preset=u5_full_loop&role=insurgent");
     await page.getByLabel("Playback Speed").selectOption("Skip");
     await page.getByRole("button", { name: "List View" }).focus();
@@ -70,6 +81,7 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     }
     await page.keyboard.press("Enter");
     await expect(page.getByRole("button", { name: /Open End-of-Movement Reorganization/i })).toBeEnabled();
+    expect(await page.evaluate(() => document.activeElement?.tagName ?? "")).not.toBe("BODY");
     await page.getByRole("tab", { name: "Log" }).focus();
     await page.keyboard.press("Enter");
     const skipLogTexts = await page.locator('[data-testid="causal-event-log"] li').allInnerTexts();
@@ -77,11 +89,43 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     expect(skipLogTexts).toEqual(normalLogTexts);
     expect(skipLogTexts.length).toBe(2);
 
-    // List View toggle via keyboard shortcut 'l' and table parity check
+    // Complete 2nd kind (ops.reorganize) & 3rd kind (missions.assign) strictly via keyboard
+    await page.keyboard.press("d");
+    await expect(page.getByRole("dialog", { name: "End-of-Movement Reorganization" })).toBeVisible();
+    for (let i = 0; i < 20; i += 1) {
+      const activeText = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+      if (activeText === "Confirm Environ Stacks") break;
+      await page.keyboard.press("Tab");
+    }
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("dialog")).toBeHidden();
+    expect(await page.evaluate(() => document.activeElement?.tagName ?? "")).not.toBe("BODY");
+    await expect(page.getByRole("button", { name: /Open Assign Mission Groups/i })).toBeEnabled();
+
+    await page.keyboard.press("d");
+    await expect(page.getByRole("dialog", { name: "Assign Mission Groups" })).toBeVisible();
+    for (let i = 0; i < 25; i += 1) {
+      const activeText = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+      if (activeText === "Commit Mission Assignments") break;
+      await page.keyboard.press("Tab");
+    }
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("dialog")).toBeHidden();
+    expect(await page.evaluate(() => document.activeElement?.tagName ?? "")).not.toBe("BODY");
+
+    // List View toggle via keyboard shortcut 'l' and U-P2-15 table parity check (Coup Marker, Missions, Camp, Prisoners)
     await page.keyboard.press("l");
-    await expect(page.getByRole("table", { name: "Planets table" })).toBeVisible();
-    await expect(page.getByRole("table", { name: "Environs table" })).toBeVisible();
-    await expect(page.getByRole("table", { name: "Operatives table" })).toBeVisible();
+    const planetsTable = page.getByRole("table", { name: "Planets table" });
+    const environsTable = page.getByRole("table", { name: "Environs table" });
+    const operativesTable = page.getByRole("table", { name: "Operatives table" });
+    await expect(planetsTable).toBeVisible();
+    await expect(environsTable).toBeVisible();
+    await expect(operativesTable).toBeVisible();
+    await expect(planetsTable).toContainText("Coup Marker");
+    await expect(environsTable).toContainText("Missions");
+    await expect(environsTable).toContainText("Insurgent Camp");
+    await expect(environsTable).toContainText("Prisoners");
+    await expect(environsTable).toContainText("Present");
 
     // Help dialog via keyboard shortcut '?': verify Tab focus trap, shortcut suspension, Escape & focus return (R3-P2-9)
     const helpTrigger = page.getByRole("button", { name: "Help and Keyboard Shortcuts" });
@@ -201,10 +245,64 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     });
     expect(Number.parseFloat(transitionDur)).toBeLessThanOrEqual(0.001);
 
-    // 4. Forced colors emulation
-    await page.emulateMedia({ forcedColors: "active" });
-    await expect(page.getByText("Starcell Survey")).toBeVisible();
-    await page.emulateMedia({ forcedColors: "none", reducedMotion: "no-preference" });
+    // 4. U-P2-13 & U-P2-16: Forced colors emulation (both dark and light schemes) with computed WCAG contrast checks
+    for (const scheme of ["dark", "light"] as const) {
+      await page.emulateMedia({ forcedColors: "active", colorScheme: scheme });
+      await expect(page.getByText("Starcell Survey")).toBeVisible();
+      const fcAudit = await page.evaluate(() => {
+        const bodyStyle = getComputedStyle(document.body);
+        const headerEl = document.querySelector(".sp-header")!;
+        const btn = document.querySelector("header.sp-header button:not(:disabled)")!;
+        const primary = document.querySelector("footer.sp-action-bar button.sp-btn-primary")!;
+        const insChip = document.querySelector(".sp-chip-insurgent")!;
+        const hegChip = document.querySelector(".sp-chip-hegemony")!;
+        return {
+          bodyFg: bodyStyle.color,
+          bodyBg: bodyStyle.backgroundColor,
+          headerFg: getComputedStyle(headerEl).color,
+          headerBg: getComputedStyle(headerEl).backgroundColor,
+          btnFg: getComputedStyle(btn).color,
+          btnBg: getComputedStyle(btn).backgroundColor,
+          btnAdjust: getComputedStyle(btn).forcedColorAdjust,
+          primaryFg: getComputedStyle(primary).color,
+          primaryBg: getComputedStyle(primary).backgroundColor,
+          insFg: getComputedStyle(insChip).color,
+          insBg: getComputedStyle(insChip).backgroundColor,
+          insAdjust: getComputedStyle(insChip).forcedColorAdjust,
+          hegFg: getComputedStyle(hegChip).color,
+          hegBg: getComputedStyle(hegChip).backgroundColor,
+          hegAdjust: getComputedStyle(hegChip).forcedColorAdjust,
+        };
+      });
+      expect(fcAudit.btnAdjust).not.toBe("none");
+      expect(fcAudit.insAdjust).not.toBe("none");
+      expect(fcAudit.hegAdjust).not.toBe("none");
+      expect(
+        contrastRatio(parseRgb(fcAudit.bodyFg), parseRgb(fcAudit.bodyBg)),
+        `Forced-colors (${scheme}) body contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(parseRgb(fcAudit.headerFg), parseRgb(fcAudit.headerBg)),
+        `Forced-colors (${scheme}) header contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(parseRgb(fcAudit.btnFg), parseRgb(fcAudit.btnBg)),
+        `Forced-colors (${scheme}) button contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(parseRgb(fcAudit.primaryFg), parseRgb(fcAudit.primaryBg)),
+        `Forced-colors (${scheme}) primary button contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(parseRgb(fcAudit.insFg), parseRgb(fcAudit.insBg)),
+        `Forced-colors (${scheme}) insurgent chip contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(parseRgb(fcAudit.hegFg), parseRgb(fcAudit.hegBg)),
+        `Forced-colors (${scheme}) hegemony chip contrast`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+    await page.emulateMedia({ forcedColors: "none", colorScheme: "dark", reducedMotion: "no-preference" });
 
     // 5. 200% zoom layout safety (640x360 CSS viewport): zero horizontal overflow & panel toggle visible
     await page.setViewportSize({ width: 640, height: 360 });

@@ -10,12 +10,14 @@ import type { GameState, OperativeState, PossessionState, TransportState } from 
 import type { RuleContext } from "../contracts.js";
 import {
   appendDomainEvent,
+  clearDanglingPrisonerGuards,
   findCharacterDef,
   findPossessionDef,
   findTransportDef,
   getActualController,
   getOperativesInEnviron,
   getUnitsInEnviron,
+  pruneMissionGroupsToActiveMembers,
   requireBoard,
 } from "../effects/helpers.js";
 import { oppositeRole } from "../queries/tables.js";
@@ -197,15 +199,17 @@ export function disposeDetectionElimination(
     }
   }
 
-  const nextState: GameState = {
-    ...state,
-    board: {
-      ...board,
-      transports: nextTransports,
-      operatives: nextOps,
-      possessions: nextPoss,
-    },
-  };
+  const nextState: GameState = clearDanglingPrisonerGuards(
+    pruneMissionGroupsToActiveMembers({
+      ...state,
+      board: {
+        ...board,
+        transports: nextTransports,
+        operatives: nextOps,
+        possessions: nextPoss,
+      },
+    }),
+  );
   const ev = appendDomainEvent(nextState, "transport.destroyed_in_detection", actorRole, "public", {
     transportId,
     eliminatedOperativeIds: [...aboardSet].sort(compareOrdinal),
@@ -468,7 +472,12 @@ export function rearrangePossessionsAndTransports(
       return { ok: false, reason: "Target operative must be co-located with the transport." };
     }
     const prevOwnerId = tr.ownerOperativeId;
-    if (prevOwnerId !== null && prevOwnerId !== targetOpId && nextOps[prevOwnerId] !== undefined) {
+    if (
+      prevOwnerId !== null &&
+      prevOwnerId !== targetOpId &&
+      nextOps[prevOwnerId] !== undefined &&
+      nextOps[prevOwnerId]!.transportId === trId
+    ) {
       nextOps[prevOwnerId] = { ...nextOps[prevOwnerId]!, transportId: null };
     }
     nextTransports[trId] = { ...tr, ownerOperativeId: targetOpId };

@@ -1,3 +1,5 @@
+import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
+import { checkedIncrementSafeInt } from "../../core/allocators.js";
 import type {
   CampaignPack,
   CharacterDef,
@@ -7,7 +9,6 @@ import type {
   PlanetDef,
   PossessionDef,
   SpeciesProfileDef,
-  StatKey,
   TransportDef,
   UnitTemplateDef,
 } from "../../core/campaign.js";
@@ -29,6 +30,7 @@ import type {
 } from "../../core/ids.js";
 import type {
   GameState,
+  MissionGroupState,
   OperativeState,
   PlanetState,
   StarSystemBoardState,
@@ -156,78 +158,7 @@ export function getActualController(
   return computeActualController(planet.controlState, planet.pdbStatus, counts.hegemony, counts.insurgent);
 }
 
-export function getBaseStat(charDef: CharacterDef, stat: StatKey): number {
-  switch (stat) {
-    case "combat":
-      return charDef.combat;
-    case "endurance":
-      return charDef.endurance;
-    case "intelligence":
-      return charDef.intelligence;
-    case "leadership":
-      return charDef.leadership;
-    case "diplomacy":
-      return charDef.diplomacy;
-    case "navigation":
-      return charDef.navigation;
-    default:
-      return 0;
-  }
-}
-
-export function getEffectiveOperativeStat(
-  op: OperativeState,
-  charDef: CharacterDef,
-  stat: StatKey,
-  options?: {
-    readonly combatSide?: "attacker" | "defender";
-    readonly combatMode?: "hand_to_hand" | "firefight";
-    readonly searcherKind?: "military" | "operative";
-    readonly missionCode?: MissionCode;
-  },
-): number {
-  let base = getBaseStat(charDef, stat);
-  if (stat === "combat") {
-    // Effective Combat Order: Math.max(0, baseCombat - wounds) + possessionCombatBonus
-    base = Math.max(0, base - op.wounds);
-  }
-  let bonus = 0;
-  for (const mod of op.activeModifiers) {
-    if (mod.stat !== stat) continue;
-    if (
-      mod.combatSide !== undefined &&
-      mod.combatSide !== "any" &&
-      options?.combatSide !== undefined &&
-      mod.combatSide !== options.combatSide
-    ) {
-      continue;
-    }
-    if (
-      mod.combatModeFilter !== undefined &&
-      mod.combatModeFilter !== "any" &&
-      options?.combatMode !== undefined &&
-      mod.combatModeFilter !== options.combatMode
-    ) {
-      continue;
-    }
-    if (
-      mod.searcherKinds !== undefined &&
-      options?.searcherKind !== undefined &&
-      !mod.searcherKinds.includes(options.searcherKind)
-    ) {
-      continue;
-    }
-    if (
-      mod.missionCodeFilter !== undefined &&
-      options?.missionCode !== undefined &&
-      !mod.missionCodeFilter.includes(options.missionCode)
-    ) {
-      continue;
-    }
-    bonus += mod.delta;
-  }
-  return Math.max(0, base + bonus);
-}
+export { getBaseStat, getEffectiveOperativeStat } from "../../core/operative-stats.js";
 
 export function getEffectiveEndurance(op: OperativeState, charDef: CharacterDef): number {
   return getEffectiveOperativeStat(op, charDef, "endurance");
@@ -284,27 +215,38 @@ export function allocateId(
   switch (kind) {
     case "prompt":
       seq = alloc.nextPromptSeq;
-      nextAlloc = { ...alloc, nextPromptSeq: seq + 1 };
+      nextAlloc = { ...alloc, nextPromptSeq: checkedIncrementSafeInt(seq, "nextPromptSeq") };
       break;
     case "event":
       seq = alloc.nextEventSeq;
-      nextAlloc = { ...alloc, nextEventSeq: seq + 1 };
+      nextAlloc = { ...alloc, nextEventSeq: checkedIncrementSafeInt(seq, "nextEventSeq") };
       break;
     case "frame":
       seq = alloc.nextFrameSeq;
-      nextAlloc = { ...alloc, nextFrameSeq: seq + 1 };
+      nextAlloc = { ...alloc, nextFrameSeq: checkedIncrementSafeInt(seq, "nextFrameSeq") };
       break;
     case "grant":
       seq = alloc.nextGrantSeq;
-      nextAlloc = { ...alloc, nextGrantSeq: seq + 1 };
+      nextAlloc = { ...alloc, nextGrantSeq: checkedIncrementSafeInt(seq, "nextGrantSeq") };
       break;
     case "entity":
       seq = alloc.nextEntitySeq;
-      nextAlloc = { ...alloc, nextEntitySeq: seq + 1 };
+      nextAlloc = { ...alloc, nextEntitySeq: checkedIncrementSafeInt(seq, "nextEntitySeq") };
       break;
   }
+  const id = `${prefix}_${seq}`;
+  if (
+    kind === "entity" &&
+    (Object.hasOwn(board.units, id) ||
+      Object.hasOwn(board.missionGroups, id) ||
+      Object.hasOwn(board.operatives, id) ||
+      Object.hasOwn(board.possessions, id) ||
+      Object.hasOwn(board.transports, id))
+  ) {
+    throw new Error(`Entity ID collision detected for allocated id "${id}".`);
+  }
   return {
-    id: `${prefix}_${seq}`,
+    id,
     seq,
     state: {
       ...state,
@@ -363,6 +305,76 @@ export function addRevealGrant(
     state: {
       ...alloc.state,
       revealGrants: [...existing, grant],
+    },
+  };
+}
+
+/**
+ * Returns true if at least one member of `group` still occupies `mission_stack` in `group.environId`.
+ */
+export function hasSurvivingMissionGroupMember(
+  board: StarSystemBoardState,
+  group: MissionGroupState,
+): boolean {
+  return group.memberIds.some((id) => {
+    const op = board.operatives[id];
+    return (
+      op !== undefined &&
+      op.role === group.role &&
+      op.environId === group.environId &&
+      op.lane === "mission_stack"
+    );
+  });
+}
+
+/**
+ * Returns true if a mission group is neither aborted nor completed and has a valid active actor
+ * (either an insurgent camp or >=1 surviving member in `mission_stack`).
+ */
+export function isMissionGroupActive(
+  board: StarSystemBoardState,
+  group: MissionGroupState,
+): boolean {
+  if (group.aborted || group.completed) return false;
+  if (group.isCamp) return true;
+  return hasSurvivingMissionGroupMember(board, group);
+}
+
+/**
+ * Prunes operatives that have left `mission_stack` (eliminated, captured, or transferred) from
+ * active non-camp mission groups, marking emptied groups `aborted` (R-P1-1).
+ */
+export function pruneMissionGroupsToActiveMembers(state: GameState): GameState {
+  const board = state.board;
+  if (board === undefined) return state;
+  let changed = false;
+  const nextGroups: Record<EntityId, MissionGroupState> = { ...board.missionGroups };
+  for (const group of Object.values(board.missionGroups)) {
+    if (group.isCamp || group.aborted || group.completed) continue;
+    const survivors = group.memberIds.filter((id) => {
+      const op = board.operatives[id];
+      return (
+        op !== undefined &&
+        op.role === group.role &&
+        op.environId === group.environId &&
+        op.lane === "mission_stack"
+      );
+    });
+    if (survivors.length !== group.memberIds.length || survivors.length === 0) {
+      changed = true;
+      nextGroups[group.id] = {
+        ...group,
+        memberIds: survivors,
+        aborted: survivors.length === 0 ? true : group.aborted,
+      };
+    }
+  }
+  if (!changed) return state;
+  return {
+    ...state,
+    board: {
+      ...board,
+      missionGroups: nextGroups,
     },
   };
 }
@@ -469,4 +481,84 @@ export function resolveChooserRole(
     return oppositeRole(actorRole);
   }
   return actorRole;
+}
+
+/**
+ * Clears `guardedById` to `null` on any prisoner whose guard is no longer a valid
+ * co-located (or in-transit) opposing operative or military unit.
+ * Preserves `lane: "prisoner"` so `StabilizationFrame` can reconcile custody
+ * (`custody.assignGuard` or automatic prisoner release).
+ */
+export function clearDanglingPrisonerGuards(state: GameState): GameState {
+  const board = state.board;
+  if (board === undefined) return state;
+  let changed = false;
+  const nextOps = { ...board.operatives };
+  for (const op of Object.values(board.operatives)) {
+    if (op.lane !== "prisoner" || op.guardedById === null) continue;
+    const guardOp = board.operatives[op.guardedById];
+    const guardUnit = board.units[op.guardedById];
+    let valid = false;
+    if (guardOp !== undefined) {
+      const validLane =
+        guardOp.lane === "military_stack" ||
+        guardOp.lane === "mission_stack" ||
+        guardOp.lane === "in_transit";
+      valid =
+        guardOp.role !== op.role &&
+        validLane &&
+        (guardOp.lane === "in_transit" || guardOp.environId === op.environId);
+    } else if (guardUnit !== undefined) {
+      const validStatus =
+        guardUnit.status === "on_map" || guardUnit.status === "in_transit";
+      valid =
+        guardUnit.role !== op.role &&
+        validStatus &&
+        (guardUnit.status === "in_transit" || guardUnit.environId === op.environId);
+    }
+    if (!valid) {
+      nextOps[op.id] = { ...op, guardedById: null };
+      changed = true;
+    }
+  }
+  if (!changed) return state;
+  return {
+    ...state,
+    board: {
+      ...board,
+      operatives: nextOps,
+    },
+  };
+}
+
+export type ReorganizePayloadClassification =
+  | { readonly kind: "pass" }
+  | { readonly kind: "reorganize" }
+  | { readonly kind: "invalid"; readonly reason: string };
+
+/**
+ * Shared validator for `ops.reorganize` payloads ensuring `pass: true` is strictly
+ * mutually exclusive with environ and operative stack assignment fields (F10).
+ */
+export function classifyReorganizePayload(
+  payload: Readonly<Record<string, unknown>>,
+): ReorganizePayloadClassification {
+  const passVal = payload["pass"];
+  if (passVal !== undefined && typeof passVal !== "boolean") {
+    return { kind: "invalid", reason: "Reorganize pass must be a boolean." };
+  }
+  const hasReorgFields =
+    payload["environId"] !== undefined ||
+    payload["missionStackOperativeIds"] !== undefined ||
+    payload["militaryStackOperativeIds"] !== undefined;
+  if (passVal === true) {
+    if (hasReorgFields) {
+      return {
+        kind: "invalid",
+        reason: "pass: true cannot be combined with environId or stack assignment fields.",
+      };
+    }
+    return { kind: "pass" };
+  }
+  return { kind: "reorganize" };
 }

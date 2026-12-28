@@ -138,7 +138,7 @@ function summarizeMilitary(entries: readonly ObservedMilitaryEntry[]): {
   };
 }
 
-function formatLaneLabel(lane: ObservedOperative["lane"]): string {
+export function formatOperativeLaneLabel(lane: ObservedOperative["lane"]): string {
   switch (lane) {
     case "military_stack":
       return "With Military";
@@ -244,7 +244,7 @@ export function buildStarSystemListView(
           role: op.role,
           roleLabel: formatRoleLabel(op.role),
           locationLabel: `${planetName} — ${environName}`,
-          laneLabel: formatLaneLabel(op.lane),
+          laneLabel: formatOperativeLaneLabel(op.lane),
           wounds: op.wounds,
           detectionLabel: op.detected ? "Detected" : "Undetected",
           healingReadinessLabel,

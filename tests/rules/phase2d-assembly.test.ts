@@ -970,14 +970,28 @@ test("Phase 2D regression: compileRuleset rejects unwired dice-based mission res
         tier: "star_system",
         variantProfile: "extended_overhaul",
       }),
-    (err: unknown) =>
-      err instanceof RulesCompilationError && err.code === "UNSUPPORTED_ACTION_RESOLUTION_MODE",
+    (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
   );
 
-  // Explicit opt-out keeps star_system extended_overhaul compilable without VAR-EO-04
+  // Explicit opt-out on star_system still rejects unwired extended_overhaul profile
+  assert.throws(
+    () =>
+      compileRuleset({
+        ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+        tier: "star_system",
+        variantProfile: "extended_overhaul",
+        variantFlags: {
+          ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
+          diceBasedMissionResolution: false,
+        },
+      }),
+    (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
+  );
+
+  // Explicit opt-out keeps province extended_overhaul compilable without VAR-EO-04
   const optedOut = compileRuleset({
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
-    tier: "star_system",
+    tier: "province",
     variantProfile: "extended_overhaul",
     variantFlags: {
       ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,

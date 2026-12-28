@@ -1,3 +1,4 @@
+import { checkedIncrementSafeInt } from "../../core/allocators.js";
 import type {
   CampaignPack,
   CharacterDef,
@@ -36,6 +37,7 @@ import type {
   StarSystemBoardState,
   UnitState,
 } from "../../core/state.js";
+import { clearDanglingPrisonerGuards } from "../effects/helpers.js";
 import { shouldKeepMobileRevealed } from "../policies/index.js";
 import {
   classifyMilitaryPresence,
@@ -118,7 +120,7 @@ export function allocatePromptId(board: StarSystemBoardState): {
   const seq = board.allocators.nextPromptSeq;
   return {
     promptId: `prompt_${seq}`,
-    allocators: { ...board.allocators, nextPromptSeq: seq + 1 },
+    allocators: { ...board.allocators, nextPromptSeq: checkedIncrementSafeInt(seq, "nextPromptSeq") },
   };
 }
 
@@ -129,7 +131,7 @@ export function allocateFrameId(board: StarSystemBoardState, prefix: string): {
   const seq = board.allocators.nextFrameSeq;
   return {
     frameId: `${prefix}_${seq}`,
-    allocators: { ...board.allocators, nextFrameSeq: seq + 1 },
+    allocators: { ...board.allocators, nextFrameSeq: checkedIncrementSafeInt(seq, "nextFrameSeq") },
   };
 }
 
@@ -140,7 +142,7 @@ export function allocateGrantId(board: StarSystemBoardState): {
   const seq = board.allocators.nextGrantSeq;
   return {
     grantId: `grant_${seq}`,
-    allocators: { ...board.allocators, nextGrantSeq: seq + 1 },
+    allocators: { ...board.allocators, nextGrantSeq: checkedIncrementSafeInt(seq, "nextGrantSeq") },
   };
 }
 
@@ -149,9 +151,19 @@ export function allocateEntityId(board: StarSystemBoardState, prefix: string): {
   readonly allocators: SequenceAllocators;
 } {
   const seq = board.allocators.nextEntitySeq;
+  const entityId: EntityId = `${prefix}_${seq}`;
+  if (
+    Object.hasOwn(board.units, entityId) ||
+    Object.hasOwn(board.missionGroups, entityId) ||
+    Object.hasOwn(board.operatives, entityId) ||
+    Object.hasOwn(board.possessions, entityId) ||
+    Object.hasOwn(board.transports, entityId)
+  ) {
+    throw new Error(`Entity ID collision detected for allocated id "${entityId}".`);
+  }
   return {
-    entityId: `${prefix}_${seq}`,
-    allocators: { ...board.allocators, nextEntitySeq: seq + 1 },
+    entityId,
+    allocators: { ...board.allocators, nextEntitySeq: checkedIncrementSafeInt(seq, "nextEntitySeq") },
   };
 }
 
@@ -180,7 +192,7 @@ export function appendDomainEvent(
     ...state,
     board: {
       ...board,
-      allocators: { ...board.allocators, nextEventSeq: seq + 1 },
+      allocators: { ...board.allocators, nextEventSeq: checkedIncrementSafeInt(seq, "nextEventSeq") },
     },
     events: [...(state.events ?? []), domainEvent],
   };
@@ -459,7 +471,7 @@ export function eliminateUnitWithReveal(
     environId: null,
     revealed: true, // RUL-19: eliminated concealed units are permanently revealed
   };
-  let nextState: GameState = {
+  let nextState: GameState = clearDanglingPrisonerGuards({
     ...state,
     board: {
       ...board,
@@ -468,7 +480,7 @@ export function eliminateUnitWithReveal(
         [unitId]: nextUnit,
       },
     },
-  };
+  });
   nextState = appendDomainEvent(nextState, {
     kind: "unit.eliminated",
     actorRole: unit.role,
