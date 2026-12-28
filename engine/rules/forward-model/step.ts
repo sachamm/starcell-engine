@@ -3749,7 +3749,8 @@ export function step<S extends RulesState>(
           deck: nextDeck,
         } as S;
         const advanced = advancePhaseStep(cleanedState, chance, events);
-        return advanced.terminal ? advanced : { ...advanced, state: reconcileCustody(advanced.state, events) };
+        return advanced.terminal || advanced.state.hasActiveDecision ? advanced
+          : { ...advanced, state: reconcileCustody(advanced.state, events) };
       }
 
       let nextDeck = state.deck;

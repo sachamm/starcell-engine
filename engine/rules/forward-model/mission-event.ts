@@ -77,8 +77,11 @@ export function expireStatModifiers<S extends RulesState>(
     const result = removeMissionFatalities(state, { ...area, operatives }, killed);
     state = { ...result.state, ...(killed.size && { eliminatedOperativesByRole: eliminated }),
       environs: { ...result.state.environs, [id]: { ...area, operatives: result.operatives,
-        missionGroups: killed.size ? area.missionGroups.map(group => group.memberIds.some(m => killed.has(m))
-          ? { ...group, memberIds: group.memberIds.filter(m => !killed.has(m)) } : group) : area.missionGroups } } };
+        missionGroups: killed.size ? area.missionGroups.map(group => {
+          if (!group.memberIds.some(m => killed.has(m))) return group;
+          const memberIds = group.memberIds.filter(m => !killed.has(m));
+          return { ...group, memberIds, aborted: group.aborted || !memberIds.length };
+        }) : area.missionGroups } } };
   }
   return state;
 }

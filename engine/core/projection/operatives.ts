@@ -96,7 +96,7 @@ export function projectEnvironOperatives(
           duration, expiresAtTurn, expiresAtPhase }) => ({
           stat, delta,
           ownedPossessionId: owned.includes(sourceId) ? sourceId : null,
-          ...(duration !== "passive" ? { duration } : {}),
+          ...(duration && duration !== "passive" ? { duration } : {}),
           ...(expiresAtTurn !== undefined ? { expiresAtTurn } : {}),
           ...(expiresAtPhase !== undefined ? { expiresAtPhase } : {}),
           ...(combatSide !== undefined ? { combatSide } : {}),
