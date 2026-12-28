@@ -14,7 +14,7 @@
  */
 
 import { computeMaxFeasibleLossRemoval } from "../politics/state-helpers.js";
-import { applyMissionEffects, removePlanetCamps, resolveCardEvent } from "./mission-event.js";
+import { applyMissionEffects, removeMissionFatalities, removePlanetCamps, resolveCardEvent } from "./mission-event.js";
 import { stepOperativeCombat } from "./operative-combat.js";
 import type { ActionPayload } from "../../core/actions.js";
 import type { Effect, InstantVictoryPredicate } from "../../core/campaign.js";
@@ -1666,6 +1666,26 @@ export function step<S extends RulesState>(
         return { ...result, events: [...events, ...result.events] };
       }
       return { state: next, events, terminal: false, outcome: null };
+    }
+    case "custody.reassignTransport": {
+      const ctx = state.prisonerContext;
+      const env = state.environs[String(ctx?.["environId"])];
+      const ship = data["transportId"];
+      const owner = data["ownerOperativeId"] ?? null;
+      const eligible = ctx?.["eligibleOwnerIds"];
+      const role = state.activeDecisionOwnerRole ?? state.viewerRole;
+      if (!env || typeof ship !== "string" || ship !== ctx?.["transportId"] ||
+          (owner !== null && (!Array.isArray(eligible) || !eligible.includes(owner) ||
+            !env.operatives.some(op => op.id === owner && op.role === role && !op.transportId &&
+              (op.lane === "mission_stack" || op.lane === "military_stack"))))) {
+        return { state, events, terminal: false, outcome: null };
+      }
+      const operatives = env.operatives.map(op => op.id === owner
+        ? { ...op, transportId: ship, transportDamaged: !!ctx?.["transportDamaged"] }
+        : op.transportId === ship ? { ...op, transportId: null, transportDamaged: false } : op);
+      const next: S = { ...state, ...clearDecisionMetadata(state), prisonerContext: null, obsSeq: state.obsSeq + 1,
+        environs: { ...state.environs, [env.id]: { ...env, operatives } } };
+      return { state: reconcileCustody(next, events), events, terminal: false, outcome: null };
     }
     case "custody.assignGuard": {
       const ctx = state.prisonerContext;
@@ -3771,7 +3791,10 @@ export function step<S extends RulesState>(
               for (const victim of victims) counts[victim.role]++;
               eliminated = counts;
               nextEnvirons ??= { ...state.environs };
-              nextEnvirons[eid] = { ...origin, operatives: origin.operatives.filter(op => !victims.includes(op)) };
+              const result = removeMissionFatalities({ ...state, units: nextUnits ?? state.units },
+                origin, new Set(victims.map(op => op.id)));
+              state = result.state;
+              nextEnvirons[eid] = { ...origin, operatives: result.operatives };
             } else if (effect.kind === "eliminate_enemy_units") {
               const candidates = effect.targetScope === "environ" ? enemies :
                 Object.values(nextUnits ?? state.units).filter(u => u.role !== grp.role &&

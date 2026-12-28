@@ -119,7 +119,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "contextTag",
   ]),
   "custody.assignGuard": new Set(["environId", "planetId", "prisonerId", "eligibleGuardIds"]),
-  "custody.reassignTransport": new Set(["environId", "planetId", "transportId", "eligibleOwnerIds"]),
+  "custody.reassignTransport": new Set(["environId", "planetId", "transportId", "eligibleOwnerIds", "transportDamaged"]),
   "missions.rearrange": new Set(["environId", "planetId"]),
   "missions.assign": new Set(["environId", "planetId", "eligibleEnvironIds", "usableCampEnvironIds"]),
   "reward.assign": new Set(["environId", "planetId", "rewardKind", "possessionId", "transportId", "eligibleOperativeIds"]),
@@ -216,6 +216,7 @@ const NUMBER_PROMPT_KEYS = new Set([
 ]);
 
 const BOOLEAN_PROMPT_KEYS = new Set([
+  "transportDamaged",
   "isCamp",
   "completingLetter",
   "fromSpace",

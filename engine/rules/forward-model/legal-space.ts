@@ -505,7 +505,6 @@ function enumerateTaxationActions(
     readonly planets: {
       readonly planetId: string;
       readonly isProvincialCapital: boolean;
-      readonly isCentralGovernmentSeat: boolean;
     }[];
   }
   const provinceDefById = new Map(
@@ -541,7 +540,6 @@ function enumerateTaxationActions(
         planetId: pDef.id,
         isProvincialCapital:
           pRec["isProvincialCapital"] === true || provDef?.capitalPlanetId === pDef.id,
-        isCentralGovernmentSeat: pRec["isCentralGovernmentSeat"] === true,
       });
     }
   }
@@ -593,7 +591,7 @@ function enumerateTaxationActions(
       for (const p of info.planets) {
         const obsP = obsPlanetById.get(p.planetId);
         if (obsP !== undefined && obsP.controlState === "destroyed") continue;
-        ratesByPlanetId[p.planetId] = p.isCentralGovernmentSeat ? "waived" : rate;
+        ratesByPlanetId[p.planetId] = rate;
       }
       out.push({
         type: "galactic.declareTaxation",
@@ -1402,7 +1400,7 @@ export function buildLegalActionSpace(
   if (obs.activeDecisionKind === "ops.reorganize") {
     return buildLegalActionSpace(obs, rules, { kind: "ops.reorganize", context: {} });
   }
-  if (obs.activeDecisionKind === "custody.assignGuard" || obs.activeDecisionKind === "ops.prisoners" || obs.activeDecisionKind === "ops.move") {
+  if (obs.activeDecisionKind === "custody.reassignTransport" || obs.activeDecisionKind === "custody.assignGuard" || obs.activeDecisionKind === "ops.prisoners" || obs.activeDecisionKind === "ops.move") {
     return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: obs.prisonerContext ?? {} });
   }
   if (obs.activeDecisionKind === "missions.bonusOrder" && obs.bonusOrderContext) {

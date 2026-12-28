@@ -1992,6 +1992,10 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       context: {},
     }).enumerate();
 
+    for (const choices of [headlessTax, promptTax]) {
+      assert.deepEqual(choices.map(a => (a.data?.["ratesByPlanetId"] as Record<string, string>)["planet_1"]),
+        ["full", "reduced", "waived"]);
+    }
     assert.equal(headlessTax.length, 3);
     assert.equal(promptTax.length, 3);
 
@@ -2091,7 +2095,7 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       const provinceId = action.data?.["provinceId"] as string;
       const ratesByPlanetId = action.data?.["ratesByPlanetId"] as Record<string, "full" | "reduced" | "waived">;
       assert.equal(provinceId, "prov_1");
-      assert.equal(ratesByPlanetId["planet_1"], "waived", "Central Government Seat must default to waived");
+      assert.equal(ratesByPlanetId["planet_1"], action.data?.["taxRate"]);
       const validation = validateDeclareTaxation(authState, {
         kind: "galactic.declareTaxation",
         provinceId,
@@ -2670,6 +2674,10 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       })),
     };
 
+    const homeworld = determinize(obs, { ...rules, catalog: { ...rules.catalog,
+      populationHomeworldIds: ["planet_2"] } }, {}, deriveDecisionRng("homeworld", 1, 1));
+    assert.equal(homeworld.planets["planet_2"]!.isStarFaringHomeworld, true);
+    assert.equal(evaluateForwardModelVictory(homeworld).finalVp.insurgent, 5);
     const sim = determinize(obs, rules, {}, deriveDecisionRng("gal-deadline-vp-seed", 1, 1));
     const res = step(
       sim,
@@ -6493,6 +6501,21 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         })) : [],
       })) })),
     };
+    const custody = determinize({ ...obs, activeDecisionKind: "custody.reassignTransport",
+      prisonerContext: { environId: "env_1_a", transportId: "ship", eligibleOwnerIds: ["guard"], transportDamaged: true },
+    }, rules, {}, deriveDecisionRng("transport", 1, 1));
+    const options = buildLegalActionSpace(projectSimStateForSide(custody, "hegemony", rules), rules).enumerate();
+    assert.equal(options.length, 2);
+    assert.equal(projectSimStateForSide(custody, "insurgent", rules).prisonerContext, null);
+    for (const action of options) {
+      const result = step(custody, action, EnumeratingChanceSource.withFixedChoices([])).state;
+      assert.equal(result.phase, "movement");
+      assert.equal(result.prisonerContext, null);
+      const guard = result.environs["env_1_a"]!.operatives.find(o => o.id === "guard")!;
+      const accepted = action.data?.["ownerOperativeId"] === "guard";
+      assert.equal(guard.transportId, accepted ? "ship" : null);
+      assert.equal(!!guard.transportDamaged, accepted);
+    }
     const sim = determinize(obs, rules, {}, deriveDecisionRng("guards", 1, 1));
     const chance = EnumeratingChanceSource.withFixedChoices([]);
     const move = { type: "ops.move", data: { mode: "foot", originEnvironId: "env_1_a",
@@ -6649,9 +6672,17 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         .planets.flatMap(p => p.environs).find(e => e.id === "env_01")!.missionGroups[0]!.targetOperativeId;
       assert.equal(targetFor("insurgent"), "target");
       assert.equal(targetFor("hegemony"), undefined);
-      return step(assigned, { type: "missions.drawOrStop", data: { decision: "draw" } }, chance).state;
+      const area = assigned.environs["env_01"]!;
+      return step<SimState>({ ...assigned, environs: { ...assigned.environs, [area.id]: {
+        ...area, operatives: area.operatives.map(op => op.id === "target" ? { ...op,
+          transportId: "shared", transportDamaged: true, ownedPossessionIds: ["weapon"], possessionCount: 1 } : op),
+      } } }, { type: "missions.drawOrStop", data: { decision: "draw" } }, chance).state;
     };
     const success = run("card_01");
+    assert.ok(success.unavailablePossessionIds?.includes("weapon"));
+    const recipient = success.environs["env_01"]!.operatives.find(op => op.id === "other")!;
+    assert.equal(recipient.transportId, "shared");
+    assert.equal(recipient.transportDamaged, true);
     assert.deepEqual(success.environs["env_01"]!.operatives.map(o => o.id), ["actor", "other"]);
     assert.equal(success.eliminatedOperativesByRole?.hegemony, (obs.eliminatedOperativesByRole?.hegemony ?? 0) + 1);
     const interrupted = run("card_02");
@@ -6861,6 +6892,13 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       assert.equal(acted.pendingEffectChoice, null);
     }
     const equipped = { ...member, transportId: "exclusive", ownedPossessionIds: ["personal_shield"], possessionCount: 1 };
+    const fatal = applyMissionEffects<SimState>({ ...both, transports: [{ ...catalog.transports[0]!,
+      id: "exclusive", exclusivePilotId: member.id }] }, { ...defendedArea, operatives: [equipped, enemy] },
+      defendedArea.missionGroups[0]!, [{ kind: "kill_operatives", scope: "mission_group", count: "all", chooser: "phasing" }],
+      chance, [], step);
+    assert.ok(fatal.unavailablePossessionIds?.includes("personal_shield"));
+    assert.deepEqual(fatal.transports, []);
+    assert.deepEqual(fatal.environs[env.id]!.operatives.map(o => o.id), ["enemy"]);
     const captured = applyMissionEffects<SimState>({ ...both, transports: [{ ...catalog.transports[0]!,
       id: "exclusive", exclusivePilotId: member.id }] }, { ...defendedArea, operatives: [equipped, enemy] },
       defendedArea.missionGroups[0]!, [{ kind: "capture_mission_group", requireEnemyPresenceInEnviron: true }],

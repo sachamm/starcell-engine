@@ -147,7 +147,6 @@ export function determinize(
       readonly isProvincialCapital?: boolean;
       readonly isFirstProvinceCapital?: boolean;
       readonly isCentralGovernmentSeat?: boolean;
-      readonly isStarFaringHomeworld?: boolean;
       readonly taxScheduleSlot?: number;
     }
   >();
@@ -179,9 +178,6 @@ export function determinize(
           : {}),
         ...(typeof pRec["isCentralGovernmentSeat"] === "boolean"
           ? { isCentralGovernmentSeat: pRec["isCentralGovernmentSeat"] }
-          : {}),
-        ...(typeof pRec["isStarFaringHomeworld"] === "boolean"
-          ? { isStarFaringHomeworld: pRec["isStarFaringHomeworld"] }
           : {}),
         ...(taxScheduleSlot !== undefined ? { taxScheduleSlot } : {}),
       });
@@ -394,9 +390,7 @@ export function determinize(
       ...(pMeta?.isCentralGovernmentSeat !== undefined
         ? { isCentralGovernmentSeat: pMeta.isCentralGovernmentSeat }
         : {}),
-      ...(pMeta?.isStarFaringHomeworld !== undefined
-        ? { isStarFaringHomeworld: pMeta.isStarFaringHomeworld }
-        : {}),
+      isStarFaringHomeworld: rules.catalog.populationHomeworldIds?.includes(planet.id) ?? false,
       ...(pMeta?.taxScheduleSlot !== undefined ? { taxScheduleSlot: pMeta.taxScheduleSlot } : {}),
     };
   }

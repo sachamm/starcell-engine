@@ -5,6 +5,33 @@ import { recomputePlanetsControl } from "./control.js";
 import { makeDieRollNode } from "./chance.js";
 import type { ChanceSource, ForwardModelEvent, RulesEnvironState, RulesState } from "./types.js";
 
+/** Resolve fatal equipment losses against the surviving stack before discarding the owners. */
+export function removeMissionFatalities<S extends RulesState>(
+  state: S, area: RulesEnvironState, killed: ReadonlySet<string>,
+) {
+  const unavailable = new Set(state.unavailablePossessionIds);
+  let transports = state.transports;
+  let survivors = area.operatives.filter(op => !killed.has(op.id));
+  for (const victim of area.operatives) {
+    if (!killed.has(victim.id)) continue;
+    for (const id of victim.ownedPossessionIds ?? []) unavailable.add(id);
+    const ship = victim.transportId;
+    if (!ship) continue;
+    const exclusive = transports?.some(t => t.id === ship && t.exclusivePilotId === victim.id);
+    const recipient = !exclusive && survivors.find(op => op.role === victim.role && !op.transportId &&
+      (op.lane === "military_stack" || op.lane === "mission_stack"));
+    if (recipient) {
+      survivors = survivors.map(op => op === recipient
+        ? { ...op, transportId: ship, transportDamaged: !!victim.transportDamaged } : op);
+    } else if (exclusive || area.unitIds.some(id => state.units[id]?.role === victim.role)) {
+      // A ship held by military, like a removed exclusive ship, is unavailable for deck draws.
+      transports = transports?.filter(t => t.id !== ship);
+    }
+  }
+  return { state: { ...state, ...(transports && { transports }), unavailablePossessionIds: [...unavailable] },
+    operatives: survivors };
+}
+
 /** Mutate only the caller's copy of the environ map. */
 export function removePlanetCamps(environs: Record<string, RulesEnvironState>, ids: readonly string[]) {
   for (const id of ids) {
@@ -257,7 +284,11 @@ export function applyMissionEffects<S extends RulesState>(
       }
     }
   }
-  ops = ops.filter(o => !killed.has(o.id));
+  if (killed.size) {
+    const result = removeMissionFatalities(state, { ...env, operatives: ops }, killed);
+    state = result.state;
+    ops = result.operatives;
+  }
   const eliminated = { ...(state.eliminatedOperativesByRole ?? { insurgent: 0, hegemony: 0 }) };
   eliminated[role] += killed.size;
   const environs = { ...state.environs, [env.id]: { ...env, operatives: ops, missionGroups: missions } };

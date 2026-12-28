@@ -2000,7 +2000,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ...(itemFrame?.kind === "mission_card" && { completingLetter: itemFrame.eventCursor === 1 }),
       } : null,
       movedOperativeIds,
-      prisonerContext: wireReq?.kind === "ops.prisoners" || wireReq?.kind === "custody.assignGuard" ? wireReq.context : null,
+      prisonerContext: wireReq?.kind === "custody.reassignTransport" ? {
+        ...wireReq.context,
+        transportDamaged: !!board?.transports[String(wireReq.context["transportId"])]?.damaged,
+      } : wireReq?.kind === "ops.prisoners" || wireReq?.kind === "custody.assignGuard" ? wireReq.context : null,
       bonusOrderContext: wireReq?.kind === "missions.bonusOrder" ? wireReq.context : null,
       campSweepContext: wireReq?.kind === "camp.sweep" ? wireReq.context : null,
       reactionContext: wireReq?.kind === "reaction.move" ? wireReq.context : null,
