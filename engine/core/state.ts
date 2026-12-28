@@ -152,6 +152,7 @@ export interface MissionGroupState {
   readonly targetOperativeId: OperativeId | null;
   readonly declaredPossessionIds: readonly PossessionId[];
   readonly accumulatedLetters: number;
+  readonly bonusDrawDelta?: number;
   readonly banked: boolean;
   readonly aborted: boolean;
   readonly searchedThisPhase: boolean;

@@ -1460,7 +1460,7 @@ export function step<S extends RulesState>(
     case "opcombat.posture":
     case "opcombat.allocateWounds":
     case "opcombat.resolveDisabled": {
-      const combat = stepOperativeCombat(state, action, chance);
+      const combat = stepOperativeCombat(state, action, chance, step);
       if (!state.pendingMissionCard || combat.state.hasActiveDecision) return combat;
       const resumed = step(combat.state, { type: "missions.drawOrStop", data: { decision: "resume" } }, chance);
       return { ...resumed, events: [...combat.events, ...resumed.events] };
@@ -3239,7 +3239,7 @@ export function step<S extends RulesState>(
       const bonusCount = (group: RulesEnvironState["missionGroups"][number]) => {
         const formula = state.missionDefsByKey?.[group.role + ":" + group.missionCode]?.bonusDrawFormula;
         if (!current || !formula || group.isCamp || state.missionEventHistory?.includes("block_bonus_draws")) return 0;
-        return Number(state.missionEventHistory?.includes("grant_extra_bonus_draw") ?? false) + evaluateBonusDrawFormula(formula, {
+        return Math.max(0, (group.bonusDrawDelta ?? 0) + Number(state.missionEventHistory?.includes("grant_extra_bonus_draw") ?? false) + evaluateBonusDrawFormula(formula, {
           role: group.role, isCamp: false, groupSize: group.memberIds.length,
           loyalty: ((nextPlanets ?? state.planets)[current.planetId]?.loyalty ?? 0) as LoyaltyLevel,
           coupRating: current.coupRating ?? null,
@@ -3252,7 +3252,7 @@ export function step<S extends RulesState>(
             }
             return 0;
           })),
-        });
+        }));
       };
       const ordered = new Map<string, number>();
       if (bonus && Array.isArray(data["groupIds"])) {

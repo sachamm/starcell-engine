@@ -40,11 +40,19 @@ export function applyMissionEffects<S extends RulesState>(
   const military = env.unitIds.filter(id => state.units[id]?.role === enemy);
   const opponents = ops.filter(o => o.role === enemy && !o.disabledThisPhase &&
     (o.lane === "military_stack" || o.lane === "mission_stack"));
+  const def = state.encounterSystems?.flatMap(s => s.planets).find(p => p.id === planet.id)
+    ?.environs.find(e => e.id === env.id);
   const matches = (c: Condition): boolean => {
     switch (c.kind) {
       case "not": return !matches(c.condition);
       case "all_of": return c.conditions.every(matches);
       case "any_of": return c.conditions.some(matches);
+      case "environ_type_in": return c.types.some(type => type === (def?.environType ?? env.environType));
+      case "has_coup_rating": return ((def ? def.coupRating : env.coupRating) != null) === c.expected;
+      case "has_coup_marker": return planet.coupMarker === c.expected;
+      case "friendly_camp_in_environ": return env.hasInsurgentCamp === c.expected;
+      case "planet_control_state": return c.states.some(status => status === planet.controlState);
+      case "planet_loyalty_in": return c.levels.some(level => level === planet.loyalty);
       case "actor_role": return role === c.role;
       case "planet_controlled_by": return planet.actualController ===
         (c.controller === "opponent" ? enemy : c.controller === "actor" ? role : c.controller);
@@ -79,8 +87,6 @@ export function applyMissionEffects<S extends RulesState>(
   const used = new Set(state.oncePerGameCreaturesUsed);
   const losses: string[] = [];
   const killed = new Set<string>();
-  const def = state.encounterSystems?.flatMap(s => s.planets).find(p => p.id === planet.id)
-    ?.environs.find(e => e.id === env.id);
   while (queue.length) {
     const e = queue.shift()!;
     switch (e.kind) {
@@ -91,6 +97,10 @@ export function applyMissionEffects<S extends RulesState>(
         queue.unshift(...(e.rows.find(r => die >= r.from && die <= r.to)?.effects ?? []));
         break;
       }
+      case "modify_bonus_draws":
+        missions = missions.map(g => g.id === target.id
+          ? { ...g, bonusDrawDelta: (g.bonusDrawDelta ?? 0) + e.delta } : g);
+        break;
       case "abort_mission":
         if (e.targetMissionCodes === "all_in_group" || e.targetMissionCodes.includes(target.missionCode)) {
           missions = missions.map(g => g.id === target.id ? { ...g, aborted: true } : g);
@@ -196,5 +206,5 @@ export function applyMissionEffects<S extends RulesState>(
   if (!encounter || !target.memberIds.some(id => !killed.has(id))) return next;
   return { ...next, pendingMissionCard: cardId, hasActiveDecision: true, activeDecisionOwnerRole: role,
     activeDecisionKind: "opcombat.posture", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
-    operativeCombatContext: { ...encounter, environId: env.id, defenderIds: target.memberIds, round: 1, objective: "kill" } };
+    operativeCombatContext: { ...encounter, groupId: target.id, environId: env.id, defenderIds: target.memberIds, round: 1, objective: "kill" } };
 }

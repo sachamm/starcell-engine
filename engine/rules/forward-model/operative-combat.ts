@@ -1,3 +1,4 @@
+import { applyMissionEffects } from "./mission-event.js";
 import { combatItemModifiers } from "../possessions/combat-modifiers.js";
 import type { Role } from "../../core/ids.js";
 import type { DecisionKind } from "../../core/decisions.js";
@@ -13,7 +14,7 @@ function ids(value: unknown): string[] {
 /** Resume an encounter from the deciding seat's projected prompt. Keep rolls
  * and participant lists in the simulation until the round has been settled. */
 export function stepOperativeCombat<S extends RulesState>(
-  state: S, action: ActionPayload, chance: ChanceSource,
+  state: S, action: ActionPayload, chance: ChanceSource, step: typeof import("./step.js").step,
 ): ForwardStepResult<S> {
   const data = action.data ?? {};
   const ctx = state.operativeCombatContext ?? {};
@@ -57,7 +58,32 @@ export function stepOperativeCombat<S extends RulesState>(
     return [...new Set([...prior, ...submitted])].filter(id =>
       participants.some(op => op.ownedPossessionIds?.includes(id)));
   };
+  const events: ForwardModelEvent[] = [];
+  const confiscations = { ...state.combatConfiscations };
+  const capture = (id: string) => {
+    const captive = ops.find(op => op.id === id);
+    if (!env || !captive) return;
+    const guards = ops.filter(op => op.role === attacker && (op.lane === "mission_stack" || op.lane === "military_stack"));
+    const military = env.unitIds.filter(uid => state.units[uid]?.role === attacker);
+    const guardedById = ids(ctx["attackerIds"]).find(uid => guards.some(op => op.id === uid) || military.includes(uid))
+      ?? guards.map(op => op.id).sort()[0] ?? military[0] ?? null;
+    const { ownedPossessionIds, possessionCount, transportId } = captive;
+    confiscations[id] = { ownedPossessionIds, possessionCount };
+    const exclusive = transportId && state.transports?.some(t => t.id === transportId && t.exclusivePilotId === id);
+    const recipient = transportId && !exclusive ? ops.filter(op => op.id !== id && op.role === captive.role &&
+      (op.lane === "mission_stack" || op.lane === "military_stack") && op.transportId === null)
+      .map(op => op.id).sort()[0] : undefined;
+    // Exclusive ships are removed. A ship left with military is also unavailable for deck draws.
+    if (transportId && !recipient && state.transports &&
+        (exclusive || env.unitIds.some(uid => state.units[uid]?.role === captive.role))) {
+      state = { ...state, transports: state.transports.filter(t => t.id !== transportId) };
+    }
+    ops = ops.map(op => op.id === id ? { ...op, lane: "prisoner", detected: false, guardedById,
+      transportId: null, ownedPossessionIds: ownedPossessionIds === null ? null : [],
+      possessionCount: possessionCount === null ? null : 0 } : op.id === recipient ? { ...op, transportId } : op);
+  };
   const context = {
+    ...(typeof ctx["groupId"] === "string" && { groupId: ctx["groupId"] }),
     declaredAttackerItemIds: declarations("attacker", attackers),
     declaredDefenderItemIds: declarations("defender", defenders),
     combatCaptiveIds,
@@ -70,7 +96,6 @@ export function stepOperativeCombat<S extends RulesState>(
   };
   function result(kind: string, next: DecisionKind | null = null,
     extra: Record<string, unknown> = {}, role: Role = defender): ForwardStepResult<S> {
-    const events: ForwardModelEvent[] = [];
     if (!next) {
       for (const id of new Set([...context.declaredAttackerItemIds, ...context.declaredDefenderItemIds])) {
         const holder = ops.find(op => op.ownedPossessionIds?.includes(id));
@@ -93,7 +118,9 @@ export function stepOperativeCombat<S extends RulesState>(
     return {
       state: {
         ...state, obsSeq: state.obsSeq + 1, eliminatedOperativesByRole: eliminated,
-        environs: env ? { ...state.environs, [env.id]: { ...env, operatives: ops } } : state.environs,
+        ...(state.combatConfiscations || Object.keys(confiscations).length
+          ? { combatConfiscations: next ? confiscations : {} } : {}),
+        environs: env ? { ...state.environs, [env.id]: { ...state.environs[env.id]!, operatives: ops } } : state.environs,
         hasActiveDecision: next !== null, activeDecisionOwnerRole: role, activeDecisionKind: next,
         activeDecisionOrdinal: next ? (state.activeDecisionOrdinal ?? 0) + 1 : null,
         operativeCombatContext: next ? { ...context, ...extra } : null,
@@ -110,7 +137,7 @@ export function stepOperativeCombat<S extends RulesState>(
         ops = ops.filter(op => op.id !== target.id);
         eliminated[target.role]++;
       } else {
-        ops = ops.map(op => op.id === target.id ? { ...op, lane: "prisoner", detected: false } : op);
+        capture(target.id);
       }
     }
     return result("opcombat.disabledResolved");
@@ -217,12 +244,27 @@ export function stepOperativeCombat<S extends RulesState>(
   }
   ops = ops.map(op => {
     if (!alive && op.role === defender && op.lane === "prisoner" && combatCaptiveIds.includes(op.id)) {
-      return { ...op, lane: "mission_stack" as const, guardedById: null };
+      return { ...op, ...confiscations[op.id], lane: "mission_stack" as const, guardedById: null };
     }
     if (!wounds.has(op.id)) return op;
-    const captive = captured.has(op.id);
-    return { ...op, wounds: op.wounds + wounds.get(op.id)!, ...(captive ? { lane: "prisoner" as const, detected: false } : {}) };
+    return { ...op, wounds: op.wounds + wounds.get(op.id)! };
   });
+  for (const id of captured) capture(id);
+
+  // Settle round effects after casualties, even when the round limit ends the encounter.
+  const effects = alive ? creature?.onSurvivesRound?.find(h => h.round === round)?.effects : creature?.onDefeated;
+  if (effects?.length) {
+    const group = env.missionGroups.find(g => g.role === defender && !g.aborted &&
+      (ctx["groupId"] ? g.id === ctx["groupId"] : g.memberIds.some(id => context.defenderIds.includes(id))));
+    if (group) {
+      const area = { ...env, operatives: ops };
+      state = applyMissionEffects<S>({ ...state, eliminatedOperativesByRole: eliminated,
+        environs: { ...state.environs, [env.id]: area } }, area, group, effects, chance, events, step,
+        state.pendingMissionCard ?? "");
+      ops = [...state.environs[env.id]!.operatives];
+      Object.assign(eliminated, state.eliminatedOperativesByRole);
+    }
+  }
   const survivors = participants(defender, context.defenderIds);
   if (!alive || !survivors.length || (creature?.maxRounds !== undefined && round >= creature.maxRounds)) return result("opcombat.finished");
   if (survivors.length === 1 && survivors[0]!.disabledThisPhase) {

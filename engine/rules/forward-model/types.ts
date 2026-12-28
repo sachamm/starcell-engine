@@ -236,6 +236,8 @@ export interface RulesState {
   readonly leaderContext?: Readonly<Record<string, unknown>> | null;
   readonly itemResponseContext?: Readonly<Record<string, unknown>> | null;
   readonly reactionContext?: Readonly<Record<string, unknown>> | null;
+  /** Private to a simulated encounter. Only negation can restore confiscated possessions. */
+  readonly combatConfiscations?: Readonly<Record<string, Pick<ObservedOperative, "ownedPossessionIds" | "possessionCount">>>;
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly orderedCombatEnvironId?: string | null;
   readonly pendingBankGroupIds?: readonly string[];

@@ -62,6 +62,7 @@ export interface ObservedMissionGroup {
   readonly memberIds: readonly OperativeId[];
   readonly isCamp: boolean;
   readonly accumulatedLetters: number;
+  readonly bonusDrawDelta?: number;
   readonly aborted: boolean;
 }
 

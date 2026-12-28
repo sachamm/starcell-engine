@@ -25,6 +25,7 @@ export function projectEnvironMissionGroups(
       memberIds: [...group.memberIds].sort(compareOrdinal),
       isCamp: group.isCamp,
       accumulatedLetters: group.accumulatedLetters,
+      ...(group.bonusDrawDelta && { bonusDrawDelta: group.bonusDrawDelta }),
       aborted: group.aborted,
     }));
 }

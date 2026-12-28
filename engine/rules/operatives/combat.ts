@@ -1517,22 +1517,23 @@ function finalizeCombatRound(
 
   // Creature onDefeated / onSurvivesRound hooks
   if ((frame.source === "creature" || frame.source === "security_drones") && creatureDef !== undefined) {
-    if (attackersEliminated && creatureDef.onDefeated !== undefined) {
-      const defRes = executeEffects(creatureDef.onDefeated, nextState, {
-        ruleContext: context,
-        actorRole: frame.defenderRole,
-        environId: frame.environId,
+    const effects = attackersEliminated ? creatureDef.onDefeated
+      : creatureDef.onSurvivesRound?.find(h => h.round === frame.round)?.effects;
+    if (effects?.length) {
+      const groupId = frame.modifiers["groupId"];
+      const outcome = executeEffects(effects, nextState, {
+        ruleContext: context, actorRole: frame.defenderRole, environId: frame.environId,
+        ...(typeof groupId === "string" && { groupId }),
       });
-      nextState = defRes.state;
-    } else if (!attackersEliminated && creatureDef.onSurvivesRound !== undefined) {
-      const hook = creatureDef.onSurvivesRound.find((h) => h.round === frame.round);
-      if (hook !== undefined) {
-        const survRes = executeEffects(hook.effects, nextState, {
-          ruleContext: context,
-          actorRole: frame.defenderRole,
-          environId: frame.environId,
-        });
-        nextState = survRes.state;
+      nextState = outcome.state;
+      for (const effect of outcome.sideEffects) {
+        if (effect.kind !== "bonus_draws_delta" || !effect.groupId) continue;
+        const board = requireBoard(nextState);
+        const group = board.missionGroups[effect.groupId];
+        if (!group) continue;
+        nextState = { ...nextState, board: { ...board, missionGroups: { ...board.missionGroups,
+          [group.id]: { ...group, bonusDrawDelta: (group.bonusDrawDelta ?? 0) + effect.delta },
+        } } };
       }
     }
   }
