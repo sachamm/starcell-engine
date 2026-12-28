@@ -71,7 +71,7 @@ export function resolveCardEvent<S extends RulesState>(
 export function applyMissionEffects<S extends RulesState>(
   state: S, env: RulesEnvironState, target: RulesEnvironState["missionGroups"][number], effects: readonly Effect[],
   chance: ChanceSource, events: ForwardModelEvent[], step: typeof import("./step.js").step,
-  cardId = "", event?: ActionEventDef,
+  cardId = "", event?: ActionEventDef, woundTarget?: string,
 ): S {
   const role = target.role;
   const enemy = role === "insurgent" ? "hegemony" : "insurgent";
@@ -132,10 +132,12 @@ export function applyMissionEffects<S extends RulesState>(
   const queue = [...effects];
   let pendingChoice: RulesState["pendingEffectChoice"];
   let pendingTargets: string[] | undefined;
+  let targetKind: "unit" | "operative" = "unit";
   let chooser = role;
   let selection = state.optionContext?.["selected"];
   let encounter: Record<string, unknown> | undefined;
   let search: string | undefined;
+  const searchTypes: string[] = [];
   let chooseForce = false;
   let removeCamps = false;
   const encountered = new Set<string>();
@@ -271,8 +273,17 @@ export function applyMissionEffects<S extends RulesState>(
         const candidates = members.filter(id => !killed.has(id) && ops.some(op =>
           op.id === id && op.lane === "mission_stack"));
         if (!candidates.length) break;
-        const id = candidates[e.chooser === "random" && candidates.length > 1
+        if (e.chooser !== "random" && candidates.length > 1 && !woundTarget) {
+          chooser = e.chooser === "non_phasing" ? enemy : role;
+          pendingTargets = [...candidates].sort();
+          targetKind = "operative";
+          pendingChoice = { groupId: target.id, choices: [], remaining: [e, ...queue.splice(0)],
+            stage: cardId ? "event" : "failure" };
+          break;
+        }
+        const id = woundTarget ?? candidates[e.chooser === "random" && candidates.length > 1
           ? roll("wound", candidates.length) - 1 : 0]!;
+        woundTarget = undefined;
         ops = ops.map(o => {
           if (o.id !== id) return o;
           const wounds = o.wounds + e.wounds;
@@ -287,6 +298,8 @@ export function applyMissionEffects<S extends RulesState>(
           (!e.onlyUnsearchedGroup || !g.searchedThisPhase) && g.memberIds.some(id =>
             !killed.has(id) && ops.some(op => op.id === id && op.lane === "mission_stack")));
         if (!eligible.length) break;
+        if (military.length) searchTypes.push("military");
+        if (e.allowTwoSearches && opponents.length) searchTypes.push("operative");
         search = eligible[eligible.length === 1 ? 0 : roll("search_group", eligible.length) - 1]!.id;
         missions = missions.map(g => g.id === search ? { ...g, searchedThisPhase: true } : g);
         break;
@@ -343,12 +356,6 @@ export function applyMissionEffects<S extends RulesState>(
     events.push(...result.events);
     next = result.state;
   }
-  if (search) {
-    const result = step(next, { type: "search.declare", data: { environId: env.id,
-      targetGroupId: search, searchingRole: enemy, searchType: next.environs[env.id]!.unitIds.some(id => next.units[id]?.role === enemy) ? "military" : "operative" } }, chance);
-    events.push(...result.events);
-    next = result.state;
-  }
   if (search || killed.size || ops.some(o => o.lane === "prisoner" && target.memberIds.includes(o.id))) {
     const after = next.environs[env.id]!;
     const missionGroups = after.missionGroups.map(g => {
@@ -361,10 +368,13 @@ export function applyMissionEffects<S extends RulesState>(
   if (pendingChoice) return { ...next, pendingMissionCard: cardId || null, pendingEffectChoice: pendingChoice,
     hasActiveDecision: true, activeDecisionOwnerRole: chooser, activeDecisionKind: pendingTargets ? "missions.chooseTarget" : "event.chooseOption",
     activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
-    optionContext: pendingTargets ? { environId: env.id, eligibleTargetIds: pendingTargets } :
+    optionContext: pendingTargets ? { environId: env.id, eligibleTargetIds: pendingTargets, targetKind } :
       { environId: env.id, ...(event && { eventId: event.id }),
       options: pendingChoice.choices.map(o => o.id) } };
-  if (search && next.activeDecisionKind === "search.respond") return { ...next, pendingMissionCard: cardId };
+  if (search) return { ...next, pendingMissionCard: cardId || null, hasActiveDecision: true,
+    activeDecisionOwnerRole: enemy, activeDecisionKind: "search.declare",
+    activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+    searchResponseContext: { environId: env.id, targetGroupId: search, remainingSearchTypes: searchTypes } };
   if (chooseForce && target.memberIds.some(id => !killed.has(id))) {
     return { ...next, pendingMissionCard: cardId, hasActiveDecision: true, activeDecisionOwnerRole: enemy,
       activeDecisionKind: "event.chooseForce", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,

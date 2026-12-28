@@ -288,6 +288,7 @@ export function determinize(
       const unitIds: UnitId[] = [];
 
       const eligible = obs.activeDecisionKind === "missions.chooseTarget" &&
+        obs.optionContext?.["targetKind"] !== "operative" && obs.optionContext?.["targetKind"] !== "prisoner" &&
         obs.optionContext?.["environId"] === env.id ? obs.optionContext["eligibleTargetIds"] : null;
       const disclosed = Array.isArray(eligible) ? eligible.filter((id): id is string =>
         typeof id === "string" && !env.military.some(m => m.kind === "revealed_unit" && m.unitId === id)) : [];
@@ -438,7 +439,8 @@ export function determinize(
   let pendingMissionCard = (obs.activeDecisionKind?.startsWith("opcombat.") || obs.activeDecisionKind === "search.respond" ||
     item?.["triggerKey"] === "combat:round_gt_1") && obs.viewerRole === obs.activeTurnRole
     ? obs.missionDraw?.interruptedCardId : undefined;
-  const eventTarget = obs.activeDecisionKind === "missions.chooseTarget" && option && !option["groupId"];
+  const eventTarget = obs.activeDecisionKind === "missions.chooseTarget" && option && !option["groupId"] &&
+    option["targetKind"] !== "operative" && option["targetKind"] !== "prisoner";
   if (force || eventTarget || option?.["eventId"] || (item?.["trigger"] === "on_action_card_drawn" && Array.isArray(item["eventTags"]))) {
     const env = environs[String(force?.["environId"] ?? option?.["environId"] ?? item?.["environId"])];
     const tags = item?.["eventTags"];

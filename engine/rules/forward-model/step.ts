@@ -1420,15 +1420,33 @@ export function step<S extends RulesState>(
   const data = action.data ?? {};
   const events: ForwardModelEvent[] = [];
 
+  function finishMissionSearch(current: S, prior: ForwardModelEvent[]): ForwardStepResult<S> {
+    const pending = current.pendingMissionSearch;
+    const next = { ...current, ...clearDecisionMetadata(current), pendingMissionSearch: null, searchResponseContext: null } as S;
+    if (pending?.remainingSearchTypes.length) {
+      const env = current.environs[pending.environId];
+      const group = env?.missionGroups.find(g => g.id === pending.targetGroupId && !g.aborted);
+      if (group && env?.operatives.some(op => group.memberIds.includes(op.id) && op.lane === "mission_stack")) {
+        return { state: { ...next, hasActiveDecision: true, activeDecisionKind: "search.declare",
+          activeDecisionOwnerRole: current.activeTurnRole === "insurgent" ? "hegemony" : "insurgent",
+          activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1, searchResponseContext: pending },
+          events: prior, terminal: false, outcome: null };
+      }
+    }
+    if (!next.pendingMissionCard) return { state: next, events: prior, terminal: false, outcome: null };
+    const resumed = step(next, { type: "missions.drawOrStop", data: { decision: "resume" } }, chance);
+    return { ...resumed, events: [...prior, ...resumed.events] };
+  }
+
   function resumeEffects(state: S, envId: string, continuation: NonNullable<RulesState["pendingEffectChoice"]>,
-    effects: NonNullable<RulesState["pendingEffectChoice"]>["remaining"]): ForwardStepResult<S> {
+    effects: NonNullable<RulesState["pendingEffectChoice"]>["remaining"], woundTarget?: string): ForwardStepResult<S> {
     const env = state.environs[envId];
     const target = env?.missionGroups.find(g => g.id === continuation.groupId);
     if (!env || !target) return { state, events, terminal: false, outcome: null };
     const cardId = state.pendingMissionCard ?? "";
     const resumed = applyMissionEffects<S>({ ...state, ...clearDecisionMetadata(state),
       pendingEffectChoice: null, optionContext: null, pendingMissionCard: null },
-      env, target, effects, chance, events, step, cardId);
+      env, target, effects, chance, events, step, cardId, undefined, woundTarget);
     if (resumed.hasActiveDecision) return { state: { ...resumed, obsSeq: state.obsSeq + 1 },
       events, terminal: false, outcome: null };
     const result = step<S>({ ...resumed, pendingMissionCard: cardId || null },
@@ -1820,6 +1838,9 @@ export function step<S extends RulesState>(
       const combat = stepOperativeCombat(state, action, chance, step);
       if (state.postLossEnvironId && !combat.state.hasActiveDecision) {
         return finishLossCombat(combat.state, combat.state.environs[state.postLossEnvironId]!, chance, [...combat.events]);
+      }
+      if (state.pendingMissionSearch && !combat.state.hasActiveDecision) {
+        return finishMissionSearch(combat.state, [...combat.events]);
       }
       if (!state.pendingMissionCard || combat.state.hasActiveDecision) return combat;
       const resumed = step(combat.state, { type: "missions.drawOrStop", data: { decision: "resume" } }, chance);
@@ -2826,7 +2847,20 @@ export function step<S extends RulesState>(
     case "search.declare":
     case "hq.sweep": {
       const responding = action.type === "search.respond";
-      const data = responding ? state.searchResponseContext ?? {} : action.data ?? {};
+      const declaration = action.type === "search.declare" && state.activeDecisionKind === "search.declare"
+        ? state.searchResponseContext : null;
+      let data: Readonly<Record<string, unknown>> = responding ? state.searchResponseContext ?? {} : action.data ?? {};
+      if (declaration && typeof declaration["targetGroupId"] === "string" && Array.isArray(declaration["remainingSearchTypes"])) {
+        if (data["pass"]) return finishMissionSearch({ ...state, obsSeq: state.obsSeq + 1 }, events);
+        const types = declaration["remainingSearchTypes"];
+        const searchType = data["searchType"];
+        if (!types.includes(searchType)) return { state, events, terminal: false, outcome: null };
+        const environId = String(declaration["environId"]);
+        const targetGroupId = declaration["targetGroupId"];
+        state = { ...state, searchResponseContext: null,
+          pendingMissionSearch: { environId, targetGroupId, remainingSearchTypes: types.filter(t => t !== searchType) } };
+        data = { ...data, environId, targetGroupId, searchingRole: state.activeDecisionOwnerRole };
+      }
       if (data["pass"] === true) {
         const passEnvId = data["environId"] as EnvironId | undefined;
         if (passEnvId === undefined) {
@@ -3212,9 +3246,8 @@ export function step<S extends RulesState>(
           found,
         },
       });
-      if (responding && group && state.pendingMissionCard && !nextState.hasActiveDecision) {
-        const resumed = step(nextState, { type: "missions.drawOrStop", data: { decision: "resume" } }, chance);
-        return { ...resumed, events: [...events, ...resumed.events] };
+      if (responding && (state.pendingMissionSearch || (group && state.pendingMissionCard)) && !nextState.hasActiveDecision) {
+        return finishMissionSearch(nextState, events);
       }
       return { state: nextState, events, terminal: false, outcome: null };
     }
@@ -3528,6 +3561,29 @@ export function step<S extends RulesState>(
       const id = data["targetId"];
       const eligible = context?.["eligibleTargetIds"];
       const env = state.environs[String(context?.["environId"])];
+      if (env && Array.isArray(eligible) && context?.["targetKind"] === "operative" && state.pendingEffectChoice &&
+          typeof id === "string" && eligible.includes(id)) {
+        return resumeEffects(state, env.id, state.pendingEffectChoice, state.pendingEffectChoice.remaining, id);
+      }
+      if (env && Array.isArray(eligible) && context?.["targetKind"] === "prisoner") {
+        const ids = Array.isArray(data["operativeIds"]) ? data["operativeIds"] : [id];
+        if (ids.length !== context["requiredCount"] || new Set(ids).size !== ids.length ||
+            !ids.every(uid => eligible.includes(uid) && env.operatives.some(op =>
+              op.id === uid && op.role === state.activeTurnRole && op.lane === "prisoner"))) {
+          return { state, events, terminal: false, outcome: null };
+        }
+        const detected = env.operatives.some(op => op.role === state.activeTurnRole && op.lane === "mission_stack" && op.detected);
+        const continuation = state.pendingEffectChoice?.stage === "outcome" ? state.pendingEffectChoice : null;
+        const area = { ...env, missionGroups: continuation ? env.missionGroups :
+          env.missionGroups.filter(g => g.id !== context["groupId"]),
+          operatives: env.operatives.map(op => ids.includes(op.id)
+            ? { ...op, lane: "mission_stack" as const, guardedById: null, detected } : op) };
+        events.push({ kind: "prisoners.freed", data: { environId: env.id, operativeIds: ids } });
+        const resumed = step<S>({ ...state, ...clearDecisionMetadata(state), optionContext: continuation ? context : null,
+          environs: { ...state.environs, [env.id]: area } }, { type: "missions.drawOrStop",
+          data: { decision: "letters", environId: env.id, remainingGroupIds: context["remainingGroupIds"] ?? [] } }, chance);
+        return { ...resumed, events: [...events, ...resumed.events] };
+      }
       if (!env || typeof id !== "string" || !Array.isArray(eligible) || !eligible.includes(id) ||
           !state.units[id] || state.units[id]?.role === state.activeTurnRole) {
         return { state, events, terminal: false, outcome: null };
@@ -3552,7 +3608,9 @@ export function step<S extends RulesState>(
     case "missions.bonusOrder":
     case "missions.bankOrContinue":
     case "missions.drawOrStop": {
-      const option = action.type === "event.chooseOption" ? state.optionContext : null;
+      const rescued = action.type === "missions.drawOrStop" && state.optionContext?.["targetKind"] === "prisoner" &&
+        state.pendingEffectChoice?.stage === "outcome";
+      const option = action.type === "event.chooseOption" || rescued ? state.optionContext : null;
       const selected = data["optionId"];
       if (action.type === "event.chooseOption" && (!option || typeof selected !== "string" ||
           !Array.isArray(option["options"]) || !option["options"].includes(selected))) {
@@ -3577,7 +3635,7 @@ export function step<S extends RulesState>(
           state = { ...state, environs: { ...state.environs,
             [env.id]: { ...env, missionGroups: [group, ...env.missionGroups] } } };
         }
-        state = { ...state, optionContext: { ...option, selected } };
+        if (!rescued) state = { ...state, optionContext: { ...option, selected } };
       }
       const bonus = action.type === "missions.bonusOrder";
       const banking = action.type === "missions.bankOrContinue";
@@ -3884,8 +3942,8 @@ export function step<S extends RulesState>(
             mDef?.outcomesByLetterCount[String(minLetters)] ??
             [];
 
-          const queue = choosing && continuation && picked
-            ? [...picked.effects, ...continuation.remaining] : [...configuredEffects];
+          const queue = choosing && continuation && (picked || rescued)
+            ? [...(picked?.effects ?? []), ...continuation.remaining] : [...configuredEffects];
           while (queue.length) {
             const effect = queue.shift()!;
             const planet = (nextPlanets ?? state.planets)[env.planetId];
@@ -3999,7 +4057,24 @@ export function step<S extends RulesState>(
             } else if (effect.kind === "free_prisoners") {
               const area = (nextEnvirons ?? state.environs)[eid]!;
               const operativeIds = area.operatives.filter(op => op.role === grp.role && op.lane === "prisoner")
-                .map(op => op.id).sort().slice(0, effect.maxCount);
+                .map(op => op.id).sort();
+              if (effect.maxCount <= 0) continue;
+              if (operativeIds.length > effect.maxCount) {
+                const rest = groups.slice(groups.indexOf(grp) + 1);
+                return { state: { ...state, deck: nextDeck, missionDraw, obsSeq: state.obsSeq + 1,
+                  planets: nextPlanets ?? state.planets, units: nextUnits ?? state.units,
+                  environs: { ...(nextEnvirons ?? state.environs), [eid]: { ...area,
+                    missionGroups: [...remainingGroups, { ...grp, accumulatedLetters: nextLetters }, ...rest] } },
+                  hasActiveDecision: true, activeDecisionKind: "missions.chooseTarget", activeDecisionOwnerRole: grp.role,
+                  activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+                  pendingBankGroupIds: pending, pendingIntelResponse: intelResponse,
+                  pendingEffectChoice: { stage: "outcome", groupId: grp.id, choices: [], remaining: queue },
+                  optionContext: { environId: eid, groupId: grp.id, targetKind: "prisoner",
+                    requiredCount: effect.maxCount, eligibleTargetIds: operativeIds,
+                    remainingGroupIds: rest.filter(g => !banking && !bonus && (Array.isArray(remainingIds)
+                      ? remainingIds.includes(g.id) : !hasCatalogCards || sectionLetters?.includes(g.missionCode))).map(g => g.id) },
+                }, events, terminal: false, outcome: null };
+              }
               if (!operativeIds.length) continue;
               const detected = area.operatives.some(op => op.role === grp.role && op.lane === "mission_stack" && op.detected);
               nextEnvirons ??= { ...state.environs };

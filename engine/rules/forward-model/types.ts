@@ -168,6 +168,7 @@ export interface RulesState {
     readonly remaining: readonly Effect[];
     readonly stage: "event" | "outcome" | "failure";
   } | null;
+  readonly pendingMissionSearch?: { environId: string; targetGroupId: string; remainingSearchTypes: string[] } | null;
   readonly pendingMissionCard?: string | null;
   readonly eventOptOuts?: readonly string[];
   readonly missionEventHistory?: readonly string[];

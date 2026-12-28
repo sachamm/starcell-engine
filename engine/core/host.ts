@@ -2838,7 +2838,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
           environId, availableFp: spawn.fpByEnviron?.[environId] ?? 0,
         })),
       } : null,
-      searchResponseContext: wireReq?.kind === "search.respond" ? {
+      searchResponseContext: wireReq?.kind === "search.declare" && wireReq.context["targetGroupId"]
+        ? wireReq.context : wireReq?.kind === "search.respond" ? {
         ...wireReq.context,
         ...(searchFrame?.kind === "search" && { targetGroupId: searchFrame.targetGroupId }),
       } : null,

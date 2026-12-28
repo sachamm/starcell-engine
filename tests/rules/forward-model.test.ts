@@ -6841,14 +6841,26 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       EnumeratingChanceSource.withFixedChoices([])).state;
     assert.deepEqual(granted.environs["env_01"]!.operatives.map(o => o.ownedPossessionIds), [[], [item]]);
     const prisoner = { ...area.operatives[0]!, detected: false, lane: "prisoner" as const, guardedById: "guard" };
-    const freed = step<SimState>({ ...sim, environs: { ...sim.environs, env_01: { ...area,
+    const rescue = step<SimState>({ ...sim, missionDefsByKey: { ...sim.missionDefsByKey,
+      "insurgent:F": { ...sim.missionDefsByKey!["insurgent:F"]!, outcomesByLetterCount: {
+        "1": [{ kind: "free_prisoners", maxCount: 1, scope: "environ" }, { kind: "establish_camp" }],
+      } },
+    }, environs: { ...sim.environs, env_01: { ...area,
       missionGroups: [{ ...area.missionGroups[0]!, missionCode: "F" }],
       operatives: [...area.operatives, { ...prisoner, id: "b" }, { ...prisoner, id: "a" },
         { ...prisoner, id: "enemy", role: "hegemony" }],
     } } }, bank, EnumeratingChanceSource.withFixedChoices([]));
-    assert.deepEqual(freed.events.find(e => e.kind === "prisoners.freed")?.data["operativeIds"], ["a"]);
+    assert.equal(rescue.state.activeDecisionKind, "missions.chooseTarget");
+    const releases = buildLegalActionSpace(projectSimStateForSide(rescue.state, "insurgent", rules), rules).enumerate();
+    assert.deepEqual(releases.map(a => a.data?.["operativeIds"]), [["a"], ["b"]]);
+    const pairChoices = buildLegalActionSpace(obs, rules, { kind: "missions.chooseTarget",
+      context: { targetKind: "prisoner", requiredCount: 2, eligibleTargetIds: ["a", "b", "c"] } });
+    assert.deepEqual(pairChoices.enumerate().map(a => a.data?.["operativeIds"]), [["a", "b"], ["a", "c"], ["b", "c"]]);
+    const freed = step(rescue.state, releases[1]!, EnumeratingChanceSource.withFixedChoices([]));
+    assert.equal(freed.state.environs["env_01"]!.hasInsurgentCamp, true);
+    assert.deepEqual(freed.events.find(e => e.kind === "prisoners.freed")?.data["operativeIds"], ["b"]);
     assert.deepEqual(freed.state.environs["env_01"]!.operatives.slice(1).map(o => [o.lane, o.guardedById, o.detected]),
-      [["prisoner", "guard", false], ["mission_stack", null, true], ["prisoner", "guard", false]]);
+      [["mission_stack", null, true], ["prisoner", "guard", false], ["prisoner", "guard", false]]);
     const result = step(sim, bank, EnumeratingChanceSource.withFixedChoices([4]));
     const env = result.state.environs["env_01"]!;
     assert.deepEqual(env.operatives.map(op => op.id), ["op_ins_01", "op_ins_06"]);
@@ -7263,9 +7275,21 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
         then: [{ kind: "set_loyalty", level: -2, allowTriggerRebellion: false }] }], chance, [], step);
     assert.equal(gate(false).planets[planet.id]!.loyalty, -2);
     assert.equal(gate(true).planets[planet.id]!.loyalty, defended.planets[planet.id]!.loyalty);
-    const pendingSearch = applyMissionEffects<SimState>({ ...defended, units: Object.fromEntries(Object.entries(defended.units)
+    const wound = applyMissionEffects<SimState>(defended, searchArea, searchArea.missionGroups[0]!, [
+      { kind: "wound_operative", target: "any_mission_operative_in_environ", wounds: 1, chooser: "non_phasing" },
+      { kind: "set_loyalty", level: -2, allowTriggerRebellion: false },
+    ], chance, [], step, card.id);
+    assert.equal(wound.activeDecisionOwnerRole, "hegemony");
+    assert.equal(wound.activeDecisionKind, "missions.chooseTarget");
+    assert.equal(wound.planets[planet.id]!.loyalty, 0);
+    const injured = step(wound, { type: "missions.chooseTarget", data: { targetId: "other" } }, chance).state;
+    assert.deepEqual(injured.environs[env.id]!.operatives.map(op => op.wounds), [0, 1]);
+    assert.equal(injured.planets[planet.id]!.loyalty, -2);
+    const searchDeclaration = applyMissionEffects<SimState>({ ...defended, units: Object.fromEntries(Object.entries(defended.units)
       .map(([id, unit]) => [id, { ...unit, environCombat: 23 }])) }, searchArea, searchArea.missionGroups[0]!,
       [{ kind: "trigger_search", onlyUnsearchedGroup: true, allowTwoSearches: true }], chance, [], step, card.id);
+    assert.equal(searchDeclaration.activeDecisionKind, "search.declare");
+    const pendingSearch = step(searchDeclaration, { type: "search.declare", data: { searchType: "military" } }, chance).state;
     assert.equal(pendingSearch.activeDecisionKind, "search.respond");
     assert.equal(pendingSearch.searchResponseContext?.["targetGroupId"], "fresh");
     assert.equal(pendingSearch.pendingMissionCard, card.id);
@@ -7277,6 +7301,26 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(searched.activeDecisionKind, "opcombat.engage");
     assert.deepEqual(searched.operativeCombatContext?.["defenderIds"], ["other"]);
     assert.equal(searched.environs[env.id]!.missionGroups[1]!.searchedThisPhase, true);
+    const two = applyMissionEffects<SimState>(defended, { ...searchArea,
+      operatives: [...searchArea.operatives, enemy] }, searchArea.missionGroups[0]!,
+      [{ kind: "trigger_search", onlyUnsearchedGroup: true, allowTwoSearches: true }], chance, [], step, card.id);
+    const attempts = buildLegalActionSpace(projectSimStateForSide(two, "hegemony", rules), rules).enumerate();
+    assert.ok(attempts.some(a => a.data?.["searchType"] === "military"));
+    const first = step(two, attempts.find(a => a.data?.["searchType"] === "operative")!, chance).state;
+    const follow = step<SimState>({ ...first, searchResponseContext: { ...first.searchResponseContext,
+      searchValue: 0, hidingValue: 50 } }, answer, chance).state;
+    assert.equal(follow.activeDecisionKind, "search.declare");
+    assert.deepEqual(follow.searchResponseContext?.["remainingSearchTypes"], ["military"]);
+    assert.equal(follow.searchResponseContext?.["targetGroupId"], "fresh");
+    assert.equal(follow.pendingMissionCard, card.id);
+    const found = step<SimState>({ ...first, searchResponseContext: { ...first.searchResponseContext,
+      searchValue: 23, hidingValue: 1 } }, answer, chance).state;
+    assert.equal(found.activeDecisionKind, "opcombat.engage");
+    const afterFirstSearch = step(found, { type: "opcombat.engage", data: { pass: true } }, chance).state;
+    assert.equal(afterFirstSearch.activeDecisionKind, "search.declare");
+    assert.deepEqual(afterFirstSearch.searchResponseContext?.["remainingSearchTypes"], ["military"]);
+    const declined = step(follow, { type: "search.declare", data: { pass: true } }, chance).state;
+    assert.equal(declined.pendingMissionCard, null);
     const coup = setup("C", 0);
     const camps: SimState = { ...coup, environs: Object.fromEntries(Object.entries(coup.environs)
       .map(([id, e]) => [id, { ...e, hasInsurgentCamp: true }])) };

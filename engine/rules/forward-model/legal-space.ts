@@ -1424,6 +1424,20 @@ export function buildLegalActionSpace(
         const eligibleTargets = Array.isArray(ctx["eligibleTargetIds"])
           ? (ctx["eligibleTargetIds"] as readonly string[])
           : [];
+        const required = ctx["requiredCount"];
+        if (ctx["targetKind"] === "prisoner" && typeof required === "number" && required > 0) {
+          const visit = (start: number, operativeIds: string[]) => {
+            if (operativeIds.length === required) {
+              actions.push({ type: "missions.chooseTarget", data: { operativeIds } });
+              return;
+            }
+            for (let i = start; i <= eligibleTargets.length - (required - operativeIds.length); i++) {
+              visit(i + 1, [...operativeIds, eligibleTargets[i]!]);
+            }
+          };
+          visit(0, []);
+          return createLegalActionSpace(actions);
+        }
         for (const targetId of eligibleTargets) {
           actions.push({ type: "missions.chooseTarget", data: { targetId } });
         }
@@ -1607,6 +1621,9 @@ export function buildLegalActionSpace(
   }
   if (obs.activeDecisionKind === "camp.sweep" && obs.campSweepContext) {
     return buildLegalActionSpace(obs, rules, { kind: "camp.sweep", context: obs.campSweepContext });
+  }
+  if (obs.activeDecisionKind === "search.declare" && obs.searchResponseContext) {
+    return buildLegalActionSpace(obs, rules, { kind: "search.declare", context: obs.searchResponseContext });
   }
   if (obs.activeDecisionKind === "search.respond" && obs.searchResponseContext) {
     return buildLegalActionSpace(obs, rules, { kind: "search.respond", context: obs.searchResponseContext });
