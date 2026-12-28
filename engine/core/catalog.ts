@@ -59,3 +59,18 @@ export interface PublicCatalog {
   readonly victorySchedule: VictoryScheduleDef;
   readonly instantVictory?: ScenarioDef["instantVictory"];
 }
+
+/** Aggregate effective-only base adjustments without exposing the declared inventory. */
+export function detectionBaseDelta(items: PublicCatalog["possessions"], declared: readonly string[]): number {
+  let delta = 0;
+  for (const item of items) {
+    if (!declared.includes(item.id)) continue;
+    for (const mode of item.modes) {
+      if (mode.trigger !== "on_detection_check" && mode.trigger !== "passive") continue;
+      for (const effect of mode.effects) {
+        if (effect.kind === "modify_pdb_level" && effect.effectiveOnly) delta += effect.delta;
+      }
+    }
+  }
+  return delta;
+}

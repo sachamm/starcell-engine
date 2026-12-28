@@ -174,6 +174,7 @@ export interface RulesState {
   readonly movedOperativeIds?: readonly OperativeId[];
   readonly resolvedCombatEnvironIds?: readonly EnvironId[];
   readonly phasingDeclinedCombatEnvironIds?: readonly EnvironId[];
+  readonly setupPool?: NonNullable<ObservedStateV2["setupPool"]>;
   readonly consumedSearcherIds?: readonly OperativeId[];
   readonly resolvedSearchKeys?: readonly string[];
   readonly taxationResolvedThisTurn?: boolean;

@@ -570,6 +570,7 @@ export function determinize(
     ...(obs.phasingDeclinedCombatEnvironIds !== undefined
       ? { phasingDeclinedCombatEnvironIds: [...obs.phasingDeclinedCombatEnvironIds] }
       : {}),
+    ...(obs.setupPool && { setupPool: deepCloneJson(obs.setupPool) }),
     ...(obs.consumedSearcherIds && { consumedSearcherIds: [...obs.consumedSearcherIds] }),
     ...(obs.resolvedSearchKeys !== undefined
       ? { resolvedSearchKeys: [...obs.resolvedSearchKeys] }
@@ -833,8 +834,9 @@ export function projectSimStateForSide(
         planetId: env.planetId,
         military,
         operatives: projectedOperatives,
-        missionGroups: deepCloneJson(env.missionGroups.map(({ targetOperativeId, ...group }) =>
-          group.role === viewerRole && targetOperativeId ? { ...group, targetOperativeId } : group)),
+        missionGroups: deepCloneJson(env.missionGroups.map(({ targetOperativeId, declaredPossessionIds, ...group }) =>
+          group.role === viewerRole ? { ...group, ...(targetOperativeId && { targetOperativeId }),
+            ...(declaredPossessionIds && { declaredPossessionIds }) } : group)),
         hasInsurgentCamp: env.hasInsurgentCamp,
         ...(env.hasInsurgentCamp && env.campUsableTurn != null && { campUsableTurn: env.campUsableTurn }),
         reactionStatus: env.reactionStatus,
@@ -996,6 +998,7 @@ export function projectSimStateForSide(
     ...(state.phasingDeclinedCombatEnvironIds !== undefined
       ? { phasingDeclinedCombatEnvironIds: [...state.phasingDeclinedCombatEnvironIds] }
       : {}),
+    ...(state.setupPool && { setupPool: viewerRole === state.viewerRole ? deepCloneJson(state.setupPool) : [] }),
     ...(state.consumedSearcherIds && { consumedSearcherIds: state.consumedSearcherIds.filter(id =>
       Object.values(state.environs).some(e => e.operatives.some(op => op.id === id && op.role === viewerRole))) }),
     ...(state.resolvedSearchKeys !== undefined

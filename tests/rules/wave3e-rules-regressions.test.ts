@@ -171,6 +171,26 @@ test("RC2-P1-1: 2-letter Sabotage (S) with 2 feasible options prompts event.choo
   }
 });
 
+test("a second live search declaration retains the completed search in the rollout", () => {
+  const { kernel, makeState } = loadSandbox();
+  const frame: SearchFrame = {
+    kind: "search", frameId: "search", searchingRole: "hegemony",
+    targetEnvironId: "env_01", targetGroupId: null,
+    remainingSearchTypes: ["operative"], chosenOrder: ["military"],
+    consumedSearcherIds: [], detachedOperativeIds: [], revealedMilitaryGrantIds: [],
+    returnStage: "choose_order",
+  };
+  const host = new LocalGameHost({
+    ...makeState("search-history"), phase: "search", activeTurnRole: "insurgent",
+    frameStack: [frame],
+    activeDecisionWindow: { mode: "single", prompt: {
+      kind: "search.declare", role: "hegemony", promptId: "p",
+      context: { environId: "env_01", remainingSearchTypes: ["operative"] },
+    } },
+  }, { kernel });
+  assert.deepEqual(host.getObservedStateV2("hegemony").resolvedSearchKeys, ["env_01::military"]);
+});
+
 test("RC2-P1-2: search.declare rejects prisoner, disabled, enemy, and wrong-environ searchers & leaders in BOTH validateIntent and handleSearchFrame", () => {
   const { ruleContext, kernel, makeState } = loadSandbox();
   let state = makeState("rc2-p1-2");

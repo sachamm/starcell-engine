@@ -1,3 +1,4 @@
+import { detectionBaseDelta } from "./catalog.js";
 import type { RulesKernel } from "../rules/contracts.js";
 import type {
   ActionEnvelope,
@@ -1914,7 +1915,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const optionFrame = (wireReq?.kind === "event.chooseOption" || wireReq?.kind === "missions.chooseTarget") ? this.#state.frameStack?.at(-1) : undefined;
     const optionGroup = (wireReq?.kind === "event.chooseOption" || wireReq?.kind === "missions.chooseTarget") && typeof wireReq.context["groupId"] === "string"
       ? this.#state.board?.missionGroups[wireReq.context["groupId"]] : undefined;
-    const searchFrame = wireReq?.kind === "search.respond" ? this.#state.frameStack?.at(-1) : undefined;
+    const searchFrame = wireReq?.kind === "search.respond" || wireReq?.kind === "search.declare" ? this.#state.frameStack?.at(-1) : undefined;
     const itemFrame = wireReq?.kind === "item.respond" || wireReq?.kind === "combat.nameLeader"
       ? this.#state.frameStack?.at(-1) : undefined;
     const spawn = this.#state.frameStack?.find(f => f.kind === "rebellion_spawn");
@@ -1934,13 +1935,17 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ...wireReq.context,
         ...(searchFrame?.kind === "search" && { targetGroupId: searchFrame.targetGroupId }),
       } : null,
+      setupPool: wireReq?.kind === "setup.placeForces" && board ? Object.values(board.units)
+        .filter(u => u.role === role && u.status === "pool").map(({ id, templateId }) => ({ id, templateId })) : [],
       consumedSearcherIds: wireReq?.kind === "search.declare" && Array.isArray(wireReq.context["consumedSearcherIds"])
         ? wireReq.context["consumedSearcherIds"] : [],
       resolvedSearchKeys: searchFrame?.kind === "search"
-        ? searchFrame.chosenOrder.slice(0, -1).map(type => searchFrame.targetEnvironId + "::" + type) : [],
+        ? searchFrame.chosenOrder.slice(0, wireReq?.kind === "search.respond" ? -1 : undefined).map(type => searchFrame.targetEnvironId + "::" + type) : [],
       transit: detection && move && board ? {
         planetId: detection.planetId, destinationEnvironId: move.destinationEnvironId, cohortCount: 0,
         detection: { leg: detection.leg, pilotId: detection.pilotId, transportId: detection.transportId,
+          effectivePdbDelta: detectionBaseDelta(this.#catalog.possessions, detection.declaredItemIds.filter(id =>
+            board.possessions[id]?.zone === "owned")),
           damaged: detection.accumulatedDamage > 0 },
         passengers: detection.survivorIds.flatMap(id => {
           const op = board.operatives[id];
@@ -1977,7 +1982,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
           remainingGroupIds: optionFrame.frozenMatchingGroupIds?.slice(optionFrame.letterCursor + 1) ?? [],
         }),
       } : null,
-      rewardContext: wireReq?.kind === "turn.replaceTransport" && board ? {
+      rewardContext: wireReq?.kind === "setup.assignPossessions" ? wireReq.context :
+        wireReq?.kind === "setup.placeForces" && role === "insurgent" && board ? {
+          possessionIds: this.#kernel?.context.campaign.scenarios.find(s => s.id === this.#state.scenarioId)
+            ?.startingForces.insurgent.possessionIds.filter(id => board.possessions[id]?.zone === "deck") ?? [],
+        } : wireReq?.kind === "turn.replaceTransport" && board ? {
         ...wireReq.context,
         replacementTransportIds: this.#catalog.transports.filter(t => t.reusableReplacementPool &&
           board.transports[t.id]?.role === "hegemony" && board.transports[t.id]?.zone === "deck").map(t => t.id).sort(),

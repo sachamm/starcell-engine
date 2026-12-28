@@ -62,6 +62,7 @@ export interface ObservedMissionGroup {
   readonly environId: EnvironId;
   readonly missionCode: MissionCode;
   readonly memberIds: readonly OperativeId[];
+  readonly declaredPossessionIds?: readonly string[];
   readonly isCamp: boolean;
   readonly accumulatedLetters: number;
   readonly bonusDrawDelta?: number;

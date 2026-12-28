@@ -1,3 +1,4 @@
+import { detectionBaseDelta } from "../../core/catalog.js";
 /**
  * Phase 3.0 Generic Forward Model Stepper (`step<S extends RulesState>`).
  *
@@ -1375,6 +1376,63 @@ export function step<S extends RulesState>(
   const events: ForwardModelEvent[] = [];
 
   switch (action.type) {
+    case "setup.placeForces":
+    case "setup.assignPossessions": {
+      const role = state.activeDecisionOwnerRole ?? state.activeTurnRole;
+      const units = { ...state.units };
+      const environs = { ...state.environs };
+      const placing = action.type === "setup.placeForces";
+      const pool = new Map((state.setupPool ?? []).map(u => [u.id, u.templateId]));
+      if (placing) {
+        const allowed = Object.keys(environs).filter(id =>
+          state.planets[environs[id]!.planetId]?.actualController === role).sort();
+        const preferred = data["operativeEnvironId"] ?? data["environId"];
+        if (typeof preferred === "string" && allowed.includes(preferred)) {
+          allowed.unshift(...allowed.splice(allowed.indexOf(preferred), 1));
+        }
+        const place = (id: string, eid: string) => {
+          const tpl = state.unitTemplates?.find(t => t.id === pool.get(id) && t.role === role);
+          const env = environs[eid];
+          if (!tpl || !env || !allowed.includes(eid) || (tpl.environAffinity && tpl.environAffinity !== env.environType) ||
+              env.unitIds.filter(uid => units[uid]?.role === role).length >= (env.size ?? Infinity)) return false;
+          units[id] = { id, role, templateId: tpl.id, environId: eid, environCombat: tpl.environCombat,
+            mobile: tpl.mobile, revealed: !tpl.hiddenStrength, ...(tpl.environAffinity && { environAffinity: tpl.environAffinity }) };
+          environs[eid] = { ...env, unitIds: [...env.unitIds, id] };
+          pool.delete(id);
+          return true;
+        };
+        if (Array.isArray(data["unitPlacements"])) for (const p of data["unitPlacements"]) place(p.unitId, p.environId);
+        for (const id of [...pool.keys()].sort()) allowed.some(eid => place(id, eid));
+        const dest = allowed[0];
+        if (dest) {
+          const moving = Object.values(environs).flatMap(e => e.operatives)
+            .filter(op => op.role === role && op.lane === "mission_stack");
+          for (const area of Object.values(environs)) {
+            const operatives = area.operatives.filter(op => !moving.includes(op));
+            if (area.id === dest) operatives.push(...moving.map(op => ({ ...op, environId: dest })));
+            environs[area.id] = { ...area, operatives };
+          }
+        }
+      }
+      const items = state.rewardContext?.["possessionIds"];
+      const operativeIds = Object.values(environs).flatMap(e => e.operatives.filter(o =>
+        o.role === "insurgent" && o.lane === "mission_stack").map(o => o.id));
+      if (!placing && Array.isArray(items)) {
+        for (const [id, owner] of Object.entries(data["assignments"] ?? {})) {
+          if (!items.includes(id) || typeof owner !== "string" || !operativeIds.includes(owner)) continue;
+          const area = Object.values(environs).find(e => e.operatives.some(o => o.id === owner))!;
+          environs[area.id] = grantPossession(area, owner, id);
+        }
+      }
+      const kind = placing && role === "hegemony" ? "setup.placeForces" :
+        placing && Array.isArray(items) && items.length && operativeIds.length ? "setup.assignPossessions" : null;
+      return { state: { ...state, units, environs, setupPool: [], obsSeq: state.obsSeq + 1,
+        activeTurnRole: "insurgent", phase: kind ? state.phase : "turn_start_heal",
+        activeDecisionKind: kind, hasActiveDecision: !!kind, activeDecisionOwnerRole: "insurgent",
+        activeDecisionOrdinal: kind ? (state.activeDecisionOrdinal ?? 0) + 1 : null,
+        rewardContext: kind === "setup.assignPossessions" ? { possessionIds: items, operativeIds } : null },
+        events, terminal: false, outcome: null };
+    }
     case "base.detect": {
       const crossing = state.transit;
       const check = crossing?.detection;
@@ -1395,7 +1453,7 @@ export function step<S extends RulesState>(
         const profile = buildDetectionProfile({
           maneuver: ship?.maneuver ?? 2, pilotNavigation: state.pilotNavigationById[pilotId] ?? 1,
           ignorePilotNavCap: ship?.ignorePilotNavCap ?? false, baseLevel: planet.pdbLevel as PdbLevel,
-          alreadyDetected: passengers.some(op => op.detected), config: DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+          effectivePdbDelta: check.effectivePdbDelta ?? 0, alreadyDetected: passengers.some(op => op.detected), config: DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
         });
         const die = profile.consumesRng ? chance.resolve(makeDieRollNode("detect_" + leg + "_" + planet.id, 6)) : 1;
         const { outcome } = resolveDetectionRoll(profile, die, state.tableOverrides);
@@ -1700,17 +1758,21 @@ export function step<S extends RulesState>(
       return { state: reconcileCustody(next, events), events, terminal: false, outcome: null };
     }
     case "ops.reorganize": {
-      const env = state.environs[String(data["environId"])];
-      if (!env) return advancePhaseStep(state, chance, events);
+      const environs = { ...state.environs };
       const mission = data["missionStackOperativeIds"];
       const military = data["militaryStackOperativeIds"];
-      const operatives = applyMissionStackContagion(env.operatives.map(op => {
-        if (op.role !== state.activeTurnRole || (op.lane !== "mission_stack" && op.lane !== "military_stack")) return op;
-        if (Array.isArray(military) && military.includes(op.id)) return { ...op, lane: "military_stack" };
-        if (Array.isArray(mission) && mission.includes(op.id)) return { ...op, lane: "mission_stack", detected: false };
-        return op;
-      }), state.activeTurnRole);
-      return advancePhaseStep<S>({ ...state, environs: { ...state.environs, [env.id]: { ...env, operatives } } }, chance, events);
+      for (const env of Object.values(environs)) {
+        if (data["environId"] !== undefined && env.id !== data["environId"]) continue;
+        const ops = env.operatives.map(op => {
+          if (op.role !== state.activeTurnRole || (op.lane !== "mission_stack" && op.lane !== "military_stack")) return op;
+          if (Array.isArray(military) && military.includes(op.id)) return { ...op, lane: "military_stack" as const };
+          if (Array.isArray(mission) && mission.includes(op.id)) return { ...op, lane: "mission_stack" as const, detected: false };
+          return op;
+        });
+        environs[env.id] = { ...env, operatives: data["environId"] === undefined ? ops :
+          applyMissionStackContagion(ops, state.activeTurnRole) };
+      }
+      return advancePhaseStep<S>({ ...state, environs }, chance, events);
     }
     case "ops.prisoners": {
       const role = state.activeTurnRole;
@@ -1913,6 +1975,9 @@ export function step<S extends RulesState>(
               : [{ leg: "intra_planet", planetId: dstEnv.planetId }];
 
           const evasion = typeof data["evasion"] === "number" ? data["evasion"] : 3;
+          const declared = data["declaredItemIds"];
+          const effectivePdbDelta = detectionBaseDelta(state.possessions ?? [], Array.isArray(declared)
+            ? declared.filter(id => sameRoleOps.some(op => op.ownedPossessionIds?.includes(id))) : []);
           const ship = departingShip;
           const shipStats = ship ? state.transportStatsById[ship] : undefined;
           const navigation = usedPilotId ? state.pilotNavigationById[usedPilotId] : undefined;
@@ -1951,7 +2016,7 @@ export function step<S extends RulesState>(
                   environs: { ...state.environs, [opSrcEnv.id]: { ...opSrcEnv,
                     operatives: opSrcEnv.operatives.filter(op => !sameRoleOps.includes(op)) } },
                   transit: { planetId, destinationEnvironId: dstEnv.id, units: [], passengers,
-                    detection: { leg, pilotId: usedPilotId, transportId: ship, damaged: shipDamaged } } },
+                    detection: { leg, pilotId: usedPilotId, transportId: ship, effectivePdbDelta, damaged: shipDamaged } } },
                   events, terminal: false, outcome: null };
               }
               const profile = buildDetectionProfile({
@@ -1959,7 +2024,7 @@ export function step<S extends RulesState>(
                 pilotNavigation,
                 ignorePilotNavCap: shipStats?.ignorePilotNavCap ?? false,
                 baseLevel: Math.max(0, Math.min(2, planet.pdbLevel)) as PdbLevel,
-                alreadyDetected: detectedOnArrival,
+                effectivePdbDelta, alreadyDetected: detectedOnArrival,
                 ...(evasionExtraShift !== 0 ? { extraColumnShift: evasionExtraShift } : {}),
                 config: DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
               });
@@ -3304,7 +3369,11 @@ export function step<S extends RulesState>(
           op.role !== role && (op.lane === "military_stack" || (op.lane === "mission_stack" && op.detected)) &&
           (assignment.targetOperativeId == null || assignment.targetOperativeId === op.id)) : undefined;
         if (missionCode === "A" && !target) continue;
+        const declared = assignment.declaredPossessionIds ?? assignment.declaredItemIds;
+        const declaredPossessionIds = Array.isArray(declared) ? [...new Set(declared.filter(id =>
+          env.operatives.some(op => memberIds.includes(op.id) && op.ownedPossessionIds?.includes(id))))] : [];
         const group = {
+          ...(declaredPossessionIds.length && { declaredPossessionIds }),
           ...(target && { targetOperativeId: target.id }),
           id: ["sim", state.obsSeq, role, env.id, missionCode].join("_"),
           role, environId: env.id, missionCode, memberIds, isCamp,
@@ -3538,10 +3607,46 @@ export function step<S extends RulesState>(
           [current.id]: { ...current, missionGroups: groups } } };
       }
       let nextPlanets: Record<PlanetId, RulesState["planets"][PlanetId]> | null = null;
-      const bonusCount = (group: RulesEnvironState["missionGroups"][number]) => {
+      const bonusCount = (group: RulesEnvironState["missionGroups"][number], activate = false) => {
         const formula = state.missionDefsByKey?.[group.role + ":" + group.missionCode]?.bonusDrawFormula;
         if (!current || !formula || group.isCamp || state.missionEventHistory?.includes("block_bonus_draws")) return 0;
-        return Math.max(0, (group.bonusDrawDelta ?? 0) + Number(state.missionEventHistory?.includes("grant_extra_bonus_draw") ?? false) + evaluateBonusDrawFormula(formula, {
+        let extra = 0;
+        const statsDelta: Record<string, number> = {};
+        for (const id of new Set(group.declaredPossessionIds ?? [])) {
+          const area = (nextEnvirons ?? state.environs)[current.id]!;
+          const owner = area.operatives.find(op => group.memberIds.includes(op.id) && op.ownedPossessionIds?.includes(id));
+          if (!owner) continue;
+          const item = state.possessions?.find(p => p.id === id);
+          for (const mode of item?.modes ?? []) {
+            if (mode.trigger !== "on_declare_mission" && mode.trigger !== "passive") continue;
+            if (mode.when?.kind === "mission_code_in" && !mode.when.codes.includes(group.missionCode)) continue;
+            for (const effect of mode.effects) {
+              if (effect.kind === "modify_bonus_draws") extra += effect.delta;
+              if (effect.kind !== "modify_stat" || (effect.missionCodeFilter &&
+                  !effect.missionCodeFilter.includes(group.missionCode))) continue;
+              if (effect.stat === "mission_bonus_draws") extra += effect.delta;
+              else statsDelta[effect.stat] = (statsDelta[effect.stat] ?? 0) + effect.delta;
+            }
+            if (!activate || mode.trigger !== "on_declare_mission") continue;
+            const durability = mode.durability;
+            let spent = durability.kind === "single_use";
+            if (durability.kind === "breakdown" && durability.rollCadence === "per_use") {
+              const roll = chance.resolve(makeDieRollNode("mission_breakdown_" + id, 6));
+              const brokeDown = durability.failOn.includes(roll);
+              spent = brokeDown && durability.returnToDeck;
+              events.push({ kind: "possession.breakdown_roll", data: { possessionId: id, modeId: mode.id, roll, brokeDown } });
+            }
+            if (spent) {
+              if (durability.kind === "single_use" && !durability.returnToDeck) state = { ...state,
+                unavailablePossessionIds: [...(state.unavailablePossessionIds ?? []), id] };
+              const ownedPossessionIds = owner.ownedPossessionIds!.filter(pid => pid !== id);
+              nextEnvirons ??= { ...state.environs };
+              nextEnvirons[current.id] = { ...area, operatives: area.operatives.map(op => op !== owner ? op :
+                { ...op, ownedPossessionIds, possessionCount: ownedPossessionIds.length }) };
+            }
+          }
+        }
+        return Math.max(0, extra + (group.bonusDrawDelta ?? 0) + Number(state.missionEventHistory?.includes("grant_extra_bonus_draw") ?? false) + evaluateBonusDrawFormula(formula, {
           role: group.role, isCamp: false, groupSize: group.memberIds.length,
           loyalty: ((nextPlanets ?? state.planets)[current.planetId]?.loyalty ?? 0) as LoyaltyLevel,
           coupRating: current.coupRating ?? null,
@@ -3553,7 +3658,7 @@ export function step<S extends RulesState>(
               return stats?.[stat] ?? 0;
             }
             return 0;
-          })),
+          }).map(value => value + (statsDelta[stat] ?? 0))),
         }));
       };
       const ordered = new Map<string, number>();
@@ -3606,7 +3711,7 @@ export function step<S extends RulesState>(
           envGroupsChanged = true;
           let hits = bonus || banking || choosing ? 0 : 1;
           if (bonus && ordered.has(grp.id)) {
-            const count = bonusCount(grp);
+            const count = bonusCount(grp, true);
             for (let i = 0; i < count; i++) {
               const card = takeCard();
               if (card === undefined) break;

@@ -24,6 +24,7 @@ export function projectEnvironMissionGroups(
       missionCode: group.missionCode,
       ...(group.role === viewerRole && group.targetOperativeId && { targetOperativeId: group.targetOperativeId }),
       memberIds: [...group.memberIds].sort(compareOrdinal),
+      ...(group.role === viewerRole && group.declaredPossessionIds.length && { declaredPossessionIds: [...group.declaredPossessionIds] }),
       isCamp: group.isCamp,
       accumulatedLetters: group.accumulatedLetters,
       ...(group.bonusDrawDelta && { bonusDrawDelta: group.bonusDrawDelta }),

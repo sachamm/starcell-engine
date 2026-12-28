@@ -163,6 +163,7 @@ export function createLegalActionSpace(actions: readonly ActionPayload[]): Legal
 interface MissionAssignment {
   readonly environId: string;
   readonly missionCode: string;
+  readonly declaredPossessionIds?: readonly string[];
   readonly memberIds: readonly string[];
   readonly isCamp?: boolean;
   readonly targetOperativeId?: string;
@@ -403,12 +404,15 @@ function enumerateOperativeMoveActions(
           for (const dstEnv of allEnvirons) {
             if (dstEnv.id === srcEnv.id || capacity < 1) continue;
             for (const party of parties) {
-              out.push({
+              const items = srcEnv.operatives.filter(o => party.includes(o.id)).flatMap(o => o.ownedPossessionIds ?? [])
+                .filter(id => rules.catalog.possessions.find(p => p.id === id)?.modes.some(m => m.trigger === "on_detection_check"));
+              for (const id of [null, ...items]) out.push({
                 type: "ops.move",
                 data: {
                   originEnvironId: srcEnv.id, destinationEnvironId: dstEnv.id,
                   transportId: op.transportId, pilotId: op.id,
                   passengerIds: party, cohortIds: party, mode: "transport",
+                  ...(id && { declaredItemIds: [id] }),
                 },
               });
             }
@@ -1205,6 +1209,15 @@ export function buildLegalActionSpace(
                       mayMeetMissionPrerequisites(rules, planet, env, mission, memberIds, prior));
                   }
                   options.push(assignment);
+                  for (const id of env.operatives.filter(op => memberIds.includes(op.id)).flatMap(op => op.ownedPossessionIds ?? [])) {
+                    if (!rules.catalog.possessions.find(p => p.id === id)?.modes.some(m =>
+                      m.trigger === "on_declare_mission" && (m.when?.kind !== "mission_code_in" ||
+                        m.when.codes.includes(missionCode)))) continue;
+                    const equipped = { ...assignment, declaredPossessionIds: [id] };
+                    const dependency = dependencies.get(assignment);
+                    if (dependency) dependencies.set(equipped, dependency);
+                    options.push(equipped);
+                  }
                 }
               }
             }
@@ -1359,12 +1372,14 @@ export function buildLegalActionSpace(
 
       case "ops.reorganize": {
         actions.push({ type: "ops.reorganize", data: {} });
+        const combined: { id: string; env: string; toMission: boolean }[] = [];
         const offered = ctx["eligibleEnvironIds"];
         for (const env of allEnvirons) {
           if (Array.isArray(offered) ? !offered.includes(env.id) : ctx["environId"] && ctx["environId"] !== env.id) continue;
           if (!env.military.some(m => m.role === role)) continue;
           const ops = env.operatives.filter(o => o.role === role &&
             (o.lane === "mission_stack" || o.lane === "military_stack"));
+          for (const op of ops) combined.push({ id: op.id, env: env.id, toMission: op.lane === "military_stack" });
           const add = (mission: string[], military: string[]) => actions.push({ type: "ops.reorganize",
             data: { environId: env.id, ...(mission.length && { missionStackOperativeIds: mission }),
               ...(military.length && { militaryStackOperativeIds: military }) } });
@@ -1376,6 +1391,21 @@ export function buildLegalActionSpace(
           if (toMilitary.length > 1) add([], toMilitary);
           for (const a of toMission) for (const b of toMilitary) add([a], [b]);
         }
+        const visit = (start: number, chosen: typeof combined) => {
+          for (let i = start; i < combined.length; i++) {
+            const plan = [...chosen, combined[i]!];
+            if (plan.some(op => op.env !== plan[0]!.env)) {
+              const mission = plan.filter(op => op.toMission).map(op => op.id);
+              const military = plan.filter(op => !op.toMission).map(op => op.id);
+              actions.push({ type: "ops.reorganize", data: {
+                ...(mission.length && { missionStackOperativeIds: mission }),
+                ...(military.length && { militaryStackOperativeIds: military }),
+              } });
+            }
+            visit(i + 1, plan);
+          }
+        };
+        if (new Set(combined.map(op => op.env)).size > 1) visit(0, []);
         return createLegalActionSpace(actions);
       }
 
@@ -1396,6 +1426,9 @@ export function buildLegalActionSpace(
   // -------------------------------------------------------------------------
   if (obs.activeDecisionKind === "ops.begin_movement") {
     return buildLegalActionSpace(obs, rules, { kind: "ops.begin_movement", context: {} });
+  }
+  if (obs.activeDecisionKind === "setup.placeForces" || obs.activeDecisionKind === "setup.assignPossessions") {
+    return buildLegalActionSpace(obs, rules, { kind: obs.activeDecisionKind, context: {} });
   }
   if (obs.activeDecisionKind === "ops.reorganize") {
     return buildLegalActionSpace(obs, rules, { kind: "ops.reorganize", context: {} });

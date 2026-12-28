@@ -482,6 +482,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(actions.some((a) => a.type === "advance_phase"), false);
     assert.equal(actions[0]!.type, "setup.placeForces");
 
+    const placed = step(determinize(obs, rules, {}, deriveDecisionRng("setup", 1, 1)), actions[0]!,
+      EnumeratingChanceSource.withFixedChoices([])).state;
+    assert.equal(placed.turn, obs.turn);
+    assert.equal(placed.phase, obs.phase);
+    assert.equal(placed.activeDecisionKind, "setup.placeForces");
+    assert.equal(placed.activeDecisionOwnerRole, "insurgent");
+    assert.ok(obs.setupPool?.length);
+    assert.ok(Object.keys(placed.units).length);
     const submitRes = await hegSession.submitDecision({
       decisionToken: activeReq.decisionToken,
       action: {
@@ -491,6 +499,14 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     });
     assert.equal(submitRes.ok, true, `Expected authoritative acceptance, got: ${JSON.stringify(submitRes)}`);
 
+    const livePlaced = await hegSession.getSnapshot();
+    for (const area of livePlaced.planets.flatMap(p => p.environs)) {
+      const simulated = placed.environs[area.id]!;
+      assert.deepEqual(simulated.operatives.filter(op => op.role === "hegemony").map(op => op.id).sort(),
+        area.operatives.filter(op => op.role === "hegemony").map(op => op.id).sort());
+      assert.deepEqual(simulated.unitIds.filter(id => placed.units[id]?.role === "hegemony").sort(),
+        area.military.flatMap(m => m.role === "hegemony" && m.kind === "revealed_unit" ? [m.unitId] : []).sort());
+    }
     // Also verify wrapLegacyLegalActionSet enumerates composed ActionBuilders cleanly
     const intentKernel = createIntentKernel();
     const nextRoleView = host.getRoleView("insurgent");
@@ -5094,6 +5110,25 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.equal(detection?.data["outcome"], "D");
     assert.equal(highEvasion.state.environs["env_2_a"]!.operatives[0]?.transportId, "tr_damaged");
 
+    const loaded = loadCampaignPackFromDir(path.resolve("examples/minimal-sandbox"));
+    assert.ok(loaded.ok);
+    const equippedRules = { ...catalogRules, catalog: { ...catalogRules.catalog,
+      characters: [{ id: "op_pilot", navigation: 2 }] as never, possessions: loaded.value.possessions.possessions } };
+    const equipped = { ...obs, planets: obs.planets.map(p => ({ ...p, environs: p.environs.map(e => ({
+      ...e, operatives: e.operatives.map(op => ({ ...op, detected: true,
+        ownedPossessionIds: ["sensor_scanner"], possessionCount: 1 })),
+    })) })) };
+    const masked = buildLegalActionSpace(equipped, equippedRules, { kind: "ops.move", context: {} })
+      .enumerate().find(a => a.data?.["declaredItemIds"]);
+    assert.ok(masked);
+    for (const optionalDetection of [true, false]) {
+      const before = determinize(equipped, equippedRules, {}, deriveDecisionRng("scanner", 1, 1));
+      const roll = EnumeratingChanceSource.withFixedChoices([4]);
+      const moved: ReturnType<typeof step<SimState>> = step<SimState>({ ...before, optionalDetection }, masked, roll);
+      const resolved = optionalDetection ? step(moved.state, { type: "base.detect", data: { attempt: true } }, roll) : moved;
+      assert.equal(resolved.events.find(e => e.kind === "detection.resolved")?.data["outcome"], "D");
+      assert.equal(resolved.state.environs["env_2_a"]!.operatives[0]?.transportId, "tr_damaged");
+    }
     const sim = determinize(obs, rules, {}, deriveDecisionRng("lvl2-dd-seed", 1, 1));
     // Evasion 3 on Level 2 PDB shifts col 3 ("3") by -2 => col 1 ("1"), where die 3 (index 2) is "Dd" (NOT "D*")!
     const res = step(
@@ -6540,6 +6575,16 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
     assert.ok(buildLegalActionSpace(obs, rules, prompt).contains(join));
     const joined = step(sim, join, chance).state;
     assert.equal(joined.environs["env_1_a"]!.operatives[1]!.lane, "military_stack");
+    const pair: SimState = { ...joined, phase: "movement", activeTurnRole: "hegemony",
+      units: { ...joined.units, extra: { ...joined.units["u_hegemony_1"]!, id: "extra", environId: "env_1_b" } },
+      environs: { ...joined.environs, env_1_b: { ...joined.environs["env_1_b"]!, unitIds: ["extra"],
+        operatives: [{ ...joined.environs["env_1_a"]!.operatives[1]!, id: "guard2", environId: "env_1_b" }] } } };
+    const both = { type: "ops.reorganize", data: { missionStackOperativeIds: ["guard", "guard2"] } };
+    assert.ok(buildLegalActionSpace(projectSimStateForSide(pair, "hegemony", rules), rules,
+      { kind: "ops.reorganize", context: {} }).contains(both));
+    const reorganized = step(pair, both, chance).state;
+    assert.equal(reorganized.environs["env_1_a"]!.operatives[1]!.lane, "mission_stack");
+    assert.equal(reorganized.environs["env_1_b"]!.operatives[0]!.lane, "mission_stack");
     const leave = { type: "ops.reorganize", data: { environId: "env_1_a", missionStackOperativeIds: ["guard"] } };
     assert.ok(buildLegalActionSpace(projectSimStateForSide(joined, "hegemony", rules), rules, prompt).contains(leave));
     assert.equal(step<SimState>({ ...joined, phase: "movement" }, leave, chance).state
@@ -6778,6 +6823,18 @@ describe("Phase 3.0 Decoupled Generic Forward Model (SimState, ChanceSource, det
       environs: { ...ordered.environs, [env.id]: { ...local, missionGroups: [
         { ...local.missionGroups[0]!, id: "d" }, { ...local.missionGroups[0]!, id: "c", missionCode: "C" },
       ] } } };
+    const funded: SimState = { ...ordering, possessions: catalog.possessions,
+      environs: { ...ordering.environs, [env.id]: { ...local,
+        missionGroups: [{ ...local.missionGroups[0]!, declaredPossessionIds: ["valuables_cache"] }],
+        operatives: [{ ...local.operatives[0]!, ownedPossessionIds: ["valuables_cache"], possessionCount: 1 }] } },
+      deck: { ...ordering.deck!, drawPile: ["diplomacy", "diplomacy"] } };
+    const declaration = (role: "insurgent" | "hegemony") => projectSimStateForSide(funded, role, rules)
+      .planets[0]!.environs[0]!.missionGroups[0]!.declaredPossessionIds;
+    assert.deepEqual(declaration("insurgent"), ["valuables_cache"]);
+    assert.equal(declaration("hegemony"), undefined);
+    const spent = step(funded, { type: "missions.bonusOrder", data: { groupIds: ["group"] } }, chance);
+    assert.equal(spent.state.planets[planet.id]!.loyalty, -2);
+    assert.deepEqual(spent.state.environs[env.id]!.operatives[0]!.ownedPossessionIds, []);
     const orders = buildLegalActionSpace(obs, rules, { kind: "missions.bonusOrder", context: ordering.bonusOrderContext! });
     const reversed = { type: "missions.bonusOrder", data: { groupIds: ["c", "d"] } };
     assert.ok(orders.contains(reversed));

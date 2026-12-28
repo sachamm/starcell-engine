@@ -43,6 +43,7 @@ export interface ObservedTransit {
     readonly leg: "departure" | "arrival" | "intra_planet";
     readonly pilotId: string;
     readonly transportId: string;
+    readonly effectivePdbDelta?: number;
     readonly damaged: boolean;
   };
   readonly units?: readonly { id: string; templateId: string }[];
@@ -197,6 +198,7 @@ export interface ObservedStateV2 {
   /** Environs where the phasing side declined combat and the non-phasing side may now attack. */
   readonly phasingDeclinedCombatEnvironIds?: readonly string[];
   /** Search keys (`${environId}::${searchType}` / `${environId}::hq_sweep::${mode}`) already resolved this phase. */
+  readonly setupPool?: readonly { readonly id: string; readonly templateId: string }[];
   readonly consumedSearcherIds?: readonly string[];
   readonly resolvedSearchKeys?: readonly string[];
   /** Whether Tier 3 taxation has already been resolved during the current Game Turn. */
@@ -451,6 +453,7 @@ export interface ToObservedStateV2Options {
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number } | null;
   readonly resolvedCombatEnvironIds?: readonly string[];
+  readonly setupPool?: readonly { readonly id: string; readonly templateId: string }[];
   readonly consumedSearcherIds?: readonly string[];
   readonly resolvedSearchKeys?: readonly string[];
   readonly taxationResolvedThisTurn?: boolean;
@@ -625,6 +628,9 @@ export function toObservedStateV2(
     ...(options.resolvedCombatEnvironIds !== undefined
       ? { resolvedCombatEnvironIds: [...options.resolvedCombatEnvironIds] }
       : {}),
+    ...(options.setupPool !== undefined
+      ? { setupPool: [...options.setupPool] }
+      : {}),
     ...(options.consumedSearcherIds !== undefined
       ? { consumedSearcherIds: [...options.consumedSearcherIds] }
       : {}),
@@ -755,6 +761,9 @@ function applyObservationPatch(
       : {}),
     ...(patch.phasingDeclinedCombatEnvironIds !== undefined
       ? { phasingDeclinedCombatEnvironIds: [...patch.phasingDeclinedCombatEnvironIds] }
+      : {}),
+    ...(patch.setupPool !== undefined
+      ? { setupPool: [...patch.setupPool] }
       : {}),
     ...(patch.consumedSearcherIds !== undefined
       ? { consumedSearcherIds: [...patch.consumedSearcherIds] }
@@ -990,6 +999,9 @@ export function createObservationDeltaEvent(
     next.phasingDeclinedCombatEnvironIds !== undefined
   ) {
     patch["phasingDeclinedCombatEnvironIds"] = [...next.phasingDeclinedCombatEnvironIds];
+  }
+  if (next.setupPool !== undefined && JSON.stringify(prev.setupPool) !== JSON.stringify(next.setupPool)) {
+    patch["setupPool"] = [...next.setupPool];
   }
   if (next.consumedSearcherIds !== undefined &&
       JSON.stringify(prev.consumedSearcherIds) !== JSON.stringify(next.consumedSearcherIds)) {
