@@ -1,3 +1,4 @@
+import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import type { EventLogEntry, ObservedState, PublicCatalog } from "../../../core/client.js";
 import type { PlanetControlExplanation, RulesQuerySet } from "../../../rules/queries/types.js";
@@ -20,7 +21,7 @@ import {
 } from "../../view-model/rules-glossary.js";
 import { Tooltip } from "./Tooltip.js";
 
-export type RightPanelTab = "inspect" | "roster" | "log";
+export type RightPanelTab = "deploy" | "inspect" | "roster" | "log";
 
 export interface RightPanelProps {
   readonly openMobile: boolean;
@@ -36,6 +37,8 @@ export interface RightPanelProps {
   readonly assetMap?: Readonly<Record<string, string>>;
   readonly tooltipsEnabled?: boolean;
   readonly highlightTarget?: boolean;
+  readonly showDeployTab?: boolean;
+  readonly deploymentTabContent?: ComponentChildren;
 }
 
 function buildPlanetControlExplanation(
@@ -107,6 +110,8 @@ export function RightPanel({
   assetMap = {},
   tooltipsEnabled = true,
   highlightTarget = false,
+  showDeployTab = false,
+  deploymentTabContent = null,
 }: RightPanelProps) {
   const [rosterFilter, setRosterFilter] = useState<"all" | "friendly" | "enemy" | "detected" | "wounded">("all");
   const [logFilter, setLogFilter] = useState<"all" | "combat" | "missions" | "politics" | "movement">("all");
@@ -203,6 +208,18 @@ export function RightPanel({
       aria-label="Tactical Inspect, Roster, and Event Log"
     >
       <div class="sp-tabs" role="tablist" aria-label="Right panel sections">
+        {showDeployTab && (
+          <button
+            type="button"
+            role="tab"
+            class="sp-tab"
+            data-testid="right-tab-deploy"
+            aria-selected={activeTab === "deploy"}
+            onClick={() => onSelectTab("deploy")}
+          >
+            Deploy
+          </button>
+        )}
         <button
           type="button"
           role="tab"
@@ -233,6 +250,7 @@ export function RightPanel({
       </div>
 
       <div class="sp-panel-body">
+        {activeTab === "deploy" && showDeployTab && deploymentTabContent}
         {activeTab === "inspect" && planet !== undefined && lifecycle !== null && (
           <>
             <section class="sp-section" aria-label="Planet Control Lifecycle">

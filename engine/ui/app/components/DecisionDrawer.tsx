@@ -11,6 +11,7 @@ import {
   getDecisionCopy,
   getDecisionPresentation,
 } from "../../view-model/decision-presentation.js";
+import { isInteractiveDeploymentPrompt } from "../../view-model/deployment.js";
 import {
   attachDeclaredItemsToAction,
   attachDeclaredItemsToDraft,
@@ -461,6 +462,184 @@ export function DecisionDrawer({
         <div class="sp-tooltip-hint" data-testid="drawer-tactical-hint" style="font-size:12px;">
           <strong>Tactical Hint:</strong> {buildDecisionHint(prompt.kind)}
         </div>
+
+        {isInteractiveDeploymentPrompt(prompt) && (
+          <div class="sp-deploy-tip" data-testid="drawer-deployment-tip">
+            <strong>Tip:</strong> Close this drawer to place and split units &amp; operatives
+            directly on the Star System map using the <strong>Deploy</strong> panel, or choose a
+            quick primary environ below.
+          </div>
+        )}
+
+        {isLiveMode &&
+          prompt.kind === "setup.assignPossessions" &&
+          liveResolution !== null &&
+          liveResolution.mode === "composed" &&
+          (() => {
+            const ctxOpIds = Array.isArray(prompt.context["operativeIds"])
+              ? (prompt.context["operativeIds"] as readonly string[])
+              : (observed.planets ?? []).flatMap((p) =>
+                  p.environs.flatMap((e) =>
+                    e.operatives
+                      .filter(
+                        (o) =>
+                          o.role === prompt.role &&
+                          (o.lane === "mission_stack" || o.lane === "in_transit"),
+                      )
+                      .map((o) => o.id),
+                  ),
+                );
+            const ctxPosIds = Array.isArray(prompt.context["possessionIds"])
+              ? (prompt.context["possessionIds"] as readonly string[])
+              : [];
+            if (ctxOpIds.length === 0 || ctxPosIds.length === 0) {
+              return null;
+            }
+            const currentAssignments =
+              typeof composedState.draft["assignments"] === "object" &&
+              composedState.draft["assignments"] !== null &&
+              !Array.isArray(composedState.draft["assignments"])
+                ? (composedState.draft["assignments"] as Readonly<Record<string, string>>)
+                : {};
+            const charById = new Map(catalog.characters.map((c) => [c.id, c]));
+            const unassignedPosIds = ctxPosIds.filter((pid) => currentAssignments[pid] === undefined);
+
+            return (
+              <section
+                class="sp-poss-board"
+                data-testid="assign-possessions-board"
+                aria-label="Starting Gear Assignment Board"
+              >
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <h4 style="margin:0;">Starting Gear &amp; Operatives</h4>
+                  <span class="sp-pill">{`${ctxPosIds.length - unassignedPosIds.length}/${ctxPosIds.length} Assigned`}</span>
+                </div>
+
+                <div class="sp-poss-ops-grid">
+                  {ctxOpIds.map((opId) => {
+                    const ch = charById.get(opId);
+                    const portrait = ch?.assetRefs?.portrait
+                      ? assetMap[ch.assetRefs.portrait]
+                      : undefined;
+                    const held = Object.entries(currentAssignments)
+                      .filter(([, ownerId]) => ownerId === opId)
+                      .map(([pid]) => pid);
+                    return (
+                      <div key={opId} class="sp-poss-op-card">
+                        <div style="display:flex;align-items:center;gap:8px;">
+                          {portrait !== undefined && (
+                            <img
+                              src={portrait}
+                              alt=""
+                              aria-hidden="true"
+                              width="28"
+                              height="28"
+                              class="sp-portrait-mini"
+                            />
+                          )}
+                          <div style="min-width:0;flex:1;">
+                            <div style="font-weight:700;font-size:12px;">{ch?.name ?? opId}</div>
+                            {ch !== undefined && (
+                              <div class="sp-muted" style="font-size:10.5px;font-family:var(--sp-font-mono);">
+                                {`CMB ${ch.combat} · INT ${ch.intelligence} · DIP ${ch.diplomacy} · NAV ${ch.navigation}`}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div class="sp-chip-row">
+                          {held.length === 0 ? (
+                            <span class="sp-muted" style="font-size:11px;">No assigned gear</span>
+                          ) : (
+                            held.map((pid) => {
+                              const posLabel = itemNameById.get(pid) ?? pid;
+                              return (
+                                <button
+                                  key={pid}
+                                  type="button"
+                                  class="sp-btn-xs sp-poss-chip-btn"
+                                  aria-label={`Unassign ${posLabel} from ${ch?.name ?? opId}`}
+                                  onClick={() => {
+                                    const nextMap: Record<string, string> = { ...currentAssignments };
+                                    delete nextMap[pid];
+                                    setComposedState((prev) =>
+                                      selectComposedOption(
+                                        prev,
+                                        "assign_possessions",
+                                        `unassign_${pid}`,
+                                        `Removed ${posLabel}`,
+                                        { assignments: nextMap, _done: false },
+                                      ),
+                                    );
+                                  }}
+                                >
+                                  {`${posLabel} ×`}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {unassignedPosIds.length > 0 && (
+                  <div class="sp-poss-items-list">
+                    {unassignedPosIds.map((pid) => {
+                      const posDef = posById.get(pid);
+                      const posLabel = posDef?.name ?? pid;
+                      const iconUrl = posDef?.assetRefs?.icon
+                        ? assetMap[posDef.assetRefs.icon]
+                        : undefined;
+                      return (
+                        <div key={pid} class="sp-poss-item-card">
+                          <div style="display:flex;align-items:center;gap:6px;">
+                            {iconUrl !== undefined && (
+                              <img src={iconUrl} alt="" aria-hidden="true" width="18" height="18" />
+                            )}
+                            <strong style="font-size:12px;">{posLabel}</strong>
+                            {posDef?.classificationByProfile?.faq !== undefined && (
+                              <span class="sp-pill">{posDef.classificationByProfile.faq}</span>
+                            )}
+                          </div>
+                          {posDef?.description !== undefined && (
+                            <div class="sp-muted" style="font-size:11px;">
+                              {posDef.description}
+                            </div>
+                          )}
+                          <div class="sp-chip-row">
+                            {ctxOpIds.map((opId) => {
+                              const opName = charById.get(opId)?.name ?? opId;
+                              return (
+                                <button
+                                  key={opId}
+                                  type="button"
+                                  class="sp-btn-xs"
+                                  onClick={() => {
+                                    setComposedState((prev) =>
+                                      selectComposedOption(
+                                        prev,
+                                        "assign_possessions",
+                                        `assign_${pid}_to_${opId}`,
+                                        `Assign ${posLabel} to ${opName}`,
+                                        { assignments: { ...currentAssignments, [pid]: opId }, _done: false },
+                                      ),
+                                    );
+                                  }}
+                                >
+                                  {`→ ${opName}`}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            );
+          })()}
 
         {rejectionMessage !== null && rejectionMessage.length > 0 && (
           <div class="sp-alert-banner" role="alert" data-testid="drawer-rejection-banner">

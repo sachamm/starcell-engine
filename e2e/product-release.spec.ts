@@ -124,4 +124,105 @@ test.describe("Product Release UX — Home, Setup, Tutorial, Codex, Settings & R
     });
     expect(headerOverflow, "Header horizontal clip at 1280x720").toBeLessThanOrEqual(2);
   });
+
+  test("Interactive Starting Deployment: map placement, military cap, unlimited operatives, controls, List View & orbital staging", async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.goto("/?mode=live&scenario=scn_spark&role=hegemony&seed=e2e-deploy-1");
+
+    // Deploy tab auto-activates with map banner and staging panel
+    const deployPanel = page.getByTestId("deployment-panel");
+    await expect(deployPanel).toBeVisible();
+    await expect(page.getByTestId("map-deployment-banner")).toBeVisible();
+    await expect(page.getByTestId("right-tab-deploy")).toHaveAttribute("aria-selected", "true");
+
+    // Zero overflow & compact header/footer inside 1280x720 fold
+    const metrics = await page.evaluate(() => {
+      const header = document.querySelector("header.sp-header")!;
+      const footer = document.querySelector("footer.sp-action-bar")!;
+      return {
+        overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        headerH: header.getBoundingClientRect().height,
+        footerBottom: footer.getBoundingClientRect().bottom,
+      };
+    });
+    expect(metrics.overflowX).toBeLessThanOrEqual(2);
+    expect(metrics.headerH).toBeLessThanOrEqual(48.5);
+    expect(metrics.footerBottom).toBeLessThanOrEqual(720);
+
+    // Click an eligible environ card on the map to deploy the selected military unit
+    const firstEligibleCard = page.locator(".sp-planet-deploy-eligible .sp-environ-card").first();
+    const targetEnvId = await firstEligibleCard.getAttribute("data-environ-id");
+    expect(targetEnvId).toBeTruthy();
+    const meterTextBefore = await firstEligibleCard.getByTestId("environ-deploy-meter").innerText();
+    expect(meterTextBefore).toMatch(/MIL 0\/\d+/);
+    await firstEligibleCard.click();
+    await expect(firstEligibleCard.getByTestId("environ-staged-preview")).toBeVisible();
+    const capMatch = meterTextBefore.match(/MIL 0\/(\d+)/);
+    const cap = Number(capMatch?.[1] ?? "2");
+
+    // Fill this environ up to its military cap
+    for (let i = 1; i < cap; i += 1) {
+      await firstEligibleCard.click();
+    }
+    await expect(firstEligibleCard.getByTestId("environ-deploy-meter")).toContainText(
+      `MIL ${cap}/${cap}`,
+    );
+    await expect(firstEligibleCard).toHaveClass(/sp-environ-deploy-blocked/);
+
+    // Now select an operative — the FULL military environ MUST still accept it (no stacking cap!)
+    const firstOpCardBtn = deployPanel
+      .locator('[data-testid="staged-operative-card"] .sp-deploy-card-select-btn')
+      .first();
+    await firstOpCardBtn.click();
+    await expect(firstEligibleCard).not.toHaveClass(/sp-environ-deploy-blocked/);
+    await firstEligibleCard.click();
+    await expect(firstEligibleCard.getByTestId("environ-staged-preview")).toContainText(/\+1 OP/);
+
+    // Exercise Undo, Clear, Auto-Deploy, and List View parity
+    const toolbar = page.getByTestId("deployment-toolbar");
+    await toolbar.getByRole("button", { name: "Undo" }).click();
+    await toolbar.getByRole("button", { name: "Clear" }).click();
+    await expect(page.getByTestId("deployment-confirm-btn")).toBeDisabled();
+
+    // Check List View shows Deploy Here parity
+    await page.getByRole("button", { name: "List View" }).click();
+    await expect(page.getByTestId("list-deployment-banner")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Deploy Here" }).first()).toBeVisible();
+    await page.getByRole("button", { name: "Map View" }).click();
+
+    await toolbar.getByRole("button", { name: "Auto-Deploy" }).click();
+    const confirmBtn = page.getByTestId("deployment-confirm-btn");
+    await expect(confirmBtn).toBeEnabled();
+
+    const prevSeq = Number(
+      (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
+    );
+    await confirmBtn.click();
+    await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
+      "data-submit-seq",
+      String(prevSeq + 1),
+      { timeout: 5000 },
+    );
+
+    // Orbital staging mode (Insurgent controls 0 planets in scn_spark)
+    await page.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=e2e-deploy-2");
+    await expect(page.getByTestId("orbital-staging-card")).toBeVisible();
+    const orbitalBtn = page.getByTestId("deployment-confirm-btn");
+    await expect(orbitalBtn).toContainText(/Confirm Orbital Staging/i);
+    await expect(orbitalBtn).toBeEnabled();
+    await orbitalBtn.click();
+    await expect(page.getByTestId("orbital-staging-card")).toBeHidden({ timeout: 5000 });
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

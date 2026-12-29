@@ -442,6 +442,53 @@ function selectDefaultMissionCode(
   return (first ?? "D") as MissionCode;
 }
 
+function buildSetupPlaceForcesContext(
+  board: StarSystemBoardState,
+  activeRole: Role,
+  context: RuleContext,
+): Readonly<Record<string, unknown>> {
+  const controlledPlanetIds = getControlledPlanetIds(
+    board,
+    activeRole,
+    context.ruleset.config,
+  ).sort(compareOrdinal);
+  const controlledSet = new Set(controlledPlanetIds);
+  const eligibleEnvironIds = Object.values(board.environs)
+    .filter((env) => controlledSet.has(env.planetId))
+    .map((env) => env.id)
+    .sort(compareOrdinal);
+  const stagingUnits = Object.values(board.units)
+    .filter((u) => u.role === activeRole && u.status === "pool")
+    .sort((a, b) => compareOrdinal(a.id, b.id))
+    .map((u) => ({
+      unitId: u.id,
+      templateId: u.templateId,
+      concealed: !u.revealed,
+    }));
+  const stagingOperatives = Object.values(board.operatives)
+    .filter(
+      (o) =>
+        o.role === activeRole &&
+        (o.lane === "mission_stack" || o.lane === "in_transit"),
+    )
+    .sort((a, b) => compareOrdinal(a.id, b.id))
+    .map((o) => ({
+      operativeId: o.id,
+      lane: o.lane === "in_transit" ? "in_transit" : "mission_stack",
+      transportId: o.transportId,
+    }));
+
+  return {
+    role: activeRole,
+    controlledPlanetIds,
+    eligibleEnvironIds,
+    entersFromSpace: controlledPlanetIds.length === 0,
+    remainingUnits: stagingUnits.length,
+    stagingUnits,
+    stagingOperatives,
+  };
+}
+
 /**
  * Full Star System Phase Driver sequencing:
  * Setup (Hegemony -> Insurgent) -> Insurgent Turn -> Hegemony Turn -> Interphase -> Turn N+1 / Terminal Victory.
@@ -517,6 +564,9 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               (payload["unitPlacements"] as
                 | readonly { readonly unitId: UnitId; readonly environId: EnvironId }[]
                 | undefined) ?? [];
+            const rawOperativePlacements = payload["operativePlacements"] as
+              | readonly { readonly operativeId: OperativeId; readonly environId: EnvironId }[]
+              | undefined;
             const preferredEnvId =
               (payload["operativeEnvironId"] as EnvironId | null | undefined) ??
               (payload["environId"] as EnvironId | null | undefined) ??
@@ -582,16 +632,52 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
 
             const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
             const nextTransports: Record<TransportId, TransportState> = { ...board.transports };
-            const resolvedOpEnv = validPreferredEnvId ?? controlledEnvIds[0] ?? null;
-            if (resolvedOpEnv !== null) {
-              for (const op of Object.values(nextOps)) {
-                if (op.role === activeRole && op.lane === "mission_stack") {
-                  nextOps[op.id] = { ...op, environId: resolvedOpEnv };
+            const explicitOpEnv = new Map<OperativeId, EnvironId>();
+            let firstExplicitOpEnv: EnvironId | null = null;
+            if (Array.isArray(rawOperativePlacements)) {
+              for (const p of rawOperativePlacements) {
+                if (
+                  p === null ||
+                  typeof p !== "object" ||
+                  typeof p.operativeId !== "string" ||
+                  typeof p.environId !== "string"
+                ) {
+                  continue;
+                }
+                const op = nextOps[p.operativeId];
+                if (
+                  op !== undefined &&
+                  op.role === activeRole &&
+                  op.lane === "mission_stack" &&
+                  isAllowedSetupEnv(p.environId)
+                ) {
+                  explicitOpEnv.set(p.operativeId, p.environId);
+                  if (firstExplicitOpEnv === null) {
+                    firstExplicitOpEnv = p.environId;
+                  }
                 }
               }
-              for (const t of Object.values(nextTransports)) {
-                if (t.role === activeRole && t.zone === "on_map") {
-                  nextTransports[t.id] = { ...t, environId: resolvedOpEnv };
+            }
+            const resolvedOpEnv = validPreferredEnvId ?? controlledEnvIds[0] ?? null;
+            const unownedTransportEnv =
+              validPreferredEnvId ?? firstExplicitOpEnv ?? controlledEnvIds[0] ?? null;
+            for (const op of Object.values(nextOps)) {
+              if (op.role === activeRole && op.lane === "mission_stack") {
+                const targetOpEnv = explicitOpEnv.get(op.id) ?? resolvedOpEnv;
+                if (targetOpEnv !== null) {
+                  nextOps[op.id] = { ...op, environId: targetOpEnv };
+                }
+              }
+            }
+            for (const t of Object.values(nextTransports)) {
+              if (t.role === activeRole && t.zone === "on_map") {
+                const ownerEnv =
+                  t.ownerOperativeId !== null
+                    ? (nextOps[t.ownerOperativeId]?.environId ?? null)
+                    : null;
+                const targetTransportEnv = ownerEnv ?? unownedTransportEnv;
+                if (targetTransportEnv !== null) {
+                  nextTransports[t.id] = { ...t, environId: targetTransportEnv };
                 }
               }
             }
@@ -607,9 +693,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   transports: nextTransports,
                 },
               };
-              const prompted = makePrompt(nextState, "insurgent", "setup.placeForces", {
-                role: "insurgent",
-              });
+              const prompted = makePrompt(
+                nextState,
+                "insurgent",
+                "setup.placeForces",
+                buildSetupPlaceForcesContext(requireBoard(nextState), "insurgent", services.context),
+              );
               const allocated = makePhasePromptFrame(prompted.state);
               return {
                 state: allocated.state,
@@ -674,9 +763,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             continue;
           }
 
-          const prompted = makePrompt(state, activeRole, "setup.placeForces", {
-            role: activeRole,
-          });
+          const prompted = makePrompt(
+            state,
+            activeRole,
+            "setup.placeForces",
+            buildSetupPlaceForcesContext(board, activeRole, services.context),
+          );
           const allocated = makePhasePromptFrame(prompted.state);
           return {
             state: allocated.state,
