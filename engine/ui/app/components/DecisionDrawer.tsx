@@ -43,6 +43,7 @@ import {
   type OddsCardModel,
 } from "../../view-model/odds-card.js";
 import { buildDecisionHint, buildPossessionTooltip } from "../../view-model/rules-glossary.js";
+import { orderGuide, orderInstruction, orderOptionLabel, requiresLanding } from "../../view-model/order-guide.js";
 import { OddsCard } from "./OddsCard.js";
 import { Tooltip } from "./Tooltip.js";
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
@@ -445,10 +446,12 @@ export function DecisionDrawer({
     // declaration. Item-specific shortcuts would put stale gear in the history.
     const available = options.filter((opt) =>
       (!deployment || deployment.has(opt.id)) &&
+      !(requiresLanding(prompt) && opt.id === "end_movement") &&
       (prompt?.kind !== "opcombat.posture" || !Array.isArray(opt.data?.["declaredItemIds"])),
     );
     return available.map((opt) => {
-      const label = formatComposedOptionLabel(opt, observed, catalog);
+      const raw = formatComposedOptionLabel(opt, observed, catalog);
+      const label = prompt ? orderOptionLabel(prompt, observed, catalog, opt, raw) : raw;
       const location = prompt?.kind === "setup.placeForces" ? locations.get(opt.id) : undefined;
       return {
         id: opt.id,
@@ -517,6 +520,8 @@ export function DecisionDrawer({
       )
     : copy.commitLabel;
 
+  const guidance = isLiveMode ? orderGuide(prompt, observed, catalog, liveResolution?.draft ?? {}) : [];
+  const disabledReason = orderInstruction(prompt, liveResolution?.commitDisabledReason ?? null);
   const previewModel =
     deployment && !lastComposedOptionLabel
       ? buildUnavailablePreviewCard(
@@ -526,7 +531,7 @@ export function DecisionDrawer({
             : "With no preference, the engine assigns eligible forces to controlled locations.",
           fromSpace ? "Continue from space" : "Deploy automatically",
           Boolean(liveResolution?.canCommit && inputUnlocked && !submitting),
-          liveResolution?.commitDisabledReason ?? null,
+          disabledReason,
         )
       : isLiveMode && queries === null
         ? buildUnavailablePreviewCard(
@@ -534,7 +539,7 @@ export function DecisionDrawer({
             "No forecast for this order.",
             dynamicCommitLabel,
             Boolean(liveResolution?.canCommit && inputUnlocked && !submitting),
-            liveResolution?.commitDisabledReason ?? null,
+            disabledReason,
           )
         : isLiveMode && queries !== null
           ? buildLiveOddsCard(
@@ -546,7 +551,7 @@ export function DecisionDrawer({
               liveResolution?.action ?? null,
               dynamicCommitLabel,
               Boolean(liveResolution?.canCommit && inputUnlocked && !submitting),
-              liveResolution?.commitDisabledReason ?? null,
+              disabledReason,
             )
           : buildFixturePreviewModelForPrompt(
               prompt,
@@ -865,7 +870,7 @@ export function DecisionDrawer({
                 ) : (
                   <div data-testid="live-legal-ready">
                     {lastComposedOptionLabel ??
-                      liveResolution.commitDisabledReason ??
+                      disabledReason ??
                       "Review your order."}
                   </div>
                 )}
@@ -1011,6 +1016,11 @@ export function DecisionDrawer({
           </div>
           <section class="sp-orders-review" ref={reviewRef} tabIndex={0} aria-label="Review order">
             <h3 class="sp-orders-kicker">Review order</h3>
+            {guidance.length > 0 && (
+              <div class="sp-order-guide" data-testid="order-guide" aria-live="polite">
+                {guidance.map((line, i) => i ? <div key={i}>{line}</div> : <strong key={i}>{line}</strong>)}
+              </div>
+            )}
             {rejectionMessage && (
               <div class="sp-alert-banner" role="alert" data-testid="drawer-rejection-banner">
                 {rejectionMessage}
@@ -1029,7 +1039,7 @@ export function DecisionDrawer({
                   </ol>
                 ) : (
                   <span class="sp-muted">
-                    {liveResolution.canCommit
+                    {guidance.length ? null : liveResolution.canCommit
                       ? "No changes selected."
                       : "Choose an option to continue."}
                   </span>

@@ -273,12 +273,14 @@ function evaluateObservedCondition(
   }
 }
 
-function describeConditionFailure(cond: Condition): string {
+function describeConditionFailure(cond: Condition, met: (c: Condition) => boolean, catalog: PublicCatalog): string {
+  const words = (value: string) => value.replaceAll("_", " ");
+  const level = (n: number) => n === -2 ? "Unrest (−2)" : String(n);
   switch (cond.kind) {
     case "planet_control_state":
-      return `Requires planet state in [${cond.states.join(", ")}].`;
+      return "Requires a planet with this status — " + cond.states.map(words).join(" or ") + ".";
     case "planet_loyalty_in":
-      return `Requires planet loyalty in [${cond.levels.join(", ")}].`;
+      return "Loyalty must be " + cond.levels.map(level).join(" or ") + ".";
     case "has_coup_rating":
       return cond.expected ? "Environ has no Coup rating." : "Environ has a Coup rating.";
     case "has_coup_marker":
@@ -302,9 +304,27 @@ function describeConditionFailure(cond: Condition): string {
     case "possession_deck_nonempty":
       return "Possession deck is empty.";
     case "co_assigned_mission_can_reach_loyalty":
-      return `Requires unrest (${cond.level}) or co-assigned ${cond.codes.join("/")} able to reach it.`;
-    default:
-      return `Prerequisite "${cond.kind}" is not met.`;
+      return "Assign " + cond.codes.join(" or ") + " here first to reach " + level(cond.level) + ".";
+    case "any_of":
+    case "all_of": {
+      const reasons = cond.conditions.filter(c => !met(c))
+        .map(c => describeConditionFailure(c, met, catalog));
+      if (cond.kind === "all_of") return [...new Set(reasons)].join(" ");
+      return [...new Set(reasons)].map((text, i) => i === 0 ? text :
+        "Or " + text.charAt(0).toLowerCase() + text.slice(1)).join(" ");
+    }
+    case "actor_role": return "Only the " + cond.role + " side can do this.";
+    case "actor_kind": return cond.is === "camp" ? "Requires a camp." : "Requires operatives.";
+    case "actor_min_stat": return "Requires " + cond.stat + " of at least " + cond.min + ".";
+    case "actor_has_tag": return "Requires the " + words(cond.tag) + " trait.";
+    case "planet_controlled_by": return "Required planet controller — " + words(cond.controller) + ".";
+    case "loyalty_favors": return "Loyalty must favor the " + words(cond.side) + " side.";
+    case "environ_type_in": return "Requires " + cond.types.join(" or ") + " terrain.";
+    case "enemy_leader_with_military": return "Requires an enemy leader with troops here.";
+    case "active_operatives_lte_starting_count": return "Too many operatives are already active.";
+    case "co_located_with": return "Requires " + (catalog.characters.find(c => c.id === cond.operativeId)?.name ?? "a specific operative") + " here.";
+    case "mission_code_in": return "Requires mission " + cond.codes.join(" or ") + ".";
+    case "not": return "Blocked while the following condition holds. " + describeConditionFailure(cond.condition, () => false, catalog);
   }
 }
 
@@ -386,9 +406,11 @@ export function evaluateObservedMissionPrerequisites(
     }
   }
 
+  const met = (cond: Condition) => evaluateObservedCondition(cond, view, catalog, loc.planet, loc.environ, candidate);
   for (const cond of missionDef.assignPrerequisites) {
-    if (!evaluateObservedCondition(cond, view, catalog, loc.planet, loc.environ, candidate)) {
-      reasons.push(describeConditionFailure(cond));
+    if (!met(cond)) {
+      const reason = describeConditionFailure(cond, met, catalog);
+      if (!reasons.some(item => item.toLowerCase() === reason.toLowerCase())) reasons.push(reason);
     }
   }
 

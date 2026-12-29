@@ -898,19 +898,56 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             return ids.sort(compareOrdinal);
           };
 
-          const hasUnmovedInTransitOps = (st: GameState): boolean => {
-            if (st.turn !== 1) return false;
-            const bCur = requireBoard(st);
-            return Object.values(bCur.operatives).some(
-              (o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment,
-            );
+          // The proposed manifest and the executed entry must use the same seat allocation.
+          const nextEntry = (st: GameState) => {
+            if (st.turn !== 1) return null;
+            const inTransitOps = Object.values(requireBoard(st).operatives)
+              .filter((o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment)
+              .sort((a, b) => compareOrdinal(a.id, b.id));
+            if (inTransitOps.length === 0) return null;
+
+            let trId: TransportId | null = null;
+            let paxIds: OperativeId[] = [];
+            let mvMode: "foot" | "transport" = "foot";
+
+            const pilot = inTransitOps.find((o) => {
+              const c = findCharacterDef(services.context.campaign, o.id);
+              return o.transportId !== null && c !== undefined && c.navigation >= 1;
+            });
+            if (pilot !== undefined && pilot.transportId !== null) {
+              trId = pilot.transportId;
+              const tDef = findTransportDef(services.context.campaign, trId);
+              // RC2-P2-5: Total party size (pilot + passengers) <= transportDef.passengers
+              const maxSeats = tDef?.passengers ?? 2;
+              const others = inTransitOps.filter(
+                (o) =>
+                  o.id !== pilot.id &&
+                  (o.transportId === null || o.transportId === trId),
+              );
+              paxIds = [pilot.id, ...others.slice(0, Math.max(0, maxSeats - 1)).map((o) => o.id)];
+              mvMode = "transport";
+            } else {
+              paxIds = [inTransitOps[0]!.id];
+              mvMode = "foot";
+            }
+            return { trId, paxIds, mvMode, pilotId: pilot?.id };
+          };
+
+          const entryContext = (st: GameState) => {
+            const flight = nextEntry(st);
+            if (!flight) return { hasInTransitOperatives: false };
+            return {
+              hasInTransitOperatives: true,
+              memberIds: flight.paxIds,
+              ...(flight.trId ? { transportId: flight.trId, pilotId: flight.pilotId } : {}),
+            };
           };
 
           if (input?.kind === "child_complete") {
             const prompted = makePrompt(state, activeRole, "ops.move", {
               role: activeRole,
               movedEntityIds: listMovedIds(state),
-              hasInTransitOperatives: hasUnmovedInTransitOps(state),
+              ...entryContext(state),
             });
             const allocated = makePhasePromptFrame(prompted.state);
             return {
@@ -964,7 +1001,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const prompted = makePrompt(nextState, activeRole, "ops.move", {
                 role: activeRole,
                 movedEntityIds: listMovedIds(nextState),
-                hasInTransitOperatives: hasUnmovedInTransitOps(nextState),
+                ...entryContext(nextState),
               });
               const allocated = makePhasePromptFrame(prompted.state);
               return {
@@ -986,7 +1023,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               const prompted = makePrompt(nextState, activeRole, "ops.move", {
                 role: activeRole,
                 movedEntityIds: listMovedIds(nextState),
-                hasInTransitOperatives: hasUnmovedInTransitOps(nextState),
+                ...entryContext(nextState),
               });
               const allocated = makePhasePromptFrame(prompted.state);
               return {
@@ -1013,36 +1050,9 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 targetEnvId: EnvironId,
                 declaredItemIds: readonly PossessionId[] = [],
               ): { readonly state: GameState; readonly frame: MovementFrame } | null => {
-                const inTransitOps = Object.values(board.operatives)
-                  .filter((o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment)
-                  .sort((a, b) => compareOrdinal(a.id, b.id));
-                if (inTransitOps.length === 0) return null;
-
-                let trId: TransportId | null = null;
-                let paxIds: OperativeId[] = [];
-                let mvMode: "foot" | "transport" = "foot";
-
-                const pilot = inTransitOps.find((o) => {
-                  const c = findCharacterDef(services.context.campaign, o.id);
-                  return o.transportId !== null && c !== undefined && c.navigation >= 1;
-                });
-                if (pilot !== undefined && pilot.transportId !== null) {
-                  trId = pilot.transportId;
-                  const tDef = findTransportDef(services.context.campaign, trId);
-                  // RC2-P2-5: Total party size (pilot + passengers) <= transportDef.passengers
-                  const maxSeats = tDef?.passengers ?? 2;
-                  const others = inTransitOps.filter(
-                    (o) =>
-                      o.id !== pilot.id &&
-                      (o.transportId === null || o.transportId === trId),
-                  );
-                  paxIds = [pilot.id, ...others.slice(0, Math.max(0, maxSeats - 1)).map((o) => o.id)];
-                  mvMode = "transport";
-                } else {
-                  paxIds = [inTransitOps[0]!.id];
-                  mvMode = "foot";
-                }
-
+                const flight = nextEntry(state);
+                if (!flight) return null;
+                const { trId, paxIds, mvMode } = flight;
                 const b2 = requireBoard(state);
                 const { frameId, allocators } = allocateFrameId(b2, "move");
                 return {
@@ -1070,7 +1080,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   const prompted = makePrompt(state, activeRole, "ops.move", {
                     role: activeRole,
                     movedEntityIds: listMovedIds(state),
-                    hasInTransitOperatives: hasUnmovedInTransitOps(state),
+                    ...entryContext(state),
                   });
                   const allocated = makePhasePromptFrame(prompted.state);
                   return {
@@ -1196,7 +1206,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 const prompted = makePrompt(state, activeRole, "ops.move", {
                   role: activeRole,
                   movedEntityIds: listMovedIds(state),
-                  hasInTransitOperatives: hasUnmovedInTransitOps(state),
+                  ...entryContext(state),
                 });
                 const allocated = makePhasePromptFrame(prompted.state);
                 return {
@@ -1501,7 +1511,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           const prompted = makePrompt(state, activeRole, "ops.move", {
             role: activeRole,
             movedEntityIds: listMovedIds(state),
-            hasInTransitOperatives: hasUnmovedInTransitOps(state),
+            ...entryContext(state),
           });
           const allocated = makePhasePromptFrame(prompted.state);
           return {

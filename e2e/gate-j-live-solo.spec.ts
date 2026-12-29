@@ -571,7 +571,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     page.on("pageerror", (err) => pageErrors.push(String(err)));
 
     await page.setViewportSize({ width: 1280, height: 720 });
-    await page.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=e2e-full-victory-1");
+    await page.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=e2e-full-victory-1&tutorial=1");
     await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
     await page.getByLabel("Playback Speed").selectOption("Skip");
 
@@ -638,6 +638,15 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     expect(reachedGameOver, `Expected match to reach game_over (completed ${steps} steps)`).toBe(true);
     await expect(page.getByTestId("terminal-outcome")).toContainText(/Match Complete/i);
     await expect(page.getByTestId("terminal-outcome")).toContainText(/Final Insurgent VP:/i);
+    const debrief = page.getByTestId("post-match-modal");
+    await expect(debrief).not.toContainText(/turn_limit_vp|instant_victory/);
+    await debrief.getByRole("button", { name: "Review and finish tutorial" }).click();
+    const coach = page.getByTestId("tutorial-overlay");
+    await expect(coach).toContainText("Tutorial wrap-up");
+    await coach.getByRole("button", { name: "Finish Tutorial" }).click();
+    await expect(coach).toBeHidden();
+    await page.goto("/?screen=home");
+    await expect(page.getByRole("button", { name: /Guided Tutorial.*Replay/i })).toBeVisible();
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });

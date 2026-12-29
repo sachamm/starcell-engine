@@ -81,6 +81,7 @@ test.describe("Product Release UX — Home, Setup, Tutorial, Codex, Settings & R
 
     await tutorial.getByRole("button", { name: "Exit Tutorial" }).click();
     await expect(tutorial).toBeHidden();
+    expect(await page.evaluate(() => localStorage.getItem("starcell_tutorial_completed_v1"))).toBeNull();
 
     // Hover/focus tooltip opens and closes with Escape
     const vpPill = page.getByTestId("vp-tracker");

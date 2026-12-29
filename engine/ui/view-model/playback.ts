@@ -383,7 +383,8 @@ export function formatBeatSummary(
     }
     case "game.ended": {
       const winner = asString(detail["winner"]);
-      const reason = asString(detail["reason"]);
+      const code = asString(detail["reason"]);
+      const reason = code === "turn_limit_vp" ? "VP at the turn limit" : code?.replaceAll("_", " ") ?? null;
       const winnerLabel =
         winner === "insurgent"
           ? "Insurgent Victory"

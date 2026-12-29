@@ -67,6 +67,7 @@ import { resolveSafeThemeTokens } from "../view-model/theme-runtime.js";
 import {
   createInitialTutorialState,
   stepTutorialChapter,
+  followTutorial,
   syncTutorialToPrompt,
   TUTORIAL_CHAPTERS,
   type TutorialState,
@@ -92,6 +93,7 @@ import type {
 } from "./client-factory.js";
 import { createFixtureLocalPersistence } from "./fixture-client.js";
 import { ConfirmDialog } from "./components/ConfirmDialog.js";
+import { requiresLanding, orderGuide } from "../view-model/order-guide.js";
 import { DecisionDrawer } from "./components/DecisionDrawer.js";
 import { DeploymentPanel } from "./components/DeploymentPanel.js";
 import { HelpDialog, type ShortcutMap } from "./components/HelpDialog.js";
@@ -684,9 +686,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   // Auto-follow Guided Tutorial chapters when active prompt arrives
   useEffect(() => {
-    if (activePrompt === null) return;
-    setTutorial((prev) => syncTutorialToPrompt(prev, activePrompt.kind));
-  }, [activePrompt?.kind]);
+    if (!observed || screen !== "game") return;
+    setTutorial(prev => followTutorial(prev, activePrompt?.kind ?? null, observed.turn,
+      observed.phase === "game_over", playback.applied));
+  }, [activePrompt?.promptId, activePrompt?.kind, observed?.turn, observed?.phase, screen]);
 
   const activeLegal = useMemo(() => {
     if (
@@ -705,8 +708,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   }, [activePrompt, observed, catalog, session]);
 
   const legalPassAction = useMemo(
-    () => (activeLegal !== null ? findLegalPassAction(activeLegal) : null),
-    [activeLegal],
+    () => (activeLegal !== null && !requiresLanding(activePrompt) ? findLegalPassAction(activeLegal) : null),
+    [activeLegal, activePrompt],
   );
 
   const autosaveMetadata = useMemo(
@@ -781,7 +784,12 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         setDrawerOpen(false);
         setDrawerRejectionMessage(null);
         setLastSubmittedKind(action.kind);
-        setStatusMessage(`Submitted ${action.kind}.`);
+        if (action.kind === "rebellion.purchase" && catalogRef.current && playback.displayedObserved) {
+          const lines = orderGuide(activePrompt, playback.displayedObserved, catalogRef.current, action.payload);
+          notifyUserStatus([lines[0] ?? "Rebellion", lines[2] ?? "Purchase confirmed"].join(" · "));
+        } else {
+          setStatusMessage(`Submitted ${action.kind}.`);
+        }
         setStatusToast((prev) => (prev?.tone === "error" ? null : prev));
         void performAutosave(result.observed);
         return true;
@@ -789,7 +797,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         submittingRef.current = false;
       }
     },
-    [session, activePrompt, playback.latestView, notifyUserStatus, performAutosave],
+    [session, activePrompt, playback.latestView, playback.displayedObserved, notifyUserStatus, performAutosave],
   );
 
   const handleUndo = useCallback(async () => {
@@ -1545,6 +1553,13 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         )
       : playback.lastAnnouncement;
 
+  // Keep the result readable even at instant playback speed.
+  const landing = playback.applied.at(-1);
+  const detection = playback.applied.at(-2);
+  const landingReport = activePrompt?.kind === "ops.move" && landing?.kind === "movement.transport_landed"
+    ? [landing, ...(detection?.kind.startsWith("detection.") ? [detection] : [])]
+        .map(event => resolveBeatDisplaySummary(event.kind, event.summary, event.detail, catalog)).join(" · ")
+    : null;
   const currentChapter = tutorial.enabled ? TUTORIAL_CHAPTERS[tutorial.chapterIndex] : undefined;
   const terminalOutcome =
     observed.phase === "game_over"
@@ -1775,7 +1790,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               <button
                 type="button"
                 class={tutorial.enabled ? "sp-btn-active" : ""}
-                onClick={() => setTutorial((prev) => ({ ...prev, enabled: !prev.enabled, minimized: false }))}
+                onClick={() => setTutorial(prev => prev.enabled ? { ...prev, enabled: false } :
+                  syncTutorialToPrompt({ ...prev, enabled: true, minimized: false }, activePrompt?.kind ?? null))}
               >
                 Guide
               </button>
@@ -2092,7 +2108,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           onPrev={() => setTutorial((prev) => stepTutorialChapter(prev, -1))}
           onNext={() => setTutorial((prev) => stepTutorialChapter(prev, 1))}
           onToggleMinimize={() => setTutorial((prev) => ({ ...prev, minimized: !prev.minimized }))}
-          onExit={handleFinishTutorial}
+          onExit={() => setTutorial(prev => ({ ...prev, enabled: false }))}
+          onFinish={handleFinishTutorial}
         />
       </main>
 
@@ -2180,8 +2197,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               <span class="sp-muted">
                 {initial.showDevChrome ? `${activePrompt.kind} · Surface: ${activePresentation?.surface ?? "slideover"} · ${
                   playback.inputUnlocked ? "Ready for input" : `Playing beat (${playback.queue.length} queued)`
-                }` : !playback.inputUnlocked ? "Resolving previous orders…" : fromSpace
-                  ? "You control no planets. Review your entry from space." : activeCopy.description}
+                }` : !playback.inputUnlocked ? "Resolving previous orders…" : landingReport ?? (fromSpace
+                  ? "You control no planets. Review your entry from space."
+                  : requiresLanding(activePrompt) ? "Choose a landing site for each arriving group before ending movement."
+                  : activeCopy.description)}
               </span>
             </>
           ) : (
@@ -2307,6 +2326,11 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         <PostMatchModal
           open={terminalOutcome !== null && !debriefDismissed}
           outcome={terminalOutcome}
+          tutorialActive={tutorial.enabled}
+          onReviewTutorial={() => {
+            setTutorial(prev => ({ ...stepTutorialChapter(prev, 10), minimized: false }));
+            setDebriefDismissed(true);
+          }}
           observed={observed}
           catalog={catalog}
           assetMap={assetMap}
