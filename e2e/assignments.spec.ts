@@ -40,7 +40,7 @@ test("starting gear can be dragged, reassigned by keyboard and undone before sub
   await target.locator(":scope > button").press("Enter");
   await expect(target).toContainText("Field Medikit");
   await expect(item).toBeFocused();
-  await expect(drawer.getByLabel("Review order")).toContainText("Field Medikit");
+  await expect(drawer.getByLabel("Review orders")).toContainText("Field Medikit");
   await submit(page);
   await expect(page.getByTestId("action-bar-summary")).toContainText("ops.begin_movement");
 });
@@ -53,7 +53,7 @@ test("equipment transfers and custom mission teams share the live order builder"
   const options = drawer.getByTestId("live-legal-options");
   await expect(drawer).not.toHaveAttribute("aria-modal", "true");
   await drawer.getByTestId("landing-party").dragTo(page.locator('.sp-location[data-move-target="env_04"]'));
-  await expect(drawer.getByLabel("Review order")).toContainText("Deep Cavern Network");
+  await expect(drawer.getByLabel("Review orders")).toContainText("Deep Cavern Network");
   await submit(page);
   await page.getByRole("button", { name: "End Movement", exact: true }).click();
 
@@ -78,10 +78,21 @@ test("equipment transfers and custom mission teams share the live order builder"
   await orders(page);
   await expect(assigned.locator("button[data-member]")).toHaveCount(2);
   await drawer.getByRole("button", { name: /Add team · 2/ }).click();
-  await expect(drawer.getByTestId("composed-draft-summary")).toContainText(/Diplomacy.*Envoy Solis, Commander Vega/);
+  const reviewOrders = drawer.getByLabel("Review orders");
+  await expect(reviewOrders.getByTestId("composed-draft-summary")).toContainText(/Diplomacy.*Envoy Solis, Commander Vega/);
+  await reviewOrders.getByRole("button", { name: "Edit Diplomacy mission" }).click();
+  await expect(assigned.locator("button[data-member]")).toHaveCount(2);
+  await drawer.getByRole("button", { name: /Add team · 2/ }).click();
+  await expect(reviewOrders.getByTestId("composed-draft-summary")).toContainText(/Diplomacy.*Envoy Solis, Commander Vega/);
   await drawer.getByRole("button", { name: /Add Another Mission Group/ }).click();
   await options.getByRole("button", { name: /^S\s*—\s*Sabotage/ }).click();
   await expect(ready.locator("button[data-member]")).toHaveCount(3);
+  await options.getByRole("button", { name: /All Remaining/ }).click();
+  await expect(reviewOrders.getByTestId("composed-draft-summary").locator("li")).toHaveCount(2);
+  await reviewOrders.getByRole("button", { name: "Delete Sabotage mission" }).click();
+  await expect(reviewOrders.getByTestId("composed-draft-summary").locator("li")).toHaveCount(1);
+  await drawer.getByRole("button", { name: /Add Another Mission Group/ }).click();
+  await options.getByRole("button", { name: /^S\s*—\s*Sabotage/ }).click();
   await options.getByRole("button", { name: /All Remaining/ }).click();
   await submit(page);
   await expect(page.getByTestId("aria-live-region")).toContainText("Submitted missions.assign");

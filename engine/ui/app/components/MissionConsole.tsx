@@ -1,9 +1,10 @@
-import { useContext, useLayoutEffect, useRef } from "preact/hooks";
-import type { Effect, MissionDef } from "../../../core/campaign.js";
-import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/client.js";
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { ActionCardDef, Effect, MissionDef } from "../../../core/campaign.js";
+import type { EventLogEntry, ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/client.js";
 import type { DecisionOptionEntry } from "../../../rules/legal/types.js";
 import type { RulesQuerySet } from "../../../rules/queries/types.js";
 import type { OddsCardModel } from "../../view-model/odds-card.js";
+import type { PlaybackLogEntry } from "../../view-model/playback.js";
 import { Artwork } from "./Artwork.js";
 import { dragSource, dropTarget } from "./drag.js";
 import "../../styles/mission-console.css";
@@ -11,8 +12,38 @@ import "../../styles/mission-console.css";
 type Draft = Readonly<Record<string, unknown>>;
 type MissionProps = { catalog: PublicCatalog; prompt: VisiblePrompt; observed: ObservedState };
 
+export interface NormalizedEventRecord {
+  readonly seq: number;
+  readonly kind: string;
+  readonly data: Readonly<Record<string, unknown>>;
+}
+
+export function mergePublicEvents(
+  seededEvents?: readonly EventLogEntry[],
+  playbackLog?: readonly PlaybackLogEntry[],
+): NormalizedEventRecord[] {
+  const bySeq = new Map<number, NormalizedEventRecord>();
+  for (const ev of seededEvents ?? []) {
+    bySeq.set(ev.seq, { seq: ev.seq, kind: ev.kind, data: ev.data });
+  }
+  for (const beat of playbackLog ?? []) {
+    bySeq.set(beat.seq, { seq: beat.seq, kind: beat.kind, data: beat.detail });
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+export function formatEventTitle(eventId: string | null | undefined): string {
+  if (!eventId) return "Clear Passage";
+  const cleaned = eventId.replace(/^[a-z]{1,4}_(?:ev|event)_/i, "").replace(/^(?:ev|event)_/i, "");
+  return cleaned
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map(w => w[0]!.toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
 // Summaries describe the printed possibilities, not the result of a hidden roll or choice.
-function effectsText(effects: readonly Effect[]): string {
+export function effectsText(effects: readonly Effect[]): string {
   return effects.map((effect): string => {
     switch (effect.kind) {
       case "shift_loyalty": {
@@ -20,6 +51,7 @@ function effectsText(effects: readonly Effect[]): string {
           toward_insurgent: "Insurgents", toward_hegemony: "Hegemony" }[effect.direction];
         return `Shift loyalty ${effect.delta} toward ${toward}` + (effect.placeCoupMarker ? " and mark a coup" : "");
       }
+      case "set_loyalty": return `Set planet loyalty to ${effect.level}`;
       case "choose_one": return effect.options.map(option => effectsText(option.effects)).join(" or ");
       case "set_pdb_status": return effect.status === "down" ? "Disable the defense base" : "Restore the defense base";
       case "modify_pdb_level": return `Base level ${effect.delta > 0 ? "+" : ""}${effect.delta}`;
@@ -27,19 +59,48 @@ function effectsText(effects: readonly Effect[]): string {
       case "start_rebellion": return "Start a rebellion at Unrest";
       case "stop_rebellion": return "End the rebellion";
       case "reveal_enemy_military": return "Reveal enemy forces this turn";
+      case "record_popular_surge": return "Trigger a popular surge here";
       case "detect_operatives": return effect.scope.startsWith("enemy") ? "Detect enemy operatives" : "Expose operatives";
       case "set_intel_objective": return "Secure the intelligence objective";
       case "free_prisoners": return `Free up to ${effect.maxCount} prisoner${effect.maxCount === 1 ? "" : "s"}`;
       case "kill_operatives": return effect.scope === "designated_target" ? "Eliminate the target" : "Eliminate mission operatives";
+      case "wound_operative": return `Deal ${effect.wounds} wound${effect.wounds === 1 ? "" : "s"} to a mission operative`;
+      case "heal_operatives": return effect.amount === "all" ? "Heal all wounds in stack" : `Heal ${effect.amount} wound${effect.amount === 1 ? "" : "s"}`;
+      case "capture_mission_group": return effect.requireEnemyPresenceInEnviron ? "Capture mission team if enemies are present" : "Capture mission team";
+      case "disable_enemy_operative": return "Disable a detected enemy operative this phase";
       case "establish_camp": return "Establish a camp";
       case "subvert_enemy_units": return "Turn enemy forces into " + (effect.spawnUnitCategory === "insurgent_mobile" ? "mobile troops" : "a garrison");
       case "recruit_operative": return `Recruit ${effect.count} operative${effect.count === 1 ? "" : "s"}`;
       case "acquire_possession": return `Gain ${effect.count} item${effect.count === 1 ? "" : "s"}`;
-      case "conditional": return "Conditional outcome";
-      case "roll_table": return "Roll for the outcome";
+      case "lose_possession": return `Lose ${effect.count} item${effect.count === 1 ? "" : "s"}`;
+      case "claim_transport": return "Claim an available transport";
+      case "damage_transport": return effect.severity === "destroyed" ? "Destroy mission transport" : "Damage mission transport";
+      case "trigger_search": return effect.allowTwoSearches ? "Enemy conducts up to two searches" : "Enemy searches this mission team";
+      case "found_attack": return effect.attackers === "squad" ? "Enemy squad ambushes mission team" : "Enemy operatives ambush mission team";
+      case "trigger_creature_encounter": return "Local hazard or creature encounter";
+      case "trigger_residents_encounter": return "Hostile local residents confront the team";
+      case "abort_mission": return effect.targetMissionCodes === "all_in_group"
+        ? "Abort active missions here"
+        : `Abort ${effect.targetMissionCodes.join("/")} mission`;
+      case "negate_mission": return `Negate ${effect.codes.join("/")} mission here`;
+      case "set_mission_phase_flag": {
+        const labels: Record<string, string> = {
+          block_enemy_search: "Block enemy searches here",
+          block_creatures: "Block creature encounters here",
+          block_bonus_draws: "No bonus draws here this phase",
+          grant_extra_bonus_draw: "+1 extra bonus draw here",
+        };
+        return labels[effect.flag] ?? effect.flag.replaceAll("_", " ");
+      }
+      case "modify_bonus_draws": return `${effect.delta > 0 ? "+" : ""}${effect.delta} bonus draw${Math.abs(effect.delta) === 1 ? "" : "s"}`;
+      case "adjust_resource": return `${effect.delta > 0 ? "+" : ""}${effect.delta} ${effect.currency.replaceAll("_", " ")}`;
+      case "open_atrocity_opportunity": return "Open reprisal decision";
+      case "summon_sovereign": return "Summon faction leadership to the planet";
+      case "conditional": return effectsText(effect.then) || "Conditional outcome";
+      case "roll_table": return "Roll d6 for event outcome";
       default: return effect.kind.replaceAll("_", " ");
     }
-  }).join(" · ");
+  }).filter(Boolean).join(" · ");
 }
 
 export function missionDetail(mission: MissionDef) {
@@ -172,15 +233,179 @@ function Outcomes({ mission, letters }: { mission: MissionDef; letters: number }
   );
 }
 
+interface DrawnCardInfo {
+  readonly seq: number;
+  readonly cardId: string;
+  readonly cardNumber: number | null;
+  readonly actionSection: "urban" | "wild" | "special";
+  readonly letters: readonly string[];
+  readonly eventId: string | null;
+  readonly drawNumber: number | null;
+  readonly drawLimit: number | null;
+  readonly cardDef: ActionCardDef | undefined;
+  readonly completedCodes: readonly string[];
+  readonly blockedByLoyalty: boolean;
+}
+
+interface BonusBatchInfo {
+  readonly seq: number;
+  readonly groupId: string;
+  readonly missionCode: string;
+  readonly cardIds: readonly string[];
+  readonly matchedCount: number;
+  readonly newTotalLetters: number | null;
+  readonly blockedByLoyalty: boolean;
+}
+
+function extractMissionDraws(
+  events: readonly NormalizedEventRecord[],
+  environId: string,
+  catalog: PublicCatalog,
+): { readonly drawn: DrawnCardInfo[]; readonly bonuses: BonusBatchInfo[] } {
+  const cardIndex = new Map<string, { def: ActionCardDef; num: number }>();
+  (catalog.actionCards ?? []).forEach((def, idx) => cardIndex.set(def.id, { def, num: idx + 1 }));
+
+  // Isolate the latest mission resolution pass for this environ.
+  let startIdx = 0;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]!;
+    if (
+      ev.kind === "turn.started" ||
+      ev.kind === "phase.started" ||
+      ev.kind === "action.missions.assign" ||
+      (ev.kind === "mission.action_card_drawn" && ev.data["environId"] === environId && ev.data["drawNumber"] === 1)
+    ) {
+      startIdx = i;
+      break;
+    }
+  }
+
+  const drawn: DrawnCardInfo[] = [];
+  const bonuses: BonusBatchInfo[] = [];
+
+  for (let i = startIdx; i < events.length; i++) {
+    const ev = events[i]!;
+    if (ev.kind === "mission.action_card_drawn" && ev.data["environId"] === environId) {
+      const cardId = String(ev.data["cardId"] ?? "");
+      const found = cardIndex.get(cardId);
+      const sectionRaw = ev.data["actionSection"];
+      const actionSection: "urban" | "wild" | "special" =
+        sectionRaw === "wild" || sectionRaw === "special" ? sectionRaw : "urban";
+      const letters = Array.isArray(ev.data["letters"])
+        ? (ev.data["letters"] as unknown[]).filter((l): l is string => typeof l === "string")
+        : found?.def[actionSection].letters ?? [];
+      drawn.push({
+        seq: ev.seq,
+        cardId,
+        cardNumber: typeof ev.data["cardNumber"] === "number" ? ev.data["cardNumber"] : found?.num ?? null,
+        actionSection,
+        letters,
+        eventId: typeof ev.data["eventId"] === "string" ? ev.data["eventId"] : found?.def[actionSection].event.id ?? null,
+        drawNumber: typeof ev.data["drawNumber"] === "number" ? ev.data["drawNumber"] : drawn.length + 1,
+        drawLimit: typeof ev.data["drawLimit"] === "number" ? ev.data["drawLimit"] : null,
+        cardDef: found?.def,
+        completedCodes: [],
+        blockedByLoyalty: false,
+      });
+    } else if (ev.kind === "mission.letter_ignored_loyalty" || ev.kind === "mission.letter_ignored") {
+      const latest = drawn.at(-1);
+      if (latest) {
+        drawn[drawn.length - 1] = { ...latest, blockedByLoyalty: true };
+      }
+    } else if (ev.kind === "mission.completed" && ev.data["environId"] === environId) {
+      const code = typeof ev.data["missionCode"] === "string" ? ev.data["missionCode"] : null;
+      const latest = drawn.at(-1);
+      if (latest && code && !latest.completedCodes.includes(code)) {
+        drawn[drawn.length - 1] = { ...latest, completedCodes: [...latest.completedCodes, code] };
+      }
+    } else if (ev.kind === "mission.bonus_draw_resolved" && ev.data["environId"] === environId) {
+      const cardIds = Array.isArray(ev.data["cardIds"])
+        ? (ev.data["cardIds"] as unknown[]).filter((id): id is string => typeof id === "string")
+        : [];
+      bonuses.push({
+        seq: ev.seq,
+        groupId: String(ev.data["groupId"] ?? ""),
+        missionCode: String(ev.data["missionCode"] ?? ""),
+        cardIds,
+        matchedCount: typeof ev.data["matchedCount"] === "number" ? ev.data["matchedCount"] : 0,
+        newTotalLetters: typeof ev.data["newTotalLetters"] === "number" ? ev.data["newTotalLetters"] : null,
+        blockedByLoyalty: ev.data["blockedByLoyalty"] === true,
+      });
+    }
+  }
+  return { drawn, bonuses };
+}
+
+export function DrawnCardBanner({
+  catalog,
+  observed,
+  prompt,
+  seededEvents,
+  playbackLog,
+}: MissionProps & {
+  seededEvents?: readonly EventLogEntry[] | undefined;
+  playbackLog?: readonly PlaybackLogEntry[] | undefined;
+}) {
+  const environId = typeof prompt.context["environId"] === "string" ? prompt.context["environId"] : null;
+  const latest = useMemo(() => {
+    if (!environId) return null;
+    const events = mergePublicEvents(seededEvents, playbackLog);
+    const { drawn } = extractMissionDraws(events, environId, catalog);
+    return drawn.at(-1) ?? null;
+  }, [environId, seededEvents, playbackLog, catalog]);
+
+  if (!latest) return null;
+  const section = latest.cardDef?.[latest.actionSection];
+  const eventSummary = section ? effectsText(section.event.effects) : "";
+  const totalDeck = catalog.actionCards?.length ?? 30;
+  return (
+    <article class="sp-action-card sp-action-card-compact" data-testid="action-card-reveal" aria-label="Drawn action card">
+      <header class="sp-card-top">
+        <span class="sp-card-number">
+          {latest.cardNumber !== null ? `Card #${latest.cardNumber} / ${totalDeck}` : "Action Card"}
+        </span>
+        <span class="sp-card-section">{latest.actionSection}</span>
+        {latest.drawNumber !== null && latest.drawLimit !== null && (
+          <span class="sp-card-draw">Draw {latest.drawNumber} of {latest.drawLimit}</span>
+        )}
+      </header>
+      <div class="sp-card-event">
+        <strong>{formatEventTitle(latest.eventId)}</strong>
+        <p>{eventSummary || "No event effect — clear passage."}</p>
+      </div>
+      <div class="sp-card-letters" aria-label="Printed letters">
+        {latest.letters.length > 0 ? latest.letters.map((letter, idx) => (
+          <span key={idx} class="sp-letter-tile" data-match="neutral">
+            <b>{letter}</b>
+          </span>
+        )) : <span class="sp-card-no-letters">No mission letters on this card</span>}
+      </div>
+    </article>
+  );
+}
+
 interface ConsoleProps extends MissionProps {
   queries: RulesQuerySet | null;
   draft: Draft;
   locked: boolean;
   bonusChoices: readonly DecisionOptionEntry[];
   onOrder: (option: DecisionOptionEntry, label: string) => void;
+  seededEvents?: readonly EventLogEntry[] | undefined;
+  playbackLog?: readonly PlaybackLogEntry[] | undefined;
 }
 
-export function MissionConsole({ prompt, observed, catalog, queries, draft, locked, bonusChoices, onOrder }: ConsoleProps) {
+export function MissionConsole({
+  prompt,
+  observed,
+  catalog,
+  queries,
+  draft,
+  locked,
+  bonusChoices,
+  onOrder,
+  seededEvents,
+  playbackLog,
+}: ConsoleProps) {
   const illustrated = useContext(Artwork) !== null;
   const ctx = prompt.context;
   const order = (draft["groupIds"] ?? ctx["groupIds"] ?? []) as readonly string[];
@@ -196,6 +421,20 @@ export function MissionConsole({ prompt, observed, catalog, queries, draft, lock
   const area = planet?.environs.find(e => e.id === ctx["environId"]);
   const world = catalog.systems.flatMap(s => s.planets).find(p => p.id === planet?.id);
   const env = world?.environs.find(e => e.id === area?.id);
+
+  const mergedEvents = useMemo(
+    () => mergePublicEvents(seededEvents, playbackLog),
+    [seededEvents, playbackLog],
+  );
+  const { drawn: drawnCards, bonuses: bonusBatches } = useMemo(
+    () => (env ? extractMissionDraws(mergedEvents, env.id, catalog) : { drawn: [], bonuses: [] }),
+    [mergedEvents, env, catalog],
+  );
+  const [inspectedCardIdx, setInspectedCardIdx] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    setInspectedCardIdx(null);
+  }, [drawnCards.length, env?.id]);
+
   if (!area || !planet || !world || !env) return null;
 
   const groups = area.missionGroups.filter(g => g.role === observed.viewerRole && !g.aborted);
@@ -205,6 +444,7 @@ export function MissionConsole({ prompt, observed, catalog, queries, draft, lock
   const limit = ctx["drawLimit"];
   const hasCursor = typeof count === "number" && typeof limit === "number";
   const cards = catalog.actionCards;
+  const totalDeck = cards?.length ?? 30;
   const uprising = groups.some(g => g.role === "insurgent" && g.missionCode === "R");
   const blocked = uprising && planet.loyalty !== -2 && planet.loyalty != null;
   const canShift = pending.some(g => g.missionCode === "C" || g.missionCode === "D");
@@ -221,6 +461,19 @@ export function MissionConsole({ prompt, observed, catalog, queries, draft, lock
     focusAfterSelection.current = focus;
     onOrder(option, "Next · " + (mission?.name ?? group.missionCode));
   }
+
+  const activeCodes = new Set<string>(groups.map(g => g.missionCode));
+  const shownCard = drawnCards.length > 0
+    ? drawnCards[inspectedCardIdx !== null && inspectedCardIdx < drawnCards.length ? inspectedCardIdx : drawnCards.length - 1]
+    : null;
+  const shownSection = shownCard?.cardDef?.[shownCard.actionSection];
+  const shownEventDesc = shownSection ? effectsText(shownSection.event.effects) : "";
+  const latestBonus = bonusBatches.at(-1) ?? null;
+  const cardById = useMemo(() => {
+    const map = new Map<string, { def: ActionCardDef; num: number }>();
+    (cards ?? []).forEach((def, idx) => map.set(def.id, { def, num: idx + 1 }));
+    return map;
+  }, [cards]);
 
   return (
     <section class="sp-mission-console" aria-label="Mission progress" data-testid="mission-console">
@@ -245,6 +498,115 @@ export function MissionConsole({ prompt, observed, catalog, queries, draft, lock
         )}
       </header>
       {hasCursor && <progress max={limit} value={count} aria-label="Ordinary cards drawn" />}
+
+      {/* Tactile Action Card Stage */}
+      {shownCard ? (
+        <article
+          key={shownCard.seq}
+          class="sp-action-card"
+          data-testid="action-card-reveal"
+          aria-label="Latest drawn action card"
+        >
+          <header class="sp-card-top">
+            <span class="sp-card-number">
+              {shownCard.cardNumber !== null ? `Card #${shownCard.cardNumber} / ${totalDeck}` : "Action Card"}
+            </span>
+            <span class="sp-card-section">{shownCard.actionSection}</span>
+            {shownCard.drawNumber !== null && shownCard.drawLimit !== null && (
+              <span class="sp-card-draw">Draw {shownCard.drawNumber} of {shownCard.drawLimit}</span>
+            )}
+          </header>
+
+          <div class="sp-card-letters" aria-label="Card mission letters">
+            {shownCard.letters.length > 0 ? shownCard.letters.map((letter, idx) => {
+              const isSeeking = activeCodes.has(letter) || shownCard.completedCodes.includes(letter);
+              const isBlockedR = letter === "R" && isSeeking && (shownCard.blockedByLoyalty || blocked);
+              const matchState = isBlockedR ? "blocked" : isSeeking ? "hit" : "miss";
+              const missionName = catalog.missions.find(m => m.code === letter && m.role === observed.viewerRole)?.name;
+              return (
+                <span key={idx} class="sp-letter-tile" data-match={matchState}>
+                  <b>{letter}</b>
+                  {matchState === "hit" && <small>{missionName ? `✓ ${missionName}` : "✓ Match"}</small>}
+                  {matchState === "blocked" && <small>Needs Unrest</small>}
+                </span>
+              );
+            }) : <span class="sp-card-no-letters">No mission letters on this face</span>}
+          </div>
+
+          <div class="sp-card-event">
+            <span class="sp-card-event-kicker">Card Event</span>
+            <strong>{formatEventTitle(shownCard.eventId)}</strong>
+            <p>{shownEventDesc || "No event — clear passage."}</p>
+          </div>
+
+          {drawnCards.length > 1 && (
+            <nav class="sp-drawn-strip" aria-label="Cards drawn in this environ">
+              {drawnCards.map((card, idx) => {
+                const active = card === shownCard;
+                const hasHit = card.letters.some(l => activeCodes.has(l) || card.completedCodes.includes(l));
+                return (
+                  <button
+                    key={card.seq}
+                    type="button"
+                    class="sp-drawn-pill"
+                    aria-pressed={active}
+                    data-hit={hasHit || undefined}
+                    onClick={() => setInspectedCardIdx(idx)}
+                  >
+                    <span>#{card.drawNumber ?? idx + 1}</span>
+                    <b>{card.letters.length > 0 ? card.letters.join("·") : "—"}</b>
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+        </article>
+      ) : hasCursor && count === 0 ? (
+        <div class="sp-card-ready" data-testid="action-card-ready">
+          <div class="sp-card-back-mini" aria-hidden="true">?</div>
+          <div>
+            <strong>Ready to flip card 1 of {limit}</strong>
+            <small>
+              Seeking:{" "}
+              {[...activeCodes].map(code => {
+                const name = catalog.missions.find(m => m.code === code && m.role === observed.viewerRole)?.name;
+                return name ? `${code} (${name})` : code;
+              }).join(" · ")}
+            </small>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Bonus Draw Batch Reveal */}
+      {bonus && latestBonus && (
+        <section class="sp-bonus-reveal" data-testid="bonus-batch-reveal" aria-label="Latest bonus draw results">
+          <header>
+            <strong>
+              {catalog.missions.find(m => m.code === latestBonus.missionCode && m.role === observed.viewerRole)?.name ?? latestBonus.missionCode}
+              {" bonus draw"}
+            </strong>
+            <span class="sp-bonus-tally" data-hit={latestBonus.matchedCount > 0 || undefined}>
+              {latestBonus.blockedByLoyalty
+                ? "Blocked until Unrest"
+                : `+${latestBonus.matchedCount} match${latestBonus.matchedCount === 1 ? "" : "es"}`}
+            </span>
+          </header>
+          <div class="sp-bonus-fan">
+            {latestBonus.cardIds.map((cid, idx) => {
+              const info = cardById.get(cid);
+              const letters = info?.def[env.actionSection].letters ?? [];
+              const hit = !latestBonus.blockedByLoyalty && (letters as readonly string[]).includes(latestBonus.missionCode);
+              return (
+                <span key={`${cid}-${idx}`} class="sp-bonus-card" data-hit={hit || undefined}>
+                  <small>{info ? `#${info.num}` : "Card"}</small>
+                  <b>{letters.length > 0 ? letters.join(" ") : "—"}</b>
+                </span>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {bonus && pending.length > 1 && (
         <p>Drag a team to the top or choose <strong>Next</strong>. Only the first team resolves. Pick again after each group.</p>
       )}

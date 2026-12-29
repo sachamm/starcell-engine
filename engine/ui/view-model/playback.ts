@@ -184,7 +184,7 @@ export function formatBeatSummary(
     case "detection.resolved": {
       const planet = lookupPlanetName(catalog, asString(detail["planetId"]));
       const die = asNumber(detail["die"]);
-      const col = asString(detail["column"]);
+      const col = asString(detail["column"]) ?? asString(detail["columnKey"]);
       const outcome = formatDetectionOutcomeLabel(asString(detail["outcome"]));
       const rollPart =
         die !== null
@@ -204,7 +204,7 @@ export function formatBeatSummary(
     case "defense_fire.resolved": {
       const planet = lookupPlanetName(catalog, asString(detail["planetId"]));
       const die = asNumber(detail["die"]);
-      const col = asString(detail["column"]);
+      const col = asString(detail["column"]) ?? asString(detail["columnKey"]);
       const losses = asNumber(detail["movingUnitLosses"]) ?? 0;
       const baseDmg = asString(detail["returnBaseDamage"]);
       const rollPart =
@@ -217,12 +217,13 @@ export function formatBeatSummary(
       const planet = lookupPlanetName(catalog, asString(detail["planetId"]));
       return `Defense fire held on ${planet}`;
     }
-    case "military_combat.rolled": {
+    case "military_combat.rolled":
+    case "combat.resolved": {
       const env = lookupEnvironName(catalog, asString(detail["environId"]));
-      const die = asNumber(detail["die"]);
-      const col = asString(detail["column"]);
-      const attLoss = asNumber(detail["attackerLoss"]) ?? 0;
-      const defLoss = asNumber(detail["defenderLoss"]) ?? 0;
+      const die = asNumber(detail["die"]) ?? asNumber(detail["combatRoll"]);
+      const col = asString(detail["column"]) ?? asString(detail["columnKey"]);
+      const attLoss = asNumber(detail["attackerLoss"]) ?? asNumber(detail["attackerLossPoints"]) ?? 0;
+      const defLoss = asNumber(detail["defenderLoss"]) ?? asNumber(detail["defenderLossPoints"]) ?? 0;
       const rollPart =
         die !== null ? `rolled ${die}${col !== null ? ` (${col})` : ""}` : "resolved";
       return `Military combat in ${env}: ${rollPart} — attacker ${attLoss} SP, defender ${defLoss} SP losses`;
@@ -231,6 +232,7 @@ export function formatBeatSummary(
       const env = lookupEnvironName(catalog, asString(detail["environId"]));
       return `Military combat in ${env}: mutual elimination`;
     }
+    case "opcombat.rolled":
     case "opcombat.round_resolved": {
       const round = asNumber(detail["round"]);
       const col = asString(detail["column"]);
@@ -314,6 +316,30 @@ export function formatBeatSummary(
       const envId = asString(detail["environId"]);
       const envPart = envId !== null ? ` (${lookupEnvironName(catalog, envId)})` : "";
       return `Popular Surge on ${planet}${envPart}`;
+    }
+    case "mission.action_card_drawn": {
+      const env = lookupEnvironName(catalog, asString(detail["environId"]));
+      const num = asNumber(detail["cardNumber"]);
+      const letters = Array.isArray(detail["letters"])
+        ? (detail["letters"] as readonly unknown[]).filter((v): v is string => typeof v === "string")
+        : [];
+      const letterPart = letters.length > 0 ? `[${letters.join(", ")}]` : "no letters";
+      const drawNum = asNumber(detail["drawNumber"]);
+      const drawLim = asNumber(detail["drawLimit"]);
+      const countPart = drawNum !== null && drawLim !== null ? ` (${drawNum}/${drawLim})` : "";
+      return `Action card${num !== null ? ` #${num}` : ""}${countPart} in ${env}: ${letterPart}`;
+    }
+    case "mission.bonus_draw_resolved": {
+      const env = lookupEnvironName(catalog, asString(detail["environId"]));
+      const code = asString(detail["missionCode"]) ?? "?";
+      const cards = Array.isArray(detail["cardIds"]) ? detail["cardIds"].length : 0;
+      const matched = asNumber(detail["matchedCount"]) ?? 0;
+      const total = asNumber(detail["newTotalLetters"]);
+      const blocked = detail["blockedByLoyalty"] === true;
+      if (blocked) {
+        return `Bonus draws for ${code} in ${env}: ${cards} drawn — blocked until Unrest (-2)`;
+      }
+      return `Bonus draws for ${code} in ${env}: ${cards} drawn, +${matched} match${matched === 1 ? "" : "es"}${total !== null ? ` (${total} total)` : ""}`;
     }
     case "mission.letter_ignored_loyalty":
     case "mission.letter_ignored": {

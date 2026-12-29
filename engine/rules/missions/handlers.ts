@@ -394,7 +394,23 @@ export const handleMissionEnvironFrame: FrameHandler<"mission_environ"> = (
         step: { kind: "continue", frame: { ...frame, stopReason: "completed_limit" } },
       };
     }
-    const cardAlloc = allocateId(drawn.state, "frame", "mission_card");
+    const envDef = findEnvironDef(services.context.campaign, frame.environId);
+    const cardDef = findActionCardDef(services.context, drawn.cardId);
+    const cardNumber = services.context.campaign.events.findIndex((c) => c.id === drawn.cardId) + 1;
+    const section = envDef?.actionSection ?? "urban";
+    const cardSection = cardDef?.[section];
+    const drawnEv = appendDomainEvent(drawn.state, "mission.action_card_drawn", frame.phasingRole, "public", {
+      environId: frame.environId,
+      planetId: env.planetId,
+      cardId: drawn.cardId,
+      cardNumber: cardNumber > 0 ? cardNumber : null,
+      actionSection: section,
+      letters: cardSection ? [...cardSection.letters] : [],
+      eventId: cardSection?.event.id ?? null,
+      drawNumber: frame.drawCount + 1,
+      drawLimit: frame.drawLimit,
+    });
+    const cardAlloc = allocateId(drawnEv.state, "frame", "mission_card");
     const drawnPlanet = requireBoard(cardAlloc.state).planets[env.planetId];
     const cardFrame: ExtendedMissionCardFrame = {
       kind: "mission_card",
@@ -2787,7 +2803,7 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
       ? Math.min(missionDef.maxLetters, group.accumulatedLetters + newLetters)
       : group.accumulatedLetters + newLetters;
 
-  const nextState: GameState = {
+  let nextState: GameState = {
     ...state,
     board: {
       ...board,
@@ -2800,6 +2816,18 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
       },
     },
   };
+  if (!extFrame.hegemonyIRespondDone) {
+    nextState = appendDomainEvent(nextState, "mission.bonus_draw_resolved", group.role, "public", {
+      environId: frame.environId,
+      planetId: env.planetId,
+      groupId: group.id,
+      missionCode: group.missionCode,
+      cardIds: [...frame.reservedCardIds],
+      matchedCount: newLetters,
+      newTotalLetters: totalLetters,
+      blockedByLoyalty: !canCountLetter,
+    }).state;
+  }
 
   if (missionDef !== undefined && totalLetters >= missionDef.minLetters) {
     // RC2-P2-8: Check Hegemony `I` `item.respond` on bonus draw completion!

@@ -200,22 +200,88 @@ export function MissionTeam(props: Common & {
   );
 }
 
-export function MissionSummary({ draft, catalog, role }: Pick<Common, "draft" | "catalog"> & { role: VisiblePrompt["role"] }) {
+export function MissionSummary({
+  draft,
+  catalog,
+  role,
+  locked = false,
+  onEdit,
+  onDelete,
+}: Pick<Common, "draft" | "catalog"> & {
+  role: VisiblePrompt["role"];
+  locked?: boolean;
+  onEdit?: (index: number) => void;
+  onDelete?: (index: number) => void;
+}) {
   const assignments = draft["assignments"] as readonly Draft[];
+  const envId = draft["_envId"] ?? assignments[0]?.["environId"];
+  const location = place(catalog, envId);
   return (
-    <ol class="sp-orders-history" data-testid="composed-draft-summary">
-      {assignments.map((group, index) => {
-        const mission = catalog.missions.find(m => m.code === group["missionCode"] && m.role === role);
-        const target = group["targetOperativeId"];
-        return (
-          <li key={index}>
-            <strong>{mission?.name ?? "Mission"}</strong>{" · "}
-            {group["isCamp"] ? "Camp" : names(catalog, group["memberIds"] as string[])}
-            {typeof target === "string" && " → " + names(catalog, [target])}
-          </li>
-        );
-      })}
-    </ol>
+    <div class="sp-mission-review-block">
+      {location && (
+        <div class="sp-mission-review-meta">
+          <strong>{location}</strong>
+          <span>
+            {assignments.length} {assignments.length === 1 ? "mission" : "missions"}
+          </span>
+        </div>
+      )}
+      <ol class="sp-orders-history sp-mission-orders-list" data-testid="composed-draft-summary">
+        {assignments.map((group, index) => {
+          const code = typeof group["missionCode"] === "string" ? group["missionCode"] : "";
+          const mission = catalog.missions.find(m => m.code === code && m.role === role);
+          const missionName = mission?.name ?? "Mission";
+          const target = group["targetOperativeId"];
+          const memberIds = Array.isArray(group["memberIds"]) ? (group["memberIds"] as string[]) : [];
+          const isCamp = group["isCamp"] === true;
+          return (
+            <li key={index} class="sp-mission-order-card" data-mission-index={index}>
+              <div class="sp-mission-order-body">
+                <div class="sp-mission-order-head">
+                  {code && <b class="sp-mission-code-badge">{code}</b>}
+                  <strong>{missionName}</strong>
+                </div>
+                <div class="sp-mission-order-team">
+                  {isCamp ? "Camp" : names(catalog, memberIds)}
+                  {typeof target === "string" && " → " + names(catalog, [target])}
+                </div>
+                {!isCamp && memberIds.length > 0 && (
+                  <small class="sp-mission-order-lead">
+                    Lead: {names(catalog, [memberIds[0]!])}
+                  </small>
+                )}
+              </div>
+              {(onEdit || onDelete) && (
+                <div class="sp-mission-order-actions">
+                  {onEdit && (
+                    <button
+                      type="button"
+                      class="sp-btn-xs"
+                      disabled={locked}
+                      aria-label={`Edit ${missionName} mission`}
+                      onClick={() => onEdit(index)}
+                    >
+                      Edit
+                    </button>
+                  )}
+                  {onDelete && (
+                    <button
+                      type="button"
+                      class="sp-btn-xs sp-btn-danger-subtle"
+                      disabled={locked}
+                      aria-label={`Delete ${missionName} mission`}
+                      onClick={() => onDelete(index)}
+                    >
+                      Delete
+                    </button>
+                  )}
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </div>
   );
 }
 

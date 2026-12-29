@@ -57,13 +57,17 @@ test("ordinary cards show progress and effects, then bonus priority can be chang
     await expect(panel).toContainText(`${count} of 3 drawn`);
     if (count === 0) {
       await expect(options).toHaveCount(0);
+      await expect(panel.getByTestId("action-card-ready")).toContainText("Ready to flip card 1 of 3");
       const team = panel.locator('[data-mission="D"]');
       await team.locator("summary").click();
       await expect(team).toContainText("3 of 30 cards in the full deck");
       await expect(team).toContainText("Shift loyalty 2");
+    } else {
+      await expect(panel.getByTestId("action-card-reveal")).toContainText(/Card #\d+ \/ 30/);
     }
     await expect(confirm).toHaveText("Draw Action Card");
     await submit();
+    await expect(page.getByTestId("resolution-card")).toBeVisible();
   }
   await open();
   const order = panel.getByTestId("bonus-order");
@@ -81,6 +85,7 @@ test("ordinary cards show progress and effects, then bonus priority can be chang
   await expect(next.getByRole("status", { name: "Sabotage up next" })).toBeFocused();
   await submit();
   await open();
+  await expect(panel.getByTestId("bonus-batch-reveal")).toContainText(/Sabotage bonus draw/i);
   await expect(next).toHaveAttribute("data-mission", "D");
   await expect(order.locator("[data-mission]")).toHaveCount(1);
   await expect(confirm).toHaveText("Resolve Diplomacy");

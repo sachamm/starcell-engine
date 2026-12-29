@@ -1317,8 +1317,24 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
         },
         returnStage: "allocate_wounds",
       };
+      const rolledEv = appendDomainEvent(promptAlloc.state, "opcombat.rolled", frame.attackerRole, "public", {
+        environId: frame.environId,
+        round: frame.round,
+        mode: frame.weaponMode,
+        objective: frame.objective ?? "kill",
+        attackerRole: frame.attackerRole,
+        defenderRole: frame.defenderRole,
+        source: frame.source,
+        creatureId: creatureDef?.id ?? null,
+        column: profile.finalColumnLabel,
+        attackerRoll: lastAttRoll,
+        defenderRoll: lastDefRoll ?? null,
+        defenderWounds: totalDefWounds,
+        attackerWounds: totalAttWounds,
+        captures: totalCaptures,
+      });
       return {
-        state: promptAlloc.state,
+        state: rolledEv.state,
         step: { kind: "await", frame: waitingFrame, decision: { mode: "single", prompt } },
       };
     }
@@ -1584,7 +1600,14 @@ function finalizeCombatRound(
   nextState = roundExp.state;
 
   const roundEv = appendDomainEvent(nextState, "opcombat.round_resolved", frame.attackerRole, "public", {
+    environId: frame.environId,
     round: frame.round,
+    mode: frame.weaponMode,
+    objective,
+    attackerRole: frame.attackerRole,
+    defenderRole: frame.defenderRole,
+    source: frame.source,
+    creatureId: creatureDef?.id ?? null,
     column: columnLabel,
     attackerRoll: lastAttRoll,
     defenderRoll: lastDefRoll ?? null,

@@ -98,6 +98,7 @@ import type {
 } from "./client-factory.js";
 import { createFixtureLocalPersistence } from "./fixture-client.js";
 import { ConfirmDialog } from "./components/ConfirmDialog.js";
+import { ResolutionCard, findLatestDramaticBeat } from "./components/CombatStage.js";
 import { requiresLanding, orderGuide } from "../view-model/order-guide.js";
 import { DecisionDrawer } from "./components/DecisionDrawer.js";
 import { DeploymentPanel } from "./components/DeploymentPanel.js";
@@ -1689,6 +1690,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const showRecentRecap = !showLiveBeatBar && recentNotableLines.length > 0 &&
     recapDismissedAt !== playback.applied.length && playback.applied.length > lastPlayerBeatIdx &&
     sessionMode === "live";
+  const latestDramaticBeat = showRecentRecap ? findLatestDramaticBeat(recentBeats, drawerOpen) : null;
   const isInterruptWindow = activeTurnRole !== decidingRole;
   const currentChapter = tutorial.enabled ? TUTORIAL_CHAPTERS[tutorial.chapterIndex] : undefined;
   const terminalOutcome =
@@ -2136,7 +2138,22 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
         <MoveTargets.Provider value={moveTargets}>
           <div class="sp-center">
-            {(showLiveBeatBar || showRecentRecap) && (
+            {latestDramaticBeat !== null ? (
+              <ResolutionCard
+                beat={latestDramaticBeat}
+                catalog={catalog}
+                extraCount={Math.max(0, recentNotableLines.length - 1)}
+                onOpenLog={(trigger) => {
+                  setDrawerOpen(false);
+                  setRightTab("log");
+                  if (window.matchMedia("(max-width: 1279px)").matches) {
+                    panelTrigger.current = trigger;
+                    setRightPanelOpenMobile(true);
+                  }
+                }}
+                onDismiss={() => setRecapDismissedAt(playback.applied.length)}
+              />
+            ) : (showLiveBeatBar || showRecentRecap) && (
               <div
                 class={`sp-telemetry-bar${showLiveBeatBar ? " sp-telemetry-live" : ""}`}
                 data-testid="live-telemetry-bar"
@@ -2313,6 +2330,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           rejectionMessage={drawerRejectionMessage}
           assetMap={assetMap}
           tooltipsEnabled={tooltipsEnabled}
+          playbackLog={playback.applied}
+          seededEvents={seededEvents}
         />
         <TutorialOverlay
           state={tutorial}

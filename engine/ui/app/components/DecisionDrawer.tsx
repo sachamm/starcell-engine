@@ -1,6 +1,7 @@
 import { isInteractiveDeploymentPrompt } from "../../view-model/deployment.js";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type {
+  EventLogEntry,
   GameAction,
   ObservedState,
   PublicCatalog,
@@ -8,6 +9,7 @@ import type {
 } from "../../../core/client.js";
 import type { LegalActionSet } from "../../../rules/legal/types.js";
 import type { RulesQuerySet } from "../../../rules/queries/types.js";
+import type { PlaybackLogEntry } from "../../view-model/playback.js";
 import {
   getDecisionCopy,
   getDecisionPresentation,
@@ -45,7 +47,9 @@ import {
 import { buildDecisionHint, buildPossessionTooltip } from "../../view-model/rules-glossary.js";
 import { orderGuide, orderInstruction, orderOptionLabel, requiresLanding } from "../../view-model/order-guide.js";
 import { GearBoard, MissionSummary, MissionTeam, StackBoard, BoardingParty } from "./AssignmentBoards.js";
+import { CombatStage, isCombatStagePrompt } from "./CombatStage.js";
 import {
+  DrawnCardBanner,
   MissionConsole, MissionSteps, assignmentForecast, continueDetail, eventChoiceLabel, missionDetail, missionReview,
 } from "./MissionConsole.js";
 import type { MoveTarget } from "./MoveTargets.js";
@@ -74,6 +78,8 @@ export interface DecisionDrawerProps {
   readonly rejectionMessage?: string | null;
   readonly assetMap?: Readonly<Record<string, string>>;
   readonly tooltipsEnabled?: boolean;
+  readonly playbackLog?: readonly PlaybackLogEntry[];
+  readonly seededEvents?: readonly EventLogEntry[];
 }
 
 function buildFixturePreviewModelForPrompt(
@@ -340,6 +346,8 @@ export function DecisionDrawer({
   rejectionMessage = null,
   assetMap = {},
   tooltipsEnabled = true,
+  playbackLog,
+  seededEvents,
 }: DecisionDrawerProps) {
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const isLiveMode = legal !== null;
@@ -358,6 +366,7 @@ export function DecisionDrawer({
   // Inspecting the map temporarily unmounts the assignment lanes. Keep
   // their unconfirmed roster here, scoped to this prompt and builder step.
   const [pendingTeam, setPendingTeam] = useState<string[]>([]);
+  const preserveTeamRef = useRef<string[] | null>(null);
   const [selectedEnumeratedIdx, setSelectedEnumeratedIdx] = useState<number>(0);
   const [composedState, setComposedState] = useState<ComposedDraftState>(() =>
     createEmptyComposedDraftState(),
@@ -498,7 +507,14 @@ export function DecisionDrawer({
   const reviewRef = useRef<HTMLElement>(null);
   const previousDraft = useRef(composedState);
   useLayoutEffect(() => {
-    if (previousDraft.current !== composedState) setPendingTeam([]);
+    if (previousDraft.current !== composedState) {
+      if (preserveTeamRef.current !== null) {
+        setPendingTeam(preserveTeamRef.current);
+        preserveTeamRef.current = null;
+      } else {
+        setPendingTeam([]);
+      }
+    }
     if (open && previousDraft.current !== composedState && liveResolution?.mode === "composed") {
       const target = continueEditing ? null : liveResolution.desc.options.length ? stepRef.current : reviewRef.current;
       target?.focus({ preventScroll: true });
@@ -661,6 +677,86 @@ export function DecisionDrawer({
       ];
   const posById = new Map(catalog.possessions.map((p) => [p.id, p]));
   const itemNameById = new Map(catalog.possessions.map((p) => [p.id, p.name]));
+  const itemOwnerNameById = new Map<string, string>();
+  for (const planet of observed.planets ?? []) {
+    for (const env of planet.environs) {
+      for (const op of env.operatives) {
+        if (op.role !== observed.viewerRole || !op.ownedPossessionIds) continue;
+        const opName = catalog.characters.find((c) => c.id === op.id)?.name;
+        if (!opName) continue;
+        for (const pid of op.ownedPossessionIds) {
+          if (!itemOwnerNameById.has(pid)) itemOwnerNameById.set(pid, opName);
+        }
+      }
+    }
+  }
+
+  const replaceMissionDraft = (
+    optionId: string,
+    optionLabel: string,
+    nextDraft: Readonly<Record<string, unknown>>,
+  ) => {
+    setComposedState((prev) => ({
+      draft: nextDraft,
+      selectedByStep: {},
+      history: [
+        ...prev.history,
+        {
+          step: "confirm_or_add",
+          optionId,
+          optionLabel,
+          prevDraft: prev.draft,
+          prevSelectedByStep: prev.selectedByStep,
+        },
+      ],
+    }));
+  };
+
+  const handleDeleteMission = (index: number) => {
+    const current = Array.isArray(composedState.draft["assignments"])
+      ? (composedState.draft["assignments"] as readonly Readonly<Record<string, unknown>>[])
+      : [];
+    const removed = current[index];
+    if (!removed) return;
+    const remaining = current.filter((_, i) => i !== index);
+    const envId =
+      composedState.draft["_envId"] ?? removed["environId"] ?? prompt.context["environId"];
+    const nextDraft: Readonly<Record<string, unknown>> =
+      remaining.length > 0
+        ? { assignments: remaining, _envId: envId, _stage: "confirm_or_add" }
+        : { assignments: [], _envId: envId, _stage: "select_mission" };
+    replaceMissionDraft(`delete_mission_${index}`, "Removed mission group", nextDraft);
+  };
+
+  const handleEditMission = (index: number) => {
+    const current = Array.isArray(composedState.draft["assignments"])
+      ? (composedState.draft["assignments"] as readonly Readonly<Record<string, unknown>>[])
+      : [];
+    const target = current[index];
+    if (!target) return;
+    const remaining = current.filter((_, i) => i !== index);
+    const envId =
+      target["environId"] ?? composedState.draft["_envId"] ?? prompt.context["environId"];
+    if (target["isCamp"] === true) {
+      replaceMissionDraft(`edit_mission_${index}`, "Editing mission", {
+        assignments: remaining,
+        _envId: envId,
+        _stage: "select_mission",
+      });
+      return;
+    }
+    const existingMembers = Array.isArray(target["memberIds"])
+      ? (target["memberIds"] as unknown[]).filter((id): id is string => typeof id === "string")
+      : [];
+    preserveTeamRef.current = existingMembers;
+    replaceMissionDraft(`edit_mission_${index}`, "Editing mission team", {
+      assignments: remaining,
+      _envId: envId,
+      _code: target["missionCode"],
+      _isCamp: false,
+      _stage: "select_members",
+    });
+  };
 
   const toggleItem = (id: string) => {
     setSelectedItems((prev) =>
@@ -894,7 +990,33 @@ export function DecisionDrawer({
               <MissionConsole prompt={prompt} catalog={catalog} observed={observed} queries={queries}
                 draft={liveResolution.draft} locked={!inputUnlocked || submitting}
                 bonusChoices={bonusPrompt && board ? board.builder.describe({}).options : []}
-                onOrder={(option, label) => board?.choose(option.id, label, option.data ?? {})} />
+                onOrder={(option, label) => board?.choose(option.id, label, option.data ?? {})}
+                seededEvents={seededEvents}
+                playbackLog={playbackLog} />
+            )}
+            {!missionPlay &&
+              (prompt.kind === "event.chooseOption" ||
+                prompt.kind === "event.chooseForce" ||
+                prompt.kind === "missions.chooseTarget" ||
+                (prompt.kind === "item.respond" && prompt.context["trigger"] === "on_action_card_drawn")) && (
+              <DrawnCardBanner
+                prompt={prompt}
+                catalog={catalog}
+                observed={observed}
+                seededEvents={seededEvents}
+                playbackLog={playbackLog}
+              />
+            )}
+            {isCombatStagePrompt(prompt.kind) && (
+              <CombatStage
+                prompt={prompt}
+                observed={observed}
+                catalog={catalog}
+                draft={liveResolution?.draft ?? {}}
+                assetMap={assetMap}
+                seededEvents={seededEvents}
+                playbackLog={playbackLog}
+              />
             )}
             {board && prompt.kind === "missions.assign" && (
               <MissionSteps step={board.desc.step} draft={board.draft} prompt={prompt} catalog={catalog} />
@@ -953,14 +1075,14 @@ export function DecisionDrawer({
                 type="button"
                 onClick={() => reviewRef.current?.focus()}
               >
-                Review order ↓
+                Review orders ↓
               </button>
             )}
             {liveResolution && !fromSpace && !hidingResponse && !gearBoard && !bonusPrompt && !forcedDraw && (
               <section aria-labelledby="sp-orders-step">
                 <h3 id="sp-orders-step" ref={stepRef} tabIndex={0}>
                   {board?.desc.step === "confirm_or_add"
-                    ? "Review mission groups"
+                    ? "Next mission action"
                     : choices.length === 0
                     ? "Your selection"
                     : liveResolution.mode === "composed"
@@ -970,10 +1092,6 @@ export function DecisionDrawer({
                 {board?.desc.step === "select_members" && (
                   <MissionTeam {...board} role={prompt.role} team={pendingTeam} setTeam={setPendingTeam} />
                 )}
-                {board?.desc.step === "confirm_or_add" && Array.isArray(board.draft["assignments"]) &&
-                  board.draft["assignments"].length > 0 && (
-                    <MissionSummary draft={board.draft} catalog={catalog} role={prompt.role} />
-                  )}
                 {choices.length > 0 ? (
                   <OrderChoices
                     key={prompt.promptId + ":" + composedState.history.length + ":" + activeMover}
@@ -983,11 +1101,13 @@ export function DecisionDrawer({
                     quick={board?.desc.step === "select_members"}
                   />
                 ) : board?.desc.step === "confirm_or_add" && Array.isArray(board.draft["assignments"]) &&
-                  board.draft["assignments"].length > 0 ? null : (
+                  board.draft["assignments"].length > 0 ? (
+                  <p class="sp-muted">All eligible operatives in this environ are assigned. Edit or remove a group under Review orders, or commit below.</p>
+                ) : (
                   <div data-testid="live-legal-ready">
                     {lastComposedOptionLabel ??
                       disabledReason ??
-                      "Review your order."}
+                      "Review your orders."}
                   </div>
                 )}
               </section>
@@ -1078,6 +1198,9 @@ export function DecisionDrawer({
                   )}
                   <span class="sp-private-badge">Only you can see this</span>
                 </div>
+                <p class="sp-item-declare-note">
+                  Personal items stay secret until declared. Check an item to reveal it and apply its bonus here.
+                </p>
                 {uniqueOwnedItems.length === 0 ? (
                   <div class="sp-muted">You have no items to declare.</div>
                 ) : (
@@ -1086,22 +1209,45 @@ export function DecisionDrawer({
                     const iconUrl = posDef?.assetRefs?.icon
                       ? assetMap[posDef.assetRefs.icon]
                       : undefined;
+                    const ownerName = itemOwnerNameById.get(itemId);
+                    const primaryMode = posDef?.modes[0];
+                    const durabilityLabel =
+                      primaryMode?.durability.kind === "permanent"
+                        ? "Permanent"
+                        : primaryMode?.durability.kind === "single_use"
+                          ? "Single use"
+                          : primaryMode?.durability.kind === "breakdown"
+                            ? "Breakdown roll"
+                            : null;
+                    const detailParts = [
+                      primaryMode?.label ?? "Applies item effect",
+                      durabilityLabel,
+                      "reveals item",
+                    ].filter(Boolean);
                     return (
                       <Tooltip
                         key={itemId}
                         content={posDef ? buildPossessionTooltip(posDef) : null}
                         enabled={tooltipsEnabled}
                       >
-                        <label style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;">
+                        <label class="sp-item-declare-row">
                           <input
                             type="checkbox"
                             checked={effectiveSelectedItems.includes(itemId)}
                             onChange={() => toggleItem(itemId)}
                           />
                           {iconUrl !== undefined && (
-                            <img src={iconUrl} alt="" aria-hidden="true" width="18" height="18" />
+                            <img src={iconUrl} alt="" aria-hidden="true" width="18" height="18" style="margin-top:2px;" />
                           )}
-                          <span>{itemNameById.get(itemId) ?? itemId}</span>
+                          <span class="sp-item-declare-text">
+                            <span class="sp-item-declare-title">
+                              <strong>{itemNameById.get(itemId) ?? itemId}</strong>
+                              {ownerName && <span class="sp-item-declare-owner">{ownerName}</span>}
+                            </span>
+                            {detailParts.length > 0 && (
+                              <small class="sp-item-declare-meta">{detailParts.join(" · ")}</small>
+                            )}
+                          </span>
                         </label>
                       </Tooltip>
                     );
@@ -1130,8 +1276,8 @@ export function DecisionDrawer({
               </section>
             )}
           </div>
-          <section class="sp-orders-review" ref={reviewRef} tabIndex={0} aria-label="Review order">
-            <h3 class="sp-orders-kicker">Review order</h3>
+          <section class="sp-orders-review" ref={reviewRef} tabIndex={0} aria-label="Review orders">
+            <h3 class="sp-orders-kicker">Review orders</h3>
             {guidance.length > 0 && (
               <div class="sp-order-guide" data-testid="order-guide" aria-live="polite">
                 {guidance.map((line, i) => i ? <div key={i}>{line}</div> : <strong key={i}>{line}</strong>)}
@@ -1147,10 +1293,18 @@ export function DecisionDrawer({
                 <strong>{choices.find((c) => c.selected)?.label}</strong>
               )}
               {liveResolution?.mode === "composed" && !deployment && !hidingResponse && !gearBoard && !bonusPrompt &&
-                liveResolution.desc.step !== "confirm_or_add" &&
                 (prompt.kind === "missions.assign" && Array.isArray(composedState.draft["assignments"]) &&
                   composedState.draft["assignments"].length > 0
-                  ? <MissionSummary draft={composedState.draft} catalog={catalog} role={prompt.role} />
+                  ? (
+                    <MissionSummary
+                      draft={composedState.draft}
+                      catalog={catalog}
+                      role={prompt.role}
+                      locked={!inputUnlocked || submitting}
+                      onEdit={handleEditMission}
+                      onDelete={handleDeleteMission}
+                    />
+                  )
                   : composedState.history.length > 0 ? (
                   <ol class="sp-orders-history" data-testid="composed-draft-summary">
                     {(continueEditing ? composedState.history.slice(-1) : composedState.history).map((entry, idx) => (
