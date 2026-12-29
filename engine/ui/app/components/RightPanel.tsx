@@ -67,6 +67,11 @@ export function RightPanel({
   highlightTarget = false,
 }: RightPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const rosterTooltip = {
+    enabled: tooltipsEnabled,
+    focusable: true,
+    group: useRef<(() => void) | null>(null),
+  };
   useModalFocusTrap(openMobile, panelRef, onCloseMobile, returnFocusEl, fallbackFocusEl);
   const tabs: readonly RightPanelTab[] = showDeployTab
     ? ["deploy", "inspect", "roster", "log"]
@@ -382,12 +387,12 @@ export function RightPanel({
                 ? formatHealingReadinessBadge(healing.value)
                 : null;
               return (
-                <Tooltip
-                  key={op.id}
-                  content={buildOperativeTooltip(op, charDef, catalog)}
-                  enabled={tooltipsEnabled}
-                >
-                  <div class="sp-roster-card" tabIndex={0}>
+                <div key={op.id} class="sp-roster-card">
+                  <Tooltip
+                    {...rosterTooltip}
+                    className="sp-roster-summary"
+                    content={buildOperativeTooltip(op, charDef, catalog)}
+                  >
                     <div style="display:flex;gap:10px;align-items:center;">
                       {portrait !== undefined && (
                         <img
@@ -435,40 +440,40 @@ export function RightPanel({
                       <span class="sp-pill">{op.detected ? "Detected" : "Undetected"}</span>
                       {op.wounds > 0 && <span class="sp-chip sp-chip-alert">{`${op.wounds}W`}</span>}
                     </div>
+                  </Tooltip>
 
-                    {trpDef !== undefined && (
-                      <Tooltip content={buildTransportTooltip(trpDef)} enabled={tooltipsEnabled}>
-                        <div class="sp-muted">
-                          {`Ship: ${trpDef.name} (M${trpDef.maneuver} / P${trpDef.passengers})${op.transportDamaged === true ? " (Damaged)" : ""}`}
-                        </div>
-                      </Tooltip>
-                    )}
-
-                    {op.ownedPossessionIds !== null && op.ownedPossessionIds.length > 0 && (
-                      <div style="margin-top:2px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;">
-                        <span class="sp-private-badge">Only you can see this</span>
-                        {op.ownedPossessionIds.map((itemId) => {
-                          const posDef = posById.get(itemId);
-                          const posIcon = posDef?.assetRefs?.icon ? assetMap[posDef.assetRefs.icon] : undefined;
-                          return (
-                            <Tooltip
-                              key={itemId}
-                              content={posDef ? buildPossessionTooltip(posDef) : null}
-                              enabled={tooltipsEnabled}
-                            >
-                              <span class="sp-pill">
-                                {posIcon !== undefined && (
-                                  <img src={posIcon} alt="" aria-hidden="true" width="12" height="12" />
-                                )}
-                                {posDef?.name ?? itemId}
-                              </span>
-                            </Tooltip>
-                          );
-                        })}
+                  {trpDef !== undefined && (
+                    <Tooltip {...rosterTooltip} content={buildTransportTooltip(trpDef)}>
+                      <div class="sp-muted">
+                        {`Ship: ${trpDef.name} (M${trpDef.maneuver} / P${trpDef.passengers})${op.transportDamaged === true ? " (Damaged)" : ""}`}
                       </div>
-                    )}
-                  </div>
-                </Tooltip>
+                    </Tooltip>
+                  )}
+
+                  {op.ownedPossessionIds !== null && op.ownedPossessionIds.length > 0 && (
+                    <div style="margin-top:2px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;">
+                      <span class="sp-private-badge">Only you can see this</span>
+                      {op.ownedPossessionIds.map((itemId) => {
+                        const posDef = posById.get(itemId);
+                        const posIcon = posDef?.assetRefs?.icon ? assetMap[posDef.assetRefs.icon] : undefined;
+                        return (
+                          <Tooltip
+                            key={itemId}
+                            {...rosterTooltip}
+                            content={posDef ? buildPossessionTooltip(posDef) : null}
+                          >
+                            <span class="sp-pill">
+                              {posIcon !== undefined && (
+                                <img src={posIcon} alt="" aria-hidden="true" width="12" height="12" />
+                              )}
+                              {posDef?.name ?? itemId}
+                            </span>
+                          </Tooltip>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               );
             })}
           </section>

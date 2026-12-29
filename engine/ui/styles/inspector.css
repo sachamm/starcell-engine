@@ -184,6 +184,12 @@
   font-size: 14px;
 }
 
+.sp-tip-anchor.sp-roster-summary {
+  flex-direction: column;
+  align-items: stretch;
+  gap: inherit;
+}
+
 .sp-right-panel .sp-stat-mini-grid,
 .sp-right-panel .sp-breadcrumb { font-size: 12px; }
 .sp-right-panel .sp-roster-card .sp-pill { white-space: normal; }
