@@ -7,6 +7,7 @@ import type {
   MissionDef,
   PossessionDef,
   ProvinceDef,
+  ScenarioBriefingDef,
   ScenarioDef,
   SpeciesProfileDef,
   StarSystemDef,
@@ -14,8 +15,50 @@ import type {
   UnitTemplateDef,
   VictoryScheduleDef,
 } from "./campaign.js";
-import type { RulesetConfig } from "./config.js";
+import type { HqMode, RulesetConfig, RulesTier } from "./config.js";
 import type { ScenarioId } from "./ids.js";
+
+/**
+ * Strictly public scenario metadata safe for Scenario Setup & Roadmap UI.
+ * Excludes startingForces, reserveOperativeIds, secret placements, and deck order.
+ */
+export interface PublicScenarioSummary {
+  readonly id: ScenarioId;
+  readonly name: string;
+  readonly tier: RulesTier;
+  readonly hqMode: HqMode;
+  readonly setupMode: ScenarioDef["setupMode"];
+  readonly turnLimit: number;
+  readonly description?: string;
+  readonly difficultyLabel?: string;
+  readonly recommendedTutorial?: boolean;
+  readonly estimatedMinutes?: string;
+  readonly briefing?: ScenarioBriefingDef;
+  readonly assetRefs?: ScenarioDef["assetRefs"];
+  readonly activeSystemCount: number;
+  readonly activeProvinceCount: number;
+  readonly playable: boolean;
+}
+
+export function publicScenarioSummary(scenario: ScenarioDef): PublicScenarioSummary {
+  return {
+    id: scenario.id,
+    name: scenario.name,
+    tier: scenario.ruleset.tier,
+    hqMode: scenario.ruleset.hqMode ?? (scenario.ruleset.tier === "galactic" ? "fixed_baseline" : "disabled"),
+    setupMode: scenario.setupMode,
+    turnLimit: scenario.turnLimit,
+    ...(scenario.description !== undefined ? { description: scenario.description } : {}),
+    ...(scenario.difficultyLabel !== undefined ? { difficultyLabel: scenario.difficultyLabel } : {}),
+    ...(scenario.recommendedTutorial !== undefined ? { recommendedTutorial: scenario.recommendedTutorial } : {}),
+    ...(scenario.estimatedMinutes !== undefined ? { estimatedMinutes: scenario.estimatedMinutes } : {}),
+    ...(scenario.briefing !== undefined ? { briefing: { ...scenario.briefing } } : {}),
+    ...(scenario.assetRefs !== undefined ? { assetRefs: { ...scenario.assetRefs } } : {}),
+    activeSystemCount: scenario.activeSystemIds.length,
+    activeProvinceCount: scenario.activeProvinceIds?.length ?? 0,
+    playable: scenario.ruleset.tier === "star_system",
+  };
+}
 
 export type PublicProvinceSummary = Pick<
   ProvinceDef,
@@ -37,6 +80,14 @@ export interface PublicCatalog {
   readonly manifest: CampaignManifest;
   readonly scenarioId: ScenarioId;
   readonly scenarioName: string;
+  readonly scenarioDescription?: string;
+  readonly scenarioDifficultyLabel?: string;
+  readonly scenarioRecommendedTutorial?: boolean;
+  readonly scenarioEstimatedMinutes?: string;
+  readonly scenarioSetupMode?: ScenarioDef["setupMode"];
+  readonly scenarioBriefing?: ScenarioBriefingDef;
+  readonly scenarioAssetRefs?: ScenarioDef["assetRefs"];
+  readonly campaignScenarios?: readonly PublicScenarioSummary[];
   readonly turnLimit: number;
   readonly ruleset: RulesetConfig;
   readonly systems: readonly StarSystemDef[];

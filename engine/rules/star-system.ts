@@ -1,6 +1,6 @@
 import type { CampaignPack } from "../core/campaign.js";
 import { compareOrdinal, deepCloneJson } from "../core/canonical.js";
-import { publicProvinceSummary, type PublicCatalog } from "../core/catalog.js";
+import { publicProvinceSummary, publicScenarioSummary, type PublicCatalog } from "../core/catalog.js";
 import type { SeatClient, SessionStorageClient } from "../core/client.js";
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type RulesetConfig } from "../core/config.js";
 import type { DecisionKind } from "../core/decisions.js";
@@ -88,6 +88,14 @@ export function buildPublicCatalog(
     manifest: deepCloneJson(campaign.manifest),
     scenarioId: scenario.id,
     scenarioName: scenario.name,
+    ...(scenario.description !== undefined ? { scenarioDescription: scenario.description } : {}),
+    ...(scenario.difficultyLabel !== undefined ? { scenarioDifficultyLabel: scenario.difficultyLabel } : {}),
+    ...(scenario.recommendedTutorial !== undefined ? { scenarioRecommendedTutorial: scenario.recommendedTutorial } : {}),
+    ...(scenario.estimatedMinutes !== undefined ? { scenarioEstimatedMinutes: scenario.estimatedMinutes } : {}),
+    scenarioSetupMode: scenario.setupMode,
+    ...(scenario.briefing !== undefined ? { scenarioBriefing: deepCloneJson(scenario.briefing) } : {}),
+    ...(scenario.assetRefs !== undefined ? { scenarioAssetRefs: deepCloneJson(scenario.assetRefs) } : {}),
+    campaignScenarios: campaign.scenarios.map(publicScenarioSummary),
     turnLimit: scenario.turnLimit,
     ruleset: deepCloneJson(ruleset ?? scenario.ruleset),
     systems: deepCloneJson(systems),

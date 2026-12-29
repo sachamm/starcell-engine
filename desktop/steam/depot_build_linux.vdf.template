@@ -1,0 +1,12 @@
+"DepotBuild"
+{
+  "DepotID" "REPLACE_WITH_LINUX_DEPOT_ID"
+  "ContentRoot" "./dist/linux-unpacked"
+  "FileMapping"
+  {
+    "LocalPath" "*"
+    "DepotPath" "."
+    "Recursive" "1"
+  }
+  "FileExclusion" "*.debug"
+}

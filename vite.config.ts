@@ -1,7 +1,10 @@
 import { defineConfig } from "vite";
+import { starcellCampaignPlugin } from "./scripts/vite-campaign-plugin.js";
 
 export default defineConfig({
   root: "engine/ui",
+  base: "./",
+  plugins: [starcellCampaignPlugin()],
   esbuild: {
     jsx: "automatic",
     jsxImportSource: "preact",

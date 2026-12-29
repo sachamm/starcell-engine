@@ -1,20 +1,19 @@
+/**
+ * Note: `campaign-bundle.ts` is imported inside `engine/ui/app/**` (strictly browser-safe).
+ */
 import type { CampaignPack } from "../../core/campaign.js";
-import { validateCampaignPack } from "../../loader/validate.js";
-import campaignManifestJson from "../../../examples/minimal-sandbox/campaign.json";
-import charactersJson from "../../../examples/minimal-sandbox/data/characters/characters.json";
-import actionDeckJson from "../../../examples/minimal-sandbox/data/events/action-deck.json";
-import factionsJson from "../../../examples/minimal-sandbox/data/factions/factions.json";
-import sysAlphaJson from "../../../examples/minimal-sandbox/data/galaxy/sys_alpha.json";
-import missionsJson from "../../../examples/minimal-sandbox/data/missions/missions.json";
-import possessionsJson from "../../../examples/minimal-sandbox/data/possessions/possessions.json";
-import scnFlashpointJson from "../../../examples/minimal-sandbox/data/scenarios/scn_flashpoint.json";
-import scnSparkJson from "../../../examples/minimal-sandbox/data/scenarios/scn_spark.json";
-import unitsJson from "../../../examples/minimal-sandbox/data/units/units.json";
+import { publicScenarioSummary, type PublicScenarioSummary } from "../../core/catalog.js";
+import {
+  BUNDLED_ASSET_MAP,
+  BUNDLED_CAMPAIGN_PACK,
+  BUNDLED_THEME_TOKENS,
+  IS_PRODUCT_CAMPAIGN,
+} from "virtual:starcell-campaign";
 
 /**
- * Browser-safe static campaign pack assembler for `examples/minimal-sandbox`.
- * Zero `node:*` imports: uses Vite static JSON imports and validates through
- * the browser-safe `validateCampaignPack` entrypoint.
+ * Browser-safe campaign pack accessor sourced from `virtual:starcell-campaign`.
+ * Zero `node:*` imports: Vite validates and bundles the target campaign pack
+ * (`STARCELL_CAMPAIGN_DIR`, defaulting to `examples/minimal-sandbox`) at build/dev time.
  */
 
 export interface BundledScenarioOption {
@@ -22,43 +21,28 @@ export interface BundledScenarioOption {
   readonly label: string;
 }
 
-export const BUNDLED_SCENARIO_OPTIONS: readonly BundledScenarioOption[] = [
-  { id: "scn_spark", label: "First Spark in Alpha (scn_spark)" },
-  { id: "scn_flashpoint", label: "Alpha Flashpoint (scn_flashpoint)" },
-];
+export const BUNDLED_CAMPAIGN_ASSET_MAP: Readonly<Record<string, string>> = BUNDLED_ASSET_MAP;
+export const BUNDLED_CAMPAIGN_THEME_TOKENS: Readonly<Record<string, string>> | null =
+  BUNDLED_THEME_TOKENS;
+export const BUNDLED_IS_PRODUCT_CAMPAIGN: boolean = IS_PRODUCT_CAMPAIGN;
 
-let cachedMinimalSandbox: CampaignPack | null = null;
+export const BUNDLED_SCENARIO_SUMMARIES: readonly PublicScenarioSummary[] =
+  BUNDLED_CAMPAIGN_PACK.scenarios.map(publicScenarioSummary);
 
+export const BUNDLED_SCENARIO_OPTIONS: readonly BundledScenarioOption[] = BUNDLED_SCENARIO_SUMMARIES
+  .filter((s) => s.playable)
+  .map((s) => ({
+    id: s.id,
+    label: IS_PRODUCT_CAMPAIGN ? s.name : `${s.name} (${s.id})`,
+  }));
+
+export function loadBundledCampaignPack(): CampaignPack {
+  return BUNDLED_CAMPAIGN_PACK;
+}
+
+/**
+ * Backwards-compatible alias kept for existing tests and composition roots.
+ */
 export function loadBundledMinimalSandboxCampaign(): CampaignPack {
-  if (cachedMinimalSandbox !== null) {
-    return cachedMinimalSandbox;
-  }
-
-  const mergedScenarios = {
-    scenarios: [
-      ...(scnFlashpointJson.scenarios ?? []),
-      ...(scnSparkJson.scenarios ?? []),
-    ],
-  };
-
-  const result = validateCampaignPack({
-    manifest: campaignManifestJson,
-    galaxy: sysAlphaJson,
-    factions: factionsJson,
-    characters: charactersJson,
-    units: unitsJson,
-    missions: missionsJson,
-    events: actionDeckJson,
-    possessions: possessionsJson,
-    scenarios: mergedScenarios,
-  });
-
-  if (!result.ok) {
-    throw new Error(
-      `Bundled minimal-sandbox campaign failed browser validation:\n${result.errors.join("\n")}`,
-    );
-  }
-
-  cachedMinimalSandbox = result.value;
-  return cachedMinimalSandbox;
+  return BUNDLED_CAMPAIGN_PACK;
 }

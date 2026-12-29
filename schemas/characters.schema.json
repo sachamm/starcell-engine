@@ -52,6 +52,9 @@
       "properties": {
         "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "name": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "bio": { "type": "string" },
+        "tacticalHint": { "type": "string" },
         "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
         "combat": { "type": "integer", "minimum": 0 },
         "endurance": { "type": "integer", "minimum": 1 },
@@ -129,6 +132,9 @@
       "properties": {
         "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "name": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "bio": { "type": "string" },
+        "tacticalHint": { "type": "string" },
         "provinceId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "homePlanetId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "combat": { "type": "integer", "minimum": 0 },

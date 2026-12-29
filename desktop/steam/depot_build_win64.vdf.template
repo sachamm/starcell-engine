@@ -1,0 +1,12 @@
+"DepotBuild"
+{
+  "DepotID" "REPLACE_WITH_WIN64_DEPOT_ID"
+  "ContentRoot" "./dist/win-unpacked"
+  "FileMapping"
+  {
+    "LocalPath" "*"
+    "DepotPath" "."
+    "Recursive" "1"
+  }
+  "FileExclusion" "*.pdb"
+}

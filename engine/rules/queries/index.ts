@@ -1935,6 +1935,7 @@ export const explainVictory: RulesQuerySet["explainVictory"] = (view, catalog) =
 
 export { clampLoyalty } from "./tables.js";
 export * from "./tables.js";
+export * from "./reference-tables.js";
 export * from "./types.js";
 export * from "./province-queries.js";
 export * from "./galactic-queries.js";

@@ -87,6 +87,23 @@
         "possessions": { "type": "string", "minLength": 1 },
         "assets": { "type": "string", "minLength": 1 }
       }
+    },
+    "assetRefs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "titleKeyArt": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
+        "steamCapsules": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "main": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
+            "header": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
+            "vertical": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
+            "hero": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
+        }
+      }
     }
   },
   "if": {

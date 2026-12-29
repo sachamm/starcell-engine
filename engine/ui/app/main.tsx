@@ -1,7 +1,10 @@
 import { render } from "preact";
-import { StarSystemHeuristicAgent } from "../../ai/index.js";
+import { createStarSystemAiAgent } from "../../ai/index.js";
 import type { Role, SeatClient } from "../../core/client.js";
+import type { RulesetConfig } from "../../core/config.js";
+import { getStarSystemReferenceTables } from "../../rules/queries/index.js";
 import { createStarSystemSession } from "../../rules/star-system.js";
+import { VARIANT_CATALOG_LIST } from "../../rules/variants/catalog.js";
 import {
   createIndependentAgentSeed,
   createSoloAiDriver,
@@ -10,11 +13,14 @@ import {
   type SoloAiAgentLike,
 } from "../view-model/solo-controller.js";
 import { App } from "./App.js";
-import { loadBundledMinimalSandboxCampaign } from "./campaign-bundle.js";
+import { loadBundledCampaignPack } from "./campaign-bundle.js";
 import type {
+  AppStaticMetadata,
   SeatClientFactory,
   SeatClientFactoryOptions,
   SeatSession,
+  StarSystemRulesetOverrides,
+  UiVariantMeta,
 } from "./client-factory.js";
 import { createFixtureSeatSession } from "./fixture-client.js";
 
@@ -41,24 +47,60 @@ export function generateIndependentAgentSeed(
   return createIndependentAgentSeed(getRandomValues);
 }
 
+function mergeRulesetOverrides(
+  base: RulesetConfig,
+  overrides: StarSystemRulesetOverrides | undefined,
+): RulesetConfig {
+  if (overrides === undefined) {
+    return base;
+  }
+  return {
+    ...base,
+    corrections: {
+      ...base.corrections,
+      ...(overrides.scannerVsLevel0Mode !== undefined ? { scannerVsLevel0Mode: overrides.scannerVsLevel0Mode } : {}),
+      ...(overrides.possessionClassification !== undefined ? { possessionClassification: overrides.possessionClassification } : {}),
+      ...(overrides.detectionDeclineMode !== undefined ? { detectionDeclineMode: overrides.detectionDeclineMode } : {}),
+      ...(overrides.sameCardLoyaltyAndRebellion !== undefined ? { sameCardLoyaltyAndRebellion: overrides.sameCardLoyaltyAndRebellion } : {}),
+    },
+    visibility: {
+      ...base.visibility,
+      ...(overrides.possessionCountsVisible !== undefined ? { possessionCountsVisible: overrides.possessionCountsVisible } : {}),
+    },
+    variantFlags: {
+      ...base.variantFlags,
+      ...(overrides.keepMobileRevealed !== undefined ? { keepMobileRevealed: overrides.keepMobileRevealed } : {}),
+      ...(overrides.rebellionControlIgnoresPdb !== undefined ? { rebellionControlIgnoresPdb: overrides.rebellionControlIgnoresPdb } : {}),
+    },
+  };
+}
+
 /**
  * Sole UI composition root permitted by `scripts/check-boundaries.ts` to construct
- * `createStarSystemSession` (LocalGameHost) and `StarSystemHeuristicAgent`.
- * Strictly exposes only the human player's bound `SeatClient<R>`, browser-safe
- * `legalFor` / `RulesQuerySet`, and trusted local persistence wrappers.
+ * `createStarSystemSession` (LocalGameHost), `createStarSystemAiAgent`, and pass
+ * read-only `VARIANT_CATALOG_LIST` metadata into `<App />`.
  */
 export function createLiveSoloSeatSession(options: LiveSoloSessionOptions): SeatSession<Role> {
-  const campaign = loadBundledMinimalSandboxCampaign();
-  const validScenarioId = campaign.scenarios.some((s) => s.id === options.scenarioId)
-    ? options.scenarioId
-    : "scn_spark";
+  const campaign = loadBundledCampaignPack();
+  const playableStarSystemScenarios = campaign.scenarios.filter(
+    (s) => s.ruleset.tier === "star_system",
+  );
+  const matchedScenario =
+    playableStarSystemScenarios.find((s) => s.id === options.scenarioId) ??
+    playableStarSystemScenarios[0] ??
+    campaign.scenarios[0]!;
+  const validScenarioId = matchedScenario.id;
+  const effectiveRuleset = mergeRulesetOverrides(matchedScenario.ruleset, options.rulesetOverrides);
   const humanRole: Role = options.role;
   const aiRole: Role = humanRole === "insurgent" ? "hegemony" : "insurgent";
+  const aiDifficulty = options.aiDifficulty ?? "standard";
+  const aiPersonality = options.aiPersonality ?? "balanced";
   const effectiveSeed =
     options.seed.trim().length > 0 ? options.seed.trim() : "starcell-solo-seed-1";
   let activeAgentSeed: string | undefined = generateIndependentAgentSeed();
 
   const live = createStarSystemSession(campaign, validScenarioId, effectiveSeed, {
+    rulesetConfig: effectiveRuleset,
     sessionMode: "solo",
     humanRole,
   });
@@ -75,10 +117,12 @@ export function createLiveSoloSeatSession(options: LiveSoloSessionOptions): Seat
           role: aiRole,
           seed: activeAgentSeed,
         })
-      : new StarSystemHeuristicAgent({
+      : createStarSystemAiAgent({
           id: `heuristic_${aiRole}`,
           role: aiRole,
           seed: activeAgentSeed,
+          difficulty: aiDifficulty,
+          personality: aiPersonality,
         });
 
   const aiDriver = createSoloAiDriver({
@@ -135,17 +179,24 @@ export function createLiveSoloSeatSession(options: LiveSoloSessionOptions): Seat
     onAfterImport,
   });
 
-  // Trigger initial check in case the AI acts first in the scenario (e.g., setup.placeForces)
   aiDriver.scheduleAiStep();
+
+  const concede = async (): Promise<boolean> => {
+    const res = live.host.concede(humanRole);
+    return res.ok;
+  };
 
   return {
     client: humanClient,
     storage: wrappedStorage,
     localPersistence,
     mode: "live",
-    modeLabel: `Live Solo vs. AI (${aiRole === "hegemony" ? "Hegemony" : "Insurgent"} AI)`,
+    modeLabel: `Live Solo vs. AI (${aiRole === "hegemony" ? "Hegemony" : "Insurgent"} · ${aiDifficulty})`,
+    aiDifficulty,
+    aiPersonality,
     legalFor: (view, prompt, catalog) => live.kernel.intents.legalFor(view, prompt, catalog),
     queries: live.queries,
+    concede,
     onAiStatusChange: aiDriver.onStatusChange,
     retryAiTurn: aiDriver.retryAiTurn,
     dispose: aiDriver.dispose,
@@ -161,12 +212,30 @@ export const defaultSeatClientFactory: SeatClientFactory = (options) =>
     ? createFixtureSeatSession(options)
     : createLiveSoloSeatSession(options);
 
+function buildStaticMetadata(): AppStaticMetadata {
+  const variantCatalog: readonly UiVariantMeta[] = VARIANT_CATALOG_LIST.map((v) => ({
+    id: v.id,
+    flag: v.flag,
+    applicableTiers: v.applicableTiers,
+    profiles: v.profiles,
+    dependencies: v.dependencies,
+    conflicts: v.conflicts,
+    supersededBy: v.supersededBy,
+    summary: v.summary,
+  }));
+  return {
+    variantCatalog,
+    referenceTables: getStarSystemReferenceTables(),
+  };
+}
+
 export function mountStarcellApp(
   container: HTMLElement,
   options: MountStarcellAppOptions = {},
 ): void {
   const factory = options.clientFactory ?? defaultSeatClientFactory;
-  render(<App clientFactory={factory} />, container);
+  const staticMeta = buildStaticMetadata();
+  render(<App clientFactory={factory} staticMeta={staticMeta} />, container);
 }
 
 if (typeof document !== "undefined") {

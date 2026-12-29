@@ -35,23 +35,66 @@ import {
   type PlaybackSpeed,
   type PlaybackState,
 } from "../view-model/playback.js";
-import { createFixtureLocalPersistence } from "./fixture-client.js";
-import { BUNDLED_SCENARIO_OPTIONS } from "./campaign-bundle.js";
+import {
+  buildPhaseTooltip,
+  formatUndoBlockedTooltip,
+} from "../view-model/rules-glossary.js";
+import {
+  AUTOSAVE_SLOT_ID,
+  deleteSaveSlot,
+  listSaveSlotMetadata,
+  loadGameFromSlot,
+  saveGameToSlot,
+  type SaveSlotMetadata,
+} from "../view-model/save-slots.js";
+import { resolveSafeThemeTokens } from "../view-model/theme-runtime.js";
+import {
+  createInitialTutorialState,
+  stepTutorialChapter,
+  syncTutorialToPrompt,
+  TUTORIAL_CHAPTERS,
+  type TutorialState,
+} from "../view-model/tutorial.js";
+import { uiAudio, type AudioPrefs } from "./audio.js";
+import {
+  BUNDLED_CAMPAIGN_ASSET_MAP,
+  BUNDLED_CAMPAIGN_THEME_TOKENS,
+  BUNDLED_IS_PRODUCT_CAMPAIGN,
+  BUNDLED_SCENARIO_OPTIONS,
+  BUNDLED_SCENARIO_SUMMARIES,
+  loadBundledCampaignPack,
+} from "./campaign-bundle.js";
 import type {
-  AiTurnStatus,
+  AppStaticMetadata,
   DemoPresetId,
   SeatClientFactory,
   SeatSession,
   SessionMode,
+  StarSystemRulesetOverrides,
+  UiAiDifficulty,
+  UiAiPersonality,
 } from "./client-factory.js";
+import { createFixtureLocalPersistence } from "./fixture-client.js";
+import { ConfirmDialog } from "./components/ConfirmDialog.js";
 import { DecisionDrawer } from "./components/DecisionDrawer.js";
 import { HelpDialog, type ShortcutMap } from "./components/HelpDialog.js";
+import { HomeScreen } from "./components/HomeScreen.js";
 import { ListViewTable } from "./components/ListViewTable.js";
+import { PostMatchModal } from "./components/PostMatchModal.js";
 import { RightPanel, type RightPanelTab } from "./components/RightPanel.js";
+import { RulesCodexModal, type CodexTab } from "./components/RulesCodexModal.js";
+import { ScenarioBriefingModal } from "./components/ScenarioBriefingModal.js";
+import { ScenarioSetupModal, type ScenarioSetupConfig } from "./components/ScenarioSetupModal.js";
+import { SaveSlotsModal } from "./components/SaveSlotsModal.js";
+import { SettingsModal } from "./components/SettingsModal.js";
 import { StarSystemMap } from "./components/StarSystemMap.js";
+import { Tooltip } from "./components/Tooltip.js";
+import { TutorialOverlay } from "./components/TutorialOverlay.js";
+import { getSafeLocalStorage } from "./storage.js";
 
 export interface AppProps {
   readonly clientFactory: SeatClientFactory;
+  readonly staticMeta?: AppStaticMetadata;
 }
 
 const VALID_PRESETS: readonly DemoPresetId[] = [
@@ -63,34 +106,69 @@ const VALID_PRESETS: readonly DemoPresetId[] = [
 ];
 
 const DEFAULT_SOLO_SEED = "starcell-solo-seed-1";
+const TUTORIAL_DONE_KEY = "starcell_tutorial_completed_v1";
+
+type DesktopBridge = {
+  readonly quit?: () => void;
+};
+
+function getDesktopBridge(): DesktopBridge | null {
+  if (typeof window === "undefined") return null;
+  const candidate = (window as unknown as { starcellDesktop?: DesktopBridge }).starcellDesktop;
+  return candidate && typeof candidate === "object" ? candidate : null;
+}
+
 
 function parseInitialParams(): {
+  readonly startAtHome: boolean;
+  readonly showDevChrome: boolean;
   readonly mode: SessionMode;
   readonly presetId: DemoPresetId;
   readonly role: Role;
   readonly scenarioId: string;
   readonly seed: string;
+  readonly difficulty: UiAiDifficulty;
   readonly fixtureKind: DecisionKind | undefined;
+  readonly startTutorial: boolean;
 } {
+  const rankedPlayable = [...BUNDLED_SCENARIO_SUMMARIES]
+    .filter((s) => s.playable)
+    .sort(
+      (a, b) =>
+        Number(Boolean(b.recommendedTutorial)) - Number(Boolean(a.recommendedTutorial)) ||
+        a.turnLimit - b.turnLimit ||
+        a.id.localeCompare(b.id),
+    );
+  const defaultScenario = rankedPlayable[0]?.id ?? BUNDLED_SCENARIO_OPTIONS[0]?.id ?? "scn_spark";
   if (typeof window === "undefined") {
     return {
+      startAtHome: BUNDLED_IS_PRODUCT_CAMPAIGN,
+      showDevChrome: !BUNDLED_IS_PRODUCT_CAMPAIGN,
       mode: "live",
       presetId: "u1_orbital",
       role: "insurgent",
-      scenarioId: "scn_spark",
+      scenarioId: defaultScenario,
       seed: DEFAULT_SOLO_SEED,
+      difficulty: "standard",
       fixtureKind: undefined,
+      startTutorial: false,
     };
   }
   const params = new URLSearchParams(window.location.search);
   const rawMode = params.get("mode");
+  const rawScreen = params.get("screen");
   const rawPreset = params.get("preset") as DemoPresetId | null;
   const presetId: DemoPresetId =
     rawPreset !== null && VALID_PRESETS.includes(rawPreset) ? rawPreset : "u1_orbital";
   const rawRole = params.get("role");
   const role: Role = rawRole === "hegemony" ? "hegemony" : "insurgent";
-  const scenarioId = params.get("scenario") ?? "scn_spark";
+  const scenarioId = params.get("scenario") ?? defaultScenario;
   const seed = params.get("seed") ?? DEFAULT_SOLO_SEED;
+  const rawDiff = params.get("difficulty");
+  const difficulty: UiAiDifficulty =
+    rawDiff === "novice" || rawDiff === "standard" || rawDiff === "veteran" || rawDiff === "expert"
+      ? rawDiff
+      : "standard";
   const rawFixture = params.get("fixture") as DecisionKind | null;
   const fixtureKind =
     rawFixture !== null && (ALL_DECISION_KINDS as readonly string[]).includes(rawFixture)
@@ -103,7 +181,29 @@ function parseInitialParams(): {
       ? "fixtures"
       : "live";
 
-  return { mode, presetId, role, scenarioId, seed, fixtureKind };
+  const hasExplicitGameQuery =
+    params.has("mode") ||
+    params.has("preset") ||
+    params.has("fixture") ||
+    params.has("autostart");
+
+  const startAtHome =
+    rawScreen === "home" || (BUNDLED_IS_PRODUCT_CAMPAIGN && !hasExplicitGameQuery);
+  const showDevChrome = !BUNDLED_IS_PRODUCT_CAMPAIGN || params.has("dev") || mode === "fixtures";
+  const startTutorial = params.get("tutorial") === "1";
+
+  return {
+    startAtHome,
+    showDevChrome,
+    mode,
+    presetId,
+    role,
+    scenarioId,
+    seed,
+    difficulty,
+    fixtureKind,
+    startTutorial,
+  };
 }
 
 function buildSaveStorageKey(mode: SessionMode, scenarioId: string, role: Role): string {
@@ -140,18 +240,30 @@ function computeInsurgentVp(
   return { vp, threshold };
 }
 
-export function App({ clientFactory }: AppProps) {
+export function App({ clientFactory, staticMeta }: AppProps) {
   const initial = useMemo(() => parseInitialParams(), []);
+  const campaign = useMemo(() => loadBundledCampaignPack(), []);
+  const assetMap = BUNDLED_CAMPAIGN_ASSET_MAP;
+  const referenceTables = staticMeta?.referenceTables ?? [];
+  const variantCatalog = staticMeta?.variantCatalog ?? [];
+  const desktopBridge = useMemo(() => getDesktopBridge(), []);
+
+  const [screen, setScreen] = useState<"home" | "game">(initial.startAtHome ? "home" : "game");
   const [sessionMode, setSessionMode] = useState<SessionMode>(initial.mode);
   const [presetId, setPresetId] = useState<DemoPresetId>(initial.presetId);
   const [seatRole, setSeatRole] = useState<Role>(initial.role);
   const [scenarioId, setScenarioId] = useState<string>(initial.scenarioId);
   const [seed, setSeed] = useState<string>(initial.seed);
+  const [aiDifficulty, setAiDifficulty] = useState<UiAiDifficulty>(initial.difficulty);
+  const [aiPersonality, setAiPersonality] = useState<UiAiPersonality>("balanced");
+  const [rulesetOverrides, setRulesetOverrides] = useState<StarSystemRulesetOverrides>({});
   const [fixtureKind, setFixtureKind] = useState<DecisionKind | undefined>(initial.fixtureKind);
+  const [sessionNonce, setSessionNonce] = useState<number>(0);
 
   const [session, setSession] = useState<SeatSession<Role> | null>(null);
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [playback, setPlayback] = useState<PlaybackState>(() => createPlaybackState("Normal"));
+  const [playbackPaused, setPlaybackPaused] = useState<boolean>(false);
   const [seededEvents, setSeededEvents] = useState<readonly EventLogEntry[]>([]);
   const [statusMessage, setStatusMessage] = useState<string>("");
   const [statusToast, setStatusToast] = useState<{
@@ -167,17 +279,43 @@ export function App({ clientFactory }: AppProps) {
   const [viewMode, setViewMode] = useState<"map" | "list">("map");
   const [rightTab, setRightTab] = useState<RightPanelTab>("inspect");
   const [rightPanelOpenMobile, setRightPanelOpenMobile] = useState<boolean>(false);
-  const [selectedPlanetId, setSelectedPlanetId] = useState<string>("planet_01");
-  const [selectedEnvironId, setSelectedEnvironId] = useState<string>("env_01");
+  const [selectedPlanetId, setSelectedPlanetId] = useState<string>("");
+  const [selectedEnvironId, setSelectedEnvironId] = useState<string>("");
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [helpOpen, setHelpOpen] = useState<boolean>(false);
-  const [suppressedItemTriggers, setSuppressedItemTriggers] = useState<SuppressedTriggerMap>({});
-  const [aiStatus, setAiStatus] = useState<AiTurnStatus>({
-    state: "idle",
-    message: null,
-    failures: 0,
+  const [setupOpen, setSetupOpen] = useState<boolean>(false);
+  const [pendingBriefingConfig, setPendingBriefingConfig] = useState<ScenarioSetupConfig | null>(null);
+  const [codexOpen, setCodexOpen] = useState<boolean>(false);
+  const [codexInitialTab, setCodexInitialTab] = useState<CodexTab>("rules");
+  const [savesOpen, setSavesOpen] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [confirmConcedeOpen, setConfirmConcedeOpen] = useState<boolean>(false);
+  const [debriefDismissed, setDebriefDismissed] = useState<boolean>(false);
+  const [pendingLoadSlotId, setPendingLoadSlotId] = useState<string | null>(null);
+
+  const [saveSlots, setSaveSlots] = useState<readonly SaveSlotMetadata[]>(() =>
+    listSaveSlotMetadata(getSafeLocalStorage()),
+  );
+  const [tutorial, setTutorial] = useState<TutorialState>(() =>
+    createInitialTutorialState(initial.startTutorial),
+  );
+  const [tutorialCompletedEver, setTutorialCompletedEver] = useState<boolean>(() => {
+    try {
+      return getSafeLocalStorage()?.getItem(TUTORIAL_DONE_KEY) === "1";
+    } catch {
+      return false;
+    }
   });
+  const [audioPrefs, setAudioPrefs] = useState<AudioPrefs>(() => uiAudio.getPrefs());
+  const [tooltipsEnabled, setTooltipsEnabled] = useState<boolean>(true);
+
+  const [suppressedItemTriggers, setSuppressedItemTriggers] = useState<SuppressedTriggerMap>({});
+  const [aiStatus, setAiStatus] = useState<{
+    readonly state: "idle" | "running" | "failed";
+    readonly message: string | null;
+    readonly failures: number;
+  }>({ state: "idle", message: null, failures: 0 });
   const [storageRecoveryMessage, setStorageRecoveryMessage] = useState<string | null>(null);
 
   const [shortcutsEnabled, setShortcutsEnabled] = useState<boolean>(true);
@@ -197,8 +335,29 @@ export function App({ clientFactory }: AppProps) {
   catalogRef.current = catalog;
   const lastAutoSuppressedPromptIdRef = useRef<string | null>(null);
   const suppressedEditedPromptIdRef = useRef<string | null>(null);
+  const prevPhaseRef = useRef<string>("");
   const modalOpenRef = useRef<boolean>(false);
-  modalOpenRef.current = drawerOpen || helpOpen;
+  modalOpenRef.current =
+    drawerOpen ||
+    helpOpen ||
+    setupOpen ||
+    pendingBriefingConfig !== null ||
+    codexOpen ||
+    savesOpen ||
+    settingsOpen ||
+    confirmConcedeOpen;
+
+  // Apply campaign Survey-Plate theme tokens safely (WCAG contrast guard)
+  useEffect(() => {
+    if (typeof document === "undefined" || BUNDLED_CAMPAIGN_THEME_TOKENS === null) {
+      return;
+    }
+    const safe = resolveSafeThemeTokens(BUNDLED_CAMPAIGN_THEME_TOKENS);
+    for (const [key, val] of Object.entries(safe.cssVars)) {
+      document.documentElement.style.setProperty(key, val);
+    }
+    document.title = `${campaign.manifest.name} — Star System Tactical Survey`;
+  }, [campaign.manifest.name]);
 
   const notifyUserStatus = useCallback(
     (message: string, tone: "info" | "error" = "info", showVisibleToast = true) => {
@@ -209,6 +368,13 @@ export function App({ clientFactory }: AppProps) {
     },
     [],
   );
+
+  // Auto-dismiss non-error toasts cleanly after 6s
+  useEffect(() => {
+    if (statusToast === null || statusToast.tone === "error") return;
+    const t = window.setTimeout(() => setStatusToast(null), 6000);
+    return () => window.clearTimeout(t);
+  }, [statusToast]);
 
   const effectivePersistence = useMemo(() => {
     if (session === null) {
@@ -223,18 +389,26 @@ export function App({ clientFactory }: AppProps) {
     return null;
   }, [session]);
 
-  // Bind strictly to a single SeatClient<R> session (Live Solo vs. AI or Fixture Preview)
+  // Bind strictly to a single SeatClient<R> session whenever in active game screen
   useEffect(() => {
+    if (screen === "home") {
+      return;
+    }
     const created = clientFactory({
       mode: sessionMode,
       role: seatRole,
       scenarioId,
       seed,
       presetId,
+      aiDifficulty,
+      aiPersonality,
+      rulesetOverrides,
       ...(fixtureKind !== undefined ? { fixtureKind } : {}),
     });
     setSession(created);
     setDrawerOpen(false);
+    setDebriefDismissed(false);
+    setPlaybackPaused(false);
     setStatusMessage("");
     setStatusToast(null);
     setDrawerRejectionMessage(null);
@@ -244,6 +418,7 @@ export function App({ clientFactory }: AppProps) {
     setAiStatus({ state: "idle", message: null, failures: 0 });
     lastAutoSuppressedPromptIdRef.current = null;
     suppressedEditedPromptIdRef.current = null;
+    prevPhaseRef.current = "";
 
     let cancelled = false;
     void created.client
@@ -278,6 +453,10 @@ export function App({ clientFactory }: AppProps) {
 
     const unsubscribe = created.client.subscribe((update) => {
       setPlayback((prev) => enqueueViewUpdate(prev, update, catalogRef.current));
+      for (const beat of update.beats) {
+        if (beat.kind.includes("rebellion")) uiAudio.play("rebellion");
+        else if (beat.kind.includes("resolved") || beat.kind.includes("rolled")) uiAudio.play("roll");
+      }
     });
 
     const unsubscribeAiStatus = created.onAiStatusChange?.((nextStatus) => {
@@ -292,11 +471,26 @@ export function App({ clientFactory }: AppProps) {
       unsubscribeAiStatus?.();
       created.dispose?.();
     };
-  }, [clientFactory, sessionMode, seatRole, scenarioId, seed, presetId, fixtureKind, initAttempt, notifyUserStatus]);
+  }, [
+    clientFactory,
+    screen,
+    sessionMode,
+    seatRole,
+    scenarioId,
+    seed,
+    presetId,
+    aiDifficulty,
+    aiPersonality,
+    rulesetOverrides,
+    fixtureKind,
+    initAttempt,
+    sessionNonce,
+    notifyUserStatus,
+  ]);
 
-  // Step through queued PresentationBeats according to playback speed
+  // Step through queued PresentationBeats according to playback speed & pause toggle
   useEffect(() => {
-    if (playback.queue.length === 0) {
+    if (playbackPaused || playback.queue.length === 0) {
       return;
     }
     const delay = PLAYBACK_DELAY_MS[playback.speed];
@@ -308,13 +502,57 @@ export function App({ clientFactory }: AppProps) {
       setPlayback((prev) => advancePlaybackBeat(prev, catalogRef.current));
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [playback.queue.length, playback.speed, playback.applied.length]);
+  }, [playbackPaused, playback.queue.length, playback.speed, playback.applied.length]);
 
   const observed = playback.displayedObserved;
   const activePrompt = observed?.visiblePrompts?.[0] ?? null;
   const activePresentation =
     activePrompt !== null ? getDecisionPresentation(activePrompt.kind) : null;
   const activeCopy = activePrompt !== null ? getDecisionCopy(activePrompt.kind) : null;
+
+  // Audio cue on phase change & terminal outcome
+  useEffect(() => {
+    if (observed === null) return;
+    if (prevPhaseRef.current.length > 0 && prevPhaseRef.current !== observed.phase) {
+      if (observed.phase === "game_over" && catalog !== null) {
+        const outcome = resolveTerminalOutcome(observed, catalog, null, computeInsurgentVp(observed, catalog));
+        uiAudio.play(outcome.winner === observed.viewerRole ? "victory" : "defeat");
+      } else if (observed.phase !== "game_over") {
+        uiAudio.play("phase");
+      }
+    }
+    prevPhaseRef.current = observed.phase;
+  }, [observed?.phase, observed?.viewerRole, catalog, observed]);
+
+  // Auto-follow Guided Tutorial chapters when active prompt arrives
+  useEffect(() => {
+    if (activePrompt === null) return;
+    setTutorial((prev) => syncTutorialToPrompt(prev, activePrompt.kind));
+  }, [activePrompt?.kind]);
+
+  // Perform pending load after switching from Home -> Game screen
+  useEffect(() => {
+    if (pendingLoadSlotId === null || screen !== "game" || effectivePersistence === null || session === null) {
+      return;
+    }
+    const slotId = pendingLoadSlotId;
+    setPendingLoadSlotId(null);
+    void (async () => {
+      const storage = getSafeLocalStorage();
+      const res = await loadGameFromSlot({ persistence: effectivePersistence, storage, slotId });
+      if (!res.ok) {
+        notifyUserStatus(res.message, "error", true);
+        return;
+      }
+      const roleView = await session.client.getView();
+      const events = await session.client.getEvents(0);
+      catalogRef.current = roleView.catalog;
+      setCatalog(roleView.catalog);
+      setSeededEvents(events);
+      setPlayback((prev) => createPlaybackState(prev.speed, roleView.observed, roleView.view));
+      notifyUserStatus(`Loaded snapshot (Turn ${roleView.observed.turn}).`, "info", true);
+    })();
+  }, [pendingLoadSlotId, screen, effectivePersistence, session, notifyUserStatus]);
 
   const activeLegal = useMemo(() => {
     if (
@@ -337,6 +575,43 @@ export function App({ clientFactory }: AppProps) {
     [activeLegal],
   );
 
+  const autosaveMetadata = useMemo(
+    () => saveSlots.find((s) => s.slotId === AUTOSAVE_SLOT_ID) ?? null,
+    [saveSlots],
+  );
+
+  const performAutosave = useCallback(async () => {
+    if (
+      !BUNDLED_IS_PRODUCT_CAMPAIGN ||
+      sessionMode !== "live" ||
+      effectivePersistence === null ||
+      catalogRef.current === null ||
+      playback.latestObserved === null
+    ) {
+      return;
+    }
+    const storage = getSafeLocalStorage();
+    if (storage === null) return;
+    const obs = playback.latestObserved;
+    const cat = catalogRef.current;
+    const meta: SaveSlotMetadata = {
+      slotId: AUTOSAVE_SLOT_ID,
+      label: "Autosave",
+      campaignId: cat.manifest.id,
+      scenarioId: cat.scenarioId,
+      scenarioName: cat.scenarioName,
+      role: obs.viewerRole,
+      turn: obs.turn,
+      turnLimit: cat.turnLimit,
+      difficulty: aiDifficulty,
+      savedAtIso: new Date().toISOString(),
+    };
+    const res = await saveGameToSlot({ persistence: effectivePersistence, storage, metadata: meta });
+    if (res.ok) {
+      setSaveSlots(listSaveSlotMetadata(storage));
+    }
+  }, [sessionMode, effectivePersistence, playback.latestObserved, aiDifficulty]);
+
   const handleSubmitAction = useCallback(
     async (action: GameAction): Promise<boolean> => {
       if (session === null || activePrompt === null || playback.latestView === null) {
@@ -349,20 +624,23 @@ export function App({ clientFactory }: AppProps) {
       });
       setSubmitSeq((n) => n + 1);
       if (!result.ok) {
+        uiAudio.play("alert");
         const msg = `Submission rejected (${result.code}): ${result.message}`;
         setLastSubmittedKind("");
         setDrawerRejectionMessage(msg);
         notifyUserStatus(msg, "error", true);
         return false;
       }
+      uiAudio.play("confirm");
       setDrawerOpen(false);
       setDrawerRejectionMessage(null);
       setLastSubmittedKind(action.kind);
       setStatusMessage(`Submitted ${action.kind}.`);
       setStatusToast((prev) => (prev?.tone === "error" ? null : prev));
+      void performAutosave();
       return true;
     },
-    [session, activePrompt, playback.latestView, notifyUserStatus],
+    [session, activePrompt, playback.latestView, notifyUserStatus, performAutosave],
   );
 
   const handleUndo = useCallback(async () => {
@@ -371,21 +649,19 @@ export function App({ clientFactory }: AppProps) {
     }
     const result = await session.client.undo(playback.latestView as ViewVersion<Role>);
     if (!result.ok) {
+      uiAudio.play("alert");
       notifyUserStatus(`Undo unavailable (${result.code}): ${result.message}`, "error", true);
     } else {
+      uiAudio.play("select");
       notifyUserStatus("Undid last reversible step.", "info", true);
     }
   }, [session, playback.latestView, notifyUserStatus]);
 
-  // Turn-scoped pruning for "Don't ask again this turn" item.respond suppressions
   useEffect(() => {
-    if (observed === null) {
-      return;
-    }
+    if (observed === null) return;
     setSuppressedItemTriggers((prev) => pruneSuppressedTriggersForTurn(prev, observed.turn));
   }, [observed?.turn]);
 
-  // Auto-pass suppressed item.respond triggers for subsequent prompts in the same turn
   useEffect(() => {
     if (
       session === null ||
@@ -443,7 +719,7 @@ export function App({ clientFactory }: AppProps) {
         const url = URL.createObjectURL(blob);
         const anchor = document.createElement("a");
         anchor.href = url;
-        anchor.download = `starcell-${scenarioId}-${seatRole}.scsave`;
+        anchor.download = `${campaign.manifest.id}-${scenarioId}-${seatRole}.scsave`;
         document.body.appendChild(anchor);
         anchor.click();
         document.body.removeChild(anchor);
@@ -457,7 +733,7 @@ export function App({ clientFactory }: AppProps) {
       }
     }
     notifyUserStatus("Exported save snapshot.", "info", true);
-  }, [effectivePersistence, scenarioId, seatRole, notifyUserStatus]);
+  }, [effectivePersistence, campaign.manifest.id, scenarioId, seatRole, notifyUserStatus]);
 
   const handleSave = useCallback(async () => {
     if (effectivePersistence === null) {
@@ -477,10 +753,7 @@ export function App({ clientFactory }: AppProps) {
 
   const refreshAfterRestore = useCallback(
     async (verb: "Loaded" | "Imported") => {
-      if (session === null) {
-        return;
-      }
-      // Clear turn-scoped suppression preferences & prompt refs before restored prompts become actionable
+      if (session === null) return;
       setSuppressedItemTriggers({});
       lastAutoSuppressedPromptIdRef.current = null;
       suppressedEditedPromptIdRef.current = null;
@@ -538,21 +811,122 @@ export function App({ clientFactory }: AppProps) {
     [effectivePersistence, refreshAfterRestore, notifyUserStatus],
   );
 
+  const handleSaveToSlot = useCallback(
+    async (slotId: string, label: string) => {
+      if (effectivePersistence === null || catalog === null || observed === null) {
+        return;
+      }
+      const storage = getSafeLocalStorage();
+      const meta: SaveSlotMetadata = {
+        slotId,
+        label,
+        campaignId: catalog.manifest.id,
+        scenarioId: catalog.scenarioId,
+        scenarioName: catalog.scenarioName,
+        role: observed.viewerRole,
+        turn: observed.turn,
+        turnLimit: catalog.turnLimit,
+        difficulty: aiDifficulty,
+        savedAtIso: new Date().toISOString(),
+      };
+      const res = await saveGameToSlot({ persistence: effectivePersistence, storage, metadata: meta });
+      if (!res.ok) {
+        notifyUserStatus(res.message, "error", true);
+        setStorageRecoveryMessage(res.offerExport ? res.message : null);
+        return;
+      }
+      setSaveSlots(listSaveSlotMetadata(storage));
+      notifyUserStatus(`Saved to ${label}.`, "info", true);
+    },
+    [effectivePersistence, catalog, observed, aiDifficulty, notifyUserStatus],
+  );
+
+  const handleLoadFromSlot = useCallback(
+    async (slotId: string) => {
+      const storage = getSafeLocalStorage();
+      const meta = listSaveSlotMetadata(storage).find((m) => m.slotId === slotId);
+      setSavesOpen(false);
+      if (screen === "home" || meta !== undefined && (meta.scenarioId !== scenarioId || meta.role !== seatRole)) {
+        if (meta !== undefined) {
+          setScenarioId(meta.scenarioId);
+          setSeatRole(meta.role);
+        }
+        setSessionMode("live");
+        setScreen("game");
+        setPendingLoadSlotId(slotId);
+        return;
+      }
+      if (effectivePersistence === null) return;
+      const res = await loadGameFromSlot({ persistence: effectivePersistence, storage, slotId });
+      if (!res.ok) {
+        notifyUserStatus(res.message, "error", true);
+        return;
+      }
+      await refreshAfterRestore("Loaded");
+    },
+    [screen, scenarioId, seatRole, effectivePersistence, refreshAfterRestore, notifyUserStatus],
+  );
+
+  const handleDeleteSlot = useCallback((slotId: string) => {
+    const storage = getSafeLocalStorage();
+    setSaveSlots(deleteSaveSlot(storage, slotId));
+  }, []);
+
+  const launchMatch = useCallback((cfg: ScenarioSetupConfig, enableTutorial: boolean) => {
+    uiAudio.play("confirm");
+    setScenarioId(cfg.scenarioId);
+    setSeatRole(cfg.role);
+    setAiDifficulty(cfg.aiDifficulty);
+    setAiPersonality(cfg.aiPersonality);
+    setRulesetOverrides(cfg.rulesetOverrides);
+    setSeed(cfg.seed.length > 0 ? cfg.seed : `${campaign.manifest.id}-${Date.now().toString(36)}`);
+    setSessionMode("live");
+    setFixtureKind(undefined);
+    setTutorial(createInitialTutorialState(enableTutorial));
+    setSetupOpen(false);
+    setPendingBriefingConfig(null);
+    setDebriefDismissed(false);
+    setSessionNonce((n) => n + 1);
+    setScreen("game");
+  }, [campaign.manifest.id]);
+
+  const handleStartTutorial = useCallback(() => {
+    const tutorialScenario =
+      BUNDLED_SCENARIO_SUMMARIES.find((s) => s.playable && s.recommendedTutorial) ??
+      BUNDLED_SCENARIO_SUMMARIES.find((s) => s.playable);
+    if (!tutorialScenario) return;
+    setPendingBriefingConfig({
+      scenarioId: tutorialScenario.id,
+      role: campaign.manifest.defaultPlayerRole,
+      aiDifficulty: "novice",
+      aiPersonality: "balanced",
+      seed: `${campaign.manifest.id}-tutorial-1`,
+      tutorialEnabled: true,
+      rulesetOverrides: {},
+    });
+  }, [campaign.manifest.defaultPlayerRole, campaign.manifest.id]);
+
+  const handleFinishTutorial = useCallback(() => {
+    setTutorial((prev) => ({ ...prev, enabled: false, completed: true }));
+    setTutorialCompletedEver(true);
+    try {
+      getSafeLocalStorage()?.setItem(TUTORIAL_DONE_KEY, "1");
+    } catch {
+      // Ignore optional persistence errors
+    }
+  }, []);
+
   const handleCloseDrawer = useCallback(() => {
     setDrawerOpen(false);
     setDrawerRejectionMessage(null);
   }, []);
   const handleCloseHelp = useCallback(() => setHelpOpen(false), []);
-
   const handleSpeedChange = useCallback((speed: PlaybackSpeed) => {
     setPlayback((prev) => setPlaybackSpeed(prev, speed, catalogRef.current));
   }, []);
-
   const handleToggleSuppress = useCallback(
     (triggerId: string, suppressed: boolean) => {
-      if (observed === null) {
-        return;
-      }
+      if (observed === null) return;
       if (activePrompt !== null) {
         suppressedEditedPromptIdRef.current = activePrompt.promptId;
       }
@@ -563,8 +937,6 @@ export function App({ clientFactory }: AppProps) {
     [observed, activePrompt],
   );
 
-  // Keep live shortcut state in a ref so the window keydown listener is never detached across
-  // drawer open/close or prompt transitions (eliminating async useEffect re-attachment races).
   const shortcutStateRef = useRef({
     shortcutsEnabled,
     shortcuts,
@@ -588,9 +960,9 @@ export function App({ clientFactory }: AppProps) {
     handleUndo,
   };
 
-  // Remappable & disableable single-key shortcuts (suspended while any modal is open or inside text fields)
   useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (screen !== "game") return;
       const st = shortcutStateRef.current;
       if (
         !st.shortcutsEnabled ||
@@ -634,19 +1006,16 @@ export function App({ clientFactory }: AppProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [screen]);
 
-  // Close decision drawer automatically if the active prompt clears externally
   useEffect(() => {
     if (activePrompt === null && drawerOpen) {
       setDrawerOpen(false);
     }
   }, [activePrompt, drawerOpen]);
 
-  // U-P2-6: When the next prompt unlocks while focus is resting on the action-bar fallback or body,
-  // cleanly transfer focus to the newly unlocked decision trigger button.
   useEffect(() => {
-    if (!playback.inputUnlocked || activePrompt === null || drawerOpen || helpOpen) {
+    if (!playback.inputUnlocked || activePrompt === null || drawerOpen || helpOpen || screen !== "game") {
       return;
     }
     const trigger = openDrawerTriggerRef.current;
@@ -657,7 +1026,171 @@ export function App({ clientFactory }: AppProps) {
     if (activeEl === actionBarRef.current || activeEl === document.body) {
       trigger.focus();
     }
-  }, [playback.inputUnlocked, activePrompt?.promptId, drawerOpen, helpOpen]);
+  }, [playback.inputUnlocked, activePrompt?.promptId, drawerOpen, helpOpen, screen]);
+
+  const sharedModals = (
+    <>
+      <ScenarioSetupModal
+        open={setupOpen}
+        campaign={campaign}
+        scenarios={BUNDLED_SCENARIO_SUMMARIES}
+        assetMap={assetMap}
+        variantCatalog={variantCatalog}
+        initialConfig={{
+          scenarioId,
+          role: seatRole,
+          aiDifficulty,
+          aiPersonality,
+          seed: "",
+          tutorialEnabled: tutorial.enabled,
+          rulesetOverrides,
+        }}
+        onProceedToBriefing={(cfg) => {
+          setSetupOpen(false);
+          setPendingBriefingConfig(cfg);
+        }}
+        onClose={() => setSetupOpen(false)}
+      />
+
+      <ScenarioBriefingModal
+        open={pendingBriefingConfig !== null}
+        scenario={
+          pendingBriefingConfig !== null
+            ? (BUNDLED_SCENARIO_SUMMARIES.find((s) => s.id === pendingBriefingConfig.scenarioId) ?? null)
+            : null
+        }
+        role={pendingBriefingConfig?.role ?? seatRole}
+        factionName={
+          campaign.factions.factions.find((f) => f.role === (pendingBriefingConfig?.role ?? seatRole))?.name ??
+          (pendingBriefingConfig?.role ?? seatRole)
+        }
+        assetMap={assetMap}
+        tutorialEnabled={pendingBriefingConfig?.tutorialEnabled ?? false}
+        onDeploy={(withTutorial) => {
+          if (pendingBriefingConfig === null) return;
+          launchMatch(pendingBriefingConfig, withTutorial);
+        }}
+        onClose={() => {
+          setPendingBriefingConfig(null);
+          setSetupOpen(true);
+        }}
+      />
+
+      <RulesCodexModal
+        open={codexOpen}
+        initialTab={codexInitialTab}
+        catalog={catalog}
+        assetMap={assetMap}
+        referenceTables={referenceTables}
+        variantCatalog={variantCatalog}
+        shortcutsEnabled={shortcutsEnabled}
+        shortcuts={shortcuts}
+        onToggleShortcutsEnabled={setShortcutsEnabled}
+        onUpdateShortcut={(key, val) => setShortcuts((prev) => ({ ...prev, [key]: val }))}
+        onReplayTutorial={() => {
+          setCodexOpen(false);
+          setTutorial(createInitialTutorialState(true));
+        }}
+        onClose={() => setCodexOpen(false)}
+      />
+
+      <SaveSlotsModal
+        open={savesOpen}
+        canSaveCurrent={screen === "game" && sessionMode === "live" && effectivePersistence !== null}
+        slots={saveSlots}
+        onSaveToSlot={(slotId, label) => void handleSaveToSlot(slotId, label)}
+        onLoadFromSlot={(slotId) => void handleLoadFromSlot(slotId)}
+        onDeleteSlot={handleDeleteSlot}
+        onExportFile={() => void handleExportSave()}
+        onTriggerImportFile={() => importFileInputRef.current?.click()}
+        onClose={() => setSavesOpen(false)}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        audioPrefs={audioPrefs}
+        playbackSpeed={playback.speed}
+        tooltipsEnabled={tooltipsEnabled}
+        shortcutsEnabled={shortcutsEnabled}
+        shortcuts={shortcuts}
+        onChangeAudioMuted={(m) => setAudioPrefs(uiAudio.setMuted(m))}
+        onChangeAudioVolume={(v) => setAudioPrefs(uiAudio.setVolume(v))}
+        onChangePlaybackSpeed={handleSpeedChange}
+        onToggleTooltips={setTooltipsEnabled}
+        onToggleShortcutsEnabled={setShortcutsEnabled}
+        onUpdateShortcut={(key, val) => setShortcuts((prev) => ({ ...prev, [key]: val }))}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={confirmConcedeOpen}
+        title="Concede Operation?"
+        message="Ending this operation early awards victory to your opponent and unlocks the post-match debrief and role-filtered replay scrubber."
+        confirmLabel="Concede Operation"
+        destructive
+        onConfirm={() => {
+          setConfirmConcedeOpen(false);
+          if (session?.concede !== undefined) {
+            void session.concede();
+          }
+        }}
+        onCancel={() => setConfirmConcedeOpen(false)}
+      />
+
+      <input
+        ref={importFileInputRef}
+        type="file"
+        accept=".scsave,text/plain"
+        class="sr-only"
+        aria-label="Import Snapshot File"
+        onChange={(e) => {
+          const input = e.currentTarget as HTMLInputElement;
+          const file = input.files?.[0];
+          input.value = "";
+          if (file === undefined) return;
+          void file
+            .text()
+            .then((text) => handleImportSaveText(text))
+            .catch(() =>
+              notifyUserStatus("Import failed: unable to read selected file.", "error", true),
+            );
+        }}
+      />
+    </>
+  );
+
+  // Home / Title Screen
+  if (screen === "home") {
+    return (
+      <>
+        <HomeScreen
+          campaign={campaign}
+          assetMap={assetMap}
+          autosave={autosaveMetadata}
+          tutorialCompleted={tutorialCompletedEver}
+          isDesktopApp={desktopBridge !== null}
+          onStartTutorial={handleStartTutorial}
+          onContinueAutosave={() => {
+            if (autosaveMetadata !== null) {
+              void handleLoadFromSlot(AUTOSAVE_SLOT_ID);
+            }
+          }}
+          onNewOperation={() => setSetupOpen(true)}
+          onLoadOperation={() => {
+            setSaveSlots(listSaveSlotMetadata(getSafeLocalStorage()));
+            setSavesOpen(true);
+          }}
+          onOpenCodex={() => {
+            setCodexInitialTab("rules");
+            setCodexOpen(true);
+          }}
+          onOpenSettings={() => setSettingsOpen(true)}
+          {...(desktopBridge?.quit ? { onQuitDesktop: () => desktopBridge.quit?.() } : {})}
+        />
+        {sharedModals}
+      </>
+    );
+  }
 
   if (observed === null || catalog === null) {
     return (
@@ -693,7 +1226,6 @@ export function App({ clientFactory }: AppProps) {
   }
 
   const activeTurnRole = observed.turnContext?.activeTurnRole ?? observed.viewerRole;
-  // U-P2-11: Compute "Who Decides" from observed.pendingDecisions[0]?.role first
   const decidingRole = resolveDecidingRole(observed);
   const liveVictoryPreview =
     session?.queries !== undefined ? session.queries.explainVictory(observed, catalog) : null;
@@ -714,13 +1246,28 @@ export function App({ clientFactory }: AppProps) {
         )
       : playback.lastAnnouncement;
 
+  const currentChapter = tutorial.enabled ? TUTORIAL_CHAPTERS[tutorial.chapterIndex] : undefined;
+  const terminalOutcome =
+    observed.phase === "game_over"
+      ? resolveTerminalOutcome(observed, catalog, liveVictoryPreview, vpInfo)
+      : null;
+
+  const playableIds = BUNDLED_SCENARIO_OPTIONS.map((o) => o.id);
+  const currentScnIdx = playableIds.indexOf(scenarioId);
+  const nextScenarioId =
+    currentScnIdx >= 0 && currentScnIdx < playableIds.length - 1
+      ? playableIds[currentScnIdx + 1]
+      : undefined;
+
+  const insCrestPath = catalog.factions.find((f) => f.role === "insurgent")?.assetRefs?.crest;
+  const hegCrestPath = catalog.factions.find((f) => f.role === "hegemony")?.assetRefs?.crest;
+
   return (
     <div
       class="sp-shell"
       data-viewer-role={observed.viewerRole}
       data-session-mode={sessionMode}
     >
-      {/* U-P2-4: Dedicated polite ARIA live region for action/save/load/undo/rejection status */}
       <div
         class="sr-only"
         role="status"
@@ -733,7 +1280,6 @@ export function App({ clientFactory }: AppProps) {
         {statusMessage}
       </div>
 
-      {/* U-P2-3 & U-P2-4: Separate polite ARIA live region for formatted game beat results */}
       <div
         class="sr-only"
         role="status"
@@ -747,92 +1293,106 @@ export function App({ clientFactory }: AppProps) {
       {/* 48px Header */}
       <header class="sp-header" aria-label="Game header">
         <div class="sp-header-group">
-          <span class="sp-brand">Starcell Survey</span>
+          <button
+            type="button"
+            class="sp-brand-btn"
+            aria-label="Return to Main Menu"
+            onClick={() => setScreen("home")}
+          >
+            <span class="sp-brand">
+              {BUNDLED_IS_PRODUCT_CAMPAIGN ? campaign.manifest.name : "Starcell Survey"}
+            </span>
+          </button>
+
           <span class="sp-pill" data-testid="turn-indicator">
             {`Turn ${observed.turn}/${observed.turnContext?.turnLimit ?? catalog.turnLimit}`}
           </span>
-          <span class="sp-pill sp-pill-vp" data-testid="vp-tracker">
-            {`Insurgent VP ${vpInfo.vp}/${vpInfo.threshold}`}
-          </span>
 
-          <label class="sr-only" for="sp-mode-select">
-            Session Mode
-          </label>
-          <select
-            id="sp-mode-select"
-            aria-label="Session Mode"
-            value={sessionMode}
-            onChange={(e) =>
-              setSessionMode((e.currentTarget as HTMLSelectElement).value as SessionMode)
-            }
+          <Tooltip
+            content={{
+              title: "Insurgent Victory Points",
+              badge: `${vpInfo.vp}/${vpInfo.threshold} VP`,
+              body: `Reaching ${vpInfo.threshold} VP by Interphase wins for Insurgent. Hegemony wins by holding below threshold at the Turn Limit or neutralizing all operatives.`,
+            }}
+            enabled={tooltipsEnabled}
           >
-            <option value="live">Live Solo vs. AI</option>
-            <option value="fixtures">Fixture Preview</option>
-          </select>
+            <span class="sp-pill sp-pill-vp" data-testid="vp-tracker" tabIndex={0}>
+              {`Insurgent VP ${vpInfo.vp}/${vpInfo.threshold}`}
+            </span>
+          </Tooltip>
 
-          {sessionMode === "live" ? (
+          {initial.showDevChrome && (
             <>
-              <label class="sr-only" for="sp-scenario-select">
-                Scenario
-              </label>
+              <label class="sr-only" for="sp-mode-select">Session Mode</label>
               <select
-                id="sp-scenario-select"
-                aria-label="Scenario"
-                value={scenarioId}
+                id="sp-mode-select"
+                aria-label="Session Mode"
+                value={sessionMode}
                 onChange={(e) =>
-                  setScenarioId((e.currentTarget as HTMLSelectElement).value)
+                  setSessionMode((e.currentTarget as HTMLSelectElement).value as SessionMode)
                 }
               >
-                {BUNDLED_SCENARIO_OPTIONS.map((scn) => (
-                  <option key={scn.id} value={scn.id}>
-                    {scn.label}
-                  </option>
-                ))}
+                <option value="live">Live Solo vs. AI</option>
+                <option value="fixtures">Fixture Preview</option>
               </select>
 
-              <label class="sr-only" for="sp-role-select">
-                Playable Faction
-              </label>
-              <select
-                id="sp-role-select"
-                aria-label="Playable Faction"
-                value={seatRole}
-                onChange={(e) =>
-                  setSeatRole((e.currentTarget as HTMLSelectElement).value as Role)
-                }
-              >
-                <option value="insurgent">Insurgent</option>
-                <option value="hegemony">Hegemony</option>
-              </select>
-            </>
-          ) : (
-            <>
-              <label class="sr-only" for="sp-preset-select">
-                Demo Preset
-              </label>
-              <select
-                id="sp-preset-select"
-                aria-label="Demo Preset"
-                value={presetId}
-                onChange={(e) => {
-                  setFixtureKind(undefined);
-                  setPresetId((e.currentTarget as HTMLSelectElement).value as DemoPresetId);
-                }}
-              >
-                <option value="u1_orbital">U1 Orbital Survey</option>
-                <option value="u2_movement_privacy">U2 Movement & Privacy</option>
-                <option value="u3_search_combat_items">U3 Search, Combat & Items</option>
-                <option value="u4_rebellion_missions">U4 Rebellion & Missions</option>
-                <option value="u5_full_loop">U5 Full Solo Loop</option>
-              </select>
+              {sessionMode === "live" ? (
+                <>
+                  <label class="sr-only" for="sp-scenario-select">Scenario</label>
+                  <select
+                    id="sp-scenario-select"
+                    aria-label="Scenario"
+                    value={scenarioId}
+                    onChange={(e) =>
+                      setScenarioId((e.currentTarget as HTMLSelectElement).value)
+                    }
+                  >
+                    {BUNDLED_SCENARIO_OPTIONS.map((scn) => (
+                      <option key={scn.id} value={scn.id}>
+                        {scn.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <label class="sr-only" for="sp-role-select">Playable Faction</label>
+                  <select
+                    id="sp-role-select"
+                    aria-label="Playable Faction"
+                    value={seatRole}
+                    onChange={(e) =>
+                      setSeatRole((e.currentTarget as HTMLSelectElement).value as Role)
+                    }
+                  >
+                    <option value="insurgent">Insurgent</option>
+                    <option value="hegemony">Hegemony</option>
+                  </select>
+                </>
+              ) : (
+                <>
+                  <label class="sr-only" for="sp-preset-select">Demo Preset</label>
+                  <select
+                    id="sp-preset-select"
+                    aria-label="Demo Preset"
+                    value={presetId}
+                    onChange={(e) => {
+                      setFixtureKind(undefined);
+                      setPresetId((e.currentTarget as HTMLSelectElement).value as DemoPresetId);
+                    }}
+                  >
+                    <option value="u1_orbital">U1 Orbital Survey</option>
+                    <option value="u2_movement_privacy">U2 Movement &amp; Privacy</option>
+                    <option value="u3_search_combat_items">U3 Search, Combat &amp; Items</option>
+                    <option value="u4_rebellion_missions">U4 Rebellion &amp; Missions</option>
+                    <option value="u5_full_loop">U5 Full Solo Loop</option>
+                  </select>
+                </>
+              )}
             </>
           )}
         </div>
 
         <div class="sp-header-group">
-          <label class="sr-only" for="sp-speed-select">
-            Playback Speed
-          </label>
+          <label class="sr-only" for="sp-speed-select">Playback Speed</label>
           <select
             id="sp-speed-select"
             aria-label="Playback Speed"
@@ -864,60 +1424,90 @@ export function App({ clientFactory }: AppProps) {
             title={
               observed.undoStatus?.available
                 ? "Undo last reversible step"
-                : `Undo blocked (${observed.undoStatus?.blockedReason ?? "no_reversible_checkpoint"})`
+                : formatUndoBlockedTooltip(observed.undoStatus?.blockedReason)
             }
             onClick={() => void handleUndo()}
           >
             Undo
           </button>
 
-          <button type="button" onClick={() => void handleSave()}>
-            Save
-          </button>
-
-          {sessionMode === "live" && (
+          {BUNDLED_IS_PRODUCT_CAMPAIGN && !initial.showDevChrome ? (
             <>
-              <button type="button" onClick={() => void handleLoad()}>
-                Load
+              <button
+                type="button"
+                onClick={() => {
+                  setSaveSlots(listSaveSlotMetadata(getSafeLocalStorage()));
+                  setSavesOpen(true);
+                }}
+              >
+                Saves
               </button>
               <button
                 type="button"
-                onClick={() => importFileInputRef.current?.click()}
-              >
-                Import Save
-              </button>
-              <input
-                ref={importFileInputRef}
-                type="file"
-                accept=".scsave,text/plain"
-                class="sr-only"
-                aria-label="Import Save File"
-                onChange={(e) => {
-                  const input = e.currentTarget as HTMLInputElement;
-                  const file = input.files?.[0];
-                  input.value = "";
-                  if (file === undefined) {
-                    return;
-                  }
-                  void file
-                    .text()
-                    .then((text) => handleImportSaveText(text))
-                    .catch(() =>
-                      notifyUserStatus("Import failed: unable to read selected file.", "error", true),
-                    );
+                onClick={() => {
+                  setCodexInitialTab("rules");
+                  setCodexOpen(true);
                 }}
-              />
+              >
+                Codex
+              </button>
+              <button
+                type="button"
+                class={tutorial.enabled ? "sp-btn-active" : ""}
+                onClick={() => setTutorial((prev) => ({ ...prev, enabled: !prev.enabled, minimized: false }))}
+              >
+                Guide
+              </button>
+              <button
+                type="button"
+                aria-label={audioPrefs.muted ? "Unmute Audio" : "Mute Audio"}
+                onClick={() => setAudioPrefs(uiAudio.setMuted(!audioPrefs.muted))}
+              >
+                {audioPrefs.muted ? "Muted" : "Audio"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+              >
+                Settings
+              </button>
+              {session?.concede !== undefined && observed.phase !== "game_over" && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmConcedeOpen(true)}
+                >
+                  Concede
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <button type="button" onClick={() => void handleSave()}>
+                Save
+              </button>
+              {sessionMode === "live" && (
+                <>
+                  <button type="button" onClick={() => void handleLoad()}>
+                    Load
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => importFileInputRef.current?.click()}
+                  >
+                    Import Save
+                  </button>
+                </>
+              )}
+              <button
+                ref={openHelpTriggerRef}
+                type="button"
+                aria-label="Help and Keyboard Shortcuts"
+                onClick={() => setHelpOpen(true)}
+              >
+                ?
+              </button>
             </>
           )}
-
-          <button
-            ref={openHelpTriggerRef}
-            type="button"
-            aria-label="Help and Keyboard Shortcuts"
-            onClick={() => setHelpOpen(true)}
-          >
-            ?
-          </button>
 
           <button
             type="button"
@@ -931,7 +1521,10 @@ export function App({ clientFactory }: AppProps) {
       </header>
 
       {/* 56px Phase Rail separating Whose Turn from Who Decides */}
-      <nav class="sp-phase-rail" aria-label="Phase rail">
+      <nav
+        class={`sp-phase-rail${currentChapter?.focusTarget === "phase-rail" ? " sp-tutorial-spot" : ""}`}
+        aria-label="Phase rail"
+      >
         <div class="sp-phase-roles">
           <div class="sp-role-indicator" data-testid="active-turn-role">
             <span class="sp-role-label">Whose Turn</span>
@@ -942,6 +1535,16 @@ export function App({ clientFactory }: AppProps) {
                   : "sp-chip sp-chip-hegemony"
               }
             >
+              {(activeTurnRole === "insurgent" ? insCrestPath : hegCrestPath) &&
+                assetMap[(activeTurnRole === "insurgent" ? insCrestPath : hegCrestPath)!] && (
+                  <img
+                    src={assetMap[(activeTurnRole === "insurgent" ? insCrestPath : hegCrestPath)!]}
+                    alt=""
+                    aria-hidden="true"
+                    width="13"
+                    height="13"
+                  />
+                )}
               {activeTurnRole === "insurgent" ? "INSURGENT TURN" : "HEGEMONY TURN"}
             </span>
           </div>
@@ -969,13 +1572,17 @@ export function App({ clientFactory }: AppProps) {
                 class="sp-phase-step"
                 aria-current={current ? "step" : undefined}
               >
-                {ph === "ops"
-                  ? "A. Operations"
-                  : ph === "search"
-                    ? "B. Search"
-                    : ph === "missions"
-                      ? "C. Missions"
-                      : "Interphase"}
+                <Tooltip content={buildPhaseTooltip(ph)} enabled={tooltipsEnabled}>
+                  <span tabIndex={0}>
+                    {ph === "ops"
+                      ? "A. Operations"
+                      : ph === "search"
+                        ? "B. Search"
+                        : ph === "missions"
+                          ? "C. Missions"
+                          : "Interphase"}
+                  </span>
+                </Tooltip>
               </li>
             );
           })}
@@ -984,7 +1591,6 @@ export function App({ clientFactory }: AppProps) {
 
       {/* Main Content Area */}
       <main class="sp-main">
-        {/* Optional Left Rail (>= 1600px) */}
         <aside class="sp-left-rail" aria-label="System objectives and seat info">
           <section class="sp-section">
             <h3>Bound Seat</h3>
@@ -994,27 +1600,31 @@ export function App({ clientFactory }: AppProps) {
             <div>
               <strong>{`Seat: ${observed.viewerRole === "insurgent" ? "Insurgent" : "Hegemony"}`}</strong>
             </div>
-            <label style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
-              <span class="sp-muted">Solo Seat Selection</span>
-              <select
-                aria-label="Solo Seat Selection"
-                value={seatRole}
-                onChange={(e) => setSeatRole((e.currentTarget as HTMLSelectElement).value as Role)}
-              >
-                <option value="insurgent">Play Solo as Insurgent</option>
-                <option value="hegemony">Play Solo as Hegemony</option>
-              </select>
-            </label>
-            {sessionMode === "live" && (
-              <label style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
-                <span class="sp-muted">Deterministic Seed</span>
-                <input
-                  type="text"
-                  aria-label="Deterministic Seed"
-                  value={seed}
-                  onChange={(e) => setSeed((e.currentTarget as HTMLInputElement).value)}
-                />
-              </label>
+            {initial.showDevChrome && (
+              <>
+                <label style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
+                  <span class="sp-muted">Solo Seat Selection</span>
+                  <select
+                    aria-label="Solo Seat Selection"
+                    value={seatRole}
+                    onChange={(e) => setSeatRole((e.currentTarget as HTMLSelectElement).value as Role)}
+                  >
+                    <option value="insurgent">Play Solo as Insurgent</option>
+                    <option value="hegemony">Play Solo as Hegemony</option>
+                  </select>
+                </label>
+                {sessionMode === "live" && (
+                  <label style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
+                    <span class="sp-muted">Deterministic Seed</span>
+                    <input
+                      type="text"
+                      aria-label="Deterministic Seed"
+                      value={seed}
+                      onChange={(e) => setSeed((e.currentTarget as HTMLInputElement).value)}
+                    />
+                  </label>
+                )}
+              </>
             )}
           </section>
 
@@ -1023,10 +1633,20 @@ export function App({ clientFactory }: AppProps) {
             <div class="sp-muted">{`Scenario: ${catalog.scenarioName}`}</div>
             <div class="sp-muted">{`Insurgent Target: >= ${vpInfo.threshold} VP`}</div>
             <div class="sp-muted">{`Deck Draw Pile: ${observed.deckSummary?.drawPileCount ?? 0}`}</div>
+            <button
+              type="button"
+              class="sp-btn-xs"
+              style="margin-top:6px;"
+              onClick={() => {
+                setCodexInitialTab("tables");
+                setCodexOpen(true);
+              }}
+            >
+              Open Reference Tables
+            </button>
           </section>
         </aside>
 
-        {/* Center Orbital Map or Accessible List View */}
         <div class="sp-center">
           {viewMode === "map" ? (
             <StarSystemMap
@@ -1035,9 +1655,14 @@ export function App({ clientFactory }: AppProps) {
               selectedPlanetId={selectedPlanetId}
               selectedEnvironId={selectedEnvironId}
               onSelectEnviron={(pId, eId) => {
+                uiAudio.play("select");
                 setSelectedPlanetId(pId);
                 setSelectedEnvironId(eId);
               }}
+              assetMap={assetMap}
+              tooltipsEnabled={tooltipsEnabled}
+              activePrompt={activePrompt}
+              highlightTarget={currentChapter?.focusTarget === "map"}
             />
           ) : (
             <ListViewTable
@@ -1045,6 +1670,7 @@ export function App({ clientFactory }: AppProps) {
               catalog={catalog}
               selectedEnvironId={selectedEnvironId}
               onSelectEnviron={(pId, eId) => {
+                uiAudio.play("select");
                 setSelectedPlanetId(pId);
                 setSelectedEnvironId(eId);
               }}
@@ -1052,7 +1678,6 @@ export function App({ clientFactory }: AppProps) {
           )}
         </div>
 
-        {/* 336px Right Panel (Inspect | Roster | Log) */}
         <RightPanel
           openMobile={rightPanelOpenMobile}
           activeTab={rightTab}
@@ -1064,10 +1689,24 @@ export function App({ clientFactory }: AppProps) {
           selectedEnvironId={selectedEnvironId}
           playbackLog={playback.applied}
           seededEvents={seededEvents}
+          assetMap={assetMap}
+          tooltipsEnabled={tooltipsEnabled}
+          highlightTarget={currentChapter?.focusTarget === "inspect"}
         />
       </main>
 
-      {/* Recoverable AI or Storage Failure Banners */}
+      {/* Non-blocking Guided Tutorial Coach */}
+      <TutorialOverlay
+        state={tutorial}
+        observed={observed}
+        activePrompt={activePrompt}
+        catalog={catalog}
+        onPrev={() => setTutorial((prev) => stepTutorialChapter(prev, -1))}
+        onNext={() => setTutorial((prev) => stepTutorialChapter(prev, 1))}
+        onToggleMinimize={() => setTutorial((prev) => ({ ...prev, minimized: !prev.minimized }))}
+        onExit={handleFinishTutorial}
+      />
+
       {aiStatus.state === "failed" && (
         <div
           class="sp-alert-banner"
@@ -1111,7 +1750,6 @@ export function App({ clientFactory }: AppProps) {
         </div>
       )}
 
-      {/* U-P2-5: Visible non-blocking status/toast banner (announcements consolidated in aria-live-region) */}
       {statusToast !== null && (
         <div
           class={`sp-toast sp-toast-${statusToast.tone}`}
@@ -1140,23 +1778,13 @@ export function App({ clientFactory }: AppProps) {
         aria-label="Action bar"
       >
         <div class="sp-action-summary" data-testid="action-bar-summary">
-          {observed.phase === "game_over" ? (
-            (() => {
-              const outcome = resolveTerminalOutcome(
-                observed,
-                catalog,
-                liveVictoryPreview,
-                vpInfo,
-              );
-              return (
-                <div data-testid="terminal-outcome" style="display:flex;flex-direction:column;gap:2px;">
-                  <strong>{outcome.headline}</strong>
-                  <span class="sp-muted">
-                    {`${outcome.reason} · Final Insurgent VP: ${outcome.finalVp}/${outcome.vpThreshold}`}
-                  </span>
-                </div>
-              );
-            })()
+          {terminalOutcome !== null ? (
+            <div data-testid="terminal-outcome" style="display:flex;flex-direction:column;gap:2px;">
+              <strong>{terminalOutcome.headline}</strong>
+              <span class="sp-muted">
+                {`${terminalOutcome.reason} · Final Insurgent VP: ${terminalOutcome.finalVp}/${terminalOutcome.vpThreshold}`}
+              </span>
+            </div>
           ) : activePrompt !== null && activeCopy !== null ? (
             <>
               <strong>{activeCopy.title}</strong>
@@ -1176,11 +1804,41 @@ export function App({ clientFactory }: AppProps) {
 
         <div class="sp-action-controls">
           {playback.queue.length > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => setPlaybackPaused((p) => !p)}
+              >
+                {playbackPaused ? "Resume" : "Pause"}
+              </button>
+              {playbackPaused && (
+                <button
+                  type="button"
+                  onClick={() => setPlayback((prev) => advancePlaybackBeat(prev, catalogRef.current))}
+                >
+                  Step
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setPlaybackPaused(false);
+                  setPlayback((prev) => skipAllPlaybackBeats(prev, catalogRef.current));
+                }}
+              >
+                Skip Beats
+              </button>
+            </>
+          )}
+
+          {terminalOutcome !== null && (
             <button
               type="button"
-              onClick={() => setPlayback((prev) => skipAllPlaybackBeats(prev, catalogRef.current))}
+              class="sp-btn-primary"
+              data-role={observed.viewerRole}
+              onClick={() => setDebriefDismissed(false)}
             >
-              Skip Beats
+              View Debrief &amp; Replay
             </button>
           )}
 
@@ -1225,7 +1883,6 @@ export function App({ clientFactory }: AppProps) {
         </div>
       </footer>
 
-      {/* Accessible Slide-Over Decision Drawer */}
       <DecisionDrawer
         open={drawerOpen}
         prompt={activePrompt}
@@ -1241,9 +1898,10 @@ export function App({ clientFactory }: AppProps) {
         returnFocusEl={openDrawerTriggerRef.current}
         fallbackFocusEl={actionBarRef.current}
         rejectionMessage={drawerRejectionMessage}
+        assetMap={assetMap}
+        tooltipsEnabled={tooltipsEnabled}
       />
 
-      {/* Accessible Help & Shortcuts Dialog */}
       <HelpDialog
         open={helpOpen}
         shortcutsEnabled={shortcutsEnabled}
@@ -1254,6 +1912,39 @@ export function App({ clientFactory }: AppProps) {
         returnFocusEl={openHelpTriggerRef.current}
         fallbackFocusEl={actionBarRef.current}
       />
+
+      {terminalOutcome !== null && (
+        <PostMatchModal
+          open={terminalOutcome !== null && !debriefDismissed}
+          outcome={terminalOutcome}
+          observed={observed}
+          catalog={catalog}
+          assetMap={assetMap}
+          seededEvents={seededEvents}
+          playbackLog={playback.applied}
+          hasNextScenario={nextScenarioId !== undefined}
+          onPlayAgain={() => {
+            setDebriefDismissed(false);
+            setSeed(`${campaign.manifest.id}-${Date.now().toString(36)}`);
+            setSessionNonce((n) => n + 1);
+          }}
+          onNextScenario={() => {
+            if (!nextScenarioId) return;
+            setScenarioId(nextScenarioId);
+            setDebriefDismissed(false);
+            setSessionNonce((n) => n + 1);
+          }}
+          onSwitchFaction={() => {
+            setSeatRole((r) => (r === "insurgent" ? "hegemony" : "insurgent"));
+            setDebriefDismissed(false);
+            setSessionNonce((n) => n + 1);
+          }}
+          onMainMenu={() => setScreen("home")}
+          onClose={() => setDebriefDismissed(true)}
+        />
+      )}
+
+      {sharedModals}
     </div>
   );
 }
