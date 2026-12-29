@@ -58,18 +58,25 @@ export function orderGuide(prompt: VisiblePrompt, view: ObservedState, catalog: 
     const ship = catalog.transports.find(t => t.id === ctx["transportId"]);
     const members = ids(ctx["memberIds"]);
     const pilot = ctx["pilotId"];
-    if (!ship || typeof pilot !== "string") {
-      return [`Choose a landing site for ${crew(catalog, members) || "the remaining operatives"}.`];
-    }
-    const others = members.filter(id => id !== pilot);
+    const grounded = ids(ctx["groundedTransportIds"]);
+    const warnings = grounded.map(id => {
+      const name = catalog.transports.find(t => t.id === id)?.name ?? "Transport";
+      return `${name} stays behind and returns to the deck. A flight requires a qualified pilot and seats for companions.`;
+    });
     const arrivals = ctx["remainingArrivals"];
     const following = Array.isArray(arrivals) ? arrivals.map(record => {
       const name = crew(catalog, [record.operativeId]);
       const ship = catalog.transports.find(t => t.id === record.transportId);
-      return ship ? name + " aboard " + ship.name : name;
+      return ship && !grounded.includes(ship.id) ? name + " aboard " + ship.name : name;
     }) : [];
+    if (!ship || typeof pilot !== "string") {
+      return [`Choose a landing site for ${[crew(catalog, members), ...following].filter(Boolean).join(", ") || "the remaining operatives"}.`,
+        ...warnings];
+    }
+    const others = members.filter(id => id !== pilot);
     return [`${ship.name} · Pilot ${crew(catalog, [pilot])}`,
       `Passengers · ${crew(catalog, others) || "None"}`,
+      ...warnings,
       ...(following.length ? ["Also arriving · " + following.join(", "),
         "All flights land here. Detection is checked per ship. The forecast covers the lead flight."] :
         ["The whole crew lands together. You can split up on later turns."])];

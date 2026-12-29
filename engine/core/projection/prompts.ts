@@ -51,6 +51,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "movedEntityIds",
     "hasInTransitOperatives",
     "remainingArrivals",
+    "groundedTransportIds",
     "memberIds",
     "pilotId",
     "transportId",
@@ -272,6 +273,7 @@ const BOOLEAN_PROMPT_KEYS = new Set([
 ]);
 
 const STRING_ARRAY_PROMPT_KEYS = new Set([
+  "groundedTransportIds",
   "replacementTransportIds",
   "memberIds",
   "remainingGroupIds",
@@ -629,6 +631,7 @@ export function projectPrompts(
           if (flight) {
             const { transportId, pilotId, ...other } = context;
             context = { ...other, memberIds: flight.paxIds,
+              ...(flight.grounded.length ? { groundedTransportIds: flight.grounded } : {}),
               ...(flight.trId ? { transportId: flight.trId, pilotId: flight.pilotId } : {}) };
           }
           const remainingArrivals = Object.values(state.board.operatives)

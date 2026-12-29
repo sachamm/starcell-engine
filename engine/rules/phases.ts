@@ -924,7 +924,20 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             const flight = nextEntry(state, sharedLanding || board.sharedLandingEnvironId !== undefined);
             if (!flight) return null;
             const { trId, paxIds, mvMode } = flight;
-            const b2 = requireBoard(state);
+            let b2 = requireBoard(state);
+            // An independent arrival cannot deliver an unflown ship at the
+            // end of movement. Clear both links privately before it lands.
+            const owner = mvMode === "foot" ? b2.operatives[paxIds[0]!] : undefined;
+            const ship = owner?.transportId ? b2.transports[owner.transportId] : undefined;
+            if (owner && ship && flight.grounded.includes(ship.id)) {
+              b2 = {
+                ...b2,
+                operatives: { ...b2.operatives, [owner.id]: { ...owner, transportId: null } },
+                transports: { ...b2.transports, [ship.id]: {
+                  ...ship, zone: "deck", ownerOperativeId: null, environId: null, damaged: false,
+                } },
+              };
+            }
             const { frameId, allocators } = allocateFrameId(b2, "move");
             return {
               state: {

@@ -30,11 +30,21 @@ export function planOrbitalArrival(
     }
   }
   const seats = (id: string) => 1 + (extraSeats.get(id) ?? 0);
-  for (const pilot of waiting) {
+  const grounded: string[] = [];
+  const flights = waiting.flatMap(pilot => {
     const trId = pilot.transportId;
-    if (!trId || (data.characters.find(c => c.id === pilot.id)?.navigation ?? 0) < 1) continue;
-    let available = (data.transports.find(t => t.id === trId)?.passengers ?? 2) - seats(pilot.id);
-    if (available < 0) continue;
+    if (!trId) return [];
+    const available = (data.transports.find(t => t.id === trId)?.passengers ?? 2) - seats(pilot.id);
+    const navigation = data.characters.find(c => c.id === pilot.id)?.navigation ?? 0;
+    if (available < 0 || navigation < 1) {
+      if (profile !== undefined) grounded.push(trId);
+      return [];
+    }
+    return [{ pilot, trId, available }];
+  });
+  if (flights[0]) {
+    const { pilot, trId } = flights[0];
+    let available = flights[0].available;
     const paxIds = [pilot.id];
     for (const op of waiting) {
       if (op.id === pilot.id || (op.transportId !== null && op.transportId !== trId)) continue;
@@ -42,7 +52,7 @@ export function planOrbitalArrival(
       paxIds.push(op.id);
       available -= seats(op.id);
     }
-    return { trId, paxIds, pilotId: pilot.id, mvMode: "transport" as const };
+    return { trId, paxIds, pilotId: pilot.id, mvMode: "transport" as const, grounded };
   }
-  return { trId: null, paxIds: [first.id], pilotId: undefined, mvMode: "foot" as const };
+  return { trId: null, paxIds: [first.id], pilotId: undefined, mvMode: "foot" as const, grounded };
 }

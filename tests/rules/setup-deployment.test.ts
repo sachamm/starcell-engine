@@ -162,6 +162,40 @@ test("orbital manifests reserve companion seats and retain legacy flight allocat
   }
 });
 
+test("a pilot arriving independently cannot deliver a grounded ship past detection", async () => {
+  const sandbox = loadSandbox();
+  const campaign = {
+    ...sandbox,
+    scenarios: sandbox.scenarios.map(s => ({
+      ...s, startingForces: { ...s.startingForces, insurgent: {
+        ...s.startingForces.insurgent, possessionIds: ["bodyguard_bot"],
+      } },
+    })),
+    possessions: { ...sandbox.possessions,
+      transports: sandbox.possessions.transports.map(t => t.id === "tr_ins_explorer" ? { ...t, passengers: 1 } : t),
+    },
+  };
+  const session = createStarSystemSession(campaign, "scn_spark", "grounded");
+  const { insurgentClient: ins, hegemonyClient: heg } = session;
+  await submit(heg, "setup.placeForces");
+  await submit(ins, "setup.placeForces");
+  await submit(ins, "ops.begin_movement");
+  const ctx = (await ins.getView()).observed.visiblePrompts![0]!.context;
+  assert.deepEqual(ctx["groundedTransportIds"], ["tr_ins_explorer"]);
+  assert.equal(ctx["pilotId"], undefined);
+  assert.equal(ctx["transportId"], undefined);
+  assert.deepEqual((await heg.getView()).observed.visiblePrompts, []);
+  await submit(ins, "ops.move", { sharedLanding: true, destinationEnvironId: "env_05" });
+  await submit(ins, "ops.move", { done: true });
+  const board = session.host.getStateSnapshot().board!;
+  assert.equal(board.operatives["op_ins_01"]!.environId, "env_05");
+  assert.equal(board.operatives["op_ins_01"]!.transportId, null);
+  const ship = board.transports["tr_ins_explorer"]!;
+  assert.equal(ship.zone, "deck");
+  assert.equal(ship.ownerOperativeId, null);
+  assert.equal(ship.environId, null);
+});
+
 test("movement names the chosen operative, lets passengers stay behind and charges companions for seats", async () => {
   const sandbox = loadSandbox();
   const campaign = { ...sandbox, possessions: { ...sandbox.possessions,
