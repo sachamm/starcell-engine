@@ -223,6 +223,17 @@ export function extractDeploymentRoster(
     }
   }
   units.sort((a, b) => compareOrdinal(a.unitId, b.unitId));
+  // Give identical counters consistent call signs across the tray and map.
+  const byName = new Map<string, StagedUnitEntry[]>();
+  for (const unit of units) {
+    const group = byName.get(unit.name) ?? [];
+    group.push(unit);
+    byName.set(unit.name, group);
+  }
+  const displayUnits = units.map((unit) => {
+    const siblings = byName.get(unit.name)!;
+    return siblings.length < 2 ? unit : { ...unit, name: `${unit.name} · ${siblings.indexOf(unit) + 1}` };
+  });
 
   const operatives: StagedOperativeEntry[] = [];
   if (Array.isArray(ctx["stagingOperatives"])) {
@@ -268,8 +279,28 @@ export function extractDeploymentRoster(
     entersFromSpace,
     controlledPlanetIds,
     eligibleEnvironIds,
-    units,
+    units: displayUnits,
     operatives,
+  };
+}
+
+/**
+ * The initial observation can contain provisional operative locations.
+ * During setup the draft displays those pieces, so the underlying board
+ * must not count the same operatives a second time.
+ */
+export function deploymentMapState(observed: ObservedState, roster?: DeploymentRoster): ObservedState {
+  if (!roster || !observed.planets || roster.operatives.length === 0) return observed;
+  const staged = new Set(roster.operatives.map((op) => op.operativeId));
+  return {
+    ...observed,
+    planets: observed.planets.map((planet) => ({
+      ...planet,
+      environs: planet.environs.map((env) => ({
+        ...env,
+        operatives: env.operatives.filter((op) => op.role !== roster.role || !staged.has(op.id)),
+      })),
+    })),
   };
 }
 
@@ -390,6 +421,20 @@ export function createInitialDeploymentDraft(
   };
 }
 
+/** Shared by the map, list and roster, including previews for an unselected drag source. */
+export function unitPlacementBlock(
+  unit: StagedUnitEntry,
+  target: Pick<DeploymentEnvironSummary, "environType" | "totalMilCount" | "milCap" | "stagedUnitIds">,
+): string | null {
+  if (unit.environAffinity !== undefined && unit.environAffinity !== target.environType) {
+    return `Requires ${unit.environAffinity}`;
+  }
+  if (!target.stagedUnitIds.includes(unit.unitId) && target.totalMilCount >= target.milCap) {
+    return `Full ${target.totalMilCount}/${target.milCap} MIL`;
+  }
+  return null;
+}
+
 /**
  * Evaluates every environ on the board with live military stacking (`used / size`)
  * and unlimited operative staging counts, plus per-environ compatibility for the active selection.
@@ -466,21 +511,10 @@ export function evaluateDeploymentEnvirons(
         canAcceptSelected = false;
         rejectSelectedReason = ineligibleReason;
       } else if (selectedUnit !== undefined) {
-        if (
-          selectedUnit.environAffinity !== undefined &&
-          selectedUnit.environAffinity !== environType
-        ) {
-          canAcceptSelected = false;
-          rejectSelectedReason = `Requires ${selectedUnit.environAffinity}`;
-        } else {
-          const alreadyHere = draft.unitAssignments[selectedUnit.unitId] === env.id;
-          if (!alreadyHere && totalMilCount >= size) {
-            canAcceptSelected = false;
-            rejectSelectedReason = `Full ${totalMilCount}/${size} MIL`;
-          } else {
-            canAcceptSelected = true;
-          }
-        }
+        rejectSelectedReason = unitPlacementBlock(selectedUnit, {
+          environType, totalMilCount, milCap: size, stagedUnitIds,
+        });
+        canAcceptSelected = rejectSelectedReason === null;
       } else if (selectedOp !== undefined) {
         // Operatives have NO environ stacking cap!
         canAcceptSelected = selectedOp.lane === "mission_stack";
@@ -696,8 +730,8 @@ export function resetDeploymentDraft(
 }
 
 /**
- * Deterministic tactical auto-deployment respecting environ affinity, military stacking
- * (`<= size`), and spreading garrisons across controlled planets before stacking further.
+ * Fill remaining slots, preserving the player's placements. Spread garrisons
+ * across controlled planets before stacking further.
  */
 export function autoDeployForces(
   observed: ObservedState,
@@ -749,7 +783,10 @@ export function autoDeployForces(
   );
 
   // Build spread-first priority order: best environ per distinct controlled planet first
-  const seenPlanets = new Set<string>();
+  const assigned = Object.values(draft.unitAssignments);
+  const seenPlanets = new Set(
+    scoredEnvirons.filter((e) => assigned.includes(e.environId)).map((e) => e.planetId),
+  );
   const primaryPerPlanet = scoredEnvirons.filter((e) => {
     if (seenPlanets.has(e.planetId)) return false;
     seenPlanets.add(e.planetId);
@@ -763,10 +800,10 @@ export function autoDeployForces(
 
   const milUsed = new Map<string, number>();
   for (const e of scoredEnvirons) {
-    milUsed.set(e.environId, e.existingFriendly);
+    milUsed.set(e.environId, e.existingFriendly + assigned.filter((id) => id === e.environId).length);
   }
 
-  const nextUnits: Record<string, string> = {};
+  const nextUnits: Record<string, string> = { ...draft.unitAssignments };
   // Place terrain-constrained units first, then higher SP units, then ordinal ID
   const orderedUnits = [...roster.units].sort((a, b) => {
     const aConstrained = a.environAffinity !== undefined ? 0 : 1;
@@ -781,6 +818,7 @@ export function autoDeployForces(
   // Round-robin spread across controlled planets first when compatible
   let roundRobinCursor = 0;
   for (const unit of orderedUnits) {
+    if (nextUnits[unit.unitId] !== undefined) continue;
     const compatible = deployOrder.filter(
       (e) =>
         (unit.environAffinity === undefined || e.environType === unit.environAffinity) &&
@@ -800,11 +838,11 @@ export function autoDeployForces(
     }
   }
 
-  const nextOps: Record<string, string> = {};
+  const nextOps: Record<string, string> = { ...draft.operativeAssignments };
   const bestOpEnv = scoredEnvirons[0]?.environId;
   if (bestOpEnv !== undefined && planetById.size > 0) {
     for (const op of roster.operatives) {
-      if (op.lane === "mission_stack") {
+      if (op.lane === "mission_stack" && nextOps[op.operativeId] === undefined) {
         nextOps[op.operativeId] = bestOpEnv;
       }
     }

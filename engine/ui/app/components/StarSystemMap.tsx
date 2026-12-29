@@ -1,8 +1,12 @@
+import { useMoveTarget } from "./MoveTargets.js";
 import { useState } from "preact/hooks";
 import type { ObservedState, PublicCatalog, Role, VisiblePrompt } from "../../../core/client.js";
 import type { EnvironDef, PlanetDef } from "../../../core/campaign.js";
 import type { ObservedEnviron, ObservedPlanet } from "../../../core/projection/types.js";
-import type { DeploymentEnvironSummary } from "../../view-model/deployment.js";
+import {
+  DeploymentBanner, type DeploymentBoard, locationTarget, StagedPieces,
+} from "./DeploymentTargets.js";
+import { deploymentMapState } from "../../view-model/deployment.js";
 import { formatLoyaltyLevel } from "../../view-model/odds-card.js";
 import {
   buildEnvironTooltip,
@@ -13,15 +17,9 @@ import {
 import { PlanetGlobe } from "./PlanetGlobe.js";
 import { Tooltip } from "./Tooltip.js";
 
-export interface StarSystemMapDeploymentProps {
-  readonly active: boolean;
-  readonly entersFromSpace: boolean;
+export interface StarSystemMapDeploymentProps extends DeploymentBoard {
   readonly role: Role;
-  readonly selectedLabel: string | null;
   readonly selectedKind: "unit" | "operative" | null;
-  readonly summariesByEnvironId: Readonly<Record<string, DeploymentEnvironSummary>>;
-  readonly onClickEnvironForDeploy: (planetId: string, environId: string) => void;
-  readonly onOpenMobileStaging?: () => void;
 }
 
 export interface StarSystemMapProps {
@@ -203,6 +201,7 @@ function PlanetOrbitalRing({
   readonly onSelectEnviron: StarSystemMapProps["onSelectEnviron"];
   readonly deployment: StarSystemMapDeploymentProps | null;
 }) {
+  const moveTarget = useMoveTarget();
   const step = 360 / Math.max(1, planet.environs.length);
   return (
     <svg class="sp-orbital-svg" viewBox="0 0 220 220" role="group" aria-label={`${planetName} orbital ring map`}>
@@ -211,7 +210,8 @@ function PlanetOrbitalRing({
         const point = polarToCartesian(110, 110, 91, step * (index + 0.5));
         const name = envDefById.get(env.id)?.name ?? env.id;
         const target = deployment?.summariesByEnvironId[env.id];
-        const order = target?.eligible && deployment?.selectedLabel && !deployment.entersFromSpace
+        const move = moveTarget(env.id);
+        const order = "data-move-target" in move ? "Preview movement here" : target?.eligible && deployment?.selectedLabel && !deployment.entersFromSpace
           ? target.rejectSelectedReason ?? `Deploy ${deployment.selectedLabel}`
           : `Inspect, reaction ${reactionText(env.reactionStatus)}`;
         const select = () => onSelectEnviron(planet.id, env.id);
@@ -219,6 +219,7 @@ function PlanetOrbitalRing({
           <g
             key={env.id}
             class="sp-wedge"
+            {...locationTarget(deployment, target)} {...move}
             role="button"
             tabindex={0}
             aria-label={`${planetName} ${name}, ${order}`}
@@ -275,6 +276,7 @@ export function StarSystemMap({
   highlightTarget = false,
   deployment = null,
 }: StarSystemMapProps) {
+  const moveTarget = useMoveTarget();
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [zoom, setZoom] = useState<number>(100);
   const system = catalog.systems[0];
@@ -292,7 +294,7 @@ export function StarSystemMap({
   function selectLocation(planetId: string, environId: string) {
     if (deployment?.active && !deployment.entersFromSpace && deployment.selectedKind !== null &&
         deployment.summariesByEnvironId[environId]?.eligible) {
-      deployment.onClickEnvironForDeploy(planetId, environId);
+      if (deployment.editable) deployment.onClickEnvironForDeploy(planetId, environId);
     } else {
       onSelectEnviron(planetId, environId);
     }
@@ -345,37 +347,13 @@ export function StarSystemMap({
         </div>
       </div>
 
-      {deployment?.active && (
-        <div
-          class="sp-deploy-banner"
-          data-testid="map-deployment-banner"
-          data-space={deployment.entersFromSpace}
-          data-role={deployment.role}
-        >
-          <strong>
-            {deployment.entersFromSpace
-              ? "Operatives and transports enter from space on turn one. Military units stay in reserve."
-              : deployment.selectedLabel !== null
-                ? `${deployment.selectedLabel} · Choose a highlighted location to deploy`
-                : "Forces staged · Review placements before confirming deployment"}
-          </strong>
-          {deployment.onOpenMobileStaging !== undefined && (
-            <button
-              type="button"
-              class="sp-btn-xs sp-panel-drawer-toggle"
-              onClick={deployment.onOpenMobileStaging}
-            >
-              Staging Tray
-            </button>
-          )}
-        </div>
-      )}
+      {deployment?.active && <DeploymentBanner board={deployment} />}
 
       <div
         class="sp-map-stage"
         style={{ "--map-zoom": zoom / 100 }}
       >
-        {(observed.planets ?? []).map((planet, planetIndex) => {
+        {(deploymentMapState(observed, deployment?.roster).planets ?? []).map((planet, planetIndex) => {
           const planetDef = planetDefById.get(planet.id);
           const planetName = planetDef?.name ?? planet.id;
           const isExpandedCards = planet.environs.length >= 5;
@@ -498,27 +476,30 @@ export function StarSystemMap({
                     deployment?.selectedKind !== undefined &&
                     !deploySummary?.canAcceptSelected;
 
+                  const move = moveTarget(env.id);
                   const chips = buildEnvironChips(env);
                   const isExpanded = expanded.has(env.id);
                   const visibleChips = isExpanded || chips.length <= 4 ? chips : chips.slice(0, 3);
                   const statusLabel = reactionText(env.reactionStatus);
                   const terrainIcon = resolveTerrainIcon(envDef, assetMap);
                   return (
-                    <div class="sp-location" key={env.id}>
+                    <div class="sp-location" key={env.id} {...locationTarget(deployment, deploySummary)} {...move}>
                       <Tooltip
                         content={buildEnvironTooltip(env, envDef, catalog)}
-                        enabled={tooltipsEnabled}
+                        enabled={tooltipsEnabled && !deployEligible}
                       >
                         <button
                           type="button"
-                          class={`sp-environ-card${deployEligible ? deployBlocked ? " sp-environ-deploy-blocked" : " sp-environ-deploy-target" : ""}`}
+                          class={`sp-environ-card${deployEligible && deployment?.selectedLabel ? deployBlocked ? " sp-environ-deploy-blocked" : " sp-environ-deploy-target" : ""}`}
                           data-environ-id={env.id}
+                          data-terrain={envDef?.environType}
                           aria-description={deployEligible && deployment?.selectedLabel
                             ? deploySummary?.rejectSelectedReason ?? `Deploy ${deployment.selectedLabel}`
-                            : "Inspect location"}
+                            : "data-move-target" in move ? "Preview movement here" : "Inspect location"}
                           aria-pressed={env.id === selectedEnvironId}
                           onClick={() => selectLocation(planet.id, env.id)}
                         >
+                          {envDef && <span class="sp-terrain" aria-hidden="true" />}
                           <span class="sp-location-heading">
                             <span class="sp-location-number" aria-hidden="true">{envIndex + 1}</span>
                             <strong>{envName}</strong>
@@ -541,6 +522,9 @@ export function StarSystemMap({
                             )}
                           </span>
                           <span class="sp-chip-row">
+                            {deployBlocked && deploySummary?.rejectSelectedReason && (
+                              <span class="sp-deploy-blocked-reason">{deploySummary.rejectSelectedReason}</span>
+                            )}
                             {deployEligible && deploySummary &&
                               (deploySummary.stagedUnitIds.length > 0 || deploySummary.stagedOperativeIds.length > 0) && (
                                 <span class="sp-deploy-preview-chip" data-testid="environ-staged-preview">
@@ -552,10 +536,10 @@ export function StarSystemMap({
                                   ].filter(Boolean).join(" · ")}
                                 </span>
                               )}
-                            {chips.length === 0 ? (
+                            {chips.length === 0 && !deployBlocked ? (
                               deployEligible && deploySummary
                                 ? deploySummary.stagedUnitIds.length + deploySummary.stagedOperativeIds.length === 0 &&
-                                  <span class="sp-muted">{deployBlocked ? deploySummary.rejectSelectedReason : "No visible forces"}</span>
+                                  <span class={deployment?.selectedLabel ? "sp-deploy-here" : "sp-muted"}>{deployment?.selectedLabel ? "Deploy here" : "No visible forces"}</span>
                                 : <span class="sp-muted">No visible forces</span>
                             ) : (
                               visibleChips.map((chip) => (
@@ -583,6 +567,9 @@ export function StarSystemMap({
                           </span>
                         </button>
                       </Tooltip>
+                    {deployment && deploySummary?.eligible && (
+                      <StagedPieces board={deployment} target={deploySummary} />
+                    )}
                     {chips.length > 4 && (
                       <button
                         class="sp-btn-xs sp-force-toggle"

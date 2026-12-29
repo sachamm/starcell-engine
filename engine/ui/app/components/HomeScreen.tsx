@@ -33,20 +33,12 @@ export function HomeScreen({
 }: HomeScreenProps) {
   const [showCredits, setShowCredits] = useState(false);
 
-  const keyArtPath = campaign.manifest.assetRefs?.titleKeyArt;
-  const keyArtUrl = keyArtPath !== undefined ? assetMap[keyArtPath] : undefined;
+  const keyArtUrl = new URL("../../media/horizon.webp", import.meta.url).href;
   const recommendTutorial = autosave === null && !tutorialCompleted;
 
   return (
     <main class="sp-home-screen" aria-label={`${campaign.manifest.name} Main Menu`} data-testid="home-screen">
-      {keyArtUrl !== undefined && (
-        <img
-          src={keyArtUrl}
-          alt=""
-          aria-hidden="true"
-          class="sp-home-keyart"
-        />
-      )}
+      <img src={keyArtUrl} alt="" class="sp-home-keyart" />
       <div class="sp-home-scrim" aria-hidden="true" />
 
       <div class="sp-home-content">
@@ -108,7 +100,7 @@ export function HomeScreen({
             <section class="sp-section sp-home-credits" aria-label="Credits and licensing">
               <h4>Credits &amp; Clean-Room Guarantee</h4>
               <p class="sp-muted" style="margin:0;">
-                {`${campaign.manifest.name} (${campaign.manifest.license}) · Built on Starcell Engine (MIT). 100% original setting, prose, procedural audio, and sanitized vector artwork. Zero third-party assets or trademarks.`}
+                {`${campaign.manifest.name} (${campaign.manifest.license}) · Built on Starcell Engine (MIT). Original campaign illustrations, generated landscapes and music. Score · First Light.`}
               </p>
             </section>
           )}

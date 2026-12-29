@@ -98,20 +98,22 @@ export function OddsCard({
         </>
       )}
       {!hideCommitButton && onCommit !== undefined && (
-        <div class="sp-orders-commit">
+        <>
           {!commitAction.enabled && commitAction.disabledReason && (
             <p class="sp-muted">{commitAction.disabledReason}</p>
           )}
-          <button
-            type="button"
-            class="sp-btn-primary"
-            data-role={viewerRole}
-            disabled={!commitAction.enabled}
-            onClick={onCommit}
-          >
-            {commitAction.label}
-          </button>
-        </div>
+          <div class="sp-orders-commit">
+            <button
+              type="button"
+              class="sp-btn-primary"
+              data-role={viewerRole}
+              disabled={!commitAction.enabled}
+              onClick={onCommit}
+            >
+              {commitAction.label}
+            </button>
+          </div>
+        </>
       )}
     </section>
   );

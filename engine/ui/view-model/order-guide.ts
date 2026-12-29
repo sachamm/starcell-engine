@@ -62,9 +62,17 @@ export function orderGuide(prompt: VisiblePrompt, view: ObservedState, catalog: 
       return [`Choose a landing site for ${crew(catalog, members) || "the remaining operatives"}.`];
     }
     const others = members.filter(id => id !== pilot);
+    const arrivals = ctx["remainingArrivals"];
+    const following = Array.isArray(arrivals) ? arrivals.map(record => {
+      const name = crew(catalog, [record.operativeId]);
+      const ship = catalog.transports.find(t => t.id === record.transportId);
+      return ship ? name + " aboard " + ship.name : name;
+    }) : [];
     return [`${ship.name} · Pilot ${crew(catalog, [pilot])}`,
       `Passengers · ${crew(catalog, others) || "None"}`,
-      "The first available pilot takes unassigned passengers up to capacity. Choose where to land."];
+      ...(following.length ? ["Also arriving · " + following.join(", "),
+        "All flights land here. Detection is checked per ship. The forecast covers the lead flight."] :
+        ["The whole crew lands together. You can split up on later turns."])];
   }
 
   const envId = ctx["environId"];

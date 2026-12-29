@@ -1,4 +1,4 @@
-import { deepCloneJson } from "../canonical.js";
+import { compareOrdinal, deepCloneJson } from "../canonical.js";
 import type { DecisionKind, DecisionWindow, PendingDecision, VisiblePrompt } from "../decisions.js";
 import type { PromptId, Role } from "../ids.js";
 import type { GameState } from "../state.js";
@@ -26,7 +26,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "stagingUnits",
     "stagingOperatives",
   ]),
-  "setup.assignPossessions": new Set(["possessionIds", "operativeIds"]),
+  "setup.assignPossessions": new Set(["possessionIds", "operativeIds", "initialAssignments"]),
   "turn.heal": new Set(["environId", "eligibleHealerIds", "woundedOperativeIds"]),
   "ops.begin_movement": new Set([
     "planetId",
@@ -47,6 +47,7 @@ const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string
     "fromSpace",
     "movedEntityIds",
     "hasInTransitOperatives",
+    "remainingArrivals",
     "memberIds",
     "pilotId",
     "transportId",
@@ -427,7 +428,7 @@ function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unk
     return sanitizeStagingUnits(value);
   }
 
-  if (key === "stagingOperatives") {
+  if (key === "stagingOperatives" || key === "remainingArrivals") {
     return sanitizeStagingOperatives(value);
   }
 
@@ -544,6 +545,20 @@ export function projectPromptContext(
     if (!allowedKeys.has(key) || value === undefined) {
       continue;
     }
+    if (key === "initialAssignments") {
+      const items = rawContext["possessionIds"];
+      const recipients = rawContext["operativeIds"];
+      if (!Array.isArray(items) || !Array.isArray(recipients) ||
+          !value || typeof value !== "object" || Array.isArray(value)) continue;
+      const owners = new Map<string, string>();
+      for (const id of items) {
+        if (typeof id !== "string" || !id || !Object.hasOwn(value, id)) continue;
+        const owner = (value as Record<string, unknown>)[id];
+        if (typeof owner === "string" && owner && recipients.includes(owner)) owners.set(id, owner);
+      }
+      projected[key] = Object.fromEntries(owners);
+      continue;
+    }
     if (key === "eligibleUnitStrengths" || key === "unitStrengthById") {
       const ids = rawContext["eligibleUnitIds"];
       if (!Array.isArray(ids) || !value || typeof value !== "object" || Array.isArray(value)) continue;
@@ -599,7 +614,20 @@ export function projectPrompts(
     if (window.mode === "single") {
       if (window.prompt.role === viewerRole) {
         const exposedPromptId = seatPromptToken ?? window.prompt.promptId;
-        const projectedContext = projectPromptContext(window.prompt.kind, window.prompt.context);
+        let context = window.prompt.context;
+        // Derive the rest of the landing party only for the acting seat.
+        // Keep historical command prompts and their replay hashes unchanged.
+        if (window.prompt.kind === "ops.move" && state.turn === 1 && state.board &&
+            context["hasInTransitOperatives"] === true && Array.isArray(context["memberIds"])) {
+          const aboard = new Set(context["memberIds"]);
+          const remainingArrivals = Object.values(state.board.operatives)
+            .filter(op => op.role === viewerRole && op.lane === "in_transit" &&
+              !op.movedThisSegment && !aboard.has(op.id))
+            .sort((a, b) => compareOrdinal(a.id, b.id))
+            .map(op => ({ operativeId: op.id, lane: op.lane, transportId: op.transportId }));
+          if (remainingArrivals.length) context = { ...context, remainingArrivals };
+        }
+        const projectedContext = projectPromptContext(window.prompt.kind, context);
         return {
           pendingDecisions: [
             {

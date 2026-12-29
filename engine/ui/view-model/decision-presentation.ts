@@ -796,7 +796,7 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   "setup.assignPossessions": {
     title: "Assign Starting Possessions",
     commitLabel: "Confirm Possession Assignment",
-    description: "Distribute initial equipment and transports to your starting operatives.",
+    description: "Choose who carries each item. Ships stay with their starting pilots.",
   },
   "turn.heal": {
     title: "Start-of-Turn Active Healing",

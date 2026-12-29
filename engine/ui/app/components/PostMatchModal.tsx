@@ -47,11 +47,12 @@ export function PostMatchModal({
 }: PostMatchModalProps) {
   const modalRef = useRef<HTMLDivElement | null>(null);
   const [cursor, setCursor] = useState<number>(0);
+  const [keyEventsOnly, setKeyEventsOnly] = useState(false);
   const [playing, setPlaying] = useState<boolean>(false);
 
   useModalFocusTrap(open, modalRef, onClose, null, null);
 
-  const timeline = useMemo<readonly ReplayTimelineItem[]>(() => {
+  const allEvents = useMemo<readonly ReplayTimelineItem[]>(() => {
     const items: ReplayTimelineItem[] = [];
     const seen = new Set<number>();
     for (const ev of seededEvents) {
@@ -75,22 +76,26 @@ export function PostMatchModal({
     return items.sort((a, b) => a.seq - b.seq);
   }, [seededEvents, playbackLog, catalog]);
 
+  const timeline = keyEventsOnly
+    ? allEvents.filter(e => /combat|search|control|loyalty|rebellion|victory|eliminat|capture|concede/.test(e.kind))
+    : allEvents;
+
   useEffect(() => {
     if (open) {
       setCursor(Math.max(0, timeline.length - 1));
       setPlaying(false);
     }
-  }, [open, timeline.length]);
+  }, [open, timeline.length, keyEventsOnly]);
 
   useEffect(() => {
-    if (!playing || timeline.length === 0) return;
+    if (!open || !playing || timeline.length === 0) return;
     if (cursor >= timeline.length - 1) {
       setPlaying(false);
       return;
     }
     const t = window.setTimeout(() => setCursor((c) => Math.min(timeline.length - 1, c + 1)), 420);
     return () => window.clearTimeout(t);
-  }, [playing, cursor, timeline.length]);
+  }, [open, playing, cursor, timeline.length]);
 
   if (!open) {
     return null;
@@ -101,9 +106,9 @@ export function PostMatchModal({
   const winnerFaction = catalog.factions.find((f) => f.role === winnerRole);
   const winnerCrest = winnerFaction?.assetRefs?.crest ? assetMap[winnerFaction.assetRefs.crest] : undefined;
 
-  const combatCount = timeline.filter((e) => e.kind.includes("combat")).length;
-  const searchCount = timeline.filter((e) => e.kind.includes("search")).length;
-  const politicalChanges = timeline.filter(e =>
+  const combatCount = allEvents.filter((e) => e.kind.includes("combat")).length;
+  const searchCount = allEvents.filter((e) => e.kind.includes("search")).length;
+  const politicalChanges = allEvents.filter(e =>
     e.kind === "planet.loyalty_shifted" || e.kind === "planet.loyalty_set" || e.kind === "rebellion.started",
   ).length;
   const currentEntry = timeline[cursor] ?? null;
@@ -172,8 +177,10 @@ export function PostMatchModal({
 
         <section class="sp-section" aria-label="Role-filtered Replay Scrubber">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <h4>Role-Filtered Event Replay Scrubber</h4>
-            <span class="sp-pill">Your seat view only — zero hidden leaks</span>
+            <h4>Operation replay</h4>
+            <button type="button" aria-pressed={keyEventsOnly} onClick={() => setKeyEventsOnly(value => !value)}>
+              {keyEventsOnly ? "Show all events" : "Key events only"}
+            </button>
           </div>
           {timeline.length > 0 ? (
             <>
@@ -233,7 +240,7 @@ export function PostMatchModal({
               )}
             </>
           ) : (
-            <div class="sp-muted">No recorded events in this session.</div>
+            <div class="sp-muted">{keyEventsOnly ? "No key events in this replay." : "No recorded events in this session."}</div>
           )}
         </section>
 

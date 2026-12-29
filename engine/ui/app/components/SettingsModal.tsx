@@ -11,6 +11,7 @@ export interface SettingsModalProps {
   readonly tooltipsEnabled: boolean;
   readonly shortcutsEnabled: boolean;
   readonly shortcuts: ShortcutMap;
+  readonly onChangeMusic: (volume: number) => void;
   readonly onChangeAudioMuted: (muted: boolean) => void;
   readonly onChangeAudioVolume: (volume: number) => void;
   readonly onChangePlaybackSpeed: (speed: PlaybackSpeed) => void;
@@ -27,6 +28,7 @@ export function SettingsModal({
   tooltipsEnabled,
   shortcutsEnabled,
   shortcuts,
+  onChangeMusic,
   onChangeAudioMuted,
   onChangeAudioVolume,
   onChangePlaybackSpeed,
@@ -75,7 +77,7 @@ export function SettingsModal({
               checked={audioPrefs.muted}
               onChange={(e) => onChangeAudioMuted((e.currentTarget as HTMLInputElement).checked)}
             />
-            <span>Mute procedural UI &amp; cue audio</span>
+            <span>Mute all audio</span>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
             <span>Master Volume ({Math.round(audioPrefs.volume * 100)}%)</span>
@@ -90,6 +92,11 @@ export function SettingsModal({
                 onChangeAudioVolume(Number.parseFloat((e.currentTarget as HTMLInputElement).value))
               }
             />
+          </label>
+          <label style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+            <span>Music · First Light ({Math.round(audioPrefs.musicVolume * 100)}%)</span>
+            <input aria-label="Music Volume" type="range" min="0" max="1" step="0.05"
+              value={audioPrefs.musicVolume} onInput={e => onChangeMusic(e.currentTarget.valueAsNumber)} />
           </label>
         </section>
 

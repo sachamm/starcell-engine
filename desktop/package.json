@@ -13,8 +13,8 @@
     "dist:mac": "electron-builder --mac dmg zip"
   },
   "devDependencies": {
-    "electron": "^35.0.0",
-    "electron-builder": "^25.1.8"
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0"
   },
   "build": {
     "appId": "org.starcell.campaign",

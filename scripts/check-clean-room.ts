@@ -432,6 +432,20 @@ export function scanContentForCleanRoomViolations(
   return findings;
 }
 
+// Reviewed original engine artwork and score only. An edited file, renamed copy
+// or external campaign with the same paths must still fail the binary guard.
+const engineMedia = new Map([
+  ["engine/ui/media/dust.webp", "a5635b84c5acf369a04e078d25ad603fbc756c3700b8f4e6707f860f463ea348"],
+  ["engine/ui/media/first-light.mp3", "d96470125f391b82b74fdfa0abe61bcfe79d64e31efacdd0bffd1aa4bd86c6d1"],
+  ["engine/ui/media/horizon.webp", "857b3486b76723bb8c3464e356c7514fe54d746d74bb7f34632b8706ac243e38"],
+  ["engine/ui/media/terrain.webp", "3dcf2ff00bff88361c4a012bf5fc92ab4b82e9799bcadb8dda11cef2a08fbe84"],
+]);
+
+function approvedEngineMedia(mode: CleanRoomMode, file: string, contents: Buffer): boolean {
+  return mode === "engine" && engineMedia.has(file) &&
+    engineMedia.get(file) === createHash("sha256").update(contents).digest("hex");
+}
+
 const BINARY_MEDIA_EXTENSIONS = new Set([
   ".png",
   ".jpg",
@@ -571,6 +585,7 @@ export function runCleanRoomCheck(
     }
 
     const buf = readFileSync(abs);
+    if (approvedEngineMedia(mode, normalized, buf)) continue;
     if (buf.includes(0)) {
       findings.push(`${normalized}: unexpected tracked binary file (NUL bytes detected)`);
       continue;
@@ -598,6 +613,7 @@ export function runCleanRoomCheck(
       const abs = path.resolve(rootDir, normalized);
       const ext = path.extname(normalized).toLowerCase();
       const buf = readFileSync(abs);
+      if (approvedEngineMedia(mode, normalized, buf)) continue;
       if (buf.includes(0) || BINARY_MEDIA_EXTENSIONS.has(ext)) {
         findings.push(`${normalized}: unexpected untracked binary/media asset`);
         continue;

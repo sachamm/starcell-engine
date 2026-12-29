@@ -76,7 +76,6 @@ import {
 } from "./politics/state-helpers.js";
 import { resetPossessionPhaseCounters } from "./possessions/activation.js";
 import {
-  canOperativeHoldPossession,
   findEligibleEliteOfficerTransportRecipients,
   grantReplacementStandardTransport,
   rearrangePossessionsAndTransports,
@@ -516,12 +515,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             const rawMap =
               (input.action.payload["assignments"] as Readonly<Record<PossessionId, OperativeId>> | undefined) ??
               {};
-            let nextState = state;
-            const b = requireBoard(nextState);
-            const nextPoss = { ...b.possessions };
+            // The legal builder checks limits on the final allocation. Apply a swap
+            // as one order so neither recipient temporarily exceeds a carrying limit.
+            const nextPoss = { ...board.possessions };
             for (const [posId, targetOpId] of Object.entries(rawMap)) {
               const pos = nextPoss[posId];
-              const op = b.operatives[targetOpId];
+              const op = board.operatives[targetOpId];
               if (
                 pos !== undefined &&
                 (pos.zone === "deck" || pos.zone === "owned") &&
@@ -529,27 +528,15 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 op.role === "insurgent" &&
                 (op.lane === "mission_stack" || op.lane === "in_transit")
               ) {
-                const candidateState: GameState = {
-                  ...nextState,
-                  board: {
-                    ...b,
-                    possessions: {
-                      ...nextPoss,
-                      [posId]: { ...pos, zone: "owned", ownerOperativeId: targetOpId },
-                    },
-                  },
-                };
-                if (canOperativeHoldPossession(candidateState, targetOpId, posId, services.context)) {
-                  nextPoss[posId] = { ...pos, zone: "owned", ownerOperativeId: targetOpId };
-                }
+                nextPoss[posId] = { ...pos, zone: "owned", ownerOperativeId: targetOpId };
               }
             }
             state = {
-              ...nextState,
+              ...state,
               phase: "turn_start_heal",
               activeTurnRole: "insurgent",
               board: {
-                ...b,
+                ...board,
                 activeTurnPhase: "turn_start_heal",
                 possessions: nextPoss,
               },
@@ -710,7 +697,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               };
             }
 
-            // R2-P1-9: Wire setup.assignPossessions if scenario has unassigned starting possessions in deck
+            // Human seats may review auto-assigned gear. Older commands and AI
+            // seats still proceed directly when all starting gear has an owner.
             const updatedSetupState: GameState = {
               ...state,
               board: {
@@ -721,8 +709,9 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               },
             };
             const scenarioDef = findScenarioDef(services.context.campaign, state.scenarioId);
-            const unassignedStartingPoss = scenarioDef.startingForces.insurgent.possessionIds
-              .filter((pid) => board.possessions[pid]?.zone === "deck")
+            const startingItems = scenarioDef.startingForces.insurgent.possessionIds
+              .filter((pid) => board.possessions[pid]?.zone === "deck" ||
+                (payload["reviewPossessions"] === true && board.possessions[pid]?.zone === "owned"))
               .sort(compareOrdinal);
             const activeInsurgentOps = Object.values(nextOps)
               .filter(
@@ -732,11 +721,16 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               )
               .map((o) => o.id)
               .sort(compareOrdinal);
-            if (unassignedStartingPoss.length > 0 && activeInsurgentOps.length > 0) {
+            if (startingItems.length > 0 && activeInsurgentOps.length > 0) {
+              const initialAssignments = Object.fromEntries(startingItems.flatMap((id) => {
+                const owner = board.possessions[id]?.ownerOperativeId;
+                return owner && activeInsurgentOps.includes(owner) ? [[id, owner]] : [];
+              }));
               const prompted = makePrompt(updatedSetupState, "insurgent", "setup.assignPossessions", {
                 role: "insurgent",
-                possessionIds: unassignedStartingPoss,
+                possessionIds: startingItems,
                 operativeIds: activeInsurgentOps,
+                initialAssignments,
               });
               const allocated = makePhasePromptFrame(prompted.state);
               return {
@@ -943,7 +937,48 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             };
           };
 
+          const buildInTransitFrame = (
+            targetEnvId: EnvironId,
+            declaredItemIds: readonly PossessionId[] = [],
+            sharedLanding = false,
+          ): { readonly state: GameState; readonly frame: MovementFrame } | null => {
+            const flight = nextEntry(state);
+            if (!flight) return null;
+            const { trId, paxIds, mvMode } = flight;
+            const b2 = requireBoard(state);
+            const { frameId, allocators } = allocateFrameId(b2, "move");
+            return {
+              state: {
+                ...state,
+                board: { ...b2, allocators, ...(sharedLanding && { sharedLandingEnvironId: targetEnvId }) },
+              },
+              frame: {
+                kind: "movement",
+                frameId,
+                role: activeRole,
+                originEnvironId: null,
+                destinationEnvironId: targetEnvId,
+                cohortIds: [],
+                passengerIds: paxIds,
+                escortUnitIds: [],
+                transportId: trId,
+                mode: mvMode,
+                stage: "in_transit",
+                consumedMovementEntityIds: [],
+                declaredItemIds,
+              },
+            };
+          };
+
           if (input?.kind === "child_complete") {
+            // A single order covers every starting flight. Let the scheduler
+            // return here after each arrival, even if the lead ship was lost.
+            if (board.sharedLandingEnvironId !== undefined) {
+              const { sharedLandingEnvironId, ...finished } = board;
+              const next = buildInTransitFrame(sharedLandingEnvironId);
+              if (next) return { state: next.state, step: { kind: "continue", frame: next.frame } };
+              state = { ...state, board: finished };
+            }
             const prompted = makePrompt(state, activeRole, "ops.move", {
               role: activeRole,
               movedEntityIds: listMovedIds(state),
@@ -1046,35 +1081,6 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                 payload["pass"] === true ||
                 payload["select_move"] === "end_movement";
 
-              const buildInTransitFrame = (
-                targetEnvId: EnvironId,
-                declaredItemIds: readonly PossessionId[] = [],
-              ): { readonly state: GameState; readonly frame: MovementFrame } | null => {
-                const flight = nextEntry(state);
-                if (!flight) return null;
-                const { trId, paxIds, mvMode } = flight;
-                const b2 = requireBoard(state);
-                const { frameId, allocators } = allocateFrameId(b2, "move");
-                return {
-                  state: { ...state, board: { ...b2, allocators } },
-                  frame: {
-                    kind: "movement",
-                    frameId,
-                    role: activeRole,
-                    originEnvironId: null,
-                    destinationEnvironId: targetEnvId,
-                    cohortIds: [],
-                    passengerIds: paxIds,
-                    escortUnitIds: [],
-                    transportId: trId,
-                    mode: mvMode,
-                    stage: "in_transit",
-                    consumedMovementEntityIds: [],
-                    declaredItemIds,
-                  },
-                };
-              };
-
               if (!explicitDone) {
                 if (destEnvId === undefined || board.environs[destEnvId] === undefined) {
                   const prompted = makePrompt(state, activeRole, "ops.move", {
@@ -1115,7 +1121,9 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                   escortUnitIds.length === 0
                 ) {
                   if (state.turn === 1) {
-                    const inTransitBuilt = buildInTransitFrame(destEnvId, declaredItemIds);
+                    const inTransitBuilt = buildInTransitFrame(
+                      destEnvId, declaredItemIds, payload["sharedLanding"] === true,
+                    );
                     if (inTransitBuilt !== null) {
                       return {
                         state: inTransitBuilt.state,

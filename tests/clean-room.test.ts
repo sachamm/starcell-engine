@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
@@ -25,6 +26,25 @@ test("clean-room scanner passes across all git-tracked files in repository", () 
   const result = runCleanRoomCheck(process.cwd());
   assert.ok(result.scannedCount > 0);
   assert.deepEqual(result.findings, []);
+});
+
+test("engine media approval is restricted to reviewed bytes, the original path and engine mode", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "engine-media-"));
+  try {
+    const dir = path.join(root, "engine/ui/media");
+    mkdirSync(dir, { recursive: true });
+    const original = readFileSync("engine/ui/media/dust.webp");
+    const file = path.join(dir, "dust.webp");
+    writeFileSync(file, original);
+    const denylist = loadHashedDenylist(process.cwd());
+    assert.deepEqual(runCleanRoomCheck(root, { denylist }).findings, []);
+    assert.equal(runCleanRoomCheck(root, { denylist, mode: "campaign" }).findings.length, 1);
+    writeFileSync(path.join(dir, "renamed.webp"), original);
+    writeFileSync(file, original.subarray(0, 256));
+    assert.equal(runCleanRoomCheck(root, { denylist }).findings.length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("all schemas and examples/minimal-sandbox files pass clean-room scanning", () => {

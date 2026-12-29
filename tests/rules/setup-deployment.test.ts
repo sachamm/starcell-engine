@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import type { DecisionKind, SeatClient } from "../../engine/core/client.js";
 import { projectPromptContext } from "../../engine/core/projection/index.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
+import { listBoardingCandidates } from "../../engine/rules/legal/boarding.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
 
 function loadSandbox() {
@@ -12,6 +14,151 @@ function loadSandbox() {
   if (!loaded.ok) throw new Error("Failed to load minimal-sandbox");
   return loaded.value;
 }
+
+async function submit<R extends "insurgent" | "hegemony">(
+  client: SeatClient<R>, kind: DecisionKind, payload: Record<string, unknown> = {}, expected = true,
+) {
+  const { view, observed } = await client.getView();
+  const prompt = observed.visiblePrompts?.[0];
+  assert.equal(prompt?.kind, kind);
+  const result = await client.submit({
+    expectedView: view, promptId: prompt!.promptId, action: { kind, payload },
+  });
+  assert.equal(result.ok, expected, result.ok ? "Should have rejected the order" : result.message);
+  if (!result.ok) assert.equal(result.code, "INVALID_ACTION");
+}
+
+test("starting gear review is private, supports atomic swaps, and rejects overloading a recipient", async () => {
+  const sandbox = loadSandbox();
+  const campaign = { ...sandbox, scenarios: sandbox.scenarios.map(s => ({
+    ...s, startingForces: { ...s.startingForces, insurgent: {
+      ...s.startingForces.insurgent, possessionIds: ["bodyguard_bot", "mind_disruptor_bot"],
+    } },
+  })) };
+  const session = createStarSystemSession(campaign, "scn_spark", "gear");
+  const { hegemonyClient: heg, insurgentClient: ins } = session;
+  await submit(heg, "setup.placeForces", { reviewPossessions: true }, false);
+  await submit(heg, "setup.placeForces");
+  await submit(ins, "setup.placeForces", { reviewPossessions: true });
+  const { observed } = await ins.getView();
+  const ctx = observed.visiblePrompts?.[0]?.context;
+  assert.deepEqual(ctx?.["initialAssignments"], { bodyguard_bot: "op_ins_01", mind_disruptor_bot: "op_ins_02" });
+  assert.deepEqual((await heg.getView()).observed.visiblePrompts, []);
+  assert.deepEqual(projectPromptContext("setup.assignPossessions", {
+    possessionIds: ["a", "b"], operativeIds: ["x"],
+    initialAssignments: { a: "x", b: "hidden", leak: "x" },
+  })["initialAssignments"], { a: "x" });
+  await submit(ins, "setup.assignPossessions", { assignments: { bodyguard_bot: "op_ins_02" } }, false);
+  await submit(ins, "setup.assignPossessions", { assignments: { field_medikit: "op_ins_03" } }, false);
+  const swap = { bodyguard_bot: "op_ins_02", mind_disruptor_bot: "op_ins_01" };
+  await submit(ins, "setup.assignPossessions", { assignments: swap });
+  for (const [id, owner] of Object.entries(swap)) {
+    assert.equal(session.host.getStateSnapshot().board!.possessions[id]!.ownerOperativeId, owner);
+  }
+  const resumed = createStarSystemSession(campaign, "scn_spark", "gear");
+  await resumed.storageClient.importSave(await session.storageClient.exportSave());
+  assert.equal(resumed.host.getStateHash(), session.host.getStateHash());
+});
+
+test("one orbital order covers both flights and resumes through each optional detection window", async () => {
+  const sandbox = loadSandbox();
+  const campaign = {
+    ...sandbox,
+    possessions: {
+      ...sandbox.possessions,
+      transports: sandbox.possessions.transports.map(t =>
+        t.id === "tr_ins_uncapped_proto" ? { ...t, ownerOperativeId: "op_ins_04" } : t),
+    },
+  };
+  const ruleset = sandbox.scenarios.find(s => s.id === "scn_spark")!.ruleset;
+  const create = () => createStarSystemSession(campaign, "scn_spark", "flight", {
+    rulesetConfig: {
+      ...ruleset,
+      corrections: { ...ruleset.corrections, detectionDeclineMode: "optional_decline_clears_on_departure" },
+    },
+  });
+  async function deployed() {
+    const session = create();
+    await submit(session.hegemonyClient, "setup.placeForces");
+    await submit(session.insurgentClient, "setup.placeForces");
+    await submit(session.insurgentClient, "ops.begin_movement");
+    return session;
+  }
+  const session = await deployed();
+  const { observed, catalog } = await session.insurgentClient.getView();
+  const prompt = observed.visiblePrompts![0]!;
+  assert.deepEqual(prompt.context["remainingArrivals"], [
+    { operativeId: "op_ins_04", lane: "in_transit", transportId: "tr_ins_uncapped_proto" },
+  ]);
+  assert.deepEqual((await session.hegemonyClient.getView()).observed.visiblePrompts, []);
+  const legal = session.kernel.intents.legalFor(observed, prompt, catalog);
+  assert.equal(legal.mode, "composed");
+  const options = legal.builder.describe({}).options;
+  assert.ok(options.every(o => o.data?.["sharedLanding"] === true));
+  const landing = options.find(o => o.id === "env_05")!.data!;
+  await submit(session.insurgentClient, "ops.move", { ...landing, passengerIds: ["op_ins_02"] }, false);
+  await submit(session.insurgentClient, "ops.move", landing);
+  await submit(session.hegemonyClient, "base.detect", { attempt: false });
+  const resumed = create();
+  await resumed.storageClient.importSave(await session.storageClient.exportSave());
+  await submit(resumed.hegemonyClient, "base.detect", { attempt: false });
+  const board = resumed.host.getStateSnapshot().board!;
+  assert.equal(board.sharedLandingEnvironId, undefined);
+  const arrived = Object.values(board.operatives).filter(o => o.role === "insurgent" && o.lane !== "reserve");
+  assert.equal(arrived.length, 5);
+  assert.ok(arrived.every(o => o.environId === "env_05" && o.movedThisSegment));
+  assert.equal((await resumed.insurgentClient.getView()).observed.visiblePrompts?.[0]?.context["hasInTransitOperatives"], false);
+
+  // Legacy command logs specified destinations flight by flight.
+  const old = await deployed();
+  for (const destinationEnvironId of ["env_04", "env_01"]) {
+    await submit(old.insurgentClient, "ops.move", { destinationEnvironId });
+    await submit(old.hegemonyClient, "base.detect", { attempt: false });
+  }
+  const replay = create();
+  await replay.storageClient.importSave(await old.storageClient.exportSave());
+  assert.equal(replay.host.getStateHash(), old.host.getStateHash());
+  assert.equal(replay.host.getStateSnapshot().board!.operatives["op_ins_04"]!.environId, "env_01");
+});
+
+test("movement names the chosen operative, lets passengers stay behind and charges companions for seats", async () => {
+  const sandbox = loadSandbox();
+  const campaign = { ...sandbox, possessions: { ...sandbox.possessions,
+    transports: sandbox.possessions.transports.map(t => t.id === "tr_ins_explorer" ? { ...t, passengers: 3 } : t),
+  } };
+  const session = createStarSystemSession(campaign, "scn_flashpoint", "passengers");
+  const { insurgentClient: ins } = session;
+  await submit(session.hegemonyClient, "setup.placeForces");
+  await submit(ins, "setup.placeForces", { operativeEnvironId: "env_04" });
+  await submit(ins, "ops.begin_movement");
+  const { observed, catalog } = await ins.getView();
+  const prompt = observed.visiblePrompts![0]!;
+  const legal = session.kernel.intents.legalFor(observed, prompt, catalog);
+  assert.equal(legal.mode, "composed");
+  const options = legal.builder.describe({}).options;
+  const crew = listBoardingCandidates(observed, catalog, prompt, "op_ins_01");
+  assert.equal(crew[0]?.seats, 2);
+  const flight = options.find(o => o.id === "transport_op_ins_01_to_env_01")!.data!;
+  assert.deepEqual(flight["passengerIds"], ["op_ins_01", "op_ins_02"]);
+  const localFlight = options.find(o => o.id === "transport_op_ins_01_to_env_05")!.data!;
+  assert.ok(legal.builder.build(localFlight));
+  assert.match(options.find(o => o.id === "walk_op_ins_01_to_env_05")!.label, /Leave .* behind/);
+  for (const party of [
+    ["op_ins_01", "op_ins_02", "op_ins_03"],
+    ["op_ins_02"],
+    ["op_ins_01", "op_ins_01"],
+  ]) {
+    await submit(ins, "ops.move", { ...flight, passengerIds: party, cohortIds: party }, false);
+  }
+  const walk = options.find(o => o.id === "walk_op_ins_03_to_env_06")!.data!;
+  await submit(ins, "ops.move", walk);
+  assert.equal(session.host.getStateSnapshot().board!.operatives["op_ins_03"]!.environId, "env_06");
+  const party = ["op_ins_01", "op_ins_05"];
+  await submit(ins, "ops.move", { ...flight, passengerIds: party, cohortIds: party });
+  const ops = session.host.getStateSnapshot().board!.operatives;
+  assert.equal(ops["op_ins_02"]!.environId, "env_04");
+  assert.equal(ops["op_ins_05"]!.environId, "env_01");
+});
 
 test("setup.placeForces emits viewer-only staging context and leaks nothing to opponent", async () => {
   const campaign = loadSandbox();

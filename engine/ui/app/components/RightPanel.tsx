@@ -31,6 +31,7 @@ export interface RightPanelProps {
   readonly deploymentTabContent?: ComponentChildren;
   readonly openMobile: boolean;
   readonly activeTab: RightPanelTab;
+  readonly onLocate: (planetId: string, environId: string) => void;
   readonly onSelectTab: (tab: RightPanelTab) => void;
   readonly observed: ObservedState;
   readonly catalog: PublicCatalog;
@@ -55,6 +56,7 @@ export function RightPanel({
   openMobile,
   activeTab,
   onSelectTab,
+  onLocate,
   observed,
   catalog,
   queries = null,
@@ -111,6 +113,8 @@ export function RightPanel({
     p.environs.flatMap((e) =>
       e.operatives.map((op) => ({
         op,
+        planetId: p.id,
+        environId: e.id,
         planetName: planetDefs.get(p.id)?.name ?? p.id,
         environName:
           planetDefs.get(p.id)
@@ -194,8 +198,9 @@ export function RightPanel({
         {activeTab === "inspect" && !planet && <p class="sp-muted">No location selected.</p>}
         {activeTab === "inspect" && planet && (
           <>
-            <header class="sp-inspector-place">
-              {backdropUrl && <img src={backdropUrl} alt="" class="sp-planet-backdrop" />}
+            <header class="sp-inspector-place" data-terrain={sysEnv?.environType}>
+              {sysEnv && <span class="sp-terrain" aria-hidden="true" />}
+              {!sysEnv && backdropUrl && <img src={backdropUrl} alt="" class="sp-planet-backdrop" />}
               {environ && <div class="sp-inspector-kicker">{sysPlanet?.name ?? planet.id}</div>}
               <h2 aria-live="polite">{sysEnv?.name ?? environ?.id ?? sysPlanet?.name ?? planet.id}</h2>
               {sysEnv && (
@@ -374,7 +379,7 @@ export function RightPanel({
               <div class="sp-muted" style="font-size:12px;">No operatives match the active filter.</div>
             )}
 
-            {filteredOperatives.map(({ op, planetName, environName }) => {
+            {filteredOperatives.map(({ op, planetId, environId, planetName, environName }) => {
               const charDef = charById.get(op.id);
               const portrait = charDef?.assetRefs?.portrait ? assetMap[charDef.assetRefs.portrait] : undefined;
               const trpDef =
@@ -473,6 +478,11 @@ export function RightPanel({
                       })}
                     </div>
                   )}
+                  <button type="button" class="sp-roster-locate"
+                    aria-label={`Locate ${charDef?.name ?? op.id} at ${environName}`}
+                    onClick={() => onLocate(planetId, environId)}>
+                    Inspect {environName} →
+                  </button>
                 </div>
               );
             })}

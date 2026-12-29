@@ -362,7 +362,7 @@ export function buildLiveTutorialActionHint(
   switch (activePrompt.kind) {
     case "setup.placeForces":
       if (!observed.planets?.some((planet) => planet.actualController === role)) {
-        return "Confirm Orbital Staging, or open Review orders and choose Continue from space. Pick landing sites during movement.";
+        return "Choose Assign gear to equip the team yourself, or Confirm Orbital Staging to use the suggested loadout. Pick one landing site during movement.";
       }
       return role === "insurgent"
         ? "Choose a preferred starting location on a world you control."
@@ -373,7 +373,7 @@ export function buildLiveTutorialActionHint(
       return "Review any base repairs or choose Confirm Movement Start to proceed.";
     case "ops.move":
       return activePrompt.context["hasInTransitOperatives"] === true
-        ? "Open Review orders and pick a landing site. Check the crew and detection odds before committing each flight."
+        ? "Open Review orders and pick a landing site. All flights share a landing site. Check the crew and detection odds before committing."
         : "Move locally to clear detection, fly to a new planet or choose End Movement.";
     case "missions.drawOrStop":
       return "Open Review orders to draw a card. Stopping early costs all bonus draws here.";

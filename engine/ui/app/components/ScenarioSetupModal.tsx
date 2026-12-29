@@ -27,6 +27,7 @@ export interface ScenarioSetupModalProps {
   readonly assetMap: Readonly<Record<string, string>>;
   readonly variantCatalog: readonly UiVariantMeta[];
   readonly initialConfig: ScenarioSetupConfig;
+  readonly onLaunch: (config: ScenarioSetupConfig) => void;
   readonly onProceedToBriefing: (config: ScenarioSetupConfig) => void;
   readonly onClose: () => void;
 }
@@ -61,6 +62,7 @@ export function ScenarioSetupModal({
   assetMap,
   variantCatalog,
   initialConfig,
+  onLaunch,
   onProceedToBriefing,
   onClose,
 }: ScenarioSetupModalProps) {
@@ -111,6 +113,11 @@ export function ScenarioSetupModal({
   const playableStarSystemScenarios = scenarios.filter((s) => s.playable);
   const selectedScenario =
     playableStarSystemScenarios.find((s) => s.id === scenarioId) ?? playableStarSystemScenarios[0];
+
+  const config = selectedScenario && {
+    scenarioId: selectedScenario.id, role, aiDifficulty, aiPersonality,
+    seed: seed.trim(), tutorialEnabled, rulesetOverrides: overrides,
+  };
 
   const provMapPath =
     scenarios.find((s) => s.tier === "province")?.assetRefs?.scenarioMap ??
@@ -203,9 +210,11 @@ export function ScenarioSetupModal({
                   key={scn.id}
                   class={`sp-scenario-card${isSelected ? " sp-selected" : ""}${scn.playable ? "" : " sp-scenario-locked"}`}
                 >
-                  {art !== undefined && (
-                    <img src={art} alt="" aria-hidden="true" class="sp-scenario-thumb" />
-                  )}
+                  {scn.playable ? (
+                    <div class="sp-scenario-thumb sp-scene" data-terrain={scn.recommendedTutorial ? "urban" : "fire"}>
+                      <span class="sp-terrain" aria-hidden="true" />
+                    </div>
+                  ) : art && <img src={art} alt="" class="sp-scenario-thumb" />}
                   <div class="sp-launch-heading">
                     <h3>{scn.name}</h3>
                     {scn.recommendedTutorial ? (
@@ -406,25 +415,12 @@ export function ScenarioSetupModal({
             <>
               <strong aria-live="polite">{selectedScenario?.name}</strong>
               <button type="button" onClick={onClose}>Cancel</button>
-              <button
-                type="button"
-                class="sp-btn-primary"
-                data-role={role}
-                disabled={selectedScenario === undefined}
-                onClick={() => {
-                  if (selectedScenario === undefined) return;
-                  onProceedToBriefing({
-                    scenarioId: selectedScenario.id,
-                    role,
-                    aiDifficulty,
-                    aiPersonality,
-                    seed: seed.trim(),
-                    tutorialEnabled,
-                    rulesetOverrides: overrides,
-                  });
-                }}
-              >
-                Review Briefing →
+              <button type="button" disabled={!config} onClick={() => config && onProceedToBriefing(config)}>
+                Review Briefing
+              </button>
+              <button type="button" class="sp-btn-primary" data-role={role}
+                disabled={!config} onClick={() => config && onLaunch(config)}>
+                Deploy now →
               </button>
             </>
           ) : (

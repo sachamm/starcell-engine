@@ -15,6 +15,7 @@ export type AudioCue =
   | "defeat";
 
 export interface AudioPrefs {
+  readonly musicVolume: number;
   readonly muted: boolean;
   readonly volume: number; // 0..1
 }
@@ -23,21 +24,23 @@ const AUDIO_PREFS_KEY = "starcell_audio_prefs_v1";
 
 function loadAudioPrefs(): AudioPrefs {
   if (typeof window === "undefined") {
-    return { muted: false, volume: 0.35 };
+    return { muted: false, volume: 0.35, musicVolume: 0.35 };
   }
   try {
     const raw = window.localStorage.getItem(AUDIO_PREFS_KEY);
-    if (raw === null) return { muted: false, volume: 0.35 };
+    if (raw === null) return { muted: false, volume: 0.35, musicVolume: 0.35 };
     const parsed = JSON.parse(raw) as Partial<AudioPrefs>;
     return {
       muted: parsed.muted === true,
+      musicVolume: typeof parsed.musicVolume === "number" && Number.isFinite(parsed.musicVolume)
+        ? Math.max(0, Math.min(1, parsed.musicVolume)) : 0.35,
       volume:
         typeof parsed.volume === "number" && Number.isFinite(parsed.volume)
           ? Math.max(0, Math.min(1, parsed.volume))
           : 0.35,
     };
   } catch {
-    return { muted: false, volume: 0.35 };
+    return { muted: false, volume: 0.35, musicVolume: 0.35 };
   }
 }
 
@@ -54,6 +57,46 @@ class ProceduralUiAudio {
   #ctx: AudioContext | null = null;
   #prefs: AudioPrefs = loadAudioPrefs();
 
+  #score: HTMLAudioElement | undefined;
+  #started = false;
+
+  listenForPlayback() {
+    const start = () => {
+      this.#started = true;
+      this.#syncMusic();
+    };
+    const visibility = () => this.#syncMusic();
+    window.addEventListener("click", start);
+    window.addEventListener("keydown", start);
+    document.addEventListener("visibilitychange", visibility);
+    return () => {
+      window.removeEventListener("click", start);
+      window.removeEventListener("keydown", start);
+      document.removeEventListener("visibilitychange", visibility);
+      this.#started = false;
+      this.#score?.pause();
+    };
+  }
+
+  #syncMusic() {
+    const { musicVolume, volume, muted } = this.#prefs;
+    if (!this.#started || document.hidden || muted || !volume || !musicVolume) {
+      this.#score?.pause();
+      return;
+    }
+    const score = this.#score ??= new Audio(new URL("../media/first-light.mp3", import.meta.url).href);
+    score.loop = true;
+    score.volume = volume * musicVolume;
+    if (score.paused) void score.play().catch(() => undefined);
+  }
+
+  setMusicVolume(musicVolume: number): AudioPrefs {
+    this.#prefs = { ...this.#prefs, musicVolume: Math.max(0, Math.min(1, musicVolume)) };
+    saveAudioPrefs(this.#prefs);
+    this.#syncMusic();
+    return this.#prefs;
+  }
+
   getPrefs(): AudioPrefs {
     return this.#prefs;
   }
@@ -61,12 +104,14 @@ class ProceduralUiAudio {
   setMuted(muted: boolean): AudioPrefs {
     this.#prefs = { ...this.#prefs, muted };
     saveAudioPrefs(this.#prefs);
+    this.#syncMusic();
     return this.#prefs;
   }
 
   setVolume(volume: number): AudioPrefs {
     this.#prefs = { ...this.#prefs, volume: Math.max(0, Math.min(1, volume)) };
     saveAudioPrefs(this.#prefs);
+    this.#syncMusic();
     return this.#prefs;
   }
 
