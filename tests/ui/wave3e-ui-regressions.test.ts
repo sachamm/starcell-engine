@@ -668,3 +668,18 @@ test("combat checkboxes can clear or replace a posture shortcut's item before co
     assert.equal(intentKernel.validateIntent(observed, prompt, submitted, catalog).valid, true);
   }
 });
+
+test("a movement start without orders does not forecast an unrelated planet", () => {
+  const { kernel, state, queries } = makeLiveHarness();
+  const { observed, catalog } = new LocalGameHost(state, { kernel }).getRoleView("insurgent");
+  const prompt = { promptId: "start", role: "insurgent", kind: "ops.begin_movement", context: {} } as const;
+  const action = { kind: prompt.kind, payload: {} };
+  const label = resolveCommitButtonLabel(prompt.kind, "Commit", action);
+  const odds = buildLiveOddsCard(prompt, observed, catalog, queries, {}, action, label, true, null);
+  assert.equal(odds.commitAction.label, "Begin movement without changes");
+  assert.equal(odds.outcomeBar.percentage, null);
+  assert.doesNotMatch(odds.working.title, /Planetary Control/);
+  assert.equal(resolveCommitButtonLabel(prompt.kind, "Commit", {
+    ...action, payload: { placements: [{ reinforcementId: "unit1", environId: "env_02" }] },
+  }), "Commit");
+});

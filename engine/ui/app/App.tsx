@@ -630,6 +630,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       lastDeployKeyRef.current = null;
       setDeploymentDraft(null);
       setDeploymentSubmitting(false);
+      setRightPanelOpenMobile(false);
       setRightTab((prev) => (prev === "deploy" ? "inspect" : prev));
     }
   }, [deploymentEpoch, deploymentRoster, activePrompt?.promptId, observed, catalog]);
@@ -1287,7 +1288,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   }, [activePrompt, drawerOpen]);
 
   useEffect(() => {
-    if (!playback.inputUnlocked || activePrompt === null || drawerOpen || helpOpen || screen !== "game") {
+    if (!playback.inputUnlocked || activePrompt === null || drawerOpen || helpOpen || rightPanelOpenMobile || screen !== "game") {
       return;
     }
     const trigger = openDrawerTriggerRef.current;
@@ -1298,7 +1299,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     if (activeEl === actionBarRef.current || activeEl === document.body) {
       trigger.focus();
     }
-  }, [playback.inputUnlocked, activePrompt?.promptId, drawerOpen, helpOpen, screen]);
+  }, [playback.inputUnlocked, activePrompt?.promptId, drawerOpen, helpOpen, rightPanelOpenMobile, screen]);
 
   const sharedModals = (
     <>

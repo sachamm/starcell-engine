@@ -91,3 +91,22 @@ test("order review preserves staged forces across inspection, shortcuts and comp
   await expect(review).toBeFocused();
   await expect(page.getByTestId("aria-live-region")).toHaveAttribute("data-submit-seq", "0");
 });
+
+test("keyboard confirmation closes compact staging before the next prompt", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/?mode=live&scenario=scn_spark&role=insurgent");
+  await page.getByRole("button", { name: "Staging Tray" }).click();
+  const dialog = page.getByRole("dialog");
+  const confirm = dialog.getByTestId("deployment-confirm-btn");
+  await expect(confirm).toBeEnabled();
+  await confirm.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("aria-live-region")).toHaveAttribute("data-submit-seq", "1");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator(".sp-right-panel")).toBeHidden();
+  await expect(page.locator("footer.sp-action-bar .sp-btn-primary")).toBeEnabled();
+  await expect(page.locator("button:focus")).toHaveCount(1);
+  await page.keyboard.press("d");
+  await expect(dialog).toHaveCount(1);
+  await expect(dialog).toHaveAttribute("data-decision-kind", /.+/);
+});

@@ -692,6 +692,12 @@ export function resolveCommitButtonLabel(
       if (p["searchType"] === "military") return "Launch Military Search";
       if (p["searchType"] === "operative") return "Launch Operative Search";
       return fallbackCommitLabel;
+    case "ops.begin_movement":
+      return !p["repairBaseId"] &&
+        !(Array.isArray(p["placements"]) && p["placements"].length) &&
+        !(Array.isArray(p["voluntaryReductions"]) && p["voluntaryReductions"].length)
+        ? "Begin movement without changes"
+        : fallbackCommitLabel;
     case "ops.move":
       return p["done"] === true || p["pass"] === true ? "End Movement" : "Commit Move Order";
     case "missions.assign":
@@ -1578,7 +1584,7 @@ export function buildLiveOddsCard(
 
   // Fallback for setup, begin_movement, reorganize, and control-oriented prompts:
   // drive from real explainPlanetControl query when a planetId is known.
-  const fallbackPlanetId = targetPlanetId ?? observed.planets?.[0]?.id ?? null;
+  const fallbackPlanetId = targetPlanetId;
   if (fallbackPlanetId !== null) {
     const controlPreview = queries.explainPlanetControl(observed, catalog, fallbackPlanetId);
     if (controlPreview.kind === "exact") {
@@ -1619,7 +1625,9 @@ export function buildLiveOddsCard(
 
   return buildUnavailablePreviewCard(
     prompt.kind,
-    "Review options above and commit your decision.",
+    prompt.kind === "ops.begin_movement" && enabled
+      ? "Confirm to finish base and reinforcement orders and begin movement."
+      : "Review your selections before confirming.",
     commitLabel,
     enabled,
     disabledReason,

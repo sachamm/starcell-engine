@@ -555,8 +555,7 @@ export function DecisionDrawer({
               continueVariant,
             );
 
-  // Control previews can refer to the first visible planet when an order has no destination.
-  // Name that planet explicitly and keep it distinct from projected action outcomes.
+  // Name the order's planet to distinguish current control from projected outcomes.
   const controlPlanet = catalog.systems
     .flatMap((system) => system.planets)
     .find((planet) => previewModel.working.title === `Planetary Control (${planet.id})`);
