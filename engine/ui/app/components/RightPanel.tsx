@@ -1,3 +1,4 @@
+import type { ComponentChildren } from "preact";
 import { useRef, useState } from "preact/hooks";
 import type { EventLogEntry, ObservedState, PublicCatalog } from "../../../core/client.js";
 import { explainPlanetControl, type RulesQuerySet } from "../../../rules/queries/index.js";
@@ -20,12 +21,14 @@ import {
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
 import { Tooltip } from "./Tooltip.js";
 
-export type RightPanelTab = "inspect" | "roster" | "log";
+export type RightPanelTab = "deploy" | "inspect" | "roster" | "log";
 
 export interface RightPanelProps {
   readonly onCloseMobile: () => void;
   readonly returnFocusEl: HTMLElement | SVGElement | null;
   readonly fallbackFocusEl: HTMLElement | null;
+  readonly showDeployTab?: boolean;
+  readonly deploymentTabContent?: ComponentChildren;
   readonly openMobile: boolean;
   readonly activeTab: RightPanelTab;
   readonly onSelectTab: (tab: RightPanelTab) => void;
@@ -41,9 +44,11 @@ export interface RightPanelProps {
   readonly highlightTarget?: boolean;
 }
 
-const tabs = ["inspect", "roster", "log"] as const;
+
 
 export function RightPanel({
+  showDeployTab = false,
+  deploymentTabContent = null,
   onCloseMobile,
   returnFocusEl,
   fallbackFocusEl,
@@ -63,6 +68,9 @@ export function RightPanel({
 }: RightPanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(openMobile, panelRef, onCloseMobile, returnFocusEl, fallbackFocusEl);
+  const tabs: readonly RightPanelTab[] = showDeployTab
+    ? ["deploy", "inspect", "roster", "log"]
+    : ["inspect", "roster", "log"];
   const [rosterFilter, setRosterFilter] = useState<"all" | "friendly" | "enemy" | "detected" | "wounded">("all");
   const [logFilter, setLogFilter] = useState<"all" | "combat" | "missions" | "politics" | "movement">("all");
 
@@ -144,6 +152,7 @@ export function RightPanel({
           {tabs.map((tab, index) => (
             <button
               key={tab}
+              data-testid={`right-tab-${tab}`}
               id={`inspector-${tab}`}
               type="button"
               role="tab"
@@ -176,6 +185,7 @@ export function RightPanel({
         aria-labelledby={`inspector-${activeTab}`}
         tabIndex={0}
       >
+        {activeTab === "deploy" && showDeployTab && deploymentTabContent}
         {activeTab === "inspect" && !planet && <p class="sp-muted">No location selected.</p>}
         {activeTab === "inspect" && planet && (
           <>

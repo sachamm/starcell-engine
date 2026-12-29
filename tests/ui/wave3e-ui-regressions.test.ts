@@ -14,6 +14,7 @@ import {
   isPassLikeAction,
   resolveCommitButtonLabel,
   resolveComposedBuilder,
+  selectComposedOption,
   encodeTrustedSoloSaveEnvelope,
   isTriggerSuppressedForTurn,
   listEligibleDrawerItemIds,
@@ -627,4 +628,43 @@ test("clearing a hiding declaration never submits a previously selected item", (
   const submitted = attachDeclaredItemsToAction(none.action!, selected, true);
   assert.deepEqual(submitted.payload["declaredItemIds"], []);
   assert.equal(intentKernel.validateIntent(observed, prompt, submitted, catalog).valid, true);
+});
+
+test("combat checkboxes can clear or replace a posture shortcut's item before commit", () => {
+  const { kernel, state, intentKernel } = makeLiveHarness();
+  const b = state.board!;
+  const host = new LocalGameHost({
+    ...state, phase: "search", board: {
+      ...b,
+      operatives: {
+        ...b.operatives,
+        op_ins_01: { ...b.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" },
+      },
+      possessions: {
+        ...b.possessions,
+        personal_shield: { ...b.possessions["personal_shield"]!, zone: "owned", ownerOperativeId: "op_ins_01" },
+        bodyguard_bot: { ...b.possessions["bodyguard_bot"]!, zone: "owned", ownerOperativeId: "op_ins_01" },
+      },
+    },
+  }, { kernel });
+  const { observed, catalog } = host.getRoleView("insurgent");
+  const prompt = {
+    promptId: "posture", role: "insurgent", kind: "opcombat.posture",
+    context: { environId: "env_01", defenderIds: ["op_ins_01"] },
+  } as const;
+  const legal = intentKernel.legalFor(observed, prompt, catalog);
+  assert.equal(legal.mode, "composed");
+  const { step, options } = legal.builder.describe({});
+  const shortcut = options.find((o) => o.id === "stand_with_personal_shield")!;
+  const draft = selectComposedOption(
+    createEmptyComposedDraftState(), step, shortcut.id, shortcut.label, shortcut.data,
+  );
+  for (const checked of [[], ["bodyguard_bot"]]) {
+    const resolved = resolveComposedBuilder(legal.builder, draft, checked, true);
+    assert.deepEqual(resolved.draft["declaredItemIds"], checked);
+    assert.deepEqual(resolved.action?.payload["declaredItemIds"], checked);
+    const submitted = attachDeclaredItemsToAction(resolved.action!, checked, true);
+    assert.deepEqual(submitted.payload["declaredItemIds"], checked);
+    assert.equal(intentKernel.validateIntent(observed, prompt, submitted, catalog).valid, true);
+  }
 });

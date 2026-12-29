@@ -209,3 +209,13 @@
   z-index: 29;
 }
 .sp-inspector-close { order: 1; }
+
+.sp-panel-body .sp-deploy-header {
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--sp-border);
+  padding: 14px 16px;
+}
+.sp-panel-body .sp-deploy-toolbar { margin-inline: 12px; }
+.sp-panel-body .sp-deploy-footer { padding: 8px 12px; }
+.sp-panel-body .sp-deploy-card { width: 100%; }

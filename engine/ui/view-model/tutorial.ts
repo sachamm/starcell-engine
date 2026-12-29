@@ -56,8 +56,9 @@ export const TUTORIAL_CHAPTERS: readonly TutorialChapter[] = [
       "Control starts with where you anchor your military units and operatives. Environ Size (1–3) sets how many Action Deck cards you draw during missions, and Resource Rating determines uprising strength.",
     keyRule: "Hegemony deploys first; Insurgent deploys second. A side controlling 0 planets enters from space on Turn 1.",
     bulletPoints: [
+      "Click highlighted environs on the Star System map — or use the Deploy staging panel — to split units and operatives.",
+      "Military stacking caps (≤ Environ Size) apply strictly to military units per side; operatives and transports have no stacking cap.",
       "Size 3 environs draw 3 ordinary Action Deck cards — huge value for diplomacy, coups, or sabotage.",
-      "Mobile units can reposition later; Militia remain static planetary garrisons.",
       "Unrevealed opposing mobile units appear strictly as uniform '?' concealed stacks.",
     ],
     focusTarget: "map",

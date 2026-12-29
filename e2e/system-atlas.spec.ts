@@ -69,3 +69,25 @@ test("space entry has no ground targets and controlled placement previews the ch
   await dialog.getByRole("button", { name: "Back" }).click();
   await expect(dialog.getByTestId("deployment-review")).toHaveText("Automatic deployment");
 });
+
+test("order review preserves staged forces across inspection, shortcuts and compact mode", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/?mode=live&scenario=scn_spark&role=hegemony");
+  const progress = page.getByTestId("deployment-progress");
+  const inspect = page.getByTestId("right-tab-inspect");
+  const review = page.locator("footer.sp-action-bar .sp-btn-primary");
+  await page.locator(".sp-wedge").first().focus();
+  await page.keyboard.press("Enter");
+  await expect(progress).toContainText(/^1\//);
+  await inspect.click();
+  await page.keyboard.press("d");
+  await expect(progress).toContainText(/^1\//);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await inspect.click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await review.click();
+  await expect(page.getByRole("dialog").getByTestId("deployment-progress")).toContainText(/^1\//);
+  await page.keyboard.press("Escape");
+  await expect(review).toBeFocused();
+  await expect(page.getByTestId("aria-live-region")).toHaveAttribute("data-submit-seq", "0");
+});

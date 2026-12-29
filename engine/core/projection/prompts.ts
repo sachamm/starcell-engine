@@ -14,7 +14,18 @@ export interface PromptProjectionOptions {
 }
 
 const PROMPT_CONTEXT_ALLOWLIST: Readonly<Record<DecisionKind, ReadonlySet<string>>> = {
-  "setup.placeForces": new Set(["scenarioId", "planetId", "environId", "remainingUnits", "phase"]),
+  "setup.placeForces": new Set([
+    "scenarioId",
+    "planetId",
+    "environId",
+    "remainingUnits",
+    "phase",
+    "controlledPlanetIds",
+    "eligibleEnvironIds",
+    "entersFromSpace",
+    "stagingUnits",
+    "stagingOperatives",
+  ]),
   "setup.assignPossessions": new Set(["possessionIds", "operativeIds"]),
   "turn.heal": new Set(["environId", "eligibleHealerIds", "woundedOperativeIds"]),
   "ops.begin_movement": new Set([
@@ -248,6 +259,7 @@ const BOOLEAN_PROMPT_KEYS = new Set([
   "reservePoolNonEmpty",
   "possessionDeckNonEmpty",
   "activeOperativesLteStartingCount",
+  "entersFromSpace",
   "exhausted",
   "willLiftRestrictions",
 ]);
@@ -258,6 +270,7 @@ const STRING_ARRAY_PROMPT_KEYS = new Set([
   "remainingGroupIds",
   "combatCaptiveIds",
   "possessionIds",
+  "controlledPlanetIds",
   "operativeIds",
   "eligibleHealerIds",
   "woundedOperativeIds",
@@ -341,9 +354,78 @@ function sanitizeDueReinforcements(value: unknown): unknown {
   return out;
 }
 
+function sanitizeStagingUnits(value: unknown): unknown {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const out: { readonly unitId: string; readonly templateId: string; readonly concealed: boolean }[] = [];
+  for (const item of value) {
+    if (out.length >= 500) {
+      break;
+    }
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const unitId = rec["unitId"];
+    const templateId = rec["templateId"];
+    const concealed = rec["concealed"];
+    if (
+      typeof unitId === "string" &&
+      unitId.length > 0 &&
+      typeof templateId === "string" &&
+      templateId.length > 0 &&
+      typeof concealed === "boolean"
+    ) {
+      out.push({ unitId, templateId, concealed });
+    }
+  }
+  return out;
+}
+
+function sanitizeStagingOperatives(value: unknown): unknown {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const out: {
+    readonly operativeId: string;
+    readonly lane: "mission_stack" | "in_transit";
+    readonly transportId: string | null;
+  }[] = [];
+  for (const item of value) {
+    if (out.length >= 200) {
+      break;
+    }
+    if (item === null || typeof item !== "object" || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const operativeId = rec["operativeId"];
+    const lane = rec["lane"];
+    const transportId = rec["transportId"];
+    if (
+      typeof operativeId === "string" &&
+      operativeId.length > 0 &&
+      (lane === "mission_stack" || lane === "in_transit") &&
+      (transportId === null || (typeof transportId === "string" && transportId.length > 0))
+    ) {
+      out.push({ operativeId, lane, transportId });
+    }
+  }
+  return out;
+}
+
 function sanitizePromptContextValue(key: string, value: unknown, depth = 0): unknown {
   if (depth > 4) {
     return undefined;
+  }
+
+  if (key === "stagingUnits") {
+    return sanitizeStagingUnits(value);
+  }
+
+  if (key === "stagingOperatives") {
+    return sanitizeStagingOperatives(value);
   }
 
   if (key === "targetKind") {

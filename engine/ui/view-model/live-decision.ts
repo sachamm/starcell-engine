@@ -274,9 +274,12 @@ export function decodeTrustedSoloSaveEnvelope(raw: string): TrustedSoloSaveEnvel
 }
 
 /** Setup accepts a preference only on a planet the acting side controls. */
-export function deploymentLocations(observed: ObservedState, role: Role): ReadonlySet<string> {
+export function deploymentLocations(observed: ObservedState, prompt: VisiblePrompt): ReadonlySet<string> {
+  if (prompt.context["entersFromSpace"] === true) return new Set();
+  const projected = prompt.context["eligibleEnvironIds"];
+  if (Array.isArray(projected)) return new Set(asStringArray(projected));
   return new Set((observed.planets ?? [])
-    .filter((planet) => planet.actualController === role)
+    .filter((planet) => planet.actualController === prompt.role)
     .flatMap((planet) => planet.environs.map((env) => env.id)));
 }
 
@@ -422,6 +425,9 @@ export function attachDeclaredItemsToDraft(
 ): Record<string, unknown> {
   if (draft["declare_hiding_items"] === "none") {
     return { ...draft, declaredItemIds: [] };
+  }
+  if (includeItems && draft["set_combat_posture"] !== undefined) {
+    return { ...draft, declaredItemIds: [...declaredItemIds] };
   }
   if (!includeItems || declaredItemIds.length === 0) {
     return { ...draft };
@@ -719,7 +725,7 @@ export function attachDeclaredItemsToAction(
   optOutTriggerKey?: string | null,
 ): GameAction {
   const nextPayload: Record<string, unknown> = { ...action.payload };
-  if (action.kind === "search.respond" && includeItems) {
+  if ((action.kind === "search.respond" || action.kind === "opcombat.posture") && includeItems) {
     nextPayload["declaredItemIds"] =
       nextPayload["declare_hiding_items"] === "none" ? [] : [...declaredItemIds];
   } else if (includeItems && declaredItemIds.length > 0) {

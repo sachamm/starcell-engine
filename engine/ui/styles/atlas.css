@@ -356,3 +356,33 @@
   padding: 12px 6px;
 }
 .sp-left-rail .sp-section + .sp-section { border-top: 1px solid var(--sp-border); }
+
+/* Keep the placement meter in the terrain line so the map stays aligned. */
+.sp-map-wrapper .sp-deploy-banner {
+  margin: 4px 0 0;
+  padding: 5px 10px;
+  font-size: 13px;
+  border-width: 0 0 0 3px;
+  border-radius: 0;
+}
+.sp-environ-card.sp-environ-deploy-target { box-shadow: inset 3px 0 var(--sp-ready); }
+.sp-environ-card.sp-environ-deploy-blocked { box-shadow: inset 3px 0 var(--sp-alert); }
+.sp-map-wrapper .sp-planet-deploy-ineligible { opacity: 1; }
+.sp-map-wrapper .sp-planet-deploy-eligible .sp-planet-header { border-color: var(--sp-ready); }
+.sp-location-details .sp-deploy-meter { margin-left: auto; }
+@media (min-width: 920px) and (min-height: 660px) {
+  .sp-deploy-banner + .sp-map-stage .sp-sky {
+    height: calc(clamp(106px, 100vh - 619px, 285px) * var(--map-zoom));
+  }
+}
+
+@media (min-width: 920px) and (max-height: 760px) {
+  .sp-deploy-banner + .sp-map-stage .sp-sky::before { max-width: 182px; }
+}
+
+@media (min-width: 1280px) {
+  .sp-map-wrapper .sp-deploy-banner[data-space="true"] { display: none; }
+  .sp-deploy-banner[data-space="true"] + .sp-map-stage .sp-sky {
+    height: min(calc(clamp(136px, 100vh - 578px, 300px) * var(--map-zoom)), 23em);
+  }
+}
