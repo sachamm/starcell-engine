@@ -23,7 +23,7 @@
 
 .sp-orders-head > div { flex: 1; }
 .sp-orders-head h2 { font-size: 1.55rem; line-height: 1.2; margin: 4px 0 0; }
-.sp-orders-head button:last-child { font-size: 1.5rem; padding: 0; }
+.sp-orders-head > button:last-child { font-size: 1.5rem; padding: 0; }
 .sp-orders .sp-orders-kicker {
   font: 600 0.85rem/1.4 var(--sp-font-mono);
   color: var(--sp-gold);
@@ -155,19 +155,30 @@
 .sp-orders .sp-knowledge-row { flex-wrap: wrap; color: var(--sp-text-muted); }
 .sp-orders-odds { margin: 8px 0 0; font-variant-numeric: tabular-nums; }
 .sp-orders-odds div { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.sp-orders-odds div[data-zero="true"] { opacity: 0.58; }
 .sp-orders-odds dd { margin: 0; }
-.sp-orders-odds i { display: inline-block; width: 9px; height: 9px; margin-right: 8px; }
+.sp-orders-odds i { display: inline-block; width: 9px; height: 9px; margin-right: 8px; border-radius: 2px; }
+.sp-odds-bar-seg-ready { background: #3fd1a8; }
+.sp-odds-bar-seg-muted { background: #30455a; }
 .sp-orders-commit button.sp-btn-primary {
   width: 100%;
-  min-height: 48px;
+  min-height: 44px;
   background: var(--sp-gold);
   border: 1px solid var(--sp-gold);
   color: var(--sp-ink-dark);
-  font-size: 1.08rem;
+  font-size: 1.04rem;
+  font-weight: 700;
   white-space: normal;
 }
 
-.sp-orders-commit button.sp-btn-primary:enabled:hover { background: var(--sp-text); }
+.sp-orders-commit button.sp-btn-primary:enabled:hover {
+  background: #ffc55e;
+  border-color: #ffe0a3;
+}
+.sp-orders-commit button.sp-btn-primary[data-role="hegemony"]:enabled:hover {
+  background: #8cc4ff;
+  border-color: #c7e2ff;
+}
 .sp-orders-commit button.sp-btn-primary:disabled {
   opacity: 1;
   background: var(--sp-surface);

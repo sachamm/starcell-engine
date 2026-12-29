@@ -39,11 +39,18 @@ function currentStep(phase: string, prompt: VisiblePrompt | null) {
   if (phase === "opcombat") return "search";
   if (phase !== "mission" && phase !== "missions") return phase;
   switch (prompt?.kind) {
+    case "missions.rearrange":
+    case "camp.sweep": return "mission";
     case "missions.chooseEnviron":
     case "missions.assign": return "assign";
     case "missions.drawOrStop":
     case "missions.bankOrContinue":
-    case "missions.chooseTarget": return "draw";
+    case "missions.chooseTarget":
+    case "event.chooseOption":
+    case "event.chooseForce":
+    case "rebellion.purchase":
+    case "rebellion.attack":
+    case "reward.assign": return "draw";
     case "missions.bonusOrder": return "bonus";
     default: return "mission";
   }
@@ -67,9 +74,12 @@ export function TurnSequence({ observed, prompt, tooltips }: {
     return () => resize.disconnect();
   }, [current]);
   if (observed.phase === "game_over") return <strong>Operation complete</strong>;
+  const visibleSequence = observed.turn >= 1 && current !== "setup"
+    ? sequence.filter(([id]) => id !== "setup")
+    : sequence;
   return (
     <ol ref={rail} class="sp-phase-steps" aria-label="Turn phases">
-      {sequence.map(([id, code, label, group]) => {
+      {visibleSequence.map(([id, code, label, group]) => {
         const tip = buildPhaseTooltip(group);
         return (
           <li class="sp-phase-step" key={id} data-stage={id} aria-current={id === current ? "step" : undefined}>

@@ -31,8 +31,14 @@ step to see its rules. Search the Field Manual for a specific topic.
 - On large screens orders sit beside the chart. Narrow screens use a
   separate sheet with the same order choices. Escape cancels a drag or
   closes the sheet. **Roster** links each visible operative to the inspector.
-- Settings persist master volume, mute and music level locally. The
-  [score and artwork](media/SOURCES.md) work offline.
+- Open the VP counter for a live score breakdown and victory conditions.
+  Roster filters and field log location links help trace a unit or an event.
+- Settings persist playback speed, shortcuts, tooltips, artwork, master volume,
+  mute and music preferences locally. The [score and artwork](media/SOURCES.md)
+  work offline. Follow the action blends between First Light at setup, Outer
+  Patrol during operations and Night Signal during search and missions.
+  Choose a single track to keep it playing. Disable illustrated art to use
+  the campaign's own portraits and briefing art.
 
 ## Development
 

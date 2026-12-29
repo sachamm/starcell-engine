@@ -141,13 +141,23 @@
   width: auto;
   box-shadow: 0 0 3px var(--air), 0 0 42px color-mix(in srgb, var(--air) 40%, transparent);
 }
+.sp-sky-rebellion .sp-globe {
+  box-shadow: 0 0 6px #ff6e54, 0 0 46px #d6454580;
+}
 .sp-orbital-svg { color: #9ab5ce; }
+.sp-pdb-ring { stroke-width: 2.2; opacity: 0.78; }
+.sp-pdb-ring-up { stroke: #6ad8e8; }
+.sp-pdb-ring-down { stroke: #f26c6c; opacity: 0.65; }
 .sp-wedge { cursor: pointer; }
 .sp-wedge path { fill: #102032cc; stroke: #69839b; stroke-width: 1; }
 .sp-wedge text { fill: var(--sp-text); font: bold 16px var(--sp-font-mono); }
 .sp-wedge[aria-pressed="true"] path { stroke: var(--selection); fill: var(--selection); }
 .sp-wedge[aria-pressed="true"] text { fill: var(--sp-ink-dark); }
+.sp-wedge[data-active-order="true"] path { stroke: var(--sp-gold); stroke-width: 2.6; }
 .sp-wedge:hover path, .sp-wedge:focus-visible path { stroke: var(--sp-focus); stroke-width: 3; }
+.sp-wedge-pip-ins { fill: var(--sp-insurgent); stroke: #08121d; stroke-width: 1; }
+.sp-wedge-pip-heg { fill: var(--sp-hegemony); stroke: #08121d; stroke-width: 1; }
+.sp-wedge-pip-det { fill: #ff5d6c; stroke: #08121d; stroke-width: 1; }
 .sp-planet-header, .sp-loyalty-line {
   display: flex;
   justify-content: space-between;
@@ -188,6 +198,45 @@
   display: flex;
   flex-direction: column;
   border-top: 1px solid var(--sp-border);
+}
+.sp-location[data-active-order="true"] .sp-environ-card {
+  box-shadow: inset 3px 0 var(--sp-gold), inset 0 0 0 1px color-mix(in srgb, var(--sp-gold) 48%, transparent);
+}
+.sp-location[data-recent-activity="true"]:not([data-active-order="true"]) .sp-environ-card {
+  box-shadow: inset 3px 0 #7ce2d4;
+}
+.sp-active-order-pill,
+.sp-recent-pill {
+  margin-left: auto;
+  font: 700 10px/1.2 var(--sp-font-mono);
+  text-transform: uppercase;
+  letter-spacing: .07em;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+.sp-active-order-pill {
+  background: color-mix(in srgb, var(--sp-gold) 22%, #0a1420);
+  color: var(--sp-gold);
+  border: 1px solid color-mix(in srgb, var(--sp-gold) 65%, transparent);
+}
+.sp-recent-pill {
+  background: #102b33;
+  color: #8be5d2;
+  border: 1px solid #3c8f88;
+}
+.sp-mission-badge {
+  display: inline-flex;
+  align-items: center;
+  font: 700 11px/1.2 var(--sp-font-mono);
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: #122637;
+  color: var(--sp-gold);
+  border: 1px solid var(--sp-brass);
+}
+.sp-mission-badge[data-role="hegemony"] {
+  color: #93c7ff;
+  border-color: #4678b5;
 }
 .sp-location > .sp-tip-anchor { display: flex; align-items: stretch; flex: 1; }
 .sp-environ-card {

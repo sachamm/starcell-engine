@@ -1759,7 +1759,10 @@ export function createRulesQuerySet(
     // 18. explainVictory (R-P2-9: read eliminatedOperativeCountsByRole with lane==="eliminated" fallback)
     explainVictory(view, catalog): Preview<VictoryExplanation> {
       const sched = catalog.victorySchedule;
-      let insurgentVp = 0;
+      let worlds = 0;
+      let captives = 0;
+      let losses = 0;
+      let intelligence = 0;
       const planets = view.planets ?? [];
       let insControlled = 0;
       let hegControlled = 0;
@@ -1767,26 +1770,26 @@ export function createRulesQuerySet(
 
       for (const p of planets) {
         if (p.controlState === "insurgent_controlled") {
-          insurgentVp += sched.insurgentControlledPlanet;
+          worlds += sched.insurgentControlledPlanet;
           insControlled += 1;
         } else if (p.controlState === "rebellion") {
-          insurgentVp += sched.rebellionPlanet;
+          worlds += sched.rebellionPlanet;
         } else if (p.loyalty === -2) {
-          insurgentVp += sched.unrestNonRebellionPlanet;
+          worlds += sched.unrestNonRebellionPlanet;
         } else if (p.loyalty === 2) {
-          insurgentVp += sched.patrioticPlanet;
+          worlds += sched.patrioticPlanet;
         }
         if (p.actualController === "hegemony") hegControlled += 1;
 
         for (const e of p.environs) {
           for (const o of e.operatives) {
             if (o.lane === "prisoner") {
-              insurgentVp +=
+              captives +=
                 o.role === "hegemony"
                   ? sched.capturedEnemyOperative
                   : sched.capturedFriendlyOperative;
             } else if (elimCounts === undefined && o.lane === "eliminated") {
-              insurgentVp +=
+              losses +=
                 o.role === "hegemony"
                   ? sched.killedEnemyOperative
                   : sched.killedFriendlyOperative;
@@ -1796,21 +1799,22 @@ export function createRulesQuerySet(
       }
 
       if (elimCounts !== undefined) {
-        insurgentVp += (elimCounts.hegemony ?? 0) * sched.killedEnemyOperative;
-        insurgentVp += (elimCounts.insurgent ?? 0) * sched.killedFriendlyOperative;
+        losses += (elimCounts.hegemony ?? 0) * sched.killedEnemyOperative;
+        losses += (elimCounts.insurgent ?? 0) * sched.killedFriendlyOperative;
       }
 
       if (view.turnContext?.intelObjective.insurgent) {
-        insurgentVp += sched.insurgentIntelObjective;
+        intelligence += sched.insurgentIntelObjective;
       }
       if (view.turnContext?.intelObjective.hegemony) {
-        insurgentVp += sched.hegemonyIntelObjective;
+        intelligence += sched.hegemonyIntelObjective;
       }
 
       return {
         kind: "exact",
         value: {
-          insurgentVp,
+          insurgentVp: worlds + captives + losses + intelligence,
+          contributions: { worlds, captives, losses, intelligence },
           vpThreshold: sched.vpThreshold,
           turn: view.turnContext?.turn ?? view.turn,
           turnLimit: view.turnContext?.turnLimit ?? catalog.turnLimit,

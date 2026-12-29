@@ -1,3 +1,4 @@
+import { Portrait } from "./Artwork.js";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/client.js";
 import type { ActionBuilder, DecisionOptions } from "../../../rules/legal/types.js";
@@ -37,7 +38,7 @@ function Operative({ id, catalog, assetMap }: Pick<Common, "catalog" | "assetMap
   const portrait = op.assetRefs?.portrait && assetMap[op.assetRefs.portrait];
   return (
     <span class="sp-assignment-id">
-      {portrait && <img src={portrait} alt="" draggable={false} width="34" height="34" />}
+      {portrait && <Portrait src={portrait} size={36} />}
       <span>
         <strong>{op.name}</strong>
         <small>{`CMB ${op.combat} · INT ${op.intelligence} · DIP ${op.diplomacy} · LDR ${op.leadership} · NAV ${op.navigation}`}</small>

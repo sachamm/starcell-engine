@@ -45,6 +45,9 @@ import {
 import { buildDecisionHint, buildPossessionTooltip } from "../../view-model/rules-glossary.js";
 import { orderGuide, orderInstruction, orderOptionLabel, requiresLanding } from "../../view-model/order-guide.js";
 import { GearBoard, MissionSummary, MissionTeam, StackBoard, BoardingParty } from "./AssignmentBoards.js";
+import {
+  MissionConsole, MissionSteps, assignmentForecast, continueDetail, eventChoiceLabel, missionDetail, missionReview,
+} from "./MissionConsole.js";
 import type { MoveTarget } from "./MoveTargets.js";
 import { dragSource, dropTarget } from "./drag.js";
 import { OddsCard } from "./OddsCard.js";
@@ -55,6 +58,7 @@ export interface DecisionDrawerProps {
   readonly open: boolean;
   readonly docked?: boolean;
   readonly onMoveTargets?: (targets: readonly MoveTarget[]) => void;
+  readonly onOpenPanelTab?: (tab: "inspect" | "roster" | "log") => void;
   readonly prompt: VisiblePrompt | null;
   readonly observed: ObservedState;
   readonly catalog: PublicCatalog;
@@ -320,6 +324,7 @@ export function DecisionDrawer({
   open,
   docked = false,
   onMoveTargets,
+  onOpenPanelTab,
   prompt,
   observed,
   catalog,
@@ -448,15 +453,21 @@ export function DecisionDrawer({
       };
     }
 
+    // The recommended first group can differ from the engine's insertion
+    // order. Submit the displayed recommendation even if it was never moved.
+    const defaultBonus = prompt.kind === "missions.bonusOrder" && !composedState.draft["groupIds"]
+      ? legal.builder.describe({}).options.find(o => o.id === "default_order" && o.enabled)?.data
+      : undefined;
     const resolved = resolveComposedBuilder(
       legal.builder,
-      composedState,
+      defaultBonus ? { ...composedState, draft: defaultBonus } : composedState,
       effectiveSelectedItems,
       includeInlineItems,
     );
     return {
       mode: "composed" as const,
       ...resolved,
+      hasDraftSteps: !defaultBonus && resolved.hasDraftSteps,
     };
   }, [
     legal,
@@ -477,7 +488,10 @@ export function DecisionDrawer({
     ...Object.entries((composedState.draft["transportAssignments"] ?? {}) as Record<string, string>)
       .map(([id, owner]) => ({ name: catalog.transports.find(t => t.id === id)?.name ?? "Transport", owner })),
   ] : [];
-  const continueEditing = gearBoard || (isLiveMode && (
+  const bonusPrompt = isLiveMode && prompt?.kind === "missions.bonusOrder";
+  const drawPrompt = isLiveMode && prompt?.kind === "missions.drawOrStop";
+  const missionPlay = drawPrompt || bonusPrompt || (isLiveMode && prompt?.kind === "missions.bankOrContinue");
+  const continueEditing = gearBoard || bonusPrompt || (isLiveMode && (
     (prompt?.kind === "ops.reorganize" && composedState.draft["pass"] !== true) ||
     (prompt?.kind === "ops.move" && composedState.draft["boarding"] === true)));
   const stepRef = useRef<HTMLHeadingElement>(null);
@@ -502,11 +516,17 @@ export function DecisionDrawer({
   // so single-item builder shortcuts must not supply a second declaration.
   const hidingResponse = isLiveMode && prompt?.kind === "search.respond";
   const choices = useMemo<OrderChoice[]>(() => {
-    if (!open || !liveResolution || hidingResponse || gearBoard) return [];
+    if (!open || !liveResolution || hidingResponse || gearBoard || bonusPrompt) return [];
     if (liveResolution.mode === "enumerated") {
       return liveResolution.actions.map((action, idx) => ({
         id: String(idx),
-        label: formatLegalActionLabel(action, catalog, observed),
+        label: (prompt && eventChoiceLabel({ prompt, catalog, observed }, action.payload["optionId"])) ??
+          formatLegalActionLabel(action, catalog, observed),
+        detail: action.kind === "missions.drawOrStop"
+          ? action.payload["decision"] === "draw" ? "Resolve an event, then check matching letters." : "End draws here, including every bonus draw."
+          : action.kind === "missions.bankOrContinue" && prompt
+            ? action.payload["decision"] === "bank" ? "Apply the current effect and finish this mission." : continueDetail(prompt)
+            : undefined,
         selected: liveResolution.selectedIdx === idx,
         enabled: true,
         choose: () => setSelectedEnumeratedIdx(idx),
@@ -522,13 +542,18 @@ export function DecisionDrawer({
     // declaration. Item-specific shortcuts would put stale gear in the history.
     const available = options.filter((opt) =>
       (!deployment || deployment.has(opt.id)) &&
+      !(step === "confirm_or_add" && opt.id === "commit" && liveResolution.canCommit) &&
       (prompt?.kind !== "ops.reorganize" || opt.id === "keep_env" || opt.id === "confirm_all") &&
       !(requiresLanding(prompt) && opt.id === "end_movement") &&
       (prompt?.kind !== "opcombat.posture" || !Array.isArray(opt.data?.["declaredItemIds"])),
     );
     return available.map((opt) => {
       const raw = formatComposedOptionLabel(opt, observed, catalog);
-      const label = prompt ? orderOptionLabel(prompt, observed, catalog, opt, raw) : raw;
+      const mission = step === "select_mission" && opt.enabled
+        ? catalog.missions.find(m => m.role === prompt?.role && m.code === opt.data?.["_code"])
+        : undefined;
+      const label = step === "select_mission" && opt.id === "commit" ? "Return to team review"
+        : prompt ? orderOptionLabel(prompt, observed, catalog, opt, raw) : raw;
       const location = prompt?.kind === "setup.placeForces" ? locations.get(opt.id) : undefined;
       return {
         id: opt.id,
@@ -536,7 +561,7 @@ export function DecisionDrawer({
         label,
         detail: !opt.enabled
           ? opt.disabledReason
-          : location
+          : mission ? missionDetail(mission) : location
             ? `${location.environType} · Size ${location.size} · Resources ${location.resourceRating}`
             : undefined,
         selected: liveResolution.activeOptionId === opt.id,
@@ -545,7 +570,7 @@ export function DecisionDrawer({
           setComposedState((prev) => selectComposedOption(prev, step, opt.id, label, opt.data)),
       };
     });
-  }, [open, liveResolution, catalog, observed, prompt, deployment, hidingResponse, gearBoard]);
+  }, [open, liveResolution, catalog, observed, prompt, deployment, hidingResponse, gearBoard, bonusPrompt]);
 
   const movers = new Map<string, Mover>();
   for (const choice of choices) {
@@ -554,12 +579,12 @@ export function DecisionDrawer({
   const activeMover = selectedMover && movers.has(selectedMover) ? selectedMover : null;
   const visibleChoices = activeMover ? choices.filter(c => c.mover?.key === activeMover) : choices;
 
-  // Publish legal targets before a fast pointer release can reach the chart.
+  // Publish legal map targets before a fast pointer release can reach the chart.
   useLayoutEffect(() => {
-    if (!dockOpen || !onMoveTargets || prompt?.kind !== "ops.move" || liveResolution?.mode !== "composed" || !inputUnlocked || submitting) return;
+    if (!dockOpen || !onMoveTargets || !prompt || !liveResolution || !inputUnlocked || submitting) return;
     // A landing is one destination choice. Keep every legal site selectable
     // during the forecast so the player can compare risks without backing out.
-    if (requiresLanding(prompt) && legal?.mode === "composed") {
+    if (prompt.kind === "ops.move" && requiresLanding(prompt) && legal?.mode === "composed") {
       const { step, options } = legal.builder.describe({});
       onMoveTargets(options.flatMap(option => {
         const id = option.data?.["destinationEnvironId"];
@@ -570,15 +595,48 @@ export function DecisionDrawer({
       }));
       return () => onMoveTargets([]);
     }
-    const targets = liveResolution.desc.options.flatMap(option => {
-      const id = option.data?.["destinationEnvironId"];
-      const choice = choices.find(c => c.id === option.id);
-      if (!choice?.enabled || typeof id !== "string" || !choice.mover) return [];
-      const mover = choice.mover.key;
-      return [{ environId: id, mover, selected: mover === activeMover, choose: choice.choose }];
-    });
-    onMoveTargets(targets);
-    return () => onMoveTargets([]);
+    if (prompt.kind === "ops.move" && liveResolution.mode === "composed") {
+      const targets = liveResolution.desc.options.flatMap(option => {
+        const id = option.data?.["destinationEnvironId"];
+        const originId = typeof option.data?.["originEnvironId"] === "string"
+          ? option.data["originEnvironId"]
+          : undefined;
+        const choice = choices.find(c => c.id === option.id);
+        if (!choice?.enabled || typeof id !== "string" || !choice.mover) return [];
+        const mover = choice.mover.key;
+        return [{ environId: id, mover, originEnvironId: originId, selected: mover === activeMover, choose: choice.choose }];
+      });
+      onMoveTargets(targets);
+      return () => onMoveTargets([]);
+    }
+    // Also support direct click-on-map selection for 1:1 location-picking prompts.
+    if (liveResolution.mode === "composed" &&
+      prompt.kind === "missions.assign" && liveResolution.desc.step === "select_environ") {
+      const targets = liveResolution.desc.options.flatMap(option => {
+        const id = option.data?.["environId"] ?? option.data?.["_envId"];
+        const choice = choices.find(c => c.id === option.id);
+        if (!choice?.enabled || typeof id !== "string") return [];
+        return [{ environId: id, mover: "order", selected: true, actionHint: "Select this location", choose: choice.choose }];
+      });
+      if (targets.length > 0) {
+        onMoveTargets(targets);
+        return () => onMoveTargets([]);
+      }
+    }
+    if (liveResolution.mode === "enumerated" && (
+      prompt.kind === "missions.chooseEnviron" ||
+      prompt.kind === "combat.order"
+    )) {
+      const targets = liveResolution.actions.flatMap((action, idx) => {
+        const id = action.payload["environId"] ?? action.payload["destinationEnvironId"];
+        if (typeof id !== "string") return [];
+        return [{ environId: id, mover: "order", selected: true, actionHint: "Select this location", choose: () => setSelectedEnumeratedIdx(idx) }];
+      });
+      if (targets.length > 0) {
+        onMoveTargets(targets);
+        return () => onMoveTargets([]);
+      }
+    }
   }, [onMoveTargets, activeMover, dockOpen, prompt, legal, observed, catalog, liveResolution, choices, inputUnlocked, submitting]);
 
   if (!open || prompt === null) {
@@ -621,7 +679,18 @@ export function DecisionDrawer({
       : null;
 
   // U-P2-8: Derive commit button label dynamically from the selected action/option
-  const dynamicCommitLabel = gearBoard && gearAssignments.length === 0
+  const bonusIds = liveResolution?.draft["groupIds"];
+  const nextGroup = bonusPrompt && Array.isArray(bonusIds)
+    ? observed.planets?.flatMap(p => p.environs).flatMap(e => e.missionGroups)
+      .find(g => g.id === bonusIds[0] && g.role === observed.viewerRole)
+    : undefined;
+  const nextMission = nextGroup && catalog.missions.find(m => m.role === nextGroup.role && m.code === nextGroup.missionCode);
+  const skipMissions = isLiveMode && prompt.kind === "missions.assign" &&
+    liveResolution?.canCommit && Array.isArray(liveResolution.draft["assignments"]) &&
+    liveResolution.draft["assignments"].length === 0;
+  const dynamicCommitLabel = nextMission ? "Resolve " + nextMission.name
+    : skipMissions ? "Skip Mission Assignment"
+    : gearBoard && gearAssignments.length === 0
     ? setupGear && !Object.keys(prompt.context["initialAssignments"] ?? {}).length ? "Leave gear unassigned" : "Keep current equipment"
     : isLiveMode
     ? resolveCommitButtonLabel(
@@ -632,9 +701,25 @@ export function DecisionDrawer({
       )
     : copy.commitLabel;
 
-  const guidance = isLiveMode ? orderGuide(prompt, observed, catalog, liveResolution?.draft ?? {}) : [];
+  const guidance = isLiveMode && !missionPlay ? orderGuide(prompt, observed, catalog, liveResolution?.draft ?? {}) : [];
   const disabledReason = orderInstruction(prompt, liveResolution?.commitDisabledReason ?? null);
-  const previewModel = gearBoard
+  const forcedDraw = drawPrompt && choices.length === 1;
+  // Preview the team being edited, even before Add team. The builder still
+  // validates and submits only confirmed assignments.
+  const editingStep = prompt.kind === "missions.assign" && liveResolution?.mode === "composed"
+    ? liveResolution.desc.step : null;
+  const forecastDraft = editingStep === "select_members" || editingStep === "select_target"
+    ? { ...liveResolution?.draft, assignments: [],
+        memberIds: editingStep === "select_members" ? pendingTeam : liveResolution?.draft["_memberIds"] }
+    : liveResolution?.draft ?? {};
+  const previewModel = skipMissions
+    ? buildUnavailablePreviewCard(copy.title, "No mission groups will be sent.",
+        dynamicCommitLabel, inputUnlocked && !submitting, disabledReason)
+    : missionPlay
+    ? buildUnavailablePreviewCard(copy.title,
+        missionReview({ prompt, catalog, observed }, liveResolution?.action?.payload["decision"]),
+        dynamicCommitLabel, Boolean(liveResolution?.canCommit && inputUnlocked && !submitting), disabledReason)
+    : gearBoard
     ? buildUnavailablePreviewCard(copy.title, gearAssignments.length
       ? "Other equipment stays with its current owner."
       : "Each item stays with its current owner.", dynamicCommitLabel,
@@ -663,7 +748,7 @@ export function DecisionDrawer({
               observed,
               catalog,
               queries,
-              liveResolution?.draft ?? {},
+              forecastDraft,
               liveResolution?.action ?? null,
               dynamicCommitLabel,
               Boolean(liveResolution?.canCommit && inputUnlocked && !submitting),
@@ -770,6 +855,13 @@ export function DecisionDrawer({
             </div>
             <h2 id="sp-drawer-title">{fromSpace ? "Enter from space" : requiresLanding(prompt) ? "Choose a landing site" : copy.title}</h2>
           </div>
+          {docked && onOpenPanelTab && (
+            <nav class="sp-orders-tabs" aria-label="Switch command panel view">
+              <button type="button" class="sp-btn-xs" onClick={() => onOpenPanelTab("inspect")}>Inspect</button>
+              <button type="button" class="sp-btn-xs" onClick={() => onOpenPanelTab("roster")}>Roster</button>
+              <button type="button" class="sp-btn-xs" onClick={() => onOpenPanelTab("log")}>Log</button>
+            </nav>
+          )}
           {docked && (
             <button type="button" class="sp-inspect-order" onClick={() => {
               reviewRef.current?.focus({ preventScroll: true });
@@ -787,7 +879,7 @@ export function DecisionDrawer({
         </header>
         <div class="sp-orders-body">
           <div class="sp-orders-main">
-            <p>
+            {!missionPlay && <p>
               {setupGear ? "Review your starting loadouts before movement." : prompt.kind === "item.respond"
                 ? "Use an item, pass, or silence this request for the rest of the turn."
                 : prompt.kind === "setup.placeForces"
@@ -797,8 +889,17 @@ export function DecisionDrawer({
                   : requiresLanding(prompt)
                     ? "All flights land together. Each ship checks detection separately and uses its movement for the turn."
                     : copy.description}
-            </p>
-            {!fromSpace && !hint.startsWith("Review the 5-Part") && (
+            </p>}
+            {missionPlay && liveResolution && (
+              <MissionConsole prompt={prompt} catalog={catalog} observed={observed} queries={queries}
+                draft={liveResolution.draft} locked={!inputUnlocked || submitting}
+                bonusChoices={bonusPrompt && board ? board.builder.describe({}).options : []}
+                onOrder={(option, label) => board?.choose(option.id, label, option.data ?? {})} />
+            )}
+            {board && prompt.kind === "missions.assign" && (
+              <MissionSteps step={board.desc.step} draft={board.draft} prompt={prompt} catalog={catalog} />
+            )}
+            {!fromSpace && !missionPlay && !hint.startsWith("Review the 5-Part") && (
               <details class="sp-orders-tip" data-testid="drawer-tactical-hint">
                 <summary>Tactical advice</summary>
                 {prompt.kind === "item.respond"
@@ -855,10 +956,12 @@ export function DecisionDrawer({
                 Review order ↓
               </button>
             )}
-            {liveResolution && !fromSpace && !hidingResponse && !gearBoard && (
+            {liveResolution && !fromSpace && !hidingResponse && !gearBoard && !bonusPrompt && !forcedDraw && (
               <section aria-labelledby="sp-orders-step">
                 <h3 id="sp-orders-step" ref={stepRef} tabIndex={0}>
-                  {choices.length === 0
+                  {board?.desc.step === "confirm_or_add"
+                    ? "Review mission groups"
+                    : choices.length === 0
                     ? "Your selection"
                     : liveResolution.mode === "composed"
                       ? (stepTitles[liveResolution.desc.step] ?? "Choose an order")
@@ -867,6 +970,10 @@ export function DecisionDrawer({
                 {board?.desc.step === "select_members" && (
                   <MissionTeam {...board} role={prompt.role} team={pendingTeam} setTeam={setPendingTeam} />
                 )}
+                {board?.desc.step === "confirm_or_add" && Array.isArray(board.draft["assignments"]) &&
+                  board.draft["assignments"].length > 0 && (
+                    <MissionSummary draft={board.draft} catalog={catalog} role={prompt.role} />
+                  )}
                 {choices.length > 0 ? (
                   <OrderChoices
                     key={prompt.promptId + ":" + composedState.history.length + ":" + activeMover}
@@ -875,7 +982,8 @@ export function DecisionDrawer({
                     locked={!inputUnlocked || submitting}
                     quick={board?.desc.step === "select_members"}
                   />
-                ) : (
+                ) : board?.desc.step === "confirm_or_add" && Array.isArray(board.draft["assignments"]) &&
+                  board.draft["assignments"].length > 0 ? null : (
                   <div data-testid="live-legal-ready">
                     {lastComposedOptionLabel ??
                       disabledReason ??
@@ -1035,10 +1143,11 @@ export function DecisionDrawer({
               </div>
             )}
             <div aria-live="polite" aria-atomic="true">
-              {liveResolution?.mode === "enumerated" && (
+              {liveResolution?.mode === "enumerated" && !missionPlay && (
                 <strong>{choices.find((c) => c.selected)?.label}</strong>
               )}
-              {liveResolution?.mode === "composed" && !deployment && !hidingResponse && !gearBoard &&
+              {liveResolution?.mode === "composed" && !deployment && !hidingResponse && !gearBoard && !bonusPrompt &&
+                liveResolution.desc.step !== "confirm_or_add" &&
                 (prompt.kind === "missions.assign" && Array.isArray(composedState.draft["assignments"]) &&
                   composedState.draft["assignments"].length > 0
                   ? <MissionSummary draft={composedState.draft} catalog={catalog} role={prompt.role} />
@@ -1108,7 +1217,9 @@ export function DecisionDrawer({
               )}
 
             <OddsCard
-              model={previewModel}
+              model={board && prompt.kind === "missions.assign"
+                ? assignmentForecast(previewModel, catalog, forecastDraft)
+                : previewModel}
               controlPlanetName={controlPlanet?.name}
               viewerRole={observed.viewerRole}
               onCommit={() => void handleCommit()}

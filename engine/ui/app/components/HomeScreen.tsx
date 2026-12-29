@@ -1,4 +1,5 @@
-import { useState } from "preact/hooks";
+import { Artwork } from "./Artwork.js";
+import { useContext, useState } from "preact/hooks";
 import type { CampaignPack } from "../../../core/campaign.js";
 import type { SaveSlotMetadata } from "../../view-model/save-slots.js";
 
@@ -33,7 +34,8 @@ export function HomeScreen({
 }: HomeScreenProps) {
   const [showCredits, setShowCredits] = useState(false);
 
-  const keyArtUrl = new URL("../../media/horizon.webp", import.meta.url).href;
+  const original = campaign.manifest.assetRefs?.titleKeyArt;
+  const keyArtUrl = useContext(Artwork) === null && original && assetMap[original] ? assetMap[original] : new URL("../../media/horizon.webp", import.meta.url).href;
   const recommendTutorial = autosave === null && !tutorialCompleted;
 
   return (
@@ -100,7 +102,7 @@ export function HomeScreen({
             <section class="sp-section sp-home-credits" aria-label="Credits and licensing">
               <h4>Credits &amp; Clean-Room Guarantee</h4>
               <p class="sp-muted" style="margin:0;">
-                {`${campaign.manifest.name} (${campaign.manifest.license}) · Built on Starcell Engine (MIT). Original campaign illustrations, generated landscapes and music. Score · First Light.`}
+                {`${campaign.manifest.name} (${campaign.manifest.license}) · Built on Starcell Engine (MIT). Original campaign art, generated portraits and landscapes. Original score · First Light, Outer Patrol, Night Signal.`}
               </p>
             </section>
           )}

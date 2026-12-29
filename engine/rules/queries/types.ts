@@ -220,6 +220,12 @@ export interface HealingExplanation {
 }
 
 export interface VictoryExplanation {
+  readonly contributions?: {
+    readonly worlds: number;
+    readonly captives: number;
+    readonly losses: number;
+    readonly intelligence: number;
+  };
   readonly insurgentVp: number;
   readonly vpThreshold: number;
   readonly turn: number;

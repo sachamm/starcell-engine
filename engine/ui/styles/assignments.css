@@ -113,8 +113,8 @@
   background: var(--sp-canvas);
   color: var(--sea);
 }
-@container (max-width: 390px) {
-  .sp-assignment-id img { display: none; }
+@container (max-width: 300px) {
+  .sp-assignment-id :is(img, .sp-painted-face) { display: none; }
   .sp-team-lanes { gap: 4px; }
   .sp-team-lane { padding: 4px; }
   .sp-member-card button { gap: 2px; }

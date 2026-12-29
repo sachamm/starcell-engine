@@ -435,6 +435,11 @@ export function scanContentForCleanRoomViolations(
 // Reviewed original engine artwork and score only. An edited file, renamed copy
 // or external campaign with the same paths must still fail the binary guard.
 const engineMedia = new Map([
+  ["engine/ui/media/hegemony-crew.webp", "4b7a1ef42c0f2d8e5a7bee885eeb1dde35b6335b46bebf7128840779122348dd"],
+  ["engine/ui/media/insurgent-crew.webp", "51cbed981cf07b947f1dc9bb5f133334433318b24730d18e1c2274ece6183a2b"],
+  ["engine/ui/media/night-signal.mp3", "077af6383da11f48b12999dcee09bb19ee5a7584b5dd377971b1f128713d426f"],
+  ["engine/ui/media/operations.webp", "a6274e494d58606d3c4d7b7b3d8e119fdd310f32bff137e7429e8fefaa71adf6"],
+  ["engine/ui/media/outer-patrol.mp3", "498c884158a8fc6793fccc0d8cc5659f75d475ffa189a047d218072dcca49fc3"],
   ["engine/ui/media/dust.webp", "a5635b84c5acf369a04e078d25ad603fbc756c3700b8f4e6707f860f463ea348"],
   ["engine/ui/media/first-light.mp3", "d96470125f391b82b74fdfa0abe61bcfe79d64e31efacdd0bffd1aa4bd86c6d1"],
   ["engine/ui/media/horizon.webp", "857b3486b76723bb8c3464e356c7514fe54d746d74bb7f34632b8706ac243e38"],

@@ -96,7 +96,11 @@ export function dragSource(scope: string, id: string, label: string, enabled = t
         document.body.append(badge);
         document.body.classList.add("sp-dragging");
         source.classList.add("sp-drag-source");
-        source.setPointerCapture(pointerId);
+        try {
+          source.setPointerCapture(pointerId);
+        } catch {
+          // Some synthetic or touch-cancelled pointer streams reject capture.
+        }
         onStart?.();
         animate();
       }, options);

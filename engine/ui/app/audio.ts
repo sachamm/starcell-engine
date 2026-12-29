@@ -14,24 +14,34 @@ export type AudioCue =
   | "victory"
   | "defeat";
 
+export const scores = {
+  "First Light": new URL("../media/first-light.mp3", import.meta.url).href,
+  "Outer Patrol": new URL("../media/outer-patrol.mp3", import.meta.url).href,
+  "Night Signal": new URL("../media/night-signal.mp3", import.meta.url).href,
+};
+type Track = keyof typeof scores;
+
 export interface AudioPrefs {
+  readonly score: Track | "Adaptive";
   readonly musicVolume: number;
   readonly muted: boolean;
   readonly volume: number; // 0..1
 }
 
 const AUDIO_PREFS_KEY = "starcell_audio_prefs_v1";
+const defaultAudio: AudioPrefs = { muted: false, volume: 0.35, musicVolume: 0.35, score: "Adaptive" };
 
 function loadAudioPrefs(): AudioPrefs {
   if (typeof window === "undefined") {
-    return { muted: false, volume: 0.35, musicVolume: 0.35 };
+    return defaultAudio;
   }
   try {
     const raw = window.localStorage.getItem(AUDIO_PREFS_KEY);
-    if (raw === null) return { muted: false, volume: 0.35, musicVolume: 0.35 };
+    if (raw === null) return defaultAudio;
     const parsed = JSON.parse(raw) as Partial<AudioPrefs>;
     return {
       muted: parsed.muted === true,
+      score: parsed.score && Object.hasOwn(scores, parsed.score) ? parsed.score : "Adaptive",
       musicVolume: typeof parsed.musicVolume === "number" && Number.isFinite(parsed.musicVolume)
         ? Math.max(0, Math.min(1, parsed.musicVolume)) : 0.35,
       volume:
@@ -40,7 +50,7 @@ function loadAudioPrefs(): AudioPrefs {
           : 0.35,
     };
   } catch {
-    return { muted: false, volume: 0.35, musicVolume: 0.35 };
+    return defaultAudio;
   }
 }
 
@@ -57,7 +67,10 @@ class ProceduralUiAudio {
   #ctx: AudioContext | null = null;
   #prefs: AudioPrefs = loadAudioPrefs();
 
-  #score: HTMLAudioElement | undefined;
+  #scene: Track = "First Light";
+  #playing: Track | null = null;
+  #tracks = new Map<Track, HTMLAudioElement>();
+  #fade = 0;
   #started = false;
 
   listenForPlayback() {
@@ -66,28 +79,100 @@ class ProceduralUiAudio {
       this.#syncMusic();
     };
     const visibility = () => this.#syncMusic();
+    const unload = () => {
+      this.#started = false;
+      this.#silence();
+      for (const track of this.#tracks.values()) {
+        track.removeAttribute("src");
+        track.load();
+      }
+      this.#tracks.clear();
+    };
     window.addEventListener("click", start);
     window.addEventListener("keydown", start);
+    window.addEventListener("pagehide", unload);
     document.addEventListener("visibilitychange", visibility);
     return () => {
       window.removeEventListener("click", start);
       window.removeEventListener("keydown", start);
+      window.removeEventListener("pagehide", unload);
       document.removeEventListener("visibilitychange", visibility);
       this.#started = false;
-      this.#score?.pause();
+      this.#silence();
     };
+  }
+
+  #silence() {
+    this.#playing = null;
+    if (this.#fade) cancelAnimationFrame(this.#fade);
+    this.#fade = 0;
+    for (const track of this.#tracks.values()) {
+      track.pause();
+      track.volume = 0;
+    }
+  }
+
+  setScene(phase?: string) {
+    const scene = phase === "mission" || phase === "missions" || phase === "search"
+      ? "Night Signal" : phase === "movement" || phase === "reaction" || phase === "military_combat"
+      ? "Outer Patrol" : phase === "interphase" || phase === "turn_start_heal" || phase === "turn_end_heal"
+      ? this.#scene : "First Light";
+    if (this.#scene === scene) return;
+    this.#scene = scene;
+    this.#syncMusic();
+  }
+
+  setScore(score: AudioPrefs["score"]) {
+    this.#prefs = { ...this.#prefs, score };
+    saveAudioPrefs(this.#prefs);
+    this.#syncMusic();
+    return this.#prefs;
   }
 
   #syncMusic() {
     const { musicVolume, volume, muted } = this.#prefs;
     if (!this.#started || document.hidden || muted || !volume || !musicVolume) {
-      this.#score?.pause();
+      this.#silence();
       return;
     }
-    const score = this.#score ??= new Audio(new URL("../media/first-light.mp3", import.meta.url).href);
-    score.loop = true;
-    score.volume = volume * musicVolume;
+    const selected = this.#prefs.score === "Adaptive" ? this.#scene : this.#prefs.score;
+    let score = this.#tracks.get(selected);
+    if (!score) {
+      score = new Audio();
+      if (!score.canPlayType("audio/mpeg")) return;
+      score.preload = "metadata";
+      score.loop = true;
+      score.volume = 0;
+      score.src = scores[selected];
+      this.#tracks.set(selected, score);
+    }
     if (score.paused) void score.play().catch(() => undefined);
+    if (this.#playing === selected) {
+      if (!this.#fade) score.volume = volume * musicVolume;
+      return;
+    }
+    if (this.#fade) cancelAnimationFrame(this.#fade);
+    this.#fade = 0;
+    const previous = this.#playing;
+    this.#playing = selected;
+    if (!previous) {
+      score.volume = volume * musicVolume;
+      return;
+    }
+    // Snapshot every active voice so another order may interrupt the blend.
+    const from = Array.from(this.#tracks.values(), track => ({ track, level: track.volume }));
+    const start = performance.now();
+    const blend = (now: number) => {
+      const fraction = Math.max(0, Math.min(1, (now - start) / 2100));
+      const gain = this.#prefs.volume * this.#prefs.musicVolume;
+      for (const { track, level } of from) {
+        const target = track === score ? gain : 0;
+        track.volume = Math.sqrt(level ** 2 * (1 - fraction) + target ** 2 * fraction);
+        if (fraction === 1 && track !== score) track.pause();
+      }
+      this.#fade = fraction < 1 ? requestAnimationFrame(blend) : 0;
+    };
+    this.#fade = requestAnimationFrame(blend);
   }
 
   setMusicVolume(musicVolume: number): AudioPrefs {

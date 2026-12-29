@@ -225,3 +225,107 @@
 .sp-panel-body .sp-deploy-toolbar { margin-inline: 12px; }
 .sp-panel-body .sp-deploy-footer { padding: 8px 12px; }
 .sp-panel-body .sp-deploy-card { width: 100%; }
+
+/* The same navigation cues link events and personnel back to the chart. */
+.sp-inspector-line, .sp-history-label, .sp-history-turn h3 {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.sp-right-panel [data-reaction="available"] { color: var(--sp-ready); }
+.sp-right-panel [data-side="insurgent"] { color: var(--sp-insurgent); }
+.sp-right-panel [data-side="hegemony"] { color: var(--sp-hegemony); }
+.sp-mission-line {
+  border-left: 2px solid var(--sp-brass);
+  padding-inline-start: 9px;
+  font-size: 13px;
+}
+.sp-right-panel .sp-inspect-link, .sp-record-tools .sp-record-reset {
+  padding: 4px 0;
+  align-self: flex-start;
+  text-align: left;
+  justify-content: start;
+  border: none;
+  background: transparent;
+  color: var(--sp-gold);
+  min-height: 36px;
+  font-size: 13px;
+}
+.sp-record-tools { display: grid; gap: 7px; }
+.sp-record-tools :is(input, select) {
+  min-width: 0;
+  width: 100%;
+  background: var(--sp-canvas);
+  border: 1px solid var(--sp-border-strong);
+  color: var(--sp-text);
+  border-radius: 4px;
+  font: 13px var(--sp-font-sans);
+  padding: 6px;
+  min-height: 36px;
+}
+.sp-record-tools input::placeholder { color: var(--sp-text-muted); }
+.sp-record-tools .sp-record-reset { justify-self: start; }
+.sp-record-tools .sp-inspector-line select { width: 47%; }
+.sp-record-tools .sp-inspector-filters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.sp-record-tools .sp-inspector-filters .sp-btn-xs {
+  font-size: 13px;
+  min-height: 32px;
+}
+.sp-record-tools .sp-btn-active:enabled:hover {
+  background: var(--sp-gold);
+  color: var(--sp-ink-dark);
+}
+.sp-right-panel .sp-roster-card { gap: 7px; padding-bottom: 6px; }
+.sp-right-panel .sp-stat-mini-grid [data-ranked="true"] {
+  color: var(--sp-gold);
+  border-color: var(--sp-brass);
+}
+.sp-roster .sp-pill[data-exposed="true"] { color: var(--sp-alert); border-color: currentColor; }
+.sp-right-panel .sp-roster-locate {
+  padding: 5px 8px;
+  font-size: 13px;
+  border-color: var(--sp-border);
+  justify-content: space-between;
+}
+.sp-right-panel .sp-record-empty {
+  padding-block: 16px;
+  color: var(--sp-text-muted);
+}
+.sp-history-options {
+  display: grid;
+  grid-template-columns: 1fr 1.25fr auto;
+  gap: 5px;
+}
+.sp-history-options button { white-space: nowrap; }
+.sp-history-turn h3 {
+  position: sticky;
+  top: 0;
+  background: var(--sp-surface);
+  padding: 7px 10px;
+  border-inline-start: 2px solid var(--sp-gold);
+  z-index: 1;
+}
+.sp-history-turn h3 small {
+  font: 12px var(--sp-font-mono);
+  color: var(--sp-text-muted);
+}
+.sp-history .sp-log-list { display: block; }
+.sp-history .sp-log-entry { display: grid; gap: 5px; line-height: 1.4; }
+.sp-history-label {
+  font: 12px var(--sp-font-mono);
+  color: var(--sp-text-muted);
+  letter-spacing: .02em;
+}
+.sp-history .sp-breadcrumb {
+  border-inline-start: 2px solid var(--sp-border-strong);
+  padding-inline-start: 8px;
+  font: 13px/1.4 var(--sp-font-sans);
+}
+.sp-history .sp-inspect-link { justify-self: start; scroll-margin-top: 48px; }
+@media (forced-colors: active) {
+  .sp-right-panel .sp-stat-mini-grid [data-ranked="true"] { outline: 2px solid Highlight; }
+}

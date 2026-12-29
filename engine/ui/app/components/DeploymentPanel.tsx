@@ -1,3 +1,4 @@
+import { Portrait } from "./Artwork.js";
 import { useRef } from "preact/hooks";
 import type { ObservedState, PublicCatalog } from "../../../core/client.js";
 import {
@@ -124,7 +125,7 @@ export function DeploymentPanel({
             {...tokenSource(token, name, enabled, onSelectToken, true)}
           >
             {enabled && <span aria-hidden="true" class="sp-deploy-grip" />}
-            {icon && <img src={icon} alt="" width="30" height="30" draggable={false} />}
+            {icon && <Portrait src={icon} size={32} />}
             <span class="sp-force-identity">
               <strong>{name}</strong>
               <span>{summary}</span>
@@ -249,14 +250,7 @@ export function DeploymentPanel({
                   >
                     <div style="display:flex;align-items:center;gap:8px;">
                       {portrait !== undefined && (
-                        <img
-                          src={portrait}
-                          alt=""
-                          aria-hidden="true"
-                          width="36"
-                          height="36"
-                          class="sp-portrait-mini"
-                        />
+                        <Portrait src={portrait} size={40} class="sp-portrait-mini" />
                       )}
                       <div style="min-width:0;flex:1;">
                         <div style="font-weight:700;font-size:12.5px;">{op.name}</div>

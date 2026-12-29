@@ -1331,6 +1331,9 @@ test("R-P2-9, R-P2-10 & U-P2-9: explainVictory reads eliminatedOperativeCountsBy
       2 * catalog.victorySchedule.killedEnemyOperative +
       1 * catalog.victorySchedule.killedFriendlyOperative;
     assert.equal(vicElim.value.insurgentVp - vicBase.value.insurgentVp, expectedDelta);
+    assert.equal(vicElim.value.contributions?.losses, expectedDelta);
+    assert.ok(vicElim.value.contributions);
+    assert.equal(Object.values(vicElim.value.contributions).reduce((sum, n) => sum + n, 0), vicElim.value.insurgentVp);
   }
 
   // R-P2-10: previewBreakOff returns unknown when combat inputs missing; computes real column when provided

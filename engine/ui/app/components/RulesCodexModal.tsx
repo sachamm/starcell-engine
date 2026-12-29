@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { Portrait } from "./Artwork.js";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { PublicCatalog } from "../../../core/client.js";
 import type { ReferenceTableSection } from "../../../rules/queries/index.js";
 import {
@@ -48,7 +49,7 @@ export function RulesCodexModal({
 
   useModalFocusTrap(open, modalRef, onClose, null, null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open) {
       setQuery("");
       setTab(initialTab);
@@ -70,6 +71,51 @@ export function RulesCodexModal({
     return terms.every(term => text.includes(term));
   };
   const searchable = tab !== "shortcuts" && (catalog || (tab !== "missions" && tab !== "dossiers"));
+  const matchingRules = tab === "rules"
+    ? GLOSSARY_SECTIONS.filter(s => matches(s.title, s.summary, s.bullets))
+    : [];
+  const matchingMissions = tab === "missions" && catalog !== null
+    ? catalog.missions.filter(m => m.availableTiers.includes("star_system") &&
+        matches(m.code, m.name, m.description, m.role, m.tacticalHint, formatBonusDrawFormulaText(m.bonusDrawFormula)))
+    : [];
+  const matchingTables = tab === "tables"
+    ? referenceTables.filter(t => matches(t.title, t.subtitle, t.columns, t.notes, t.rows.map(r => r.rowLabel)))
+    : [];
+  const matchingChars = tab === "dossiers" && dossierFilter === "characters" && catalog !== null
+    ? catalog.characters
+        .filter((c) => !catalog.scenarioOperativeIds || catalog.scenarioOperativeIds.includes(c.id))
+        .filter(c => matches(c.name, c.role, c.title, c.bio, c.tacticalHint))
+    : [];
+  const matchingUnits = tab === "dossiers" && dossierFilter === "units" && catalog !== null
+    ? catalog.units
+        .filter((u) => u.availableTiers.includes("star_system"))
+        .filter(u => matches(u.name, u.role, u.description, u.mobile ? "Mobile" : "Static", u.tacticalHint))
+    : [];
+  const matchingPlanets = tab === "dossiers" && dossierFilter === "planets" && catalog !== null
+    ? catalog.systems.flatMap((sys) =>
+        sys.planets.filter(p => matches(p.name, p.description, p.tacticalHint,
+          p.environs.map(env => [env.name, env.description, env.environType, env.tacticalHint]))))
+    : [];
+  const matchingPossessions = tab === "dossiers" && dossierFilter === "gear" && catalog !== null
+    ? catalog.possessions.filter(p => matches(p.name, p.description, p.tacticalHint,
+        p.classificationByProfile[catalog.ruleset.corrections.possessionClassification].kind))
+    : [];
+  const matchingTransports = tab === "dossiers" && dossierFilter === "gear" && catalog !== null
+    ? catalog.transports.filter(t => matches("transport", t.name, t.description, t.tacticalHint))
+    : [];
+  const matchingRoadmap = tab === "roadmap"
+    ? variantCatalog.filter(v => matches(v.id, v.summary, v.flag, v.profiles, v.applicableTiers))
+    : [];
+  const matchCount = tab === "rules" ? matchingRules.length
+    : tab === "missions" ? matchingMissions.length
+    : tab === "tables" ? matchingTables.length
+    : tab === "roadmap" ? matchingRoadmap.length
+    : tab === "dossiers"
+      ? (dossierFilter === "characters" ? matchingChars.length
+        : dossierFilter === "units" ? matchingUnits.length
+        : dossierFilter === "planets" ? matchingPlanets.length
+        : matchingPossessions.length + matchingTransports.length)
+      : 0;
   return (
     <div
       class="sp-modal-backdrop"
@@ -146,13 +192,18 @@ export function RulesCodexModal({
             <span>Find in this section</span>
             <input type="search" aria-label="Find in this section" placeholder="Search by name or keyword…"
               value={query} onInput={e => setQuery(e.currentTarget.value)} />
+            {query.trim() && (
+              <span class="sp-manual-count" role="status">{matchCount} {matchCount === 1 ? "result" : "results"}</span>
+            )}
           </label>
         )}
         <div ref={body} class="sp-codex-body">
-          {searchable && query.trim() && <p class="sp-manual-empty" role="status">No matching entries. Try a shorter search or change sections.</p>}
+          {searchable && query.trim() && matchCount === 0 && (
+            <p class="sp-manual-empty" role="status">No matching entries. Try a shorter search or change sections.</p>
+          )}
           {tab === "rules" && (
             <div style="display:flex;flex-direction:column;gap:10px;">
-              {GLOSSARY_SECTIONS.filter(s => matches(s.title, s.summary, s.bullets)).map((sec) => (
+              {matchingRules.map((sec) => (
                 <section key={sec.id} class="sp-section">
                   <h4>{sec.title}</h4>
                   <p style="margin:0;font-size:13px;">{sec.summary}</p>
@@ -178,10 +229,7 @@ export function RulesCodexModal({
 
           {tab === "missions" && catalog !== null && (
             <div class="sp-codex-grid">
-              {catalog.missions
-                .filter(m => m.availableTiers.includes("star_system") &&
-                  matches(m.code, m.name, m.description, m.role, m.tacticalHint, formatBonusDrawFormulaText(m.bonusDrawFormula)))
-                .map((m) => {
+              {matchingMissions.map((m) => {
                   const iconUrl = m.assetRefs?.icon ? assetMap[m.assetRefs.icon] : undefined;
                   return (
                     <article key={m.id} class="sp-section">
@@ -213,7 +261,7 @@ export function RulesCodexModal({
 
           {tab === "tables" && (
             <div style="display:flex;flex-direction:column;gap:14px;">
-              {referenceTables.filter(t => matches(t.title, t.subtitle, t.columns, t.notes, t.rows.map(r => r.rowLabel))).map((tbl) => (
+              {matchingTables.map((tbl) => (
                 <section key={tbl.id} class="sp-section">
                   <h4>{tbl.title}</h4>
                   <p class="sp-muted" style="margin:0;font-size:12px;">{tbl.subtitle}</p>
@@ -269,15 +317,12 @@ export function RulesCodexModal({
 
               {dossierFilter === "characters" && (
                 <div class="sp-codex-grid">
-                  {catalog.characters
-                    .filter((c) => !catalog.scenarioOperativeIds || catalog.scenarioOperativeIds.includes(c.id))
-                    .filter(c => matches(c.name, c.role, c.title, c.bio, c.tacticalHint))
-                    .map((c) => {
+                  {matchingChars.map((c) => {
                       const portrait = c.assetRefs?.portrait ? assetMap[c.assetRefs.portrait] : undefined;
                       return (
                         <article key={c.id} class="sp-section">
                           <div style="display:flex;gap:10px;align-items:center;">
-                            {portrait !== undefined && <img src={portrait} alt={c.name} width="52" height="52" style="border-radius:4px;" />}
+                            {portrait !== undefined && <Portrait src={portrait} size={66} alt={c.name} />}
                             <div>
                               <strong>{c.name}</strong>
                               <div class="sp-muted" style="font-size:11px;">{c.title ?? c.role}</div>
@@ -298,10 +343,7 @@ export function RulesCodexModal({
 
               {dossierFilter === "units" && (
                 <div class="sp-codex-grid">
-                  {catalog.units
-                    .filter((u) => u.availableTiers.includes("star_system"))
-                    .filter(u => matches(u.name, u.role, u.description, u.mobile ? "Mobile" : "Static", u.tacticalHint))
-                    .map((u) => {
+                  {matchingUnits.map((u) => {
                       const icon = u.assetRefs?.counterIcon ? assetMap[u.assetRefs.counterIcon] : undefined;
                       return (
                         <article key={u.id} class="sp-section">
@@ -322,9 +364,7 @@ export function RulesCodexModal({
 
               {dossierFilter === "planets" && (
                 <div style="display:flex;flex-direction:column;gap:10px;">
-                  {catalog.systems.flatMap((sys) =>
-                    sys.planets.filter(p => matches(p.name, p.description, p.tacticalHint,
-                      p.environs.map(env => [env.name, env.description, env.environType, env.tacticalHint]))).map((p) => {
+                  {matchingPlanets.map((p) => {
                       const backdrop = p.assetRefs?.backdrop ? assetMap[p.assetRefs.backdrop] : undefined;
                       return (
                         <article key={p.id} class="sp-section">
@@ -343,15 +383,13 @@ export function RulesCodexModal({
                           </div>
                         </article>
                       );
-                    }),
-                  )}
+                    })}
                 </div>
               )}
 
               {dossierFilter === "gear" && (
                 <div class="sp-codex-grid">
-                  {catalog.possessions.filter(p => matches(p.name, p.description, p.tacticalHint,
-                    p.classificationByProfile[catalog.ruleset.corrections.possessionClassification].kind)).map((pos) => {
+                  {matchingPossessions.map((pos) => {
                     const icon = pos.assetRefs?.icon ? assetMap[pos.assetRefs.icon] : undefined;
                     return (
                       <article key={pos.id} class="sp-section">
@@ -367,7 +405,7 @@ export function RulesCodexModal({
                       </article>
                     );
                   })}
-                  {catalog.transports.filter(t => matches("transport", t.name, t.description, t.tacticalHint)).map((t) => {
+                  {matchingTransports.map((t) => {
                     const icon = t.assetRefs?.icon ? assetMap[t.assetRefs.icon] : undefined;
                     return (
                       <article key={t.id} class="sp-section">
@@ -399,7 +437,7 @@ export function RulesCodexModal({
                 </p>
               </section>
               <div class="sp-codex-grid">
-                {variantCatalog.filter(v => matches(v.id, v.summary, v.flag, v.profiles, v.applicableTiers)).map((v) => (
+                {matchingRoadmap.map((v) => (
                   <article key={v.id} class="sp-section">
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                       <strong>{v.id}</strong>
@@ -446,6 +484,7 @@ export function RulesCodexModal({
                   <span>{label}</span>
                   <input
                     type="text"
+                    onFocus={e => e.currentTarget.select()}
                     maxLength={1}
                     style="width:52px;text-align:center;"
                     aria-label={`${label} codex key`}
