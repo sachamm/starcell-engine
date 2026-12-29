@@ -2142,6 +2142,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           }
         />
         <DecisionDrawer
+          key={deploymentEpoch}
           docked={canDock}
           onMoveTargets={setMoveOptions}
           open={drawerOpen}
@@ -2328,7 +2329,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
                   : initial.showDevChrome ? `Open ${activeCopy.title}` : "Review orders →"}
               </button>
 
-              {activePresentation?.passLabel !== null &&
+              {!(canDock && drawerOpen) && activePresentation?.passLabel !== null &&
                 activePresentation?.passLabel !== undefined &&
                 (sessionMode === "fixtures" || legalPassAction !== null) && (
                   <button

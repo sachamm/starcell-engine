@@ -586,6 +586,10 @@ export function runCleanRoomCheck(
 
     const buf = readFileSync(abs);
     if (approvedEngineMedia(mode, normalized, buf)) continue;
+    if (mode === "engine" && engineMedia.has(normalized)) {
+      findings.push(`${normalized}: content does not match the approved media digest`);
+      continue;
+    }
     if (buf.includes(0)) {
       findings.push(`${normalized}: unexpected tracked binary file (NUL bytes detected)`);
       continue;

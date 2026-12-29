@@ -1,3 +1,4 @@
+import { planOrbitalArrival } from "../core/arrival.js";
 import { checkedIncrementSafeInt } from "../core/allocators.js";
 import { compareOrdinal } from "../core/canonical.js";
 import type {
@@ -892,39 +893,17 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             return ids.sort(compareOrdinal);
           };
 
-          // The proposed manifest and the executed entry must use the same seat allocation.
-          const nextEntry = (st: GameState) => {
+          // Retain the original prompt payload in the command log so old
+          // hashes remain stable. The seat projection prices companion seats
+          // for new orders, as does every frame of a shared landing.
+          const nextEntry = (st: GameState, shared = false) => {
             if (st.turn !== 1) return null;
-            const inTransitOps = Object.values(requireBoard(st).operatives)
-              .filter((o) => o.role === activeRole && o.lane === "in_transit" && !o.movedThisSegment)
-              .sort((a, b) => compareOrdinal(a.id, b.id));
-            if (inTransitOps.length === 0) return null;
-
-            let trId: TransportId | null = null;
-            let paxIds: OperativeId[] = [];
-            let mvMode: "foot" | "transport" = "foot";
-
-            const pilot = inTransitOps.find((o) => {
-              const c = findCharacterDef(services.context.campaign, o.id);
-              return o.transportId !== null && c !== undefined && c.navigation >= 1;
-            });
-            if (pilot !== undefined && pilot.transportId !== null) {
-              trId = pilot.transportId;
-              const tDef = findTransportDef(services.context.campaign, trId);
-              // RC2-P2-5: Total party size (pilot + passengers) <= transportDef.passengers
-              const maxSeats = tDef?.passengers ?? 2;
-              const others = inTransitOps.filter(
-                (o) =>
-                  o.id !== pilot.id &&
-                  (o.transportId === null || o.transportId === trId),
-              );
-              paxIds = [pilot.id, ...others.slice(0, Math.max(0, maxSeats - 1)).map((o) => o.id)];
-              mvMode = "transport";
-            } else {
-              paxIds = [inTransitOps[0]!.id];
-              mvMode = "foot";
-            }
-            return { trId, paxIds, mvMode, pilotId: pilot?.id };
+            const { campaign, ruleset } = services.context;
+            return planOrbitalArrival(requireBoard(st), activeRole, {
+              characters: campaign.characters,
+              transports: campaign.possessions.transports,
+              possessions: campaign.possessions.possessions,
+            }, shared ? ruleset.config.corrections.possessionClassification : undefined);
           };
 
           const entryContext = (st: GameState) => {
@@ -942,7 +921,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             declaredItemIds: readonly PossessionId[] = [],
             sharedLanding = false,
           ): { readonly state: GameState; readonly frame: MovementFrame } | null => {
-            const flight = nextEntry(state);
+            const flight = nextEntry(state, sharedLanding || board.sharedLandingEnvironId !== undefined);
             if (!flight) return null;
             const { trId, paxIds, mvMode } = flight;
             const b2 = requireBoard(state);

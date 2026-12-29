@@ -121,6 +121,47 @@ test("one orbital order covers both flights and resumes through each optional de
   assert.equal(replay.host.getStateSnapshot().board!.operatives["op_ins_04"]!.environId, "env_01");
 });
 
+test("orbital manifests reserve companion seats and retain legacy flight allocations on replay", async () => {
+  const sandbox = loadSandbox();
+  const campaign = {
+    ...sandbox,
+    scenarios: sandbox.scenarios.map(s => ({
+      ...s, startingForces: { ...s.startingForces, insurgent: {
+        ...s.startingForces.insurgent, possessionIds: ["bodyguard_bot"],
+      } },
+    })),
+    possessions: { ...sandbox.possessions,
+      transports: sandbox.possessions.transports.map(t => t.id === "tr_ins_explorer" ? { ...t, passengers: 3 } : t),
+    },
+  };
+  const ruleset = campaign.scenarios.find(s => s.id === "scn_spark")!.ruleset;
+  const create = () => createStarSystemSession(campaign, "scn_spark", "companion-landing", {
+    rulesetConfig: { ...ruleset,
+      corrections: { ...ruleset.corrections, detectionDeclineMode: "optional_decline_clears_on_departure" },
+    },
+  });
+  for (const shared of [true, false]) {
+    const session = create();
+    const { hegemonyClient: heg, insurgentClient: ins } = session;
+    await submit(heg, "setup.placeForces");
+    await submit(ins, "setup.placeForces");
+    await submit(ins, "ops.begin_movement");
+    const ctx = (await ins.getView()).observed.visiblePrompts![0]!.context;
+    assert.deepEqual(ctx["memberIds"], ["op_ins_01", "op_ins_02"]);
+    assert.equal((ctx["remainingArrivals"] as unknown[]).length, 3);
+    await submit(ins, "ops.move", { destinationEnvironId: "env_05", ...(shared && { sharedLanding: true }) });
+    await submit(heg, "base.detect", { attempt: false });
+    const state = session.host.getStateSnapshot();
+    const landed = state.events?.find(e => e.kind === "movement.transport_landed");
+    assert.deepEqual(landed?.payload["survivorIds"], shared
+      ? ["op_ins_01", "op_ins_02"] : ["op_ins_01", "op_ins_02", "op_ins_03"]);
+    assert.equal(state.board!.operatives["op_ins_05"]!.lane, shared ? "mission_stack" : "in_transit");
+    const resumed = create();
+    await resumed.storageClient.importSave(await session.storageClient.exportSave());
+    assert.equal(resumed.host.getStateHash(), session.host.getStateHash());
+  }
+});
+
 test("movement names the chosen operative, lets passengers stay behind and charges companions for seats", async () => {
   const sandbox = loadSandbox();
   const campaign = { ...sandbox, possessions: { ...sandbox.possessions,

@@ -52,6 +52,20 @@
 .sp-main:has(.sp-docked) .sp-planet-header { flex-wrap: wrap; }
 .sp-main:has(.sp-docked) .sp-planet-title { font-size: 1.3em; }
 .sp-header .sp-header-group { scrollbar-width: thin; }
+/* Keep notifications out of the order and deployment controls, including
+   persistent errors. The board already scrolls inside the remaining space. */
+.sp-shell > .sp-toast {
+  position: static;
+  flex: none;
+  max-width: none;
+  max-height: max(40px, 14vh);
+  overflow-y: auto;
+  padding: 3px 12px;
+  border-radius: 0;
+  box-shadow: none;
+  z-index: auto;
+}
+.sp-toast-message { overflow-wrap: anywhere; }
 .sp-shell:has(.sp-docked) .sp-action-controls > .sp-btn-primary {
   color: var(--sp-text);
   background: var(--sp-surface);

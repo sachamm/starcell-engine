@@ -73,6 +73,10 @@ test("equipment transfers and custom mission teams share the live order builder"
   await ready.locator("button[data-member]").first().press("Enter");
   await expect(assigned.locator("button[data-member]")).toHaveCount(2);
   await assigned.getByRole("button", { name: /^Make .* team lead/ }).click();
+  await page.getByRole("button", { name: "Return to board" }).click();
+  await expect(drawer).toBeHidden();
+  await orders(page);
+  await expect(assigned.locator("button[data-member]")).toHaveCount(2);
   await drawer.getByRole("button", { name: /Add team · 2/ }).click();
   await expect(drawer.getByTestId("composed-draft-summary")).toContainText(/Diplomacy.*Envoy Solis, Commander Vega/);
   await drawer.getByRole("button", { name: /Add Another Mission Group/ }).click();
@@ -96,6 +100,7 @@ test("an operative can change stacks and return to mission-ready status", async 
   await expect(ready.locator("button[data-member]")).toHaveCount(5);
   await ready.locator("button[data-member]").first().dragTo(assigned);
   await expect(assigned.locator("button[data-member]")).toHaveCount(1);
+  await expect(page.locator("footer.sp-action-bar").getByRole("button", { name: /Stacks/ })).toHaveCount(0);
   await assigned.locator("button[data-member]").press("Enter");
   await expect(ready.locator("button[data-member]")).toHaveCount(5);
   await submit(page);

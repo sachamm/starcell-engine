@@ -42,6 +42,9 @@ test("engine media approval is restricted to reviewed bytes, the original path a
     writeFileSync(path.join(dir, "renamed.webp"), original);
     writeFileSync(file, original.subarray(0, 256));
     assert.equal(runCleanRoomCheck(root, { denylist }).findings.length, 2);
+    writeFileSync(file, "RIFF");
+    assert.ok(runCleanRoomCheck(root, { denylist }).findings.some(message =>
+      message.includes("dust.webp") && message.includes("approved media digest")));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

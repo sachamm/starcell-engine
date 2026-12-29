@@ -159,9 +159,14 @@ export function BoardingParty(props: Common & { observed: ObservedState; prompt:
   );
 }
 
-export function MissionTeam(props: Common & { builder: ActionBuilder; desc: DecisionOptions; role: VisiblePrompt["role"] }) {
-  const { builder, draft, catalog, choose, desc, role } = props;
-  const [team, setTeam] = useState<string[]>([]);
+export function MissionTeam(props: Common & {
+  builder: ActionBuilder;
+  desc: DecisionOptions;
+  role: VisiblePrompt["role"];
+  team: readonly string[];
+  setTeam: (ids: string[]) => void;
+}) {
+  const { builder, draft, catalog, choose, desc, role, team, setTeam } = props;
   const template = desc.options.find(option => option.id === "all_remaining")?.data;
   if (!template) return null;
   const targetStep = template["_stage"] === "select_target";

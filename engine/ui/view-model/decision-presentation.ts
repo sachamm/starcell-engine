@@ -85,7 +85,7 @@ export const DECISION_PRESENTATION = {
     surface: "map",
     inlineItemPanel: false,
     previews: ["previewReorganization"],
-    passLabel: "Confirm Stacks",
+    passLabel: "Keep Current Stacks",
     consequenceKeys: ["dual_lane_split", "stacking_limit", "mission_stack_contagion"],
     fixtureId: "fixture_ops_reorganize",
     slice: "U2",

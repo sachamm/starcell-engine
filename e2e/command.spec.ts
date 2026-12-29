@@ -11,6 +11,22 @@ test("locating a roster member moves keyboard focus to their inspector without i
   await expect(page.getByTestId("aria-live-region")).toHaveAttribute("data-submit-seq", "0");
 });
 
+test("a save notice leaves the equipment confirmation accessible", async ({ page }) => {
+  await page.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=notice");
+  await page.getByLabel("Playback Speed").selectOption("Instant");
+  await page.getByRole("button", { name: "Assign gear", exact: true }).click();
+  await expect(page.getByTestId("assign-possessions-board")).toBeVisible();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  const notice = page.getByTestId("status-toast");
+  await expect(notice).toBeVisible();
+  const confirm = page.locator(".sp-orders-commit button");
+  await expect(confirm).toBeEnabled();
+  const [a, b] = await Promise.all([notice.boundingBox(), confirm.boundingBox()]);
+  expect(a!.y).toBeGreaterThanOrEqual(b!.y + b!.height);
+  await confirm.click();
+  await expect(page.getByTestId("action-bar-summary")).toContainText("ops.begin_movement");
+});
+
 test("direct launch, terrain art, manual search and saved music preference", async ({ page }) => {
   await page.goto("/?screen=home");
   await expect(page.locator(".sp-home-keyart")).toHaveJSProperty("complete", true);

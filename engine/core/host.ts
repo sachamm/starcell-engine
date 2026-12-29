@@ -965,6 +965,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     return {
       ruleset: this.#getRulesetConfig(),
       unitTemplatesById: this.#unitTemplatesById,
+      arrivalCatalog: this.#catalog,
       ...(committedRoles !== undefined ? { barrierCommittedRoles: committedRoles } : {}),
       ...(seatToken !== undefined ? { seatPromptToken: seatToken } : {}),
       undoStatus,

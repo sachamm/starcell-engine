@@ -350,6 +350,9 @@ export function DecisionDrawer({
 
   // Live legal action selection state (reset whenever promptId changes)
   const [selectedMover, setSelectedMover] = useState<string | null>(null);
+  // Inspecting the map temporarily unmounts the assignment lanes. Keep
+  // their unconfirmed roster here, scoped to this prompt and builder step.
+  const [pendingTeam, setPendingTeam] = useState<string[]>([]);
   const [selectedEnumeratedIdx, setSelectedEnumeratedIdx] = useState<number>(0);
   const [composedState, setComposedState] = useState<ComposedDraftState>(() =>
     createEmptyComposedDraftState(),
@@ -481,6 +484,7 @@ export function DecisionDrawer({
   const reviewRef = useRef<HTMLElement>(null);
   const previousDraft = useRef(composedState);
   useLayoutEffect(() => {
+    if (previousDraft.current !== composedState) setPendingTeam([]);
     if (open && previousDraft.current !== composedState && liveResolution?.mode === "composed") {
       const target = continueEditing ? null : liveResolution.desc.options.length ? stepRef.current : reviewRef.current;
       target?.focus({ preventScroll: true });
@@ -707,14 +711,12 @@ export function DecisionDrawer({
           includeInlineItems,
           isSuppressed ? triggerId : null,
         );
-        const accepted = await Promise.resolve(onSubmitAction(finalAction));
-        // U-P2-5: Keep DecisionDrawer open when submission is rejected
-        if (accepted !== false) {
-          onClose();
-        }
+        // App closes the submitted order on success. A second close here
+        // can dismiss the next prompt when playback is instant.
+        await onSubmitAction(finalAction);
         return;
       }
-      const accepted = await Promise.resolve(
+      await Promise.resolve(
         onSubmitAction({
           kind: prompt.kind,
           payload: {
@@ -729,9 +731,6 @@ export function DecisionDrawer({
           },
         }),
       );
-      if (accepted !== false) {
-        onClose();
-      }
     } finally {
       setSubmitting(false);
     }
@@ -865,7 +864,9 @@ export function DecisionDrawer({
                       ? (stepTitles[liveResolution.desc.step] ?? "Choose an order")
                       : "Choose an action"}
                 </h3>
-                {board?.desc.step === "select_members" && <MissionTeam {...board} role={prompt.role} key={prompt.promptId + ":" + composedState.history.length} />}
+                {board?.desc.step === "select_members" && (
+                  <MissionTeam {...board} role={prompt.role} team={pendingTeam} setTeam={setPendingTeam} />
+                )}
                 {choices.length > 0 ? (
                   <OrderChoices
                     key={prompt.promptId + ":" + composedState.history.length + ":" + activeMover}
@@ -1123,7 +1124,7 @@ export function DecisionDrawer({
                   }
                   setSubmitting(true);
                   try {
-                    const accepted = await Promise.resolve(
+                    await Promise.resolve(
                       onSubmitAction({
                         kind: prompt.kind,
                         payload: {
@@ -1132,9 +1133,6 @@ export function DecisionDrawer({
                         },
                       }),
                     );
-                    if (accepted !== false) {
-                      onClose();
-                    }
                   } finally {
                     setSubmitting(false);
                   }

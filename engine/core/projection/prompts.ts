@@ -1,3 +1,5 @@
+import { planOrbitalArrival } from "../arrival.js";
+import type { PublicCatalog } from "../catalog.js";
 import { compareOrdinal, deepCloneJson } from "../canonical.js";
 import type { DecisionKind, DecisionWindow, PendingDecision, VisiblePrompt } from "../decisions.js";
 import type { PromptId, Role } from "../ids.js";
@@ -9,6 +11,7 @@ export interface ProjectedPrompts {
 }
 
 export interface PromptProjectionOptions {
+  readonly arrivalCatalog?: PublicCatalog;
   readonly barrierCommittedRoles?: ReadonlySet<Role>;
   readonly seatPromptToken?: PromptId;
 }
@@ -619,7 +622,15 @@ export function projectPrompts(
         // Keep historical command prompts and their replay hashes unchanged.
         if (window.prompt.kind === "ops.move" && state.turn === 1 && state.board &&
             context["hasInTransitOperatives"] === true && Array.isArray(context["memberIds"])) {
-          const aboard = new Set(context["memberIds"]);
+          const catalog = options.arrivalCatalog;
+          const flight = catalog && planOrbitalArrival(state.board, viewerRole, catalog,
+            catalog.ruleset.corrections.possessionClassification);
+          const aboard = new Set(flight?.paxIds ?? context["memberIds"]);
+          if (flight) {
+            const { transportId, pilotId, ...other } = context;
+            context = { ...other, memberIds: flight.paxIds,
+              ...(flight.trId ? { transportId: flight.trId, pilotId: flight.pilotId } : {}) };
+          }
           const remainingArrivals = Object.values(state.board.operatives)
             .filter(op => op.role === viewerRole && op.lane === "in_transit" &&
               !op.movedThisSegment && !aboard.has(op.id))
