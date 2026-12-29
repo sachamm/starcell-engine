@@ -18,13 +18,14 @@ export interface PostMatchModalProps {
   readonly onSwitchFaction: () => void;
   readonly onMainMenu: () => void;
   readonly onClose: () => void;
+  readonly tutorialActive: boolean;
+  readonly onReviewTutorial: () => void;
 }
 
 interface ReplayTimelineItem {
   readonly seq: number;
   readonly label: string;
   readonly kind: string;
-  readonly breadcrumb: string;
 }
 
 export function PostMatchModal({
@@ -41,6 +42,8 @@ export function PostMatchModal({
   onSwitchFaction,
   onMainMenu,
   onClose,
+  tutorialActive,
+  onReviewTutorial,
 }: PostMatchModalProps) {
   const modalRef = useRef<HTMLDivElement | null>(null);
   const [cursor, setCursor] = useState<number>(0);
@@ -58,7 +61,6 @@ export function PostMatchModal({
         seq: ev.seq,
         kind: ev.kind,
         label: resolveBeatDisplaySummary(ev.kind, ev.summary, ev.data, catalog),
-        breadcrumb: `${ev.phase} → #${ev.seq} ${ev.kind}`,
       });
     }
     for (const entry of playbackLog) {
@@ -68,7 +70,6 @@ export function PostMatchModal({
         seq: entry.seq,
         kind: entry.kind,
         label: resolveBeatDisplaySummary(entry.kind, entry.summary, entry.detail, catalog),
-        breadcrumb: entry.breadcrumb,
       });
     }
     return items.sort((a, b) => a.seq - b.seq);
@@ -102,7 +103,9 @@ export function PostMatchModal({
 
   const combatCount = timeline.filter((e) => e.kind.includes("combat")).length;
   const searchCount = timeline.filter((e) => e.kind.includes("search")).length;
-  const missionCount = timeline.filter((e) => e.kind.includes("mission")).length;
+  const politicalChanges = timeline.filter(e =>
+    e.kind === "planet.loyalty_shifted" || e.kind === "planet.loyalty_set" || e.kind === "rebellion.started",
+  ).length;
   const currentEntry = timeline[cursor] ?? null;
 
   return (
@@ -137,6 +140,11 @@ export function PostMatchModal({
           </button>
         </header>
 
+        {tutorialActive && (
+          <button type="button" class="sp-btn-primary" onClick={onReviewTutorial}>
+            Review and finish tutorial
+          </button>
+        )}
         <div class="sp-debrief-metrics">
           <div class="sp-section">
             <span class="sp-role-label">Final Insurgent VP</span>
@@ -157,8 +165,8 @@ export function PostMatchModal({
             <strong style="font-size:20px;font-family:var(--sp-font-mono);">{searchCount}</strong>
           </div>
           <div class="sp-section">
-            <span class="sp-role-label">Mission Events</span>
-            <strong style="font-size:20px;font-family:var(--sp-font-mono);">{missionCount}</strong>
+            <span class="sp-role-label">Loyalty changes &amp; uprisings</span>
+            <strong style="font-size:20px;font-family:var(--sp-font-mono);">{politicalChanges}</strong>
           </div>
         </div>
 
@@ -221,7 +229,6 @@ export function PostMatchModal({
               {currentEntry !== null && (
                 <div class="sp-lane-box" data-testid="replay-scrubber-entry">
                   <strong>{`#${currentEntry.seq} ${currentEntry.label}`}</strong>
-                  <span class="sp-breadcrumb">{currentEntry.breadcrumb}</span>
                 </div>
               )}
             </>

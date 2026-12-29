@@ -247,6 +247,8 @@ export interface TutorialState {
   readonly chapterIndex: number;
   readonly visitedChapterIds: readonly string[];
   readonly completed: boolean;
+  readonly lessons: readonly string[];
+  readonly recapOffered: boolean;
 }
 
 export function createInitialTutorialState(enabled: boolean): TutorialState {
@@ -257,6 +259,8 @@ export function createInitialTutorialState(enabled: boolean): TutorialState {
     chapterIndex: 0,
     visitedChapterIds: enabled ? [TUTORIAL_CHAPTERS[0]!.id] : [],
     completed: false,
+    lessons: [],
+    recapOffered: false,
   };
 }
 
@@ -273,13 +277,11 @@ export function syncTutorialToPrompt(
   state: TutorialState,
   promptKind: DecisionKind | null,
 ): TutorialState {
-  if (!state.enabled || !state.autoFollow || promptKind === null) {
-    return state;
-  }
+  if (!state.enabled || promptKind === null) return state;
   const idx = findTutorialChapterIndexForPrompt(promptKind);
-  if (idx < 0 || idx === state.chapterIndex) {
-    return state;
-  }
+  if (idx < 0) return state;
+  // Keep the introduction visible until the first setup decision or manual navigation.
+  if (promptKind === "setup.placeForces" && state.chapterIndex === 0 && state.autoFollow) return state;
   const chapter = TUTORIAL_CHAPTERS[idx]!;
   const visited = state.visitedChapterIds.includes(chapter.id)
     ? state.visitedChapterIds
@@ -288,7 +290,7 @@ export function syncTutorialToPrompt(
     ...state,
     chapterIndex: idx,
     visitedChapterIds: visited,
-    completed: state.completed || visited.length >= TUTORIAL_CHAPTERS.length,
+    autoFollow: true,
   };
 }
 
@@ -303,8 +305,37 @@ export function stepTutorialChapter(state: TutorialState, delta: number): Tutori
     chapterIndex: nextIndex,
     autoFollow: false,
     visitedChapterIds: visited,
-    completed: state.completed || nextIndex === TUTORIAL_CHAPTERS.length - 1,
   };
+}
+
+const practice = {
+  movement: "Movement · Choose an entry site, then check the passengers before committing.",
+  detection: "Detection · A D result exposes the landing party. A foot move clears detection.",
+  search: "Search · A detected operative outside military protection can be targeted on the opposing search.",
+  draw: "Mission draws · At a size 2 site, draw two ordinary cards. Stopping after one forfeits bonus draws.",
+  bank: "Bank or Continue · At Dissent (−1), a Diplomacy success can reach Unrest (−2). Bank it so a later R can count. Continuing risks losing that opening.",
+};
+
+export function missedLessons(state: TutorialState): string[] {
+  return Object.entries(practice).filter(([key]) => !state.lessons.includes(key)).map(([, text]) => text);
+}
+
+export function followTutorial(
+  state: TutorialState, kind: DecisionKind | null, turn: number, gameOver: boolean,
+  events: readonly { readonly kind: string }[],
+): TutorialState {
+  if (!state.enabled) return state;
+  const lessons = new Set(state.lessons);
+  if (kind === "ops.move") lessons.add("movement");
+  if (kind === "base.detect" || events.some(e => e.kind === "detection.resolved")) lessons.add("detection");
+  if (kind === "search.declare" || kind === "search.respond" || events.some(e => e.kind === "search.resolved")) lessons.add("search");
+  if (kind === "missions.drawOrStop") lessons.add("draw");
+  if (kind === "missions.bankOrContinue") lessons.add("bank");
+  const updated = { ...state, lessons: [...lessons] };
+  if (gameOver || (turn > 1 && !state.recapOffered && kind)) {
+    return { ...stepTutorialChapter(updated, TUTORIAL_CHAPTERS.length), recapOffered: true, minimized: gameOver ? false : state.minimized };
+  }
+  return syncTutorialToPrompt(updated, kind);
 }
 
 /**
@@ -331,7 +362,7 @@ export function buildLiveTutorialActionHint(
   switch (activePrompt.kind) {
     case "setup.placeForces":
       if (!observed.planets?.some((planet) => planet.actualController === role)) {
-        return "You control no worlds. Review your entry from space and continue.";
+        return "Confirm Orbital Staging, or open Review orders and choose Continue from space. Pick landing sites during movement.";
       }
       return role === "insurgent"
         ? "Choose a preferred starting location on a world you control."
@@ -339,9 +370,17 @@ export function buildLiveTutorialActionHint(
     case "setup.assignPossessions":
       return "Review your orders to equip your operatives privately. Only you can see undeclared items.";
     case "ops.begin_movement":
-      return "Check whether any damaged Defense Base can repair on your parity turn before confirming Movement Start.";
+      return "Review any base repairs or choose Confirm Movement Start to proceed.";
     case "ops.move":
-      return "Choose a destination or End Movement. Foot moves stay local and clear Detected; flights roll PDB Detection.";
+      return activePrompt.context["hasInTransitOperatives"] === true
+        ? "Open Review orders and pick a landing site. Check the crew and detection odds before committing each flight."
+        : "Move locally to clear detection, fly to a new planet or choose End Movement.";
+    case "missions.drawOrStop":
+      return "Open Review orders to draw a card. Stopping early costs all bonus draws here.";
+    case "search.respond":
+      return "Review the chance of being found, then declare hiding items or commit without them.";
+    case "rebellion.purchase":
+      return "Review this location’s force points and choose which units to deploy.";
     case "ops.reorganize":
       return "Split operatives into With Military (sheltered from search) vs. Mission-Ready (eligible to draw mission cards).";
     case "search.declare":
@@ -351,7 +390,9 @@ export function buildLiveTutorialActionHint(
         ? "This is your only window this turn to rearrange possessions and transports between co-located operatives."
         : "Reassign co-located standard pool transports if desired, excluding exclusive officer transports.";
     case "missions.assign":
-      return "Pair operatives with mission codes. Check tooltips for bonus draw stats and Start Rebellion unlock rules.";
+      return role === "insurgent"
+        ? "Try Diplomacy on a world near Unrest, then add an uprising group if eligible."
+        : "Pair operatives with missions. Look for Stop Rebellion on threatened worlds.";
     case "missions.bankOrContinue":
       return "Read the Odds Card's yellow/green unlock message: bank Diplomacy/Coup once it hits Unrest (-2) so 'R' counts!";
     case "missions.bonusOrder":

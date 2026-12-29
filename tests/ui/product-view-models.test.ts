@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { MissionDef } from "../../engine/core/campaign.js";
+import { evaluateObservedMissionPrerequisites } from "../../engine/rules/legal/mission-prerequisites.js";
 import type { UndoBarrierReason } from "../../engine/core/client.js";
 import type { ObservedOperative } from "../../engine/core/projection/types.js";
 import {
@@ -22,7 +24,9 @@ import {
   UNDO_BARRIER_TOOLTIPS,
 } from "../../engine/ui/view-model/index.js";
 import type { SoloLocalPersistenceClient, SoloStorageLike } from "../../engine/ui/view-model/solo-controller.js";
-import { createSyntheticPublicCatalog } from "../fixtures/observed/index.js";
+import { followTutorial, missedLessons } from "../../engine/ui/view-model/tutorial.js";
+import { orderGuide, orderInstruction, orderOptionLabel, requiresLanding } from "../../engine/ui/view-model/order-guide.js";
+import { DECISION_FIXTURES, createSyntheticPublicCatalog } from "../fixtures/observed/index.js";
 
 class MemoryStorage implements SoloStorageLike {
   readonly map = new Map<string, string>();
@@ -86,7 +90,7 @@ test("tutorial has 10 structured chapters and tracks progression safely", () => 
   // Clamping at boundaries
   assert.equal(stepTutorialChapter(init, -5).chapterIndex, 0);
   assert.equal(stepTutorialChapter(init, 99).chapterIndex, TUTORIAL_CHAPTERS.length - 1);
-  assert.equal(stepTutorialChapter(init, 99).completed, true);
+  assert.equal(stepTutorialChapter(init, 99).completed, false);
 
   // Step 5 (Dual-Lane Stacks) must specify military units (not characters) are capped by environ size
   const step5 = TUTORIAL_CHAPTERS.find((c) => c.id === "dual_lanes");
@@ -96,6 +100,95 @@ test("tutorial has 10 structured chapters and tracks progression safely", () => 
 
   // Live action hint falls back cleanly without leaks when state/catalog are null
   assert.ok(buildLiveTutorialActionHint(null, null, null).length > 10);
+});
+
+test("guided play follows the next order and offers only missed practice after turn one", () => {
+  const initial = createInitialTutorialState(true);
+  const intro = followTutorial(initial, "setup.placeForces", 1, false, []);
+  assert.equal(intro.chapterIndex, 0);
+  const browse = stepTutorialChapter(intro, 2);
+  const move = followTutorial(browse, "ops.move", 1, false, []);
+  assert.equal(move.chapterIndex, 3);
+  assert.equal(move.autoFollow, true);
+  const draw = followTutorial(move, "missions.drawOrStop", 1, false, [{ kind: "detection.resolved" }]);
+  const recap = followTutorial(draw, "ops.begin_movement", 2, false, [{ kind: "search.resolved" }]);
+  assert.equal(recap.chapterIndex, 9);
+  assert.equal(recap.completed, false);
+  assert.deepEqual(missedLessons(recap).map(line => line.split(" · ")[0]), ["Bank or Continue"]);
+  const bank = followTutorial(recap, "missions.bankOrContinue", 2, false, []);
+  assert.equal(bank.chapterIndex, 8);
+  assert.deepEqual(missedLessons(bank), []);
+  assert.equal(followTutorial(bank, null, 6, true, []).chapterIndex, 9);
+});
+
+test("order review uses the viewer's local group order, letters and uprising state", () => {
+  const catalog = createSyntheticPublicCatalog();
+  const { observed, prompt } = DECISION_FIXTURES["missions.bonusOrder"];
+  const planet = observed.planets![0]!;
+  const env = planet.environs[0]!;
+  const missionGroups = (["D", "R"] as const).map(code => ({
+    id: "grp_" + code, missionCode: code, environId: env.id, role: "insurgent" as const,
+    isCamp: false, memberIds: [], aborted: false, accumulatedLetters: 0,
+  }));
+  const view = { ...observed, planets: [{ ...planet, environs: [{ ...env, missionGroups }] }] };
+  const context = { ...prompt.context, groupIds: ["grp_D", "grp_R"] };
+  const order = { ...prompt, context };
+  const reverse = { groupIds: ["grp_R", "grp_D"] };
+  const label = orderOptionLabel(order, view, catalog, { id: "grp_R", data: reverse }, "grp_R");
+  assert.match(label, /Start with R/);
+  const recommended = orderGuide(order, view, catalog, {});
+  assert.match(recommended[2]!, /1. D/);
+  assert.match(recommended.at(-1)!, /locked/);
+  assert.match(orderGuide(order, view, catalog, reverse)[2]!, /1. R/);
+  const draw = { ...DECISION_FIXTURES["missions.drawOrStop"].prompt,
+    context: { ...prompt.context, drawCount: 1, drawLimit: 2 } };
+  const lines = orderGuide(draw, view, catalog, {});
+  assert.match(lines.join(" "), /1 of 2/);
+  assert.doesNotMatch(lines.join(" "), /grp_/);
+});
+
+test("negated and nested assignment requirements describe the actual blockers once", () => {
+  const { observed } = DECISION_FIXTURES["missions.assign"];
+  const mission: MissionDef = {
+    id: "test_mission", code: "A", name: "Test", role: "insurgent", availableTiers: ["star_system"],
+    minLetters: 1, maxLetters: 1, allowedForCamp: false, multiLetterBehavior: "immediate_single",
+    bonusDrawFormula: { terms: [] }, outcomesByLetterCount: {},
+    assignPrerequisites: [
+      { kind: "not", condition: { kind: "has_coup_rating", expected: true } },
+      { kind: "not", condition: { kind: "possession_deck_nonempty" } },
+      { kind: "detected_enemy_operative_present", scope: "environ" },
+      { kind: "all_of", conditions: [
+        { kind: "planet_control_state", states: ["hegemony_controlled"] },
+        { kind: "any_of", conditions: [
+          { kind: "planet_loyalty_in", levels: [-2] },
+          { kind: "co_assigned_mission_can_reach_loyalty", codes: ["D", "C"], level: -2 },
+        ] },
+      ] },
+    ],
+  };
+  const result = evaluateObservedMissionPrerequisites(observed, { ...createSyntheticPublicCatalog(), missions: [mission] },
+    { role: "insurgent", missionCode: "A", environId: "env_01", memberIds: [], isCamp: false, possessionDeckNonEmpty: true });
+  const text = result.reasons.join(" ");
+  assert.equal(result.eligible, false);
+  assert.match(text, /Blocked by a Coup rating here/);
+  assert.match(text, /Blocked by a nonempty possession deck/);
+  assert.match(text, /Unrest.*Or .*D or C/);
+  assert.equal(text.match(/detected enemy operative/gi)?.length, 1);
+  assert.doesNotMatch(text, /all_of|any_of|planet status|is empty|no Coup rating/);
+});
+
+test("local purchases count available slots, skipping and overflow independently of enemy strength", () => {
+  const { observed, prompt } = DECISION_FIXTURES["rebellion.purchase"];
+  const catalog = createSyntheticPublicCatalog();
+  const local = { ...prompt, context: { ...prompt.context, availableFp: 4 } };
+  const lines = orderGuide(local, observed, catalog, { unitTemplateIds: ["a","a","a","a"] });
+  assert.match(lines.join(" "), /Spire District.*4 FP.*3 deployed.*1 withheld/);
+  assert.match(orderGuide(local, observed, catalog, { unitTemplateIds: [] }).join(" "), /No forces/);
+  assert.equal(requiresLanding({ ...DECISION_FIXTURES["ops.move"].prompt, context: { hasInTransitOperatives: true } }), true);
+  assert.equal(requiresLanding(DECISION_FIXTURES["ops.move"].prompt), false);
+  for (const kind of ["reaction.move", "item.respond", "opcombat.allocateWounds", "combat.declare", "loss.allocate"] as const) {
+    assert.doesNotMatch(orderInstruction(DECISION_FIXTURES[kind].prompt, "raw error")!, /raw error/);
+  }
 });
 
 test("rules-glossary tooltips enforce fog-of-war safety and cover all UndoBarrierReasons", () => {

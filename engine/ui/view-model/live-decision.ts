@@ -850,8 +850,12 @@ export function resolveTerminalOutcome(
       projected.winner === "insurgent" || projected.winner === "hegemony"
         ? projected.winner
         : "draw";
-    const reason =
-      projected.reason.length > 0
+    const threshold = explained?.vpThreshold ?? catalog.victorySchedule.vpThreshold;
+    const reason = projected.reason === "turn_limit_vp"
+      ? "At the end of turn " + catalog.turnLimit + ", the Insurgent side scored " + projected.finalVp.insurgent +
+        " VP against a target of " + threshold + "."
+      : projected.reason === "instant_victory" ? "Instant victory"
+      : projected.reason.length > 0
         ? projected.reason
         : winner === "draw"
           ? "Simultaneous tie-break"
@@ -861,7 +865,7 @@ export function resolveTerminalOutcome(
       headline: formatWinnerHeadline(winner),
       reason,
       finalVp: projected.finalVp.insurgent,
-      vpThreshold: explained?.vpThreshold ?? catalog.victorySchedule.vpThreshold,
+      vpThreshold: threshold,
       source: "projected",
     };
   }
@@ -1435,7 +1439,26 @@ export function buildLiveOddsCard(
     return buildOddsCardFromOperativeCombat(preview, commitLabel, enabled, disabledReason);
   }
 
-  if (prompt.kind === "missions.bankOrContinue" || prompt.kind === "missions.drawOrStop") {
+  const explain = (message: string) =>
+    buildUnavailablePreviewCard("Order", message, commitLabel, enabled, disabledReason);
+  if (prompt.kind === "missions.drawOrStop") {
+    return explain(ctx["canStopEarly"] === true
+      ? "Stopping now forfeits the remaining ordinary draws and all bonus draws here."
+      : "Draw the first card to begin. You can decide whether to stop after that.");
+  }
+  if (prompt.kind === "missions.bonusOrder") {
+    return explain("The first group resolves next. Review the remaining groups after it finishes.");
+  }
+  if (prompt.kind === "missions.chooseEnviron") {
+    return explain("Choose where to assign missions first.");
+  }
+  if (prompt.kind === "rebellion.purchase") {
+    return explain("Forces beyond the local stacking limit are withheld. Skipping spends no points and ends recruitment here.");
+  }
+  if (prompt.kind === "item.respond" && (payload?.["pass"] || (!payload && !declaredItemIds.length))) {
+    return explain("Passing closes this window without revealing an item.");
+  }
+  if (prompt.kind === "missions.bankOrContinue") {
     const groupId = asNonEmptyString(ctx["groupId"] ?? draft["groupId"] ?? payload?.["groupId"]);
     if (draftEnvId === null || groupId === null) {
       return buildUnavailablePreviewCard(
@@ -1471,11 +1494,7 @@ export function buildLiveOddsCard(
     });
   }
 
-  if (
-    prompt.kind === "missions.assign" ||
-    prompt.kind === "missions.chooseEnviron" ||
-    prompt.kind === "missions.bonusOrder"
-  ) {
+  if (prompt.kind === "missions.assign") {
     const rawAssignments = Array.isArray(draft["assignments"])
       ? (draft["assignments"] as readonly Record<string, unknown>[])
       : Array.isArray(payload?.["assignments"])
@@ -1504,7 +1523,7 @@ export function buildLiveOddsCard(
     if (missionEnvId === null || rawCode === null || memberIds.length === 0) {
       return buildUnavailablePreviewCard(
         "Mission Summary",
-        "Preview unavailable: select a mission code, environ, and participating operatives.",
+        "Preview unavailable: choose a mission and its participants to see the odds.",
         commitLabel,
         enabled,
         disabledReason,
@@ -1567,7 +1586,11 @@ export function buildLiveOddsCard(
     if (transportId === null || pilotId === null || targetPlanetId === null) {
       return buildUnavailablePreviewCard(
         "Detection Check",
-        "Preview unavailable: select a transport, pilot, and destination planet to preview detection odds.",
+        prompt.kind === "reaction.move"
+          ? payload?.["pass"] === true ? "No forces will react." : "A foot reaction stays on this planet and avoids a detection roll."
+          : ctx["hasInTransitOperatives"] === true
+            ? "Land all operatives before ending movement."
+            : "Preview unavailable: foot movement on the same planet avoids detection.",
         commitLabel,
         enabled,
         disabledReason,

@@ -312,6 +312,14 @@
 .sp-tutorial-coach .sp-tutorial-header { top: 0; }
 .sp-tutorial-coach .sp-tutorial-footer { bottom: 0; }
 .sp-main > .sp-tutorial-coach { padding-block: 0; }
+.sp-order-guide {
+  padding: 10px 12px;
+  background: var(--sp-panel);
+  border-left: 3px solid var(--sp-gold);
+  line-height: 1.45;
+}
+.sp-order-guide > div { margin-top: 5px; }
+.sp-order-guide > strong { color: var(--sp-gold); }
 @media (max-width: 1279px) {
   .sp-main > :is(.sp-tutorial-coach, .sp-tutorial-pill) {
     position: absolute;
