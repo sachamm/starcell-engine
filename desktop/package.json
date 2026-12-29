@@ -1,0 +1,40 @@
+{
+  "name": "starcell-desktop-shell",
+  "productName": "Starcell Campaign",
+  "version": "0.1.0",
+  "description": "Standalone desktop wrapper for a Starcell Engine campaign.",
+  "license": "MIT",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis portable",
+    "dist:linux": "electron-builder --linux AppImage tar.gz",
+    "dist:mac": "electron-builder --mac dmg zip"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "org.starcell.campaign",
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "web/**/*",
+      "THIRD_PARTY_LICENSES.txt"
+    ],
+    "win": {
+      "target": ["nsis", "portable"],
+      "icon": "icon.ico"
+    },
+    "linux": {
+      "target": ["AppImage", "tar.gz"],
+      "category": "Game"
+    },
+    "mac": {
+      "target": ["dmg", "zip"],
+      "category": "public.app-category.strategy-games"
+    }
+  }
+}

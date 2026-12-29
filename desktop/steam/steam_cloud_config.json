@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "autoCloud": {
+    "enabled": true,
+    "rootOverrides": [
+      {
+        "os": "windows",
+        "root": "WinAppDataRoaming",
+        "path": "starcell-campaign/saves",
+        "pattern": "*.json"
+      },
+      {
+        "os": "linux",
+        "root": "LinuxXdgConfigHome",
+        "path": "starcell-campaign/saves",
+        "pattern": "*.json"
+      },
+      {
+        "os": "macos",
+        "root": "MacAppSupport",
+        "path": "starcell-campaign/saves",
+        "pattern": "*.json"
+      }
+    ],
+    "quotaBytes": 104857600,
+    "maxFiles": 64
+  }
+}

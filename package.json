@@ -53,6 +53,7 @@
     "soak:smoke": "npm run build && node dist/scripts/soak-star-system.js --live-mode --games 100 --seed 1",
     "benchmark:ai": "npm run build && node dist/scripts/benchmark-ai.js",
     "dev:ui": "vite",
+    "build:release": "npm run build && node dist/scripts/package-release.js",
     "test:e2e": "playwright test",
     "check": "npm run typecheck && npm run typecheck:sim && npm run typecheck:ui && npm run build && node --test \"dist/tests/**/*.test.js\" && node dist/scripts/validate-campaign.js && node dist/scripts/check-boundaries.js && node dist/scripts/check-clean-room.js && node dist/scripts/check-compliance-ledger.js --strict-engine && node dist/scripts/check-licenses.js && node dist/scripts/check-inventory.js"
   },

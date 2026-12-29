@@ -16,11 +16,11 @@ function isElementFocusable(el: HTMLElement | null): el is HTMLElement {
 
 /**
  * Shared accessible modal keyboard controller:
- * - Moves focus into the dialog on open
+ * - Moves focus into the dialog strictly on the closed -> open transition
  * - Traps Tab / Shift+Tab strictly within dialog focusables
- * - Closes on Escape
- * - Restores focus to `returnFocusEl` on close, falling back to `fallbackFocusEl`
- *   (or the action bar) so focus never drops to `document.body`.
+ * - Closes on Escape via ref (re-renders never hijack focus)
+ * - Restores focus to `returnFocusEl` (or the previously active element) on close,
+ *   falling back to `fallbackFocusEl` / action bar so focus never drops to `document.body`.
  */
 export function useModalFocusTrap(
   open: boolean,
@@ -30,12 +30,20 @@ export function useModalFocusTrap(
   fallbackFocusEl: HTMLElement | null = null,
 ): void {
   const wasOpenRef = useRef<boolean>(false);
+  const onCloseRef = useRef<() => void>(onClose);
+  onCloseRef.current = onClose;
+  const capturedOpenerRef = useRef<HTMLElement | null>(null);
 
   useLayoutEffect(() => {
     if (!open) {
       if (wasOpenRef.current) {
-        if (isElementFocusable(returnFocusEl)) {
-          returnFocusEl.focus();
+        const returnTarget = isElementFocusable(returnFocusEl)
+          ? returnFocusEl
+          : isElementFocusable(capturedOpenerRef.current)
+            ? capturedOpenerRef.current
+            : null;
+        if (returnTarget !== null) {
+          returnTarget.focus();
         }
         if (
           document.activeElement === null ||
@@ -50,12 +58,12 @@ export function useModalFocusTrap(
             stableFallback?.focus();
           }
         }
+        capturedOpenerRef.current = null;
       }
       wasOpenRef.current = false;
       return;
     }
 
-    wasOpenRef.current = true;
     const container = containerRef.current;
     if (container === null) {
       return;
@@ -66,14 +74,21 @@ export function useModalFocusTrap(
         (el) => el.getClientRects().length > 0 || el.offsetParent !== null,
       );
 
-    const initialFocusables = getFocusables();
-    (initialFocusables[0] ?? container).focus();
+    if (!wasOpenRef.current) {
+      capturedOpenerRef.current =
+        document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+          ? document.activeElement
+          : null;
+      const initialFocusables = getFocusables();
+      (initialFocusables[0] ?? container).focus();
+      wasOpenRef.current = true;
+    }
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key !== "Tab") {
@@ -100,5 +115,5 @@ export function useModalFocusTrap(
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open, containerRef, onClose, returnFocusEl, fallbackFocusEl]);
+  }, [open, containerRef, returnFocusEl, fallbackFocusEl]);
 }

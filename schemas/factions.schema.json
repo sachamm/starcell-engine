@@ -22,6 +22,8 @@
       "properties": {
         "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
         "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "playstyleSummary": { "type": "string" },
         "pdbRepairParity": { "type": "string", "enum": ["odd", "even"] },
         "unitPoolLimits": {
           "type": "object",
@@ -77,7 +79,8 @@
           "properties": {
             "crest": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
             "banner": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
-            "themeTokens": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+            "themeTokens": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
+            "titleKeyArt": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
           }
         },
         "aiPersonalityPresets": {

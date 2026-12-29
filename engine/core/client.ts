@@ -5,7 +5,7 @@ import type { EventLogEntry } from "./events.js";
 import type { PromptId, Role } from "./ids.js";
 import type { PresentationBeat, Preview, PublicReason } from "./presentation.js";
 import type { ObservedState } from "./projection/types.js";
-import type { UndoStatus } from "./undo.js";
+import type { UndoBarrierReason, UndoStatus } from "./undo.js";
 
 /**
  * Browser-safe bound-seat client boundary (Solo vs. AI & Remote PvP; no hotseat).
@@ -85,6 +85,7 @@ export type {
   PublicCatalog,
   PublicReason,
   Role,
+  UndoBarrierReason,
   UndoStatus,
   VisiblePrompt,
 };

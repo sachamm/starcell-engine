@@ -47,6 +47,15 @@ export interface CampaignManifest {
   readonly defaultPlayerRole: Role;
   readonly playableRoles: readonly Role[];
   readonly paths: CampaignManifestPaths;
+  readonly assetRefs?: {
+    readonly titleKeyArt?: string;
+    readonly steamCapsules?: {
+      readonly main?: string;
+      readonly header?: string;
+      readonly vertical?: string;
+      readonly hero?: string;
+    };
+  };
 }
 
 // --- Normative Appendix A: Declarative Condition, Effect & Formula DSL ---
@@ -291,6 +300,8 @@ export interface CreatureGrowthDef {
 export interface CreatureDef {
   readonly id: CreatureId;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly attackStat: "combat" | "intelligence";
   readonly combat: number;
   readonly endurance: number;
@@ -320,6 +331,8 @@ export interface CreatureDef {
 export interface SpeciesProfileDef {
   readonly id: SpeciesId;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly combat: number;
   readonly endurance: number;
   readonly combatMode: CombatMode;
@@ -334,6 +347,8 @@ export interface Point2D {
 export interface ProvinceDef {
   readonly id: EntityId;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly capitalPlanetId: PlanetId;
   readonly taxScheduleSlot: number;
   readonly adjacentProvinceIds: readonly EntityId[];
@@ -358,6 +373,8 @@ export interface StrategicAssignmentDef {
 export interface EnvironDef {
   readonly id: EnvironId;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly environType: EnvironType;
   readonly actionSection: ActionDeckSection;
   readonly size: number;
@@ -376,6 +393,8 @@ export interface EnvironDef {
 export interface PlanetDef {
   readonly id: PlanetId;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly earlyStart: LoyaltyLevel;
   readonly lateStart: LoyaltyLevel;
   readonly lateStartInsurgentControlled?: boolean;
@@ -398,6 +417,8 @@ export interface PlanetDef {
 export interface StarSystemDef {
   readonly id: SystemId;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly provinceId?: EntityId;
   readonly coordinates?: Point2D;
   readonly spaceRoutes?: readonly SpaceRouteDef[];
@@ -433,6 +454,8 @@ export type AiPersonalityPreset =
 export interface FactionDef {
   readonly role: Role;
   readonly name: string;
+  readonly description?: string;
+  readonly playstyleSummary?: string;
   readonly pdbRepairParity: "odd" | "even";
   readonly unitPoolLimits: Readonly<Record<UnitTemplateId, number>>;
   readonly loyaltyLabels?: Readonly<Record<string, string>>;
@@ -446,6 +469,7 @@ export interface FactionDef {
     readonly crest?: string;
     readonly banner?: string;
     readonly themeTokens?: string;
+    readonly titleKeyArt?: string;
   };
   readonly aiPersonalityPresets?: readonly AiPersonalityPreset[];
 }
@@ -475,6 +499,9 @@ export interface SovereignConfigDef {
 export interface SovereignDef {
   readonly id: EntityId;
   readonly name: string;
+  readonly title?: string;
+  readonly bio?: string;
+  readonly tacticalHint?: string;
   readonly provinceId: EntityId;
   readonly homePlanetId: PlanetId;
   readonly combat?: number;
@@ -490,6 +517,9 @@ export interface SovereignDef {
 export interface CharacterDef {
   readonly id: OperativeId;
   readonly name: string;
+  readonly title?: string;
+  readonly bio?: string;
+  readonly tacticalHint?: string;
   readonly role: Role;
   readonly combat: number;
   readonly endurance: number;
@@ -519,6 +549,8 @@ export interface CharacterDef {
 export interface UnitTemplateDef {
   readonly id: UnitTemplateId;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly role: Role;
   readonly category:
     | "militia"
@@ -569,6 +601,8 @@ export interface MissionDef {
   readonly code: MissionCode;
   readonly role: Role;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly allowedForCamp: boolean;
   readonly minLetters: number;
   readonly maxLetters: number;
@@ -659,6 +693,8 @@ export interface PossessionClassification {
 export interface PossessionDef {
   readonly id: PossessionId;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly classificationByProfile: Readonly<Record<"faq" | "as_printed", PossessionClassification>>;
   readonly modes: readonly PossessionMode[];
   readonly lifecycleMode?: "reusable" | "repairable" | "expended_to_pool" | "permanently_destroyed";
@@ -674,6 +710,8 @@ export interface PossessionDef {
 export interface TransportDef {
   readonly id: TransportId;
   readonly name: string;
+  readonly description?: string;
+  readonly tacticalHint?: string;
   readonly role: Role;
   readonly maneuver: number;
   readonly passengers: number;
@@ -803,9 +841,21 @@ export interface VictoryScheduleDef {
   readonly hegemonyIntelObjective: number;
 }
 
+export interface ScenarioBriefingDef {
+  readonly summary: string;
+  readonly insurgentObjective: string;
+  readonly hegemonyObjective: string;
+  readonly historicalNote?: string;
+}
+
 export interface ScenarioDef {
   readonly id: ScenarioId;
   readonly name: string;
+  readonly description?: string;
+  readonly difficultyLabel?: string;
+  readonly recommendedTutorial?: boolean;
+  readonly estimatedMinutes?: string;
+  readonly briefing?: ScenarioBriefingDef;
   readonly setupMode: "early_uprising" | "late_uprising";
   readonly ruleset: RulesetConfig;
   readonly turnLimit: number;

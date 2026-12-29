@@ -624,7 +624,7 @@ export type DetectionOutcome = "U" | "D" | "Dd" | "E";
 
 export const DETECTION_COLUMN_LABELS = ["0", "1", "2", "3", "4", "5-6", "7-8", "9+"] as const;
 
-const DETECTION_TABLE: readonly (readonly DetectionOutcome[])[] = [
+export const DETECTION_TABLE: readonly (readonly DetectionOutcome[])[] = [
   ["Dd", "D", "U", "U", "U", "U", "U", "U"],
   ["Dd", "D", "D", "D", "U", "U", "U", "U"],
   ["Dd", "Dd", "D", "D", "D", "U", "U", "U"],

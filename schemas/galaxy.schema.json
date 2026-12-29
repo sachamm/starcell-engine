@@ -78,6 +78,8 @@
       "properties": {
         "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "tacticalHint": { "type": "string" },
         "capitalPlanetId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "taxScheduleSlot": { "type": "integer", "minimum": 1 },
         "adjacentProvinceIds": {
@@ -127,6 +129,8 @@
       "properties": {
         "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "tacticalHint": { "type": "string" },
         "provinceId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "coordinates": { "$ref": "#/$defs/Point2D" },
         "spaceRoutes": {
@@ -155,6 +159,8 @@
       "properties": {
         "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "tacticalHint": { "type": "string" },
         "earlyStart": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" },
         "lateStart": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" },
         "lateStartInsurgentControlled": { "type": "boolean" },
@@ -203,6 +209,8 @@
       "properties": {
         "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "tacticalHint": { "type": "string" },
         "environType": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EnvironType" },
         "actionSection": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/ActionDeckSection" },
         "size": { "type": "integer", "minimum": 1 },
@@ -239,6 +247,8 @@
       "properties": {
         "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "tacticalHint": { "type": "string" },
         "combat": { "type": "integer", "minimum": 0 },
         "endurance": { "type": "integer", "minimum": 1 },
         "combatMode": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/CombatMode" },
@@ -281,6 +291,8 @@
       "properties": {
         "id": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "tacticalHint": { "type": "string" },
         "attackStat": { "type": "string", "enum": ["combat", "intelligence"] },
         "combat": { "type": "integer", "minimum": 0 },
         "endurance": { "type": "integer", "minimum": 1 },

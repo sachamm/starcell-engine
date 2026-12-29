@@ -39,7 +39,9 @@ import {
   formatStartRebellionAssignmentHint,
   type OddsCardModel,
 } from "../../view-model/odds-card.js";
+import { buildDecisionHint, buildPossessionTooltip } from "../../view-model/rules-glossary.js";
 import { OddsCard } from "./OddsCard.js";
+import { Tooltip } from "./Tooltip.js";
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
 
 export interface DecisionDrawerProps {
@@ -57,6 +59,8 @@ export interface DecisionDrawerProps {
   readonly returnFocusEl: HTMLElement | null;
   readonly fallbackFocusEl?: HTMLElement | null;
   readonly rejectionMessage?: string | null;
+  readonly assetMap?: Readonly<Record<string, string>>;
+  readonly tooltipsEnabled?: boolean;
 }
 
 function buildFixturePreviewModelForPrompt(
@@ -183,6 +187,8 @@ export function DecisionDrawer({
   returnFocusEl,
   fallbackFocusEl = null,
   rejectionMessage = null,
+  assetMap = {},
+  tooltipsEnabled = true,
 }: DecisionDrawerProps) {
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const isLiveMode = legal !== null;
@@ -320,6 +326,7 @@ export function DecisionDrawer({
             .flatMap((op) => op.ownedPossessionIds ?? []),
         ),
       ];
+  const posById = new Map(catalog.possessions.map((p) => [p.id, p]));
   const itemNameById = new Map(catalog.possessions.map((p) => [p.id, p.name]));
 
   const toggleItem = (id: string) => {
@@ -439,12 +446,21 @@ export function DecisionDrawer({
             </h2>
             <div class="sp-muted">{`${prompt.kind} · Slice ${presentation.slice}`}</div>
           </div>
-          <button type="button" onClick={onClose} aria-label="Close decision drawer">
-            Close
-          </button>
+          <div style="display:flex;gap:6px;">
+            <button type="button" onClick={onClose} aria-label="Review Board">
+              Review Board
+            </button>
+            <button type="button" onClick={onClose} aria-label="Close decision drawer">
+              Close
+            </button>
+          </div>
         </header>
 
         <p style="margin:0;">{copy.description}</p>
+
+        <div class="sp-tooltip-hint" data-testid="drawer-tactical-hint" style="font-size:12px;">
+          <strong>Tactical Hint:</strong> {buildDecisionHint(prompt.kind)}
+        </div>
 
         {rejectionMessage !== null && rejectionMessage.length > 0 && (
           <div class="sp-alert-banner" role="alert" data-testid="drawer-rejection-banner">
@@ -634,19 +650,31 @@ export function DecisionDrawer({
             {uniqueOwnedItems.length === 0 ? (
               <div class="sp-muted">No undeclared personal items held by your seat.</div>
             ) : (
-              uniqueOwnedItems.map((itemId) => (
-                <label
-                  key={itemId}
-                  style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;"
-                >
-                  <input
-                    type="checkbox"
-                    checked={effectiveSelectedItems.includes(itemId)}
-                    onChange={() => toggleItem(itemId)}
-                  />
-                  <span>{itemNameById.get(itemId) ?? itemId}</span>
-                </label>
-              ))
+              uniqueOwnedItems.map((itemId) => {
+                const posDef = posById.get(itemId);
+                const iconUrl = posDef?.assetRefs?.icon ? assetMap[posDef.assetRefs.icon] : undefined;
+                return (
+                  <Tooltip
+                    key={itemId}
+                    content={posDef ? buildPossessionTooltip(posDef) : null}
+                    enabled={tooltipsEnabled}
+                  >
+                    <label
+                      style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={effectiveSelectedItems.includes(itemId)}
+                        onChange={() => toggleItem(itemId)}
+                      />
+                      {iconUrl !== undefined && (
+                        <img src={iconUrl} alt="" aria-hidden="true" width="18" height="18" />
+                      )}
+                      <span>{itemNameById.get(itemId) ?? itemId}</span>
+                    </label>
+                  </Tooltip>
+                );
+              })
             )}
           </section>
         )}

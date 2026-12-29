@@ -9,7 +9,7 @@ import type {
 import { checkedIncrementSafeInt } from "./allocators.js";
 import type { UnitTemplateDef } from "./campaign.js";
 import { canonicalStringify, compareOrdinal, deepCloneJson } from "./canonical.js";
-import { publicProvinceSummary, type PublicCatalog } from "./catalog.js";
+import { publicProvinceSummary, publicScenarioSummary, type PublicCatalog } from "./catalog.js";
 import type {
   DecisionSubmission,
   OpaqueSaveBlob,
@@ -254,6 +254,14 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
     manifest: deepCloneJson(campaign.manifest),
     scenarioId,
     scenarioName: scenario?.name ?? scenarioId,
+    ...(scenario?.description !== undefined ? { scenarioDescription: scenario.description } : {}),
+    ...(scenario?.difficultyLabel !== undefined ? { scenarioDifficultyLabel: scenario.difficultyLabel } : {}),
+    ...(scenario?.recommendedTutorial !== undefined ? { scenarioRecommendedTutorial: scenario.recommendedTutorial } : {}),
+    ...(scenario?.estimatedMinutes !== undefined ? { scenarioEstimatedMinutes: scenario.estimatedMinutes } : {}),
+    ...(scenario !== undefined ? { scenarioSetupMode: scenario.setupMode } : {}),
+    ...(scenario?.briefing !== undefined ? { scenarioBriefing: deepCloneJson(scenario.briefing) } : {}),
+    ...(scenario?.assetRefs !== undefined ? { scenarioAssetRefs: deepCloneJson(scenario.assetRefs) } : {}),
+    campaignScenarios: campaign.scenarios.map(publicScenarioSummary),
     turnLimit: scenario?.turnLimit ?? 6,
     ruleset: deepCloneJson(ruleset.config),
     systems: deepCloneJson(campaign.galaxy.systems),
