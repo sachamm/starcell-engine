@@ -82,14 +82,21 @@ function resolvePlanetName(catalog: PublicCatalog, planetId: string): string {
   return planetId;
 }
 
-function resolveEnvironName(catalog: PublicCatalog, environId: string): string {
+function resolveEnvironDef(
+  catalog: PublicCatalog,
+  environId: string,
+): PublicCatalog["systems"][number]["planets"][number]["environs"][number] | undefined {
   for (const sys of catalog.systems) {
     for (const p of sys.planets) {
       const e = p.environs.find((x) => x.id === environId);
-      if (e !== undefined) return e.name;
+      if (e !== undefined) return e;
     }
   }
-  return environId;
+  return undefined;
+}
+
+function resolveEnvironName(catalog: PublicCatalog, environId: string): string {
+  return resolveEnvironDef(catalog, environId)?.name ?? environId;
 }
 
 function resolveEnvironLabel(catalog: PublicCatalog, planetId: string, environId: string): string {
@@ -890,6 +897,24 @@ export function createIntentKernel(): IntentKernel {
               .filter((p) => p.actualController === prompt.role)
               .map((p) => p.id),
           );
+          const stagingUnitTemplateById = new Map<string, string>();
+          if (Array.isArray(ctx["stagingUnits"])) {
+            for (const item of ctx["stagingUnits"]) {
+              if (
+                item !== null &&
+                typeof item === "object" &&
+                typeof (item as Record<string, unknown>)["unitId"] === "string" &&
+                typeof (item as Record<string, unknown>)["templateId"] === "string"
+              ) {
+                const rec = item as Record<string, unknown>;
+                stagingUnitTemplateById.set(
+                  rec["unitId"] as string,
+                  rec["templateId"] as string,
+                );
+              }
+            }
+          }
+          const unitTplById = new Map(catalog.units.map((u) => [u.id, u]));
           return makeSimpleBuilder(
             "setup.placeForces",
             "place_starting_forces",
@@ -913,6 +938,8 @@ export function createIntentKernel(): IntentKernel {
                 if (!Array.isArray(unitPlacements)) {
                   return "unitPlacements must be an array.";
                 }
+                const seenUnits = new Set<string>();
+                const milCountByEnv = new Map<string, number>();
                 for (const p of unitPlacements) {
                   if (
                     typeof p !== "object" ||
@@ -922,11 +949,72 @@ export function createIntentKernel(): IntentKernel {
                   ) {
                     return "Invalid unit placement entry.";
                   }
-                  const eid = (p as Record<string, unknown>)["environId"] as string;
+                  const rec = p as Record<string, unknown>;
+                  const uid = rec["unitId"] as string;
+                  const eid = rec["environId"] as string;
+                  if (seenUnits.has(uid)) {
+                    return `Duplicate placement for unit "${uid}".`;
+                  }
+                  seenUnits.add(uid);
                   const found = findObservedEnviron(view, eid);
                   if (found === null) return `Unknown placement environ "${eid}".`;
                   if (controlledPlanets.size > 0 && !controlledPlanets.has(found.planet.id)) {
                     return `Cannot place starting forces on uncontrolled planet "${found.planet.id}".`;
+                  }
+                  const envDef = resolveEnvironDef(catalog, eid);
+                  const tplId = stagingUnitTemplateById.get(uid);
+                  const tpl = tplId !== undefined ? unitTplById.get(tplId) : undefined;
+                  if (
+                    tpl !== undefined &&
+                    tpl.environAffinity !== undefined &&
+                    envDef !== undefined &&
+                    tpl.environAffinity !== envDef.environType
+                  ) {
+                    return `Unit "${tpl.name}" requires a ${tpl.environAffinity} environ (cannot deploy to ${envDef.environType} environ "${envDef.name}").`;
+                  }
+                  let count = milCountByEnv.get(eid);
+                  if (count === undefined) {
+                    count = 0;
+                    for (const entry of found.environ.military) {
+                      if (entry.role === prompt.role) {
+                        count += entry.kind === "concealed_stack" ? entry.count : 1;
+                      }
+                    }
+                  }
+                  count += 1;
+                  milCountByEnv.set(eid, count);
+                  if (envDef !== undefined && count > envDef.size) {
+                    return `Military stacking cap exceeded in "${envDef.name}" (${count}/${envDef.size} military units).`;
+                  }
+                }
+              }
+              // Operatives have NO environ stacking cap — validate structure, uniqueness, and control only.
+              const operativePlacements = draft["operativePlacements"];
+              if (operativePlacements !== undefined) {
+                if (!Array.isArray(operativePlacements)) {
+                  return "operativePlacements must be an array.";
+                }
+                const seenOps = new Set<string>();
+                for (const p of operativePlacements) {
+                  if (
+                    typeof p !== "object" ||
+                    p === null ||
+                    typeof (p as Record<string, unknown>)["operativeId"] !== "string" ||
+                    typeof (p as Record<string, unknown>)["environId"] !== "string"
+                  ) {
+                    return "Invalid operative placement entry.";
+                  }
+                  const rec = p as Record<string, unknown>;
+                  const oid = rec["operativeId"] as string;
+                  const eid = rec["environId"] as string;
+                  if (seenOps.has(oid)) {
+                    return `Duplicate placement for operative "${oid}".`;
+                  }
+                  seenOps.add(oid);
+                  const found = findObservedEnviron(view, eid);
+                  if (found === null) return `Unknown operative placement environ "${eid}".`;
+                  if (controlledPlanets.size > 0 && !controlledPlanets.has(found.planet.id)) {
+                    return `Cannot place starting operatives on uncontrolled planet "${found.planet.id}".`;
                   }
                 }
               }

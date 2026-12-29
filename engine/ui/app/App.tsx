@@ -13,6 +13,21 @@ import {
   getDecisionPresentation,
 } from "../view-model/decision-presentation.js";
 import {
+  assignTokenToEnviron,
+  autoDeployForces,
+  buildDeploymentCommitState,
+  clearDeploymentDraft,
+  createInitialDeploymentDraft,
+  evaluateDeploymentEnvirons,
+  extractDeploymentRoster,
+  isInteractiveDeploymentPrompt,
+  resetDeploymentDraft,
+  unassignToken,
+  undoDeploymentStep,
+  type DeploymentDraftState,
+  type DeploymentTokenRef,
+} from "../view-model/deployment.js";
+import {
   findLegalPassAction,
   isTriggerSuppressedForTurn,
   mapPhaseToRailStep,
@@ -77,6 +92,7 @@ import type {
 import { createFixtureLocalPersistence } from "./fixture-client.js";
 import { ConfirmDialog } from "./components/ConfirmDialog.js";
 import { DecisionDrawer } from "./components/DecisionDrawer.js";
+import { DeploymentPanel } from "./components/DeploymentPanel.js";
 import { HelpDialog, type ShortcutMap } from "./components/HelpDialog.js";
 import { HomeScreen } from "./components/HomeScreen.js";
 import { ListViewTable } from "./components/ListViewTable.js";
@@ -312,6 +328,9 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [tooltipsEnabled, setTooltipsEnabled] = useState<boolean>(true);
 
   const [suppressedItemTriggers, setSuppressedItemTriggers] = useState<SuppressedTriggerMap>({});
+  const [deploymentDraft, setDeploymentDraft] = useState<DeploymentDraftState | null>(null);
+  const [deploymentSubmitting, setDeploymentSubmitting] = useState<boolean>(false);
+  const [deploymentEpoch, setDeploymentEpoch] = useState<number>(0);
   const [aiStatus, setAiStatus] = useState<{
     readonly state: "idle" | "running" | "failed";
     readonly message: string | null;
@@ -404,6 +423,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   // Bind strictly to a single SeatClient<R> session whenever in active game screen
   useEffect(() => {
+    sessionReadyRef.current = false;
+    lastDeployKeyRef.current = null;
+    setDeploymentDraft(null);
+    setDeploymentSubmitting(false);
     if (screen === "home") {
       return;
     }
@@ -466,6 +489,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         setPlayback((prev) =>
           createPlaybackState(prev.speed, roleView.observed, roleView.view),
         );
+        sessionReadyRef.current = true;
+        setDeploymentEpoch((n) => n + 1);
         const firstPlanet = roleView.observed.planets?.[0];
         const firstEnviron = firstPlanet?.environs[0];
         if (firstPlanet !== undefined) {
@@ -552,6 +577,73 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const activePresentation =
     activePrompt !== null ? getDecisionPresentation(activePrompt.kind) : null;
   const activeCopy = activePrompt !== null ? getDecisionCopy(activePrompt.kind) : null;
+
+  const deploymentRoster = useMemo(
+    () =>
+      isInteractiveDeploymentPrompt(activePrompt) && observed !== null && catalog !== null
+        ? extractDeploymentRoster(observed, activePrompt, catalog)
+        : null,
+    [activePrompt, observed, catalog],
+  );
+
+  const lastDeployKeyRef = useRef<string | null>(null);
+  const sessionReadyRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (!sessionReadyRef.current) {
+      return;
+    }
+    if (deploymentRoster !== null && activePrompt !== null && observed !== null) {
+      const nextKey = `${deploymentEpoch}::${observed.scenarioId}::${observed.viewerRole}::${activePrompt.promptId}`;
+      if (lastDeployKeyRef.current !== nextKey) {
+        lastDeployKeyRef.current = nextKey;
+        setDeploymentDraft(
+          createInitialDeploymentDraft(deploymentRoster, catalog ?? undefined, observed),
+        );
+        setDeploymentSubmitting(false);
+        setRightTab("deploy");
+      }
+      return;
+    }
+    if (lastDeployKeyRef.current !== null) {
+      lastDeployKeyRef.current = null;
+      setDeploymentDraft(null);
+      setDeploymentSubmitting(false);
+      setRightTab((prev) => (prev === "deploy" ? "inspect" : prev));
+    }
+  }, [deploymentEpoch, deploymentRoster, activePrompt?.promptId, observed, catalog]);
+
+  const deploymentEval = useMemo(
+    () =>
+      deploymentRoster !== null &&
+      deploymentDraft !== null &&
+      observed !== null &&
+      catalog !== null
+        ? evaluateDeploymentEnvirons(observed, catalog, deploymentRoster, deploymentDraft)
+        : null,
+    [deploymentRoster, deploymentDraft, observed, catalog],
+  );
+
+  const deploymentCommitState = useMemo(
+    () =>
+      deploymentRoster !== null &&
+      deploymentDraft !== null &&
+      observed !== null &&
+      catalog !== null
+        ? buildDeploymentCommitState(deploymentRoster, deploymentDraft, observed, catalog)
+        : null,
+    [deploymentRoster, deploymentDraft, observed, catalog],
+  );
+
+  const selectedDeployLabel = useMemo(() => {
+    if (deploymentRoster === null || deploymentDraft === null || deploymentDraft.selectedToken === null) {
+      return null;
+    }
+    const tok = deploymentDraft.selectedToken;
+    if (tok.kind === "unit") {
+      return deploymentRoster.units.find((u) => u.unitId === tok.id)?.name ?? tok.id;
+    }
+    return deploymentRoster.operatives.find((o) => o.operativeId === tok.id)?.name ?? tok.id;
+  }, [deploymentRoster, deploymentDraft]);
 
   // Audio cue on phase change & terminal outcome
   useEffect(() => {
@@ -802,6 +894,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       setPlayback((prev) =>
         createPlaybackState(prev.speed, roleView.observed, roleView.view),
       );
+      lastDeployKeyRef.current = null;
+      setDeploymentDraft(null);
+      setDeploymentSubmitting(false);
+      setDeploymentEpoch((n) => n + 1);
       notifyUserStatus(`${verb} snapshot (Turn ${roleView.observed.turn}).`, "info", true);
     },
     [session, notifyUserStatus],
@@ -1007,6 +1103,63 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     },
     [observed, activePrompt],
   );
+
+  const handleAssignDeployToken = useCallback(
+    (token: DeploymentTokenRef, environId: string) => {
+      if (
+        deploymentRoster === null ||
+        deploymentDraft === null ||
+        observed === null ||
+        catalog === null
+      ) {
+        return;
+      }
+      const result = assignTokenToEnviron(
+        deploymentDraft,
+        deploymentRoster,
+        observed,
+        catalog,
+        token,
+        environId,
+      );
+      if (!result.accepted) {
+        uiAudio.play("alert");
+        notifyUserStatus(result.reason ?? "Cannot deploy force there.", "error", true);
+        return;
+      }
+      uiAudio.play("select");
+      setDeploymentDraft(result.draft);
+    },
+    [deploymentRoster, deploymentDraft, observed, catalog, notifyUserStatus],
+  );
+
+  const handleClickEnvironForDeploy = useCallback(
+    (_planetId: string, environId: string) => {
+      if (
+        deploymentRoster === null ||
+        deploymentDraft === null ||
+        deploymentDraft.selectedToken === null ||
+        deploymentRoster.entersFromSpace
+      ) {
+        return;
+      }
+      handleAssignDeployToken(deploymentDraft.selectedToken, environId);
+    },
+    [deploymentRoster, deploymentDraft, handleAssignDeployToken],
+  );
+
+  const handleCommitDeployment = useCallback(() => {
+    if (deploymentCommitState?.action === null || deploymentCommitState?.action === undefined) {
+      return;
+    }
+    if (!playback.inputUnlocked || deploymentSubmitting) {
+      return;
+    }
+    setDeploymentSubmitting(true);
+    void handleSubmitAction(deploymentCommitState.action).finally(() => {
+      setDeploymentSubmitting(false);
+    });
+  }, [deploymentCommitState, playback.inputUnlocked, deploymentSubmitting, handleSubmitAction]);
 
   const shortcutStateRef = useRef({
     shortcutsEnabled,
@@ -1351,6 +1504,22 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   const insCrestPath = catalog.factions.find((f) => f.role === "insurgent")?.assetRefs?.crest;
   const hegCrestPath = catalog.factions.find((f) => f.role === "hegemony")?.assetRefs?.crest;
+  const mapDeploymentProps =
+    deploymentRoster !== null && deploymentDraft !== null && deploymentEval !== null
+      ? {
+          active: true,
+          entersFromSpace: deploymentRoster.entersFromSpace,
+          role: deploymentRoster.role,
+          selectedLabel: selectedDeployLabel,
+          selectedKind: deploymentDraft.selectedToken?.kind ?? null,
+          summariesByEnvironId: deploymentEval.byId,
+          onClickEnvironForDeploy: handleClickEnvironForDeploy,
+          onOpenMobileStaging: () => {
+            setRightTab("deploy");
+            setRightPanelOpenMobile(true);
+          },
+        }
+      : null;
 
   return (
     <div
@@ -1753,6 +1922,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               tooltipsEnabled={tooltipsEnabled}
               activePrompt={activePrompt}
               highlightTarget={currentChapter?.focusTarget === "map"}
+              deployment={mapDeploymentProps}
             />
           ) : (
             <ListViewTable
@@ -1764,6 +1934,17 @@ export function App({ clientFactory, staticMeta }: AppProps) {
                 setSelectedPlanetId(pId);
                 setSelectedEnvironId(eId);
               }}
+              deployment={
+                mapDeploymentProps !== null
+                  ? {
+                      active: true,
+                      entersFromSpace: mapDeploymentProps.entersFromSpace,
+                      selectedLabel: mapDeploymentProps.selectedLabel,
+                      summariesByEnvironId: mapDeploymentProps.summariesByEnvironId,
+                      onClickEnvironForDeploy: mapDeploymentProps.onClickEnvironForDeploy,
+                    }
+                  : null
+              }
             />
           )}
         </div>
@@ -1782,6 +1963,62 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           assetMap={assetMap}
           tooltipsEnabled={tooltipsEnabled}
           highlightTarget={currentChapter?.focusTarget === "inspect"}
+          showDeployTab={deploymentRoster !== null}
+          deploymentTabContent={
+            deploymentRoster !== null &&
+            deploymentDraft !== null &&
+            deploymentEval !== null &&
+            deploymentCommitState !== null ? (
+              <DeploymentPanel
+                observed={observed}
+                catalog={catalog}
+                roster={deploymentRoster}
+                draft={deploymentDraft}
+                environSummaries={deploymentEval.list}
+                commitState={deploymentCommitState}
+                inputUnlocked={playback.inputUnlocked}
+                submitting={deploymentSubmitting}
+                assetMap={assetMap}
+                tooltipsEnabled={tooltipsEnabled}
+                onSelectToken={(token) => {
+                  uiAudio.play("select");
+                  setDeploymentDraft((prev) =>
+                    prev === null ? prev : { ...prev, selectedToken: token },
+                  );
+                }}
+                onAssignToken={handleAssignDeployToken}
+                onUnassignToken={(token) => {
+                  uiAudio.play("select");
+                  setDeploymentDraft((prev) => (prev === null ? prev : unassignToken(prev, token)));
+                }}
+                onAutoDeploy={() => {
+                  uiAudio.play("confirm");
+                  setDeploymentDraft((prev) =>
+                    prev === null
+                      ? prev
+                      : autoDeployForces(observed, catalog, deploymentRoster, prev),
+                  );
+                }}
+                onUndo={() => {
+                  uiAudio.play("select");
+                  setDeploymentDraft((prev) => (prev === null ? prev : undoDeploymentStep(prev)));
+                }}
+                onClear={() => {
+                  uiAudio.play("select");
+                  setDeploymentDraft((prev) =>
+                    prev === null
+                      ? prev
+                      : clearDeploymentDraft(prev, deploymentRoster, catalog, observed),
+                  );
+                }}
+                onReset={() => {
+                  uiAudio.play("select");
+                  setDeploymentDraft(resetDeploymentDraft(deploymentRoster, catalog, observed));
+                }}
+                onCommit={handleCommitDeployment}
+              />
+            ) : null
+          }
         />
       </main>
 

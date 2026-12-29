@@ -1790,6 +1790,285 @@ input[type="text"] {
   text-align: center;
 }
 
+/* Interactive Starting Deployment & Possession Board (Issue #16) */
+.sp-deploy-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  background-color: var(--sp-surface);
+  border: 1px solid var(--sp-ready);
+  border-left: 4px solid var(--sp-ready);
+  border-radius: 5px;
+  color: var(--sp-text);
+}
+
+.sp-deploy-banner[data-role="hegemony"] {
+  border-color: var(--sp-hegemony);
+  border-left-color: var(--sp-hegemony);
+}
+
+.sp-deploy-banner[data-role="insurgent"] {
+  border-color: var(--sp-insurgent);
+  border-left-color: var(--sp-insurgent);
+}
+
+.sp-deploy-tip {
+  background-color: var(--sp-surface);
+  border: 1px solid var(--sp-border-strong);
+  border-left: 3px solid var(--sp-gold);
+  border-radius: 4px;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--sp-text);
+}
+
+.sp-deploy-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sp-deploy-header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background-color: var(--sp-canvas);
+  border: 1px solid var(--sp-border-strong);
+  border-radius: 5px;
+  padding: 8px 10px;
+}
+
+.sp-deploy-progress {
+  font-family: var(--sp-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--sp-gold);
+}
+
+.sp-deploy-rule-note {
+  font-size: 11.5px;
+  color: var(--sp-text-muted);
+  line-height: 1.35;
+}
+
+.sp-deploy-rule-note strong {
+  color: var(--sp-text);
+}
+
+.sp-deploy-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sp-deploy-toolbar > button {
+  flex: 1 1 auto;
+  min-height: 36px;
+}
+
+.sp-deploy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  background-color: var(--sp-canvas);
+  border: 1px solid var(--sp-border);
+  border-radius: 5px;
+  padding: 8px;
+}
+
+.sp-deploy-card.sp-selected {
+  border-color: var(--sp-gold);
+  box-shadow: inset 0 0 0 1px var(--sp-gold);
+  background-color: var(--sp-surface);
+}
+
+.sp-deploy-card-placed {
+  border-color: var(--sp-ready);
+}
+
+.sp-deploy-card-select-btn {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  justify-content: space-between;
+  min-height: 36px;
+  background-color: var(--sp-surface);
+  border-color: var(--sp-border-strong);
+  padding: 6px 8px;
+}
+
+.sp-deploy-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.sp-deploy-card-name {
+  font-weight: 700;
+  font-size: 12px;
+  text-align: left;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-deploy-sp-pill {
+  flex-shrink: 0;
+}
+
+.sp-deploy-select-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sp-deploy-select-row > select {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-height: 36px;
+  font-size: 12px;
+}
+
+.sp-deploy-select-row > button {
+  flex-shrink: 0;
+  min-height: 36px;
+}
+
+.sp-deploy-unlimited-badge {
+  border-color: var(--sp-ready);
+  color: var(--sp-ready);
+}
+
+.sp-deploy-footer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 0 2px;
+  background-color: var(--sp-panel);
+  border-top: 1px solid var(--sp-border);
+}
+
+.sp-deploy-meter {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-family: var(--sp-font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  background-color: var(--sp-canvas);
+  color: var(--sp-ready);
+  border: 1px solid var(--sp-ready);
+}
+
+.sp-deploy-meter-full {
+  color: var(--sp-alert);
+  border-color: var(--sp-alert);
+}
+
+.sp-deploy-blocked-reason {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background-color: var(--sp-canvas);
+  color: var(--sp-alert);
+  border: 1px solid var(--sp-alert);
+}
+
+.sp-deploy-preview-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-family: var(--sp-font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  background-color: var(--sp-gold);
+  color: var(--sp-ink-dark);
+  border: 1px solid var(--sp-gold);
+}
+
+.sp-planet-deploy-eligible {
+  border-color: var(--sp-ready);
+}
+
+.sp-planet-deploy-ineligible {
+  opacity: 0.72;
+}
+
+.sp-environ-deploy-target {
+  border-color: var(--sp-ready);
+  box-shadow: inset 0 0 0 1px rgba(92, 214, 146, 0.35);
+}
+
+.sp-environ-deploy-blocked {
+  border-color: var(--sp-alert);
+  border-style: dashed;
+}
+
+.sp-poss-board {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background-color: var(--sp-canvas);
+  border: 1px solid var(--sp-border-strong);
+  border-radius: 5px;
+  padding: 10px;
+}
+
+.sp-poss-ops-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+}
+
+.sp-poss-op-card,
+.sp-poss-item-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background-color: var(--sp-surface);
+  border: 1px solid var(--sp-border);
+  border-radius: 4px;
+  padding: 8px;
+}
+
+.sp-poss-items-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sp-poss-chip-btn {
+  min-height: 36px;
+  border-color: var(--sp-ready);
+  color: var(--sp-text);
+}
+
 /* Narrow Viewport Responsive Guard (640x360) */
 @media (max-width: 820px) {
   .sp-home-content {
@@ -1830,7 +2109,22 @@ input[type="text"] {
   .sp-stat-mini-grid > span,
   .sp-edition-badge,
   .sp-creature-tag,
-  .sp-loyalty-pips {
+  .sp-loyalty-pips,
+  .sp-deploy-banner,
+  .sp-deploy-tip,
+  .sp-deploy-header,
+  .sp-deploy-card,
+  .sp-deploy-card-select-btn,
+  .sp-deploy-footer,
+  .sp-deploy-meter,
+  .sp-deploy-meter-full,
+  .sp-deploy-blocked-reason,
+  .sp-deploy-preview-chip,
+  .sp-deploy-unlimited-badge,
+  .sp-poss-board,
+  .sp-poss-op-card,
+  .sp-poss-item-card,
+  .sp-poss-chip-btn {
     background-color: Canvas;
     color: CanvasText;
     border-color: CanvasText;
@@ -1843,6 +2137,9 @@ input[type="text"] {
 
   .sp-tooltip-hint,
   .sp-gold,
+  .sp-deploy-progress,
+  .sp-deploy-rule-note,
+  .sp-deploy-rule-note strong,
   .sp-tutorial-summary,
   .sp-tutorial-bullets,
   .sp-home-subtitle,
@@ -1859,8 +2156,10 @@ input[type="text"] {
 
   .sp-loyalty-pip.sp-active,
   .sp-tutorial-dot.sp-active,
-  .sp-tutorial-dot.sp-done {
+  .sp-tutorial-dot.sp-done,
+  .sp-deploy-card.sp-selected {
     background-color: Highlight;
     border-color: Highlight;
+    color: HighlightText;
   }
 }
