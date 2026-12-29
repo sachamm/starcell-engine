@@ -90,12 +90,15 @@ export function starcellCampaignPlugin(
       );
     }
     const pack = loaded.value;
-    const assetsDir = path.join(resolvedDir, pack.manifest.paths.assets ?? "assets");
+    const assetsRel = (pack.manifest.paths.assets ?? "assets").replace(/\/+$/, "");
+    const assetsDirRes = resolveContainedNoSymlinks(resolvedDir, assetsRel);
     const assets = new Map<string, string>();
-    collectSafeAssets(resolvedDir, assetsDir, assets);
+    if (assetsDirRes.ok) {
+      collectSafeAssets(resolvedDir, assetsDirRes.absPath, assets);
+    }
 
     let themeTokens: Readonly<Record<string, string>> | null = null;
-    const themeTokensRel = `${(pack.manifest.paths.assets ?? "assets").replace(/\/+$/, "")}/ui/theme-tokens.json`;
+    const themeTokensRel = `${assetsRel}/ui/theme-tokens.json`;
     const themeAbs = assets.get(themeTokensRel);
     if (themeAbs !== undefined) {
       const parsed: unknown = JSON.parse(readFileSync(themeAbs, "utf8"));
@@ -150,27 +153,40 @@ export function starcellCampaignPlugin(
           cachedAssets = loaded.assets;
         }
         const rawPath = (req.url ?? "").split("?")[0] ?? "";
-        const decoded = decodeURIComponent(rawPath).replace(/^\/+/, "");
-        if (!decoded.startsWith("assets/")) {
+        let decoded: string;
+        try {
+          decoded = decodeURIComponent(rawPath).replace(/^\/+/, "");
+        } catch {
+          res.statusCode = 400;
+          res.end("Bad request");
+          return;
+        }
+        const safeAbsPath = cachedAssets.get(decoded);
+        if (safeAbsPath === undefined) {
           next();
           return;
         }
-        const absRes = resolveContainedNoSymlinks(campaignDir, decoded);
-        if (!absRes.ok) {
-          res.statusCode = 404;
-          res.end("Not found");
-          return;
-        }
-        const ext = path.extname(absRes.absPath).toLowerCase();
+        const ext = path.extname(safeAbsPath).toLowerCase();
         const mime = MIME_BY_EXT[ext];
         if (mime === undefined) {
           res.statusCode = 403;
           res.end("Unsupported asset type");
           return;
         }
-        res.setHeader("Content-Type", mime);
-        res.setHeader("X-Content-Type-Options", "nosniff");
-        res.end(readFileSync(absRes.absPath));
+        try {
+          const stat = lstatSync(safeAbsPath);
+          if (stat.isSymbolicLink() || !stat.isFile()) {
+            res.statusCode = 403;
+            res.end("Forbidden");
+            return;
+          }
+          res.setHeader("Content-Type", mime);
+          res.setHeader("X-Content-Type-Options", "nosniff");
+          res.end(readFileSync(safeAbsPath));
+        } catch {
+          res.statusCode = 404;
+          res.end("Not found");
+        }
       });
     },
     generateBundle() {

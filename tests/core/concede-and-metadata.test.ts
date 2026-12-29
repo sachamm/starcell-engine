@@ -7,7 +7,7 @@ import { createStarSystemSession } from "../../engine/rules/star-system.js";
 
 const SANDBOX_DIR = path.resolve(process.cwd(), "examples/minimal-sandbox");
 
-test("LocalGameHost.concede records authoritative outcome and game.ended event", async () => {
+test("LocalGameHost.concede records authoritative outcome and game.conceded event", async () => {
   const loaded = loadCampaignPackFromDir(SANDBOX_DIR);
   assert.equal(loaded.ok, true);
   if (!loaded.ok) return;

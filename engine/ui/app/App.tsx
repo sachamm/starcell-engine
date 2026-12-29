@@ -139,7 +139,7 @@ function parseInitialParams(): {
         a.turnLimit - b.turnLimit ||
         a.id.localeCompare(b.id),
     );
-  const defaultScenario = rankedPlayable[0]?.id ?? BUNDLED_SCENARIO_OPTIONS[0]?.id ?? "scn_spark";
+  const defaultScenario = rankedPlayable[0]?.id ?? BUNDLED_SCENARIO_OPTIONS[0]?.id ?? "";
   if (typeof window === "undefined") {
     return {
       startAtHome: BUNDLED_IS_PRODUCT_CAMPAIGN,
@@ -292,7 +292,6 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [confirmConcedeOpen, setConfirmConcedeOpen] = useState<boolean>(false);
   const [debriefDismissed, setDebriefDismissed] = useState<boolean>(false);
-  const [pendingLoadSlotId, setPendingLoadSlotId] = useState<string | null>(null);
 
   const [saveSlots, setSaveSlots] = useState<readonly SaveSlotMetadata[]>(() =>
     listSaveSlotMetadata(getSafeLocalStorage()),
@@ -336,6 +335,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const lastAutoSuppressedPromptIdRef = useRef<string | null>(null);
   const suppressedEditedPromptIdRef = useRef<string | null>(null);
   const prevPhaseRef = useRef<string>("");
+  const pendingLoadSlotIdRef = useRef<string | null>(null);
+  const submittingRef = useRef<boolean>(false);
   const modalOpenRef = useRef<boolean>(false);
   modalOpenRef.current =
     drawerOpen ||
@@ -421,9 +422,30 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     prevPhaseRef.current = "";
 
     let cancelled = false;
-    void created.client
-      .getView()
-      .then(async (roleView) => {
+    const pendingSlotId = pendingLoadSlotIdRef.current;
+    pendingLoadSlotIdRef.current = null;
+
+    void (async () => {
+      try {
+        let restoredTurn: number | null = null;
+        let loadError: string | null = null;
+        if (pendingSlotId !== null) {
+          const persistence =
+            created.localPersistence ??
+            (created.storage !== null ? createFixtureLocalPersistence(created.storage) : null);
+          if (persistence !== null) {
+            const loadRes = await loadGameFromSlot({
+              persistence,
+              storage: getSafeLocalStorage(),
+              slotId: pendingSlotId,
+            });
+            if (cancelled) return;
+            if (!loadRes.ok) {
+              loadError = loadRes.message;
+            }
+          }
+        }
+        const roleView = await created.client.getView();
         if (cancelled) return;
         catalogRef.current = roleView.catalog;
         setCatalog(roleView.catalog);
@@ -439,17 +461,24 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           setSelectedEnvironId(firstEnviron.id);
         }
         const existingEvents = await created.client.getEvents(0);
-        if (!cancelled) {
-          setSeededEvents(existingEvents);
+        if (cancelled) return;
+        setSeededEvents(existingEvents);
+        if (pendingSlotId !== null && loadError === null) {
+          restoredTurn = roleView.observed.turn;
         }
-      })
-      .catch(() => {
+        if (loadError !== null) {
+          notifyUserStatus(loadError, "error", true);
+        } else if (restoredTurn !== null) {
+          notifyUserStatus(`Loaded snapshot (Turn ${restoredTurn}).`, "info", true);
+        }
+      } catch {
         if (!cancelled) {
           const msg = "Failed to initialize bound seat view.";
           setInitError(msg);
           notifyUserStatus(msg, "error", true);
         }
-      });
+      }
+    })();
 
     const unsubscribe = created.client.subscribe((update) => {
       setPlayback((prev) => enqueueViewUpdate(prev, update, catalogRef.current));
@@ -530,30 +559,6 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     setTutorial((prev) => syncTutorialToPrompt(prev, activePrompt.kind));
   }, [activePrompt?.kind]);
 
-  // Perform pending load after switching from Home -> Game screen
-  useEffect(() => {
-    if (pendingLoadSlotId === null || screen !== "game" || effectivePersistence === null || session === null) {
-      return;
-    }
-    const slotId = pendingLoadSlotId;
-    setPendingLoadSlotId(null);
-    void (async () => {
-      const storage = getSafeLocalStorage();
-      const res = await loadGameFromSlot({ persistence: effectivePersistence, storage, slotId });
-      if (!res.ok) {
-        notifyUserStatus(res.message, "error", true);
-        return;
-      }
-      const roleView = await session.client.getView();
-      const events = await session.client.getEvents(0);
-      catalogRef.current = roleView.catalog;
-      setCatalog(roleView.catalog);
-      setSeededEvents(events);
-      setPlayback((prev) => createPlaybackState(prev.speed, roleView.observed, roleView.view));
-      notifyUserStatus(`Loaded snapshot (Turn ${roleView.observed.turn}).`, "info", true);
-    })();
-  }, [pendingLoadSlotId, screen, effectivePersistence, session, notifyUserStatus]);
-
   const activeLegal = useMemo(() => {
     if (
       activePrompt === null ||
@@ -580,65 +585,77 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     [saveSlots],
   );
 
-  const performAutosave = useCallback(async () => {
-    if (
-      !BUNDLED_IS_PRODUCT_CAMPAIGN ||
-      sessionMode !== "live" ||
-      effectivePersistence === null ||
-      catalogRef.current === null ||
-      playback.latestObserved === null
-    ) {
-      return;
-    }
-    const storage = getSafeLocalStorage();
-    if (storage === null) return;
-    const obs = playback.latestObserved;
-    const cat = catalogRef.current;
-    const meta: SaveSlotMetadata = {
-      slotId: AUTOSAVE_SLOT_ID,
-      label: "Autosave",
-      campaignId: cat.manifest.id,
-      scenarioId: cat.scenarioId,
-      scenarioName: cat.scenarioName,
-      role: obs.viewerRole,
-      turn: obs.turn,
-      turnLimit: cat.turnLimit,
-      difficulty: aiDifficulty,
-      savedAtIso: new Date().toISOString(),
-    };
-    const res = await saveGameToSlot({ persistence: effectivePersistence, storage, metadata: meta });
-    if (res.ok) {
-      setSaveSlots(listSaveSlotMetadata(storage));
-    }
-  }, [sessionMode, effectivePersistence, playback.latestObserved, aiDifficulty]);
+  const performAutosave = useCallback(
+    async (postSubmitObserved: NonNullable<PlaybackState["latestObserved"]>) => {
+      if (
+        !BUNDLED_IS_PRODUCT_CAMPAIGN ||
+        sessionMode !== "live" ||
+        effectivePersistence === null ||
+        catalogRef.current === null ||
+        postSubmitObserved.phase === "game_over"
+      ) {
+        return;
+      }
+      const storage = getSafeLocalStorage();
+      if (storage === null) return;
+      const cat = catalogRef.current;
+      const meta: SaveSlotMetadata = {
+        slotId: AUTOSAVE_SLOT_ID,
+        label: "Autosave",
+        campaignId: cat.manifest.id,
+        scenarioId: cat.scenarioId,
+        scenarioName: cat.scenarioName,
+        role: postSubmitObserved.viewerRole,
+        turn: postSubmitObserved.turn,
+        turnLimit: cat.turnLimit,
+        difficulty: aiDifficulty,
+        savedAtIso: new Date().toISOString(),
+      };
+      const res = await saveGameToSlot({ persistence: effectivePersistence, storage, metadata: meta });
+      if (res.ok) {
+        setSaveSlots(listSaveSlotMetadata(storage));
+      }
+    },
+    [sessionMode, effectivePersistence, aiDifficulty],
+  );
 
   const handleSubmitAction = useCallback(
     async (action: GameAction): Promise<boolean> => {
-      if (session === null || activePrompt === null || playback.latestView === null) {
+      if (
+        submittingRef.current ||
+        session === null ||
+        activePrompt === null ||
+        playback.latestView === null
+      ) {
         return false;
       }
-      const result = await session.client.submit({
-        expectedView: playback.latestView as ViewVersion<Role>,
-        promptId: activePrompt.promptId,
-        action,
-      });
-      setSubmitSeq((n) => n + 1);
-      if (!result.ok) {
-        uiAudio.play("alert");
-        const msg = `Submission rejected (${result.code}): ${result.message}`;
-        setLastSubmittedKind("");
-        setDrawerRejectionMessage(msg);
-        notifyUserStatus(msg, "error", true);
-        return false;
+      submittingRef.current = true;
+      try {
+        const result = await session.client.submit({
+          expectedView: playback.latestView as ViewVersion<Role>,
+          promptId: activePrompt.promptId,
+          action,
+        });
+        setSubmitSeq((n) => n + 1);
+        if (!result.ok) {
+          uiAudio.play("alert");
+          const msg = `Submission rejected (${result.code}): ${result.message}`;
+          setLastSubmittedKind("");
+          setDrawerRejectionMessage(msg);
+          notifyUserStatus(msg, "error", true);
+          return false;
+        }
+        uiAudio.play("confirm");
+        setDrawerOpen(false);
+        setDrawerRejectionMessage(null);
+        setLastSubmittedKind(action.kind);
+        setStatusMessage(`Submitted ${action.kind}.`);
+        setStatusToast((prev) => (prev?.tone === "error" ? null : prev));
+        void performAutosave(result.observed);
+        return true;
+      } finally {
+        submittingRef.current = false;
       }
-      uiAudio.play("confirm");
-      setDrawerOpen(false);
-      setDrawerRejectionMessage(null);
-      setLastSubmittedKind(action.kind);
-      setStatusMessage(`Submitted ${action.kind}.`);
-      setStatusToast((prev) => (prev?.tone === "error" ? null : prev));
-      void performAutosave();
-      return true;
     },
     [session, activePrompt, playback.latestView, notifyUserStatus, performAutosave],
   );
@@ -846,14 +863,18 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       const storage = getSafeLocalStorage();
       const meta = listSaveSlotMetadata(storage).find((m) => m.slotId === slotId);
       setSavesOpen(false);
-      if (screen === "home" || meta !== undefined && (meta.scenarioId !== scenarioId || meta.role !== seatRole)) {
+      if (
+        screen === "home" ||
+        (meta !== undefined && (meta.scenarioId !== scenarioId || meta.role !== seatRole))
+      ) {
+        pendingLoadSlotIdRef.current = slotId;
         if (meta !== undefined) {
           setScenarioId(meta.scenarioId);
           setSeatRole(meta.role);
         }
         setSessionMode("live");
         setScreen("game");
-        setPendingLoadSlotId(slotId);
+        setSessionNonce((n) => n + 1);
         return;
       }
       if (effectivePersistence === null) return;
@@ -862,7 +883,11 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         notifyUserStatus(res.message, "error", true);
         return;
       }
-      await refreshAfterRestore("Loaded");
+      try {
+        await refreshAfterRestore("Loaded");
+      } catch {
+        notifyUserStatus("Loaded snapshot, but failed to refresh view.", "error", true);
+      }
     },
     [screen, scenarioId, seatRole, effectivePersistence, refreshAfterRestore, notifyUserStatus],
   );
@@ -1130,9 +1155,19 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         destructive
         onConfirm={() => {
           setConfirmConcedeOpen(false);
-          if (session?.concede !== undefined) {
-            void session.concede();
+          if (session?.concede === undefined) {
+            return;
           }
+          void session
+            .concede()
+            .then((ok) => {
+              if (!ok) {
+                notifyUserStatus("Unable to concede operation.", "error", true);
+              }
+            })
+            .catch(() => {
+              notifyUserStatus("Unable to concede operation.", "error", true);
+            });
         }}
         onCancel={() => setConfirmConcedeOpen(false)}
       />

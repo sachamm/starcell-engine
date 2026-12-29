@@ -1,4 +1,4 @@
-import { useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { PublicCatalog } from "../../../core/client.js";
 import type { ReferenceTableSection } from "../../../rules/queries/index.js";
 import {
@@ -45,6 +45,12 @@ export function RulesCodexModal({
   const [dossierFilter, setDossierFilter] = useState<"characters" | "units" | "planets" | "gear">("characters");
 
   useModalFocusTrap(open, modalRef, onClose, null, null);
+
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab);
+    }
+  }, [open, initialTab]);
 
   if (!open) {
     return null;
@@ -125,6 +131,14 @@ export function RulesCodexModal({
                   </ul>
                 </section>
               ))}
+            </div>
+          )}
+
+          {(tab === "missions" || tab === "dossiers") && catalog === null && (
+            <div class="sp-section">
+              <p class="sp-muted" style="margin:0;">
+                Start or resume an operation to browse live scenario missions and dossiers.
+              </p>
             </div>
           )}
 

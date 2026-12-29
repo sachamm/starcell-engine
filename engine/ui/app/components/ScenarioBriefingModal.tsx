@@ -101,7 +101,7 @@ export function ScenarioBriefingModal({
             <h4>Opposing Objective</h4>
             <p class="sp-muted" style="margin:0;font-size:13px;">
               {role === "insurgent"
-                ? (briefing?.hegemonyObjective ?? "Contain unrest and neutralize all Compact operatives.")
+                ? (briefing?.hegemonyObjective ?? "Contain unrest and neutralize all Insurgent operatives.")
                 : (briefing?.insurgentObjective ?? "Spark rebellions and exceed the VP threshold before time runs out.")}
             </p>
           </section>

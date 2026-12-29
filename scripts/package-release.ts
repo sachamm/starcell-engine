@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -14,6 +15,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Page } from "@playwright/test";
+import { resolveContainedNoSymlinks } from "../engine/loader/fs-utils.js";
 import { loadCampaignPackFromDir } from "../engine/loader/node.js";
 import { runDeckBalanceCheck } from "./check-deck-balance.js";
 import { runProvenanceCheck } from "./check-provenance.js";
@@ -127,7 +129,14 @@ function startStaticServer(rootDir: string): Promise<{ readonly url: string; rea
   const absRoot = path.resolve(rootDir);
   const server = http.createServer((req, res) => {
     const rawUrl = req.url ?? "/";
-    const cleanPath = decodeURIComponent(rawUrl.split("?")[0] ?? "/");
+    let cleanPath: string;
+    try {
+      cleanPath = decodeURIComponent(rawUrl.split("?")[0] ?? "/");
+    } catch {
+      res.writeHead(400);
+      res.end("Bad Request");
+      return;
+    }
     const rel = cleanPath === "/" ? "index.html" : cleanPath.replace(/^\/+/, "");
     const absPath = path.resolve(absRoot, rel);
     const relativeCheck = path.relative(absRoot, absPath);
@@ -137,12 +146,18 @@ function startStaticServer(rootDir: string): Promise<{ readonly url: string; rea
       return;
     }
     let filePath = absPath;
-    if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
+    if (!existsSync(filePath) || lstatSync(filePath).isDirectory()) {
       filePath = path.join(absRoot, "index.html");
     }
     if (!existsSync(filePath)) {
       res.writeHead(404);
       res.end("Not Found");
+      return;
+    }
+    const stat = lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      res.writeHead(403);
+      res.end("Forbidden");
       return;
     }
     const ext = path.extname(filePath).toLowerCase();
@@ -255,21 +270,41 @@ function buildThirdPartyLicenses(engineRoot: string, campaignName: string, campa
         .sort(([a], [b]) => a.localeCompare(b));
       for (const [pkgPath, meta] of entries) {
         const pkgName = pkgPath.replace(/^node_modules\//, "");
-        lines.push(`- ${pkgName}@${meta.version ?? "unknown"} (${meta.license ?? "MIT"})`);
+        lines.push(`- ${pkgName}@${meta.version ?? "unknown"} (${meta.license ?? "UNKNOWN"})`);
       }
     } catch {
       lines.push("- See engine package-lock.json for full dependency inventory.");
     }
   }
+  lines.push(
+    "",
+    "Desktop Wrapper Notice:",
+    "- When packaged with Electron, include Electron/Chromium LICENSES.chromium.html and LICENSE files generated inside the desktop distribution directory.",
+  );
   return `${lines.join("\n")}\n`;
 }
 
 function resolveOptionalAsset(campaignDir: string, rel: string | undefined): string | undefined {
-  if (!rel) return undefined;
-  const candidate = path.resolve(campaignDir, rel);
-  const relCheck = path.relative(campaignDir, candidate);
-  if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) return undefined;
-  return existsSync(candidate) ? candidate : undefined;
+  if (!rel || !rel.toLowerCase().endsWith(".svg")) return undefined;
+  const contained = resolveContainedNoSymlinks(campaignDir, rel);
+  if (!contained.ok) return undefined;
+  return contained.absPath;
+}
+
+function assertSafeOutDir(outDir: string, engineRoot: string, campaignDir: string): void {
+  const normOut = path.resolve(outDir);
+  const parsedRoot = path.parse(normOut).root;
+  if (normOut === parsedRoot) {
+    throw new Error(`Refusing to clear filesystem root as --out: ${normOut}`);
+  }
+  for (const protectedPath of [path.resolve(engineRoot), path.resolve(campaignDir)]) {
+    const relFromOut = path.relative(normOut, protectedPath);
+    if (relFromOut === "" || (!relFromOut.startsWith("..") && !path.isAbsolute(relFromOut))) {
+      throw new Error(
+        `Refusing to clear --out "${normOut}" because it matches or contains protected path "${protectedPath}".`,
+      );
+    }
+  }
 }
 
 function countFilesRecursive(dir: string): number {
@@ -311,6 +346,7 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
   const desktopOutDir = path.join(outDir, "desktop");
   const steamAssetsDir = path.join(outDir, "steam-assets");
 
+  assertSafeOutDir(outDir, engineRoot, campaignDir);
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(webDir, { recursive: true });
   mkdirSync(desktopOutDir, { recursive: true });
@@ -330,7 +366,10 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
 
   console.log(`[3/6] Assembling isolated Electron desktop wrapper into ${desktopOutDir}`);
   const desktopTemplateDir = path.join(engineRoot, "desktop");
-  cpSync(desktopTemplateDir, desktopOutDir, { recursive: true });
+  cpSync(desktopTemplateDir, desktopOutDir, {
+    recursive: true,
+    filter: (src) => !src.split(path.sep).includes("node_modules"),
+  });
   cpSync(webDir, path.join(desktopOutDir, "web"), { recursive: true });
 
   const desktopPkgPath = path.join(desktopOutDir, "package.json");
@@ -343,6 +382,12 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
   const buildBlock = (desktopPkg["build"] as Record<string, unknown> | undefined) ?? {};
   desktopPkg["build"] = { ...buildBlock, appId: `org.starcell.${safeId}` };
   writeFileSync(desktopPkgPath, `${JSON.stringify(desktopPkg, null, 2)}\n`, "utf8");
+
+  const cloudCfgPath = path.join(desktopOutDir, "steam", "steam_cloud_config.json");
+  if (existsSync(cloudCfgPath)) {
+    const updatedCloudCfg = readFileSync(cloudCfgPath, "utf8").replaceAll("starcell-campaign", safeId);
+    writeFileSync(cloudCfgPath, updatedCloudCfg, "utf8");
+  }
 
   writeFileSync(
     path.join(desktopOutDir, "THIRD_PARTY_LICENSES.txt"),

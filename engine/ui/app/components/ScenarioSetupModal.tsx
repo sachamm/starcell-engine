@@ -1,4 +1,4 @@
-import { useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { CampaignPack } from "../../../core/campaign.js";
 import type { PublicScenarioSummary } from "../../../core/catalog.js";
 import type { Role } from "../../../core/client.js";
@@ -68,6 +68,21 @@ export function ScenarioSetupModal({
   const [tutorialEnabled, setTutorialEnabled] = useState<boolean>(initialConfig.tutorialEnabled);
   const [overrides, setOverrides] = useState<StarSystemRulesetOverrides>(initialConfig.rulesetOverrides);
 
+  const wasOpenRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      setScenarioId(initialConfig.scenarioId);
+      setRole(initialConfig.role);
+      setAiDifficulty(initialConfig.aiDifficulty);
+      setAiPersonality(initialConfig.aiPersonality);
+      setSeed(initialConfig.seed);
+      setTutorialEnabled(initialConfig.tutorialEnabled);
+      setOverrides(initialConfig.rulesetOverrides);
+    }
+    wasOpenRef.current = open;
+  }, [open, initialConfig]);
+
   useModalFocusTrap(open, modalRef, onClose, null, null);
 
   if (!open) {
@@ -78,10 +93,12 @@ export function ScenarioSetupModal({
   const hegFaction = campaign.factions.factions.find((f) => f.role === "hegemony");
   const oppRole: Role = role === "insurgent" ? "hegemony" : "insurgent";
   const oppFaction = oppRole === "insurgent" ? insFaction : hegFaction;
-  const oppPersonalities: readonly UiAiPersonality[] = [
-    "balanced",
-    ...((oppFaction?.aiPersonalityPresets ?? []) as readonly UiAiPersonality[]),
-  ];
+  const oppPersonalities: readonly UiAiPersonality[] = Array.from(
+    new Set<UiAiPersonality>([
+      "balanced",
+      ...((oppFaction?.aiPersonalityPresets ?? []) as readonly UiAiPersonality[]),
+    ]),
+  );
 
   const tierScenarios = scenarios.filter((s) => s.tier === tierTab);
   const playableStarSystemScenarios = scenarios.filter((s) => s.playable);

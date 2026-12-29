@@ -120,7 +120,7 @@ export const TUTORIAL_CHAPTERS: readonly TutorialChapter[] = [
     keyRule: "Stacking an undetected operative with a detected operative spreads Detected status (contagion).",
     bulletPoints: [
       "Inspect the right-hand panel's Dual-Lane boxes to verify who is sheltered vs. mission-ready.",
-      "Characters cannot exceed environ stacking caps — overflow forces immediate elimination.",
+      "Military units per side cannot exceed an environ's Size cap (overflow forces immediate elimination); operatives and their transports have no stacking limit.",
       "Reorganization lets you detach leaders right before missions or shield key diplomats behind troops.",
     ],
     focusTarget: "inspect",
@@ -169,7 +169,7 @@ export const TUTORIAL_CHAPTERS: readonly TutorialChapter[] = [
     triggerKinds: ["search.declare", "search.respond", "opcombat.engage", "opcombat.posture", "opcombat.allocateWounds", "opcombat.resolveDisabled", "item.respond", "custody.assignGuard", "custody.reassignTransport"],
     tipByRole: {
       insurgent:
-        "Declare defensive hiding items (like Signal Scrambler) carefully; once revealed, your opponent knows you carry them.",
+        "Declare defensive hiding items (such as stealth or counter-detection gear) carefully; once revealed, your opponent knows you carry them.",
       hegemony:
         "Check Search odds before committing an all-in Military Search, because revealing your concealed stack gives away its strength.",
     },

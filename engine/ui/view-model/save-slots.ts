@@ -56,9 +56,16 @@ export function listSaveSlotMetadata(storage: SoloStorageLike | null): readonly 
         typeof entry === "object" &&
         typeof (entry as SaveSlotMetadata).slotId === "string" &&
         typeof (entry as SaveSlotMetadata).label === "string" &&
+        typeof (entry as SaveSlotMetadata).campaignId === "string" &&
         typeof (entry as SaveSlotMetadata).scenarioId === "string" &&
-        typeof (entry as SaveSlotMetadata).role === "string" &&
+        typeof (entry as SaveSlotMetadata).scenarioName === "string" &&
+        ((entry as SaveSlotMetadata).role === "insurgent" ||
+          (entry as SaveSlotMetadata).role === "hegemony") &&
         typeof (entry as SaveSlotMetadata).turn === "number" &&
+        Number.isFinite((entry as SaveSlotMetadata).turn) &&
+        typeof (entry as SaveSlotMetadata).turnLimit === "number" &&
+        Number.isFinite((entry as SaveSlotMetadata).turnLimit) &&
+        typeof (entry as SaveSlotMetadata).difficulty === "string" &&
         typeof (entry as SaveSlotMetadata).savedAtIso === "string",
     );
   } catch {
@@ -75,7 +82,7 @@ function writeSaveSlotIndex(
 
 export async function saveGameToSlot(params: {
   readonly persistence: SoloLocalPersistenceClient;
-  readonly storage: SoloStorageLike | null;
+  readonly storage: (SoloStorageLike & { removeItem?(key: string): void }) | null;
   readonly metadata: SaveSlotMetadata;
 }): Promise<SoloPersistenceResult> {
   const { persistence, storage, metadata } = params;
@@ -97,6 +104,11 @@ export async function saveGameToSlot(params: {
     writeSaveSlotIndex(storage, [metadata, ...existing]);
     return { ok: true };
   } catch {
+    try {
+      storage.removeItem?.(slotKey);
+    } catch {
+      // Ignore rollback cleanup failure when storage quota is exhausted.
+    }
     return {
       ok: false,
       code: "QUOTA_EXCEEDED",

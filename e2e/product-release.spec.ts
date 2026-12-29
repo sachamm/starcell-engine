@@ -118,5 +118,10 @@ test.describe("Product Release UX — Home, Setup, Tutorial, Codex, Settings & R
       () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
     );
     expect(gameOverflow, "In-game overflow at 1280x720").toBeLessThanOrEqual(2);
+    const headerOverflow = await page.evaluate(() => {
+      const header = document.querySelector("header.sp-header");
+      return header ? header.scrollWidth - header.clientWidth : 0;
+    });
+    expect(headerOverflow, "Header horizontal clip at 1280x720").toBeLessThanOrEqual(2);
   });
 });

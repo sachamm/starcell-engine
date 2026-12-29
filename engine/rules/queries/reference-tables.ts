@@ -58,7 +58,7 @@ export function getStarSystemReferenceTables(): readonly ReferenceTableSection[]
       notes: [
         "U = Undetected (slip past safely). D = Detected. Dd = Detected & Damaged (2nd hit destroys transport). E = Eliminated.",
         "Effective Level 0 Defense Bases downgrade Dd and E outcomes to ordinary D.",
-        "Evasion = min(Maneuver, Pilot Nav + 1) + min(Pilot Nav, Maneuver + 1). Base Level shifts column left; Level 0 DOWN skips detection.",
+        "Evasion = min(Maneuver, Pilot Nav + 1) + min(Pilot Nav, Maneuver + 1). Level 2 shifts column left (-2); Level 1 applies no shift (0); Level 0 downgrades Dd/E to D (no fire).",
         "On Evasion 1 / Roll 1, the special marker allows an operative reaction per Errata.",
       ],
     },
@@ -96,7 +96,7 @@ export function getStarSystemReferenceTables(): readonly ReferenceTableSection[]
     {
       id: "operative_combat",
       title: "Operative Combat Results Table",
-      subtitle: "Defender wounds / Attacker wounds (* marks capture eligibility on that side's roll).",
+      subtitle: "Attacker wounds / Defender wounds (* marks capture eligibility on that side's roll).",
       columns: [...OPC_COLUMN_LABELS],
       rows: [
         ...OPERATIVE_CRT.map((row, idx) => ({

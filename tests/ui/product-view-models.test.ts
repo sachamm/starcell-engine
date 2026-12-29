@@ -88,6 +88,12 @@ test("tutorial has 10 structured chapters and tracks progression safely", () => 
   assert.equal(stepTutorialChapter(init, 99).chapterIndex, TUTORIAL_CHAPTERS.length - 1);
   assert.equal(stepTutorialChapter(init, 99).completed, true);
 
+  // Step 5 (Dual-Lane Stacks) must specify military units (not characters) are capped by environ size
+  const step5 = TUTORIAL_CHAPTERS.find((c) => c.id === "dual_lanes");
+  assert.ok(step5 !== undefined);
+  assert.match(step5.bulletPoints.join(" "), /military units.*size cap/i);
+  assert.match(step5.bulletPoints.join(" "), /no stacking limit/i);
+
   // Live action hint falls back cleanly without leaks when state/catalog are null
   assert.ok(buildLiveTutorialActionHint(null, null, null).length > 10);
 });
@@ -152,6 +158,15 @@ test("theme-runtime rejects non-allowlisted, invalid hex, and low-contrast overr
   assert.equal(res.cssVars["--sp-text-muted"], undefined);
   assert.equal(res.cssVars["--sp-insurgent"], "#F0A43A");
   assert.equal(res.warnings.length, 3);
+
+  // Rejects light surface override when effective text loses WCAG 4.5:1 contrast
+  const lightSurface = resolveSafeThemeTokens({
+    "--sc-surface-panel": "#F0F4F8",
+    "--sc-surface-shell": "#FFFFFF",
+  });
+  assert.equal(lightSurface.cssVars["--sp-panel"], undefined);
+  assert.equal(lightSurface.cssVars["--sp-canvas"], undefined);
+  assert.ok(lightSurface.warnings.length >= 2);
 });
 
 test("save-slots manages autosave + manual slots and handles corrupt index safely", async () => {
@@ -184,4 +199,17 @@ test("save-slots manages autosave + manual slots and handles corrupt index safel
 
   storage.setItem("starcell_save_slots_index_v1", "{bad-json");
   assert.deepEqual(listSaveSlotMetadata(storage), []);
+
+  // Rollback removes written slot payload if index write throws
+  const failingStorage = new MemoryStorage();
+  const origSet = failingStorage.setItem.bind(failingStorage);
+  failingStorage.setItem = (key, val) => {
+    if (key === "starcell_save_slots_index_v1") {
+      throw new Error("Quota exceeded");
+    }
+    origSet(key, val);
+  };
+  const rolledBack = await saveGameToSlot({ persistence, storage: failingStorage, metadata: meta });
+  assert.equal(rolledBack.ok, false);
+  assert.equal(failingStorage.map.size, 0);
 });

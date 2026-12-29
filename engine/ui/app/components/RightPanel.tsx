@@ -485,8 +485,8 @@ export function RightPanel({
               const charDef = charById.get(op.id);
               const portrait = charDef?.assetRefs?.portrait ? assetMap[charDef.assetRefs.portrait] : undefined;
               const trpDef =
-                charDef?.signatureTransportId !== undefined && op.role === observed.viewerRole
-                  ? trpById.get(charDef.signatureTransportId)
+                op.transportId !== null && op.role === observed.viewerRole
+                  ? trpById.get(op.transportId)
                   : undefined;
               const heal = formatHealingReadinessBadge({
                 operativeId: op.id,
@@ -556,7 +556,7 @@ export function RightPanel({
                     {trpDef !== undefined && (
                       <Tooltip content={buildTransportTooltip(trpDef)} enabled={tooltipsEnabled}>
                         <div class="sp-muted" style="font-size:11px;">
-                          {`Ship: ${trpDef.name} (M${trpDef.maneuver} / P${trpDef.passengers})`}
+                          {`Ship: ${trpDef.name} (M${trpDef.maneuver} / P${trpDef.passengers})${op.transportDamaged === true ? " (Damaged)" : ""}`}
                         </div>
                       </Tooltip>
                     )}

@@ -80,8 +80,35 @@ export function resolveSafeThemeTokens(
     }
   }
 
-  const panel = accepted["--sc-surface-panel"] ?? DEFAULT_PANEL;
-  const shell = accepted["--sc-surface-shell"] ?? DEFAULT_SHELL;
+  const DEFAULT_TEXT = "#EDF2F5";
+  const DEFAULT_INK_DARK = "#10161B";
+
+  let panel = DEFAULT_PANEL;
+  let shell = DEFAULT_SHELL;
+  const cssVars: Record<string, string> = {};
+
+  if (accepted["--sc-surface-shell"]) {
+    const shellRatio = computeHexContrastRatio(DEFAULT_TEXT, accepted["--sc-surface-shell"]);
+    if (shellRatio >= 4.5) {
+      shell = accepted["--sc-surface-shell"];
+      cssVars["--sp-canvas"] = shell;
+    } else {
+      warnings.push(
+        `Rejected low-contrast surface "--sc-surface-shell" (${accepted["--sc-surface-shell"]} vs ${DEFAULT_TEXT} = ${shellRatio.toFixed(2)}:1 < 4.5:1).`,
+      );
+    }
+  }
+  if (accepted["--sc-surface-panel"]) {
+    const panelRatio = computeHexContrastRatio(DEFAULT_TEXT, accepted["--sc-surface-panel"]);
+    if (panelRatio >= 4.5) {
+      panel = accepted["--sc-surface-panel"];
+      cssVars["--sp-panel"] = panel;
+    } else {
+      warnings.push(
+        `Rejected low-contrast surface "--sc-surface-panel" (${accepted["--sc-surface-panel"]} vs ${DEFAULT_TEXT} = ${panelRatio.toFixed(2)}:1 < 4.5:1).`,
+      );
+    }
+  }
 
   const checkPair = (key: string, bg: string, minRatio: number): string | undefined => {
     const val = accepted[key];
@@ -96,25 +123,34 @@ export function resolveSafeThemeTokens(
     return val;
   };
 
-  const cssVars: Record<string, string> = {};
-  if (accepted["--sc-surface-shell"]) cssVars["--sp-canvas"] = accepted["--sc-surface-shell"];
-  if (accepted["--sc-surface-panel"]) cssVars["--sp-panel"] = accepted["--sc-surface-panel"];
   if (accepted["--sc-surface-canvas"]) cssVars["--sp-map-bg"] = accepted["--sc-surface-canvas"];
-  if (accepted["--sc-accent-authority"]) cssVars["--sp-brass"] = accepted["--sc-accent-authority"];
-  if (accepted["--sc-status-ready"]) cssVars["--sp-ready"] = accepted["--sc-status-ready"];
-  if (accepted["--sc-status-rebellion"]) cssVars["--sp-rebellion"] = accepted["--sc-status-rebellion"];
+
+  const brass = checkPair("--sc-accent-authority", panel, 4.5);
+  if (brass) cssVars["--sp-brass"] = brass;
+  const ready = checkPair("--sc-status-ready", panel, 4.5);
+  if (ready) cssVars["--sp-ready"] = ready;
+  const rebellion = checkPair("--sc-status-rebellion", panel, 4.5);
+  if (rebellion) cssVars["--sp-rebellion"] = rebellion;
 
   const primaryText = checkPair("--sc-text-primary", panel, 4.5);
   if (primaryText) cssVars["--sp-text"] = primaryText;
   const mutedText = checkPair("--sc-text-secondary", panel, 4.5);
   if (mutedText) cssVars["--sp-text-muted"] = mutedText;
   const insStroke = checkPair("--sc-insurgent-stroke", panel, 4.5);
-  if (insStroke && computeHexContrastRatio(insStroke, shell) >= 4.5) {
-    cssVars["--sp-insurgent"] = insStroke;
+  if (insStroke) {
+    const shellOk = checkPair("--sc-insurgent-stroke", shell, 4.5) !== undefined;
+    const inkOk = checkPair("--sc-insurgent-stroke", DEFAULT_INK_DARK, 4.5) !== undefined;
+    if (shellOk && inkOk) {
+      cssVars["--sp-insurgent"] = insStroke;
+    }
   }
   const hegStroke = checkPair("--sc-hegemony-stroke", panel, 4.5);
-  if (hegStroke && computeHexContrastRatio(hegStroke, shell) >= 4.5) {
-    cssVars["--sp-hegemony"] = hegStroke;
+  if (hegStroke) {
+    const shellOk = checkPair("--sc-hegemony-stroke", shell, 4.5) !== undefined;
+    const inkOk = checkPair("--sc-hegemony-stroke", DEFAULT_INK_DARK, 4.5) !== undefined;
+    if (shellOk && inkOk) {
+      cssVars["--sp-hegemony"] = hegStroke;
+    }
   }
   const alertStroke = checkPair("--sc-status-alert", panel, 4.5);
   if (alertStroke) cssVars["--sp-alert"] = alertStroke;

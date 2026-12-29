@@ -3,18 +3,38 @@
 const { app, BrowserWindow, ipcMain, session } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
+const { pathToFileURL } = require("node:url");
 
 const SLOT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const WINDOWS_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
 const MAX_SAVE_BYTES = 16 * 1024 * 1024;
 
 function getSavesDir() {
   const dir = path.join(app.getPath("userData"), "saves");
-  fs.mkdirSync(dir, { recursive: true });
+  if (fs.existsSync(dir)) {
+    const stat = fs.lstatSync(dir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error("Saves directory must be a real directory.");
+    }
+  } else {
+    fs.mkdirSync(dir, { recursive: true });
+  }
   return dir;
 }
 
+function assertNotSymlink(target) {
+  if (fs.existsSync(target)) {
+    const stat = fs.lstatSync(target);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error("Save slot path must be a regular file.");
+    }
+    return stat;
+  }
+  return null;
+}
+
 function resolveSlotPath(slotId) {
-  if (typeof slotId !== "string" || !SLOT_ID_RE.test(slotId)) {
+  if (typeof slotId !== "string" || !SLOT_ID_RE.test(slotId) || WINDOWS_RESERVED_RE.test(slotId)) {
     throw new Error("Invalid save slot identifier.");
   }
   const savesDir = getSavesDir();
@@ -70,15 +90,27 @@ function registerIpcHandlers(getMainWindow) {
     const files = fs.readdirSync(savesDir);
     return files
       .filter((name) => name.endsWith(".json"))
+      .filter((name) => {
+        try {
+          const stat = fs.lstatSync(path.join(savesDir, name));
+          return stat.isFile() && !stat.isSymbolicLink();
+        } catch {
+          return false;
+        }
+      })
       .map((name) => name.slice(0, -5))
-      .filter((id) => SLOT_ID_RE.test(id))
+      .filter((id) => SLOT_ID_RE.test(id) && !WINDOWS_RESERVED_RE.test(id))
       .sort();
   });
 
   ipcMain.handle("starcell:readSaveSlot", (_event, slotId) => {
     const target = resolveSlotPath(slotId);
-    if (!fs.existsSync(target)) {
+    const stat = assertNotSymlink(target);
+    if (stat === null) {
       return null;
+    }
+    if (stat.size > MAX_SAVE_BYTES) {
+      throw new Error("Save file exceeds maximum allowed size.");
     }
     return fs.readFileSync(target, "utf8");
   });
@@ -88,15 +120,25 @@ function registerIpcHandlers(getMainWindow) {
       throw new Error("Save payload must be a UTF-8 string within size limits.");
     }
     const target = resolveSlotPath(slotId);
-    const tmp = `${target}.tmp`;
-    fs.writeFileSync(tmp, payload, "utf8");
-    fs.renameSync(tmp, target);
+    assertNotSymlink(target);
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, payload, { encoding: "utf8", flag: "wx" });
+      fs.renameSync(tmp, target);
+    } finally {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // Ignore temp cleanup failure after rename.
+      }
+    }
     return true;
   });
 
   ipcMain.handle("starcell:deleteSaveSlot", (_event, slotId) => {
     const target = resolveSlotPath(slotId);
-    if (fs.existsSync(target)) {
+    const stat = assertNotSymlink(target);
+    if (stat !== null) {
       fs.unlinkSync(target);
       return true;
     }
@@ -107,6 +149,9 @@ function registerIpcHandlers(getMainWindow) {
 let mainWindow = null;
 
 function createMainWindow() {
+  const indexPath = path.join(__dirname, "web", "index.html");
+  const allowedIndexUrl = pathToFileURL(indexPath).href;
+
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
@@ -126,7 +171,8 @@ function createMainWindow() {
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
-    if (!targetUrl.startsWith("file://")) {
+    const baseTarget = targetUrl.split("?")[0].split("#")[0];
+    if (baseTarget !== allowedIndexUrl) {
       event.preventDefault();
     }
   });
@@ -147,7 +193,6 @@ function createMainWindow() {
     mainWindow = null;
   });
 
-  const indexPath = path.join(__dirname, "web", "index.html");
   void mainWindow.loadFile(indexPath);
 }
 
