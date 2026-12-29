@@ -283,10 +283,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [rightTab, setRightTab] = useState<RightPanelTab>("inspect");
   const [rightPanelOpenMobile, setRightPanelOpenMobile] = useState<boolean>(false);
   const panelTrigger = useRef<HTMLElement | SVGElement | null>(null);
-  const closeMobileInspector = () => {
-    setRightPanelOpenMobile(false);
-    panelTrigger.current?.focus();
-  };
+  const panelButton = useRef<HTMLButtonElement>(null);
   function inspectLocation(planetId: string, environId: string) {
     uiAudio.play("select");
     setSelectedPlanetId(planetId);
@@ -303,18 +300,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     const desktop = window.matchMedia("(min-width: 1280px)");
     const onResize = () => { if (desktop.matches) setRightPanelOpenMobile(false); };
     desktop.addEventListener("change", onResize);
-    const panel = document.querySelector<HTMLElement>(".sp-right-panel-open");
-    panel?.querySelector<HTMLElement>(".sp-inspector-close")?.focus();
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
-        closeMobileInspector();
-      }
-    };
-    window.addEventListener("keydown", onEscape);
-    return () => {
-      window.removeEventListener("keydown", onEscape);
-      desktop.removeEventListener("change", onResize);
-    };
+    return () => desktop.removeEventListener("change", onResize);
   }, [rightPanelOpenMobile]);
 
   const [selectedPlanetId, setSelectedPlanetId] = useState<string>("");
@@ -1649,6 +1635,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
           <button
             type="button"
+            ref={panelButton}
             class="sp-panel-drawer-toggle"
             aria-expanded={rightPanelOpenMobile}
             onClick={(e) => {
@@ -1811,9 +1798,14 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           )}
         </div>
 
+        {rightPanelOpenMobile && (
+          <div class="sp-panel-shade" aria-hidden="true" onClick={() => setRightPanelOpenMobile(false)} />
+        )}
         <RightPanel
           openMobile={rightPanelOpenMobile}
-          onCloseMobile={closeMobileInspector}
+          onCloseMobile={() => setRightPanelOpenMobile(false)}
+          returnFocusEl={panelTrigger.current}
+          fallbackFocusEl={panelButton.current}
           activeTab={rightTab}
           onSelectTab={setRightTab}
           observed={observed}

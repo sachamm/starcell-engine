@@ -414,8 +414,11 @@ export function DecisionDrawer({
       ? deploymentLocations(observed, prompt.role)
       : null, [isLiveMode, prompt, observed]);
   const fromSpace = deployment?.size === 0;
+  // Hiding can combine several items. The inline checkboxes own that draft,
+  // so single-item builder shortcuts must not supply a second declaration.
+  const hidingResponse = isLiveMode && prompt?.kind === "search.respond";
   const choices = useMemo<OrderChoice[]>(() => {
-    if (!open || !liveResolution) return [];
+    if (!open || !liveResolution || hidingResponse) return [];
     if (liveResolution.mode === "enumerated") {
       return liveResolution.actions.map((action, idx) => ({
         id: String(idx),
@@ -449,7 +452,7 @@ export function DecisionDrawer({
           setComposedState((prev) => selectComposedOption(prev, step, opt.id, label, opt.data)),
       };
     });
-  }, [open, liveResolution, catalog, observed, prompt, deployment]);
+  }, [open, liveResolution, catalog, observed, prompt, deployment, hidingResponse]);
 
   if (!open || prompt === null) {
     return null;
@@ -634,7 +637,7 @@ export function DecisionDrawer({
                 ? "Use an item, pass, or silence this request for the rest of the turn."
                 : prompt.kind === "setup.placeForces"
                   ? fromSpace
-                    ? "You control no planets. Your forces enter from space on turn one."
+                    ? "You control no planets. Your operatives and transports enter from space on turn one. Military units stay in the pool."
                     : "Pick a preferred location on a world you control, or deploy automatically. Military units follow terrain and stacking limits."
                   : copy.description}
             </p>
@@ -656,7 +659,7 @@ export function DecisionDrawer({
                 Review order ↓
               </button>
             )}
-            {liveResolution && !fromSpace && (
+            {liveResolution && !fromSpace && !hidingResponse && (
               <section aria-labelledby="sp-orders-step">
                 <h3 id="sp-orders-step" ref={stepRef} tabIndex={0}>
                   {choices.length === 0
@@ -760,6 +763,9 @@ export function DecisionDrawer({
               <section class="sp-section" aria-label="Inline Item Declaration Panel">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                   <h4>Declare Personal Items</h4>
+                  {hidingResponse && (
+                    <button type="button" onClick={() => setSelectedItems([])}>Declare No Items</button>
+                  )}
                   <span class="sp-private-badge">Only you can see this</span>
                 </div>
                 {uniqueOwnedItems.length === 0 ? (
@@ -825,7 +831,7 @@ export function DecisionDrawer({
               {liveResolution?.mode === "enumerated" && (
                 <strong>{choices.find((c) => c.selected)?.label}</strong>
               )}
-              {liveResolution?.mode === "composed" && !deployment &&
+              {liveResolution?.mode === "composed" && !deployment && !hidingResponse &&
                 (composedState.history.length > 0 ? (
                   <ol class="sp-orders-history" data-testid="composed-draft-summary">
                     {composedState.history.map((entry, idx) => (
@@ -839,6 +845,7 @@ export function DecisionDrawer({
                       : "Choose an option to continue."}
                   </span>
                 ))}
+              {hidingResponse && effectiveSelectedItems.length === 0 && <strong>No items declared</strong>}
               {deployment && (
                 <strong data-testid="deployment-review">
                   {fromSpace ? "Entry from space" : lastComposedOptionLabel ?? "Automatic deployment"}

@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import type { EventLogEntry, ObservedState, PublicCatalog } from "../../../core/client.js";
 import { explainPlanetControl, type RulesQuerySet } from "../../../rules/queries/index.js";
 import { formatOperativeLaneLabel } from "../../view-model/list-view.js";
@@ -17,12 +17,15 @@ import {
   buildTransportTooltip,
   buildUnitTooltip,
 } from "../../view-model/rules-glossary.js";
+import { useModalFocusTrap } from "./useModalFocusTrap.js";
 import { Tooltip } from "./Tooltip.js";
 
 export type RightPanelTab = "inspect" | "roster" | "log";
 
 export interface RightPanelProps {
-  readonly onCloseMobile?: () => void;
+  readonly onCloseMobile: () => void;
+  readonly returnFocusEl: HTMLElement | SVGElement | null;
+  readonly fallbackFocusEl: HTMLElement | null;
   readonly openMobile: boolean;
   readonly activeTab: RightPanelTab;
   readonly onSelectTab: (tab: RightPanelTab) => void;
@@ -42,6 +45,8 @@ const tabs = ["inspect", "roster", "log"] as const;
 
 export function RightPanel({
   onCloseMobile,
+  returnFocusEl,
+  fallbackFocusEl,
   openMobile,
   activeTab,
   onSelectTab,
@@ -56,6 +61,8 @@ export function RightPanel({
   tooltipsEnabled = true,
   highlightTarget = false,
 }: RightPanelProps) {
+  const panelRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(openMobile, panelRef, onCloseMobile, returnFocusEl, fallbackFocusEl);
   const [rosterFilter, setRosterFilter] = useState<"all" | "friendly" | "enemy" | "detected" | "wounded">("all");
   const [logFilter, setLogFilter] = useState<"all" | "combat" | "missions" | "politics" | "movement">("all");
 
@@ -120,11 +127,19 @@ export function RightPanel({
   const visibleBeats = activeTab === "log" ? playbackLog.filter((entry) => matchesLogFilter(entry.kind)) : [];
 
   return (
-    <aside
+    <div
+      ref={panelRef}
+      role={openMobile ? "dialog" : "complementary"}
+      aria-modal={openMobile || undefined}
       class={`sp-right-panel${openMobile ? " sp-right-panel-open" : ""}${highlightTarget ? " sp-tutorial-spot" : ""}`}
       aria-label="Tactical Inspect, Roster, and Event Log"
     >
       <div class="sp-inspector-nav">
+        {openMobile && (
+          <button type="button" class="sp-inspector-close" aria-label="Close inspector" onClick={onCloseMobile}>
+            ×
+          </button>
+        )}
         <div class="sp-tabs" role="tablist" aria-label="Right panel sections">
           {tabs.map((tab, index) => (
             <button
@@ -151,11 +166,6 @@ export function RightPanel({
             </button>
           ))}
         </div>
-        {openMobile && onCloseMobile && (
-          <button type="button" class="sp-inspector-close" aria-label="Close inspector" onClick={onCloseMobile}>
-            ×
-          </button>
-        )}
       </div>
 
       <div
@@ -510,6 +520,6 @@ export function RightPanel({
           </section>
         )}
       </div>
-    </aside>
+    </div>
   );
 }

@@ -34,6 +34,13 @@ test("compact inspector opens from a location and restores keyboard focus", asyn
   await page.keyboard.press("Enter");
   await expect(page.getByRole("button", { name: "Close inspector" })).toBeFocused();
   await expect(page.locator(".sp-inspector-place h2")).toHaveText("Verdant Basin");
+  const inspector = page.getByRole("dialog");
+  await page.keyboard.press("l");
+  await expect(page.locator(".sp-map-stage")).toBeVisible();
+  for (const key of ["Shift+Tab", "Tab", ...Array<string>(12).fill("Tab")]) {
+    await page.keyboard.press(key);
+    await expect(inspector.locator(":focus")).toHaveCount(1);
+  }
   await page.keyboard.press("Escape");
   await expect(row).toBeFocused();
   await expect(page.locator(".sp-right-panel")).toBeHidden();
