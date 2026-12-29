@@ -95,6 +95,12 @@ export async function saveGameToSlot(params: {
     };
   }
   const slotKey = buildSaveSlotStorageKey(metadata.slotId);
+  let previousPayload: string | null = null;
+  try {
+    previousPayload = storage.getItem(slotKey);
+  } catch {
+    previousPayload = null;
+  }
   const saveRes = await persistence.saveToLocalSlot(slotKey, storage);
   if (!saveRes.ok) {
     return saveRes;
@@ -105,7 +111,11 @@ export async function saveGameToSlot(params: {
     return { ok: true };
   } catch {
     try {
-      storage.removeItem?.(slotKey);
+      if (previousPayload !== null) {
+        storage.setItem(slotKey, previousPayload);
+      } else {
+        storage.removeItem?.(slotKey);
+      }
     } catch {
       // Ignore rollback cleanup failure when storage quota is exhausted.
     }

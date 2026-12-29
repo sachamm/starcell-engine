@@ -368,7 +368,7 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
   const desktopTemplateDir = path.join(engineRoot, "desktop");
   cpSync(desktopTemplateDir, desktopOutDir, {
     recursive: true,
-    filter: (src) => !src.split(path.sep).includes("node_modules"),
+    filter: (src) => !path.relative(desktopTemplateDir, src).split(path.sep).includes("node_modules"),
   });
   cpSync(webDir, path.join(desktopOutDir, "web"), { recursive: true });
 

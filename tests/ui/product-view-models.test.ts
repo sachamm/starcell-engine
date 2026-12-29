@@ -200,7 +200,7 @@ test("save-slots manages autosave + manual slots and handles corrupt index safel
   storage.setItem("starcell_save_slots_index_v1", "{bad-json");
   assert.deepEqual(listSaveSlotMetadata(storage), []);
 
-  // Rollback removes written slot payload if index write throws
+  // Rollback removes written slot payload if index write throws for a new slot
   const failingStorage = new MemoryStorage();
   const origSet = failingStorage.setItem.bind(failingStorage);
   failingStorage.setItem = (key, val) => {
@@ -212,4 +212,20 @@ test("save-slots manages autosave + manual slots and handles corrupt index safel
   const rolledBack = await saveGameToSlot({ persistence, storage: failingStorage, metadata: meta });
   assert.equal(rolledBack.ok, false);
   assert.equal(failingStorage.map.size, 0);
+
+  // Overwrite rollback restores prior valid save payload instead of deleting it
+  const overwriteStorage = new MemoryStorage();
+  const priorRes = await saveGameToSlot({ persistence, storage: overwriteStorage, metadata: meta });
+  assert.equal(priorRes.ok, true);
+  overwriteStorage.setItem("starcell_slot_v1:autosave", "scv2:prior-good-save");
+  const origOverwriteSet = overwriteStorage.setItem.bind(overwriteStorage);
+  overwriteStorage.setItem = (key, val) => {
+    if (key === "starcell_save_slots_index_v1") {
+      throw new Error("Quota exceeded");
+    }
+    origOverwriteSet(key, val);
+  };
+  const failedOverwrite = await saveGameToSlot({ persistence, storage: overwriteStorage, metadata: { ...meta, turn: 3 } });
+  assert.equal(failedOverwrite.ok, false);
+  assert.equal(overwriteStorage.getItem("starcell_slot_v1:autosave"), "scv2:prior-good-save");
 });
