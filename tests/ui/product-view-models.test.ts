@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { MissionDef } from "../../engine/core/campaign.js";
+import { evaluateObservedMissionPrerequisites } from "../../engine/rules/legal/mission-prerequisites.js";
 import type { UndoBarrierReason } from "../../engine/core/client.js";
 import type { ObservedOperative } from "../../engine/core/projection/types.js";
 import {
@@ -143,6 +145,36 @@ test("order review uses the viewer's local group order, letters and uprising sta
   const lines = orderGuide(draw, view, catalog, {});
   assert.match(lines.join(" "), /1 of 2/);
   assert.doesNotMatch(lines.join(" "), /grp_/);
+});
+
+test("negated and nested assignment requirements describe the actual blockers once", () => {
+  const { observed } = DECISION_FIXTURES["missions.assign"];
+  const mission: MissionDef = {
+    id: "test_mission", code: "A", name: "Test", role: "insurgent", availableTiers: ["star_system"],
+    minLetters: 1, maxLetters: 1, allowedForCamp: false, multiLetterBehavior: "immediate_single",
+    bonusDrawFormula: { terms: [] }, outcomesByLetterCount: {},
+    assignPrerequisites: [
+      { kind: "not", condition: { kind: "has_coup_rating", expected: true } },
+      { kind: "not", condition: { kind: "possession_deck_nonempty" } },
+      { kind: "detected_enemy_operative_present", scope: "environ" },
+      { kind: "all_of", conditions: [
+        { kind: "planet_control_state", states: ["hegemony_controlled"] },
+        { kind: "any_of", conditions: [
+          { kind: "planet_loyalty_in", levels: [-2] },
+          { kind: "co_assigned_mission_can_reach_loyalty", codes: ["D", "C"], level: -2 },
+        ] },
+      ] },
+    ],
+  };
+  const result = evaluateObservedMissionPrerequisites(observed, { ...createSyntheticPublicCatalog(), missions: [mission] },
+    { role: "insurgent", missionCode: "A", environId: "env_01", memberIds: [], isCamp: false, possessionDeckNonEmpty: true });
+  const text = result.reasons.join(" ");
+  assert.equal(result.eligible, false);
+  assert.match(text, /Blocked by a Coup rating here/);
+  assert.match(text, /Blocked by a nonempty possession deck/);
+  assert.match(text, /Unrest.*Or .*D or C/);
+  assert.equal(text.match(/detected enemy operative/gi)?.length, 1);
+  assert.doesNotMatch(text, /all_of|any_of|planet status|is empty|no Coup rating/);
 });
 
 test("local purchases count available slots, skipping and overflow independently of enemy strength", () => {

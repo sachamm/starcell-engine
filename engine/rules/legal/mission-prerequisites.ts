@@ -273,59 +273,54 @@ function evaluateObservedCondition(
   }
 }
 
-function describeConditionFailure(cond: Condition, met: (c: Condition) => boolean, catalog: PublicCatalog): string {
+// Describe the condition itself. The caller decides whether its presence or absence blocks the order.
+function conditionLabel(cond: Condition, catalog: PublicCatalog): string {
   const words = (value: string) => value.replaceAll("_", " ");
   const level = (n: number) => n === -2 ? "Unrest (−2)" : String(n);
   switch (cond.kind) {
-    case "planet_control_state":
-      return "Requires a planet with this status — " + cond.states.map(words).join(" or ") + ".";
-    case "planet_loyalty_in":
-      return "Loyalty must be " + cond.levels.map(level).join(" or ") + ".";
-    case "has_coup_rating":
-      return cond.expected ? "Environ has no Coup rating." : "Environ has a Coup rating.";
-    case "has_coup_marker":
-      return cond.expected ? "Planet requires a Coup marker." : "Planet already has a Coup marker.";
-    case "friendly_camp_in_environ":
-      return cond.expected ? "Requires a friendly Insurgent camp here." : "Insurgent camp already exists here.";
-    case "enemy_present_in_environ":
-      return `Requires enemy ${cond.unitKind} presence in this Environ.`;
-    case "detected_enemy_operative_present":
-      return `Requires a detected enemy operative in this ${cond.scope}.`;
-    case "base_state":
-      return `Requires ${cond.owner} defense base to be ${cond.status}.`;
-    case "friendly_prisoner_present":
-      return `Requires a friendly prisoner in this ${cond.scope}.`;
-    case "enemy_prisoner_present":
-      return `Requires an enemy prisoner in this ${cond.scope}.`;
-    case "group_any_min_stat":
-      return `Requires a group member with ${cond.stat} >= ${cond.min}.`;
-    case "pool_nonempty":
-      return "No reserve operatives available in pool.";
-    case "possession_deck_nonempty":
-      return "Possession deck is empty.";
+    case "planet_control_state": return "planet status of " + cond.states.map(words).join(" or ");
+    case "planet_loyalty_in": return "loyalty at " + cond.levels.map(level).join(" or ");
+    case "has_coup_rating": return cond.expected ? "a Coup rating here" : "a site without a Coup rating";
+    case "has_coup_marker": return cond.expected ? "a Coup marker" : "a planet without a Coup marker";
+    case "friendly_camp_in_environ": return cond.expected ? "a friendly camp here" : "a site without a friendly camp";
+    case "enemy_present_in_environ": return cond.unitKind === "any" ? "an enemy presence here" : "an enemy " + cond.unitKind + " presence here";
+    case "detected_enemy_operative_present": return "a detected enemy operative in this " + cond.scope;
+    case "base_state": return (cond.owner === "actor" ? "a friendly" : "an enemy") + " defense base that is " +
+      cond.status + (cond.minLevel === undefined ? "" : " at level " + cond.minLevel + " or higher");
+    case "friendly_prisoner_present": return "a friendly prisoner in this " + cond.scope;
+    case "enemy_prisoner_present": return "an enemy prisoner in this " + cond.scope;
+    case "group_any_min_stat": return "a group member with " + cond.stat + " of at least " + cond.min;
+    case "pool_nonempty": return "an operative in reserve";
+    case "possession_deck_nonempty": return "a nonempty possession deck";
     case "co_assigned_mission_can_reach_loyalty":
-      return "Assign " + cond.codes.join(" or ") + " here first to reach " + level(cond.level) + ".";
-    case "any_of":
-    case "all_of": {
-      const reasons = cond.conditions.filter(c => !met(c))
-        .map(c => describeConditionFailure(c, met, catalog));
-      if (cond.kind === "all_of") return [...new Set(reasons)].join(" ");
-      return [...new Set(reasons)].map((text, i) => i === 0 ? text :
-        "Or " + text.charAt(0).toLowerCase() + text.slice(1)).join(" ");
-    }
-    case "actor_role": return "Only the " + cond.role + " side can do this.";
-    case "actor_kind": return cond.is === "camp" ? "Requires a camp." : "Requires operatives.";
-    case "actor_min_stat": return "Requires " + cond.stat + " of at least " + cond.min + ".";
-    case "actor_has_tag": return "Requires the " + words(cond.tag) + " trait.";
-    case "planet_controlled_by": return "Required planet controller — " + words(cond.controller) + ".";
-    case "loyalty_favors": return "Loyalty must favor the " + words(cond.side) + " side.";
-    case "environ_type_in": return "Requires " + cond.types.join(" or ") + " terrain.";
-    case "enemy_leader_with_military": return "Requires an enemy leader with troops here.";
-    case "active_operatives_lte_starting_count": return "Too many operatives are already active.";
-    case "co_located_with": return "Requires " + (catalog.characters.find(c => c.id === cond.operativeId)?.name ?? "a specific operative") + " here.";
-    case "mission_code_in": return "Requires mission " + cond.codes.join(" or ") + ".";
-    case "not": return "Blocked while the following condition holds. " + describeConditionFailure(cond.condition, () => false, catalog);
+      return "a " + cond.codes.join(" or ") + " mission assigned here that can reach " + level(cond.level);
+    case "actor_role": return "the " + cond.role + " side";
+    case "actor_kind": return cond.is === "camp" ? "a camp" : "an operative group";
+    case "actor_min_stat": return cond.stat + " of at least " + cond.min;
+    case "actor_has_tag": return "the " + words(cond.tag) + " trait";
+    case "planet_controlled_by": return cond.controller === "none" ? "an uncontrolled planet" :
+      "control by " + (cond.controller === "actor" ? "your side" : "the " + cond.controller);
+    case "loyalty_favors": return "loyalty favoring the " + words(cond.side) + " side";
+    case "environ_type_in": return cond.types.join(" or ") + " terrain";
+    case "enemy_leader_with_military": return "an enemy leader with troops here";
+    case "active_operatives_lte_starting_count": return "no more than the starting number of active operatives";
+    case "co_located_with": return (catalog.characters.find(c => c.id === cond.operativeId)?.name ?? "a specific operative") + " here";
+    case "mission_code_in": return "mission " + cond.codes.join(" or ");
+    case "not": return "the absence of " + conditionLabel(cond.condition, catalog);
+    case "all_of":
+    case "any_of": return "(" + cond.conditions.map(c => conditionLabel(c, catalog))
+      .join(cond.kind === "all_of" ? " and " : " or ") + ")";
   }
+}
+
+function describeConditionFailure(cond: Condition, met: (c: Condition) => boolean, catalog: PublicCatalog): string {
+  if (cond.kind === "not") return "Blocked by " + conditionLabel(cond.condition, catalog) + ".";
+  if (cond.kind === "all_of" || cond.kind === "any_of") {
+    const reasons = cond.conditions.filter(c => !met(c)).map(c => describeConditionFailure(c, met, catalog));
+    return [...new Set(reasons)].map((text, i) => i === 0 || cond.kind === "all_of" ? text :
+      "Or " + text.charAt(0).toLowerCase() + text.slice(1)).join(" ");
+  }
+  return "Requires " + conditionLabel(cond, catalog) + ".";
 }
 
 /**

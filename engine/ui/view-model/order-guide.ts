@@ -75,10 +75,11 @@ export function orderGuide(prompt: VisiblePrompt, view: ObservedState, catalog: 
   if (!env || !planet || !world || !location) return [];
   const place = `${world.name} — ${location.name}`;
   if (prompt.kind === "rebellion.purchase") {
-    const budget = Number(ctx["availableFp"]);
+    const budget = ctx["availableFp"];
+    const budgetLabel = typeof budget === "number" ? budget + " FP" : "Unavailable";
     const here = env.military.reduce((n, u) => n + (u.role !== view.viewerRole ? 0 : u.kind === "revealed_unit" ? 1 : u.count), 0);
     const slots = Math.max(0, location.size - here);
-    const lines = [place, `Local budget · ${budget} FP · ${slots} open military slots`];
+    const lines = [place, `Local budget · ${budgetLabel} · ${slots} open military slots`];
     if (Array.isArray(draft["unitTemplateIds"])) {
       const units = ids(draft["unitTemplateIds"]);
       const cost = units.reduce((n, id) => n + (catalog.units.find(u => u.id === id)?.forcePointCost ?? 0), 0);

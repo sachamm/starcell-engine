@@ -38,7 +38,7 @@ export function TutorialOverlay({
   }
 
   const chapter = TUTORIAL_CHAPTERS[state.chapterIndex] ?? TUTORIAL_CHAPTERS[0]!;
-  const recap = chapter.number === TUTORIAL_CHAPTERS.length;
+  const recap = !state.autoFollow && chapter.id === "lifecycle_victory";
   const examples = recap ? missedLessons(state) : [];
   const orbital = chapter.id === "setup_forces" && activePrompt?.kind === "setup.placeForces" &&
     !observed?.planets?.some(p => p.actualController === observed.viewerRole);

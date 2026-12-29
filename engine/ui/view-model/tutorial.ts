@@ -333,7 +333,7 @@ export function followTutorial(
   if (kind === "missions.bankOrContinue") lessons.add("bank");
   const updated = { ...state, lessons: [...lessons] };
   if (gameOver || (turn > 1 && !state.recapOffered && kind)) {
-    return { ...stepTutorialChapter(updated, TUTORIAL_CHAPTERS.length), recapOffered: true, minimized: false };
+    return { ...stepTutorialChapter(updated, TUTORIAL_CHAPTERS.length), recapOffered: true, minimized: gameOver ? false : state.minimized };
   }
   return syncTutorialToPrompt(updated, kind);
 }

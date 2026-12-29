@@ -2328,7 +2328,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           outcome={terminalOutcome}
           tutorialActive={tutorial.enabled}
           onReviewTutorial={() => {
-            setTutorial(prev => ({ ...stepTutorialChapter(prev, 10), minimized: false }));
+            setTutorial(prev => ({ ...stepTutorialChapter(prev, TUTORIAL_CHAPTERS.length), minimized: false }));
             setDebriefDismissed(true);
           }}
           observed={observed}
