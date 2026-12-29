@@ -1,0 +1,210 @@
+/* Orders occupy the right edge so the board remains visible on wide displays. */
+.sp-drawer.sp-orders {
+  width: min(900px, 100vw);
+  max-width: 100%;
+  background: var(--sp-panel);
+  border-left: 1px solid var(--sp-brass);
+  box-shadow: -18px 0 60px #0007;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.sp-orders-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 20px 24px;
+  border-bottom: 1px solid var(--sp-border-strong);
+  background: var(--sp-canvas);
+}
+
+.sp-orders-head > div { flex: 1; }
+.sp-orders-head h2 { font-size: 1.55rem; line-height: 1.2; margin: 4px 0 0; }
+.sp-orders-head button:last-child { font-size: 1.5rem; padding: 0; }
+.sp-orders .sp-orders-kicker {
+  font: 600 0.85rem/1.4 var(--sp-font-mono);
+  color: var(--sp-gold);
+  text-transform: uppercase;
+  letter-spacing: 0.11em;
+  margin: 0;
+}
+
+.sp-orders-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(300px, 1fr);
+}
+
+.sp-orders-main,
+.sp-orders-review {
+  min-width: 0;
+  padding: 22px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 12px;
+  scrollbar-color: var(--sp-border-strong) var(--sp-canvas);
+}
+
+.sp-orders-main > p { margin: 0; font-size: 1.08rem; }
+.sp-orders-main > section, .sp-orders-main > fieldset { margin: 20px 0 0; min-width: 0; }
+.sp-orders-main h3 { font-size: 1.15rem; margin: 0 0 10px; }
+.sp-orders summary { cursor: pointer; color: var(--sp-gold); padding: 8px 0; }
+.sp-orders-tip { color: var(--sp-text-muted); }
+.sp-orders button, .sp-orders input[type="search"] { min-height: 42px; border-radius: 3px; }
+.sp-orders :focus-visible { outline: 2px solid var(--sp-focus); outline-offset: 2px; }
+.sp-orders-review:focus-visible { outline-offset: -4px; }
+
+.sp-orders-filter {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin: 0 0 12px;
+  color: var(--sp-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-orders-filter input {
+  background: var(--sp-canvas);
+  color: var(--sp-text);
+  border: 1px solid var(--sp-border-strong);
+  padding: 8px 12px;
+  flex: 1;
+  min-width: 0;
+}
+
+.sp-orders-filter input::placeholder { color: var(--sp-text-muted); }
+.sp-orders-options { display: grid; gap: 7px; }
+.sp-orders-options button {
+  position: relative;
+  display: grid;
+  justify-content: stretch;
+  justify-items: start;
+  text-align: left;
+  white-space: normal;
+  gap: 2px;
+  padding: 11px 36px 11px 14px;
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-border);
+  color: var(--sp-text);
+  font-size: 1.04rem;
+  font-weight: 600;
+}
+
+.sp-orders-options button::after {
+  content: "";
+  position: absolute;
+  right: 15px;
+  top: calc(50% - 5px);
+  width: 9px;
+  height: 9px;
+  transform: rotate(45deg);
+  border: solid var(--sp-brass);
+  border-width: 1px 1px 0 0;
+}
+
+.sp-orders-options button:disabled::after { display: none; }
+.sp-orders-options button:hover:enabled { border-color: var(--sp-brass); background: var(--sp-surface-alt); }
+.sp-orders-options button[aria-pressed="true"] {
+  color: var(--sp-gold);
+  border-color: var(--sp-gold);
+  box-shadow: inset 3px 0 var(--sp-gold);
+}
+
+.sp-orders-options button[aria-pressed="true"]::after {
+  height: 12px;
+  width: 7px;
+  border-width: 0 2px 2px 0;
+  border-color: var(--sp-gold);
+}
+
+.sp-orders-options small {
+  color: var(--sp-text-muted);
+  font-size: 0.93rem;
+  font-weight: 400;
+}
+
+.sp-orders-options small::first-letter { text-transform: uppercase; }
+.sp-orders-review {
+  background: var(--sp-canvas);
+  border-left: 1px solid var(--sp-border);
+}
+
+.sp-orders-review > * + * { margin-top: 14px; }
+.sp-orders-review .sp-chip-row { flex-wrap: wrap; }
+.sp-orders-history, .sp-orders-effects, .sp-orders-review details ol {
+  margin: 0;
+  padding-left: 1.4em;
+}
+
+.sp-orders-history li::marker, .sp-orders-effects li::marker { color: var(--sp-brass); }
+.sp-orders-history li + li, .sp-orders-effects li + li { margin-top: 6px; }
+.sp-orders .sp-odds-card {
+  padding: 14px 0 0;
+  border: 0;
+  border-radius: 0;
+  border-top: 1px solid var(--sp-border);
+  gap: 12px;
+}
+
+.sp-orders .sp-odds-card strong { font-size: 1.16rem; }
+.sp-orders .sp-odds-card p { margin: 0; }
+.sp-orders .sp-knowledge-row { flex-wrap: wrap; color: var(--sp-text-muted); }
+.sp-orders-odds { margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+.sp-orders-odds div { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.sp-orders-odds dd { margin: 0; }
+.sp-orders-odds i { display: inline-block; width: 9px; height: 9px; margin-right: 8px; }
+.sp-orders-commit button.sp-btn-primary {
+  width: 100%;
+  min-height: 48px;
+  background: var(--sp-gold);
+  border: 1px solid var(--sp-gold);
+  color: var(--sp-ink-dark);
+  font-size: 1.08rem;
+  white-space: normal;
+}
+
+.sp-orders-commit button.sp-btn-primary:enabled:hover { background: var(--sp-text); }
+.sp-orders-commit button.sp-btn-primary:disabled {
+  opacity: 1;
+  background: var(--sp-surface);
+  border-color: var(--sp-border);
+  color: var(--sp-text-muted);
+}
+
+.sp-orders-commit p { padding-bottom: 10px; }
+@media (max-width: 710px), (max-height: 430px) {
+  .sp-drawer.sp-orders { overflow-y: auto; }
+  .sp-orders-head { padding: 12px 16px; flex-wrap: wrap; }
+  .sp-orders-head h2 { font-size: 1.25rem; }
+  .sp-orders-head > div { flex-basis: 140px; }
+  .sp-orders-body { display: block; flex: none; }
+  .sp-orders-main, .sp-orders-review { overflow: visible; padding: 16px; }
+  .sp-orders-review { border: 0; border-top: 1px solid var(--sp-brass); }
+  .sp-orders button { min-height: 44px; }
+}
+.sp-orders-jump { margin-top: 8px; }
+@media (min-width: 711px) and (min-height: 431px) {
+  .sp-orders-jump { display: none; }
+}
+
+.sp-drawer.sp-space-entry {
+  align-self: center;
+  margin: auto;
+  height: auto;
+  max-height: 100%;
+  width: min(460px, 100%);
+  overflow-y: auto;
+  border: 1px solid var(--sp-border-strong);
+  border-top: 2px solid var(--sp-gold);
+}
+.sp-space-entry .sp-orders-body { display: block; flex: none; }
+.sp-space-entry .sp-orders-review { border: 0; }
+.sp-space-entry .sp-orders-head { flex-shrink: 0; }
+.sp-orders-commit button.sp-btn-primary[data-role="hegemony"]:enabled {
+  background: var(--sp-hegemony);
+  border-color: var(--sp-hegemony);
+}

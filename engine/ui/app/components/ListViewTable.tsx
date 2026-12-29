@@ -78,6 +78,7 @@ export function ListViewTable({
                 <td>
                   <button
                     type="button"
+                    aria-pressed={e.environId === selectedEnvironId}
                     class={e.environId === selectedEnvironId ? "sp-btn-active" : ""}
                     onClick={() => onSelectEnviron(e.planetId, e.environId)}
                   >

@@ -273,6 +273,13 @@ export function decodeTrustedSoloSaveEnvelope(raw: string): TrustedSoloSaveEnvel
   return { formatVersion: 1, hostBlob: legacy };
 }
 
+/** Setup accepts a preference only on a planet the acting side controls. */
+export function deploymentLocations(observed: ObservedState, role: Role): ReadonlySet<string> {
+  return new Set((observed.planets ?? [])
+    .filter((planet) => planet.actualController === role)
+    .flatMap((planet) => planet.environs.map((env) => env.id)));
+}
+
 export type PhaseRailStep = "ops" | "search" | "missions" | "interphase";
 
 /**

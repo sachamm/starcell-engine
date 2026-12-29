@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type {
   GameAction,
   ObservedState,
@@ -16,6 +16,7 @@ import {
   attachDeclaredItemsToDraft,
   buildLiveOddsCard,
   createEmptyComposedDraftState,
+  deploymentLocations,
   filterEligibleSelectedItems,
   formatComposedOptionLabel,
   formatLegalActionLabel,
@@ -31,6 +32,7 @@ import {
   type SuppressedTriggerMap,
 } from "../../view-model/live-decision.js";
 import {
+  buildUnavailablePreviewCard,
   buildOddsCardFromContinueMission,
   buildOddsCardFromDetection,
   buildOddsCardFromItemUse,
@@ -67,17 +69,38 @@ function buildFixturePreviewModelForPrompt(
   prompt: VisiblePrompt,
   selectedItems: readonly string[],
   commitLabel: string,
-  continueScenarioVariant: "unlock_draws" | "unlock_no_draws" | "short_no_unlocker" | "short_with_unlocker",
+  continueScenarioVariant:
+    "unlock_draws" | "unlock_no_draws" | "short_no_unlocker" | "short_with_unlocker",
 ): OddsCardModel {
   if (prompt.kind === "missions.bankOrContinue") {
     const scenarioParams =
       continueScenarioVariant === "unlock_draws"
-        ? { stepsToUnrest: 1, bankedShift: 1, otherUnlockersRemaining: false, drawsRemainingForRebellion: 2 }
+        ? {
+            stepsToUnrest: 1,
+            bankedShift: 1,
+            otherUnlockersRemaining: false,
+            drawsRemainingForRebellion: 2,
+          }
         : continueScenarioVariant === "unlock_no_draws"
-          ? { stepsToUnrest: 1, bankedShift: 1, otherUnlockersRemaining: false, drawsRemainingForRebellion: 0 }
+          ? {
+              stepsToUnrest: 1,
+              bankedShift: 1,
+              otherUnlockersRemaining: false,
+              drawsRemainingForRebellion: 0,
+            }
           : continueScenarioVariant === "short_no_unlocker"
-            ? { stepsToUnrest: 2, bankedShift: 1, otherUnlockersRemaining: false, drawsRemainingForRebellion: 2 }
-            : { stepsToUnrest: 2, bankedShift: 1, otherUnlockersRemaining: true, drawsRemainingForRebellion: 2 };
+            ? {
+                stepsToUnrest: 2,
+                bankedShift: 1,
+                otherUnlockersRemaining: false,
+                drawsRemainingForRebellion: 2,
+              }
+            : {
+                stepsToUnrest: 2,
+                bankedShift: 1,
+                otherUnlockersRemaining: true,
+                drawsRemainingForRebellion: 2,
+              };
 
     return buildOddsCardFromContinueMission(
       {
@@ -172,6 +195,73 @@ function buildFixturePreviewModelForPrompt(
   );
 }
 
+interface OrderChoice {
+  id: string;
+  label: string;
+  detail?: string | undefined;
+  selected: boolean;
+  enabled: boolean;
+  choose: () => void;
+}
+
+function OrderChoices({ choices }: { choices: readonly OrderChoice[] }) {
+  const [filter, setFilter] = useState("");
+  const terms = filter.trim().toLowerCase().split(/\s+/);
+  const matches = choices.filter(({ label, detail }) => {
+    const text = (label + " " + (detail ?? "")).toLowerCase();
+    return terms.every((term) => text.includes(term));
+  });
+
+  return (
+    <>
+      {choices.length >= 8 && (
+        <label class="sp-orders-filter">
+          <input
+            type="search"
+            aria-label="Filter choices"
+            placeholder="Filter choices…"
+            value={filter}
+            onInput={(event) => setFilter(event.currentTarget.value)}
+          />
+          <span role="status">
+            {matches.length} of {choices.length}
+          </span>
+        </label>
+      )}
+      <div class="sp-orders-options" data-testid="live-legal-options">
+        {matches.map((choice) => (
+          <button
+            key={choice.id}
+            type="button"
+            aria-pressed={choice.selected}
+            class={choice.selected ? "sp-btn-active" : ""}
+            disabled={!choice.enabled}
+            onClick={choice.choose}
+          >
+            <span>{choice.label}</span>
+            {choice.detail && <small>{choice.detail}</small>}
+          </button>
+        ))}
+        {matches.length === 0 && <p>No matches. Clear the filter to see all choices.</p>}
+      </div>
+    </>
+  );
+}
+
+const stepTitles: Readonly<Record<string, string>> = {
+  place_starting_forces: "Preferred starting location",
+  assign_possessions: "Choose equipment and recipient",
+  select_environ: "Choose a location",
+  select_mission: "Choose a mission",
+  select_members: "Choose operatives",
+  select_target: "Choose a target",
+  confirm_or_add: "Review mission groups",
+  reorganize_stacks: "Organize your forces",
+  begin_movement_composite: "Prepare for movement",
+  set_combat_posture: "Choose a combat posture",
+  rearrange_equipment: "Redistribute equipment",
+};
+
 export function DecisionDrawer({
   open,
   prompt,
@@ -248,9 +338,7 @@ export function DecisionDrawer({
 
   const effectiveSelectedItems = useMemo<readonly string[]>(
     () =>
-      isLiveMode
-        ? filterEligibleSelectedItems(selectedItems, eligibleLiveItemIds)
-        : selectedItems,
+      isLiveMode ? filterEligibleSelectedItems(selectedItems, eligibleLiveItemIds) : selectedItems,
     [isLiveMode, selectedItems, eligibleLiveItemIds],
   );
 
@@ -300,7 +388,68 @@ export function DecisionDrawer({
       mode: "composed" as const,
       ...resolved,
     };
-  }, [legal, prompt, selectedEnumeratedIdx, composedState, effectiveSelectedItems, includeInlineItems]);
+  }, [
+    legal,
+    prompt,
+    selectedEnumeratedIdx,
+    composedState,
+    effectiveSelectedItems,
+    includeInlineItems,
+  ]);
+
+  const stepRef = useRef<HTMLHeadingElement>(null);
+  const reviewRef = useRef<HTMLElement>(null);
+  const previousDraft = useRef(composedState);
+  useLayoutEffect(() => {
+    if (open && previousDraft.current !== composedState && liveResolution?.mode === "composed") {
+      const target = liveResolution.desc.options.length ? stepRef.current : reviewRef.current;
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "nearest" });
+    }
+    previousDraft.current = composedState;
+  }, [open, composedState, liveResolution]);
+
+  const deployment = useMemo(() =>
+    isLiveMode && prompt?.kind === "setup.placeForces"
+      ? deploymentLocations(observed, prompt.role)
+      : null, [isLiveMode, prompt, observed]);
+  const fromSpace = deployment?.size === 0;
+  const choices = useMemo<OrderChoice[]>(() => {
+    if (!open || !liveResolution) return [];
+    if (liveResolution.mode === "enumerated") {
+      return liveResolution.actions.map((action, idx) => ({
+        id: String(idx),
+        label: formatLegalActionLabel(action, catalog, observed),
+        selected: liveResolution.selectedIdx === idx,
+        enabled: true,
+        choose: () => setSelectedEnumeratedIdx(idx),
+      }));
+    }
+    const { step, options } = liveResolution.desc;
+    const locations = new Map(
+      catalog.systems.flatMap((s) =>
+        s.planets.flatMap((p) => p.environs.map((e) => [e.id, e] as const)),
+      ),
+    );
+    const available = deployment ? options.filter((opt) => deployment.has(opt.id)) : options;
+    return available.map((opt) => {
+      const label = formatComposedOptionLabel(opt, observed, catalog);
+      const location = prompt?.kind === "setup.placeForces" ? locations.get(opt.id) : undefined;
+      return {
+        id: opt.id,
+        label,
+        detail: !opt.enabled
+          ? opt.disabledReason
+          : location
+            ? `${location.environType} · Size ${location.size} · Resources ${location.resourceRating}`
+            : undefined,
+        selected: liveResolution.activeOptionId === opt.id,
+        enabled: opt.enabled,
+        choose: () =>
+          setComposedState((prev) => selectComposedOption(prev, step, opt.id, label, opt.data)),
+      };
+    });
+  }, [open, liveResolution, catalog, observed, prompt, deployment]);
 
   if (!open || prompt === null) {
     return null;
@@ -309,11 +458,7 @@ export function DecisionDrawer({
   const presentation = getDecisionPresentation(prompt.kind);
   const copy = getDecisionCopy(prompt.kind);
   const triggerId = resolveItemRespondTriggerKey(prompt);
-  const isSuppressed = isTriggerSuppressedForTurn(
-    suppressedItemTriggers,
-    triggerId,
-    observed.turn,
-  );
+  const isSuppressed = isTriggerSuppressedForTurn(suppressedItemTriggers, triggerId, observed.turn);
 
   // RC3-P1-1 & U-P2-2: In live mode, restrict inline item checkboxes strictly to items eligible for this prompt & draft!
   const uniqueOwnedItems = isLiveMode
@@ -356,24 +501,49 @@ export function DecisionDrawer({
     : copy.commitLabel;
 
   const previewModel =
-    isLiveMode && queries !== null
-      ? buildLiveOddsCard(
-          prompt,
-          observed,
-          catalog,
-          queries,
-          liveResolution?.draft ?? {},
-          liveResolution?.action ?? null,
-          dynamicCommitLabel,
+    deployment && !lastComposedOptionLabel
+      ? buildUnavailablePreviewCard(
+          copy.title,
+          fromSpace
+            ? "No planetary placement during setup. Continue to the next step."
+            : "With no preference, the engine assigns eligible forces to controlled locations.",
+          fromSpace ? "Continue from space" : "Deploy automatically",
           Boolean(liveResolution?.canCommit && inputUnlocked && !submitting),
           liveResolution?.commitDisabledReason ?? null,
         )
-      : buildFixturePreviewModelForPrompt(
-          prompt,
-          selectedItems,
-          copy.commitLabel,
-          continueVariant,
-        );
+      : isLiveMode && queries === null
+        ? buildUnavailablePreviewCard(
+            copy.title,
+            "No forecast for this order.",
+            dynamicCommitLabel,
+            Boolean(liveResolution?.canCommit && inputUnlocked && !submitting),
+            liveResolution?.commitDisabledReason ?? null,
+          )
+        : isLiveMode && queries !== null
+          ? buildLiveOddsCard(
+              prompt,
+              observed,
+              catalog,
+              queries,
+              liveResolution?.draft ?? {},
+              liveResolution?.action ?? null,
+              dynamicCommitLabel,
+              Boolean(liveResolution?.canCommit && inputUnlocked && !submitting),
+              liveResolution?.commitDisabledReason ?? null,
+            )
+          : buildFixturePreviewModelForPrompt(
+              prompt,
+              selectedItems,
+              copy.commitLabel,
+              continueVariant,
+            );
+
+  // Control previews can refer to the first visible planet when an order has no destination.
+  // Name that planet explicitly and keep it distinct from projected action outcomes.
+  const controlPlanet = catalog.systems
+    .flatMap((system) => system.planets)
+    .find((planet) => previewModel.working.title === `Planetary Control (${planet.id})`);
+  const hint = buildDecisionHint(prompt.kind);
 
   const handleCommit = async () => {
     if (!inputUnlocked || submitting) {
@@ -434,310 +604,321 @@ export function DecisionDrawer({
     >
       <div
         ref={drawerRef}
-        class="sp-drawer"
+        class={`sp-drawer sp-orders${fromSpace ? " sp-space-entry" : ""}`}
+        data-decision-kind={prompt.kind}
         role="dialog"
         aria-modal="true"
         aria-labelledby="sp-drawer-title"
       >
-        <header style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <header class="sp-orders-head">
           <div>
-            <h2 id="sp-drawer-title" style="margin:0;font-size:16px;">
-              {copy.title}
-            </h2>
-            <div class="sp-muted">{`${prompt.kind} · Slice ${presentation.slice}`}</div>
+            <div class="sp-orders-kicker">
+              {observed.viewerRole === "insurgent" ? "Insurgent" : "Hegemony"} · Turn{" "}
+              {observed.turn}
+            </div>
+            <h2 id="sp-drawer-title">{fromSpace ? "Enter from space" : copy.title}</h2>
           </div>
-          <div style="display:flex;gap:6px;">
+          {!fromSpace && (
             <button type="button" onClick={onClose} aria-label="Review Board">
               Review Board
             </button>
-            <button type="button" onClick={onClose} aria-label="Close decision drawer">
-              Close
-            </button>
-          </div>
+          )}
+          <button type="button" onClick={onClose} aria-label="Close decision drawer">
+            ×
+          </button>
         </header>
+        <div class="sp-orders-body">
+          <div class="sp-orders-main">
+            <p>
+              {prompt.kind === "item.respond"
+                ? "Use an item, pass, or silence this request for the rest of the turn."
+                : prompt.kind === "setup.placeForces"
+                  ? fromSpace
+                    ? "You control no planets. Your forces enter from space on turn one."
+                    : "Pick a preferred location on a world you control, or deploy automatically. Military units follow terrain and stacking limits."
+                  : copy.description}
+            </p>
+            {!fromSpace && !hint.startsWith("Review the 5-Part") && (
+              <details class="sp-orders-tip" data-testid="drawer-tactical-hint">
+                <summary>Tactical advice</summary>
+                {prompt.kind === "item.respond"
+                  ? "You can still respond to other types of requests this turn."
+                  : hint}
+              </details>
+            )}
 
-        <p style="margin:0;">{copy.description}</p>
+            {choices.length >= 8 && (
+              <button
+                class="sp-orders-jump"
+                type="button"
+                onClick={() => reviewRef.current?.focus()}
+              >
+                Review order ↓
+              </button>
+            )}
+            {liveResolution && !fromSpace && (
+              <section aria-labelledby="sp-orders-step">
+                <h3 id="sp-orders-step" ref={stepRef} tabIndex={0}>
+                  {choices.length === 0
+                    ? "Your selection"
+                    : liveResolution.mode === "composed"
+                      ? (stepTitles[liveResolution.desc.step] ?? "Choose an order")
+                      : "Choose an action"}
+                </h3>
+                {choices.length > 0 ? (
+                  <OrderChoices
+                    key={prompt.promptId + ":" + composedState.history.length}
+                    choices={choices}
+                  />
+                ) : (
+                  <div data-testid="live-legal-ready">
+                    {lastComposedOptionLabel ??
+                      liveResolution.commitDisabledReason ??
+                      "Review your order."}
+                  </div>
+                )}
+              </section>
+            )}
 
-        <div class="sp-tooltip-hint" data-testid="drawer-tactical-hint" style="font-size:12px;">
-          <strong>Tactical Hint:</strong> {buildDecisionHint(prompt.kind)}
-        </div>
+            {/* Disabled mode clarity for opcombat.engage (fixture mode) */}
+            {!isLiveMode && prompt.kind === "opcombat.engage" && (
+              <fieldset class="sp-section">
+                <legend style="font-weight:700;">Combat Weapon Mode (Locked for Combat)</legend>
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  <button
+                    type="button"
+                    class={selectedMode === "firefight" ? "sp-btn-active" : ""}
+                    onClick={() => setSelectedMode("firefight")}
+                  >
+                    Firefight (2× wounds — Enabled)
+                  </button>
+                  <button type="button" disabled aria-describedby="sp-disabled-h2h-reason">
+                    Hand-to-Hand (Disabled)
+                  </button>
+                  <span id="sp-disabled-h2h-reason" class="sp-muted">
+                    Disabled reason: Squads always fight Firefight.
+                  </span>
+                </div>
+              </fieldset>
+            )}
 
-        {rejectionMessage !== null && rejectionMessage.length > 0 && (
-          <div class="sp-alert-banner" role="alert" data-testid="drawer-rejection-banner">
-            <span class="sp-alert-icon" aria-hidden="true">!</span>
-            <div>{rejectionMessage}</div>
-          </div>
-        )}
+            {/* Start Rebellion conditional copy simulator for U4 fixture verification */}
+            {!isLiveMode && prompt.kind === "missions.bankOrContinue" && (
+              <section class="sp-section" aria-label="Start Rebellion dependency branch">
+                <h4>Diplomacy / Start Rebellion Unlock Status</h4>
+                <label style="display:flex;flex-direction:column;gap:4px;">
+                  <span class="sp-muted">Loyalty Distance Scenario:</span>
+                  <select
+                    value={continueVariant}
+                    onChange={(e) =>
+                      setContinueVariant(
+                        (e.currentTarget as HTMLSelectElement).value as typeof continueVariant,
+                      )
+                    }
+                  >
+                    <option value="unlock_draws">1 step short · draws remain</option>
+                    <option value="unlock_no_draws">1 step short · 0 draws left</option>
+                    <option value="short_no_unlocker">2 steps short · no other unlocker</option>
+                    <option value="short_with_unlocker">
+                      2 steps short · Coup/Diplomacy active
+                    </option>
+                  </select>
+                </label>
+              </section>
+            )}
 
-        {/* Live LegalActionSet Controls (Enumerated or Composed ActionBuilder) */}
-        {liveResolution !== null && liveResolution.mode === "enumerated" && (
-          <fieldset class="sp-section" aria-label="Legal Actions">
-            <legend style="font-weight:700;">Choose Legal Action</legend>
-            <div style="display:flex;flex-direction:column;gap:6px;" data-testid="live-legal-options">
-              {liveResolution.actions.map((action, idx) => (
-                <button
-                  key={`${action.kind}_${idx}`}
-                  type="button"
-                  class={liveResolution.selectedIdx === idx ? "sp-btn-active" : ""}
-                  aria-pressed={liveResolution.selectedIdx === idx}
-                  onClick={() => setSelectedEnumeratedIdx(idx)}
-                >
-                  {formatLegalActionLabel(action, catalog, observed)}
+            {/* Bonus Order reorder with explicit warning (fixture mode) */}
+            {!isLiveMode && prompt.kind === "missions.bonusOrder" && (
+              <section class="sp-section" aria-label="Bonus Draw Order">
+                <h4>C3 Bonus Draw Sequence</h4>
+                <div class="sp-chip-row">
+                  {bonusOrder.map((code, idx) => (
+                    <span key={code} class="sp-pill">
+                      {`${idx + 1}. ${code === "D" ? "Diplomacy (D)" : "Start Rebellion (R)"}`}
+                    </span>
+                  ))}
+                </div>
+                <button type="button" onClick={() => setBonusOrder((prev) => [...prev].reverse())}>
+                  Swap Bonus Draw Order
                 </button>
-              ))}
-            </div>
-          </fieldset>
-        )}
+                {bonusOrderReorderedWarning && (
+                  <div class="sp-alert-banner" role="alert">
+                    <span class="sp-alert-icon" aria-hidden="true">
+                      !
+                    </span>
+                    <div>
+                      <strong>Order Warning:</strong> Start Rebellion (R) is scheduled before
+                      Diplomacy (D). R drawn before loyalty reaches Unrest is not counted.
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
 
-        {liveResolution !== null && liveResolution.mode === "composed" && (
-          <fieldset class="sp-section" aria-label="Legal Options">
-            <legend style="font-weight:700;">{`Options (${liveResolution.desc.step})`}</legend>
-            {composedState.history.length > 0 && (
-              <div class="sp-chip-row" data-testid="composed-draft-summary">
-                {composedState.history.map((entry, idx) => (
-                  <span key={`${entry.step}_${entry.optionId}_${idx}`} class="sp-pill">
-                    {`${idx + 1}. ${entry.optionLabel}`}
+            {/* Inline Item Declaration Panel */}
+            {presentation.inlineItemPanel && (!isLiveMode || uniqueOwnedItems.length > 0) && (
+              <section class="sp-section" aria-label="Inline Item Declaration Panel">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                  <h4>Declare Personal Items</h4>
+                  <span class="sp-private-badge">Only you can see this</span>
+                </div>
+                {uniqueOwnedItems.length === 0 ? (
+                  <div class="sp-muted">You have no items to declare.</div>
+                ) : (
+                  uniqueOwnedItems.map((itemId) => {
+                    const posDef = posById.get(itemId);
+                    const iconUrl = posDef?.assetRefs?.icon
+                      ? assetMap[posDef.assetRefs.icon]
+                      : undefined;
+                    return (
+                      <Tooltip
+                        key={itemId}
+                        content={posDef ? buildPossessionTooltip(posDef) : null}
+                        enabled={tooltipsEnabled}
+                      >
+                        <label style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;">
+                          <input
+                            type="checkbox"
+                            checked={effectiveSelectedItems.includes(itemId)}
+                            onChange={() => toggleItem(itemId)}
+                          />
+                          {iconUrl !== undefined && (
+                            <img src={iconUrl} alt="" aria-hidden="true" width="18" height="18" />
+                          )}
+                          <span>{itemNameById.get(itemId) ?? itemId}</span>
+                        </label>
+                      </Tooltip>
+                    );
+                  })
+                )}
+              </section>
+            )}
+
+            {/* Explicit player-controlled opt-out for item.respond (NEVER inferred) */}
+            {prompt.kind === "item.respond" && (
+              <section class="sp-section" aria-label="Item prompt suppression preference">
+                <label style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;">
+                  <input
+                    type="checkbox"
+                    checked={isSuppressed}
+                    onChange={(e) =>
+                      onToggleSuppressItemTrigger(
+                        triggerId,
+                        (e.currentTarget as HTMLInputElement).checked,
+                      )
+                    }
+                  />
+                  <span>{"Don't ask again this turn"}</span>
+                </label>
+                <div class="sp-muted">This applies only to this type of request.</div>
+              </section>
+            )}
+          </div>
+          <section class="sp-orders-review" ref={reviewRef} tabIndex={0} aria-label="Review order">
+            <h3 class="sp-orders-kicker">Review order</h3>
+            {rejectionMessage && (
+              <div class="sp-alert-banner" role="alert" data-testid="drawer-rejection-banner">
+                {rejectionMessage}
+              </div>
+            )}
+            <div aria-live="polite" aria-atomic="true">
+              {liveResolution?.mode === "enumerated" && (
+                <strong>{choices.find((c) => c.selected)?.label}</strong>
+              )}
+              {liveResolution?.mode === "composed" && !deployment &&
+                (composedState.history.length > 0 ? (
+                  <ol class="sp-orders-history" data-testid="composed-draft-summary">
+                    {composedState.history.map((entry, idx) => (
+                      <li key={idx}>{entry.optionLabel}</li>
+                    ))}
+                  </ol>
+                ) : (
+                  <span class="sp-muted">
+                    {liveResolution.canCommit
+                      ? "No changes selected."
+                      : "Choose an option to continue."}
                   </span>
                 ))}
-              </div>
-            )}
-            {liveResolution.desc.options.length > 0 ? (
-              <div style="display:flex;flex-direction:column;gap:6px;" data-testid="live-legal-options">
-                {liveResolution.desc.options.map((opt) => {
-                  const isSelected = liveResolution.activeOptionId === opt.id;
-                  const displayLabel = formatComposedOptionLabel(opt, observed, catalog);
-                  return (
-                    <div key={opt.id} style="display:flex;flex-direction:column;gap:2px;">
-                      <button
-                        type="button"
-                        class={isSelected ? "sp-btn-active" : ""}
-                        aria-pressed={isSelected}
-                        disabled={!opt.enabled}
-                        onClick={() => {
-                          const step = liveResolution.desc.step;
-                          setComposedState((prev) =>
-                            selectComposedOption(prev, step, opt.id, displayLabel, opt.data),
-                          );
-                        }}
-                      >
-                        {displayLabel}
-                      </button>
-                      {!opt.enabled && opt.disabledReason !== undefined && (
-                        <span class="sp-muted">{opt.disabledReason}</span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <div class="sp-muted" data-testid="live-legal-ready">
-                {liveResolution.canCommit
-                  ? "Draft ready to commit. Use Back or Reset Draft to change your choice."
-                  : liveResolution.commitDisabledReason ?? "No additional options for this step."}
-              </div>
-            )}
-            {(liveResolution.canStepBack || liveResolution.hasDraftSteps) && (
-              <div class="sp-chip-row" style="margin-top:6px;" data-testid="composed-draft-controls">
-                {liveResolution.canStepBack && (
-                  <button
-                    type="button"
-                    onClick={() => setComposedState((prev) => stepBackComposedDraft(prev))}
-                  >
-                    Back
-                  </button>
-                )}
-                {liveResolution.hasDraftSteps && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setComposedState(resetComposedDraft());
-                      setSelectedItems([]);
-                    }}
-                  >
-                    Reset Draft
-                  </button>
-                )}
-              </div>
-            )}
-          </fieldset>
-        )}
-
-        {/* Disabled mode clarity for opcombat.engage (fixture mode) */}
-        {!isLiveMode && prompt.kind === "opcombat.engage" && (
-          <fieldset class="sp-section">
-            <legend style="font-weight:700;">Combat Weapon Mode (Locked for Combat)</legend>
-            <div style="display:flex;flex-direction:column;gap:6px;">
-              <button
-                type="button"
-                class={selectedMode === "firefight" ? "sp-btn-active" : ""}
-                onClick={() => setSelectedMode("firefight")}
-              >
-                Firefight (2× wounds — Enabled)
-              </button>
-              <button
-                type="button"
-                disabled
-                aria-describedby="sp-disabled-h2h-reason"
-              >
-                Hand-to-Hand (Disabled)
-              </button>
-              <span id="sp-disabled-h2h-reason" class="sp-muted">
-                Disabled reason: Squads always fight Firefight.
-              </span>
+              {deployment && (
+                <strong data-testid="deployment-review">
+                  {fromSpace ? "Entry from space" : lastComposedOptionLabel ?? "Automatic deployment"}
+                </strong>
+              )}
+              {isLiveMode && includeInlineItems && effectiveSelectedItems.length > 0 && (
+                <p>
+                  <span class="sp-private-badge">Only you can see this</span>{" "}
+                  {effectiveSelectedItems.map((id) => itemNameById.get(id) ?? id).join(", ")}
+                </p>
+              )}
             </div>
-          </fieldset>
-        )}
-
-        {/* Start Rebellion conditional copy simulator for U4 fixture verification */}
-        {!isLiveMode && prompt.kind === "missions.bankOrContinue" && (
-          <section class="sp-section" aria-label="Start Rebellion dependency branch">
-            <h4>Diplomacy / Start Rebellion Unlock Status</h4>
-            <label style="display:flex;flex-direction:column;gap:4px;">
-              <span class="sp-muted">Loyalty Distance Scenario:</span>
-              <select
-                value={continueVariant}
-                onChange={(e) =>
-                  setContinueVariant(
-                    (e.currentTarget as HTMLSelectElement).value as typeof continueVariant,
-                  )
-                }
-              >
-                <option value="unlock_draws">1 step short · draws remain</option>
-                <option value="unlock_no_draws">1 step short · 0 draws left</option>
-                <option value="short_no_unlocker">2 steps short · no other unlocker</option>
-                <option value="short_with_unlocker">2 steps short · Coup/Diplomacy active</option>
-              </select>
-            </label>
-          </section>
-        )}
-
-        {/* Bonus Order reorder with explicit warning (fixture mode) */}
-        {!isLiveMode && prompt.kind === "missions.bonusOrder" && (
-          <section class="sp-section" aria-label="Bonus Draw Order">
-            <h4>C3 Bonus Draw Sequence</h4>
-            <div class="sp-chip-row">
-              {bonusOrder.map((code, idx) => (
-                <span key={code} class="sp-pill">
-                  {`${idx + 1}. ${code === "D" ? "Diplomacy (D)" : "Start Rebellion (R)"}`}
-                </span>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={() => setBonusOrder((prev) => [...prev].reverse())}
-            >
-              Swap Bonus Draw Order
-            </button>
-            {bonusOrderReorderedWarning && (
-              <div class="sp-alert-banner" role="alert">
-                <span class="sp-alert-icon" aria-hidden="true">!</span>
-                <div>
-                  <strong>Order Warning:</strong> Start Rebellion (R) is scheduled before Diplomacy (D).
-                  R drawn before loyalty reaches Unrest is not counted.
-                </div>
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* Inline Item Declaration Panel */}
-        {presentation.inlineItemPanel && (!isLiveMode || uniqueOwnedItems.length > 0) && (
-          <section class="sp-section" aria-label="Inline Item Declaration Panel">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-              <h4>Declare Personal Items</h4>
-              <span class="sp-private-badge">Only you can see this</span>
-            </div>
-            {uniqueOwnedItems.length === 0 ? (
-              <div class="sp-muted">No undeclared personal items held by your seat.</div>
-            ) : (
-              uniqueOwnedItems.map((itemId) => {
-                const posDef = posById.get(itemId);
-                const iconUrl = posDef?.assetRefs?.icon ? assetMap[posDef.assetRefs.icon] : undefined;
-                return (
-                  <Tooltip
-                    key={itemId}
-                    content={posDef ? buildPossessionTooltip(posDef) : null}
-                    enabled={tooltipsEnabled}
-                  >
-                    <label
-                      style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;"
+            {liveResolution?.mode === "composed" &&
+              (liveResolution.canStepBack || liveResolution.hasDraftSteps) && (
+                <div
+                  class="sp-chip-row"
+                  style="margin-top:6px;"
+                  data-testid="composed-draft-controls"
+                >
+                  {liveResolution.canStepBack && (
+                    <button
+                      type="button"
+                      onClick={() => setComposedState((prev) => stepBackComposedDraft(prev))}
                     >
-                      <input
-                        type="checkbox"
-                        checked={effectiveSelectedItems.includes(itemId)}
-                        onChange={() => toggleItem(itemId)}
-                      />
-                      {iconUrl !== undefined && (
-                        <img src={iconUrl} alt="" aria-hidden="true" width="18" height="18" />
-                      )}
-                      <span>{itemNameById.get(itemId) ?? itemId}</span>
-                    </label>
-                  </Tooltip>
-                );
-              })
+                      Back
+                    </button>
+                  )}
+                  {liveResolution.hasDraftSteps && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setComposedState(resetComposedDraft());
+                        setSelectedItems([]);
+                      }}
+                    >
+                      Reset Draft
+                    </button>
+                  )}
+                </div>
+              )}
+
+            <OddsCard
+              model={previewModel}
+              controlPlanetName={controlPlanet?.name}
+              viewerRole={observed.viewerRole}
+              onCommit={() => void handleCommit()}
+            />
+
+            {!isLiveMode && presentation.passLabel !== null && (
+              <button
+                type="button"
+                disabled={!inputUnlocked || submitting}
+                onClick={async () => {
+                  if (!inputUnlocked || submitting) {
+                    return;
+                  }
+                  setSubmitting(true);
+                  try {
+                    const accepted = await Promise.resolve(
+                      onSubmitAction({
+                        kind: prompt.kind,
+                        payload: {
+                          pass: true,
+                          summary: `${presentation.passLabel} (${prompt.kind})`,
+                        },
+                      }),
+                    );
+                    if (accepted !== false) {
+                      onClose();
+                    }
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}
+              >
+                {presentation.passLabel}
+              </button>
             )}
           </section>
-        )}
-
-        {/* Explicit player-controlled opt-out for item.respond (NEVER inferred) */}
-        {prompt.kind === "item.respond" && (
-          <section class="sp-section" aria-label="Item prompt suppression preference">
-            <label style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;">
-              <input
-                type="checkbox"
-                checked={isSuppressed}
-                onChange={(e) =>
-                  onToggleSuppressItemTrigger(
-                    triggerId,
-                    (e.currentTarget as HTMLInputElement).checked,
-                  )
-                }
-              />
-              <span>{"Don't ask again this turn"}</span>
-            </label>
-            <div class="sp-muted">
-              Explicit player preference only — never inferred from your holdings.
-            </div>
-          </section>
-        )}
-
-        {/* 5-Part Odds Card */}
-        <OddsCard
-          model={previewModel}
-          viewerRole={observed.viewerRole}
-          onCommit={() => void handleCommit()}
-        />
-
-        {!isLiveMode && presentation.passLabel !== null && (
-          <button
-            type="button"
-            disabled={!inputUnlocked || submitting}
-            onClick={async () => {
-              if (!inputUnlocked || submitting) {
-                return;
-              }
-              setSubmitting(true);
-              try {
-                const accepted = await Promise.resolve(
-                  onSubmitAction({
-                    kind: prompt.kind,
-                    payload: {
-                      pass: true,
-                      summary: `${presentation.passLabel} (${prompt.kind})`,
-                    },
-                  }),
-                );
-                if (accepted !== false) {
-                  onClose();
-                }
-              } finally {
-                setSubmitting(false);
-              }
-            }}
-          >
-            {presentation.passLabel}
-          </button>
-        )}
+        </div>
       </div>
     </div>
   );

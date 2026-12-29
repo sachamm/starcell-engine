@@ -1,12 +1,11 @@
 import { useState } from "preact/hooks";
 import type { EventLogEntry, ObservedState, PublicCatalog } from "../../../core/client.js";
-import type { PlanetControlExplanation, RulesQuerySet } from "../../../rules/queries/types.js";
+import { explainPlanetControl, type RulesQuerySet } from "../../../rules/queries/index.js";
 import { formatOperativeLaneLabel } from "../../view-model/list-view.js";
 import {
-  formatExposureWarnings,
+  formatLoyaltyLevel,
   formatHealingReadinessBadge,
   formatPlanetControlLifecycle,
-  partitionEnvironOperativeLanes,
 } from "../../view-model/odds-card.js";
 import { resolveBeatDisplaySummary, type PlaybackLogEntry } from "../../view-model/playback.js";
 import {
@@ -23,6 +22,7 @@ import { Tooltip } from "./Tooltip.js";
 export type RightPanelTab = "inspect" | "roster" | "log";
 
 export interface RightPanelProps {
+  readonly onCloseMobile?: () => void;
   readonly openMobile: boolean;
   readonly activeTab: RightPanelTab;
   readonly onSelectTab: (tab: RightPanelTab) => void;
@@ -38,62 +38,10 @@ export interface RightPanelProps {
   readonly highlightTarget?: boolean;
 }
 
-function buildPlanetControlExplanation(
-  observed: ObservedState,
-  catalog: PublicCatalog,
-  planetId: string,
-): { readonly explanation: PlanetControlExplanation; readonly popularSurgeActive: boolean } | null {
-  const planet = (observed.planets ?? []).find((p) => p.id === planetId);
-  if (planet === undefined) {
-    return null;
-  }
-  const sysPlanet = catalog.systems[0]?.planets.find((p) => p.id === planetId);
-  const popularSurgeActive = planet.popularSurgeEnvironId !== null;
-  const baseResourceSum =
-    sysPlanet?.environs.reduce((sum, env) => sum + env.resourceRating, 0) ?? 3;
-  const estimatedRebellionYieldFp = popularSurgeActive
-    ? baseResourceSum
-    : planet.loyalty === -2
-      ? baseResourceSum
-      : Math.max(1, Math.floor(baseResourceSum / 2));
-
-  const nextTransitionRequirements: string[] = [];
-  if (planet.controlState === "hegemony_controlled") {
-    nextTransitionRequirements.push("Shift loyalty to Unrest (-2) via Diplomacy/Coup.");
-    nextTransitionRequirements.push("Complete Start Rebellion (R) to enter Rebellion.");
-  } else if (planet.controlState === "rebellion") {
-    nextTransitionRequirements.push("Keep Defense Base UP and clear all Hegemony military units.");
-    nextTransitionRequirements.push("Transitions to Insurgent Controlled at Game Turn Interphase.");
-  } else if (planet.controlState === "insurgent_controlled") {
-    nextTransitionRequirements.push("Hegemony must complete Stop Rebellion (2 R) to contest control.");
-  } else {
-    nextTransitionRequirements.push("Instant transition to Hegemony Controlled if only Hegemony military occupies planet.");
-  }
-
-  const nextBaseRepairParity =
-    planet.actualController === "insurgent" || planet.controlState === "rebellion"
-      ? "odd"
-      : planet.actualController === "hegemony"
-        ? "even"
-        : null;
-
-  return {
-    popularSurgeActive,
-    explanation: {
-      planetId: planet.id,
-      controlState: planet.controlState,
-      actualController: planet.actualController,
-      loyalty: planet.loyalty,
-      loyaltyLocked:
-        planet.controlState === "rebellion" || planet.controlState === "insurgent_controlled",
-      nextTransitionRequirements,
-      nextBaseRepairParity,
-      estimatedRebellionYieldFp,
-    },
-  };
-}
+const tabs = ["inspect", "roster", "log"] as const;
 
 export function RightPanel({
+  onCloseMobile,
   openMobile,
   activeTab,
   onSelectTab,
@@ -120,41 +68,15 @@ export function RightPanel({
   const posById = new Map(catalog.possessions.map((p) => [p.id, p]));
   const unitById = new Map(catalog.units.map((u) => [u.id, u]));
   const trpById = new Map(catalog.transports.map((t) => [t.id, t]));
-  const sysPlanet = catalog.systems[0]?.planets.find((p) => p.id === planet?.id);
+  const planetDefs = new Map(catalog.systems.flatMap((system) => system.planets.map((p) => [p.id, p] as const)));
+  const sysPlanet = planet && planetDefs.get(planet.id);
   const sysEnv = sysPlanet?.environs.find((e) => e.id === environ?.id);
   const backdropUrl = sysPlanet?.assetRefs?.backdrop ? assetMap[sysPlanet.assetRefs.backdrop] : undefined;
 
-  const liveControlPreview =
-    planet !== undefined && queries !== null
-      ? queries.explainPlanetControl(observed, catalog, planet.id)
-      : null;
-  const controlInfo =
-    planet !== undefined
-      ? liveControlPreview !== null && liveControlPreview.kind === "exact"
-        ? {
-            explanation: liveControlPreview.value,
-            popularSurgeActive: planet.popularSurgeEnvironId != null,
-          }
-        : buildPlanetControlExplanation(observed, catalog, planet.id)
-      : null;
-  const lifecycle =
-    controlInfo !== null
-      ? formatPlanetControlLifecycle(controlInfo.explanation, controlInfo.popularSurgeActive)
-      : null;
-
-  const lanes =
-    environ !== undefined
-      ? partitionEnvironOperativeLanes(environ.operatives)
-      : { withMilitary: [], missionReady: [], prisoners: [] };
-
-  const hasDetectedMissionStack = lanes.missionReady.some((op) => op.detected);
-  const exposureWarnings = formatExposureWarnings({
-    becomesDetected: false,
-    clearsDetected: !hasDetectedMissionStack,
-    contagionRisk: hasDetectedMissionStack,
-    reactionEligible: environ?.reactionStatus === "available",
-    notes: [],
-  });
+  const preview = planet && (queries?.explainPlanetControl ?? explainPlanetControl)(observed, catalog, planet.id);
+  const lifecycle = preview?.kind === "exact"
+    ? formatPlanetControlLifecycle(preview.value)
+    : null;
 
   const creatureDef =
     sysEnv?.creatureId !== null && sysEnv?.creatureId !== undefined
@@ -165,14 +87,13 @@ export function RightPanel({
       ? catalog.speciesProfiles.find((s) => s.id === sysEnv.localPopulaceProfileId)
       : undefined;
 
-  const allOperatives = planets.flatMap((p) =>
+  const allOperatives = activeTab !== "roster" ? [] : planets.flatMap((p) =>
     p.environs.flatMap((e) =>
       e.operatives.map((op) => ({
         op,
-        planetName: catalog.systems[0]?.planets.find((sp) => sp.id === p.id)?.name ?? p.id,
+        planetName: planetDefs.get(p.id)?.name ?? p.id,
         environName:
-          catalog.systems[0]?.planets
-            .find((sp) => sp.id === p.id)
+          planetDefs.get(p.id)
             ?.environs.find((se) => se.id === e.id)?.name ?? e.id,
       })),
     ),
@@ -195,102 +116,76 @@ export function RightPanel({
   };
 
   const concealedIcon = assetMap["assets/icons/status_concealed_stack.svg"];
-  const detectedIcon = assetMap["assets/icons/status_detected.svg"];
+  const visibleEvents = activeTab === "log" ? seededEvents.filter((ev) => matchesLogFilter(ev.kind)) : [];
+  const visibleBeats = activeTab === "log" ? playbackLog.filter((entry) => matchesLogFilter(entry.kind)) : [];
 
   return (
     <aside
       class={`sp-right-panel${openMobile ? " sp-right-panel-open" : ""}${highlightTarget ? " sp-tutorial-spot" : ""}`}
       aria-label="Tactical Inspect, Roster, and Event Log"
     >
-      <div class="sp-tabs" role="tablist" aria-label="Right panel sections">
-        <button
-          type="button"
-          role="tab"
-          class="sp-tab"
-          aria-selected={activeTab === "inspect"}
-          onClick={() => onSelectTab("inspect")}
-        >
-          Inspect
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="sp-tab"
-          aria-selected={activeTab === "roster"}
-          onClick={() => onSelectTab("roster")}
-        >
-          Roster
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="sp-tab"
-          aria-selected={activeTab === "log"}
-          onClick={() => onSelectTab("log")}
-        >
-          Log
-        </button>
+      <div class="sp-inspector-nav">
+        <div class="sp-tabs" role="tablist" aria-label="Right panel sections">
+          {tabs.map((tab, index) => (
+            <button
+              key={tab}
+              id={`inspector-${tab}`}
+              type="button"
+              role="tab"
+              class="sp-tab"
+              aria-controls="inspector-content"
+              aria-selected={activeTab === tab}
+              tabIndex={activeTab === tab ? 0 : -1}
+              onClick={() => onSelectTab(tab)}
+              onKeyDown={(event) => {
+                const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+                  : event.key === "ArrowRight" ? (index + 1) % tabs.length
+                  : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length : null;
+                if (next === null) return;
+                event.preventDefault();
+                onSelectTab(tabs[next]!);
+                document.getElementById(`inspector-${tabs[next]}`)?.focus();
+              }}
+            >
+              {tab[0]!.toUpperCase() + tab.slice(1)}
+            </button>
+          ))}
+        </div>
+        {openMobile && onCloseMobile && (
+          <button type="button" class="sp-inspector-close" aria-label="Close inspector" onClick={onCloseMobile}>
+            ×
+          </button>
+        )}
       </div>
 
-      <div class="sp-panel-body">
-        {activeTab === "inspect" && planet !== undefined && lifecycle !== null && (
+      <div
+        key={activeTab === "inspect" ? `inspect-${planet?.id}-${environ?.id}` : activeTab}
+        class="sp-panel-body"
+        role="tabpanel"
+        id="inspector-content"
+        aria-labelledby={`inspector-${activeTab}`}
+        tabIndex={0}
+      >
+        {activeTab === "inspect" && !planet && <p class="sp-muted">No location selected.</p>}
+        {activeTab === "inspect" && planet && (
           <>
-            <section class="sp-section" aria-label="Planet Control Lifecycle">
-              {backdropUrl !== undefined && (
-                <img src={backdropUrl} alt="" aria-hidden="true" class="sp-planet-backdrop" />
-              )}
-              <h3>{`${sysPlanet?.name ?? planet.id} — Control Lifecycle`}</h3>
-              {sysPlanet?.description && (
-                <p class="sp-muted" style="margin:0;font-size:12px;">{sysPlanet.description}</p>
-              )}
-              <div class="sp-lifecycle">
-                {lifecycle.steps.map((step) => (
-                  <div
-                    key={step.id}
-                    class={`sp-lifecycle-step${step.active ? " sp-active" : ""}`}
-                    aria-current={step.active ? "step" : undefined}
-                  >
-                    {step.label}
-                  </div>
-                ))}
-              </div>
-              <div>
-                <strong>{lifecycle.controlledNowLabel}</strong>
-              </div>
-              <div class="sp-muted">
-                {`Loyalty: ${lifecycle.loyaltyLabel}${lifecycle.loyaltyLocked ? " (Locked)" : ""}`}
-              </div>
-              <div class="sp-muted">{`Base Repair Parity: ${lifecycle.nextBaseRepairParityLabel}`}</div>
-              <div data-testid="rebellion-yield-readout">
-                <strong>{`Rebellion Yield: ${lifecycle.rebellionYieldLabel}`}</strong>
-              </div>
-              <ul class="sp-list-clean">
-                {lifecycle.nextTransitionChecklist.map((req, idx) => (
-                  <li key={idx} class="sp-muted">
-                    {req}
-                  </li>
-                ))}
-              </ul>
-            </section>
-
-            {environ !== undefined && (
-              <section class="sp-section" aria-label="Environ Operative Lanes">
-                <h3>{`${sysEnv?.name ?? environ.id} — Dual-Lane Stacks`}</h3>
-                <div class="sp-muted">
-                  {`Type: ${sysEnv?.environType ?? "urban"} · Size ${sysEnv?.size ?? 2} · Res ${sysEnv?.resourceRating ?? 1} · Reaction: ${
-                    environ.reactionStatus === "not_eligible" ? "not eligible" : environ.reactionStatus
-                  }`}
+            <header class="sp-inspector-place">
+              {backdropUrl && <img src={backdropUrl} alt="" class="sp-planet-backdrop" />}
+              {environ && <div class="sp-inspector-kicker">{sysPlanet?.name ?? planet.id}</div>}
+              <h2 aria-live="polite">{sysEnv?.name ?? environ?.id ?? sysPlanet?.name ?? planet.id}</h2>
+              {sysEnv && (
+                <div class="sp-inspector-meta">
+                  {`${sysEnv.environType} · Size ${sysEnv.size} · Resources ${sysEnv.resourceRating}`}
                 </div>
-                {sysEnv?.tacticalHint && (
-                  <div class="sp-tooltip-hint" style="font-size:11.5px;">
-                    <strong>Hint:</strong> {sysEnv.tacticalHint}
-                  </div>
-                )}
+              )}
+            </header>
 
-                {/* Military Units */}
+            {environ && (
+              <section class="sp-section" aria-label="Local forces">
+                <h3>Forces</h3>
+                {environ.military.length === 0 && <span class="sp-muted">No military units here.</span>}
                 {environ.military.length > 0 && (
                   <div class="sp-lane-box">
-                    <span class="sp-lane-title">Military Forces</span>
                     {environ.military.map((entry, idx) => {
                       if (entry.kind === "concealed_stack") {
                         return (
@@ -308,7 +203,7 @@ export function RightPanel({
                                 <img src={concealedIcon} alt="" aria-hidden="true" width="18" height="18" />
                               )}
                               <span>{`${entry.role === "insurgent" ? "INS" : "HEG"} Concealed ×${entry.count}`}</span>
-                              <span class="sp-muted">Unrevealed</span>
+                              <span class="sp-muted">Unknown SP</span>
                             </div>
                           </Tooltip>
                         );
@@ -325,7 +220,7 @@ export function RightPanel({
                             {unitIcon !== undefined && (
                               <img src={unitIcon} alt="" aria-hidden="true" width="18" height="18" />
                             )}
-                            <span>{tpl?.name ?? entry.templateId}</span>
+                            <span>{entry.role === "insurgent" ? "INS" : "HEG"} · {tpl?.name ?? entry.templateId}</span>
                             <span class="sp-pill">{`${entry.environCombat} SP`}</span>
                           </div>
                         </Tooltip>
@@ -334,91 +229,70 @@ export function RightPanel({
                   </div>
                 )}
 
-                <div class="sp-lane-grid">
-                  <div class="sp-lane-box">
-                    <span class="sp-lane-title">With Military</span>
-                    {lanes.withMilitary.length === 0 ? (
-                      <span class="sp-muted">None</span>
-                    ) : (
-                      lanes.withMilitary.map((op) => {
-                        const charDef = charById.get(op.id);
-                        const portrait = charDef?.assetRefs?.portrait ? assetMap[charDef.assetRefs.portrait] : undefined;
-                        return (
-                          <Tooltip
-                            key={op.id}
-                            content={buildOperativeTooltip(op, charDef, catalog)}
-                            enabled={tooltipsEnabled}
-                          >
-                            <div class="sp-op-mini-row" tabIndex={0}>
-                              <span style="display:flex;align-items:center;gap:6px;">
-                                {portrait !== undefined && <img src={portrait} alt="" aria-hidden="true" width="24" height="24" class="sp-portrait-mini" />}
-                                <span>{charDef?.name ?? op.id}</span>
-                              </span>
-                              <span class="sp-muted">{op.wounds > 0 ? `${op.wounds}W` : "0W"}</span>
-                            </div>
-                          </Tooltip>
-                        );
-                      })
-                    )}
-                  </div>
-
-                  <div class="sp-lane-box">
-                    <span class="sp-lane-title">Mission-Ready</span>
-                    {lanes.missionReady.length === 0 ? (
-                      <span class="sp-muted">None</span>
-                    ) : (
-                      lanes.missionReady.map((op) => {
-                        const charDef = charById.get(op.id);
-                        const portrait = charDef?.assetRefs?.portrait ? assetMap[charDef.assetRefs.portrait] : undefined;
-                        const heal = formatHealingReadinessBadge({
-                          operativeId: op.id,
-                          eligibleForNaturalHealing: op.wounds > 0 && !op.actedThisTurn,
-                          eligibleForActiveHealing: false,
-                          reason:
-                            op.wounds === 0
-                              ? "Unwounded"
-                              : op.actedThisTurn
-                                ? "Already acted this turn"
-                                : "Wounded and idle",
-                        });
-                        return (
-                          <Tooltip
-                            key={op.id}
-                            content={buildOperativeTooltip(op, charDef, catalog)}
-                            enabled={tooltipsEnabled}
-                          >
-                            <div class="sp-op-mini-row" tabIndex={0}>
-                              <span style="display:flex;align-items:center;gap:6px;">
-                                {portrait !== undefined && <img src={portrait} alt="" aria-hidden="true" width="24" height="24" class="sp-portrait-mini" />}
-                                <span>{charDef?.name ?? op.id}</span>
-                                {op.detected && detectedIcon !== undefined && (
-                                  <img src={detectedIcon} alt="Detected" width="14" height="14" />
-                                )}
-                              </span>
-                              <span class="sp-pill">{heal.label}</span>
-                            </div>
-                          </Tooltip>
-                        );
-                      })
-                    )}
-                  </div>
-
-                  {lanes.prisoners.length > 0 && (
-                    <div class="sp-lane-box">
-                      <span class="sp-lane-title">Prisoners</span>
-                      {lanes.prisoners.map((op) => {
-                        const charDef = charById.get(op.id);
-                        return (
-                          <div key={op.id} class="sp-op-mini-row">
-                            <span>{charDef?.name ?? op.id}</span>
-                            <span class="sp-muted">{op.wounds > 0 ? `${op.wounds}W` : "0W"}</span>
+                {environ.operatives.map((op) => {
+                  const character = charById.get(op.id);
+                  const portrait = character?.assetRefs?.portrait && assetMap[character.assetRefs.portrait];
+                  return (
+                    <Tooltip key={op.id} content={buildOperativeTooltip(op, character, catalog)} enabled={tooltipsEnabled}>
+                      <div class="sp-op-mini-row" tabIndex={0}>
+                        {portrait && <img src={portrait} alt="" class="sp-portrait-mini" />}
+                        <div>
+                          <strong>{character?.name ?? op.id}</strong>
+                          <div class="sp-muted">
+                            {op.role === "insurgent" ? "INS" : "HEG"} · {op.lane === "mission_stack" ? "Mission stack" : formatOperativeLaneLabel(op.lane)}
+                            {op.detected && " · Detected"}
+                            {op.wounds > 0 && ` · ${op.wounds}W`}
                           </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+                        </div>
+                      </div>
+                    </Tooltip>
+                  );
+                })}
+                {environ.operatives.some((op) =>
+                  op.role === observed.viewerRole && op.lane === "mission_stack" && op.detected
+                ) && (
+                  <div class="sp-alert-banner" role="note">
+                    Joining this detected mission stack exposes your operatives.
+                  </div>
+                )}
+                {environ.hasInsurgentCamp && <strong>Insurgent camp</strong>}
+                <div class="sp-muted">Reaction {environ.reactionStatus.replace("_", " ")}</div>
+              </section>
+            )}
 
+            <section class="sp-section" aria-label="Planet Control Lifecycle">
+              <h3>Planet control</h3>
+              <dl class="sp-inspector-facts">
+                <dt>Status</dt><dd>{lifecycle?.steps.find((step) => step.active)?.label ?? planet.controlState.replaceAll("_", " ")}</dd>
+                <dt>Controller</dt><dd>{planet.actualController}</dd>
+                <dt>Loyalty</dt><dd>{formatLoyaltyLevel(planet.loyalty)}{lifecycle?.loyaltyLocked && planet.loyalty !== null && " (locked)"}</dd>
+                <dt>Defense base</dt><dd>Level {planet.pdbLevel} · {planet.pdbStatus.toUpperCase()}</dd>
+              </dl>
+              {lifecycle && (
+                <>
+                  <div data-testid="rebellion-yield-readout">
+                    Rebellion yield · {lifecycle.rebellionYieldLabel}
+                    {planet.popularSurgeEnvironId != null && (
+                      <div class="sp-muted">
+                        1× Popular Surge active · {sysPlanet?.environs.find((e) => e.id === planet.popularSurgeEnvironId)?.name ?? planet.popularSurgeEnvironId}
+                      </div>
+                    )}
+                  </div>
+                  <details class="sp-inspector-rules">
+                    <summary>Control and repair</summary>
+                    <p>Base repair · {lifecycle.nextBaseRepairParityLabel}</p>
+                    <ul>
+                      {lifecycle.nextTransitionChecklist.map((req) => <li key={req}>{req}</li>)}
+                    </ul>
+                  </details>
+                </>
+              )}
+            </section>
+
+            {(creatureDef || speciesDef || sysEnv?.tacticalHint || sysPlanet?.description || sysEnv?.description) && (
+              <section class="sp-section" aria-label="Location details">
+                <h3>Field notes</h3>
+                {sysEnv?.tacticalHint && <p class="sp-inspector-hint">{sysEnv.tacticalHint}</p>}
                 {/* Local Encounter Profiles */}
                 {(creatureDef !== undefined || speciesDef !== undefined) && (
                   <div class="sp-lane-box">
@@ -447,15 +321,8 @@ export function RightPanel({
                     )}
                   </div>
                 )}
-
-                {exposureWarnings.length > 0 && (
-                  <div class="sp-alert-banner" role="note">
-                    <span class="sp-alert-icon" aria-hidden="true">!</span>
-                    <div>
-                      <strong>Exposure &amp; Contagion:</strong> {exposureWarnings[0]}
-                    </div>
-                  </div>
-                )}
+                {sysEnv?.description && <p class="sp-muted">{sysEnv.description}</p>}
+                {sysPlanet?.description && <p class="sp-muted">{sysPlanet.description}</p>}
               </section>
             )}
           </>
@@ -463,13 +330,14 @@ export function RightPanel({
 
         {activeTab === "roster" && (
           <section class="sp-section" aria-label="Operative Roster">
-            <h3>Active Operatives</h3>
-            <div class="sp-chip-row">
+            <h2>Operatives <small>{filteredOperatives.length}</small></h2>
+            <div class="sp-chip-row sp-inspector-filters">
               {(["all", "friendly", "enemy", "detected", "wounded"] as const).map((f) => (
                 <button
                   key={f}
                   type="button"
                   class={`sp-btn-xs${rosterFilter === f ? " sp-btn-active" : ""}`}
+                  aria-pressed={rosterFilter === f}
                   onClick={() => setRosterFilter(f)}
                 >
                   {f[0]!.toUpperCase() + f.slice(1)}
@@ -488,17 +356,11 @@ export function RightPanel({
                 op.transportId !== null && op.role === observed.viewerRole
                   ? trpById.get(op.transportId)
                   : undefined;
-              const heal = formatHealingReadinessBadge({
-                operativeId: op.id,
-                eligibleForNaturalHealing: op.wounds > 0 && !op.actedThisTurn,
-                eligibleForActiveHealing: false,
-                reason:
-                  op.wounds === 0
-                    ? "Unwounded"
-                    : op.actedThisTurn
-                      ? "Acted this turn"
-                      : "Wounded and idle",
-              });
+              const healing = op.wounds > 0 ? queries?.explainHealing(observed, catalog, op.id) : null;
+              const heal = healing?.kind === "exact" &&
+                (healing.value.eligibleForNaturalHealing || healing.value.eligibleForActiveHealing)
+                ? formatHealingReadinessBadge(healing.value)
+                : null;
               return (
                 <Tooltip
                   key={op.id}
@@ -510,7 +372,7 @@ export function RightPanel({
                       {portrait !== undefined && (
                         <img
                           src={portrait}
-                          alt={charDef?.name ?? op.id}
+                          alt=""
                           width="46"
                           height="46"
                           class="sp-portrait-roster"
@@ -529,7 +391,7 @@ export function RightPanel({
                             {op.role === "insurgent" ? "INS" : "HEG"}
                           </span>
                         </div>
-                        <div class="sp-muted" style="font-size:11px;">
+                        <div class="sp-muted">
                           {`${planetName} · ${environName}`}
                         </div>
                       </div>
@@ -547,15 +409,16 @@ export function RightPanel({
                     )}
 
                     <div class="sp-chip-row">
-                      <span class="sp-pill">{formatOperativeLaneLabel(op.lane)}</span>
-                      <span class="sp-pill">{heal.label}</span>
+                      <span class="sp-pill">{op.lane === "mission_stack" ? "Mission stack" : formatOperativeLaneLabel(op.lane)}</span>
+                      {op.actedThisTurn && <span class="sp-pill">Acted</span>}
+                      {heal && <span class="sp-pill">{heal.label}</span>}
                       <span class="sp-pill">{op.detected ? "Detected" : "Undetected"}</span>
                       {op.wounds > 0 && <span class="sp-chip sp-chip-alert">{`${op.wounds}W`}</span>}
                     </div>
 
                     {trpDef !== undefined && (
                       <Tooltip content={buildTransportTooltip(trpDef)} enabled={tooltipsEnabled}>
-                        <div class="sp-muted" style="font-size:11px;">
+                        <div class="sp-muted">
                           {`Ship: ${trpDef.name} (M${trpDef.maneuver} / P${trpDef.passengers})${op.transportDamaged === true ? " (Damaged)" : ""}`}
                         </div>
                       </Tooltip>
@@ -593,13 +456,14 @@ export function RightPanel({
 
         {activeTab === "log" && (
           <section class="sp-section" aria-label="Causal Event Log">
-            <h3>Causal Event Log</h3>
-            <div class="sp-chip-row">
+            <h2>Event log <small>{visibleEvents.length + visibleBeats.length}</small></h2>
+            <div class="sp-chip-row sp-inspector-filters">
               {(["all", "combat", "missions", "politics", "movement"] as const).map((f) => (
                 <button
                   key={f}
                   type="button"
                   class={`sp-btn-xs${logFilter === f ? " sp-btn-active" : ""}`}
+                  aria-pressed={logFilter === f}
                   onClick={() => setLogFilter(f)}
                 >
                   {f[0]!.toUpperCase() + f.slice(1)}
@@ -607,44 +471,40 @@ export function RightPanel({
               ))}
             </div>
             <ol class="sp-log-list" data-testid="causal-event-log">
-              {seededEvents
-                .filter((ev) => matchesLogFilter(ev.kind))
-                .map((ev) => {
-                  const displaySummary = resolveBeatDisplaySummary(
-                    ev.kind,
-                    ev.summary,
-                    ev.data,
-                    catalog,
-                  );
-                  return (
-                    <li key={`seed_${ev.seq}`} class="sp-log-entry">
-                      <div>
-                        <strong>{`#${ev.seq} ${displaySummary}`}</strong>
-                      </div>
-                      <div class="sp-breadcrumb">{`${ev.phase} → #${ev.seq} ${ev.kind}`}</div>
-                    </li>
-                  );
-                })}
-              {playbackLog
-                .filter((entry) => matchesLogFilter(entry.kind))
-                .map((entry) => {
-                  const displaySummary = resolveBeatDisplaySummary(
-                    entry.kind,
-                    entry.summary,
-                    entry.detail,
-                    catalog,
-                  );
-                  return (
-                    <li key={entry.beatId} class="sp-log-entry">
-                      <div>
-                        <strong>{displaySummary}</strong>
-                      </div>
-                      <div class="sp-breadcrumb">{entry.breadcrumb}</div>
-                    </li>
-                  );
-                })}
-              {seededEvents.length === 0 && playbackLog.length === 0 && (
-                <li class="sp-muted">No events recorded yet.</li>
+              {visibleEvents.map((ev) => {
+                const displaySummary = resolveBeatDisplaySummary(
+                  ev.kind,
+                  ev.summary,
+                  ev.data,
+                  catalog,
+                );
+                return (
+                  <li key={`seed_${ev.seq}`} class="sp-log-entry">
+                    <div>
+                      <strong>{`#${ev.seq} ${displaySummary}`}</strong>
+                    </div>
+                    <div class="sp-breadcrumb">{`${ev.phase} → #${ev.seq} ${ev.kind}`}</div>
+                  </li>
+                );
+              })}
+              {visibleBeats.map((entry) => {
+                const displaySummary = resolveBeatDisplaySummary(
+                  entry.kind,
+                  entry.summary,
+                  entry.detail,
+                  catalog,
+                );
+                return (
+                  <li key={entry.beatId} class="sp-log-entry">
+                    <div>
+                      <strong>{displaySummary}</strong>
+                    </div>
+                    <div class="sp-breadcrumb">{entry.breadcrumb}</div>
+                  </li>
+                );
+              })}
+              {visibleEvents.length === 0 && visibleBeats.length === 0 && (
+                <li class="sp-muted">{logFilter === "all" ? "No events recorded yet." : "No matching events."}</li>
               )}
             </ol>
           </section>

@@ -329,11 +329,14 @@ export function buildLiveTutorialActionHint(
   const role = observed.viewerRole;
   switch (activePrompt.kind) {
     case "setup.placeForces":
+      if (!observed.planets?.some((planet) => planet.actualController === role)) {
+        return "You control no worlds. Review your entry from space and continue.";
+      }
       return role === "insurgent"
-        ? "Deploy forces onto an eligible environ (Size 3 gives the largest Action Deck draw later)."
+        ? "Choose a preferred starting location on a world you control."
         : "Deploy starting garrisons on vulnerable low-loyalty worlds and key Defense Base planets.";
     case "setup.assignPossessions":
-      return "Click 'Open Assign Starting Possessions' to equip your operatives privately. Only you can see undeclared items.";
+      return "Review your orders to equip your operatives privately. Only you can see undeclared items.";
     case "ops.begin_movement":
       return "Check whether any damaged Defense Base can repair on your parity turn before confirming Movement Start.";
     case "ops.move":
@@ -353,6 +356,6 @@ export function buildLiveTutorialActionHint(
     case "missions.bonusOrder":
       return "Keep Diplomacy/Coup BEFORE Start Rebellion (R) so loyalty unlocks before 'R' cards are evaluated.";
     default:
-      return "Open the active decision drawer, expand 'Show ordered working' on the Odds Card to see the exact math, then commit.";
+      return "Review your order and expand How it works to check any available forecast before committing.";
   }
 }

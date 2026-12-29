@@ -1,0 +1,64 @@
+import { expect, test } from "@playwright/test";
+
+test("orbital sectors, location rows, list and inspector share one selection without submitting", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto("/?mode=fixtures&preset=u1_orbital");
+  const sequence = page.getByTestId("aria-live-region");
+  await expect(sequence).toHaveAttribute("data-submit-seq", "0");
+  const sector = page.locator(".sp-wedge").nth(1);
+  const row = page.locator('[data-environ-id="env_02"]');
+  await sector.focus();
+  await page.keyboard.press("Space");
+  await expect(sector).toHaveAttribute("aria-pressed", "true");
+  await expect(row).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".sp-inspector-place h2")).toHaveText("Verdant Basin");
+  await expect(row).toContainText("Reaction");
+  await page.getByRole("tab", { name: "Roster" }).click();
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("tab", { name: "Log" })).toBeFocused();
+  await page.getByRole("button", { name: "List View" }).click();
+  const table = page.getByRole("table", { name: "Environs table" });
+  await expect(table.locator('[aria-pressed="true"]')).toHaveText("Selected");
+  await table.getByRole("row").filter({ hasText: "Spire District" }).getByRole("button").click();
+  await expect(page.locator(".sp-inspector-place h2")).toHaveText("Spire District");
+  await page.getByRole("button", { name: "Map View" }).click();
+  await expect(page.locator(".sp-wedge").first()).toHaveAttribute("aria-pressed", "true");
+  await expect(sequence).toHaveAttribute("data-submit-seq", "0");
+});
+
+test("compact inspector opens from a location and restores keyboard focus", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/?mode=fixtures&preset=u1_orbital");
+  const row = page.locator('[data-environ-id="env_02"]');
+  await row.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("button", { name: "Close inspector" })).toBeFocused();
+  await expect(page.locator(".sp-inspector-place h2")).toHaveText("Verdant Basin");
+  await page.keyboard.press("Escape");
+  await expect(row).toBeFocused();
+  await expect(page.locator(".sp-right-panel")).toBeHidden();
+});
+
+test("space entry has no ground targets and controlled placement previews the chosen world", async ({ page }) => {
+  await page.goto("/?mode=live&scenario=scn_spark&role=insurgent");
+  const review = page.locator("footer.sp-action-bar .sp-btn-primary");
+  const dialog = page.getByRole("dialog");
+  await review.click();
+  await expect(dialog.getByTestId("deployment-review")).toHaveText("Entry from space");
+  await expect(dialog.getByTestId("live-legal-options")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Continue from space" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByTestId("aria-live-region")).toHaveAttribute("data-submit-seq", "1");
+
+  await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony");
+  await review.click();
+  await expect(dialog.getByRole("button", { name: "Deploy automatically" })).toBeEnabled();
+  const options = dialog.getByTestId("live-legal-options");
+  await expect(options.getByRole("button")).toHaveCount(3);
+  await expect(options).not.toContainText("Alpha Minor");
+  await options.getByRole("button", { name: /Verdant Fringe/ }).click();
+  await expect(dialog.getByTestId("deployment-review")).toContainText("Verdant Fringe");
+  await expect(dialog.locator(".sp-odds-card")).toContainText("Current control · Alpha Prime");
+  await dialog.getByRole("button", { name: "Back" }).click();
+  await expect(dialog.getByTestId("deployment-review")).toHaveText("Automatic deployment");
+});

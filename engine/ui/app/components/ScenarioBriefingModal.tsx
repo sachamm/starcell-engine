@@ -45,16 +45,16 @@ export function ScenarioBriefingModal({
     >
       <div
         ref={modalRef}
-        class="sp-modal sp-modal-wide"
+        class="sp-modal sp-modal-wide sp-launch-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="sp-briefing-title"
         data-testid="scenario-briefing-modal"
       >
-        <header style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <header class="sp-launch-heading">
           <div>
-            <div class="sp-role-label">Operation Dossier · Tier 1 Star System</div>
-            <h2 id="sp-briefing-title" style="margin:0;font-size:20px;">
+            <div class="sp-launch-label">Operation Dossier · Tier 1 Star System</div>
+            <h2 id="sp-briefing-title">
               {scenario.name}
             </h2>
           </div>
@@ -63,43 +63,47 @@ export function ScenarioBriefingModal({
           </button>
         </header>
 
-        {artUrl !== undefined && (
-          <img
-            src={artUrl}
-            alt={`${scenario.name} briefing vista`}
-            class="sp-briefing-banner"
-          />
-        )}
+        <div class="sp-launch-story">
+          {artUrl !== undefined && (
+            <img
+              src={artUrl}
+              alt={`${scenario.name} briefing vista`}
+              class="sp-briefing-banner"
+            />
+          )}
 
-        <div class="sp-chip-row">
-          <span class={role === "insurgent" ? "sp-chip sp-chip-insurgent" : "sp-chip sp-chip-hegemony"}>
-            {`Commanding: ${factionName}`}
-          </span>
-          <span class="sp-pill">{`Turn Limit: ${scenario.turnLimit}`}</span>
-          {scenario.estimatedMinutes !== undefined && (
-            <span class="sp-pill">{scenario.estimatedMinutes}</span>
-          )}
-          {scenario.difficultyLabel !== undefined && (
-            <span class="sp-pill">{scenario.difficultyLabel}</span>
-          )}
+          <div>
+            <div class="sp-chip-row">
+              <span class={role === "insurgent" ? "sp-chip sp-chip-insurgent" : "sp-chip sp-chip-hegemony"}>
+                {`Commanding: ${factionName}`}
+              </span>
+              <span class="sp-pill">{`Turn Limit: ${scenario.turnLimit}`}</span>
+              {scenario.estimatedMinutes !== undefined && (
+                <span class="sp-pill">{scenario.estimatedMinutes}</span>
+              )}
+              {scenario.difficultyLabel !== undefined && (
+                <span class="sp-pill">{scenario.difficultyLabel}</span>
+              )}
+            </div>
+
+            <p style="margin:0;line-height:1.5;">
+              {briefing?.summary ?? scenario.description ?? "Deploy your forces and secure operational control."}
+            </p>
+          </div>
         </div>
 
-        <p style="margin:0;line-height:1.5;">
-          {briefing?.summary ?? scenario.description ?? "Deploy your forces and secure operational control."}
-        </p>
-
-        <div class="sp-briefing-objectives">
-          <section class="sp-section">
-            <h4>Your Victory Objective</h4>
-            <p style="margin:0;font-size:13px;">
+        <div class="sp-briefing-objectives" data-role={role}>
+          <section>
+            <h3>Your Victory Objective</h3>
+            <p>
               {role === "insurgent"
                 ? (briefing?.insurgentObjective ?? "Shift planetary loyalties to Unrest and ignite rebellions before the Turn Limit.")
                 : (briefing?.hegemonyObjective ?? "Suppress rebellions, hunt detected operatives, and hold VP below threshold.")}
             </p>
           </section>
-          <section class="sp-section">
-            <h4>Opposing Objective</h4>
-            <p class="sp-muted" style="margin:0;font-size:13px;">
+          <section>
+            <h3>Opposing Objective</h3>
+            <p class="sp-muted">
               {role === "insurgent"
                 ? (briefing?.hegemonyObjective ?? "Contain unrest and neutralize all Insurgent operatives.")
                 : (briefing?.insurgentObjective ?? "Spark rebellions and exceed the VP threshold before time runs out.")}
@@ -108,27 +112,26 @@ export function ScenarioBriefingModal({
         </div>
 
         {briefing?.historicalNote !== undefined && (
-          <div class="sp-muted" style="font-style:italic;font-size:12px;">
+          <div class="sp-muted" style="font-style:italic;">
             {briefing.historicalNote}
           </div>
         )}
 
-        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:4px;">
-          <button
-            type="button"
-            onClick={() => onDeploy(true)}
-          >
-            Deploy with Guided Tutorial
-          </button>
+        <footer class="sp-launch-footer">
+          {!tutorialEnabled && (
+            <button type="button" onClick={() => onDeploy(true)}>
+              Deploy with Guided Tutorial
+            </button>
+          )}
           <button
             type="button"
             class="sp-btn-primary"
             data-role={role}
             onClick={() => onDeploy(tutorialEnabled)}
           >
-            Deploy Forces
+            {tutorialEnabled ? "Deploy with Guided Tutorial" : "Deploy Forces"}
           </button>
-        </div>
+        </footer>
       </div>
     </div>
   );
