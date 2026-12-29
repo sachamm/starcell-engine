@@ -7,7 +7,14 @@ import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createRulesQuerySet } from "../../engine/rules/queries/index.js";
 import { createStarSystemKernel, createStarSystemSession } from "../../engine/rules/star-system.js";
 import {
+  attachDeclaredItemsToAction,
   buildLiveOddsCard,
+  createEmptyComposedDraftState,
+  formatLegalActionLabel,
+  isPassLikeAction,
+  resolveCommitButtonLabel,
+  resolveComposedBuilder,
+  selectComposedOption,
   encodeTrustedSoloSaveEnvelope,
   isTriggerSuppressedForTurn,
   listEligibleDrawerItemIds,
@@ -563,4 +570,116 @@ test("FS3 Wave 3F regressions: search.respond item alignment, search/opcombat pr
     /malformed aiContinuation/i,
   );
   assert.equal(importStateCalled, false);
+});
+
+test("optional detection decline shows the actual choice and no roll", () => {
+  const { kernel, state, queries } = makeLiveHarness();
+  const { observed, catalog } = new LocalGameHost(state, { kernel }).getRoleView("hegemony");
+  const prompt = { promptId: "detect", role: "hegemony", kind: "base.detect", context: {} } as const;
+  for (const payload of [{ attempt: false }, { conduct: false }]) {
+    const action: GameAction = { kind: prompt.kind, payload };
+    assert.equal(isPassLikeAction(action), true);
+    assert.equal(formatLegalActionLabel(action, catalog), "Decline Detection Check");
+    const label = resolveCommitButtonLabel(prompt.kind, "Confirm", action);
+    assert.equal(label, "Decline Detection");
+    const odds = buildLiveOddsCard(prompt, observed, catalog, queries, {}, action, label, true, null);
+    assert.equal(odds.outcomeBar.percentage, null);
+    assert.match(odds.consequences.join(" "), /departure clears detection/);
+    assert.deepEqual(odds.commitAction, { label, enabled: true, disabledReason: null });
+  }
+  const attempt = { kind: prompt.kind, payload: { attempt: true } };
+  assert.equal(resolveCommitButtonLabel(prompt.kind, "Confirm", attempt), "Run Detection Check");
+  assert.equal(isPassLikeAction(attempt), false);
+});
+
+test("clearing a hiding declaration never submits a previously selected item", () => {
+  const { kernel, state, intentKernel } = makeLiveHarness();
+  const b = state.board!;
+  const host = new LocalGameHost({
+    ...state, phase: "search", board: {
+      ...b,
+      operatives: {
+        ...b.operatives,
+        op_ins_01: { ...b.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" },
+      },
+      possessions: {
+        ...b.possessions,
+        ecm_scrambler: { ...b.possessions["ecm_scrambler"]!, zone: "owned", ownerOperativeId: "op_ins_01" },
+      },
+    },
+  }, { kernel });
+  const { observed, catalog } = host.getRoleView("insurgent");
+  const prompt = {
+    promptId: "hide", role: "insurgent", kind: "search.respond", context: { environId: "env_01" },
+  } as const;
+  const legal = intentKernel.legalFor(observed, prompt, catalog);
+  assert.equal(legal.mode, "composed");
+  const state0 = createEmptyComposedDraftState();
+  const selected = ["ecm_scrambler"];
+  const withItem = resolveComposedBuilder(legal.builder, state0, selected, true);
+  assert.deepEqual(withItem.action?.payload["declaredItemIds"], selected);
+  const cleared = attachDeclaredItemsToAction(withItem.action!, [], true);
+  assert.deepEqual(cleared.payload["declaredItemIds"], []);
+  const none = resolveComposedBuilder(legal.builder, {
+    ...state0, draft: { declare_hiding_items: "none", declaredItemIds: selected },
+  }, selected, true);
+  assert.equal(none.canCommit, true);
+  assert.deepEqual(none.draft["declaredItemIds"], []);
+  const submitted = attachDeclaredItemsToAction(none.action!, selected, true);
+  assert.deepEqual(submitted.payload["declaredItemIds"], []);
+  assert.equal(intentKernel.validateIntent(observed, prompt, submitted, catalog).valid, true);
+});
+
+test("combat checkboxes can clear or replace a posture shortcut's item before commit", () => {
+  const { kernel, state, intentKernel } = makeLiveHarness();
+  const b = state.board!;
+  const host = new LocalGameHost({
+    ...state, phase: "search", board: {
+      ...b,
+      operatives: {
+        ...b.operatives,
+        op_ins_01: { ...b.operatives["op_ins_01"]!, environId: "env_01", lane: "mission_stack" },
+      },
+      possessions: {
+        ...b.possessions,
+        personal_shield: { ...b.possessions["personal_shield"]!, zone: "owned", ownerOperativeId: "op_ins_01" },
+        bodyguard_bot: { ...b.possessions["bodyguard_bot"]!, zone: "owned", ownerOperativeId: "op_ins_01" },
+      },
+    },
+  }, { kernel });
+  const { observed, catalog } = host.getRoleView("insurgent");
+  const prompt = {
+    promptId: "posture", role: "insurgent", kind: "opcombat.posture",
+    context: { environId: "env_01", defenderIds: ["op_ins_01"] },
+  } as const;
+  const legal = intentKernel.legalFor(observed, prompt, catalog);
+  assert.equal(legal.mode, "composed");
+  const { step, options } = legal.builder.describe({});
+  const shortcut = options.find((o) => o.id === "stand_with_personal_shield")!;
+  const draft = selectComposedOption(
+    createEmptyComposedDraftState(), step, shortcut.id, shortcut.label, shortcut.data,
+  );
+  for (const checked of [[], ["bodyguard_bot"]]) {
+    const resolved = resolveComposedBuilder(legal.builder, draft, checked, true);
+    assert.deepEqual(resolved.draft["declaredItemIds"], checked);
+    assert.deepEqual(resolved.action?.payload["declaredItemIds"], checked);
+    const submitted = attachDeclaredItemsToAction(resolved.action!, checked, true);
+    assert.deepEqual(submitted.payload["declaredItemIds"], checked);
+    assert.equal(intentKernel.validateIntent(observed, prompt, submitted, catalog).valid, true);
+  }
+});
+
+test("a movement start without orders does not forecast an unrelated planet", () => {
+  const { kernel, state, queries } = makeLiveHarness();
+  const { observed, catalog } = new LocalGameHost(state, { kernel }).getRoleView("insurgent");
+  const prompt = { promptId: "start", role: "insurgent", kind: "ops.begin_movement", context: {} } as const;
+  const action = { kind: prompt.kind, payload: {} };
+  const label = resolveCommitButtonLabel(prompt.kind, "Commit", action);
+  const odds = buildLiveOddsCard(prompt, observed, catalog, queries, {}, action, label, true, null);
+  assert.equal(odds.commitAction.label, "Begin movement without changes");
+  assert.equal(odds.outcomeBar.percentage, null);
+  assert.doesNotMatch(odds.working.title, /Planetary Control/);
+  assert.equal(resolveCommitButtonLabel(prompt.kind, "Commit", {
+    ...action, payload: { placements: [{ reinforcementId: "unit1", environId: "env_02" }] },
+  }), "Commit");
 });

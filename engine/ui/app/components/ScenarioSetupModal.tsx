@@ -31,6 +31,12 @@ export interface ScenarioSetupModalProps {
   readonly onClose: () => void;
 }
 
+const TIERS = [
+  { id: "star_system", label: "Star System" },
+  { id: "province", label: "Province" },
+  { id: "galactic", label: "Galactic" },
+] as const;
+
 const DIFFICULTY_OPTIONS: readonly { readonly id: UiAiDifficulty; readonly label: string; readonly hint: string }[] = [
   { id: "novice", label: "Novice", hint: "Forgiving, ideal for learning" },
   { id: "standard", label: "Standard", hint: "Balanced tactical play" },
@@ -72,6 +78,7 @@ export function ScenarioSetupModal({
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
+      setTierTab("star_system");
       setScenarioId(initialConfig.scenarioId);
       setRole(initialConfig.role);
       setAiDifficulty(initialConfig.aiDifficulty);
@@ -122,316 +129,315 @@ export function ScenarioSetupModal({
     >
       <div
         ref={modalRef}
-        class="sp-modal sp-modal-xl"
+        class="sp-modal sp-modal-xl sp-launch-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="sp-setup-title"
         data-testid="scenario-setup-modal"
       >
-        <header style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <header class="sp-launch-heading">
           <div>
-            <div class="sp-role-label">Operation Setup</div>
-            <h2 id="sp-setup-title" style="margin:0;font-size:19px;">
-              {`${campaign.manifest.name} — Configure Match`}
-            </h2>
+            <div class="sp-launch-label">{campaign.manifest.name}</div>
+            <h2 id="sp-setup-title">Operation Setup</h2>
           </div>
-          <button type="button" onClick={onClose}>
-            Back
-          </button>
+          <button type="button" onClick={onClose}>Back</button>
         </header>
 
-        {/* Tier Selector Tabs */}
         <div class="sp-tabs" role="tablist" aria-label="Campaign tiers">
-          <button
-            type="button"
-            role="tab"
-            class="sp-tab"
-            aria-selected={tierTab === "star_system"}
-            onClick={() => setTierTab("star_system")}
-          >
-            Tier 1: Star System (Playable)
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="sp-tab"
-            aria-selected={tierTab === "province"}
-            onClick={() => setTierTab("province")}
-          >
-            Tier 2: Province (Preview)
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="sp-tab"
-            aria-selected={tierTab === "galactic"}
-            onClick={() => setTierTab("galactic")}
-          >
-            Tier 3: Galactic (Preview)
-          </button>
+          {TIERS.map(({ id, label }, index) => (
+            <button
+              key={id}
+              id={`sp-tier-${id}`}
+              type="button"
+              role="tab"
+              class="sp-tab"
+              aria-controls="sp-tier-scenarios"
+              aria-selected={tierTab === id}
+              tabIndex={tierTab === id ? 0 : -1}
+              onClick={() => setTierTab(id)}
+              onKeyDown={(e) => {
+                const next = e.key === "ArrowRight" ? (index + 1) % TIERS.length
+                  : e.key === "ArrowLeft" ? (index + TIERS.length - 1) % TIERS.length
+                  : e.key === "Home" ? 0 : e.key === "End" ? TIERS.length - 1 : undefined;
+                if (next === undefined) return;
+                e.preventDefault();
+                e.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
+                setTierTab(TIERS[next]!.id);
+              }}
+            >
+              <span>Tier {index + 1}</span> {label} {id !== "star_system" && <small>Preview</small>}
+            </button>
+          ))}
         </div>
 
-        {/* Scenario Cards */}
-        <section class="sp-scenario-grid" aria-label="Scenarios">
-          {tierTab === "province" && provMapUrl !== undefined && (
-            <div class="sp-roadmap-banner">
-              <img src={provMapUrl} alt="Province tier map preview" class="sp-roadmap-map" />
-              <div>
-                <span class="sp-edition-badge">Coming in Expansion</span>
-                <p class="sp-muted" style="margin:6px 0 0 0;font-size:12px;">
-                  Engine rules &amp; campaign data validated headless. Interactive UI coming next: hyperjumps,
-                  orbital interception, raking fire, regional sovereigns, and relocatable Hidden HQ.
-                </p>
-              </div>
-            </div>
-          )}
-          {tierTab === "galactic" && galMapUrl !== undefined && (
-            <div class="sp-roadmap-banner">
-              <img src={galMapUrl} alt="Galactic tier map preview" class="sp-roadmap-map" />
-              <div>
-                <span class="sp-edition-badge">Coming in Expansion</span>
-                <p class="sp-muted" style="margin:6px 0 0 0;font-size:12px;">
-                  Engine rules &amp; 32-system galaxy validated headless. Interactive UI coming next: taxation,
-                  compulsory upkeep, Strategic Assignments, Planetary Secrets, Atrocities, and Fixed/Relocatable HQ.
-                </p>
-              </div>
-            </div>
-          )}
-
-          {tierScenarios.map((scn) => {
-            const art = scn.assetRefs?.briefingArt ? assetMap[scn.assetRefs.briefingArt] : undefined;
-            const isSelected = scn.playable && scn.id === selectedScenario?.id;
-            return (
-              <article
-                key={scn.id}
-                class={`sp-scenario-card${isSelected ? " sp-selected" : ""}${scn.playable ? "" : " sp-scenario-locked"}`}
-              >
-                {art !== undefined && (
-                  <img src={art} alt="" aria-hidden="true" class="sp-scenario-thumb" />
-                )}
-                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">
-                  <strong style="font-size:15px;">{scn.name}</strong>
-                  {scn.recommendedTutorial ? (
-                    <span class="sp-chip sp-chip-insurgent">Tutorial</span>
-                  ) : !scn.playable ? (
-                    <span class="sp-pill">Preview</span>
-                  ) : null}
+        <div class="sp-launch-grid" data-tier={tierTab}>
+          <section class="sp-scenario-grid" id="sp-tier-scenarios" role="tabpanel" aria-labelledby={`sp-tier-${tierTab}`}>
+            {tierTab === "province" && provMapUrl !== undefined && (
+              <div class="sp-roadmap-banner">
+                <img src={provMapUrl} alt="Province tier map preview" class="sp-roadmap-map" />
+                <div>
+                  <span class="sp-edition-badge">Coming in Expansion</span>
+                  <p class="sp-muted" style="margin:6px 0 0 0;font-size:12px;">
+                    Preview inter-system travel, orbital interception and regional control.
+                  </p>
                 </div>
-                <div class="sp-chip-row">
-                  <span class="sp-pill">{`${scn.turnLimit} Turns`}</span>
-                  {scn.estimatedMinutes && <span class="sp-pill">{scn.estimatedMinutes}</span>}
-                  {scn.hqMode !== "disabled" && <span class="sp-pill">{`HQ: ${scn.hqMode.replaceAll("_", " ")}`}</span>}
+              </div>
+            )}
+            {tierTab === "galactic" && galMapUrl !== undefined && (
+              <div class="sp-roadmap-banner">
+                <img src={galMapUrl} alt="Galactic tier map preview" class="sp-roadmap-map" />
+                <div>
+                  <span class="sp-edition-badge">Coming in Expansion</span>
+                  <p class="sp-muted" style="margin:6px 0 0 0;font-size:12px;">
+                    Preview taxation, strategic assignments and planetary secrets.
+                  </p>
                 </div>
-                <p class="sp-muted" style="margin:0;font-size:12px;">
-                  {scn.description ?? scn.briefing?.summary ?? "Scenario configuration ready."}
-                </p>
-                {scn.playable ? (
-                  <button
-                    type="button"
-                    class={isSelected ? "sp-btn-active" : ""}
-                    aria-pressed={isSelected}
-                    onClick={() => setScenarioId(scn.id)}
-                  >
-                    {isSelected ? "Selected" : "Select Scenario"}
-                  </button>
-                ) : (
-                  <span class="sp-muted" style="font-size:11px;font-weight:600;">
-                    Roadmap Preview — Playable in Tier {scn.tier === "province" ? "2" : "3"} Release
-                  </span>
-                )}
-              </article>
-            );
-          })}
-          {tierScenarios.length === 0 && (
-            <div class="sp-muted">No scenarios authored for this tier in the loaded pack.</div>
-          )}
-        </section>
+              </div>
+            )}
 
-        {/* Faction + AI Opponent Grid */}
-        <div class="sp-setup-cols">
-          <section class="sp-section" aria-label="Choose Faction">
-            <h4>1. Choose Your Faction</h4>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-              {(["insurgent", "hegemony"] as const).map((r) => {
-                const f = r === "insurgent" ? insFaction : hegFaction;
-                const crest = f?.assetRefs?.crest ? assetMap[f.assetRefs.crest] : undefined;
-                const active = role === r;
-                return (
-                  <button
-                    key={r}
-                    type="button"
-                    class={`sp-faction-pick${active ? " sp-btn-active" : ""}`}
-                    aria-pressed={active}
-                    onClick={() => {
-                      setRole(r);
-                      setAiPersonality("balanced");
-                    }}
-                  >
-                    <div style="display:flex;align-items:center;gap:6px;">
-                      {crest !== undefined && <img src={crest} alt="" aria-hidden="true" width="24" height="24" />}
-                      <strong>{f?.name ?? r}</strong>
-                    </div>
-                    <span class="sp-muted" style="font-size:11px;text-align:left;">
-                      {r === "insurgent" ? "Insurgent · Odd Repair" : "Hegemony · Even Repair"}
+            {tierScenarios.map((scn) => {
+              const art = scn.assetRefs?.briefingArt ? assetMap[scn.assetRefs.briefingArt] : undefined;
+              const isSelected = scn.playable && scn.id === selectedScenario?.id;
+              return (
+                <article
+                  key={scn.id}
+                  class={`sp-scenario-card${isSelected ? " sp-selected" : ""}${scn.playable ? "" : " sp-scenario-locked"}`}
+                >
+                  {art !== undefined && (
+                    <img src={art} alt="" aria-hidden="true" class="sp-scenario-thumb" />
+                  )}
+                  <div class="sp-launch-heading">
+                    <h3>{scn.name}</h3>
+                    {scn.recommendedTutorial ? (
+                      <span class="sp-chip sp-chip-insurgent">Tutorial</span>
+                    ) : !scn.playable ? (
+                      <span class="sp-pill">Preview</span>
+                    ) : null}
+                  </div>
+                  <div class="sp-chip-row">
+                    <span class="sp-pill">{`${scn.turnLimit} Turns`}</span>
+                    {scn.estimatedMinutes && <span class="sp-pill">{scn.estimatedMinutes}</span>}
+                    {scn.hqMode !== "disabled" && <span class="sp-pill">{`HQ: ${scn.hqMode.replaceAll("_", " ")}`}</span>}
+                  </div>
+                  <p class="sp-muted">
+                    {scn.description ?? scn.briefing?.summary ?? "Scenario configuration ready."}
+                  </p>
+                  {scn.playable ? (
+                    <button
+                      type="button"
+                      class="sp-launch-select"
+                      aria-label={`${isSelected ? "Selected" : "Select Scenario"} · ${scn.name}`}
+                      aria-pressed={isSelected}
+                      onClick={() => setScenarioId(scn.id)}
+                    >
+                      {isSelected ? "Selected" : "Select Scenario"}
+                    </button>
+                  ) : (
+                    <span class="sp-muted" style="font-size:11px;font-weight:600;">
+                      Roadmap Preview — Playable in Tier {scn.tier === "province" ? "2" : "3"} Release
                     </span>
-                  </button>
-                );
-              })}
-            </div>
+                  )}
+                </article>
+              );
+            })}
+            {tierScenarios.length === 0 && (
+              <div class="sp-muted">No scenarios authored for this tier in the loaded pack.</div>
+            )}
           </section>
 
-          <section class="sp-section" aria-label="Configure Opponent AI">
-            <h4>2. Opponent AI ({oppFaction?.name ?? oppRole})</h4>
-            <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <span>Difficulty</span>
-              <select
-                aria-label="AI Difficulty"
-                value={aiDifficulty}
-                onChange={(e) => setAiDifficulty((e.currentTarget as HTMLSelectElement).value as UiAiDifficulty)}
-              >
-                {DIFFICULTY_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {`${opt.label} — ${opt.hint}`}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <span>AI Doctrine</span>
-              <select
-                aria-label="AI Doctrine"
-                value={aiPersonality}
-                onChange={(e) => setAiPersonality((e.currentTarget as HTMLSelectElement).value as UiAiPersonality)}
-              >
-                {oppPersonalities.map((id) => (
-                  <option key={id} value={id}>
-                    {PERSONALITY_LABELS[id] ?? id}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </section>
-        </div>
+          {tierTab === "star_system" && (
+            <div class="sp-launch-controls">
+              <section aria-label="Choose Faction">
+                <h3>Your faction</h3>
+                <div class="sp-launch-roles">
+                  {(["insurgent", "hegemony"] as const).map((r) => {
+                    const f = r === "insurgent" ? insFaction : hegFaction;
+                    const crest = f?.assetRefs?.crest ? assetMap[f.assetRefs.crest] : undefined;
+                    const active = role === r;
+                    return (
+                      <button
+                        key={r}
+                        type="button"
+                        class={`sp-faction-pick${active ? " sp-btn-active" : ""}`}
+                        data-role={r}
+                        aria-pressed={active}
+                        onClick={() => {
+                          setRole(r);
+                          setAiPersonality("balanced");
+                        }}
+                      >
+                        <span class="sp-launch-crest">
+                          {crest !== undefined && <img src={crest} alt="" aria-hidden="true" width="24" height="24" />}
+                          <strong>{f?.name ?? r}</strong>
+                        </span>
+                        <span class="sp-muted">
+                          {r === "insurgent" ? "Insurgent · Odd Repair" : "Hegemony · Even Repair"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
 
-        {/* Options + Live Star System Rules + 19 Variants Roadmap */}
-        <div class="sp-setup-cols">
-          <section class="sp-section">
-            <h4>3. Match Options</h4>
-            <label style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;">
-              <input
-                type="checkbox"
-                checked={tutorialEnabled}
-                onChange={(e) => setTutorialEnabled((e.currentTarget as HTMLInputElement).checked)}
-              />
-              <span>Enable Guided Tutorial Coach (10 step-by-step rules chapters)</span>
-            </label>
-            <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <span>Match Seed (optional)</span>
-              <input
-                type="text"
-                placeholder="Auto-generate"
-                value={seed}
-                aria-label="Match Seed"
-                onInput={(e) => setSeed((e.currentTarget as HTMLInputElement).value)}
-              />
-            </label>
-          </section>
-
-          <section class="sp-section">
-            <h4>4. Rules &amp; Errata Toggles (Live Star System)</h4>
-            <details>
-              <summary style="cursor:pointer;font-weight:600;">
-                Configure active ruleset options &amp; preview 19 variants
-              </summary>
-              <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
-                <label style="display:flex;align-items:center;gap:8px;font-size:12px;">
-                  <input
-                    type="checkbox"
-                    checked={overrides.keepMobileRevealed === true}
-                    onChange={(e) =>
-                      setOverrides((prev) => ({
-                        ...prev,
-                        keepMobileRevealed: (e.currentTarget as HTMLInputElement).checked,
-                      }))
-                    }
-                  />
-                  <span>Keep inspected mobile units revealed (VAR-OB-01 preview)</span>
-                </label>
-                <label style="display:flex;align-items:center;gap:8px;font-size:12px;">
-                  <input
-                    type="checkbox"
-                    checked={overrides.rebellionControlIgnoresPdb === true}
-                    onChange={(e) =>
-                      setOverrides((prev) => ({
-                        ...prev,
-                        rebellionControlIgnoresPdb: (e.currentTarget as HTMLInputElement).checked,
-                      }))
-                    }
-                  />
-                  <span>Alternate control conversion ignores PDB posture (VAR-OB-02 preview)</span>
-                </label>
-                <label style="display:flex;align-items:center;gap:8px;font-size:12px;">
-                  <input
-                    type="checkbox"
-                    checked={overrides.possessionCountsVisible === true}
-                    onChange={(e) =>
-                      setOverrides((prev) => ({
-                        ...prev,
-                        possessionCountsVisible: (e.currentTarget as HTMLInputElement).checked,
-                      }))
-                    }
-                  />
-                  <span>Show opponent possession count integer publicly</span>
-                </label>
-                <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;">
-                  <span>Detection Decline Mode</span>
+              <section aria-label="Configure Opponent AI">
+                <h3>Opponent AI · {oppFaction?.name ?? oppRole}</h3>
+                <label class="sp-launch-field">
+                  <span>Difficulty</span>
                   <select
-                    value={overrides.detectionDeclineMode ?? "mandatory_when_eligible"}
-                    onChange={(e) =>
-                      setOverrides((prev) => ({
-                        ...prev,
-                        detectionDeclineMode: (e.currentTarget as HTMLSelectElement).value as NonNullable<StarSystemRulesetOverrides["detectionDeclineMode"]>,
-                      }))
-                    }
+                    aria-label="AI Difficulty"
+                    value={aiDifficulty}
+                    onChange={(e) => setAiDifficulty((e.currentTarget as HTMLSelectElement).value as UiAiDifficulty)}
                   >
-                    <option value="mandatory_when_eligible">Mandatory (FAQ Default)</option>
-                    <option value="optional_decline_clears_on_departure">Optional Decline</option>
+                    {DIFFICULTY_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {`${opt.label} — ${opt.hint}`}
+                      </option>
+                    ))}
                   </select>
                 </label>
-                {variantCatalog.length > 0 && (
-                  <div class="sp-muted" style="font-size:11px;margin-top:6px;">
-                    {`Full ${variantCatalog.length}-variant expansion roadmap catalog is viewable in Field Manual → Future Roadmap.`}
-                  </div>
-                )}
-              </div>
-            </details>
-          </section>
+                <label class="sp-launch-field">
+                  <span>AI Doctrine</span>
+                  <select
+                    aria-label="AI Doctrine"
+                    value={aiPersonality}
+                    onChange={(e) => setAiPersonality((e.currentTarget as HTMLSelectElement).value as UiAiPersonality)}
+                  >
+                    {oppPersonalities.map((id) => (
+                      <option key={id} value={id}>
+                        {PERSONALITY_LABELS[id] ?? id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </section>
+
+              <section>
+                <h3>Match options</h3>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={tutorialEnabled}
+                    onChange={(e) => setTutorialEnabled((e.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span>Enable Guided Tutorial Coach</span>
+                </label>
+                <label class="sp-launch-field">
+                  <span>Match Seed (optional)</span>
+                  <input
+                    type="text"
+                    placeholder="Auto-generate"
+                    value={seed}
+                    aria-label="Match Seed"
+                    onInput={(e) => setSeed((e.currentTarget as HTMLInputElement).value)}
+                  />
+                </label>
+              </section>
+
+              <details>
+                <summary>Rules &amp; variants</summary>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={overrides.keepMobileRevealed === true}
+                      onChange={(e) =>
+                        setOverrides((prev) => ({
+                          ...prev,
+                          keepMobileRevealed: (e.currentTarget as HTMLInputElement).checked,
+                        }))
+                      }
+                    />
+                    <span>Keep inspected mobile units revealed (VAR-OB-01 preview)</span>
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={overrides.rebellionControlIgnoresPdb === true}
+                      onChange={(e) =>
+                        setOverrides((prev) => ({
+                          ...prev,
+                          rebellionControlIgnoresPdb: (e.currentTarget as HTMLInputElement).checked,
+                        }))
+                      }
+                    />
+                    <span>Alternate control conversion ignores PDB posture (VAR-OB-02 preview)</span>
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={overrides.possessionCountsVisible === true}
+                      onChange={(e) =>
+                        setOverrides((prev) => ({
+                          ...prev,
+                          possessionCountsVisible: (e.currentTarget as HTMLInputElement).checked,
+                        }))
+                      }
+                    />
+                    <span>Show opponent possession count integer publicly</span>
+                  </label>
+                  <label class="sp-launch-field">
+                    <span>Detection Decline Mode</span>
+                    <select
+                      value={overrides.detectionDeclineMode ?? "mandatory_when_eligible"}
+                      onChange={(e) =>
+                        setOverrides((prev) => ({
+                          ...prev,
+                          detectionDeclineMode: (e.currentTarget as HTMLSelectElement).value as NonNullable<StarSystemRulesetOverrides["detectionDeclineMode"]>,
+                        }))
+                      }
+                    >
+                      <option value="mandatory_when_eligible">Mandatory (FAQ Default)</option>
+                      <option value="optional_decline_clears_on_departure">Optional Decline</option>
+                    </select>
+                  </label>
+                  {variantCatalog.length > 0 && (
+                    <div class="sp-muted" style="font-size:11px;margin-top:6px;">
+                      {`Full ${variantCatalog.length}-variant expansion roadmap catalog is viewable in Field Manual → Future Roadmap.`}
+                    </div>
+                  )}
+                </div>
+              </details>
+            </div>
+          )}
         </div>
 
-        <footer style="display:flex;justify-content:flex-end;gap:8px;">
-          <button type="button" onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            class="sp-btn-primary"
-            data-role={role}
-            disabled={selectedScenario === undefined}
-            onClick={() => {
-              if (selectedScenario === undefined) return;
-              onProceedToBriefing({
-                scenarioId: selectedScenario.id,
-                role,
-                aiDifficulty,
-                aiPersonality,
-                seed: seed.trim(),
-                tutorialEnabled,
-                rulesetOverrides: overrides,
-              });
-            }}
-          >
-            Review Briefing →
-          </button>
+        <footer class="sp-launch-footer">
+          {tierTab === "star_system" ? (
+            <>
+              <strong aria-live="polite">{selectedScenario?.name}</strong>
+              <button type="button" onClick={onClose}>Cancel</button>
+              <button
+                type="button"
+                class="sp-btn-primary"
+                data-role={role}
+                disabled={selectedScenario === undefined}
+                onClick={() => {
+                  if (selectedScenario === undefined) return;
+                  onProceedToBriefing({
+                    scenarioId: selectedScenario.id,
+                    role,
+                    aiDifficulty,
+                    aiPersonality,
+                    seed: seed.trim(),
+                    tutorialEnabled,
+                    rulesetOverrides: overrides,
+                  });
+                }}
+              >
+                Review Briefing →
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setTierTab("star_system");
+                modalRef.current?.querySelector<HTMLElement>("#sp-tier-star_system")?.focus();
+              }}
+            >
+              Return to Star System
+            </button>
+          )}
         </footer>
       </div>
     </div>

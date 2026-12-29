@@ -4,7 +4,7 @@ import { useLayoutEffect, useRef } from "preact/hooks";
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
-function isElementFocusable(el: HTMLElement | null): el is HTMLElement {
+function isElementFocusable(el: HTMLElement | SVGElement | null): el is HTMLElement | SVGElement {
   if (el === null || !el.isConnected) {
     return false;
   }
@@ -26,7 +26,7 @@ export function useModalFocusTrap(
   open: boolean,
   containerRef: RefObject<HTMLElement | null>,
   onClose: () => void,
-  returnFocusEl: HTMLElement | null,
+  returnFocusEl: HTMLElement | SVGElement | null,
   fallbackFocusEl: HTMLElement | null = null,
 ): void {
   const wasOpenRef = useRef<boolean>(false);
@@ -41,7 +41,7 @@ export function useModalFocusTrap(
           ? returnFocusEl
           : isElementFocusable(capturedOpenerRef.current)
             ? capturedOpenerRef.current
-            : null;
+            : fallbackFocusEl;
         if (returnTarget !== null) {
           returnTarget.focus();
         }

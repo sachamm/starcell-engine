@@ -230,8 +230,8 @@ async function playLiveHumanSteps(
       sawOddsCard = true;
     }
 
-    const dialogText = await dialog.innerText();
-    const isSearchDeclare = dialogText.includes("search.declare");
+    const decisionKind = await dialog.getAttribute("data-decision-kind");
+    const isSearchDeclare = decisionKind === "search.declare";
     const optionButtons = dialog.locator(
       '[data-testid="live-legal-options"] button:not([disabled])',
     );
@@ -825,12 +825,12 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       const dialog = page.getByRole("dialog");
       await expect(dialog).toBeVisible();
 
-      const dialogText = await dialog.innerText();
+      const decisionKind = await dialog.getAttribute("data-decision-kind");
       const optionButtons = dialog.locator(
         '[data-testid="live-legal-options"] button:not([disabled])',
       );
       const optCount = await optionButtons.count();
-      if (optCount > 1 && dialogText.includes("missions.assign")) {
+      if (optCount > 1 && decisionKind === "missions.assign") {
         // Pick an environ mission assignment so eligible inline items appear
         await optionButtons.nth(1).click();
       } else if (optCount > 0) {

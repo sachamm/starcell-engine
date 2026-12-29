@@ -28,6 +28,7 @@ import {
   type DeploymentTokenRef,
 } from "../view-model/deployment.js";
 import {
+  deploymentLocations,
   findLegalPassAction,
   isTriggerSuppressedForTurn,
   mapPhaseToRailStep,
@@ -297,6 +298,27 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [viewMode, setViewMode] = useState<"map" | "list">("map");
   const [rightTab, setRightTab] = useState<RightPanelTab>("inspect");
   const [rightPanelOpenMobile, setRightPanelOpenMobile] = useState<boolean>(false);
+  const panelTrigger = useRef<HTMLElement | SVGElement | null>(null);
+  const panelButton = useRef<HTMLButtonElement>(null);
+  function inspectLocation(planetId: string, environId: string) {
+    uiAudio.play("select");
+    setSelectedPlanetId(planetId);
+    setSelectedEnvironId(environId);
+    setRightTab("inspect");
+    if (window.matchMedia("(max-width: 1279px)").matches) {
+      const trigger = document.activeElement;
+      panelTrigger.current = trigger instanceof HTMLElement || trigger instanceof SVGElement ? trigger : null;
+      setRightPanelOpenMobile(true);
+    }
+  }
+  useLayoutEffect(() => {
+    if (!rightPanelOpenMobile) return;
+    const desktop = window.matchMedia("(min-width: 1280px)");
+    const onResize = () => { if (desktop.matches) setRightPanelOpenMobile(false); };
+    desktop.addEventListener("change", onResize);
+    return () => desktop.removeEventListener("change", onResize);
+  }, [rightPanelOpenMobile]);
+
   const [selectedPlanetId, setSelectedPlanetId] = useState<string>("");
   const [selectedEnvironId, setSelectedEnvironId] = useState<string>("");
 
@@ -608,6 +630,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       lastDeployKeyRef.current = null;
       setDeploymentDraft(null);
       setDeploymentSubmitting(false);
+      setRightPanelOpenMobile(false);
       setRightTab((prev) => (prev === "deploy" ? "inspect" : prev));
     }
   }, [deploymentEpoch, deploymentRoster, activePrompt?.promptId, observed, catalog]);
@@ -1128,6 +1151,11 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         return;
       }
       uiAudio.play("select");
+      const target = observed.planets?.find((p) => p.environs.some((e) => e.id === environId));
+      if (target) {
+        setSelectedPlanetId(target.id);
+        setSelectedEnvironId(environId);
+      }
       setDeploymentDraft(result.draft);
     },
     [deploymentRoster, deploymentDraft, observed, catalog, notifyUserStatus],
@@ -1161,6 +1189,25 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     });
   }, [deploymentCommitState, playback.inputUnlocked, deploymentSubmitting, handleSubmitAction]);
 
+  // A quick deployment builds a different action. Once placements exist,
+  // always return to the staging tray to review and commit that exact draft.
+  const hasPlacements = deploymentRoster !== null && deploymentDraft !== null &&
+    (Object.keys(deploymentDraft.unitAssignments).length > 0 ||
+      Object.keys(deploymentDraft.operativeAssignments).length > 0);
+  function reviewOrders() {
+    if (!hasPlacements) {
+      setDrawerOpen(true);
+      return;
+    }
+    setRightTab("deploy");
+    if (window.matchMedia("(max-width: 1279px)").matches) {
+      panelTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setRightPanelOpenMobile(true);
+    } else {
+      document.getElementById("inspector-deploy")?.focus();
+    }
+  }
+
   const shortcutStateRef = useRef({
     shortcutsEnabled,
     shortcuts,
@@ -1170,6 +1217,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     inputUnlocked: playback.inputUnlocked,
     undoAvailable: Boolean(observed?.undoStatus?.available),
     queueLength: playback.queue.length,
+    reviewOrders,
     handleUndo,
   });
   shortcutStateRef.current = {
@@ -1181,6 +1229,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     inputUnlocked: playback.inputUnlocked,
     undoAvailable: Boolean(observed?.undoStatus?.available),
     queueLength: playback.queue.length,
+    reviewOrders,
     handleUndo,
   };
 
@@ -1216,7 +1265,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         setViewMode((prev) => (prev === "map" ? "list" : "map"));
       } else if (key === st.shortcuts.openDecision && st.activePrompt !== null && st.inputUnlocked) {
         e.preventDefault();
-        setDrawerOpen(true);
+        st.reviewOrders();
       } else if (key === st.shortcuts.undo && st.undoAvailable) {
         e.preventDefault();
         void st.handleUndo();
@@ -1239,7 +1288,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   }, [activePrompt, drawerOpen]);
 
   useEffect(() => {
-    if (!playback.inputUnlocked || activePrompt === null || drawerOpen || helpOpen || screen !== "game") {
+    if (!playback.inputUnlocked || activePrompt === null || drawerOpen || helpOpen || rightPanelOpenMobile || screen !== "game") {
       return;
     }
     const trigger = openDrawerTriggerRef.current;
@@ -1250,7 +1299,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     if (activeEl === actionBarRef.current || activeEl === document.body) {
       trigger.focus();
     }
-  }, [playback.inputUnlocked, activePrompt?.promptId, drawerOpen, helpOpen, screen]);
+  }, [playback.inputUnlocked, activePrompt?.promptId, drawerOpen, helpOpen, rightPanelOpenMobile, screen]);
 
   const sharedModals = (
     <>
@@ -1468,6 +1517,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     );
   }
 
+  const fromSpace = activePrompt?.kind === "setup.placeForces" &&
+    deploymentLocations(observed, activePrompt).size === 0;
   const activeTurnRole = observed.turnContext?.activeTurnRole ?? observed.viewerRole;
   const decidingRole = resolveDecidingRole(observed);
   const liveVictoryPreview =
@@ -1479,6 +1530,11 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           threshold: liveVictoryPreview.value.vpThreshold,
         }
       : computeInsurgentVp(observed, catalog);
+  const briefing = BUNDLED_SCENARIO_SUMMARIES.find((s) => s.id === catalog.scenarioId)?.briefing;
+  const seatObjective = observed.viewerRole === "hegemony"
+    ? briefing?.hegemonyObjective
+    : briefing?.insurgentObjective;
+  const scoringRule = `At the turn limit, Insurgent wins with ${vpInfo.threshold} VP or more. Hegemony wins below that threshold. Instant victory can end play earlier.`;
   const beatAnnouncement =
     playback.currentBeat !== null
       ? resolveBeatDisplaySummary(
@@ -1515,6 +1571,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           summariesByEnvironId: deploymentEval.byId,
           onClickEnvironForDeploy: handleClickEnvironForDeploy,
           onOpenMobileStaging: () => {
+            panelTrigger.current = document.activeElement as HTMLElement;
             setRightTab("deploy");
             setRightPanelOpenMobile(true);
           },
@@ -1558,6 +1615,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             aria-label="Return to Main Menu"
             onClick={() => setScreen("home")}
           >
+            <svg aria-hidden="true" width="24" height="24" viewBox="0 0 32 32" fill="none" stroke="var(--sp-gold)" stroke-width="1.6">
+              <circle cx="16" cy="16" r="11" stroke-dasharray="14.3 3" transform="rotate(8 16 16)" />
+              <path fill="var(--sp-gold)" stroke="none" d="M16 0l3 13 11 3-11 3-3 13-3-13-11-3 11-3z"/>
+            </svg>
             <span class="sp-brand">
               {BUNDLED_IS_PRODUCT_CAMPAIGN ? campaign.manifest.name : "Starcell Survey"}
             </span>
@@ -1571,7 +1632,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             content={{
               title: "Insurgent Victory Points",
               badge: `${vpInfo.vp}/${vpInfo.threshold} VP`,
-              body: `Reaching ${vpInfo.threshold} VP by Interphase wins for Insurgent. Hegemony wins by holding below threshold at the Turn Limit or neutralizing all operatives.`,
+              body: scoringRule,
+              ...(seatObjective ? { details: [seatObjective] } : {}),
             }}
             enabled={tooltipsEnabled}
           >
@@ -1770,9 +1832,13 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
           <button
             type="button"
+            ref={panelButton}
             class="sp-panel-drawer-toggle"
             aria-expanded={rightPanelOpenMobile}
-            onClick={() => setRightPanelOpenMobile((prev) => !prev)}
+            onClick={(e) => {
+              panelTrigger.current = e.currentTarget;
+              setRightPanelOpenMobile((prev) => !prev);
+            }}
           >
             Panel
           </button>
@@ -1786,7 +1852,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       >
         <div class="sp-phase-roles">
           <div class="sp-role-indicator" data-testid="active-turn-role">
-            <span class="sp-role-label">Whose Turn</span>
+            <span class="sr-only">Whose Turn</span>
             <span
               class={
                 activeTurnRole === "insurgent"
@@ -1809,7 +1875,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           </div>
 
           <div class="sp-role-indicator" data-testid="deciding-role">
-            <span class="sp-role-label">Who Decides</span>
+            <span class="sr-only">Who Decides</span>
             <span
               class={
                 decidingRole === "insurgent"
@@ -1852,7 +1918,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       <main class="sp-main">
         <aside class="sp-left-rail" aria-label="System objectives and seat info">
           <section class="sp-section">
-            <h3>Bound Seat</h3>
+            <h3>Your command</h3>
             <div class="sp-muted" data-testid="session-mode-label">
               {session?.modeLabel ?? "SeatClient"}
             </div>
@@ -1890,7 +1956,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           <section class="sp-section">
             <h3>Victory Objectives</h3>
             <div class="sp-muted">{`Scenario: ${catalog.scenarioName}`}</div>
-            <div class="sp-muted">{`Insurgent Target: >= ${vpInfo.threshold} VP`}</div>
+            <p class="sp-seat-objective">{seatObjective ?? scoringRule}</p>
             <div class="sp-muted">{`Deck Draw Pile: ${observed.deckSummary?.drawPileCount ?? 0}`}</div>
             <button
               type="button"
@@ -1913,29 +1979,21 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               catalog={catalog}
               selectedPlanetId={selectedPlanetId}
               selectedEnvironId={selectedEnvironId}
-              onSelectEnviron={(pId, eId) => {
-                uiAudio.play("select");
-                setSelectedPlanetId(pId);
-                setSelectedEnvironId(eId);
-              }}
+              onSelectEnviron={inspectLocation}
               assetMap={assetMap}
               tooltipsEnabled={tooltipsEnabled}
               activePrompt={activePrompt}
               highlightTarget={currentChapter?.focusTarget === "map"}
-              deployment={mapDeploymentProps}
+              deployment={rightTab === "deploy" ? mapDeploymentProps : null}
             />
           ) : (
             <ListViewTable
               observed={observed}
               catalog={catalog}
               selectedEnvironId={selectedEnvironId}
-              onSelectEnviron={(pId, eId) => {
-                uiAudio.play("select");
-                setSelectedPlanetId(pId);
-                setSelectedEnvironId(eId);
-              }}
+              onSelectEnviron={inspectLocation}
               deployment={
-                mapDeploymentProps !== null
+                rightTab === "deploy" && mapDeploymentProps !== null
                   ? {
                       active: true,
                       entersFromSpace: mapDeploymentProps.entersFromSpace,
@@ -1949,8 +2007,14 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           )}
         </div>
 
+        {rightPanelOpenMobile && (
+          <div class="sp-panel-shade" aria-hidden="true" onClick={() => setRightPanelOpenMobile(false)} />
+        )}
         <RightPanel
           openMobile={rightPanelOpenMobile}
+          onCloseMobile={() => setRightPanelOpenMobile(false)}
+          returnFocusEl={panelTrigger.current}
+          fallbackFocusEl={panelButton.current}
           activeTab={rightTab}
           onSelectTab={setRightTab}
           observed={observed}
@@ -2020,19 +2084,17 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             ) : null
           }
         />
+        <TutorialOverlay
+          state={tutorial}
+          observed={observed}
+          activePrompt={activePrompt}
+          catalog={catalog}
+          onPrev={() => setTutorial((prev) => stepTutorialChapter(prev, -1))}
+          onNext={() => setTutorial((prev) => stepTutorialChapter(prev, 1))}
+          onToggleMinimize={() => setTutorial((prev) => ({ ...prev, minimized: !prev.minimized }))}
+          onExit={handleFinishTutorial}
+        />
       </main>
-
-      {/* Non-blocking Guided Tutorial Coach */}
-      <TutorialOverlay
-        state={tutorial}
-        observed={observed}
-        activePrompt={activePrompt}
-        catalog={catalog}
-        onPrev={() => setTutorial((prev) => stepTutorialChapter(prev, -1))}
-        onNext={() => setTutorial((prev) => stepTutorialChapter(prev, 1))}
-        onToggleMinimize={() => setTutorial((prev) => ({ ...prev, minimized: !prev.minimized }))}
-        onExit={handleFinishTutorial}
-      />
 
       {aiStatus.state === "failed" && (
         <div
@@ -2114,11 +2176,12 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             </div>
           ) : activePrompt !== null && activeCopy !== null ? (
             <>
-              <strong>{activeCopy.title}</strong>
+              <strong>{!initial.showDevChrome && fromSpace ? "Enter from space" : activeCopy.title}</strong>
               <span class="sp-muted">
-                {`${activePrompt.kind} · Surface: ${activePresentation?.surface ?? "slideover"} · ${
+                {initial.showDevChrome ? `${activePrompt.kind} · Surface: ${activePresentation?.surface ?? "slideover"} · ${
                   playback.inputUnlocked ? "Ready for input" : `Playing beat (${playback.queue.length} queued)`
-                }`}
+                }` : !playback.inputUnlocked ? "Resolving previous orders…" : fromSpace
+                  ? "You control no planets. Review your entry from space." : activeCopy.description}
               </span>
             </>
           ) : (
@@ -2177,9 +2240,9 @@ export function App({ clientFactory, staticMeta }: AppProps) {
                 class="sp-btn-primary"
                 data-role={observed.viewerRole}
                 disabled={!playback.inputUnlocked}
-                onClick={() => setDrawerOpen(true)}
+                onClick={reviewOrders}
               >
-                {`Open ${activeCopy.title}`}
+                {hasPlacements ? "Review deployment →" : initial.showDevChrome ? `Open ${activeCopy.title}` : "Review orders →"}
               </button>
 
               {activePresentation?.passLabel !== null &&

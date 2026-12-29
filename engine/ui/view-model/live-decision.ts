@@ -273,6 +273,16 @@ export function decodeTrustedSoloSaveEnvelope(raw: string): TrustedSoloSaveEnvel
   return { formatVersion: 1, hostBlob: legacy };
 }
 
+/** Setup accepts a preference only on a planet the acting side controls. */
+export function deploymentLocations(observed: ObservedState, prompt: VisiblePrompt): ReadonlySet<string> {
+  if (prompt.context["entersFromSpace"] === true) return new Set();
+  const projected = prompt.context["eligibleEnvironIds"];
+  if (Array.isArray(projected)) return new Set(asStringArray(projected));
+  return new Set((observed.planets ?? [])
+    .filter((planet) => planet.actualController === prompt.role)
+    .flatMap((planet) => planet.environs.map((env) => env.id)));
+}
+
 export type PhaseRailStep = "ops" | "search" | "missions" | "interphase";
 
 /**
@@ -413,6 +423,12 @@ export function attachDeclaredItemsToDraft(
   declaredItemIds: readonly string[],
   includeItems: boolean,
 ): Record<string, unknown> {
+  if (draft["declare_hiding_items"] === "none") {
+    return { ...draft, declaredItemIds: [] };
+  }
+  if (includeItems && draft["set_combat_posture"] !== undefined) {
+    return { ...draft, declaredItemIds: [...declaredItemIds] };
+  }
   if (!includeItems || declaredItemIds.length === 0) {
     return { ...draft };
   }
@@ -656,7 +672,7 @@ export function resolveCommitButtonLabel(
         ? "Decline Replacement Transport"
         : "Assign Replacement Transport";
     case "base.detect":
-      return p["conduct"] === false ? "Decline Detection" : "Run Detection Check";
+      return declinesDetection(p) ? "Decline Detection" : "Run Detection Check";
     case "base.fire":
       return p["fire"] === false ? "Hold Fire" : "Fire Planetary Defenses";
     case "combat.declare":
@@ -676,6 +692,12 @@ export function resolveCommitButtonLabel(
       if (p["searchType"] === "military") return "Launch Military Search";
       if (p["searchType"] === "operative") return "Launch Operative Search";
       return fallbackCommitLabel;
+    case "ops.begin_movement":
+      return !p["repairBaseId"] &&
+        !(Array.isArray(p["placements"]) && p["placements"].length) &&
+        !(Array.isArray(p["voluntaryReductions"]) && p["voluntaryReductions"].length)
+        ? "Begin movement without changes"
+        : fallbackCommitLabel;
     case "ops.move":
       return p["done"] === true || p["pass"] === true ? "End Movement" : "Commit Move Order";
     case "missions.assign":
@@ -709,13 +731,14 @@ export function attachDeclaredItemsToAction(
   optOutTriggerKey?: string | null,
 ): GameAction {
   const nextPayload: Record<string, unknown> = { ...action.payload };
-  if (includeItems && declaredItemIds.length > 0) {
+  if ((action.kind === "search.respond" || action.kind === "opcombat.posture") && includeItems) {
+    nextPayload["declaredItemIds"] =
+      nextPayload["declare_hiding_items"] === "none" ? [] : [...declaredItemIds];
+  } else if (includeItems && declaredItemIds.length > 0) {
     if (action.kind === "item.respond") {
       if (nextPayload["pass"] !== true) {
         nextPayload["declaredItemIds"] = [...declaredItemIds];
       }
-    } else if (action.kind === "search.respond") {
-      nextPayload["declaredItemIds"] = [...declaredItemIds];
     } else if (nextPayload["pass"] !== true && nextPayload["done"] !== true) {
       nextPayload["declaredItemIds"] = [...declaredItemIds];
     }
@@ -1048,7 +1071,7 @@ export function formatLegalActionLabel(
   const p = action.payload;
   switch (action.kind) {
     case "base.detect":
-      return p["conduct"] === false ? "Decline Detection Check" : "Conduct Detection Check";
+      return declinesDetection(p) ? "Decline Detection Check" : "Conduct Detection Check";
     case "base.fire":
       return p["fire"] === true ? "Fire Planetary Defenses" : "Hold Fire";
     case "combat.declare":
@@ -1170,6 +1193,10 @@ export function formatLegalActionLabel(
   }
 }
 
+function declinesDetection(payload: Readonly<Record<string, unknown>>): boolean {
+  return payload["attempt"] === false || payload["conduct"] === false;
+}
+
 export function isPassLikeAction(action: GameAction): boolean {
   const p = action.payload;
   return (
@@ -1177,7 +1204,7 @@ export function isPassLikeAction(action: GameAction): boolean {
     p["done"] === true ||
     p["fire"] === false ||
     p["attack"] === false ||
-    p["conduct"] === false ||
+    (action.kind === "base.detect" && declinesDetection(p)) ||
     p["decision"] === "stop" ||
     p["decision"] === "continue" ||
     p["leaderId"] === null ||
@@ -1513,6 +1540,23 @@ export function buildLiveOddsCard(
     return buildOddsCardFromItemUse(preview, commitLabel, enabled, disabledReason);
   }
 
+  if (prompt.kind === "base.detect" && declinesDetection(payload ?? draft)) {
+    const effect = "No detection roll. Declining on departure clears detection.";
+    return {
+      outcomeBar: { label: "No roll", percentage: null, fractionText: null, segments: [] },
+      consequences: [effect],
+      working: {
+        title: "Decline Detection", baseLabel: "Optional check", orderedSteps: [],
+        finalTarget: "No roll", notes: [effect],
+      },
+      knowledge: {
+        tier: "exact", label: "Certain", reason: null,
+        hasPersonalPrivateItems: false, personalVisibilityBadge: null,
+      },
+      commitAction: { label: commitLabel, enabled, disabledReason },
+    };
+  }
+
   if (prompt.kind === "ops.move" || prompt.kind === "reaction.move" || prompt.kind === "base.detect") {
     const transportId = asNonEmptyString(
       draft["transportId"] ?? payload?.["transportId"] ?? ctx["transportId"],
@@ -1540,7 +1584,7 @@ export function buildLiveOddsCard(
 
   // Fallback for setup, begin_movement, reorganize, and control-oriented prompts:
   // drive from real explainPlanetControl query when a planetId is known.
-  const fallbackPlanetId = targetPlanetId ?? observed.planets?.[0]?.id ?? null;
+  const fallbackPlanetId = targetPlanetId;
   if (fallbackPlanetId !== null) {
     const controlPreview = queries.explainPlanetControl(observed, catalog, fallbackPlanetId);
     if (controlPreview.kind === "exact") {
@@ -1581,7 +1625,9 @@ export function buildLiveOddsCard(
 
   return buildUnavailablePreviewCard(
     prompt.kind,
-    "Review options above and commit your decision.",
+    prompt.kind === "ops.begin_movement" && enabled
+      ? "Confirm to finish base and reinforcement orders and begin movement."
+      : "Review your selections before confirming.",
     commitLabel,
     enabled,
     disabledReason,

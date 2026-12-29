@@ -1,21 +1,21 @@
 /* Survey-Plate Aesthetic & Accessibility Tokens (Phase 1 Star System UI, v5 §5.1) */
 
 :root {
-  --sp-canvas: #10161B;
-  --sp-panel: #18212A;
-  --sp-surface: #1F2B37;
-  --sp-surface-alt: #253342;
-  --sp-border: #334658;
+  --sp-canvas: #0A111C;
+  --sp-panel: #101D2C;
+  --sp-surface: #17283A;
+  --sp-surface-alt: #20364B;
+  --sp-border: #314558;
   --sp-border-strong: #4A637A;
-  --sp-text: #EDF2F5;
+  --sp-text: #F0F4F7;
   --sp-text-muted: #B2C3D1;
-  --sp-insurgent: #F0A43A;
+  --sp-insurgent: #FFB656;
   --sp-hegemony: #74B4FF;
   --sp-alert: #FF6FA8;
-  --sp-ink-dark: #10161B;
-  --sp-focus: #EDF2F5;
+  --sp-ink-dark: #0A111C;
+  --sp-focus: #F0F4F7;
   --sp-gold: #F2B94B;
-  --sp-map-bg: #10161B;
+  --sp-map-bg: #0A111C;
   --sp-brass: #C29B57;
   --sp-ready: #5CD692;
   --sp-rebellion: #FF6FA8;
@@ -419,81 +419,6 @@ input[type="text"] {
   }
 }
 
-/* SVG Orbital Map & Focused Planet Cards */
-.sp-map-stage {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 12px;
-}
-
-.sp-planet-card {
-  background-color: var(--sp-panel);
-  border: 1px solid var(--sp-border);
-  border-radius: 6px;
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.sp-planet-card.sp-selected {
-  border-color: var(--sp-text);
-}
-
-.sp-planet-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.sp-planet-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-}
-
-.sp-orbital-svg {
-  width: 100%;
-  max-width: 380px;
-  height: auto;
-  display: block;
-  margin: 0 auto;
-}
-
-.sp-wedge {
-  cursor: pointer;
-  transition: opacity 120ms ease;
-}
-
-.sp-wedge:hover {
-  opacity: 0.9;
-}
-
-.sp-environ-cards-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 8px;
-}
-
-.sp-environ-card {
-  background-color: var(--sp-surface);
-  border: 1px solid var(--sp-border);
-  border-radius: 4px;
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  text-align: left;
-  width: 100%;
-  align-items: flex-start;
-}
-
-.sp-environ-card[aria-pressed="true"] {
-  border-color: var(--sp-text);
-  box-shadow: inset 0 0 0 1px var(--sp-text);
-}
 
 .sp-chip-row {
   display: flex;
@@ -1604,41 +1529,6 @@ input[type="text"] {
 }
 
 /* Upgraded Star System Map & Right Panel */
-.sp-map-wrapper {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
-.sp-map-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  background-color: var(--sp-panel);
-  border: 1px solid var(--sp-border);
-  border-radius: 5px;
-  padding: 6px 10px;
-}
-
-.sp-map-zoom-controls {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.sp-planet-card-banner {
-  width: calc(100% + 20px);
-  margin: -10px -10px 4px -10px;
-  height: 76px;
-  object-fit: cover;
-  border-radius: 5px 5px 0 0;
-  border-bottom: 1px solid var(--sp-border);
-  display: block;
-}
-
 .sp-planet-backdrop {
   width: 100%;
   height: 92px;
@@ -1716,7 +1606,7 @@ input[type="text"] {
   font-size: 11px;
   padding: 2px 6px;
   border-radius: 3px;
-  background-color: #1F2B37;
+  background-color: #17283A;
   border: 1px solid var(--sp-border-strong);
   color: var(--sp-text);
 }

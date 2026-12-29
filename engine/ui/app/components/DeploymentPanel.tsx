@@ -83,23 +83,24 @@ export function DeploymentPanel({
 
         <div class="sp-deploy-progress" data-testid="deployment-progress">
           {roster.entersFromSpace
-            ? "From-Space Entry Ready · 0 Controlled Worlds"
+            ? "Ready for entry · No controlled worlds"
             : `${commitState.placedUnits}/${commitState.totalPlaceableUnits} Military · ${commitState.placedOperatives}/${commitState.totalPlaceableOperatives} Operatives`}
         </div>
 
-        <div class="sp-deploy-rule-note">
-          Stacking cap: <strong>military units per side &le; Environ Size</strong>. Operatives and
-          their transports have <strong>no stacking cap</strong>.
-        </div>
+        {!roster.entersFromSpace && (
+          <div class="sp-deploy-rule-note">
+            Each side may place up to <strong>one military unit per point of size</strong>.
+            Operatives and transports have no stacking cap.
+          </div>
+        )}
       </div>
 
       {roster.entersFromSpace ? (
         <div class="sp-section" data-testid="orbital-staging-card">
-          <h4>No Controlled Worlds Yet</h4>
+          <h4>Turn one · Movement</h4>
           <p class="sp-muted" style="margin:0;font-size:12px;">
-            Your operatives and transports begin in orbital transit and will land on Turn 1
-            Movement (A. Operations). Any starting military units stay in reserve until you hold or
-            spark a world.
+            Your operatives and transports begin in space. Choose where to land during Operations.
+            {roster.units.length > 0 && " Starting military units stay in the reserve pool."}
           </p>
 
           {roster.operatives.length > 0 && (
@@ -175,7 +176,7 @@ export function DeploymentPanel({
                     </div>
                     <div class="sp-chip-row">
                       <span class="sp-muted" style="font-size:11px;">
-                        Held in reserve until a world is held
+                        Unavailable for starting deployment
                       </span>
                     </div>
                   </div>
