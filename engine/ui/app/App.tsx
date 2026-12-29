@@ -330,6 +330,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [suppressedItemTriggers, setSuppressedItemTriggers] = useState<SuppressedTriggerMap>({});
   const [deploymentDraft, setDeploymentDraft] = useState<DeploymentDraftState | null>(null);
   const [deploymentSubmitting, setDeploymentSubmitting] = useState<boolean>(false);
+  const [deploymentEpoch, setDeploymentEpoch] = useState<number>(0);
   const [aiStatus, setAiStatus] = useState<{
     readonly state: "idle" | "running" | "failed";
     readonly message: string | null;
@@ -422,6 +423,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   // Bind strictly to a single SeatClient<R> session whenever in active game screen
   useEffect(() => {
+    sessionReadyRef.current = false;
+    lastDeployKeyRef.current = null;
+    setDeploymentDraft(null);
+    setDeploymentSubmitting(false);
     if (screen === "home") {
       return;
     }
@@ -484,6 +489,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         setPlayback((prev) =>
           createPlaybackState(prev.speed, roleView.observed, roleView.view),
         );
+        sessionReadyRef.current = true;
+        setDeploymentEpoch((n) => n + 1);
         const firstPlanet = roleView.observed.planets?.[0];
         const firstEnviron = firstPlanet?.environs[0];
         if (firstPlanet !== undefined) {
@@ -579,26 +586,31 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     [activePrompt, observed, catalog],
   );
 
-  const lastDeployPromptIdRef = useRef<string | null>(null);
+  const lastDeployKeyRef = useRef<string | null>(null);
+  const sessionReadyRef = useRef<boolean>(false);
   useEffect(() => {
-    if (deploymentRoster !== null && activePrompt !== null) {
-      if (lastDeployPromptIdRef.current !== activePrompt.promptId) {
-        lastDeployPromptIdRef.current = activePrompt.promptId;
+    if (!sessionReadyRef.current) {
+      return;
+    }
+    if (deploymentRoster !== null && activePrompt !== null && observed !== null) {
+      const nextKey = `${deploymentEpoch}::${observed.scenarioId}::${observed.viewerRole}::${activePrompt.promptId}`;
+      if (lastDeployKeyRef.current !== nextKey) {
+        lastDeployKeyRef.current = nextKey;
         setDeploymentDraft(
-          createInitialDeploymentDraft(deploymentRoster, catalog ?? undefined, observed ?? undefined),
+          createInitialDeploymentDraft(deploymentRoster, catalog ?? undefined, observed),
         );
         setDeploymentSubmitting(false);
         setRightTab("deploy");
       }
       return;
     }
-    if (lastDeployPromptIdRef.current !== null) {
-      lastDeployPromptIdRef.current = null;
+    if (lastDeployKeyRef.current !== null) {
+      lastDeployKeyRef.current = null;
       setDeploymentDraft(null);
       setDeploymentSubmitting(false);
       setRightTab((prev) => (prev === "deploy" ? "inspect" : prev));
     }
-  }, [deploymentRoster, activePrompt?.promptId, catalog]);
+  }, [deploymentEpoch, deploymentRoster, activePrompt?.promptId, observed, catalog]);
 
   const deploymentEval = useMemo(
     () =>
@@ -882,6 +894,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       setPlayback((prev) =>
         createPlaybackState(prev.speed, roleView.observed, roleView.view),
       );
+      lastDeployKeyRef.current = null;
+      setDeploymentDraft(null);
+      setDeploymentSubmitting(false);
+      setDeploymentEpoch((n) => n + 1);
       notifyUserStatus(`${verb} snapshot (Turn ${roleView.observed.turn}).`, "info", true);
     },
     [session, notifyUserStatus],
@@ -1090,29 +1106,31 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   const handleAssignDeployToken = useCallback(
     (token: DeploymentTokenRef, environId: string) => {
-      if (deploymentRoster === null || observed === null || catalog === null) {
+      if (
+        deploymentRoster === null ||
+        deploymentDraft === null ||
+        observed === null ||
+        catalog === null
+      ) {
         return;
       }
-      setDeploymentDraft((prev) => {
-        if (prev === null) return prev;
-        const result = assignTokenToEnviron(
-          prev,
-          deploymentRoster,
-          observed,
-          catalog,
-          token,
-          environId,
-        );
-        if (!result.accepted) {
-          uiAudio.play("alert");
-          notifyUserStatus(result.reason ?? "Cannot deploy force there.", "error", true);
-          return prev;
-        }
-        uiAudio.play("select");
-        return result.draft;
-      });
+      const result = assignTokenToEnviron(
+        deploymentDraft,
+        deploymentRoster,
+        observed,
+        catalog,
+        token,
+        environId,
+      );
+      if (!result.accepted) {
+        uiAudio.play("alert");
+        notifyUserStatus(result.reason ?? "Cannot deploy force there.", "error", true);
+        return;
+      }
+      uiAudio.play("select");
+      setDeploymentDraft(result.draft);
     },
-    [deploymentRoster, observed, catalog, notifyUserStatus],
+    [deploymentRoster, deploymentDraft, observed, catalog, notifyUserStatus],
   );
 
   const handleClickEnvironForDeploy = useCallback(

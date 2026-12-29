@@ -222,6 +222,24 @@ test.describe("Product Release UX — Home, Setup, Tutorial, Codex, Settings & R
     await orbitalBtn.click();
     await expect(page.getByTestId("orbital-staging-card")).toBeHidden({ timeout: 5000 });
 
+    // Regression (PR #17 Codex P2): switching sessions with the same promptId (prompt_1) must reset deployment draft
+    await page.goto("/?mode=live&scenario=scn_spark&role=hegemony&seed=e2e-deploy-reset-1");
+    await expect(page.getByTestId("deployment-progress")).toContainText(/^0\/\d+ Military/);
+    await page.locator(".sp-planet-deploy-eligible .sp-environ-card").first().click();
+    await expect(page.getByTestId("deployment-progress")).toContainText(/^1\/\d+ Military/);
+    // Return to main menu via header brand button and start a fresh Hegemony operation
+    await page.getByRole("button", { name: "Return to Main Menu" }).click();
+    await expect(page.getByTestId("home-screen")).toBeVisible();
+    await page.getByRole("button", { name: "New Operation" }).click();
+    const setup = page.getByTestId("scenario-setup-modal");
+    await expect(setup).toBeVisible();
+    await setup.getByRole("button", { name: /Proceed to Briefing|Briefing/i }).click();
+    const briefing = page.getByTestId("scenario-briefing-modal");
+    await expect(briefing).toBeVisible();
+    await briefing.getByRole("button", { name: /Deploy/i }).first().click();
+    await expect(page.getByTestId("deployment-panel")).toBeVisible();
+    await expect(page.getByTestId("deployment-progress")).toContainText(/^0\/\d+ Military/);
+
     expect(consoleErrors).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
