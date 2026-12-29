@@ -232,7 +232,22 @@ export function formatBeatSummary(
       const env = lookupEnvironName(catalog, asString(detail["environId"]));
       return `Military combat in ${env}: mutual elimination`;
     }
-    case "opcombat.rolled":
+    case "opcombat.rolled": {
+      const round = asNumber(detail["round"]);
+      const col = asString(detail["column"]);
+      const attRoll = asNumber(detail["attackerRoll"]);
+      const defRoll = asNumber(detail["defenderRoll"]);
+      const defWounds = asNumber(detail["defenderWounds"]) ?? 0;
+      const roundPart = round !== null ? `Round ${round}` : "Round";
+      const rollPart =
+        attRoll !== null && defRoll !== null
+          ? `rolls ${attRoll}/${defRoll}`
+          : attRoll !== null
+            ? `rolled ${attRoll}`
+            : "rolled";
+      const colPart = col !== null ? ` (${col})` : "";
+      return `Operative combat ${roundPart}${colPart}: ${rollPart} — allocate ${defWounds}W to defenders`;
+    }
     case "opcombat.round_resolved": {
       const round = asNumber(detail["round"]);
       const col = asString(detail["column"]);

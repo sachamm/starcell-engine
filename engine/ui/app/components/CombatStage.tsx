@@ -564,8 +564,9 @@ export function findLatestDramaticBeat(
   for (let i = recentBeats.length - 1; i >= 0; i--) {
     const beat = recentBeats[i]!;
     if (!DRAMATIC_KINDS.has(beat.kind)) continue;
-    // When the Mission Console is open, it already renders the Action Card stage directly.
-    if (drawerOpen && beat.kind === "mission.action_card_drawn") continue;
+    // When the Mission Console is open, it already renders the Action Card stage directly;
+    // don't fall back to a stale earlier beat from before the card draw.
+    if (drawerOpen && beat.kind === "mission.action_card_drawn") return null;
     return beat;
   }
   return null;

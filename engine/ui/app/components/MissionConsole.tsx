@@ -307,7 +307,10 @@ function extractMissionDraws(
         completedCodes: [],
         blockedByLoyalty: false,
       });
-    } else if (ev.kind === "mission.letter_ignored_loyalty" || ev.kind === "mission.letter_ignored") {
+    } else if (
+      (ev.kind === "mission.letter_ignored_loyalty" || ev.kind === "mission.letter_ignored") &&
+      (!ev.data["environId"] || ev.data["environId"] === environId)
+    ) {
       const latest = drawn.at(-1);
       if (latest) {
         drawn[drawn.length - 1] = { ...latest, blockedByLoyalty: true };
@@ -355,6 +358,10 @@ export function DrawnCardBanner({
   }, [environId, seededEvents, playbackLog, catalog]);
 
   if (!latest) return null;
+  const promptEventId = typeof prompt.context["eventId"] === "string" ? prompt.context["eventId"] : null;
+  const isCardTrigger = prompt.kind === "item.respond" && prompt.context["trigger"] === "on_action_card_drawn";
+  if (!isCardTrigger && promptEventId !== null && latest.eventId !== promptEventId) return null;
+  if (!isCardTrigger && promptEventId === null && prompt.kind === "missions.chooseTarget") return null;
   const section = latest.cardDef?.[latest.actionSection];
   const eventSummary = section ? effectsText(section.event.effects) : "";
   const totalDeck = catalog.actionCards?.length ?? 30;
@@ -434,6 +441,12 @@ export function MissionConsole({
   useLayoutEffect(() => {
     setInspectedCardIdx(null);
   }, [drawnCards.length, env?.id]);
+  const cards = catalog.actionCards;
+  const cardById = useMemo(() => {
+    const map = new Map<string, { def: ActionCardDef; num: number }>();
+    (cards ?? []).forEach((def, idx) => map.set(def.id, { def, num: idx + 1 }));
+    return map;
+  }, [cards]);
 
   if (!area || !planet || !world || !env) return null;
 
@@ -443,7 +456,6 @@ export function MissionConsole({
   const count = ctx["drawCount"];
   const limit = ctx["drawLimit"];
   const hasCursor = typeof count === "number" && typeof limit === "number";
-  const cards = catalog.actionCards;
   const totalDeck = cards?.length ?? 30;
   const uprising = groups.some(g => g.role === "insurgent" && g.missionCode === "R");
   const blocked = uprising && planet.loyalty !== -2 && planet.loyalty != null;
@@ -469,11 +481,6 @@ export function MissionConsole({
   const shownSection = shownCard?.cardDef?.[shownCard.actionSection];
   const shownEventDesc = shownSection ? effectsText(shownSection.event.effects) : "";
   const latestBonus = bonusBatches.at(-1) ?? null;
-  const cardById = useMemo(() => {
-    const map = new Map<string, { def: ActionCardDef; num: number }>();
-    (cards ?? []).forEach((def, idx) => map.set(def.id, { def, num: idx + 1 }));
-    return map;
-  }, [cards]);
 
   return (
     <section class="sp-mission-console" aria-label="Mission progress" data-testid="mission-console">

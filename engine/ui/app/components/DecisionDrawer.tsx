@@ -1102,7 +1102,7 @@ export function DecisionDrawer({
                   />
                 ) : board?.desc.step === "confirm_or_add" && Array.isArray(board.draft["assignments"]) &&
                   board.draft["assignments"].length > 0 ? (
-                  <p class="sp-muted">All eligible operatives in this environ are assigned. Edit or remove a group under Review orders, or commit below.</p>
+                  <p class="sp-muted">No additional mission groups can be added here. Edit or remove a group under Review orders, or commit below.</p>
                 ) : (
                   <div data-testid="live-legal-ready">
                     {lastComposedOptionLabel ??

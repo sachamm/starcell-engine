@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { Role, SeatClient } from "../../engine/core/client.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
+import { createIntentKernel } from "../../engine/rules/legal/index.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
 import { buildFieldLog } from "../../engine/ui/view-model/field-log.js";
 import { formatBeatSummary, type PlaybackLogEntry } from "../../engine/ui/view-model/playback.js";
@@ -82,7 +84,18 @@ test("formatBeatSummary formats action card draws, bonus batches, and combat rol
     attackerWounds: 0,
     captures: 1,
   }, catalog);
-  assert.match(opRoll, /Operative combat Round 2 \(\+1\): rolls 5\/2 — defender 4W, attacker 0W, 1 captured/);
+  assert.match(opRoll, /Operative combat Round 2 \(\+1\): rolls 5\/2 — allocate 4W to defenders/);
+
+  const opResolved = formatBeatSummary("opcombat.round_resolved", {
+    round: 2,
+    column: "+1",
+    attackerRoll: 5,
+    defenderRoll: 2,
+    defenderWounds: 4,
+    attackerWounds: 0,
+    captures: 1,
+  }, catalog);
+  assert.match(opResolved, /Operative combat Round 2 \(\+1\): rolls 5\/2 — defender 4W, attacker 0W, 1 captured/);
 
   const milRoll = formatBeatSummary("combat.resolved", {
     environId: "env_04",
@@ -92,4 +105,69 @@ test("formatBeatSummary formats action card draws, bonus batches, and combat rol
     defenderLossPoints: 3,
   }, catalog);
   assert.match(milRoll, /Military combat.*rolled 4 \(2-1\) — attacker 1 SP, defender 3 SP losses/);
+});
+
+test("live engine emits mission.action_card_drawn with 1-based cardNumber matching catalog.actionCards", async () => {
+  const loaded = loadCampaignPackFromDir("examples/minimal-sandbox");
+  assert.equal(loaded.ok, true);
+  const session = createStarSystemSession(loaded.value, "scn_spark", "mission-7");
+  const intentKernel = createIntentKernel();
+
+  // Drive through setup/movement/rearrange/assign to first ordinary Action Card draw
+  const stepRole = async (client: SeatClient<Role>) => {
+    const view = await client.getView();
+    const prompt = view.observed.visiblePrompts?.[0];
+    if (!prompt) return false;
+    const legal = intentKernel.legalFor(view.observed, prompt, view.catalog);
+    let action = legal.mode === "enumerated" ? legal.actions[0] ?? null : null;
+    if (legal.mode === "composed") {
+      if (prompt.kind === "missions.assign") {
+        const env = view.observed.planets?.flatMap(p => p.environs).find(e =>
+          e.operatives.some(o => o.role === view.observed.viewerRole && o.lane === "mission_stack"),
+        );
+        const ops = env?.operatives
+          .filter(o => o.role === view.observed.viewerRole && o.lane === "mission_stack")
+          .map(o => o.id) ?? [];
+        action = env && ops.length
+          ? { kind: "missions.assign", payload: { assignments: [{ environId: env.id, missionCode: "D", memberIds: ops }] } }
+          : legal.builder.build({});
+      } else {
+        let draft: Record<string, unknown> = {};
+        for (let depth = 0; depth < 6; depth++) {
+          const desc = legal.builder.describe(draft);
+          if (desc.canCommit && !(prompt.kind === "ops.move" && depth === 0 && desc.options.some(o => o.enabled && o.id !== "end_movement"))) {
+            action = legal.builder.build(draft);
+            break;
+          }
+          const opt = (prompt.kind === "ops.move"
+            ? desc.options.find(o => o.enabled && o.id !== "end_movement")
+            : undefined) ?? desc.options.find(o => o.enabled);
+          if (!opt) break;
+          draft = { ...draft, ...(opt.data ?? {}) };
+        }
+      }
+    } else if (prompt.kind === "missions.drawOrStop") {
+      action = legal.actions.find(a => a.payload["decision"] === "draw") ?? action;
+    }
+    if (!action) return false;
+    const res = await client.submit({ expectedView: view.view, promptId: prompt.promptId, action });
+    return res.ok;
+  };
+
+  for (let i = 0; i < 40; i++) {
+    const insView = await session.insurgentClient.getView();
+    const evs = await session.insurgentClient.getEvents(0);
+    const drawn = evs.find(e => e.kind === "mission.action_card_drawn");
+    if (drawn) {
+      const cardId = drawn.data["cardId"];
+      const expectedNum = (insView.catalog.actionCards?.findIndex(c => c.id === cardId) ?? -2) + 1;
+      assert.equal(drawn.data["cardNumber"], expectedNum);
+      assert.equal(drawn.data["drawNumber"], 1);
+      assert.ok(Array.isArray(drawn.data["letters"]));
+      return;
+    }
+    const progressed = (await stepRole(session.insurgentClient)) || (await stepRole(session.hegemonyClient));
+    if (!progressed) break;
+  }
+  assert.fail("Expected mission.action_card_drawn event to be emitted during live draw");
 });
