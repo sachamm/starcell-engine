@@ -26,6 +26,35 @@ test("orbital sectors, location rows, list and inspector share one selection wit
   await expect(sequence).toHaveAttribute("data-submit-seq", "0");
 });
 
+test("roster shows only the tooltip for the current operative, ship or possession", async ({ page }) => {
+  await page.goto("/?mode=fixtures&preset=u1_orbital");
+  await page.getByRole("tab", { name: "Roster" }).click();
+  const card = page.locator(".sp-roster-card").first();
+  const name = card.getByText("Kaelen Voss", { exact: true });
+  const shield = card.getByText("Personal Deflector Shield", { exact: true });
+  const titles = page.getByRole("tooltip").locator(".sp-tooltip-title");
+
+  await name.hover();
+  await expect(titles).toHaveText(["Kaelen Voss"]);
+  await shield.hover();
+  await expect(titles).toHaveText(["Personal Deflector Shield"]);
+  await card.getByText(/^Ship: Courier Skiff/).hover();
+  await expect(titles).toHaveText(["Courier Skiff"]);
+  await name.hover();
+  await expect(titles).toHaveText(["Kaelen Voss"]);
+
+  // Switch between focus and hover without moving focus off the character first.
+  await card.locator(".sp-roster-summary").focus();
+  await shield.hover();
+  await expect(titles).toHaveText(["Personal Deflector Shield"]);
+  await page.keyboard.press("Tab");
+  await expect(titles).toHaveText(["Courier Skiff"]);
+  await page.keyboard.press("Tab");
+  await expect(titles).toHaveText(["Personal Deflector Shield"]);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+});
+
 test("compact inspector opens from a location and restores keyboard focus", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?mode=fixtures&preset=u1_orbital");

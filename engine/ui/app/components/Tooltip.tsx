@@ -1,5 +1,5 @@
-import type { ComponentChildren } from "preact";
-import { useEffect, useId, useRef, useState } from "preact/hooks";
+import type { ComponentChildren, RefObject } from "preact";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { TooltipContent } from "../../view-model/rules-glossary.js";
 
 export interface TooltipProps {
@@ -7,6 +7,8 @@ export interface TooltipProps {
   readonly enabled?: boolean;
   readonly children: ComponentChildren;
   readonly className?: string;
+  readonly focusable?: boolean;
+  readonly group?: RefObject<(() => void) | null>;
 }
 
 /**
@@ -18,6 +20,8 @@ export function Tooltip({
   enabled = true,
   children,
   className = "",
+  focusable = false,
+  group,
 }: TooltipProps) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ readonly left: number; readonly top: number }>({
@@ -29,11 +33,23 @@ export function Tooltip({
   const cardRef = useRef<HTMLDivElement | null>(null);
   const tipId = useId();
 
-  const clearTimer = () => {
+  const clearTimer = useCallback(() => {
     if (timerRef.current !== null && typeof window !== "undefined") {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+  }, []);
+
+  const hide = useCallback(() => {
+    clearTimer();
+    setOpen(false);
+  }, [clearTimer]);
+
+  // A keyboard focus change can supersede a hover while the pointer stays still.
+  const claimGroup = () => {
+    if (!group || group.current === hide) return;
+    group.current?.();
+    group.current = hide;
   };
 
   const computePos = () => {
@@ -53,6 +69,7 @@ export function Tooltip({
 
   const showDelayed = () => {
     if (!enabled || content === null || content === undefined) return;
+    claimGroup();
     clearTimer();
     if (typeof window === "undefined") {
       setOpen(true);
@@ -66,6 +83,7 @@ export function Tooltip({
 
   const showNow = () => {
     if (!enabled || content === null || content === undefined) return;
+    claimGroup();
     clearTimer();
     setOpen(true);
     if (typeof window !== "undefined") {
@@ -73,12 +91,7 @@ export function Tooltip({
     }
   };
 
-  const hide = () => {
-    clearTimer();
-    setOpen(false);
-  };
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -87,9 +100,12 @@ export function Tooltip({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open]);
+  }, [open, hide]);
 
-  useEffect(() => () => clearTimer(), []);
+  useEffect(() => () => {
+    clearTimer();
+    if (group?.current === hide) group.current = null;
+  }, [clearTimer, group, hide]);
 
   if (!enabled || content === null || content === undefined) {
     return <span class={`sp-tip-anchor ${className}`}>{children}</span>;
@@ -99,6 +115,7 @@ export function Tooltip({
     <span
       ref={anchorRef}
       class={`sp-tip-anchor ${className}`}
+      tabIndex={focusable ? 0 : undefined}
       aria-describedby={open ? tipId : undefined}
       onMouseEnter={showDelayed}
       onMouseLeave={hide}
