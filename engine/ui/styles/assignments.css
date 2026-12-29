@@ -1,0 +1,125 @@
+/* Shared interaction surface for team, gear and flight orders. */
+.sp-assignment,
+.sp-flight-source {
+  --sea: #82e2d3;
+  margin: 12px 0;
+  container-type: inline-size;
+  font-size: .95rem;
+}
+.sp-assignment p { color: var(--sp-text-muted); margin: 3px 0 10px; }
+.sp-assignment p.sp-assignment-warning { color: var(--sp-alert); }
+.sp-assignment small,
+.sp-flight-source span {
+  display: block;
+  color: var(--sp-text-muted);
+  font-size: .86rem;
+}
+.sp-assignment h4 {
+  margin: 0;
+  padding: 4px 2px 6px;
+  font-size: .94rem;
+  color: var(--sp-gold);
+}
+.sp-assignment h4 span { float: right; font-family: var(--sp-font-mono); }
+.sp-team-lanes { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px; }
+.sp-team-lane, .sp-gear-supply {
+  border: 1px dashed var(--sp-border-strong);
+  background: var(--sp-canvas);
+  border-radius: 6px;
+  padding: 6px;
+  min-height: 100px;
+}
+.sp-team-lane:last-child h4 { color: var(--sea); }
+.sp-team-empty { margin: 12px 0; text-align: center; }
+.sp-member-card {
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-border);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.sp-member-card + .sp-member-card { margin-top: 5px; }
+.sp-member-card:focus-within { outline: 2px solid var(--sp-focus); }
+.sp-member-card button,
+.sp-gear-owner > button {
+  width: 100%;
+  justify-content: space-between;
+  background: transparent;
+  font-size: inherit;
+  padding: 6px;
+  text-align: left;
+  border: 0;
+  white-space: normal;
+}
+.sp-member-card button:focus-visible { outline-offset: -2px; }
+.sp-member-card button > span:last-child { color: var(--sea); font-size: 1.15rem; }
+.sp-member-card > small { padding: 0 6px 5px; }
+.sp-assignment-id { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.sp-assignment-id img { flex-shrink: 0; border-radius: 4px; object-fit: cover; }
+.sp-assignment-id small { font: .8rem/1.4 var(--sp-font-mono); margin-top: 3px; }
+.sp-member-card button.sp-make-lead,
+.sp-team-lead {
+  display: block;
+  min-height: 26px;
+  padding: 4px;
+  width: 100%;
+  text-align: center;
+  font-size: .86rem;
+  background: var(--sp-panel);
+  color: var(--sp-text-muted);
+}
+.sp-team-lead { color: var(--sea); font-weight: 600; }
+.sp-assignment .sp-add-team {
+  width: 100%;
+  color: var(--sea);
+  border-color: var(--sea);
+  margin: 10px 0;
+  font-weight: 600;
+}
+.sp-orders .sp-quick-picks { display: flex; flex-wrap: wrap; gap: 6px; }
+.sp-orders .sp-quick-picks button { font-size: .91rem; padding: 6px 9px; min-height: 34px; }
+.sp-quick-picks button::after { display: none; }
+.sp-gear-help {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--sp-panel);
+  padding: 6px 0;
+  color: var(--sea);
+}
+.sp-gear-group + .sp-gear-group { margin-top: 16px; }
+.sp-gear-owner {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  align-items: stretch;
+  background: var(--sp-surface);
+  border-radius: 5px;
+  border: 1px solid var(--sp-border);
+  margin-top: 6px;
+}
+.sp-gear-owner > button { flex-direction: column; align-items: start; justify-content: center; }
+.sp-gear-owner > button:disabled { opacity: 1; cursor: default; }
+.sp-gear-owner[data-eligible="true"] { border-color: var(--sea); }
+.sp-gear-owner[data-eligible="true"] > button > small { color: var(--sea); }
+.sp-gear-items { display: flex; gap: 5px; flex-wrap: wrap; padding: 6px; align-items: center; }
+.sp-gear-token { padding: 4px 8px; font-size: .9rem; text-align: left; background: var(--sp-canvas); }
+.sp-gear-token :is(svg,img) { color: var(--sea); flex: none; }
+.sp-gear-token small { text-transform: capitalize; }
+.sp-gear-items .sp-gear-token:disabled { opacity: .85; }
+.sp-gear-token[aria-pressed="true"] { color: var(--sp-gold); border-color: currentColor; }
+.sp-flight-source {
+  border: 1px dashed var(--sea);
+  border-radius: 5px;
+  padding: 10px 12px;
+  background: var(--sp-canvas);
+  color: var(--sea);
+}
+@container (max-width: 300px) {
+  .sp-assignment-id :is(img, .sp-painted-face) { display: none; }
+  .sp-team-lanes { gap: 4px; }
+  .sp-team-lane { padding: 4px; }
+  .sp-member-card button { gap: 2px; }
+  .sp-gear-owner { grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
+@container (max-width: 280px) {
+  .sp-team-lanes, .sp-gear-owner { grid-template-columns: minmax(0,1fr); }
+}

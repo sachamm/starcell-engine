@@ -340,6 +340,14 @@ test("military stacking cap enforces <= Size while operatives have no stacking c
   assert.equal(rUncontrolled.accepted, false);
 
   // Place u2 into env_a2 -> accepted
+  // A manual decision takes precedence when completing the rest of a draft.
+  const split = assignTokenToEnviron(draft, roster, observed, catalog, { kind: "operative", id: "op_1" }, "env_a1").draft;
+  const completed = autoDeployForces(observed, catalog, roster, split);
+  assert.deepEqual(completed.unitAssignments, { u1: "env_a1", u2: "env_a2" });
+  assert.equal(completed.operativeAssignments["op_1"], "env_a1");
+  assert.equal(completed.operativeAssignments["op_2"], "env_a2");
+  assert.deepEqual(undoDeploymentStep(completed), split);
+
   const r3 = assignTokenToEnviron(draft, roster, observed, catalog, { kind: "unit", id: "u2" }, "env_a2");
   assert.equal(r3.accepted, true);
   draft = r3.draft;

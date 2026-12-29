@@ -85,7 +85,7 @@ export const DECISION_PRESENTATION = {
     surface: "map",
     inlineItemPanel: false,
     previews: ["previewReorganization"],
-    passLabel: "Confirm Stacks",
+    passLabel: "Keep Current Stacks",
     consequenceKeys: ["dual_lane_split", "stacking_limit", "mission_stack_contagion"],
     fixtureId: "fixture_ops_reorganize",
     slice: "U2",
@@ -796,7 +796,7 @@ export const DECISION_COPY: Readonly<Record<DecisionKind, DecisionCopy>> = {
   "setup.assignPossessions": {
     title: "Assign Starting Possessions",
     commitLabel: "Confirm Possession Assignment",
-    description: "Distribute initial equipment and transports to your starting operatives.",
+    description: "Choose who carries each item. Ships stay with their starting pilots.",
   },
   "turn.heal": {
     title: "Start-of-Turn Active Healing",

@@ -65,7 +65,6 @@ export function TutorialOverlay({
 
   return (
     <aside
-      key={chapter.id + activePrompt?.promptId}
       class="sp-tutorial-coach"
       role="region"
       aria-label={`Guided Tutorial Step ${chapter.number} of ${TUTORIAL_CHAPTERS.length}: ${chapter.title}`}

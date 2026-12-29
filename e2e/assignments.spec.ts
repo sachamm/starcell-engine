@@ -1,0 +1,127 @@
+import { expect, test, type Page } from "@playwright/test";
+
+async function start(page: Page, scenario = "scn_spark") {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`/?mode=live&scenario=${scenario}&role=insurgent&seed=e2e-start-rebellion-1`);
+  await page.getByLabel("Playback Speed").selectOption("Instant");
+}
+
+async function orders(page: Page) {
+  const drawer = page.getByTestId("decision-drawer");
+  if (!(await drawer.isVisible())) {
+    await page.locator("footer.sp-action-bar button.sp-btn-primary").click();
+  }
+  await expect(drawer).toBeVisible();
+  return drawer;
+}
+
+async function submit(page: Page) {
+  const drawer = page.getByTestId("decision-drawer");
+  await drawer.locator(".sp-orders-commit button").click();
+  await expect(drawer).toBeHidden();
+  await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
+}
+
+test("starting gear can be dragged, reassigned by keyboard and undone before submission", async ({ page }) => {
+  await start(page);
+  await page.getByRole("button", { name: "Assign gear", exact: true }).click();
+  await expect(page.getByTestId("action-bar-summary")).toContainText("setup.assignPossessions");
+  const drawer = await orders(page);
+  const board = drawer.getByTestId("assign-possessions-board");
+  const item = board.locator('[data-gear="item-field_medikit"]');
+  const origin = board.locator('[data-recipient="op_ins_02"]');
+  const target = board.locator('[data-recipient="op_ins_03"]');
+  await expect(origin).toContainText("Field Medikit");
+  await item.dragTo(target);
+  await expect(target).toContainText("Field Medikit");
+  await drawer.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(origin).toContainText("Field Medikit");
+  await item.press("Enter");
+  await target.locator(":scope > button").press("Enter");
+  await expect(target).toContainText("Field Medikit");
+  await expect(item).toBeFocused();
+  await expect(drawer.getByLabel("Review order")).toContainText("Field Medikit");
+  await submit(page);
+  await expect(page.getByTestId("action-bar-summary")).toContainText("ops.begin_movement");
+});
+
+test("equipment transfers and custom mission teams share the live order builder", async ({ page }) => {
+  await start(page);
+  await page.getByTestId("deployment-confirm-btn").click();
+  await page.getByRole("button", { name: "Confirm Movement Start" }).click();
+  const drawer = await orders(page);
+  const options = drawer.getByTestId("live-legal-options");
+  await expect(drawer).not.toHaveAttribute("aria-modal", "true");
+  await drawer.getByTestId("landing-party").dragTo(page.locator('.sp-location[data-move-target="env_04"]'));
+  await expect(drawer.getByLabel("Review order")).toContainText("Deep Cavern Network");
+  await submit(page);
+  await page.getByRole("button", { name: "End Movement", exact: true }).click();
+
+  const ready = drawer.getByTestId("team-available");
+  const assigned = drawer.getByTestId("team-assigned");
+  await orders(page);
+  const gear = drawer.getByTestId("assign-possessions-board");
+  const recipient = gear.locator('[data-recipient="op_ins_03"]');
+  await gear.locator('[data-gear="item-field_medikit"]').dragTo(recipient);
+  await expect(recipient).toContainText("Field Medikit");
+  await submit(page);
+
+  await orders(page);
+  await options.getByRole("button", { name: /^D\s*—\s*Diplomacy/ }).click();
+  await ready.locator("button[data-member]").first().dragTo(assigned);
+  await expect(assigned.locator("button[data-member]")).toHaveCount(1);
+  await ready.locator("button[data-member]").first().press("Enter");
+  await expect(assigned.locator("button[data-member]")).toHaveCount(2);
+  await assigned.getByRole("button", { name: /^Make .* team lead/ }).click();
+  await page.getByRole("button", { name: "Return to board" }).click();
+  await expect(drawer).toBeHidden();
+  await orders(page);
+  await expect(assigned.locator("button[data-member]")).toHaveCount(2);
+  await drawer.getByRole("button", { name: /Add team · 2/ }).click();
+  await expect(drawer.getByTestId("composed-draft-summary")).toContainText(/Diplomacy.*Envoy Solis, Commander Vega/);
+  await drawer.getByRole("button", { name: /Add Another Mission Group/ }).click();
+  await options.getByRole("button", { name: /^S\s*—\s*Sabotage/ }).click();
+  await expect(ready.locator("button[data-member]")).toHaveCount(3);
+  await options.getByRole("button", { name: /All Remaining/ }).click();
+  await submit(page);
+  await expect(page.getByTestId("aria-live-region")).toContainText("Submitted missions.assign");
+});
+
+test("an operative can change stacks and return to mission-ready status", async ({ page }) => {
+  await start(page, "scn_flashpoint");
+  const drawer = await orders(page);
+  await drawer.getByTestId("live-legal-options").getByRole("button", { name: /Deep Cavern Network/ }).first().click();
+  await submit(page);
+  await page.getByRole("button", { name: "Confirm Movement Start" }).click();
+  await page.getByRole("button", { name: "End Movement", exact: true }).click();
+  await orders(page);
+  const ready = drawer.getByTestId("team-available");
+  const assigned = drawer.getByTestId("team-assigned");
+  await expect(ready.locator("button[data-member]")).toHaveCount(5);
+  await ready.locator("button[data-member]").first().dragTo(assigned);
+  await expect(assigned.locator("button[data-member]")).toHaveCount(1);
+  await expect(page.locator("footer.sp-action-bar").getByRole("button", { name: /Stacks/ })).toHaveCount(0);
+  await assigned.locator("button[data-member]").press("Enter");
+  await expect(ready.locator("button[data-member]")).toHaveCount(5);
+  await submit(page);
+});
+
+test("an interplanetary flight can leave a passenger behind while preserving the pilot", async ({ page }) => {
+  await start(page, "scn_flashpoint");
+  const drawer = await orders(page);
+  const options = drawer.getByTestId("live-legal-options");
+  await options.getByRole("button", { name: /Deep Cavern Network/ }).first().click();
+  await submit(page);
+  await page.getByRole("button", { name: "Confirm Movement Start" }).click();
+  await orders(page);
+  await options.getByRole("button", { name: /Fly .*Citadel Concourse/i }).first().click();
+  const manifest = drawer.getByTestId("boarding-party");
+  await expect(manifest).toContainText("Pilot");
+  const flying = manifest.getByTestId("team-assigned").locator("button[data-member]");
+  const count = await flying.count();
+  expect(count).toBeGreaterThan(0);
+  await flying.first().dragTo(manifest.getByTestId("team-available"));
+  await expect(flying).toHaveCount(count - 1);
+  await submit(page);
+  await expect(page.getByTestId("aria-live-region")).toContainText("Submitted ops.move");
+});

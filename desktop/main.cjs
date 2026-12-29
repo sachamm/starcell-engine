@@ -153,6 +153,8 @@ function createMainWindow() {
   const allowedIndexUrl = pathToFileURL(indexPath).href;
 
   mainWindow = new BrowserWindow({
+    // Preserve the inspector at the 1280px layout breakpoint on framed windows.
+    useContentSize: true,
     width: 1280,
     height: 800,
     minWidth: 1024,

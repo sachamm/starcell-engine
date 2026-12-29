@@ -30,13 +30,13 @@ export function SaveSlotsModal({
   onClose,
 }: SaveSlotsModalProps) {
   const modalRef = useRef<HTMLDivElement | null>(null);
-  const [confirmOverwriteSlot, setConfirmOverwriteSlot] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ id: string; action: "delete" | "overwrite" } | null>(null);
 
   useModalFocusTrap(open, modalRef, onClose, null, null);
 
   useEffect(() => {
     if (!open) {
-      setConfirmOverwriteSlot(null);
+      setPending(null);
     }
   }, [open]);
 
@@ -72,8 +72,7 @@ export function SaveSlotsModal({
         </header>
 
         <p class="sp-muted" style="margin:0;font-size:12px;">
-          Saves are stored locally with spoiler-resistant encoding. You can also export or import
-          `.scsave` files for backups or moving between machines.
+          Each save records confirmed orders on this device. Export a .scsave file to keep a backup.
         </p>
 
         <div class="sp-save-grid">
@@ -81,7 +80,7 @@ export function SaveSlotsModal({
             const isAuto = slotId === AUTOSAVE_SLOT_ID;
             const label = isAuto ? "Autosave" : `Slot ${idx}`;
             const meta = slotById.get(slotId) ?? null;
-            const isConfirming = confirmOverwriteSlot === slotId;
+            const isConfirming = pending?.id === slotId;
 
             return (
               <div key={slotId} class="sp-save-slot-card">
@@ -101,7 +100,7 @@ export function SaveSlotsModal({
                 )}
 
                 <div class="sp-chip-row" style="margin-top:auto;">
-                  {meta !== null && (
+                  {!isConfirming && meta !== null && (
                     <button
                       type="button"
                       class="sp-btn-xs sp-btn-primary"
@@ -111,23 +110,24 @@ export function SaveSlotsModal({
                     </button>
                   )}
 
-                  {canSaveCurrent && !isAuto && (
+                  {(isConfirming || (canSaveCurrent && !isAuto)) && (
                     isConfirming ? (
                       <>
                         <button
                           type="button"
                           class="sp-btn-xs sp-btn-alert"
                           onClick={() => {
-                            setConfirmOverwriteSlot(null);
-                            onSaveToSlot(slotId, label, true);
+                            setPending(null);
+                            if (pending.action === "delete") onDeleteSlot(slotId);
+                            else onSaveToSlot(slotId, label, true);
                           }}
                         >
-                          Confirm Overwrite
+                          {pending.action === "delete" ? "Confirm Delete" : "Confirm Overwrite"}
                         </button>
                         <button
                           type="button"
                           class="sp-btn-xs"
-                          onClick={() => setConfirmOverwriteSlot(null)}
+                          onClick={() => setPending(null)}
                         >
                           Cancel
                         </button>
@@ -138,7 +138,7 @@ export function SaveSlotsModal({
                         class="sp-btn-xs"
                         onClick={() => {
                           if (meta !== null) {
-                            setConfirmOverwriteSlot(slotId);
+                            setPending({ id: slotId, action: "overwrite" });
                           } else {
                             onSaveToSlot(slotId, label, false);
                           }
@@ -149,12 +149,12 @@ export function SaveSlotsModal({
                     )
                   )}
 
-                  {meta !== null && (
+                  {!isConfirming && meta !== null && (
                     <button
                       type="button"
                       class="sp-btn-xs"
                       aria-label={`Delete ${label}`}
-                      onClick={() => onDeleteSlot(slotId)}
+                      onClick={() => setPending({ id: slotId, action: "delete" })}
                     >
                       Delete
                     </button>
@@ -177,7 +177,7 @@ export function SaveSlotsModal({
             </div>
           ) : (
             <span class="sp-muted" style="font-size:12px;">
-              Start or load an operation to export or import `.scsave` files.
+              Start or load an operation to transfer a .scsave file.
             </span>
           )}
         </footer>

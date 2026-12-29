@@ -1,6 +1,6 @@
 import { useRef } from "preact/hooks";
 import { PLAYBACK_SPEEDS, type PlaybackSpeed } from "../../view-model/playback.js";
-import type { AudioPrefs } from "../audio.js";
+import { scores, type AudioPrefs } from "../audio.js";
 import type { ShortcutMap } from "./HelpDialog.js";
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
 
@@ -11,6 +11,10 @@ export interface SettingsModalProps {
   readonly tooltipsEnabled: boolean;
   readonly shortcutsEnabled: boolean;
   readonly shortcuts: ShortcutMap;
+  readonly illustrated: boolean;
+  readonly onChangeArtwork: (enabled: boolean) => void;
+  readonly onChangeScore: (score: AudioPrefs["score"]) => void;
+  readonly onChangeMusic: (volume: number) => void;
   readonly onChangeAudioMuted: (muted: boolean) => void;
   readonly onChangeAudioVolume: (volume: number) => void;
   readonly onChangePlaybackSpeed: (speed: PlaybackSpeed) => void;
@@ -27,6 +31,10 @@ export function SettingsModal({
   tooltipsEnabled,
   shortcutsEnabled,
   shortcuts,
+  illustrated,
+  onChangeArtwork,
+  onChangeScore,
+  onChangeMusic,
   onChangeAudioMuted,
   onChangeAudioVolume,
   onChangePlaybackSpeed,
@@ -52,7 +60,7 @@ export function SettingsModal({
     >
       <div
         ref={modalRef}
-        class="sp-modal"
+        class="sp-modal sp-preferences"
         role="dialog"
         aria-modal="true"
         aria-labelledby="sp-settings-title"
@@ -69,13 +77,21 @@ export function SettingsModal({
 
         <section class="sp-section">
           <h4>Audio</h4>
+          <label>
+            Soundtrack
+            <select aria-label="Soundtrack" value={audioPrefs.score}
+              onChange={e => onChangeScore(e.currentTarget.value as AudioPrefs["score"])}>
+              <option value="Adaptive">Follow the action</option>
+              {Object.keys(scores).map(name => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
           <label style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;">
             <input
               type="checkbox"
               checked={audioPrefs.muted}
               onChange={(e) => onChangeAudioMuted((e.currentTarget as HTMLInputElement).checked)}
             />
-            <span>Mute procedural UI &amp; cue audio</span>
+            <span>Mute all audio</span>
           </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
             <span>Master Volume ({Math.round(audioPrefs.volume * 100)}%)</span>
@@ -91,10 +107,19 @@ export function SettingsModal({
               }
             />
           </label>
+          <label style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+            <span>Music ({Math.round(audioPrefs.musicVolume * 100)}%)</span>
+            <input aria-label="Music Volume" type="range" min="0" max="1" step="0.05"
+              value={audioPrefs.musicVolume} onInput={e => onChangeMusic(e.currentTarget.valueAsNumber)} />
+          </label>
         </section>
 
         <section class="sp-section">
-          <h4>Gameplay &amp; Tooltips</h4>
+          <h4>Presentation</h4>
+          <label>
+            <input type="checkbox" checked={illustrated} onChange={e => onChangeArtwork(e.currentTarget.checked)} />
+            Illustrated portraits and briefings
+          </label>
           <label style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
             <span>Playback Speed</span>
             <select
@@ -123,6 +148,7 @@ export function SettingsModal({
 
         <section class="sp-section">
           <h4>Keyboard Shortcuts</h4>
+          <p class="sp-muted">Select a key and type its replacement. Reusing a key swaps the two commands.</p>
           <label style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;">
             <input
               type="checkbox"
@@ -147,6 +173,7 @@ export function SettingsModal({
               <span>{label}</span>
               <input
                 type="text"
+                onFocus={e => e.currentTarget.select()}
                 maxLength={1}
                 style="width:52px;text-align:center;"
                 aria-label={`${label} shortcut`}

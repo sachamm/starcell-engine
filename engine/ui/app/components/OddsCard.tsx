@@ -18,6 +18,15 @@ export function OddsCard({
 }: OddsCardProps) {
   const { outcomeBar, knowledge, working, commitAction } = model;
   const incomplete = knowledge.tier === "unknown";
+  // Avoid repeating identical outcome probabilities already shown in the segment legend.
+  const segmentPrefixes = outcomeBar.segments.map((seg) => seg.label.toLowerCase());
+  const visibleConsequences = outcomeBar.segments.length > 0
+    ? model.consequences.filter((line) => {
+        const lower = line.toLowerCase();
+        return !segmentPrefixes.some((prefix) =>
+          lower.startsWith(prefix) && lower.includes("%") && lower.includes("("));
+      })
+    : model.consequences;
   return (
     <section class="sp-odds-card" aria-label="Order forecast">
       {incomplete && (
@@ -54,28 +63,33 @@ export function OddsCard({
               </div>
               <dl class="sp-orders-odds">
                 {outcomeBar.segments.map((seg) => (
-                  <div key={seg.label}>
+                  <div key={seg.label} data-zero={seg.percentage === 0}>
                     <dt>
                       <i class={`sp-odds-bar-seg-${seg.tone}`} />
                       {seg.label}
                     </dt>
                     <dd>
-                      {seg.percentage}% <span class="sp-muted">({seg.fractionText})</span>
+                      {seg.percentage}%
+                      {seg.percentage > 0 && seg.fractionText && (
+                        <> <span class="sp-muted">({seg.fractionText})</span></>
+                      )}
                     </dd>
                   </div>
                 ))}
               </dl>
             </div>
           )}
-          <ul class="sp-orders-effects">
-            {model.consequences.map((line, idx) => (
-              <li key={idx}>
-                {line
-                  .replace(" (consumes 0 RNG draws)", " (no roll)")
-                  .replace("Base repair parity:", "Base repairs:")}
-              </li>
-            ))}
-          </ul>
+          {visibleConsequences.length > 0 && (
+            <ul class="sp-orders-effects">
+              {visibleConsequences.map((line, idx) => (
+                <li key={idx}>
+                  {line
+                    .replace(" (consumes 0 RNG draws)", " (no roll)")
+                    .replace("Base repair parity:", "Base repairs:")}
+                </li>
+              ))}
+            </ul>
+          )}
           <details>
             <summary>How it works · {working.finalTarget}</summary>
             <p>{working.baseLabel}</p>
@@ -100,7 +114,7 @@ export function OddsCard({
       {!hideCommitButton && onCommit !== undefined && (
         <div class="sp-orders-commit">
           {!commitAction.enabled && commitAction.disabledReason && (
-            <p class="sp-muted">{commitAction.disabledReason}</p>
+            <p class="sp-muted sp-commit-hint">{commitAction.disabledReason}</p>
           )}
           <button
             type="button"

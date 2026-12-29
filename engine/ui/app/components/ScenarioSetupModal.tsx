@@ -1,3 +1,4 @@
+import { ScenarioArt } from "./Artwork.js";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { CampaignPack } from "../../../core/campaign.js";
 import type { PublicScenarioSummary } from "../../../core/catalog.js";
@@ -27,6 +28,7 @@ export interface ScenarioSetupModalProps {
   readonly assetMap: Readonly<Record<string, string>>;
   readonly variantCatalog: readonly UiVariantMeta[];
   readonly initialConfig: ScenarioSetupConfig;
+  readonly onLaunch: (config: ScenarioSetupConfig) => void;
   readonly onProceedToBriefing: (config: ScenarioSetupConfig) => void;
   readonly onClose: () => void;
 }
@@ -61,6 +63,7 @@ export function ScenarioSetupModal({
   assetMap,
   variantCatalog,
   initialConfig,
+  onLaunch,
   onProceedToBriefing,
   onClose,
 }: ScenarioSetupModalProps) {
@@ -111,6 +114,11 @@ export function ScenarioSetupModal({
   const playableStarSystemScenarios = scenarios.filter((s) => s.playable);
   const selectedScenario =
     playableStarSystemScenarios.find((s) => s.id === scenarioId) ?? playableStarSystemScenarios[0];
+
+  const config = selectedScenario && {
+    scenarioId: selectedScenario.id, role, aiDifficulty, aiPersonality,
+    seed: seed.trim(), tutorialEnabled, rulesetOverrides: overrides,
+  };
 
   const provMapPath =
     scenarios.find((s) => s.tier === "province")?.assetRefs?.scenarioMap ??
@@ -203,9 +211,8 @@ export function ScenarioSetupModal({
                   key={scn.id}
                   class={`sp-scenario-card${isSelected ? " sp-selected" : ""}${scn.playable ? "" : " sp-scenario-locked"}`}
                 >
-                  {art !== undefined && (
-                    <img src={art} alt="" aria-hidden="true" class="sp-scenario-thumb" />
-                  )}
+                  {scn.playable ? <ScenarioArt tutorial={!!scn.recommendedTutorial} original={art} />
+                    : art && <img src={art} alt="" class="sp-scenario-thumb" />}
                   <div class="sp-launch-heading">
                     <h3>{scn.name}</h3>
                     {scn.recommendedTutorial ? (
@@ -271,7 +278,9 @@ export function ScenarioSetupModal({
                           <strong>{f?.name ?? r}</strong>
                         </span>
                         <span class="sp-muted">
-                          {r === "insurgent" ? "Insurgent · Odd Repair" : "Hegemony · Even Repair"}
+                          {r === "insurgent"
+                            ? "Insurgent · Covert ops & uprisings"
+                            : "Hegemony · Orbital grid & garrisons"}
                         </span>
                       </button>
                     );
@@ -311,6 +320,24 @@ export function ScenarioSetupModal({
                 </label>
               </section>
 
+              {selectedScenario?.briefing && (
+                <section class="sp-setup-brief" aria-label="Selected operation objectives">
+                  <h3>Operation objectives</h3>
+                  <p class="sp-setup-objective">
+                    <strong>Your goal: </strong>
+                    {role === "insurgent"
+                      ? selectedScenario.briefing.insurgentObjective
+                      : selectedScenario.briefing.hegemonyObjective}
+                  </p>
+                  <p class="sp-muted" style="margin:4px 0 0;font-size:12px;">
+                    <strong>Opponent: </strong>
+                    {role === "insurgent"
+                      ? selectedScenario.briefing.hegemonyObjective
+                      : selectedScenario.briefing.insurgentObjective}
+                  </p>
+                </section>
+              )}
+
               <section>
                 <h3>Match options</h3>
                 <label>
@@ -347,7 +374,7 @@ export function ScenarioSetupModal({
                         }))
                       }
                     />
-                    <span>Keep inspected mobile units revealed (VAR-OB-01 preview)</span>
+                    <span>Keep inspected mobile units revealed after first contact</span>
                   </label>
                   <label>
                     <input
@@ -360,7 +387,7 @@ export function ScenarioSetupModal({
                         }))
                       }
                     />
-                    <span>Alternate control conversion ignores PDB posture (VAR-OB-02 preview)</span>
+                    <span>Rebellion control flips even while defense base is active</span>
                   </label>
                   <label>
                     <input
@@ -373,10 +400,10 @@ export function ScenarioSetupModal({
                         }))
                       }
                     />
-                    <span>Show opponent possession count integer publicly</span>
+                    <span>Show opponent equipment count publicly</span>
                   </label>
                   <label class="sp-launch-field">
-                    <span>Detection Decline Mode</span>
+                    <span>Orbital Detection Checks</span>
                     <select
                       value={overrides.detectionDeclineMode ?? "mandatory_when_eligible"}
                       onChange={(e) =>
@@ -386,8 +413,8 @@ export function ScenarioSetupModal({
                         }))
                       }
                     >
-                      <option value="mandatory_when_eligible">Mandatory (FAQ Default)</option>
-                      <option value="optional_decline_clears_on_departure">Optional Decline</option>
+                      <option value="mandatory_when_eligible">Mandatory when eligible (Standard)</option>
+                      <option value="optional_decline_clears_on_departure">Allow defender to decline</option>
                     </select>
                   </label>
                   {variantCatalog.length > 0 && (
@@ -406,25 +433,12 @@ export function ScenarioSetupModal({
             <>
               <strong aria-live="polite">{selectedScenario?.name}</strong>
               <button type="button" onClick={onClose}>Cancel</button>
-              <button
-                type="button"
-                class="sp-btn-primary"
-                data-role={role}
-                disabled={selectedScenario === undefined}
-                onClick={() => {
-                  if (selectedScenario === undefined) return;
-                  onProceedToBriefing({
-                    scenarioId: selectedScenario.id,
-                    role,
-                    aiDifficulty,
-                    aiPersonality,
-                    seed: seed.trim(),
-                    tutorialEnabled,
-                    rulesetOverrides: overrides,
-                  });
-                }}
-              >
-                Review Briefing →
+              <button type="button" disabled={!config} onClick={() => config && onProceedToBriefing(config)}>
+                Review Briefing
+              </button>
+              <button type="button" class="sp-btn-primary" data-role={role}
+                disabled={!config} onClick={() => config && onLaunch(config)}>
+                Deploy now →
               </button>
             </>
           ) : (

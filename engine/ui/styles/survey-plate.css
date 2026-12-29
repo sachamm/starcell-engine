@@ -1358,33 +1358,6 @@ input[type="text"] {
 }
 
 /* Post-Match Debrief */
-.sp-debrief-banner {
-  border-radius: 5px;
-  padding: 14px;
-  border: 1px solid var(--sp-border-strong);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.sp-debrief-win {
-  background-color: #1B2A22;
-  border-color: #5CD692;
-  border-left: 5px solid #5CD692;
-}
-
-.sp-debrief-loss {
-  background-color: #2A1D24;
-  border-color: var(--sp-alert);
-  border-left: 5px solid var(--sp-alert);
-}
-
-.sp-debrief-metrics {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: 8px;
-}
-
 /* Guided Tutorial Coach Overlay — docked cleanly inside the lower-left sidebar on desktop */
 .sp-tutorial-coach {
   position: fixed;
@@ -1991,7 +1964,6 @@ input[type="text"] {
   .sp-save-slot-card,
   .sp-tutorial-coach,
   .sp-tutorial-pill,
-  .sp-debrief-banner,
   .sp-map-toolbar,
   .sp-force-row,
   .sp-op-mini-row,

@@ -1,3 +1,4 @@
+import { ScenarioArt } from "./Artwork.js";
 import { useRef } from "preact/hooks";
 import type { PublicScenarioSummary } from "../../../core/catalog.js";
 import type { Role } from "../../../core/client.js";
@@ -64,13 +65,7 @@ export function ScenarioBriefingModal({
         </header>
 
         <div class="sp-launch-story">
-          {artUrl !== undefined && (
-            <img
-              src={artUrl}
-              alt={`${scenario.name} briefing vista`}
-              class="sp-briefing-banner"
-            />
-          )}
+          <ScenarioArt banner tutorial={!!scenario.recommendedTutorial} original={artUrl} />
 
           <div>
             <div class="sp-chip-row">

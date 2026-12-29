@@ -1,3 +1,4 @@
+import { listBoardingCandidates } from "./boarding.js";
 import type {
   DecisionKind,
   GameAction,
@@ -126,6 +127,28 @@ function resolveUnitLabel(catalog: PublicCatalog, view: ObservedState, unitId: s
 
 function resolvePossessionName(catalog: PublicCatalog, possessionId: string): string {
   return catalog.possessions.find((p) => p.id === possessionId)?.name ?? possessionId;
+}
+
+/** Validate the final equipment layout, including gear that didn't change hands. */
+function checkCarryingLimits(
+  catalog: PublicCatalog,
+  owners: ReadonlyMap<string, string>,
+  changes: Readonly<Record<string, string>>,
+): string | null {
+  const profile = catalog.ruleset.corrections.possessionClassification;
+  const recipients = new Set(Object.values(changes));
+  for (const id of recipients) {
+    const carried = catalog.possessions.filter(item =>
+      (Object.hasOwn(changes, item.id) ? changes[item.id] : owners.get(item.id)) === id);
+    for (const item of carried) {
+      const { kind, maxPerOperative } = item.classificationByProfile[profile];
+      if (maxPerOperative === null) continue;
+      if (carried.filter(i => i.classificationByProfile[profile].kind === kind).length > maxPerOperative) {
+        return `${resolveOperativeName(catalog, id)} can carry at most ${maxPerOperative} ${kind}${maxPerOperative === 1 ? "" : "s"}.`;
+      }
+    }
+  }
+  return null;
 }
 
 function resolveTransportName(catalog: PublicCatalog, transportId: string): string {
@@ -920,6 +943,11 @@ export function createIntentKernel(): IntentKernel {
             "place_starting_forces",
             allEnvOpts,
             (draft) => {
+              if (draft["reviewPossessions"] !== undefined &&
+                (typeof draft["reviewPossessions"] !== "boolean" ||
+                  (draft["reviewPossessions"] && prompt.role !== "insurgent"))) {
+                return "Only the insurgent may review starting possessions.";
+              }
               const opEnvId =
                 (typeof draft["operativeEnvironId"] === "string" ? draft["operativeEnvironId"] : null) ??
                 (typeof draft["environId"] === "string" ? draft["environId"] : null);
@@ -1046,6 +1074,9 @@ export function createIntentKernel(): IntentKernel {
                   ),
                 ),
               ];
+          const owners = new Map(Object.entries(
+            (ctx["initialAssignments"] ?? {}) as Readonly<Record<string, string>>,
+          ));
           const validateAssignPoss = (draft: Readonly<Record<string, unknown>>): string | null => {
             const assignments = draft["assignments"];
             if (assignments !== undefined) {
@@ -1053,13 +1084,14 @@ export function createIntentKernel(): IntentKernel {
                 return "assignments must be a map of possessionId -> operativeId.";
               }
               for (const [pid, targetOpId] of Object.entries(assignments as Record<string, unknown>)) {
-                if (posIds.length > 0 && !posIds.includes(pid)) {
+                if (!posIds.includes(pid)) {
                   return `Unknown starting possession "${pid}".`;
                 }
-                if (typeof targetOpId !== "string" || (opIds.length > 0 && !opIds.includes(targetOpId))) {
+                if (typeof targetOpId !== "string" || !opIds.includes(targetOpId)) {
                   return `Invalid possession recipient "${String(targetOpId)}".`;
                 }
               }
+              return checkCarryingLimits(catalog, owners, assignments as Record<string, string>);
             }
             return null;
           };
@@ -1562,10 +1594,10 @@ export function createIntentKernel(): IntentKernel {
           const movedEntityIds = new Set<string>(
             Array.isArray(ctx["movedEntityIds"]) ? (ctx["movedEntityIds"] as readonly string[]) : [],
           );
-          const feasibleDestIds = new Set<string>();
-
-          // Determine destinations that actually have a feasible unmoved same-planet mover
-          for (const p of view.planets ?? []) {
+          // During entry the player picks one landing site. Afterwards identify
+          // each moving piece explicitly instead of silently picking the first.
+          const surfaceMoves: DecisionOptionEntry[] = [];
+          for (const p of hasInTransit ? [] : view.planets ?? []) {
             for (const dest of p.environs) {
               const destDef = getEnvironDef(catalog, dest.id);
               const destSize = destDef?.size ?? 1;
@@ -1576,73 +1608,59 @@ export function createIntentKernel(): IntentKernel {
                     : sum,
                 0,
               );
-              const hasSamePlanetMover = p.environs.some((orig) => {
-                if (orig.id === dest.id) return false;
-                // R2-P2-10: Only unmoved mobile units can move!
-                const hasUnit =
-                  destUnitCount < destSize &&
-                  orig.military.some(
-                    (m) =>
-                      m.kind === "revealed_unit" &&
-                      m.role === prompt.role &&
-                      m.mobile &&
-                      !movedEntityIds.has(m.unitId),
-                  );
-                const hasOp = orig.operatives.some(
-                  (o) =>
-                    o.role === prompt.role &&
-                    o.lane === "mission_stack" &&
-                    !o.disabledThisPhase &&
-                    !movedEntityIds.has(o.id),
-                );
-                return hasUnit || hasOp;
-              });
-              if (hasSamePlanetMover || hasInTransit) {
-                feasibleDestIds.add(dest.id);
+              for (const orig of p.environs) {
+                if (orig.id === dest.id) continue;
+                const route = { planetId: p.id, environId: dest.id, originEnvironId: orig.id, destinationEnvironId: dest.id };
+                const leg = `${resolveEnvironName(catalog, orig.id)} → ${resolveEnvironName(catalog, dest.id)}`;
+                for (const op of orig.operatives) {
+                  if (op.role !== prompt.role || op.lane !== "mission_stack" ||
+                      op.disabledThisPhase || movedEntityIds.has(op.id)) continue;
+                  const ship = catalog.transports.find(t => t.id === op.transportId);
+                  const warning = !ship ? "" : ship.exclusivePilotId
+                    ? ` · Lose ${ship.name}` : ` · Leave ${ship.name} behind`;
+                  surfaceMoves.push({
+                    id: `walk_${op.id}_to_${dest.id}`,
+                    label: `Walk ${resolveOperativeName(catalog, op.id)} · ${leg}${warning}`,
+                    enabled: true,
+                    data: { ...route, mode: "foot", passengerIds: [op.id] },
+                  });
+                }
+                if (destUnitCount >= destSize) continue;
+                for (const unit of orig.military) {
+                  if (unit.kind !== "revealed_unit" || unit.role !== prompt.role ||
+                      !unit.mobile || movedEntityIds.has(unit.unitId)) continue;
+                  surfaceMoves.push({
+                    id: `march_${unit.unitId}_to_${dest.id}`,
+                    label: `Move ${resolveUnitTemplateName(catalog, unit.templateId)} · ${leg}`,
+                    enabled: true,
+                    data: { ...route, mode: "military_escort", cohortIds: [unit.unitId], escortUnitIds: [unit.unitId] },
+                  });
+                }
               }
             }
           }
 
-          const interPlanetTransportOpts: DecisionOptionEntry[] = [];
-          for (const origPlanet of view.planets ?? []) {
+          const flights: DecisionOptionEntry[] = [];
+          for (const origPlanet of hasInTransit ? [] : view.planets ?? []) {
             for (const orig of origPlanet.environs) {
               for (const op of orig.operatives) {
-                if (
-                  op.role !== prompt.role ||
-                  op.lane !== "mission_stack" ||
-                  op.transportId === null ||
-                  op.disabledThisPhase ||
-                  op.actedThisTurn ||
-                  movedEntityIds.has(op.id)
-                ) {
-                  continue;
-                }
-                const charDef = catalog.characters.find((c) => c.id === op.id);
-                if (charDef === undefined || charDef.navigation < 1) {
-                  continue;
-                }
+                if (op.role !== prompt.role || op.transportId === null) continue;
                 const trDef = catalog.transports.find((t) => t.id === op.transportId);
-                const maxPassengers = trDef?.passengers ?? 4;
-                const coLocatedPassengers = orig.operatives
-                  .filter(
-                    (other) =>
-                      other.id !== op.id &&
-                      other.role === prompt.role &&
-                      other.lane === "mission_stack" &&
-                      !other.disabledThisPhase &&
-                      !other.actedThisTurn &&
-                      !movedEntityIds.has(other.id) &&
-                      other.transportId === null,
-                  )
-                  .slice(0, Math.max(0, maxPassengers - 1))
-                  .map((other) => other.id);
-                const fullParty = [op.id, ...coLocatedPassengers];
+                const crew = listBoardingCandidates(view, catalog, prompt, op.id);
+                if (!trDef || !crew[0] || crew[0].seats > trDef.passengers) continue;
+                let remaining = trDef.passengers;
+                const fullParty: string[] = [];
+                for (const candidate of crew) {
+                  if (candidate.seats > remaining) continue;
+                  remaining -= candidate.seats;
+                  fullParty.push(candidate.id);
+                }
                 for (const destPlanet of view.planets ?? []) {
-                  if (destPlanet.id === origPlanet.id) continue;
                   for (const dest of destPlanet.environs) {
-                    interPlanetTransportOpts.push({
+                    if (dest.id === orig.id) continue;
+                    flights.push({
                       id: `transport_${op.id}_to_${dest.id}`,
-                      label: `Fly ${op.id} (${fullParty.length} ops) to ${destPlanet.id} / ${dest.id}`,
+                      label: `Fly ${trDef.name} · ${crew[0].name} → ${resolveEnvironLabel(catalog, destPlanet.id, dest.id)}`,
                       enabled: true,
                       data: {
                         planetId: destPlanet.id,
@@ -1651,6 +1669,7 @@ export function createIntentKernel(): IntentKernel {
                         destinationEnvironId: dest.id,
                         transportId: op.transportId,
                         pilotId: op.id,
+                        boarding: true,
                         passengerIds: fullParty,
                         cohortIds: fullParty,
                         mode: "transport",
@@ -1665,17 +1684,28 @@ export function createIntentKernel(): IntentKernel {
           return makeSimpleBuilder(
             "ops.move",
             "select_move",
-            [
+            hasInTransit ? allEnvOpts.map(opt => ({
+              ...opt,
+              data: { ...opt.data, destinationEnvironId: opt.id, sharedLanding: true },
+            })) : [
               { id: "end_movement", label: "End Movement", enabled: true, data: { done: true } },
-              ...allEnvOpts
-                .filter((opt) => feasibleDestIds.has(opt.id))
-                .map((opt) => ({
-                  ...opt,
-                  data: { ...(opt.data ?? {}), destinationEnvironId: opt.id },
-                })),
-              ...interPlanetTransportOpts,
+              ...flights,
+              ...surfaceMoves,
             ],
             (draft) => {
+              if (draft["sharedLanding"] !== undefined && (
+                draft["sharedLanding"] !== true || !hasInTransit || view.turn !== 1 ||
+                draft["originEnvironId"] != null || draft["mode"] !== undefined ||
+                draft["passengerIds"] !== undefined || draft["cohortIds"] !== undefined ||
+                draft["escortUnitIds"] !== undefined || draft["pilotId"] !== undefined ||
+                draft["transportId"] !== undefined || draft["done"] === true ||
+                draft["pass"] === true || draft["select_move"] === "end_movement"
+              )) return "Choose one landing site for all arriving operatives.";
+              if (draft["boarding"] !== undefined && (draft["boarding"] !== true ||
+                draft["mode"] !== "transport" || hasInTransit || draft["done"] === true ||
+                draft["pass"] === true || draft["select_move"] === "end_movement")) {
+                return "Boarding requires a flight from an occupied site.";
+              }
               if (
                 draft["done"] === true ||
                 draft["pass"] === true ||
@@ -1724,6 +1754,7 @@ export function createIntentKernel(): IntentKernel {
                   if (opFound.op.role !== prompt.role) {
                     return `Operative "${opId}" does not belong to ${prompt.role}.`;
                   }
+                  if (movedEntityIds.has(opId)) return "This operative has already moved.";
                   if (opFound.op.disabledThisPhase) {
                     return `Operative "${opId}" is disabled this phase.`;
                   }
@@ -1784,6 +1815,7 @@ export function createIntentKernel(): IntentKernel {
               // R2-P1-1 & R2-P2-10: Validate explicit escort units (ownership, origin, mobile flag)
               if (escortUnitIds.length > 0) {
                 for (const uId of escortUnitIds) {
+                  if (movedEntityIds.has(uId)) return "This unit has already moved.";
                   let foundUnit: { readonly environId: string; readonly mobile: boolean; readonly role: string } | null = null;
                   for (const p of view.planets ?? []) {
                     for (const e of p.environs) {
@@ -1826,6 +1858,21 @@ export function createIntentKernel(): IntentKernel {
                 if (trDef === undefined) return `Unknown transport "${trId}".`;
                 const pilotId =
                   typeof draft["pilotId"] === "string" ? draft["pilotId"] : passengerIds[0] ?? null;
+                if (draft["boarding"] === true) {
+                  const pilot = pilotId ? findObservedOperative(view, pilotId) : null;
+                  if (!pilot || pilot.op.transportId !== trId || originEnvId !== pilot.environ.id ||
+                      pilot.environ.id === destFound.environ.id || passengerIds[0] !== pilotId ||
+                      new Set(passengerIds).size !== passengerIds.length ||
+                      escortUnitIds.length > 0 || canonicalJson(draft["cohortIds"]) !== canonicalJson(passengerIds)) {
+                    return "Choose a valid pilot and a single passenger list for this flight.";
+                  }
+                  const candidates = listBoardingCandidates(view, catalog, prompt, pilot.op.id);
+                  const selected = candidates.filter(c => passengerIds.includes(c.id));
+                  if (selected.length !== passengerIds.length) return "A selected passenger cannot board this flight.";
+                  if (selected.reduce((n, c) => n + c.seats, 0) > trDef.passengers) {
+                    return `${trDef.name} has ${trDef.passengers} seats, including the pilot and companions.`;
+                  }
+                }
                 if (pilotId !== null) {
                   const charDef = catalog.characters.find((c) => c.id === pilotId);
                   if (charDef !== undefined && charDef.navigation < 1) {
@@ -2693,6 +2740,19 @@ export function createIntentKernel(): IntentKernel {
                   return `Possession "${posId}" is not owned by a co-located friendly operative.`;
                 }
               }
+            }
+            if (posMap && Object.keys(posMap).length > 0) {
+              const owners = new Map<string, string>();
+              for (const planet of view.planets ?? []) {
+                for (const area of planet.environs) {
+                  for (const op of area.operatives) {
+                    if (op.role !== prompt.role) continue;
+                    for (const id of op.ownedPossessionIds ?? []) owners.set(id, op.id);
+                  }
+                }
+              }
+              const err = checkCarryingLimits(catalog, owners, posMap as Record<string, string>);
+              if (err) return err;
             }
             const trMap = draft["transportAssignments"];
             if (trMap !== undefined) {

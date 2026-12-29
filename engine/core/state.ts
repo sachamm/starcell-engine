@@ -178,6 +178,8 @@ export interface SequenceAllocators {
 
 export interface StarSystemBoardState {
   readonly activeTurnPhase: StarSystemPhase;
+  /** Retain the entry order through each flight's separate detection window. */
+  readonly sharedLandingEnvironId?: EnvironId;
   readonly turnLimit: number;
   readonly planets: Readonly<Record<PlanetId, PlanetState>>;
   readonly environs: Readonly<Record<EnvironId, EnvironState>>;

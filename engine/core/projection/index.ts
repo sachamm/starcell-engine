@@ -45,6 +45,7 @@ import { projectPromptContext, projectPrompts, type PromptProjectionOptions } fr
 import type { ObservedState, ObservedTerminalOutcome } from "./types.js";
 
 export interface ProjectionOptions {
+  readonly arrivalCatalog?: PromptProjectionOptions["arrivalCatalog"];
   readonly ruleset?: RulesetConfig;
   readonly unitTemplatesById?: ReadonlyMap<UnitTemplateId, UnitTemplateDef>;
   readonly barrierCommittedRoles?: ReadonlySet<Role>;
@@ -70,6 +71,7 @@ export function projectStateForSide(
 ): ObservedState {
   const canSeeSecretBase = viewerRole === "insurgent" || state.secretBase.revealed;
   const promptOpts: PromptProjectionOptions = {
+    ...(options.arrivalCatalog ? { arrivalCatalog: options.arrivalCatalog } : {}),
     ...(options.barrierCommittedRoles !== undefined
       ? { barrierCommittedRoles: options.barrierCommittedRoles }
       : {}),

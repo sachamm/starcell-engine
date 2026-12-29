@@ -2,11 +2,13 @@
 
 A clean-room, data-driven grand-strategy insurgency engine with dual-side AI (insurgent rebellion vs. galactic hegemony).
 
-> **Status:** Initial architecture & repository scaffold. No playable build released yet.
+Star System is playable in solo mode from either side. Province and Galactic
+are previews in the client. The engine and the campaign pack ship separately
+during development.
 
 ## Overview
 
-**Starcell Engine** models asymmetric, sector-spanning galactic rebellions inspired by classic tabletop space-opera wargame mechanics—character-led covert missions, planetary loyalty shifts, hidden insurgent bases, search-and-detection loops, space and planetary combat, and strategic fleet movement—while keeping **all setting lore, maps, characters, cards, and artwork completely outside the engine**.
+**Starcell Engine** models asymmetric, sector-spanning galactic rebellions inspired by classic tabletop space-opera wargame mechanics—character-led covert missions, planetary loyalty shifts, hidden insurgent bases, search-and-detection loops, space and planetary combat, and strategic fleet movement—while keeping campaign lore, maps, named characters, cards and campaign-specific artwork in external packs.
 
 Campaigns are loaded as standalone data packs. The first companion campaign is **[Freehold Protocol](https://github.com/sachamm/freehold-protocol)**, focusing on the Rebel / Insurgent perspective (with a later Empire-perspective campaign planned).
 
@@ -54,13 +56,17 @@ starcell-engine/
 
 ## Development
 
-Requires **Node.js 22+**.
+Requires **Node.js 22.12+**. The default development command opens a small synthetic scenario with developer controls. Use a campaign pack for the title screen and player interface.
 
 ```bash
-npm install
+npm ci
+npm run dev:ui           # use /?screen=home to try the sandbox title screen
 npm run check            # typecheck + build + tests + manifest validation + clean-room scan
 npm run validate:campaign -- ../freehold-protocol
 ```
+
+See [the game client guide](engine/ui/README.md) for campaign startup,
+order controls, browser tests and local packaging.
 
 ## Licensing
 

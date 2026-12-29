@@ -102,6 +102,10 @@ export function Tooltip({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [open, hide]);
 
+  useLayoutEffect(() => {
+    if (!enabled) hide();
+  }, [enabled, hide]);
+
   useEffect(() => () => {
     clearTimer();
     if (group?.current === hide) group.current = null;

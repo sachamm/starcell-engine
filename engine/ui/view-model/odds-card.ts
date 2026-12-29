@@ -24,7 +24,7 @@ import type {
  * Pure simulation-isolated TypeScript (compiles under tsconfig.sim.json).
  */
 
-export type OutcomeTone = "insurgent" | "hegemony" | "alert" | "neutral";
+export type OutcomeTone = "insurgent" | "hegemony" | "alert" | "neutral" | "ready" | "muted";
 
 export interface OutcomeBarSegment {
   readonly label: string;

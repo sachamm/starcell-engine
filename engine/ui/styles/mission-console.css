@@ -1,0 +1,122 @@
+/* The three mission decisions share a location header and letter counters. */
+.sp-mission-console,
+.sp-mission-steps {
+  --signal: #87e4d3;
+  line-height: 1.4;
+}
+.sp-orders-main > section.sp-mission-console { margin-top: 0; }
+.sp-deck-header {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 14px;
+  border-radius: 6px 6px 0 0;
+  background: linear-gradient(110deg, #25475e, var(--sp-surface) 75%);
+  border: 1px solid var(--sp-border-strong);
+}
+.sp-deck-header svg { color: var(--sp-gold); flex: 0 0 auto; }
+.sp-deck-header strong { display: block; font-size: 1.12rem; margin: 2px 0; }
+.sp-deck-header span { color: var(--sp-text-muted); font-size: .95rem; }
+.sp-deck-header small, .sp-next-up {
+  text-transform: uppercase;
+  font: bold .8rem/1.25 var(--sp-font-mono);
+  letter-spacing: .05em;
+  color: var(--signal);
+}
+.sp-deck-size { flex: none; text-align: center; margin-left: auto; }
+.sp-deck-size strong {
+  font: bold 1.52rem/1.1 var(--sp-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.sp-mission-console progress {
+  display: block;
+  accent-color: var(--signal);
+  width: 100%;
+  height: 6px;
+  border: 0;
+  background: var(--sp-border);
+}
+.sp-mission-console progress::-webkit-progress-bar { background: var(--sp-border); }
+.sp-mission-console progress::-webkit-progress-value { background: var(--signal); }
+.sp-mission-console p {
+  font-size: .95rem;
+  margin: 10px 0;
+  color: var(--sp-text-muted);
+}
+.sp-mission-console p.sp-mission-lock {
+  padding: 6px 10px;
+  background: #efb84911;
+  color: var(--sp-gold);
+  border-inline-start: 3px solid currentColor;
+}
+.sp-mission-groups { display: grid; gap: 8px; margin-top: 12px; }
+.sp-mission-group {
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-border);
+  border-radius: 5px;
+  padding: 10px 12px 8px;
+}
+.sp-mission-group[data-next=true] { border-color: var(--signal); background: #142f39; }
+.sp-mission-row,
+.sp-mission-party { display: flex; gap: 10px; align-items: center; }
+.sp-mission-party { flex: 1; }
+.sp-mission-party b {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 42px;
+  color: var(--sp-gold);
+  flex: none;
+  background: var(--sp-canvas);
+  border: 1px solid var(--sp-brass);
+  border-radius: 4px;
+  font: bold 1.45rem var(--sp-font-mono);
+}
+.sp-mission-party[data-drag-piece] b {
+  background: linear-gradient(var(--sp-border-strong) 1px, transparent 1px) center 34px / 16px 3px no-repeat,
+    linear-gradient(var(--sp-border-strong) 1px, transparent 1px) center 37px / 16px 3px no-repeat, var(--sp-canvas);
+}
+.sp-mission-group small { display: block; color: var(--sp-text-muted); font-size: .9rem; }
+.sp-mission-row > button { min-height: 36px; padding: 5px 9px; color: var(--signal); }
+.sp-letter-progress {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  margin-top: 8px;
+  font: .89rem/1.45 var(--sp-font-mono);
+  color: var(--sp-text-muted);
+}
+.sp-letter-progress span:first-child { color: var(--signal); }
+.sp-letter-progress span:last-child:not(:nth-child(2)) { margin-inline-start: auto; }
+.sp-mission-group summary { min-height: 32px; padding: 6px 0 0; font-size: .93rem; }
+.sp-mission-effects { margin: 8px 0 0; }
+.sp-mission-effects div { display: flex; gap: 10px; padding: 5px 0; border-top: 1px solid var(--sp-border); }
+.sp-mission-effects dt { color: var(--sp-gold); white-space: nowrap; }
+.sp-mission-effects dt span { display: block; font-size: .8rem; color: var(--signal); }
+.sp-mission-effects dd { margin: 0; }
+.sp-mission-effects div[data-reached=true] { color: var(--signal); font-weight: 600; }
+.sp-mission-steps { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
+.sp-mission-steps > span { color: var(--signal); }
+.sp-mission-steps ol {
+  margin: 0;
+  padding: 0;
+  flex: 1 0 100%;
+  display: flex;
+  list-style: none;
+}
+.sp-mission-steps li {
+  flex: 1;
+  color: var(--sp-text-muted);
+  padding: 4px 0;
+  text-align: center;
+  font-size: .92rem;
+  border-bottom: 2px solid var(--sp-border);
+}
+.sp-mission-steps li[aria-current] { color: var(--sp-gold); border-color: currentColor; font-weight: 700; }
+.sp-orders-main .sp-orders-history { margin: 8px 0 14px; }
+@media (max-width: 425px) {
+  .sp-deck-header { padding: 10px; gap: 6px; }
+  .sp-deck-header svg { width: 32px; }
+  .sp-mission-row { gap: 4px; }
+  .sp-mission-group { padding: 8px; }
+}

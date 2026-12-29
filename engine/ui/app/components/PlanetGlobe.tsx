@@ -34,8 +34,14 @@ function terrain(x: number, y: number) {
 }
 
 const size = 288;
+const globeCache = new Map<number, ImageData>();
 
 function paintGlobe(ctx: CanvasRenderingContext2D, index: number) {
+  const cached = globeCache.get(index);
+  if (cached) {
+    ctx.putImageData(cached, 0, 0);
+    return;
+  }
   const palette = palettes[index % palettes.length]!;
   const pixels = ctx.createImageData(size, size);
   for (let row = 0; row < size; row++) {
@@ -65,6 +71,7 @@ function paintGlobe(ctx: CanvasRenderingContext2D, index: number) {
       pixels.data[offset + 3] = 255;
     }
   }
+  globeCache.set(index, pixels);
   ctx.putImageData(pixels, 0, 0);
 }
 

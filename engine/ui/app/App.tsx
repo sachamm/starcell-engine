@@ -1,3 +1,8 @@
+import { readPreferences, rebind, writePreferences } from "./preferences.js";
+import { debriefReason } from "../view-model/debrief.js";
+import { Objectives } from "./components/Objectives.js";
+import { TurnSequence } from "./components/TurnSequence.js";
+import { MoveTargets, uniqueMoves, type MoveTarget } from "./components/MoveTargets.js";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type {
   DecisionKind,
@@ -31,7 +36,6 @@ import {
   deploymentLocations,
   findLegalPassAction,
   isTriggerSuppressedForTurn,
-  mapPhaseToRailStep,
   pruneSuppressedTriggersForTurn,
   resolveDecidingRole,
   resolveItemRespondTriggerKey,
@@ -52,7 +56,6 @@ import {
   type PlaybackState,
 } from "../view-model/playback.js";
 import {
-  buildPhaseTooltip,
   formatUndoBlockedTooltip,
 } from "../view-model/rules-glossary.js";
 import {
@@ -73,6 +76,8 @@ import {
   type TutorialState,
 } from "../view-model/tutorial.js";
 import { uiAudio, type AudioPrefs } from "./audio.js";
+import { Artwork, castPortraits } from "./components/Artwork.js";
+import "../styles/edition.css";
 import {
   BUNDLED_CAMPAIGN_ASSET_MAP,
   BUNDLED_CAMPAIGN_THEME_TOKENS,
@@ -265,6 +270,13 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const initial = useMemo(() => parseInitialParams(), []);
   const campaign = useMemo(() => loadBundledCampaignPack(), []);
   const assetMap = BUNDLED_CAMPAIGN_ASSET_MAP;
+  const preferences = useMemo(readPreferences, []);
+  const [illustrated, setIllustrated] = useState(preferences.illustrated);
+  const [objectivesOpen, setObjectivesOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const vpButton = useRef<HTMLButtonElement | null>(null);
+  const cast = useMemo(() => illustrated ? castPortraits(campaign, assetMap) : null,
+    [campaign, assetMap, illustrated]);
   const referenceTables = staticMeta?.referenceTables ?? [];
   const variantCatalog = staticMeta?.variantCatalog ?? [];
   const desktopBridge = useMemo(() => getDesktopBridge(), []);
@@ -283,7 +295,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   const [session, setSession] = useState<SeatSession<Role> | null>(null);
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
-  const [playback, setPlayback] = useState<PlaybackState>(() => createPlaybackState("Normal"));
+  const [playback, setPlayback] = useState<PlaybackState>(() => createPlaybackState(preferences.speed));
   const [playbackPaused, setPlaybackPaused] = useState<boolean>(false);
   const [seededEvents, setSeededEvents] = useState<readonly EventLogEntry[]>([]);
   const [statusMessage, setStatusMessage] = useState<string>("");
@@ -306,6 +318,14 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     uiAudio.play("select");
     setSelectedPlanetId(planetId);
     setSelectedEnvironId(environId);
+    if (drawerOpen && canDock) {
+      const destination = moveTargets.get(environId)?.selected;
+      if (destination) {
+        destination.choose();
+        return;
+      }
+      setDrawerOpen(false);
+    }
     setRightTab("inspect");
     if (window.matchMedia("(max-width: 1279px)").matches) {
       const trigger = document.activeElement;
@@ -324,10 +344,34 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [selectedPlanetId, setSelectedPlanetId] = useState<string>("");
   const [selectedEnvironId, setSelectedEnvironId] = useState<string>("");
 
+  const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1024px)").matches);
+  useEffect(() => {
+    const media = window.matchMedia("(min-width: 1024px)");
+    const resize = () => setWide(media.matches);
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+  const canDock = wide && sessionMode === "live";
+  const [moveOptions, setMoveOptions] = useState<readonly MoveTarget[]>([]);
+  const moveTargets = useMemo(() => uniqueMoves(moveOptions.map(option => ({
+    ...option,
+    choose: () => {
+      setSelectedEnvironId(option.environId);
+      const world = catalog?.systems.flatMap(s => s.planets).find(p =>
+        p.environs.some(env => env.id === option.environId));
+      if (world) setSelectedPlanetId(world.id);
+      option.choose();
+    },
+  }))), [moveOptions, catalog]);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [helpOpen, setHelpOpen] = useState<boolean>(false);
   const [setupOpen, setSetupOpen] = useState<boolean>(false);
+  const [setupDraft, setSetupDraft] = useState<ScenarioSetupConfig | null>(null);
   const [pendingBriefingConfig, setPendingBriefingConfig] = useState<ScenarioSetupConfig | null>(null);
+  const [briefingFromSetup, setBriefingFromSetup] = useState<boolean>(false);
+  const [lastSeenLogLen, setLastSeenLogLen] = useState<number>(0);
+  const [lastPlayerBeatIdx, setLastPlayerBeatIdx] = useState<number>(0);
+  const [recapDismissedAt, setRecapDismissedAt] = useState<number>(-1);
   const [codexOpen, setCodexOpen] = useState<boolean>(false);
   const [codexInitialTab, setCodexInitialTab] = useState<CodexTab>("rules");
   const [savesOpen, setSavesOpen] = useState<boolean>(false);
@@ -348,8 +392,9 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       return false;
     }
   });
+  useEffect(() => uiAudio.listenForPlayback(), []);
   const [audioPrefs, setAudioPrefs] = useState<AudioPrefs>(() => uiAudio.getPrefs());
-  const [tooltipsEnabled, setTooltipsEnabled] = useState<boolean>(true);
+  const [tooltipsEnabled, setTooltipsEnabled] = useState(preferences.tooltips);
 
   const [suppressedItemTriggers, setSuppressedItemTriggers] = useState<SuppressedTriggerMap>({});
   const [deploymentDraft, setDeploymentDraft] = useState<DeploymentDraftState | null>(null);
@@ -362,14 +407,15 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   }>({ state: "idle", message: null, failures: 0 });
   const [storageRecoveryMessage, setStorageRecoveryMessage] = useState<string | null>(null);
 
-  const [shortcutsEnabled, setShortcutsEnabled] = useState<boolean>(true);
-  const [shortcuts, setShortcuts] = useState<ShortcutMap>({
-    toggleView: "l",
-    openDecision: "d",
-    undo: "u",
-    openHelp: "?",
-    skipPlayback: "s",
-  });
+  const [shortcutsEnabled, setShortcutsEnabled] = useState(preferences.shortcutsEnabled);
+  const [shortcuts, setShortcuts] = useState<ShortcutMap>(preferences.shortcuts);
+  useEffect(() => {
+    writePreferences({ speed: playback.speed, tooltips: tooltipsEnabled, shortcutsEnabled, shortcuts, illustrated });
+  }, [playback.speed, tooltipsEnabled, shortcutsEnabled, shortcuts, illustrated]);
+  useEffect(() => {
+    setObjectivesOpen(false);
+    setMoreOpen(false);
+  }, [sessionNonce, screen]);
 
   const openDrawerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const openHelpTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -384,7 +430,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const submittingRef = useRef<boolean>(false);
   const modalOpenRef = useRef<boolean>(false);
   modalOpenRef.current =
-    drawerOpen ||
+    (drawerOpen && !canDock) ||
     helpOpen ||
     setupOpen ||
     pendingBriefingConfig !== null ||
@@ -597,6 +643,17 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   }, [playbackPaused, playback.queue.length, playback.speed, playback.applied.length]);
 
   const observed = playback.displayedObserved;
+  useEffect(() => {
+    if (observed?.phase !== "game_over" || !session) return;
+    let current = true;
+    void session.client.getEvents(0).then(events => {
+      if (current) setSeededEvents(events);
+    }).catch(() => { /* The applied playback log remains available offline. */ });
+    return () => { current = false; };
+  }, [session, observed?.phase, deploymentEpoch]);
+  useEffect(() => {
+    uiAudio.setScene(screen === "game" ? observed?.phase : undefined);
+  }, [screen, observed?.phase]);
   const activePrompt = observed?.visiblePrompts?.[0] ?? null;
   const activePresentation =
     activePrompt !== null ? getDecisionPresentation(activePrompt.kind) : null;
@@ -781,6 +838,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           return false;
         }
         uiAudio.play("confirm");
+        setLastPlayerBeatIdx(playback.applied.length);
         setDrawerOpen(false);
         setDrawerRejectionMessage(null);
         setLastSubmittedKind(action.kind);
@@ -797,7 +855,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         submittingRef.current = false;
       }
     },
-    [session, activePrompt, playback.latestView, playback.displayedObserved, notifyUserStatus, performAutosave],
+    [session, activePrompt, playback.latestView, playback.displayedObserved, playback.applied.length, notifyUserStatus, performAutosave],
   );
 
   const handleUndo = useCallback(async () => {
@@ -1093,6 +1151,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       BUNDLED_SCENARIO_SUMMARIES.find((s) => s.playable && s.recommendedTutorial) ??
       BUNDLED_SCENARIO_SUMMARIES.find((s) => s.playable);
     if (!tutorialScenario) return;
+    setBriefingFromSetup(false);
     setPendingBriefingConfig({
       scenarioId: tutorialScenario.id,
       role: campaign.manifest.defaultPlayerRole,
@@ -1184,7 +1243,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     [deploymentRoster, deploymentDraft, handleAssignDeployToken],
   );
 
-  const handleCommitDeployment = useCallback(() => {
+  const handleCommitDeployment = useCallback((reviewPossessions = false) => {
     if (deploymentCommitState?.action === null || deploymentCommitState?.action === undefined) {
       return;
     }
@@ -1192,10 +1251,41 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       return;
     }
     setDeploymentSubmitting(true);
-    void handleSubmitAction(deploymentCommitState.action).finally(() => {
+    const { action } = deploymentCommitState;
+    void handleSubmitAction(reviewPossessions
+      ? { ...action, payload: { ...action.payload, reviewPossessions: true } }
+      : action).finally(() => {
       setDeploymentSubmitting(false);
     });
   }, [deploymentCommitState, playback.inputUnlocked, deploymentSubmitting, handleSubmitAction]);
+
+  // Open the work area for the next mandatory decision once per prompt.
+  // Closing it to consult the board never submits or resets the draft.
+  const openedOrder = useRef<string | null>(null);
+  useEffect(() => {
+    if (screen !== "game" || !activePrompt || !playback.inputUnlocked) return;
+    const key = deploymentEpoch + ":" + activePrompt.promptId;
+    if (openedOrder.current === key) return;
+    if (activePrompt.kind === "setup.assignPossessions" ||
+        (!initial.showDevChrome && canDock && activePrompt.kind !== "ops.begin_movement" &&
+          !isInteractiveDeploymentPrompt(activePrompt))) {
+      openedOrder.current = key;
+      setRightPanelOpenMobile(false);
+      setDrawerOpen(true);
+    }
+  }, [screen, activePrompt, playback.inputUnlocked, canDock, deploymentEpoch]);
+
+  useEffect(() => {
+    setLastSeenLogLen(0);
+    setLastPlayerBeatIdx(0);
+    setRecapDismissedAt(-1);
+  }, [sessionNonce, screen, deploymentEpoch]);
+
+  useEffect(() => {
+    if (rightTab === "log") {
+      setLastSeenLogLen(playback.applied.length);
+    }
+  }, [rightTab, playback.applied.length]);
 
   // A quick deployment builds a different action. Once placements exist,
   // always return to the staging tray to review and commit that exact draft.
@@ -1203,7 +1293,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     (Object.keys(deploymentDraft.unitAssignments).length > 0 ||
       Object.keys(deploymentDraft.operativeAssignments).length > 0);
   function reviewOrders() {
-    if (!hasPlacements) {
+    if (!hasPlacements && (initial.showDevChrome || !deploymentRoster)) {
       setDrawerOpen(true);
       return;
     }
@@ -1220,6 +1310,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     shortcutsEnabled,
     shortcuts,
     drawerOpen,
+    canDock,
     helpOpen,
     activePrompt,
     inputUnlocked: playback.inputUnlocked,
@@ -1232,6 +1323,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     shortcutsEnabled,
     shortcuts,
     drawerOpen,
+    canDock,
     helpOpen,
     activePrompt,
     inputUnlocked: playback.inputUnlocked,
@@ -1248,7 +1340,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       if (
         !st.shortcutsEnabled ||
         modalOpenRef.current ||
-        st.drawerOpen ||
+        (st.drawerOpen && !st.canDock) ||
         st.helpOpen ||
         document.querySelector('[role="dialog"][aria-modal="true"]') !== null
       ) {
@@ -1273,7 +1365,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         setViewMode((prev) => (prev === "map" ? "list" : "map"));
       } else if (key === st.shortcuts.openDecision && st.activePrompt !== null && st.inputUnlocked) {
         e.preventDefault();
-        st.reviewOrders();
+        if (st.drawerOpen && st.canDock) setDrawerOpen(false);
+        else st.reviewOrders();
       } else if (key === st.shortcuts.undo && st.undoAvailable) {
         e.preventDefault();
         void st.handleUndo();
@@ -1282,7 +1375,12 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         setPlayback((prev) => skipAllPlaybackBeats(prev, catalogRef.current));
       } else if (e.key === st.shortcuts.openHelp || key === st.shortcuts.openHelp) {
         e.preventDefault();
-        setHelpOpen(true);
+        if (BUNDLED_IS_PRODUCT_CAMPAIGN && !initial.showDevChrome) {
+          setCodexInitialTab("rules");
+          setCodexOpen(true);
+        } else {
+          setHelpOpen(true);
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1317,7 +1415,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         scenarios={BUNDLED_SCENARIO_SUMMARIES}
         assetMap={assetMap}
         variantCatalog={variantCatalog}
-        initialConfig={{
+        initialConfig={setupDraft ?? {
           scenarioId,
           role: seatRole,
           aiDifficulty,
@@ -1326,8 +1424,11 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           tutorialEnabled: tutorial.enabled,
           rulesetOverrides,
         }}
+        onLaunch={(cfg) => launchMatch(cfg, cfg.tutorialEnabled)}
         onProceedToBriefing={(cfg) => {
           setSetupOpen(false);
+          setSetupDraft(cfg);
+          setBriefingFromSetup(true);
           setPendingBriefingConfig(cfg);
         }}
         onClose={() => setSetupOpen(false)}
@@ -1353,7 +1454,9 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         }}
         onClose={() => {
           setPendingBriefingConfig(null);
-          setSetupOpen(true);
+          if (briefingFromSetup) {
+            setSetupOpen(true);
+          }
         }}
       />
 
@@ -1367,7 +1470,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         shortcutsEnabled={shortcutsEnabled}
         shortcuts={shortcuts}
         onToggleShortcutsEnabled={setShortcutsEnabled}
-        onUpdateShortcut={(key, val) => setShortcuts((prev) => ({ ...prev, [key]: val }))}
+        onUpdateShortcut={(key, val) => setShortcuts(prev => rebind(prev, key, val))}
         onReplayTutorial={() => {
           setCodexOpen(false);
           setTutorial(createInitialTutorialState(true));
@@ -1389,17 +1492,21 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
       <SettingsModal
         open={settingsOpen}
+        illustrated={illustrated}
+        onChangeArtwork={setIllustrated}
+        onChangeScore={score => setAudioPrefs(uiAudio.setScore(score))}
         audioPrefs={audioPrefs}
         playbackSpeed={playback.speed}
         tooltipsEnabled={tooltipsEnabled}
         shortcutsEnabled={shortcutsEnabled}
         shortcuts={shortcuts}
         onChangeAudioMuted={(m) => setAudioPrefs(uiAudio.setMuted(m))}
+        onChangeMusic={(v) => setAudioPrefs(uiAudio.setMusicVolume(v))}
         onChangeAudioVolume={(v) => setAudioPrefs(uiAudio.setVolume(v))}
         onChangePlaybackSpeed={handleSpeedChange}
         onToggleTooltips={setTooltipsEnabled}
         onToggleShortcutsEnabled={setShortcutsEnabled}
-        onUpdateShortcut={(key, val) => setShortcuts((prev) => ({ ...prev, [key]: val }))}
+        onUpdateShortcut={(key, val) => setShortcuts(prev => rebind(prev, key, val))}
         onClose={() => setSettingsOpen(false)}
       />
 
@@ -1453,7 +1560,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   // Home / Title Screen
   if (screen === "home") {
     return (
-      <>
+      <Artwork.Provider value={cast}>
         <HomeScreen
           campaign={campaign}
           assetMap={assetMap}
@@ -1466,7 +1573,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               void handleLoadFromSlot(AUTOSAVE_SLOT_ID);
             }
           }}
-          onNewOperation={() => setSetupOpen(true)}
+          onNewOperation={() => { setSetupDraft(null); setSetupOpen(true); }}
           onLoadOperation={() => {
             setSaveSlots(listSaveSlotMetadata(getSafeLocalStorage()));
             setSavesOpen(true);
@@ -1488,7 +1595,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           </div>
         )}
         {sharedModals}
-      </>
+      </Artwork.Provider>
     );
   }
 
@@ -1560,6 +1667,29 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     ? [landing, ...(detection?.kind.startsWith("detection.") ? [detection] : [])]
         .map(event => resolveBeatDisplaySummary(event.kind, event.summary, event.detail, catalog)).join(" · ")
     : null;
+
+  // Track recent visible activity since the player's last committed order for map badges & AI turn recap.
+  const recentBeats = playback.applied.slice(lastPlayerBeatIdx);
+  const recentActivityEnvironIds = new Set<string>();
+  const recentNotableLines: string[] = [];
+  for (const beat of recentBeats) {
+    const det = beat.detail;
+    if (det) {
+      for (const key of ["environId", "destinationEnvironId", "originEnvironId"] as const) {
+        const val = det[key];
+        if (typeof val === "string") recentActivityEnvironIds.add(val);
+      }
+    }
+    if (!beat.kind.endsWith(".phase_started") && !beat.kind.includes("passed")) {
+      recentNotableLines.push(resolveBeatDisplaySummary(beat.kind, beat.summary, beat.detail, catalog));
+    }
+  }
+  const unreadLogCount = rightTab === "log" ? 0 : Math.max(0, playback.applied.length - lastSeenLogLen);
+  const showLiveBeatBar = (playback.queue.length > 0 || playbackPaused) && beatAnnouncement.length > 0;
+  const showRecentRecap = !showLiveBeatBar && recentNotableLines.length > 0 &&
+    recapDismissedAt !== playback.applied.length && playback.applied.length > lastPlayerBeatIdx &&
+    sessionMode === "live";
+  const isInterruptWindow = activeTurnRole !== decidingRole;
   const currentChapter = tutorial.enabled ? TUTORIAL_CHAPTERS[tutorial.chapterIndex] : undefined;
   const terminalOutcome =
     observed.phase === "game_over"
@@ -1575,10 +1705,26 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   const insCrestPath = catalog.factions.find((f) => f.role === "insurgent")?.assetRefs?.crest;
   const hegCrestPath = catalog.factions.find((f) => f.role === "hegemony")?.assetRefs?.crest;
+  const selectToken = (token: DeploymentTokenRef) => {
+    uiAudio.play("select");
+    setDeploymentDraft(prev => prev && { ...prev, selectedToken: token });
+  };
+  const unstage = (token: DeploymentTokenRef) => {
+    uiAudio.play("select");
+    setDeploymentDraft(prev => prev && unassignToken(prev, token));
+  };
+  const startingGear = observed.viewerRole === "insurgent" &&
+    campaign.scenarios.some(s => s.id === catalog.scenarioId && s.startingForces.insurgent.possessionIds.length > 0);
   const mapDeploymentProps =
     deploymentRoster !== null && deploymentDraft !== null && deploymentEval !== null
       ? {
           active: true,
+          roster: deploymentRoster,
+          selectedToken: deploymentDraft.selectedToken,
+          editable: playback.inputUnlocked && !deploymentSubmitting,
+          onAssignToken: handleAssignDeployToken,
+          onUnassignToken: unstage,
+          onSelectToken: selectToken,
           entersFromSpace: deploymentRoster.entersFromSpace,
           role: deploymentRoster.role,
           selectedLabel: selectedDeployLabel,
@@ -1594,6 +1740,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       : null;
 
   return (
+    <Artwork.Provider value={cast}>
     <div
       class="sp-shell"
       data-viewer-role={observed.viewerRole}
@@ -1650,11 +1797,15 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               body: scoringRule,
               ...(seatObjective ? { details: [seatObjective] } : {}),
             }}
-            enabled={tooltipsEnabled}
+            enabled={tooltipsEnabled && !objectivesOpen}
           >
-            <span class="sp-pill sp-pill-vp" data-testid="vp-tracker" tabIndex={0}>
+            <button ref={vpButton} class="sp-pill sp-pill-vp" data-testid="vp-tracker" type="button"
+              aria-expanded={objectivesOpen} aria-controls="sp-objectives"
+              onClick={() => { setObjectivesOpen(prev => !prev); setMoreOpen(false); }}
+              onKeyDown={e => { if (e.key === "Escape") setObjectivesOpen(false); }}>
               {`Insurgent VP ${vpInfo.vp}/${vpInfo.threshold}`}
-            </span>
+              <span aria-hidden="true">{objectivesOpen ? "▴" : "▾"}</span>
+            </button>
           </Tooltip>
 
           {initial.showDevChrome && (
@@ -1727,7 +1878,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           )}
         </div>
 
-        <div class="sp-header-group">
+        <div class="sp-header-group" data-compact={BUNDLED_IS_PRODUCT_CAMPAIGN && !initial.showDevChrome}
+          data-expanded={moreOpen}>
           <label class="sr-only" for="sp-speed-select">Playback Speed</label>
           <select
             id="sp-speed-select"
@@ -1769,6 +1921,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
           {BUNDLED_IS_PRODUCT_CAMPAIGN && !initial.showDevChrome ? (
             <>
+              <button type="button" class="sp-more" aria-expanded={moreOpen}
+                onClick={() => { setMoreOpen(prev => !prev); setObjectivesOpen(false); }}>
+                {moreOpen ? "Less ▴" : "More ▾"}
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1790,8 +1946,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               <button
                 type="button"
                 class={tutorial.enabled ? "sp-btn-active" : ""}
-                onClick={() => setTutorial(prev => prev.enabled ? { ...prev, enabled: false } :
-                  syncTutorialToPrompt({ ...prev, enabled: true, minimized: false }, activePrompt?.kind ?? null))}
+                onClick={() => {
+                  setTutorial(prev => prev.enabled ? { ...prev, enabled: false } :
+                    syncTutorialToPrompt({ ...prev, enabled: true, minimized: false }, activePrompt?.kind ?? null));
+                }}
               >
                 Guide
               </button>
@@ -1853,6 +2011,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             aria-expanded={rightPanelOpenMobile}
             onClick={(e) => {
               panelTrigger.current = e.currentTarget;
+              if (canDock) setDrawerOpen(false);
               setRightPanelOpenMobile((prev) => !prev);
             }}
           >
@@ -1866,7 +2025,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         class={`sp-phase-rail${currentChapter?.focusTarget === "phase-rail" ? " sp-tutorial-spot" : ""}`}
         aria-label="Phase rail"
       >
-        <div class="sp-phase-roles">
+        <div class="sp-phase-roles" data-interrupt={isInterruptWindow || undefined}>
           <div class="sp-role-indicator" data-testid="active-turn-role">
             <span class="sr-only">Whose Turn</span>
             <span
@@ -1894,41 +2053,28 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             <span class="sr-only">Who Decides</span>
             <span
               class={
-                decidingRole === "insurgent"
-                  ? "sp-chip sp-chip-insurgent"
-                  : "sp-chip sp-chip-hegemony"
+                isInterruptWindow
+                  ? "sp-chip sp-chip-interrupt"
+                  : decidingRole === "insurgent"
+                    ? "sp-chip sp-chip-insurgent"
+                    : "sp-chip sp-chip-hegemony"
               }
             >
+              {isInterruptWindow ? "⚡ " : ""}
               {decidingRole === "insurgent" ? "INSURGENT DECIDES" : "HEGEMONY DECIDES"}
             </span>
           </div>
         </div>
 
-        <ol class="sp-phase-steps" aria-label="Turn phases">
-          {(["ops", "search", "missions", "interphase"] as const).map((ph) => {
-            const current = mapPhaseToRailStep(observed.phase) === ph;
-            return (
-              <li
-                key={ph}
-                class="sp-phase-step"
-                aria-current={current ? "step" : undefined}
-              >
-                <Tooltip content={buildPhaseTooltip(ph)} enabled={tooltipsEnabled}>
-                  <span tabIndex={0}>
-                    {ph === "ops"
-                      ? "A. Operations"
-                      : ph === "search"
-                        ? "B. Search"
-                        : ph === "missions"
-                          ? "C. Missions"
-                          : "Interphase"}
-                  </span>
-                </Tooltip>
-              </li>
-            );
-          })}
-        </ol>
+        <TurnSequence observed={observed} prompt={activePrompt} tooltips={tooltipsEnabled} />
       </nav>
+
+      {objectivesOpen && (
+        <Objectives observed={observed} catalog={catalog} score={vpInfo}
+          contributions={liveVictoryPreview?.kind === "exact" ? liveVictoryPreview.value.contributions : undefined}
+          objective={seatObjective ?? scoringRule}
+          onClose={() => { setObjectivesOpen(false); vpButton.current?.focus(); }} />
+      )}
 
       {/* Main Content Area */}
       <main class="sp-main">
@@ -1988,41 +2134,78 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           </section>
         </aside>
 
-        <div class="sp-center">
-          {viewMode === "map" ? (
-            <StarSystemMap
-              observed={observed}
-              catalog={catalog}
-              selectedPlanetId={selectedPlanetId}
-              selectedEnvironId={selectedEnvironId}
-              onSelectEnviron={inspectLocation}
-              assetMap={assetMap}
-              tooltipsEnabled={tooltipsEnabled}
-              activePrompt={activePrompt}
-              highlightTarget={currentChapter?.focusTarget === "map"}
-              deployment={rightTab === "deploy" ? mapDeploymentProps : null}
-            />
-          ) : (
-            <ListViewTable
-              observed={observed}
-              catalog={catalog}
-              selectedEnvironId={selectedEnvironId}
-              onSelectEnviron={inspectLocation}
-              deployment={
-                rightTab === "deploy" && mapDeploymentProps !== null
-                  ? {
-                      active: true,
-                      entersFromSpace: mapDeploymentProps.entersFromSpace,
-                      selectedLabel: mapDeploymentProps.selectedLabel,
-                      summariesByEnvironId: mapDeploymentProps.summariesByEnvironId,
-                      onClickEnvironForDeploy: mapDeploymentProps.onClickEnvironForDeploy,
-                    }
-                  : null
-              }
-            />
-          )}
-        </div>
-
+        <MoveTargets.Provider value={moveTargets}>
+          <div class="sp-center">
+            {(showLiveBeatBar || showRecentRecap) && (
+              <div
+                class={`sp-telemetry-bar${showLiveBeatBar ? " sp-telemetry-live" : ""}`}
+                data-testid="live-telemetry-bar"
+              >
+                <span class="sp-telemetry-kicker">
+                  {showLiveBeatBar
+                    ? `Resolving (${playback.queue.length} queued)`
+                    : recentNotableLines.length === 1
+                      ? "Latest event"
+                      : `${recentNotableLines.length} recent events`}
+                </span>
+                <span class="sp-telemetry-text">
+                  {showLiveBeatBar
+                    ? beatAnnouncement
+                    : recentNotableLines.slice(-2).join(" · ")}
+                </span>
+                {showRecentRecap && (
+                  <div class="sp-telemetry-actions">
+                    <button
+                      type="button"
+                      class="sp-btn-xs"
+                      onClick={(e) => {
+                        setDrawerOpen(false);
+                        setRightTab("log");
+                        if (window.matchMedia("(max-width: 1279px)").matches) {
+                          panelTrigger.current = e.currentTarget;
+                          setRightPanelOpenMobile(true);
+                        }
+                      }}
+                    >
+                      View log →
+                    </button>
+                    <button
+                      type="button"
+                      class="sp-btn-xs"
+                      aria-label="Dismiss recent activity"
+                      onClick={() => setRecapDismissedAt(playback.applied.length)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            {viewMode === "map" ? (
+              <StarSystemMap
+                observed={observed}
+                catalog={catalog}
+                selectedPlanetId={selectedPlanetId}
+                selectedEnvironId={selectedEnvironId}
+                onSelectEnviron={inspectLocation}
+                assetMap={assetMap}
+                tooltipsEnabled={tooltipsEnabled}
+                activePrompt={activePrompt}
+                highlightTarget={currentChapter?.focusTarget === "map"}
+                deployment={rightTab === "deploy" ? mapDeploymentProps : null}
+                recentActivityEnvironIds={recentActivityEnvironIds}
+              />
+            ) : (
+              <ListViewTable
+                observed={observed}
+                catalog={catalog}
+                selectedEnvironId={selectedEnvironId}
+                onSelectEnviron={inspectLocation}
+                deployment={rightTab === "deploy" ? mapDeploymentProps : null}
+              />
+            )}
+          </div>
+        </MoveTargets.Provider>
         {rightPanelOpenMobile && (
           <div class="sp-panel-shade" aria-hidden="true" onClick={() => setRightPanelOpenMobile(false)} />
         )}
@@ -2033,6 +2216,14 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           fallbackFocusEl={panelButton.current}
           activeTab={rightTab}
           onSelectTab={setRightTab}
+          onLocate={(planetId, environId) => {
+            inspectLocation(planetId, environId);
+            requestAnimationFrame(() => {
+              document.getElementById("inspector-inspect")?.focus();
+              document.querySelector(`[data-environ-id="${CSS.escape(environId)}"]`)
+                ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+            });
+          }}
           observed={observed}
           catalog={catalog}
           queries={session?.queries ?? null}
@@ -2043,6 +2234,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           assetMap={assetMap}
           tooltipsEnabled={tooltipsEnabled}
           highlightTarget={currentChapter?.focusTarget === "inspect"}
+          unreadLogCount={unreadLogCount}
           showDeployTab={deploymentRoster !== null}
           deploymentTabContent={
             deploymentRoster !== null &&
@@ -2060,17 +2252,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
                 submitting={deploymentSubmitting}
                 assetMap={assetMap}
                 tooltipsEnabled={tooltipsEnabled}
-                onSelectToken={(token) => {
-                  uiAudio.play("select");
-                  setDeploymentDraft((prev) =>
-                    prev === null ? prev : { ...prev, selectedToken: token },
-                  );
-                }}
+                onSelectToken={selectToken}
                 onAssignToken={handleAssignDeployToken}
-                onUnassignToken={(token) => {
-                  uiAudio.play("select");
-                  setDeploymentDraft((prev) => (prev === null ? prev : unassignToken(prev, token)));
-                }}
+                onUnassignToken={unstage}
+                {...(startingGear ? { onReviewGear: () => handleCommitDeployment(true) } : {})}
                 onAutoDeploy={() => {
                   uiAudio.play("confirm");
                   setDeploymentDraft((prev) =>
@@ -2095,10 +2280,39 @@ export function App({ clientFactory, staticMeta }: AppProps) {
                   uiAudio.play("select");
                   setDeploymentDraft(resetDeploymentDraft(deploymentRoster, catalog, observed));
                 }}
-                onCommit={handleCommitDeployment}
+                onCommit={() => handleCommitDeployment()}
               />
             ) : null
           }
+        />
+        <DecisionDrawer
+          key={deploymentEpoch}
+          docked={canDock}
+          onMoveTargets={setMoveOptions}
+          onOpenPanelTab={(tab) => {
+            setDrawerOpen(false);
+            setRightTab(tab);
+            if (window.matchMedia("(max-width: 1279px)").matches) {
+              panelTrigger.current = openDrawerTriggerRef.current;
+              setRightPanelOpenMobile(true);
+            }
+          }}
+          open={drawerOpen}
+          prompt={activePrompt}
+          observed={observed}
+          catalog={catalog}
+          legal={activeLegal}
+          queries={session?.queries ?? null}
+          inputUnlocked={playback.inputUnlocked}
+          suppressedItemTriggers={suppressedItemTriggers}
+          onToggleSuppressItemTrigger={handleToggleSuppress}
+          onSubmitAction={handleSubmitAction}
+          onClose={handleCloseDrawer}
+          returnFocusEl={openDrawerTriggerRef.current}
+          fallbackFocusEl={actionBarRef.current}
+          rejectionMessage={drawerRejectionMessage}
+          assetMap={assetMap}
+          tooltipsEnabled={tooltipsEnabled}
         />
         <TutorialOverlay
           state={tutorial}
@@ -2188,7 +2402,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             <div data-testid="terminal-outcome" style="display:flex;flex-direction:column;gap:2px;">
               <strong>{terminalOutcome.headline}</strong>
               <span class="sp-muted">
-                {`${terminalOutcome.reason} · Final Insurgent VP: ${terminalOutcome.finalVp}/${terminalOutcome.vpThreshold}`}
+                {observed.terminalOutcome?.reason === "concession" ? debriefReason(terminalOutcome, observed, catalog)
+                  : `${terminalOutcome.reason} · Final Insurgent VP: ${terminalOutcome.finalVp}/${terminalOutcome.vpThreshold}`}
               </span>
             </div>
           ) : activePrompt !== null && activeCopy !== null ? (
@@ -2197,9 +2412,9 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               <span class="sp-muted">
                 {initial.showDevChrome ? `${activePrompt.kind} · Surface: ${activePresentation?.surface ?? "slideover"} · ${
                   playback.inputUnlocked ? "Ready for input" : `Playing beat (${playback.queue.length} queued)`
-                }` : !playback.inputUnlocked ? "Resolving previous orders…" : landingReport ?? (fromSpace
-                  ? "You control no planets. Review your entry from space."
-                  : requiresLanding(activePrompt) ? "Choose a landing site for each arriving group before ending movement."
+                }` : !playback.inputUnlocked ? (beatAnnouncement || "Resolving previous orders…") : landingReport ?? (fromSpace
+                  ? "Choose your equipment or confirm the suggested loadouts. Land during movement."
+                  : requiresLanding(activePrompt) ? "Choose one landing site for all flights. Each ship checks detection separately."
                   : activeCopy.description)}
               </span>
             </>
@@ -2259,12 +2474,15 @@ export function App({ clientFactory, staticMeta }: AppProps) {
                 class="sp-btn-primary"
                 data-role={observed.viewerRole}
                 disabled={!playback.inputUnlocked}
-                onClick={reviewOrders}
+                onClick={canDock && drawerOpen ? handleCloseDrawer : reviewOrders}
               >
-                {hasPlacements ? "Review deployment →" : initial.showDevChrome ? `Open ${activeCopy.title}` : "Review orders →"}
+                {canDock && drawerOpen ? "Return to board"
+                  : !initial.showDevChrome && deploymentRoster ? "Staging tray"
+                  : hasPlacements ? "Review deployment →"
+                  : initial.showDevChrome ? `Open ${activeCopy.title}` : "Review orders →"}
               </button>
 
-              {activePresentation?.passLabel !== null &&
+              {!(canDock && drawerOpen) && activePresentation?.passLabel !== null &&
                 activePresentation?.passLabel !== undefined &&
                 (sessionMode === "fixtures" || legalPassAction !== null) && (
                   <button
@@ -2292,31 +2510,12 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         </div>
       </footer>
 
-      <DecisionDrawer
-        open={drawerOpen}
-        prompt={activePrompt}
-        observed={observed}
-        catalog={catalog}
-        legal={activeLegal}
-        queries={session?.queries ?? null}
-        inputUnlocked={playback.inputUnlocked}
-        suppressedItemTriggers={suppressedItemTriggers}
-        onToggleSuppressItemTrigger={handleToggleSuppress}
-        onSubmitAction={handleSubmitAction}
-        onClose={handleCloseDrawer}
-        returnFocusEl={openDrawerTriggerRef.current}
-        fallbackFocusEl={actionBarRef.current}
-        rejectionMessage={drawerRejectionMessage}
-        assetMap={assetMap}
-        tooltipsEnabled={tooltipsEnabled}
-      />
-
       <HelpDialog
         open={helpOpen}
         shortcutsEnabled={shortcutsEnabled}
         shortcuts={shortcuts}
         onToggleShortcutsEnabled={setShortcutsEnabled}
-        onUpdateShortcut={(key, val) => setShortcuts((prev) => ({ ...prev, [key]: val }))}
+        onUpdateShortcut={(key, val) => setShortcuts(prev => rebind(prev, key, val))}
         onClose={handleCloseHelp}
         returnFocusEl={openHelpTriggerRef.current}
         fallbackFocusEl={actionBarRef.current}
@@ -2360,5 +2559,6 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
       {sharedModals}
     </div>
+    </Artwork.Provider>
   );
 }

@@ -1,0 +1,101 @@
+
+.sp-header button.sp-pill-vp:not(.sp-btn-active) {
+  background: var(--sp-canvas);
+  border-color: var(--sp-border-strong);
+}
+.sp-header .sp-pill-vp span { color: var(--sp-gold); }
+.sp-header .sp-more { display: none; }
+.sp-objectives {
+  display: grid;
+  flex: none;
+  grid-template-columns: 1.2fr 1fr 1fr auto;
+  gap: 14px 24px;
+  align-items: start;
+  max-height: 34dvh;
+  overflow: auto;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--sp-border-strong);
+  background: var(--sp-panel);
+}
+.sp-objectives h3 { margin: 0 0 6px; color: var(--sp-gold); font-size: 1.08rem; }
+.sp-objectives p { margin: 4px 0; line-height: 1.4; }
+.sp-objectives progress { width: 100%; height: 8px; accent-color: var(--sp-gold); }
+.sp-score-parts { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; }
+.sp-score-parts span { display: flex; gap: 6px; justify-content: space-between; color: var(--sp-text-muted); }
+.sp-score-parts b { color: var(--sp-text); font-variant-numeric: tabular-nums; }
+@media (max-width: 970px) {
+  .sp-objectives { grid-template-columns: 1fr auto; gap: 12px; padding: 12px; }
+  .sp-objectives > div:not(:first-child) { grid-column: 1 / -1; }
+  .sp-objectives button { grid-column: 2; grid-row: 1; position: sticky; top: 0; }
+}
+@media (max-width: 760px) {
+  .sp-header .sp-header-group[data-compact="true"]:last-child {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 2px;
+    overflow: visible;
+  }
+  .sp-header .sp-more { display: inline-flex; }
+  .sp-header [data-compact="true"][data-expanded="false"] .sp-more ~ button:not(.sp-panel-drawer-toggle) {
+    display: none;
+  }
+  .sp-header [data-compact="true"] .sp-panel-drawer-toggle { order: -1; color: var(--sp-gold); }
+  .sp-header [data-compact="true"] :is(button, select) { padding-inline: 4px; }
+  .sp-header .sp-brand-btn { max-width: calc(100vw - 202px); }
+  .sp-header .sp-brand { overflow: hidden; text-overflow: ellipsis; }
+}
+@media (max-width: 356px) {
+  .sp-header [data-compact="true"] select { max-width: 88px; }
+}
+.sp-painted-face {
+  display: inline-block;
+  vertical-align: middle;
+  flex: none;
+  background-repeat: no-repeat;
+  border-radius: 4px;
+  border: 1px solid var(--sp-border-strong);
+  box-shadow: inset 0 0 0 1px #ffffff14;
+}
+.sp-setup-brief {
+  padding: 10px 12px;
+  background: var(--sp-canvas);
+  border: 1px solid var(--sp-border);
+  border-left: 3px solid var(--sp-gold);
+  border-radius: 3px;
+}
+.sp-setup-brief h3 { margin: 0 0 6px; font-size: 12.5px; color: var(--sp-gold); text-transform: uppercase; letter-spacing: .06em; }
+.sp-setup-objective { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--sp-text); }
+.sp-panorama {
+  background: #13202c url("../media/operations.webp") 45% .2% / auto 405% no-repeat;
+}
+.sp-panorama[data-scene="approach"] { background-position: 45% 33.4%; }
+.sp-launch-story .sp-briefing-banner.sp-panorama { height: clamp(120px, 19vh, 180px); flex: none; }
+.sp-report .sp-report-hero {
+  background: linear-gradient(90deg, #071523fa, #0715239f, #071523ab),
+    url("../media/operations.webp") 55% 66.6% / auto 405% no-repeat;
+}
+.sp-mission-console .sp-deck-header[data-illustrated="true"] {
+  background: linear-gradient(90deg, #071523f7, #0715239f),
+    url("../media/operations.webp") 60% 99.9% / auto 405% no-repeat;
+}
+.sp-modal.sp-preferences {
+  width: min(850px, 100%);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px 28px;
+  padding: clamp(14px, 3vw, 26px);
+  align-content: start;
+}
+.sp-preferences > header { grid-column: 1 / -1; }
+.sp-preferences .sp-section { margin: 0; min-width: 0; }
+.sp-preferences .sp-section:last-child { grid-column: 2; grid-row: 2 / span 2; }
+.sp-preferences label { display: flex; align-items: center; gap: 8px; min-height: 40px; cursor: pointer; }
+.sp-preferences label select { margin-left: auto; max-width: 60%; }
+.sp-preferences input { accent-color: var(--sp-gold); }
+.sp-preferences input[type="range"] { width: 44%; }
+.sp-preferences input[type="checkbox"] { width: 17px; height: 17px; margin: 0; flex: none; }
+@media (max-width: 760px) {
+  .sp-modal.sp-preferences { display: flex; }
+  .sp-preferences > * { flex-shrink: 0; }
+}

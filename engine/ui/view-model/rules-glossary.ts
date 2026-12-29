@@ -101,7 +101,7 @@ export function buildPhaseTooltip(phaseStep: "ops" | "search" | "missions" | "in
       return {
         title: "C. Active Missions Phase",
         badge: "Action Deck & Healing",
-        body: "Begins with Insurgent atomic possession rearrangement (or Hegemony standard transport swap), Camp Sweep, mission assignment, ordinary Action Deck draws (by Environ Size), bonus draws, and Healing.",
+        body: "Begins with Insurgent equipment transfers (or Hegemony standard transport swap), Camp Sweep, mission assignment, ordinary Action Deck draws (by Environ Size), bonus draws, and Healing.",
         hint: "Bank Diplomacy/Coup once Unrest (-2) is reached so Start Rebellion (R) letters count.",
       };
     case "interphase":
@@ -413,7 +413,7 @@ export function buildDecisionHint(kind: DecisionKind): string {
     case "item.respond":
       return "Item windows fire strictly on public triggers. Use 'Don't ask again this turn' to silence a single trigger type cleanly.";
     case "missions.rearrange":
-      return "Insurgent players redistribute possessions & transports atomically here; Hegemony may swap co-located standard pool transports.";
+      return "Transfer gear and ships between operatives at the same location. The Hegemony can exchange standard transports. All transfers take effect together.";
     case "missions.assign":
       return "One mission per operative, max one instance per code per environ. Check mission tooltips for bonus draw formulas.";
     case "missions.bankOrContinue":
@@ -432,13 +432,24 @@ export function buildDecisionHint(kind: DecisionKind): string {
 export const GLOSSARY_SECTIONS: readonly GlossarySection[] = [
   {
     id: "turn_structure",
-    title: "Turn Sequence & Dual-Owner Phase Rail",
+    title: "Turn sequence",
     summary: "Every Star System Game Turn gives the Insurgent and Hegemony one symmetric Player Turn each, followed by Interphase.",
     bullets: [
       "A. Operations: Active Healing → Movement Start (PDB repairs & reinforcements) → Movement (Detection & Fire) → Reorganize → Enemy Reaction → Environ Military Combat.",
       "B. Opposing Search: Only the non-phasing player searches detected, unaccompanied enemy operatives (plus optional all-in Military Search).",
       "C. Active Missions: Rearrange (Insurgent items / Hegemony pool transports) → Camp Sweep → Assign Missions → Ordinary Action Deck Draws → Bonus Draws → Natural Healing.",
       "Interphase: Control transitions run BEFORE instant victory checks and final VP scoring.",
+    ],
+  },
+  {
+    id: "deployment",
+    title: "Deployment and first landing",
+    summary: "Drag a force to a highlighted location or select a force and then its destination. You can change placements until you confirm.",
+    bullets: [
+      "On controlled worlds, split units and operatives across eligible locations. Each military unit uses one point of size.",
+      "Without a controlled world, your operatives start in space. During the first movement segment pick one shared landing site. Each ship faces detection separately.",
+      "Assign gear confirms your placements and opens the equipment board. Select an item and its new owner, or drag it directly.",
+      "Later, split the team by choosing individual moves or editing the passenger list before a flight.",
     ],
   },
   {

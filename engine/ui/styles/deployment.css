@@ -1,0 +1,167 @@
+/* Deployment keeps the same draft in the atlas, roster and table. */
+.sp-panel-body:has(.sp-deploy-panel) { scroll-padding-block: 52px 100px; }
+.sp-panel-body .sp-deploy-panel { min-height: 100%; gap: 0; }
+.sp-deploy-panel .sp-deploy-header { gap: 5px; padding: 10px 12px; }
+.sp-deploy-panel .sp-deploy-rule-note { font-size: 12px; }
+.sp-deploy-progress button {
+  color: var(--sp-gold);
+  background: transparent;
+  border: 0;
+  min-height: 26px;
+  padding: 1px 0;
+  text-decoration: underline dotted;
+  text-underline-offset: 4px;
+}
+.sp-deployment-track {
+  width: 100%;
+  height: 4px;
+  border: 0;
+  accent-color: var(--sp-ready);
+}
+.sp-deployment-track::-webkit-progress-bar { background: var(--sp-surface-alt); }
+.sp-deployment-track::-webkit-progress-value { background: var(--sp-ready); }
+.sp-deploy-panel .sp-deploy-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: 0;
+  padding: 8px 12px;
+  background: var(--sp-panel);
+  border-bottom: 1px solid var(--sp-border);
+}
+.sp-deploy-toolbar button:first-child { color: var(--sp-gold); }
+.sp-deploy-panel .sp-staging-group { padding: 10px 12px; gap: 6px; }
+.sp-staging-group h4 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.sp-staging-group small {
+  font: 12px var(--sp-font-sans);
+  color: var(--sp-text-muted);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.sp-deploy-panel .sp-force-card { padding: 3px; gap: 2px; }
+.sp-force-card .sp-deploy-card-select-btn {
+  background: transparent;
+  border-color: transparent;
+  padding: 2px 6px;
+  gap: 8px;
+  font-size: 13px;
+  text-align: left;
+}
+.sp-force-identity {
+  flex: 1;
+  display: grid;
+  min-width: 0;
+}
+.sp-force-identity span {
+  color: var(--sp-text-muted);
+  font-size: 12px;
+}
+.sp-force-card .sp-deploy-select-row { gap: 3px; }
+.sp-force-card .sp-deploy-select-row > * {
+  min-height: 30px;
+  border-color: var(--sp-border);
+  background: var(--sp-panel);
+}
+.sp-force-card .sp-deploy-select-row button { font-size: 18px; padding: 0; }
+.sp-force-card.sp-deploy-card-placed select { color: var(--sp-ready); }
+.sp-deploy-panel .sp-deploy-footer {
+  z-index: 2;
+  margin-top: auto;
+}
+.sp-deploy-actions { display: flex; gap: 6px; }
+.sp-deploy-actions button { padding: 7px; font-size: 13px; line-height: 1.2; }
+.sp-deploy-actions .sp-btn-primary { flex: 1; }
+.sp-center .sp-deploy-banner {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.sp-center:has(.sp-deploy-banner) { scroll-padding-top: 64px; }
+.sp-deploy-grip {
+  flex: none;
+  width: 10px;
+  height: 15px;
+  background: radial-gradient(circle, currentColor 1.2px, transparent 1.5px) 0 0 / 5px 5px;
+  color: var(--sp-text-muted);
+}
+.sp-deploy-banner .sp-deploy-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--sp-gold);
+  overflow-wrap: anywhere;
+}
+.sp-deploy-instruction {
+  color: var(--sp-text-muted);
+  margin-right: auto;
+  font-size: 13px;
+}
+.sp-deploy-banner .sp-deploy-return { min-height: 28px; }
+.sp-deploy-banner .sp-deploy-return.sp-drop-ready { opacity: 1; }
+.sp-deploy-cell { min-width: 190px; }
+.sp-planet-deploy-eligible .sp-environ-cards-grid { grid-auto-rows: auto; }
+.sp-map-stage .sp-environ-deploy-target {
+  background: color-mix(in srgb, var(--sp-ready) 8%, var(--sp-panel));
+}
+.sp-deploy-here { color: var(--sp-ready); font-weight: 600; }
+.sp-planet-deploy-ineligible .sp-wedge[aria-pressed="true"] path {
+  fill: var(--sp-panel);
+  stroke: var(--sp-border-strong);
+}
+.sp-planet-deploy-ineligible .sp-wedge[aria-pressed="true"] text { fill: var(--sp-text); }
+.sp-planet-deploy-ineligible .sp-environ-card[aria-pressed="true"] {
+  background: var(--sp-panel);
+  box-shadow: none;
+}
+.sp-staged-pieces {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  padding: 0 10px 8px;
+  border-inline-start: 3px solid var(--sp-ready);
+}
+.sp-location:has(.sp-environ-deploy-blocked) .sp-staged-pieces { border-color: var(--sp-alert); }
+.sp-deploy-cell .sp-staged-pieces { padding: 4px 0 0; border: none; }
+.sp-staged-piece {
+  min-height: 28px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  padding: 3px 6px;
+  font-size: 12px;
+  line-height: 1.2;
+  gap: 4px;
+  color: var(--sp-text);
+  border-color: var(--sp-border-strong);
+}
+.sp-staged-piece[aria-pressed="true"] { color: var(--sp-gold); border-color: currentColor; }
+
+@media (max-width: 1279px) {
+  /* Surface usable worlds above the fold without moving planets mid-drag. */
+  .sp-map-stage:has(.sp-planet-deploy-eligible) { reading-flow: grid-order; }
+  .sp-planet-deploy-eligible { order: -1; }
+}
+@media (max-width: 780px) {
+  .sp-deploy-banner { flex-wrap: wrap; }
+  .sp-deploy-instruction { display: none; }
+  .sp-deploy-banner .sp-deploy-active { min-height: 40px; min-width: 8em; flex: 1; }
+  .sp-deploy-banner .sp-deploy-return span { display: none; }
+  .sp-deploy-banner .sp-deploy-return::after { content: "Recall"; }
+  .sp-deploy-banner .sp-deploy-return { min-height: 36px; }
+}
+@media (max-height: 500px) {
+  .sp-center .sp-deploy-banner { position: static; }
+}
+@media (pointer: coarse) {
+  .sp-staged-piece,
+  .sp-force-card .sp-deploy-select-row > * { min-height: 40px; }
+}
+@media (forced-colors: active) {
+  .sp-staged-piece[aria-pressed="true"] { outline: 2px solid Highlight; }
+  .sp-orbital-svg .sp-wedge.sp-drop-ready path { stroke: Highlight; }
+  .sp-orbital-svg .sp-wedge.sp-drop-over path { fill: Highlight; }
+  .sp-orbital-svg .sp-wedge.sp-drop-over text { fill: HighlightText; }
+}

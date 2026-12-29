@@ -1,11 +1,18 @@
+import { Portrait } from "./Artwork.js";
+import { useRef } from "preact/hooks";
 import type { ObservedState, PublicCatalog } from "../../../core/client.js";
-import type {
-  DeploymentCommitState,
-  DeploymentDraftState,
-  DeploymentEnvironSummary,
-  DeploymentRoster,
-  DeploymentTokenRef,
+import {
+  type DeploymentCommitState,
+  type DeploymentDraftState,
+  type DeploymentEnvironSummary,
+  type DeploymentRoster,
+  type DeploymentTokenRef,
+  type StagedOperativeEntry,
+  type StagedUnitEntry,
+  unitPlacementBlock,
 } from "../../view-model/deployment.js";
+import { tokenSource, unstageTarget } from "./DeploymentTargets.js";
+import "../../styles/deployment.css";
 import { buildUnitTooltip } from "../../view-model/rules-glossary.js";
 import { Tooltip } from "./Tooltip.js";
 
@@ -28,6 +35,7 @@ export interface DeploymentPanelProps {
   readonly onClear: () => void;
   readonly onReset: () => void;
   readonly onCommit: () => void;
+  readonly onReviewGear?: () => void;
 }
 
 export function DeploymentPanel({
@@ -49,20 +57,132 @@ export function DeploymentPanel({
   onClear,
   onReset,
   onCommit,
+  onReviewGear,
 }: DeploymentPanelProps) {
+  const military = useRef<HTMLElement>(null);
+  const operatives = useRef<HTMLElement>(null);
+  function jumpToGroup(section: HTMLElement | null) {
+    if (!section) return;
+    const first = section.querySelector<HTMLButtonElement>(
+      ".sp-force-card:not(.sp-deploy-card-placed) button:enabled",
+    ) ?? section.querySelector<HTMLButtonElement>(".sp-force-card button:enabled");
+    const target = first ?? section;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "start" });
+  }
   const unitTplById = new Map(catalog.units.map((u) => [u.id, u]));
   const eligibleSummaries = environSummaries.filter((s) => s.eligible);
-  const summaryById = new Map(environSummaries.map((s) => [s.environId, s]));
+  const editable = inputUnlocked && !submitting;
+  const placed = commitState.placedUnits + commitState.placedOperatives;
+  const total = commitState.totalPlaceableUnits + commitState.totalPlaceableOperatives;
   const unplaceableSet = new Set(commitState.unplaceableUnitIds);
   const heldInReserveSet = new Set(commitState.heldInReserveUnitIds);
 
-  const isSelected = (kind: "unit" | "operative", id: string): boolean =>
-    draft.selectedToken?.kind === kind && draft.selectedToken.id === id;
+  function stagedCard(entry: StagedUnitEntry | StagedOperativeEntry) {
+    const { name } = entry;
+    const unit = "unitId" in entry ? entry : undefined;
+    const op = "operativeId" in entry ? entry : undefined;
+    const token: DeploymentTokenRef = "unitId" in entry
+      ? { kind: "unit", id: entry.unitId }
+      : { kind: "operative", id: entry.operativeId };
+    const template = unit && unitTplById.get(unit.templateId);
+    const iconPath = unit?.counterIcon ?? op?.portrait;
+    const icon = iconPath && assetMap[iconPath];
+    const selected = draft.selectedToken?.kind === token.kind && draft.selectedToken.id === token.id;
+    const assigned = (unit ? draft.unitAssignments : draft.operativeAssignments)[token.id] ?? "";
+    const inReserve = unit !== undefined && heldInReserveSet.has(unit.unitId);
+    const transit = op?.lane === "in_transit";
+    const enabled = editable && !inReserve && !transit;
+    const summary = unit
+      ? [unit.mobile ? "Mobile" : "Static", unit.concealed ? "Concealed" : "Revealed",
+        unit.environAffinity && `${unit.environAffinity} only`].filter(Boolean).join(" · ")
+      : op?.transportName ?? "Operative";
+    const tip = template ? buildUnitTooltip(template) : op && {
+      title: op.name,
+      body: summary,
+      details: [
+        `Combat ${op.stats.combat} · Endurance ${op.stats.endurance} · Intelligence ${op.stats.intelligence}`,
+        `Leadership ${op.stats.leadership} · Diplomacy ${op.stats.diplomacy} · Navigation ${op.stats.navigation}`,
+        ...op.traits,
+      ],
+    };
+
+    return (
+      <div
+        key={token.id}
+        class={`sp-deploy-card sp-force-card${selected ? " sp-selected" : ""}${assigned ? " sp-deploy-card-placed" : ""}`}
+        data-testid={unit ? "staged-unit-card" : "staged-operative-card"}
+        data-unit-id={unit?.unitId}
+        data-operative-id={op?.operativeId}
+      >
+        <Tooltip content={tip} enabled={tooltipsEnabled}>
+          <button
+            type="button"
+            class="sp-deploy-card-select-btn"
+            aria-pressed={selected}
+            disabled={!enabled}
+            onClick={() => onSelectToken(token)}
+            {...tokenSource(token, name, enabled, onSelectToken, true)}
+          >
+            {enabled && <span aria-hidden="true" class="sp-deploy-grip" />}
+            {icon && <Portrait src={icon} size={32} />}
+            <span class="sp-force-identity">
+              <strong>{name}</strong>
+              <span>{summary}</span>
+            </span>
+            {unit && <span class="sp-pill">{unit.environCombat} SP</span>}
+          </button>
+        </Tooltip>
+        {inReserve || transit ? (
+          <span class="sp-muted" data-testid={inReserve ? "unit-held-in-reserve" : undefined}>
+            {transit ? "In transit" : unplaceableSet.has(token.id)
+              ? `Reserve · Requires ${unit?.environAffinity ?? "matching terrain"}`
+              : "Reserve · All compatible locations full"}
+          </span>
+        ) : (
+          <div class="sp-deploy-select-row">
+            <select
+              aria-label={`Deploy ${name}`}
+              value={assigned}
+              disabled={!editable}
+              onChange={(event) => {
+                const destination = event.currentTarget.value;
+                if (destination) onAssignToken(token, destination);
+                else onUnassignToken(token);
+              }}
+            >
+              <option value="">Choose location…</option>
+              {eligibleSummaries.map((env) => {
+                const reason = unit && unitPlacementBlock(unit, env);
+                const capacity = unit ? ` · MIL ${env.totalMilCount}/${env.milCap}` : "";
+                return (
+                  <option key={env.environId} value={env.environId} disabled={!!reason}>
+                    {`${env.environName} · ${env.planetName}${reason ? ` · ${reason}` : capacity}`}
+                  </option>
+                );
+              })}
+            </select>
+            {assigned && (
+              <button type="button" class="sp-btn-xs" disabled={!editable}
+                aria-label={`Unassign ${name}`} title="Return to staging"
+                onClick={() => onUnassignToken(token)}
+              >×</button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <section
       class="sp-deploy-panel"
       data-testid="deployment-panel"
+      {...(!roster.entersFromSpace && editable && unstageTarget(
+        (token) => !!(token.kind === "unit" ? draft.unitAssignments : draft.operativeAssignments)[token.id],
+        onUnassignToken,
+        true,
+      ))}
       aria-label={roster.entersFromSpace ? "Orbital Staging Roster" : "Starting Deployment Staging"}
     >
       <div class="sp-deploy-header">
@@ -81,17 +201,30 @@ export function DeploymentPanel({
           </span>
         </div>
 
-        <div class="sp-deploy-progress" data-testid="deployment-progress">
+        <div class="sp-deploy-progress" data-testid="deployment-progress" aria-live="polite" aria-atomic="true">
           {roster.entersFromSpace
             ? "Ready for entry · No controlled worlds"
-            : `${commitState.placedUnits}/${commitState.totalPlaceableUnits} Military · ${commitState.placedOperatives}/${commitState.totalPlaceableOperatives} Operatives`}
+            : <>
+                <button type="button" disabled={!roster.units.length} title="Jump to military units"
+                  onClick={() => jumpToGroup(military.current)}>
+                  {`${commitState.placedUnits}/${commitState.totalPlaceableUnits} Military`}
+                </button>
+                {" · "}
+                <button type="button" disabled={!roster.operatives.length} title="Jump to operatives"
+                  onClick={() => jumpToGroup(operatives.current)}>
+                  {`${commitState.placedOperatives}/${commitState.totalPlaceableOperatives} Operatives`}
+                </button>
+              </>}
         </div>
 
         {!roster.entersFromSpace && (
-          <div class="sp-deploy-rule-note">
-            Each side may place up to <strong>one military unit per point of size</strong>.
-            Operatives and transports have no stacking cap.
-          </div>
+          <>
+            <progress class="sp-deployment-track" value={placed} max={total || 1} aria-label="Forces placed" />
+            <div class="sp-deploy-rule-note">
+              <strong>Drag a force</strong> to the map or pick a location below.
+              Drag it back here to unassign.
+            </div>
+          </>
         )}
       </div>
 
@@ -99,8 +232,8 @@ export function DeploymentPanel({
         <div class="sp-section" data-testid="orbital-staging-card">
           <h4>Turn one · Movement</h4>
           <p class="sp-muted" style="margin:0;font-size:12px;">
-            Your operatives and transports begin in space. Choose where to land during Operations.
-            {roster.units.length > 0 && " Starting military units stay in the reserve pool."}
+            Your operatives and ships land together. Pick a site during movement.
+            {roster.units.length > 0 && " Troops stay in reserve."}
           </p>
 
           {roster.operatives.length > 0 && (
@@ -117,14 +250,7 @@ export function DeploymentPanel({
                   >
                     <div style="display:flex;align-items:center;gap:8px;">
                       {portrait !== undefined && (
-                        <img
-                          src={portrait}
-                          alt=""
-                          aria-hidden="true"
-                          width="36"
-                          height="36"
-                          class="sp-portrait-mini"
-                        />
+                        <Portrait src={portrait} size={40} class="sp-portrait-mini" />
                       )}
                       <div style="min-width:0;flex:1;">
                         <div style="font-weight:700;font-size:12.5px;">{op.name}</div>
@@ -188,13 +314,14 @@ export function DeploymentPanel({
       ) : (
         <>
           <div class="sp-deploy-toolbar" data-testid="deployment-toolbar" role="group" aria-label="Deployment draft controls">
-            <button type="button" class="sp-btn-xs" onClick={onAutoDeploy}>
+            <button type="button" class="sp-btn-xs" onClick={onAutoDeploy}
+              title="Fill remaining slots and keep your placements" disabled={!editable || commitState.canCommit}>
               Auto-Deploy
             </button>
             <button
               type="button"
               class="sp-btn-xs"
-              disabled={draft.history.length === 0}
+              disabled={!editable || draft.history.length === 0}
               onClick={onUndo}
             >
               Undo
@@ -202,273 +329,53 @@ export function DeploymentPanel({
             <button
               type="button"
               class="sp-btn-xs"
-              disabled={
-                Object.keys(draft.unitAssignments).length === 0 &&
-                Object.keys(draft.operativeAssignments).length === 0
-              }
+              disabled={!editable || placed === 0}
               onClick={onClear}
             >
               Clear
             </button>
-            <button type="button" class="sp-btn-xs" onClick={onReset}>
+            <button type="button" class="sp-btn-xs" disabled={!editable || !draft.history.length} title="Clear placements and undo history" onClick={onReset}>
               Reset
             </button>
           </div>
 
-          {/* Military Units Staging */}
           {roster.units.length > 0 && (
-            <div class="sp-section" data-testid="deployment-units-list">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                <h4 style="margin:0;">{`Military Units (${commitState.placedUnits}/${commitState.totalPlaceableUnits})`}</h4>
-                <span class="sp-pill">Cap &le; Size</span>
-              </div>
-              {roster.units.map((u) => {
-                const tpl = unitTplById.get(u.templateId);
-                const iconUrl = u.counterIcon ? assetMap[u.counterIcon] : undefined;
-                const assignedEnvId = draft.unitAssignments[u.unitId] ?? "";
-                const assignedSummary = assignedEnvId ? summaryById.get(assignedEnvId) : undefined;
-                const unplaceable = unplaceableSet.has(u.unitId);
-                const fullReserve = !unplaceable && assignedEnvId === "" && heldInReserveSet.has(u.unitId);
-                const selected = isSelected("unit", u.unitId);
-
-                return (
-                  <Tooltip
-                    key={u.unitId}
-                    content={tpl ? buildUnitTooltip(tpl) : null}
-                    enabled={tooltipsEnabled && !selected}
-                  >
-                    <div
-                      class={`sp-deploy-card${selected ? " sp-selected" : ""}${assignedEnvId ? " sp-deploy-card-placed" : ""}`}
-                      data-testid="staged-unit-card"
-                      data-unit-id={u.unitId}
-                    >
-                      <button
-                        type="button"
-                        class="sp-deploy-card-select-btn"
-                        aria-pressed={selected}
-                        disabled={unplaceable || fullReserve}
-                        onClick={() => onSelectToken({ kind: "unit", id: u.unitId })}
-                      >
-                        <span class="sp-deploy-card-title">
-                          {iconUrl !== undefined && (
-                            <img src={iconUrl} alt="" aria-hidden="true" width="18" height="18" />
-                          )}
-                          <span class="sp-deploy-card-name">
-                            {u.name}
-                          </span>
-                        </span>
-                        <span class="sp-pill sp-deploy-sp-pill">{`${u.environCombat} SP`}</span>
-                      </button>
-
-                      <div class="sp-chip-row">
-                        <span class="sp-pill">{u.mobile ? "Mobile" : "Static"}</span>
-                        <span class="sp-pill">{u.concealed ? "Concealed" : "Revealed"}</span>
-                        {u.environAffinity !== undefined && (
-                          <span class="sp-pill">{`${u.environAffinity} only`}</span>
-                        )}
-                      </div>
-
-                      {unplaceable ? (
-                        <div class="sp-muted" style="font-size:11px;">
-                          {`Held in reserve (requires ${u.environAffinity ?? "matching"} environ)`}
-                        </div>
-                      ) : fullReserve ? (
-                        <div
-                          class="sp-muted"
-                          data-testid="unit-held-in-reserve"
-                          style="font-size:11px;"
-                        >
-                          Held in reserve (compatible environs full)
-                        </div>
-                      ) : (
-                        <div class="sp-deploy-select-row">
-                          <select
-                            aria-label={`Deploy ${u.name}`}
-                            value={assignedEnvId}
-                            onChange={(e) => {
-                              const nextEid = (e.currentTarget as HTMLSelectElement).value;
-                              if (nextEid === "") {
-                                onUnassignToken({ kind: "unit", id: u.unitId });
-                              } else {
-                                onAssignToken({ kind: "unit", id: u.unitId }, nextEid);
-                              }
-                            }}
-                          >
-                            <option value="">Choose environ…</option>
-                            {eligibleSummaries.map((env) => {
-                              const wrongTerrain =
-                                u.environAffinity !== undefined &&
-                                u.environAffinity !== env.environType;
-                              const isHere = assignedEnvId === env.environId;
-                              const full = !isHere && env.totalMilCount >= env.milCap;
-                              const reason = wrongTerrain
-                                ? ` · ${u.environAffinity} only`
-                                : full
-                                  ? ` · FULL`
-                                  : "";
-                              return (
-                                <option
-                                  key={env.environId}
-                                  value={env.environId}
-                                  disabled={wrongTerrain || full}
-                                >
-                                  {`${env.environName} · MIL ${env.totalMilCount}/${env.milCap} (S${env.size})${reason}`}
-                                </option>
-                              );
-                            })}
-                          </select>
-                          {assignedEnvId !== "" && (
-                            <button
-                              type="button"
-                              class="sp-btn-xs"
-                              aria-label={`Unassign ${u.name}`}
-                              onClick={() => onUnassignToken({ kind: "unit", id: u.unitId })}
-                            >
-                              Clear
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      {assignedSummary !== undefined && (
-                        <div class="sp-muted" style="font-size:11px;">
-                          {`Staged: ${assignedSummary.environName} (${assignedSummary.planetName})`}
-                        </div>
-                      )}
-                    </div>
-                  </Tooltip>
-                );
-              })}
-            </div>
+            <section ref={military} tabIndex={-1} class="sp-section sp-staging-group" data-testid="deployment-units-list">
+              <h4>Military <small>One unit per size point</small></h4>
+              {roster.units.map(stagedCard)}
+            </section>
           )}
-
-          {/* Operatives Staging — Explicitly NO stacking cap */}
           {roster.operatives.length > 0 && (
-            <div class="sp-section" data-testid="deployment-operatives-list">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                <h4 style="margin:0;">{`Operatives (${commitState.placedOperatives}/${commitState.totalPlaceableOperatives})`}</h4>
-                <span class="sp-pill sp-deploy-unlimited-badge">No stacking cap</span>
-              </div>
-              {roster.operatives.map((op) => {
-                const portrait = op.portrait ? assetMap[op.portrait] : undefined;
-                const assignedEnvId = draft.operativeAssignments[op.operativeId] ?? "";
-                const assignedSummary = assignedEnvId ? summaryById.get(assignedEnvId) : undefined;
-                const selected = isSelected("operative", op.operativeId);
-                const onMapEligible = op.lane === "mission_stack";
-
-                return (
-                  <div
-                    key={op.operativeId}
-                    class={`sp-deploy-card${selected ? " sp-selected" : ""}${assignedEnvId ? " sp-deploy-card-placed" : ""}`}
-                    data-testid="staged-operative-card"
-                    data-operative-id={op.operativeId}
-                  >
-                    <button
-                      type="button"
-                      class="sp-deploy-card-select-btn"
-                      aria-pressed={selected}
-                      disabled={!onMapEligible}
-                      onClick={() => onSelectToken({ kind: "operative", id: op.operativeId })}
-                    >
-                      <span style="display:flex;align-items:center;gap:8px;min-width:0;">
-                        {portrait !== undefined && (
-                          <img
-                            src={portrait}
-                            alt=""
-                            aria-hidden="true"
-                            width="32"
-                            height="32"
-                            class="sp-portrait-mini"
-                          />
-                        )}
-                        <span style="display:flex;flex-direction:column;align-items:flex-start;min-width:0;">
-                          <span style="font-weight:700;font-size:12px;">{op.name}</span>
-                          {op.transportName !== undefined && (
-                            <span class="sp-muted" style="font-size:10.5px;">
-                              {`Ship: ${op.transportName}`}
-                            </span>
-                          )}
-                        </span>
-                      </span>
-                      <span class="sp-pill">
-                        {onMapEligible ? (assignedEnvId ? "Placed" : "Stage") : "Transit"}
-                      </span>
-                    </button>
-
-                    <div class="sp-stat-mini-grid" aria-label={`${op.name} stats`}>
-                      <span>{`CMB ${op.stats.combat}`}</span>
-                      <span>{`END ${op.stats.endurance}`}</span>
-                      <span>{`INT ${op.stats.intelligence}`}</span>
-                      <span>{`LDR ${op.stats.leadership}`}</span>
-                      <span>{`DIP ${op.stats.diplomacy}`}</span>
-                      <span>{`NAV ${op.stats.navigation}`}</span>
-                    </div>
-
-                    {op.traits.length > 0 && (
-                      <div class="sp-muted" style="font-size:11px;">
-                        {`Traits: ${op.traits.join("; ")}`}
-                      </div>
-                    )}
-
-                    {onMapEligible && (
-                      <div class="sp-deploy-select-row">
-                        <select
-                          aria-label={`Deploy ${op.name}`}
-                          value={assignedEnvId}
-                          onChange={(e) => {
-                            const nextEid = (e.currentTarget as HTMLSelectElement).value;
-                            if (nextEid === "") {
-                              onUnassignToken({ kind: "operative", id: op.operativeId });
-                            } else {
-                              onAssignToken({ kind: "operative", id: op.operativeId }, nextEid);
-                            }
-                          }}
-                        >
-                          <option value="">Choose environ…</option>
-                          {eligibleSummaries.map((env) => (
-                            <option key={env.environId} value={env.environId}>
-                              {`${env.environName} (${env.planetName}) · S${env.size}`}
-                            </option>
-                          ))}
-                        </select>
-                        {assignedEnvId !== "" && (
-                          <button
-                            type="button"
-                            class="sp-btn-xs"
-                            aria-label={`Unassign ${op.name}`}
-                            onClick={() => onUnassignToken({ kind: "operative", id: op.operativeId })}
-                          >
-                            Clear
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    {assignedSummary !== undefined && (
-                      <div class="sp-muted" style="font-size:11px;">
-                        {`Staged: ${assignedSummary.environName} (${assignedSummary.planetName})`}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            <section ref={operatives} tabIndex={-1} class="sp-section sp-staging-group" data-testid="deployment-operatives-list">
+              <h4>Operatives <small>No stacking cap</small></h4>
+              {roster.operatives.map(stagedCard)}
+            </section>
           )}
         </>
       )}
 
       <div class="sp-deploy-footer">
-        <button
-          type="button"
-          class="sp-btn-primary"
-          data-role={observed.viewerRole}
-          data-testid="deployment-confirm-btn"
-          disabled={!commitState.canCommit || !inputUnlocked || submitting}
-          onClick={onCommit}
-          style="width:100%;"
-        >
-          {roster.entersFromSpace ? "Confirm Orbital Staging" : "Confirm Deployment"}
-        </button>
+        {onReviewGear && commitState.canCommit && (
+          <span class="sp-muted">Both options lock in placements.</span>
+        )}
+        <div class="sp-deploy-actions">
+          {onReviewGear && (
+            <button type="button" onClick={onReviewGear} disabled={!commitState.canCommit || !editable}
+              title="Confirm placements, then assign starting gear">
+              Assign gear
+            </button>
+          )}
+          <button
+            type="button"
+            class="sp-btn-primary"
+            data-role={observed.viewerRole}
+            data-testid="deployment-confirm-btn"
+            disabled={!commitState.canCommit || !editable}
+            onClick={onCommit}
+          >
+            {roster.entersFromSpace ? "Confirm Orbital Staging" : "Confirm Deployment"}
+          </button>
+        </div>
         {!commitState.canCommit && commitState.disabledReason !== null && (
           <div class="sp-muted" style="font-size:11px;" data-testid="deployment-disabled-reason">
             {commitState.disabledReason}
