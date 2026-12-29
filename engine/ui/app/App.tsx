@@ -90,7 +90,14 @@ import { SettingsModal } from "./components/SettingsModal.js";
 import { StarSystemMap } from "./components/StarSystemMap.js";
 import { Tooltip } from "./components/Tooltip.js";
 import { TutorialOverlay } from "./components/TutorialOverlay.js";
-import { getSafeLocalStorage } from "./storage.js";
+import {
+  getDesktopBridge,
+  getSafeLocalStorage,
+  hydrateDesktopSavesIntoStorage,
+  refreshDesktopSlotIntoStorage,
+  syncDesktopSlotDelete,
+  syncDesktopSlotWrite,
+} from "./storage.js";
 
 export interface AppProps {
   readonly clientFactory: SeatClientFactory;
@@ -108,16 +115,11 @@ const VALID_PRESETS: readonly DemoPresetId[] = [
 const DEFAULT_SOLO_SEED = "starcell-solo-seed-1";
 const TUTORIAL_DONE_KEY = "starcell_tutorial_completed_v1";
 
-type DesktopBridge = {
-  readonly quit?: () => void;
-};
-
-function getDesktopBridge(): DesktopBridge | null {
-  if (typeof window === "undefined") return null;
-  const candidate = (window as unknown as { starcellDesktop?: DesktopBridge }).starcellDesktop;
-  return candidate && typeof candidate === "object" ? candidate : null;
+function parseAiDifficulty(val: string | undefined): UiAiDifficulty {
+  return val === "novice" || val === "standard" || val === "veteran" || val === "expert"
+    ? val
+    : "standard";
 }
-
 
 function parseInitialParams(): {
   readonly startAtHome: boolean;
@@ -370,6 +372,16 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     [],
   );
 
+  // Hydrate desktop filesystem saves (Electron Steam Auto-Cloud) on startup
+  useEffect(() => {
+    const storage = getSafeLocalStorage();
+    void hydrateDesktopSavesIntoStorage(storage).then((hydrated) => {
+      if (hydrated) {
+        setSaveSlots(listSaveSlotMetadata(storage));
+      }
+    });
+  }, []);
+
   // Auto-dismiss non-error toasts cleanly after 6s
   useEffect(() => {
     if (statusToast === null || statusToast.tone === "error") return;
@@ -434,9 +446,11 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             created.localPersistence ??
             (created.storage !== null ? createFixtureLocalPersistence(created.storage) : null);
           if (persistence !== null) {
+            const storage = getSafeLocalStorage();
+            await refreshDesktopSlotIntoStorage(pendingSlotId, storage);
             const loadRes = await loadGameFromSlot({
               persistence,
-              storage: getSafeLocalStorage(),
+              storage,
               slotId: pendingSlotId,
             });
             if (cancelled) return;
@@ -609,14 +623,17 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         turn: postSubmitObserved.turn,
         turnLimit: cat.turnLimit,
         difficulty: aiDifficulty,
+        aiPersonality,
+        rulesetOverrides: { ...rulesetOverrides },
         savedAtIso: new Date().toISOString(),
       };
       const res = await saveGameToSlot({ persistence: effectivePersistence, storage, metadata: meta });
       if (res.ok) {
         setSaveSlots(listSaveSlotMetadata(storage));
+        void syncDesktopSlotWrite(AUTOSAVE_SLOT_ID, storage);
       }
     },
-    [sessionMode, effectivePersistence, aiDifficulty],
+    [sessionMode, effectivePersistence, aiDifficulty, aiPersonality, rulesetOverrides],
   );
 
   const handleSubmitAction = useCallback(
@@ -844,6 +861,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         turn: observed.turn,
         turnLimit: catalog.turnLimit,
         difficulty: aiDifficulty,
+        aiPersonality,
+        rulesetOverrides: { ...rulesetOverrides },
         savedAtIso: new Date().toISOString(),
       };
       const res = await saveGameToSlot({ persistence: effectivePersistence, storage, metadata: meta });
@@ -853,9 +872,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         return;
       }
       setSaveSlots(listSaveSlotMetadata(storage));
+      void syncDesktopSlotWrite(slotId, storage);
       notifyUserStatus(`Saved to ${label}.`, "info", true);
     },
-    [effectivePersistence, catalog, observed, aiDifficulty, notifyUserStatus],
+    [effectivePersistence, catalog, observed, aiDifficulty, aiPersonality, rulesetOverrides, notifyUserStatus],
   );
 
   const handleLoadFromSlot = useCallback(
@@ -863,14 +883,28 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       const storage = getSafeLocalStorage();
       const meta = listSaveSlotMetadata(storage).find((m) => m.slotId === slotId);
       setSavesOpen(false);
+      const savedDifficulty = parseAiDifficulty(meta?.difficulty);
+      const savedPersonality = (meta?.aiPersonality ?? "balanced") as UiAiPersonality;
+      const savedOverrides = (meta?.rulesetOverrides as StarSystemRulesetOverrides | undefined) ?? {};
+      const overridesChanged =
+        meta !== undefined &&
+        JSON.stringify(savedOverrides) !== JSON.stringify(rulesetOverrides);
       if (
         screen === "home" ||
-        (meta !== undefined && (meta.scenarioId !== scenarioId || meta.role !== seatRole))
+        (meta !== undefined &&
+          (meta.scenarioId !== scenarioId ||
+            meta.role !== seatRole ||
+            savedDifficulty !== aiDifficulty ||
+            savedPersonality !== aiPersonality ||
+            overridesChanged))
       ) {
         pendingLoadSlotIdRef.current = slotId;
         if (meta !== undefined) {
           setScenarioId(meta.scenarioId);
           setSeatRole(meta.role);
+          setAiDifficulty(savedDifficulty);
+          setAiPersonality(savedPersonality);
+          setRulesetOverrides(savedOverrides);
         }
         setSessionMode("live");
         setScreen("game");
@@ -878,6 +912,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         return;
       }
       if (effectivePersistence === null) return;
+      await refreshDesktopSlotIntoStorage(slotId, storage);
       const res = await loadGameFromSlot({ persistence: effectivePersistence, storage, slotId });
       if (!res.ok) {
         notifyUserStatus(res.message, "error", true);
@@ -889,12 +924,23 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         notifyUserStatus("Loaded snapshot, but failed to refresh view.", "error", true);
       }
     },
-    [screen, scenarioId, seatRole, effectivePersistence, refreshAfterRestore, notifyUserStatus],
+    [
+      screen,
+      scenarioId,
+      seatRole,
+      aiDifficulty,
+      aiPersonality,
+      rulesetOverrides,
+      effectivePersistence,
+      refreshAfterRestore,
+      notifyUserStatus,
+    ],
   );
 
   const handleDeleteSlot = useCallback((slotId: string) => {
     const storage = getSafeLocalStorage();
     setSaveSlots(deleteSaveSlot(storage, slotId));
+    void syncDesktopSlotDelete(slotId, storage);
   }, []);
 
   const launchMatch = useCallback((cfg: ScenarioSetupConfig, enableTutorial: boolean) => {
@@ -1220,8 +1266,17 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             setCodexOpen(true);
           }}
           onOpenSettings={() => setSettingsOpen(true)}
-          {...(desktopBridge?.quit ? { onQuitDesktop: () => desktopBridge.quit?.() } : {})}
+          {...(desktopBridge?.quit ? { onQuitDesktop: () => void desktopBridge.quit() } : {})}
         />
+        {statusToast !== null && (
+          <div
+            class={statusToast.tone === "error" ? "sp-toast sp-toast-error" : "sp-toast"}
+            role={statusToast.tone === "error" ? "alert" : "status"}
+            data-testid="status-toast"
+          >
+            {statusToast.message}
+          </div>
+        )}
         {sharedModals}
       </>
     );

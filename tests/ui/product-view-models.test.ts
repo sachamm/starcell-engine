@@ -182,12 +182,25 @@ test("save-slots manages autosave + manual slots and handles corrupt index safel
     role: "insurgent" as const,
     turn: 2,
     turnLimit: 6,
-    difficulty: "standard",
+    difficulty: "veteran",
+    aiPersonality: "iron_garrison",
+    rulesetOverrides: { keepMobileRevealed: true },
     savedAtIso: "2026-12-28T00:00:00.000Z",
   };
   const saved = await saveGameToSlot({ persistence, storage, metadata: meta });
   assert.equal(saved.ok, true);
-  assert.equal(listSaveSlotMetadata(storage).length, 1);
+  const listed = listSaveSlotMetadata(storage);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.difficulty, "veteran");
+  assert.equal(listed[0]?.aiPersonality, "iron_garrison");
+  assert.deepEqual(listed[0]?.rulesetOverrides, { keepMobileRevealed: true });
+
+  // Prototype-polluting rulesetOverrides entry is filtered out by listSaveSlotMetadata
+  storage.setItem(
+    "starcell_save_slots_index_v1",
+    JSON.stringify([{ ...meta, rulesetOverrides: JSON.parse('{"__proto__":{"polluted":true}}') }]),
+  );
+  assert.deepEqual(listSaveSlotMetadata(storage), []);
 
   const loaded = await loadGameFromSlot({ persistence, storage, slotId: AUTOSAVE_SLOT_ID });
   assert.equal(loaded.ok, true);

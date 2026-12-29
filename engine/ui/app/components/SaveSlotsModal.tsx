@@ -1,4 +1,4 @@
-import { useRef, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   ALL_SAVE_SLOT_IDS,
   AUTOSAVE_SLOT_ID,
@@ -33,6 +33,12 @@ export function SaveSlotsModal({
   const [confirmOverwriteSlot, setConfirmOverwriteSlot] = useState<string | null>(null);
 
   useModalFocusTrap(open, modalRef, onClose, null, null);
+
+  useEffect(() => {
+    if (!open) {
+      setConfirmOverwriteSlot(null);
+    }
+  }, [open]);
 
   if (!open) {
     return null;
@@ -159,15 +165,21 @@ export function SaveSlotsModal({
           })}
         </div>
 
-        <footer style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:6px;">
-          {canSaveCurrent && (
-            <button type="button" onClick={onExportFile}>
-              Export .scsave File
-            </button>
+        <footer style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
+          {canSaveCurrent ? (
+            <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;width:100%;">
+              <button type="button" onClick={onExportFile}>
+                Export .scsave File
+              </button>
+              <button type="button" onClick={onTriggerImportFile}>
+                Import .scsave File
+              </button>
+            </div>
+          ) : (
+            <span class="sp-muted" style="font-size:12px;">
+              Start or load an operation to export or import `.scsave` files.
+            </span>
           )}
-          <button type="button" onClick={onTriggerImportFile}>
-            Import .scsave File
-          </button>
         </footer>
       </div>
     </div>

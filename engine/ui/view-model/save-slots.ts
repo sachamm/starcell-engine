@@ -30,7 +30,25 @@ export interface SaveSlotMetadata {
   readonly turn: number;
   readonly turnLimit: number;
   readonly difficulty: string;
+  readonly aiPersonality?: string;
+  readonly rulesetOverrides?: Readonly<Record<string, unknown>>;
   readonly savedAtIso: string;
+}
+
+function isPlainSafeObject(val: unknown): val is Readonly<Record<string, unknown>> {
+  if (val === null || typeof val !== "object" || Array.isArray(val)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(val);
+  if (proto !== Object.prototype && proto !== null) {
+    return false;
+  }
+  for (const key of Object.keys(val as Record<string, unknown>)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function buildSaveSlotStorageKey(slotId: string): string {
@@ -66,6 +84,10 @@ export function listSaveSlotMetadata(storage: SoloStorageLike | null): readonly 
         typeof (entry as SaveSlotMetadata).turnLimit === "number" &&
         Number.isFinite((entry as SaveSlotMetadata).turnLimit) &&
         typeof (entry as SaveSlotMetadata).difficulty === "string" &&
+        ((entry as SaveSlotMetadata).aiPersonality === undefined ||
+          typeof (entry as SaveSlotMetadata).aiPersonality === "string") &&
+        ((entry as SaveSlotMetadata).rulesetOverrides === undefined ||
+          isPlainSafeObject((entry as SaveSlotMetadata).rulesetOverrides)) &&
         typeof (entry as SaveSlotMetadata).savedAtIso === "string",
     );
   } catch {

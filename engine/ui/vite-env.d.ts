@@ -5,3 +5,18 @@ declare module "virtual:starcell-campaign" {
   export const BUNDLED_ASSET_MAP: Readonly<Record<string, string>>;
   export const IS_PRODUCT_CAMPAIGN: boolean;
 }
+
+interface StarcellDesktopBridge {
+  readonly platform: string;
+  isFullscreen(): Promise<boolean>;
+  toggleFullscreen(): Promise<boolean>;
+  quit(): Promise<void>;
+  listSaveSlots(): Promise<readonly string[]>;
+  readSaveSlot(slotId: string): Promise<string | null>;
+  writeSaveSlot(slotId: string, payload: string): Promise<boolean>;
+  deleteSaveSlot(slotId: string): Promise<boolean>;
+}
+
+interface Window {
+  readonly starcellDesktop?: StarcellDesktopBridge;
+}

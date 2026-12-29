@@ -331,7 +331,12 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
   if (svgRes.violations.length > 0) {
     throw new Error(`SVG sanitizer failed:\n  - ${svgRes.violations.join("\n  - ")}`);
   }
-  const provRes = runProvenanceCheck(campaignDir);
+  const hasAssetsDir =
+    packRes.value.manifest.paths.assets !== undefined ||
+    existsSync(path.join(campaignDir, "assets"));
+  const provRes = hasAssetsDir
+    ? runProvenanceCheck(campaignDir)
+    : { ok: true, assetCount: 0, rowCount: 0, errors: [] };
   if (!provRes.ok) {
     throw new Error(`Provenance check failed:\n  - ${provRes.errors.join("\n  - ")}`);
   }
@@ -492,7 +497,7 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
           pageErrors.push(err.message);
         });
 
-        await page.goto(server.url, { waitUntil: "networkidle" });
+        await page.goto(`${server.url}/?screen=home`, { waitUntil: "networkidle" });
         await page.getByTestId("home-screen").waitFor({ state: "visible" });
         await page.waitForTimeout(250);
         const s1Imgs = await assertPageHealthy(page, "screenshot_01_title");
@@ -543,10 +548,15 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
           pageErrors: pageErrors.length,
         });
 
-        // Screenshot 4: Field Manual / Codex open over the live board
-        // Note: on product campaigns header has "Codex"; on dev chrome use Help or keyboard shortcut
-        await page.getByRole("button", { name: /^Codex$/i }).click();
-        await page.getByTestId("rules-codex-modal").waitFor({ state: "visible" });
+        // Screenshot 4: Field Manual / Codex (product mode) or Help dialog (sandbox dev chrome)
+        const codexBtn = page.getByRole("button", { name: /^Codex$/i });
+        if (await codexBtn.isVisible().catch(() => false)) {
+          await codexBtn.click();
+          await page.getByTestId("rules-codex-modal").waitFor({ state: "visible" });
+        } else {
+          await page.getByRole("button", { name: "Help and Keyboard Shortcuts" }).click();
+          await page.getByRole("dialog").waitFor({ state: "visible" });
+        }
         await page.waitForTimeout(200);
         const s4Imgs = await assertPageHealthy(page, "screenshot_04_codex_decision");
         const s4Path = path.join(steamAssetsDir, "screenshot_04_codex_decision.png");
