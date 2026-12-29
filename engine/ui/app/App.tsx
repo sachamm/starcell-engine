@@ -1364,6 +1364,11 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           threshold: liveVictoryPreview.value.vpThreshold,
         }
       : computeInsurgentVp(observed, catalog);
+  const briefing = BUNDLED_SCENARIO_SUMMARIES.find((s) => s.id === catalog.scenarioId)?.briefing;
+  const seatObjective = observed.viewerRole === "hegemony"
+    ? briefing?.hegemonyObjective
+    : briefing?.insurgentObjective;
+  const scoringRule = `At the turn limit, Insurgent wins with ${vpInfo.threshold} VP or more. Hegemony wins below that threshold. Instant victory can end play earlier.`;
   const beatAnnouncement =
     playback.currentBeat !== null
       ? resolveBeatDisplaySummary(
@@ -1444,7 +1449,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             content={{
               title: "Insurgent Victory Points",
               badge: `${vpInfo.vp}/${vpInfo.threshold} VP`,
-              body: `Reaching ${vpInfo.threshold} VP by Interphase wins for Insurgent. Hegemony wins by holding below threshold at the Turn Limit or neutralizing all operatives.`,
+              body: scoringRule,
+              ...(seatObjective ? { details: [seatObjective] } : {}),
             }}
             enabled={tooltipsEnabled}
           >
@@ -1766,7 +1772,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           <section class="sp-section">
             <h3>Victory Objectives</h3>
             <div class="sp-muted">{`Scenario: ${catalog.scenarioName}`}</div>
-            <div class="sp-muted">{`Insurgent Target: >= ${vpInfo.threshold} VP`}</div>
+            <p class="sp-seat-objective">{seatObjective ?? scoringRule}</p>
             <div class="sp-muted">{`Deck Draw Pile: ${observed.deckSummary?.drawPileCount ?? 0}`}</div>
             <button
               type="button"

@@ -343,3 +343,16 @@
 .sp-table tbody tr:has([aria-pressed="true"]) { background: var(--sp-surface-alt); }
 .sp-table tbody tr:focus-within { outline: 1px solid var(--sp-gold); outline-offset: -1px; }
 .sp-table th[scope="row"] { position: sticky; left: 0; }
+
+.sp-seat-objective {
+  border-left: 2px solid var(--sp-gold);
+  padding-left: 10px;
+  line-height: 1.55;
+  margin: 6px 0;
+}
+.sp-left-rail .sp-section {
+  background: transparent;
+  border: 0;
+  padding: 12px 6px;
+}
+.sp-left-rail .sp-section + .sp-section { border-top: 1px solid var(--sp-border); }
