@@ -287,5 +287,13 @@
 
 .sp-move-forecast-blocked { font-size: .82rem; color: var(--sp-text-muted); }
 .sp-move-forecast-blocked summary { padding: 3px 0; font-size: .8rem; color: var(--sp-text-muted); }
-.sp-move-forecast-blocked ul { margin: 4px 0 0; padding-left: 1.15em; display: grid; gap: 2px; }
-.sp-move-forecast-blocked strong { color: var(--sp-text); }
+.sp-move-blocked-list { margin-top: 6px; padding-left: 0; list-style: none; }
+.sp-move-blocked-item {
+  opacity: .84;
+  padding-top: 5px;
+  border-top: 1px solid #ffffff10;
+}
+.sp-move-blocked-reason {
+  color: var(--sp-gold) !important;
+  font-family: inherit !important;
+}

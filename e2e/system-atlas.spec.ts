@@ -88,7 +88,13 @@ test("space entry has no ground targets and controlled placement previews the ch
 
   await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony");
   await page.getByRole("tab", { name: "Inspect" }).click();
-  await expect(page.locator(".sp-right-panel").getByTestId("move-mission-forecast")).toContainText(/Mission Likelihoods Here/i);
+  const inspForecast = page.locator(".sp-right-panel").getByTestId("move-mission-forecast");
+  await expect(inspForecast).toContainText(/Mission Likelihoods Here/i);
+  const blockedToggle = inspForecast.locator("details.sp-move-forecast-blocked summary");
+  if (await blockedToggle.isVisible()) {
+    await blockedToggle.click();
+    await expect(inspForecast.locator(".sp-move-blocked-item").first()).toContainText(/~\d+%/);
+  }
   await review.click();
   await expect(dialog.getByRole("button", { name: "Deploy automatically" })).toBeEnabled();
   const options = dialog.getByTestId("live-legal-options");

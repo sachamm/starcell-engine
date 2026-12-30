@@ -808,7 +808,7 @@ export function forecastDestinationMissions(
   }
 
   eligible.sort((a, b) => b.hitChancePct - a.hitChancePct || a.code.localeCompare(b.code));
-  blocked.sort((a, b) => a.code.localeCompare(b.code));
+  blocked.sort((a, b) => b.hitChancePct - a.hitChancePct || a.code.localeCompare(b.code));
 
   return {
     environId,

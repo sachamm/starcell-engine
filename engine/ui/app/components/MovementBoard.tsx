@@ -274,10 +274,27 @@ export function DestinationMissionForecastCard({
       {forecast.blocked.length > 0 && (
         <details class="sp-move-forecast-blocked">
           <summary>Unavailable here ({forecast.blocked.length})</summary>
-          <ul>
+          <ul class="sp-move-forecast-list sp-move-blocked-list">
             {forecast.blocked.map((item) => (
-              <li key={item.code}>
-                <strong>{item.code} — {item.name}:</strong> {item.blockedReason ?? "Unavailable"}
+              <li key={item.code} class="sp-move-forecast-item sp-move-blocked-item">
+                <div class="sp-move-forecast-row">
+                  <b class="sp-mission-code-badge">{item.code}</b>
+                  <span class="sp-move-forecast-name">
+                    <strong>{item.name}</strong>
+                    <small>
+                      {item.baseDraws} base
+                      {item.bonusDraws > 0 ? ` + ${item.bonusDraws} bonus` : ""}
+                      {" · "}
+                      {item.deckMatches}/{item.deckTotal} cards
+                    </small>
+                    <small class="sp-move-blocked-reason">
+                      {item.blockedReason ?? "Unavailable"}
+                    </small>
+                  </span>
+                  <span class="sp-move-forecast-pct" data-tone="low">
+                    ~{item.hitChancePct}%
+                  </span>
+                </div>
               </li>
             ))}
           </ul>
