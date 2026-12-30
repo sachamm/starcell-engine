@@ -235,4 +235,11 @@ test("forecastDestinationMissions computes destination eligibility, bonus draws,
   assert.ok(diplomacy);
   assert.ok(diplomacy.hitChancePct > 0 && diplomacy.hitChancePct <= 100);
   assert.ok(diplomacy.totalDraws >= forecast.baseDraws);
+
+  // Scouting an unoccupied environ with allowLocationOnly still shows base-draw odds
+  const scout = forecastDestinationMissions(observed, catalog, "env_04", [], { allowLocationOnly: true });
+  assert.ok(scout);
+  assert.equal(scout.locationOnly, true);
+  assert.ok(scout.eligible.length > 0);
+  assert.equal(scout.eligible[0]!.bonusDraws, 0);
 });

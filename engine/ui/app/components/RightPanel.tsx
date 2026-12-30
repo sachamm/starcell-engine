@@ -5,6 +5,8 @@ import type { EventLogEntry, ObservedState, PublicCatalog } from "../../../core/
 import type { ObservedMilitaryEntry } from "../../../core/projection/types.js";
 import { explainPlanetControl, type RulesQuerySet } from "../../../rules/queries/index.js";
 import { formatOperativeLaneLabel } from "../../view-model/list-view.js";
+import { forecastDestinationMissions } from "../../view-model/mission-dossier.js";
+import { DestinationMissionForecastCard } from "./MovementBoard.js";
 import {
   formatLoyaltyLevel,
   formatHealingReadinessBadge,
@@ -129,6 +131,10 @@ export function RightPanel({
   const lifecycle = preview?.kind === "exact"
     ? formatPlanetControlLifecycle(preview.value)
     : null;
+  const environMissionForecast =
+    activeTab === "inspect" && environ
+      ? forecastDestinationMissions(observed, catalog, environ.id, [], { allowLocationOnly: true })
+      : null;
 
   const creatureDef =
     sysEnv?.creatureId !== null && sysEnv?.creatureId !== undefined
@@ -367,6 +373,10 @@ export function RightPanel({
                   );
                 })}
               </section>
+            )}
+
+            {environMissionForecast !== null && (
+              <DestinationMissionForecastCard forecast={environMissionForecast} />
             )}
 
             <section class="sp-section" aria-label="Planet Control Lifecycle">

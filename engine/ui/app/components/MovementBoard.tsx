@@ -229,7 +229,11 @@ export function DestinationMissionForecastCard({
           {forecast.actionSection} · {forecast.baseDraws} base draw{forecast.baseDraws === 1 ? "" : "s"}
         </span>
       </header>
-      <small class="sp-muted">Full-deck estimate if arriving crew + local operatives run each mission.</small>
+      <small class="sp-muted">
+        {forecast.locationOnly
+          ? "Base-draw deck estimate (no friendly operatives here yet; bonus draws add on top)."
+          : "Full-deck estimate with local and arriving operatives."}
+      </small>
 
       {forecast.eligible.length > 0 ? (
         <ul class="sp-move-forecast-list">

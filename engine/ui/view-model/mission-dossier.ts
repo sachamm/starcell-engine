@@ -469,6 +469,7 @@ export interface DestinationMissionForecast {
   readonly actionSection: ActionDeckSection;
   readonly baseDraws: number;
   readonly crewCount: number;
+  readonly locationOnly: boolean;
   readonly eligible: readonly DestinationMissionEntry[];
   readonly blocked: readonly DestinationMissionEntry[];
 }
@@ -707,6 +708,7 @@ export function forecastDestinationMissions(
   catalog: PublicCatalog,
   environId: string,
   movingOperativeIds: readonly string[],
+  options?: { readonly allowLocationOnly?: boolean },
 ): DestinationMissionForecast | null {
   const planetDef = catalog.systems
     .flatMap((s) => s.planets)
@@ -748,8 +750,13 @@ export function forecastDestinationMissions(
   const eligible: DestinationMissionEntry[] = [];
   const blocked: DestinationMissionEntry[] = [];
 
+  const locationOnly = crewOps.length === 0 && options?.allowLocationOnly === true;
+
   for (const mission of roleMissions) {
-    let isEligible = crewOps.length > 0 || (role === "insurgent" && envObs.hasInsurgentCamp && mission.allowedForCamp);
+    let isEligible =
+      locationOnly ||
+      crewOps.length > 0 ||
+      (role === "insurgent" && envObs.hasInsurgentCamp && mission.allowedForCamp);
     let blockedReason: string | null = isEligible ? null : "Needs an operative here";
 
     if (isEligible) {
@@ -810,6 +817,7 @@ export function forecastDestinationMissions(
     actionSection: envDef.actionSection,
     baseDraws,
     crewCount: crewOps.length,
+    locationOnly,
     eligible,
     blocked,
   };

@@ -562,10 +562,22 @@ export function DecisionDrawer({
           : null;
       const label = step === "select_mission" && opt.id === "commit" ? "Return to team review"
         : prompt ? orderOptionLabel(prompt, observed, catalog, opt, raw) : raw;
-      const location = prompt?.kind === "setup.placeForces" ? locations.get(opt.id) : undefined;
+      const location =
+        prompt?.kind === "setup.placeForces"
+          ? locations.get(opt.id)
+          : step === "select_environ"
+            ? locations.get(String(opt.data?.["environId"] ?? opt.data?.["_envId"] ?? opt.id))
+            : undefined;
       const moveDetail = prompt?.kind === "ops.move" && opt.id !== "end_movement"
         ? moveDestinationDetail(opt.data, observed, catalog, prompt)
         : undefined;
+      const locationMissionBrief = (() => {
+        if (!location || moveDetail) return undefined;
+        const f = forecastDestinationMissions(observed, catalog, location.id, [], { allowLocationOnly: true });
+        const top = f?.eligible.slice(0, 3).map(m => `${m.code} ${m.hitChancePct}%`).join(" · ");
+        return `${location.environType} · Size ${location.size} · Resources ${location.resourceRating}` +
+          (top ? ` · Missions: ${top}` : "");
+      })();
       return {
         id: opt.id,
         mover: prompt?.kind === "ops.move" ? moverForRoute(opt.data, catalog, observed) : undefined,
@@ -573,9 +585,7 @@ export function DecisionDrawer({
         detail: !opt.enabled
           ? opt.disabledReason
           : mission ? formatMissionOptionSummary(mission, catalog, missionEnvId)
-          : moveDetail ?? (location
-            ? `${location.environType} · Size ${location.size} · Resources ${location.resourceRating}`
-            : undefined),
+          : moveDetail ?? locationMissionBrief,
         selected: liveResolution.activeOptionId === opt.id,
         enabled: opt.enabled,
         choose: () =>
@@ -825,13 +835,29 @@ export function DecisionDrawer({
   const moveDestinationId = prompt.kind === "ops.move" && typeof liveResolution?.draft["destinationEnvironId"] === "string"
     ? liveResolution.draft["destinationEnvironId"]
     : null;
+  const selectedPlaceEnvironId = (() => {
+    if (moveDestinationId !== null) return moveDestinationId;
+    if (prompt.kind === "setup.placeForces") {
+      const id =
+        liveResolution?.draft["environId"] ??
+        liveResolution?.draft["operativeEnvironId"] ??
+        liveResolution?.draft["preferredEnvironId"] ??
+        liveResolution?.draft["place_starting_forces"];
+      if (typeof id === "string") return id;
+    }
+    if (prompt.kind === "missions.chooseEnviron" && typeof liveResolution?.draft["environId"] === "string") {
+      return liveResolution.draft["environId"];
+    }
+    return null;
+  })();
   const moveMissionForecast =
-    isLiveMode && prompt.kind === "ops.move" && moveDestinationId !== null && liveResolution?.draft["done"] !== true
+    isLiveMode && selectedPlaceEnvironId !== null && liveResolution?.draft["done"] !== true
       ? forecastDestinationMissions(
           observed,
           catalog,
-          moveDestinationId,
-          extractMovingOperativeIds(liveResolution?.draft, prompt),
+          selectedPlaceEnvironId,
+          prompt.kind === "ops.move" ? extractMovingOperativeIds(liveResolution?.draft, prompt) : [],
+          { allowLocationOnly: prompt.kind !== "ops.move" },
         )
       : null;
   const previewModel = skipMissions

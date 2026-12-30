@@ -87,6 +87,8 @@ test("space entry has no ground targets and controlled placement previews the ch
   await expect(page.getByTestId("aria-live-region")).toHaveAttribute("data-submit-seq", "1");
 
   await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony");
+  await page.getByRole("tab", { name: "Inspect" }).click();
+  await expect(page.locator(".sp-right-panel").getByTestId("move-mission-forecast")).toContainText(/Mission Likelihoods Here/i);
   await review.click();
   await expect(dialog.getByRole("button", { name: "Deploy automatically" })).toBeEnabled();
   const options = dialog.getByTestId("live-legal-options");
@@ -94,6 +96,7 @@ test("space entry has no ground targets and controlled placement previews the ch
   await expect(options).not.toContainText("Alpha Minor");
   await options.getByRole("button", { name: /Verdant Fringe/ }).click();
   await expect(dialog.getByTestId("deployment-review")).toContainText("Verdant Fringe");
+  await expect(dialog.getByTestId("move-mission-forecast")).toContainText(/Verdant Fringe/i);
   await expect(dialog.locator(".sp-odds-card")).toContainText("Current control · Alpha Prime");
   await dialog.getByRole("button", { name: "Back" }).click();
   await expect(dialog.getByTestId("deployment-review")).toHaveText("Automatic deployment");
