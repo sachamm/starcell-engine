@@ -283,6 +283,26 @@ export function MissionSummary({
           const memberIds = Array.isArray(group["memberIds"]) ? (group["memberIds"] as string[]) : [];
           const isCamp = group["isCamp"] === true;
           const isSelected = selectedIndex === index;
+          const bodyContent = (
+            <>
+              <span class="sp-mission-order-head">
+                {code && <b class="sp-mission-code-badge">{code}</b>}
+                <strong>{missionName}</strong>
+                {isSelected && assignments.length > 1 && (
+                  <span class="sp-mission-preview-tag">Previewing</span>
+                )}
+              </span>
+              <span class="sp-mission-order-team">
+                {isCamp ? "Camp" : names(catalog, memberIds)}
+                {typeof target === "string" && " → " + names(catalog, [target])}
+              </span>
+              {!isCamp && memberIds.length > 0 && (
+                <small class="sp-mission-order-lead">
+                  Lead: {names(catalog, [memberIds[0]!])}
+                </small>
+              )}
+            </>
+          );
           return (
             <li
               key={index}
@@ -290,31 +310,18 @@ export function MissionSummary({
               data-mission-index={index}
               data-selected={isSelected || undefined}
             >
-              <button
-                type="button"
-                class="sp-mission-order-select"
-                aria-pressed={onSelect ? isSelected : undefined}
-                aria-label={`Preview ${missionName} mission draws`}
-                disabled={!onSelect}
-                onClick={() => onSelect?.(index)}
-              >
-                <div class="sp-mission-order-head">
-                  {code && <b class="sp-mission-code-badge">{code}</b>}
-                  <strong>{missionName}</strong>
-                  {isSelected && assignments.length > 1 && (
-                    <span class="sp-mission-preview-tag">Previewing</span>
-                  )}
-                </div>
-                <div class="sp-mission-order-team">
-                  {isCamp ? "Camp" : names(catalog, memberIds)}
-                  {typeof target === "string" && " → " + names(catalog, [target])}
-                </div>
-                {!isCamp && memberIds.length > 0 && (
-                  <small class="sp-mission-order-lead">
-                    Lead: {names(catalog, [memberIds[0]!])}
-                  </small>
-                )}
-              </button>
+              {onSelect ? (
+                <button
+                  type="button"
+                  class="sp-mission-order-select"
+                  aria-pressed={isSelected}
+                  onClick={() => onSelect(index)}
+                >
+                  {bodyContent}
+                </button>
+              ) : (
+                <div class="sp-mission-order-body">{bodyContent}</div>
+              )}
               {(onEdit || onDelete) && (
                 <div class="sp-mission-order-actions">
                   {onEdit && (

@@ -363,7 +363,10 @@ export function buildMissionDossier(
   }
   for (const cond of mission.completionPrerequisites ?? []) {
     const text = formatCondition(cond);
-    if (text && !requirements.includes(text)) requirements.push(`To complete: ${text}`);
+    const prefixed = `To complete: ${text}`;
+    if (text && !requirements.includes(text) && !requirements.includes(prefixed)) {
+      requirements.push(prefixed);
+    }
   }
 
   const allOutcomeEffects = Object.values(mission.outcomesByLetterCount).flat();

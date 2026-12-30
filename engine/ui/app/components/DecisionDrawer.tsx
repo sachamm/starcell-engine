@@ -822,12 +822,8 @@ export function DecisionDrawer({
       ? { ...liveResolution?.draft, assignments: [selectedReviewAssignment] }
       : liveResolution?.draft ?? {};
 
-  const moveDestinationId = prompt.kind === "ops.move"
-    ? (typeof liveResolution?.draft["destinationEnvironId"] === "string"
-        ? liveResolution.draft["destinationEnvironId"]
-        : typeof liveResolution?.draft["environId"] === "string"
-          ? liveResolution.draft["environId"]
-          : null)
+  const moveDestinationId = prompt.kind === "ops.move" && typeof liveResolution?.draft["destinationEnvironId"] === "string"
+    ? liveResolution.draft["destinationEnvironId"]
     : null;
   const moveMissionForecast =
     isLiveMode && prompt.kind === "ops.move" && moveDestinationId !== null && liveResolution?.draft["done"] !== true

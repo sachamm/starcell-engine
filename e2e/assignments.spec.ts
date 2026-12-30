@@ -102,9 +102,9 @@ test("equipment transfers and custom mission teams share the live order builder"
   // Clicking each mission card in Review orders switches the Order forecast to that mission's draws!
   const forecast = drawer.getByLabel("Order forecast");
   await expect(forecast).toContainText(/Estimated draws · Sabotage/i);
-  await reviewOrders.getByRole("button", { name: "Preview Diplomacy mission draws" }).click();
+  await reviewOrders.getByRole("button", { name: /Diplomacy.*Envoy Solis/i }).click();
   await expect(forecast).toContainText(/Estimated draws · Diplomacy/i);
-  await reviewOrders.getByRole("button", { name: "Preview Sabotage mission draws" }).click();
+  await reviewOrders.getByRole("button", { name: /Sabotage/i }).first().click();
   await expect(forecast).toContainText(/Estimated draws · Sabotage/i);
   await reviewOrders.getByRole("button", { name: "Delete Sabotage mission" }).click();
   await expect(reviewOrders.getByTestId("composed-draft-summary").locator("li")).toHaveCount(1);
