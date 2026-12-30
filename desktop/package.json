@@ -1,7 +1,7 @@
 {
   "name": "starcell-desktop-shell",
   "productName": "Starcell Campaign",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Standalone desktop wrapper for a Starcell Engine campaign.",
   "license": "MIT",
   "private": true,
