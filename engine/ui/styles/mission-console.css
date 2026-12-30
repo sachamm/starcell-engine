@@ -311,6 +311,108 @@
   color: #8cf5d8;
 }
 
+/* Mission Dossier Card (Outcomes, Bonus Formula, Requirements & Consequences) */
+.sp-mission-dossier {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--sp-border-strong);
+  border-left: 3px solid var(--sp-gold);
+  background: linear-gradient(165deg, #122436, #0a1622 78%);
+  font-size: .88rem;
+  line-height: 1.4;
+}
+.sp-dossier-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.sp-dossier-head strong { font-size: .98rem; color: var(--sp-text); }
+.sp-dossier-odds {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid #4ee3be55;
+  background: #123632;
+  color: #8cf5d8;
+  font: 700 .74rem/1.2 var(--sp-font-mono);
+}
+.sp-dossier-tag {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--sp-brass);
+  background: #efb84918;
+  color: var(--sp-gold);
+  font: 700 .7rem/1.2 var(--sp-font-mono);
+  text-transform: uppercase;
+}
+.sp-dossier-desc { margin: 0; color: var(--sp-text-muted); font-size: .86rem; }
+.sp-dossier-row { display: grid; gap: 3px; }
+.sp-dossier-kicker {
+  font: 700 .7rem/1.2 var(--sp-font-mono);
+  text-transform: uppercase;
+  letter-spacing: .08em;
+  color: #87e4d3;
+}
+.sp-dossier-tiers { margin: 0; display: grid; gap: 3px; }
+.sp-dossier-tiers div {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 3px 0;
+  border-top: 1px solid #ffffff12;
+}
+.sp-dossier-tiers dt {
+  font: 700 .8rem/1.2 var(--sp-font-mono);
+  color: var(--sp-gold);
+  white-space: nowrap;
+}
+.sp-dossier-tiers dd { margin: 0; color: var(--sp-text); }
+.sp-dossier-list {
+  margin: 0;
+  padding-left: 1.2em;
+  display: grid;
+  gap: 3px;
+  color: var(--sp-text-muted);
+}
+.sp-dossier-consequences {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: #efb84910;
+  border: 1px solid #efb84944;
+}
+.sp-dossier-consequences .sp-dossier-kicker { color: var(--sp-gold); }
+.sp-dossier-consequences .sp-dossier-list { color: #f4deb2; }
+.sp-dossier-hint { color: var(--sp-text-muted); font-style: italic; }
+
+.sp-mission-ref-guide {
+  margin: 10px 0 4px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--sp-border);
+  background: var(--sp-canvas);
+}
+.sp-mission-ref-guide summary {
+  font-size: .9rem;
+  font-weight: 600;
+  color: #87e4d3;
+}
+.sp-mission-ref-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.sp-op-stat-hi {
+  color: var(--sp-gold);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 @media (max-width: 425px) {
   .sp-deck-header { padding: 10px; gap: 6px; }
   .sp-deck-header svg { width: 32px; }

@@ -5,6 +5,12 @@ import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
 import { createStarSystemSession } from "../../engine/rules/star-system.js";
 import { buildFieldLog } from "../../engine/ui/view-model/field-log.js";
+import {
+  buildMissionDossier,
+  forecastDestinationMissions,
+  formatMissionOptionSummary,
+  hypergeometricAtLeastK,
+} from "../../engine/ui/view-model/mission-dossier.js";
 import { formatBeatSummary, type PlaybackLogEntry } from "../../engine/ui/view-model/playback.js";
 
 function beat(seq: number, kind: string, detail: Record<string, unknown>): PlaybackLogEntry {
@@ -177,4 +183,56 @@ test("live engine emits mission.action_card_drawn with 1-based cardNumber matchi
     if (!progressed) break;
   }
   assert.fail("Expected mission.action_card_drawn and private mission.bonus_draw_resolved events");
+});
+
+test("buildMissionDossier surfaces outcomes, bonus stats, requirements, camp lifecycle, and failure risks", async () => {
+  const loaded = loadCampaignPackFromDir("examples/minimal-sandbox");
+  assert.equal(loaded.ok, true);
+  const session = createStarSystemSession(loaded.value, "scn_spark", "dossier-check");
+  const { catalog } = await session.insurgentClient.getView();
+
+  const campMission = catalog.missions.find(m => m.code === "B" && m.role === "insurgent");
+  assert.ok(campMission);
+  const campDossier = buildMissionDossier(campMission, catalog, "env_04");
+  assert.match(campDossier.bonusSummary, /Leadership \(LDR\)/);
+  assert.ok(campDossier.keyStats.includes("leadership"));
+  assert.ok(campDossier.requirements.some(r => /Loyal|Patriotic/i.test(r)));
+  assert.ok(campDossier.consequences.some(c => /Dissent.*Unrest.*sweep/i.test(c)));
+
+  const assassinate = catalog.missions.find(m => m.code === "A" && m.role === "insurgent");
+  assert.ok(assassinate);
+  const assDossier = buildMissionDossier(assassinate, catalog, "env_04");
+  assert.ok(assDossier.consequences.some(c => /If mission fails \(d6\):.*Capture.*Eliminate/i.test(c)));
+  assert.match(formatMissionOptionSummary(assassinate, catalog, "env_04"), /Failure risk/);
+
+  const coup = catalog.missions.find(m => m.code === "C" && m.role === "insurgent");
+  assert.ok(coup);
+  const coupDossier = buildMissionDossier(coup, catalog, "env_04");
+  assert.equal(coupDossier.tiers.length, 4);
+  assert.ok(coupDossier.keyStats.includes("leadership"));
+  assert.ok(coupDossier.keyStats.includes("intelligence"));
+  assert.ok(coupDossier.requirements.some(r => /INT ≥ 2/.test(r)));
+  assert.ok(coupDossier.consequences.some(c => /permanent Coup marker/i.test(c)));
+});
+
+test("forecastDestinationMissions computes destination eligibility, bonus draws, and hit probabilities for moving crews", async () => {
+  const loaded = loadCampaignPackFromDir("examples/minimal-sandbox");
+  assert.equal(loaded.ok, true);
+  const session = createStarSystemSession(loaded.value, "scn_spark", "move-forecast");
+  const { observed, catalog } = await session.insurgentClient.getView();
+
+  // Exact hypergeometric check: 3 matching cards in 30-card deck, 1 draw -> 10%
+  assert.equal(hypergeometricAtLeastK(30, 3, 1, 1), 10);
+  assert.equal(hypergeometricAtLeastK(30, 3, 30, 2), 100);
+  assert.equal(hypergeometricAtLeastK(30, 1, 5, 2), 0);
+
+  const ops = catalog.characters.filter(c => c.role === "insurgent").slice(0, 2).map(c => c.id);
+  const forecast = forecastDestinationMissions(observed, catalog, "env_04", ops);
+  assert.ok(forecast);
+  assert.equal(forecast.baseDraws, 3);
+  assert.ok(forecast.eligible.length > 0);
+  const diplomacy = forecast.eligible.find(m => m.code === "D");
+  assert.ok(diplomacy);
+  assert.ok(diplomacy.hitChancePct > 0 && diplomacy.hitChancePct <= 100);
+  assert.ok(diplomacy.totalDraws >= forecast.baseDraws);
 });

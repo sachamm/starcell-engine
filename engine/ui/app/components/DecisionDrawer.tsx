@@ -46,15 +46,21 @@ import {
 } from "../../view-model/odds-card.js";
 import { buildDecisionHint, buildPossessionTooltip } from "../../view-model/rules-glossary.js";
 import { orderGuide, orderInstruction, orderOptionLabel, requiresLanding } from "../../view-model/order-guide.js";
+import {
+  forecastDestinationMissions,
+  formatMissionOptionSummary,
+} from "../../view-model/mission-dossier.js";
 import { GearBoard, MissionSummary, MissionTeam, StackBoard, BoardingParty } from "./AssignmentBoards.js";
 import { CombatStage, isCombatStagePrompt } from "./CombatStage.js";
 import {
   DrawnCardBanner,
-  MissionConsole, MissionSteps, assignmentForecast, continueDetail, eventChoiceLabel, missionDetail, missionReview,
+  MissionConsole, MissionReferenceGuide, MissionSteps, assignmentForecast, continueDetail, eventChoiceLabel, missionReview,
 } from "./MissionConsole.js";
 import {
+  DestinationMissionForecastCard,
   LandingManifest,
   MoverSelector,
+  extractMovingOperativeIds,
   moveDestinationDetail,
   moverForRoute,
   type MoverInfo,
@@ -337,6 +343,7 @@ export function DecisionDrawer({
   // Inspecting the map temporarily unmounts the assignment lanes. Keep
   // their unconfirmed roster here, scoped to this prompt and builder step.
   const [pendingTeam, setPendingTeam] = useState<string[]>([]);
+  const [inspectedMissionIdx, setInspectedMissionIdx] = useState<number | null>(null);
   const preserveTeamRef = useRef<string[] | null>(null);
   const [selectedEnumeratedIdx, setSelectedEnumeratedIdx] = useState<number>(0);
   const [composedState, setComposedState] = useState<ComposedDraftState>(() =>
@@ -346,6 +353,7 @@ export function DecisionDrawer({
   useLayoutEffect(() => {
     setSelectedMover(null);
     setMoverKindFilter("all");
+    setInspectedMissionIdx(null);
     setSelectedEnumeratedIdx(0);
     setComposedState(createEmptyComposedDraftState());
     setSelectedItems(isLiveMode ? [] : ["item_personal_shield"]);
@@ -478,6 +486,13 @@ export function DecisionDrawer({
   const stepRef = useRef<HTMLHeadingElement>(null);
   const reviewRef = useRef<HTMLElement>(null);
   const previousDraft = useRef(composedState);
+  const assignedMissionsCount = Array.isArray(composedState.draft["assignments"])
+    ? composedState.draft["assignments"].length
+    : 0;
+  useLayoutEffect(() => {
+    setInspectedMissionIdx(assignedMissionsCount > 0 ? assignedMissionsCount - 1 : null);
+  }, [assignedMissionsCount]);
+
   useLayoutEffect(() => {
     if (previousDraft.current !== composedState) {
       if (preserveTeamRef.current !== null) {
@@ -537,14 +552,19 @@ export function DecisionDrawer({
     );
     return available.map((opt) => {
       const raw = formatComposedOptionLabel(opt, observed, catalog);
-      const mission = step === "select_mission" && opt.enabled
+      const mission = step === "select_mission"
         ? catalog.missions.find(m => m.role === prompt?.role && m.code === opt.data?.["_code"])
         : undefined;
+      const missionEnvId = typeof liveResolution.draft["_envId"] === "string"
+        ? liveResolution.draft["_envId"]
+        : typeof prompt?.context["environId"] === "string"
+          ? prompt.context["environId"]
+          : null;
       const label = step === "select_mission" && opt.id === "commit" ? "Return to team review"
         : prompt ? orderOptionLabel(prompt, observed, catalog, opt, raw) : raw;
       const location = prompt?.kind === "setup.placeForces" ? locations.get(opt.id) : undefined;
       const moveDetail = prompt?.kind === "ops.move" && opt.id !== "end_movement"
-        ? moveDestinationDetail(opt.data, observed, catalog)
+        ? moveDestinationDetail(opt.data, observed, catalog, prompt)
         : undefined;
       return {
         id: opt.id,
@@ -552,7 +572,7 @@ export function DecisionDrawer({
         label,
         detail: !opt.enabled
           ? opt.disabledReason
-          : mission ? missionDetail(mission)
+          : mission ? formatMissionOptionSummary(mission, catalog, missionEnvId)
           : moveDetail ?? (location
             ? `${location.environType} · Size ${location.size} · Resources ${location.resourceRating}`
             : undefined),
@@ -780,14 +800,44 @@ export function DecisionDrawer({
   const guidance = isLiveMode && !missionPlay ? orderGuide(prompt, observed, catalog, liveResolution?.draft ?? {}) : [];
   const disabledReason = orderInstruction(prompt, liveResolution?.commitDisabledReason ?? null);
   const forcedDraw = drawPrompt && choices.length === 1;
-  // Preview the team being edited, even before Add team. The builder still
-  // validates and submits only confirmed assignments.
+  // Preview the team being edited, even before Add team, OR the mission group
+  // clicked in Review orders. The builder still validates and submits all confirmed groups.
   const editingStep = prompt.kind === "missions.assign" && liveResolution?.mode === "composed"
     ? liveResolution.desc.step : null;
+  const confirmedAssignments = Array.isArray(liveResolution?.draft["assignments"])
+    ? (liveResolution.draft["assignments"] as readonly Readonly<Record<string, unknown>>[])
+    : [];
+  const activeReviewMissionIdx =
+    confirmedAssignments.length > 0
+      ? inspectedMissionIdx !== null && inspectedMissionIdx >= 0 && inspectedMissionIdx < confirmedAssignments.length
+        ? inspectedMissionIdx
+        : confirmedAssignments.length - 1
+      : undefined;
+  const selectedReviewAssignment =
+    activeReviewMissionIdx !== undefined ? confirmedAssignments[activeReviewMissionIdx] : undefined;
   const forecastDraft = editingStep === "select_members" || editingStep === "select_target"
     ? { ...liveResolution?.draft, assignments: [],
         memberIds: editingStep === "select_members" ? pendingTeam : liveResolution?.draft["_memberIds"] }
-    : liveResolution?.draft ?? {};
+    : prompt.kind === "missions.assign" && selectedReviewAssignment
+      ? { ...liveResolution?.draft, assignments: [selectedReviewAssignment] }
+      : liveResolution?.draft ?? {};
+
+  const moveDestinationId = prompt.kind === "ops.move"
+    ? (typeof liveResolution?.draft["destinationEnvironId"] === "string"
+        ? liveResolution.draft["destinationEnvironId"]
+        : typeof liveResolution?.draft["environId"] === "string"
+          ? liveResolution.draft["environId"]
+          : null)
+    : null;
+  const moveMissionForecast =
+    isLiveMode && prompt.kind === "ops.move" && moveDestinationId !== null && liveResolution?.draft["done"] !== true
+      ? forecastDestinationMissions(
+          observed,
+          catalog,
+          moveDestinationId,
+          extractMovingOperativeIds(liveResolution?.draft, prompt),
+        )
+      : null;
   const previewModel = skipMissions
     ? buildUnavailablePreviewCard(copy.title, "No mission groups will be sent.",
         dynamicCommitLabel, inputUnlocked && !submitting, disabledReason)
@@ -1070,6 +1120,21 @@ export function DecisionDrawer({
                 {board?.desc.step === "select_members" && (
                   <MissionTeam {...board} role={prompt.role} team={pendingTeam} setTeam={setPendingTeam} />
                 )}
+                {board?.desc.step === "select_mission" && prompt.kind === "missions.assign" && (
+                  <MissionReferenceGuide
+                    missions={catalog.missions.filter(
+                      m => m.role === prompt.role && m.availableTiers.includes(catalog.ruleset.tier),
+                    )}
+                    catalog={catalog}
+                    environId={
+                      typeof board.draft["_envId"] === "string"
+                        ? board.draft["_envId"]
+                        : typeof prompt.context["environId"] === "string"
+                          ? prompt.context["environId"]
+                          : null
+                    }
+                  />
+                )}
                 {choices.length > 0 ? (
                   <OrderChoices
                     key={prompt.promptId + ":" + composedState.history.length + ":" + activeMover}
@@ -1282,6 +1347,8 @@ export function DecisionDrawer({
                       catalog={catalog}
                       role={prompt.role}
                       locked={!inputUnlocked || submitting}
+                      selectedIndex={editingStep === "select_members" || editingStep === "select_target" ? undefined : activeReviewMissionIdx}
+                      onSelect={editingStep === "select_members" || editingStep === "select_target" ? undefined : setInspectedMissionIdx}
                       onEdit={handleEditMission}
                       onDelete={handleDeleteMission}
                     />
@@ -1350,6 +1417,10 @@ export function DecisionDrawer({
                   )}
                 </div>
               )}
+
+            {moveMissionForecast !== null && (
+              <DestinationMissionForecastCard forecast={moveMissionForecast} />
+            )}
 
             <OddsCard
               model={board && prompt.kind === "missions.assign"

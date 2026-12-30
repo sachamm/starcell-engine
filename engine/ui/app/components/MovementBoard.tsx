@@ -1,6 +1,10 @@
 import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/client.js";
 import type { ObservedOperative } from "../../../core/projection/types.js";
 import type { CharacterDef, TransportDef } from "../../../core/campaign.js";
+import {
+  forecastDestinationMissions,
+  type DestinationMissionForecast,
+} from "../../view-model/mission-dossier.js";
 import { Portrait } from "./Artwork.js";
 import { dragSource } from "./drag.js";
 import "../../styles/movement.css";
@@ -101,10 +105,42 @@ export function moverForRoute(
   return undefined;
 }
 
+export function extractLandingOperativeIds(prompt: VisiblePrompt | null): string[] {
+  if (!prompt) return [];
+  const ctx = prompt.context;
+  const ids = new Set<string>();
+  if (typeof ctx["pilotId"] === "string") ids.add(ctx["pilotId"]);
+  if (Array.isArray(ctx["memberIds"])) {
+    for (const id of ctx["memberIds"]) if (typeof id === "string") ids.add(id);
+  }
+  if (Array.isArray(ctx["remainingArrivals"])) {
+    for (const rec of ctx["remainingArrivals"] as readonly { operativeId?: unknown }[]) {
+      if (typeof rec?.operativeId === "string") ids.add(rec.operativeId);
+    }
+  }
+  return [...ids];
+}
+
+export function extractMovingOperativeIds(
+  data: Readonly<Record<string, unknown>> | undefined,
+  prompt: VisiblePrompt | null,
+): string[] {
+  if (data?.["sharedLanding"] === true || (!data?.["originEnvironId"] && prompt?.context["hasInTransitOperatives"] === true)) {
+    return extractLandingOperativeIds(prompt);
+  }
+  const ids = new Set<string>();
+  if (typeof data?.["pilotId"] === "string") ids.add(data["pilotId"]);
+  if (Array.isArray(data?.["passengerIds"])) {
+    for (const id of data["passengerIds"]) if (typeof id === "string") ids.add(id);
+  }
+  return [...ids];
+}
+
 export function moveDestinationDetail(
   data: Readonly<Record<string, unknown>> | undefined,
   observed: ObservedState,
   catalog: PublicCatalog,
+  prompt: VisiblePrompt | null = null,
 ): string | undefined {
   const destId = typeof data?.["destinationEnvironId"] === "string"
     ? data["destinationEnvironId"]
@@ -156,7 +192,92 @@ export function moveDestinationDetail(
     if (enemyUnits > 0) parts.push(`${enemyUnits} enemy unit${enemyUnits === 1 ? "" : "s"}`);
   }
 
+  const movingOps = extractMovingOperativeIds(data, prompt);
+  if (movingOps.length > 0 || mode !== "military_escort") {
+    const forecast = forecastDestinationMissions(observed, catalog, destId, movingOps);
+    if (forecast && forecast.eligible.length > 0) {
+      const top = forecast.eligible
+        .slice(0, 4)
+        .map(m => `${m.code} ${m.hitChancePct}%`)
+        .join(" · ");
+      parts.push(`Missions: ${top}`);
+    }
+  }
+
   return parts.join(" · ");
+}
+
+export function DestinationMissionForecastCard({
+  forecast,
+}: {
+  readonly forecast: DestinationMissionForecast;
+}) {
+  return (
+    <section
+      class="sp-move-mission-forecast"
+      data-testid="move-mission-forecast"
+      aria-label={`Mission likelihoods at ${forecast.environName}`}
+    >
+      <header class="sp-move-forecast-head">
+        <div>
+          <span class="sp-move-forecast-kicker">Mission Likelihoods Here</span>
+          <strong>
+            {forecast.planetName} · {forecast.environName}
+          </strong>
+        </div>
+        <span class="sp-spec-chip sp-spec-eva">
+          {forecast.actionSection} · {forecast.baseDraws} base draw{forecast.baseDraws === 1 ? "" : "s"}
+        </span>
+      </header>
+
+      {forecast.eligible.length > 0 ? (
+        <ul class="sp-move-forecast-list">
+          {forecast.eligible.map((item) => {
+            const tone =
+              item.hitChancePct >= 65 ? "high" : item.hitChancePct >= 40 ? "mid" : "low";
+            return (
+              <li key={item.code} class="sp-move-forecast-item">
+                <div class="sp-move-forecast-row">
+                  <b class="sp-mission-code-badge">{item.code}</b>
+                  <span class="sp-move-forecast-name">
+                    <strong>{item.name}</strong>
+                    <small>
+                      {item.baseDraws} base
+                      {item.bonusDraws > 0 ? ` + ${item.bonusDraws} bonus` : ""}
+                      {" · "}
+                      {item.deckMatches}/{item.deckTotal} cards
+                      {item.note ? ` · ${item.note}` : ""}
+                    </small>
+                  </span>
+                  <span class="sp-move-forecast-pct" data-tone={tone}>
+                    ~{item.hitChancePct}%
+                  </span>
+                </div>
+                <div class="sp-move-forecast-bar" aria-hidden="true">
+                  <span style={{ width: `${item.hitChancePct}%` }} data-tone={tone} />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p class="sp-muted">No missions eligible with this group at this location.</p>
+      )}
+
+      {forecast.blocked.length > 0 && (
+        <details class="sp-move-forecast-blocked">
+          <summary>Unavailable here ({forecast.blocked.length})</summary>
+          <ul>
+            {forecast.blocked.map((item) => (
+              <li key={item.code}>
+                <strong>{item.code} — {item.name}:</strong> {item.blockedReason ?? "Unavailable"}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
 }
 
 export function PilotStatStrip({

@@ -58,6 +58,8 @@ test("equipment transfers and custom mission teams share the live order builder"
   await expect(landing).toContainText(/EVA\s*\d+/);
   await landing.dragTo(page.locator('.sp-location[data-move-target="env_04"]'));
   await expect(drawer.getByLabel("Review orders")).toContainText("Deep Cavern Network");
+  await expect(drawer.getByTestId("move-mission-forecast")).toContainText(/Mission Likelihoods Here/i);
+  await expect(drawer.getByTestId("move-mission-forecast")).toContainText(/~\d+%/);
   await submit(page);
   await page.getByRole("button", { name: "End Movement", exact: true }).click();
 
@@ -71,7 +73,11 @@ test("equipment transfers and custom mission teams share the live order builder"
   await submit(page);
 
   await orders(page);
+  await expect(drawer.getByTestId("mission-reference-guide")).toBeVisible();
   await options.getByRole("button", { name: /^D\s*—\s*Diplomacy/ }).click();
+  await expect(drawer.getByTestId("mission-dossier")).toContainText(/Highest Diplomacy \(DIP\)/);
+  await expect(drawer.getByTestId("mission-dossier")).toContainText(/Shift loyalty 2/);
+  await expect(ready.locator(".sp-op-stat-hi").first()).toContainText(/DIP \d+/);
   await ready.locator("button[data-member]").first().dragTo(assigned);
   await expect(assigned.locator("button[data-member]")).toHaveCount(1);
   await ready.locator("button[data-member]").first().press("Enter");
@@ -93,6 +99,13 @@ test("equipment transfers and custom mission teams share the live order builder"
   await expect(ready.locator("button[data-member]")).toHaveCount(3);
   await options.getByRole("button", { name: /All Remaining/ }).click();
   await expect(reviewOrders.getByTestId("composed-draft-summary").locator("li")).toHaveCount(2);
+  // Clicking each mission card in Review orders switches the Order forecast to that mission's draws!
+  const forecast = drawer.getByLabel("Order forecast");
+  await expect(forecast).toContainText(/Estimated draws · Sabotage/i);
+  await reviewOrders.getByRole("button", { name: "Preview Diplomacy mission draws" }).click();
+  await expect(forecast).toContainText(/Estimated draws · Diplomacy/i);
+  await reviewOrders.getByRole("button", { name: "Preview Sabotage mission draws" }).click();
+  await expect(forecast).toContainText(/Estimated draws · Sabotage/i);
   await reviewOrders.getByRole("button", { name: "Delete Sabotage mission" }).click();
   await expect(reviewOrders.getByTestId("composed-draft-summary").locator("li")).toHaveCount(1);
   await drawer.getByRole("button", { name: /Add Another Mission Group/ }).click();

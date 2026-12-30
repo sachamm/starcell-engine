@@ -221,3 +221,71 @@
   font: 600 .76rem/1.2 var(--sp-font-mono);
   color: #82e2d3;
 }
+
+/* Destination Mission Likelihoods Card during Movement */
+.sp-move-mission-forecast {
+  display: grid;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 6px;
+  border: 1px solid var(--sp-border-strong);
+  border-left: 3px solid #4ee3be;
+  background: linear-gradient(165deg, #102434, #091521 78%);
+}
+.sp-move-forecast-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+.sp-move-forecast-kicker {
+  display: block;
+  font: 700 .7rem/1.2 var(--sp-font-mono);
+  text-transform: uppercase;
+  letter-spacing: .08em;
+  color: #82e2d3;
+}
+.sp-move-forecast-head strong { font-size: .92rem; color: var(--sp-text); }
+.sp-move-forecast-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.sp-move-forecast-item { display: grid; gap: 3px; }
+.sp-move-forecast-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.sp-move-forecast-name { flex: 1; min-width: 0; display: grid; }
+.sp-move-forecast-name strong { font-size: .86rem; line-height: 1.25; color: var(--sp-text); }
+.sp-move-forecast-name small { font: .74rem/1.3 var(--sp-font-mono); color: var(--sp-text-muted); }
+.sp-move-forecast-pct {
+  font: 700 .84rem/1 var(--sp-font-mono);
+  font-variant-numeric: tabular-nums;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--sp-surface);
+  color: var(--sp-text-muted);
+  flex: none;
+}
+.sp-move-forecast-pct[data-tone="high"] { background: #123b35; color: #8cf5d8; border: 1px solid #4ee3be66; }
+.sp-move-forecast-pct[data-tone="mid"] { background: #35280d; color: var(--sp-gold); border: 1px solid #efb84966; }
+.sp-move-forecast-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: #ffffff14;
+  overflow: hidden;
+}
+.sp-move-forecast-bar span { display: block; height: 100%; border-radius: 999px; background: var(--sp-text-muted); }
+.sp-move-forecast-bar span[data-tone="high"] { background: #4ee3be; }
+.sp-move-forecast-bar span[data-tone="mid"] { background: var(--sp-gold); }
+
+.sp-move-forecast-blocked { font-size: .82rem; color: var(--sp-text-muted); }
+.sp-move-forecast-blocked summary { padding: 3px 0; font-size: .8rem; color: var(--sp-text-muted); }
+.sp-move-forecast-blocked ul { margin: 4px 0 0; padding-left: 1.15em; display: grid; gap: 2px; }
+.sp-move-forecast-blocked strong { color: var(--sp-text); }

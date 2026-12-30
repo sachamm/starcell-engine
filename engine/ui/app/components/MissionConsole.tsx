@@ -3,6 +3,7 @@ import type { ActionCardDef, Effect, MissionDef } from "../../../core/campaign.j
 import type { EventLogEntry, ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/client.js";
 import type { DecisionOptionEntry } from "../../../rules/legal/types.js";
 import type { RulesQuerySet } from "../../../rules/queries/types.js";
+import { buildMissionDossier } from "../../view-model/mission-dossier.js";
 import type { OddsCardModel } from "../../view-model/odds-card.js";
 import type { PlaybackLogEntry } from "../../view-model/playback.js";
 import { Artwork } from "./Artwork.js";
@@ -217,6 +218,104 @@ export function MissionSteps({ step, draft, prompt, catalog }: Omit<MissionProps
         ))}
       </ol>
     </section>
+  );
+}
+
+export function MissionDossierCard({
+  mission,
+  catalog,
+  environId,
+}: {
+  readonly mission: MissionDef;
+  readonly catalog: PublicCatalog;
+  readonly environId?: string | null | undefined;
+}) {
+  const dossier = buildMissionDossier(mission, catalog, environId);
+  return (
+    <section class="sp-mission-dossier" data-testid="mission-dossier" aria-label={`${dossier.name} briefing`}>
+      <header class="sp-dossier-head">
+        <b class="sp-mission-code-badge">{dossier.code}</b>
+        <strong>{dossier.name}</strong>
+        {dossier.deckMatchCount !== null && dossier.actionSection && (
+          <span class="sp-dossier-odds">
+            {dossier.deckMatchCount}/{dossier.deckTotal} {dossier.actionSection} cards
+          </span>
+        )}
+        {dossier.campEligible && <span class="sp-dossier-tag">Camp OK</span>}
+      </header>
+
+      {dossier.description && <p class="sp-dossier-desc">{dossier.description}</p>}
+
+      <div class="sp-dossier-row">
+        <span class="sp-dossier-kicker">Bonus Draws</span>
+        <span>{dossier.bonusSummary}</span>
+      </div>
+
+      <div class="sp-dossier-row">
+        <span class="sp-dossier-kicker">Outcomes</span>
+        <dl class="sp-dossier-tiers">
+          {dossier.tiers.map((tier) => (
+            <div key={tier.count}>
+              <dt>{tier.count} × {dossier.code}</dt>
+              <dd>{tier.summary}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+
+      {dossier.requirements.length > 0 && (
+        <div class="sp-dossier-row">
+          <span class="sp-dossier-kicker">Requirements</span>
+          <ul class="sp-dossier-list">
+            {dossier.requirements.map((req, idx) => (
+              <li key={idx}>{req}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {dossier.consequences.length > 0 && (
+        <div class="sp-dossier-row sp-dossier-consequences">
+          <span class="sp-dossier-kicker">Consequences &amp; Rules</span>
+          <ul class="sp-dossier-list">
+            {dossier.consequences.map((note, idx) => (
+              <li key={idx}>{note}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {dossier.tacticalHint && (
+        <small class="sp-dossier-hint">Tip: {dossier.tacticalHint}</small>
+      )}
+    </section>
+  );
+}
+
+export function MissionReferenceGuide({
+  missions,
+  catalog,
+  environId,
+}: {
+  readonly missions: readonly MissionDef[];
+  readonly catalog: PublicCatalog;
+  readonly environId?: string | null | undefined;
+}) {
+  if (missions.length === 0) return null;
+  return (
+    <details class="sp-mission-ref-guide" data-testid="mission-reference-guide">
+      <summary>Mission rules, requirements &amp; consequences ({missions.length})</summary>
+      <div class="sp-mission-ref-list">
+        {missions.map((mission) => (
+          <MissionDossierCard
+            key={mission.id}
+            mission={mission}
+            catalog={catalog}
+            environId={environId}
+          />
+        ))}
+      </div>
+    </details>
   );
 }
 
