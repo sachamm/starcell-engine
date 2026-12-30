@@ -2817,7 +2817,7 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
     },
   };
   if (!extFrame.hegemonyIRespondDone) {
-    nextState = appendDomainEvent(nextState, "mission.bonus_draw_resolved", group.role, "public", {
+    nextState = appendDomainEvent(nextState, "mission.bonus_draw_resolved", group.role, group.role, {
       environId: frame.environId,
       planetId: env.planetId,
       groupId: group.id,

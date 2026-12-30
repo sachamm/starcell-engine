@@ -333,6 +333,7 @@ export function DecisionDrawer({
 
   // Live legal action selection state (reset whenever promptId changes)
   const [selectedMover, setSelectedMover] = useState<string | null>(null);
+  const [moverKindFilter, setMoverKindFilter] = useState<"all" | "transport" | "foot" | "military">("all");
   // Inspecting the map temporarily unmounts the assignment lanes. Keep
   // their unconfirmed roster here, scoped to this prompt and builder step.
   const [pendingTeam, setPendingTeam] = useState<string[]>([]);
@@ -344,6 +345,7 @@ export function DecisionDrawer({
 
   useLayoutEffect(() => {
     setSelectedMover(null);
+    setMoverKindFilter("all");
     setSelectedEnumeratedIdx(0);
     setComposedState(createEmptyComposedDraftState());
     setSelectedItems(isLiveMode ? [] : ["item_personal_shield"]);
@@ -567,7 +569,11 @@ export function DecisionDrawer({
     if (choice.mover && choice.enabled) movers.set(choice.mover.key, choice.mover);
   }
   const activeMover = selectedMover && movers.has(selectedMover) ? selectedMover : null;
-  const visibleChoices = activeMover ? choices.filter(c => c.mover?.key === activeMover) : choices;
+  const visibleChoices = activeMover
+    ? choices.filter(c => c.mover?.key === activeMover)
+    : moverKindFilter !== "all" && movers.size > 0
+      ? choices.filter(c => !c.mover || c.mover.kind === moverKindFilter)
+      : choices;
 
   // Publish legal map targets before a fast pointer release can reach the chart.
   useLayoutEffect(() => {
@@ -1024,6 +1030,8 @@ export function DecisionDrawer({
                 movers={Array.from(movers.values())}
                 activeMover={activeMover}
                 onSelectMover={setSelectedMover}
+                kindFilter={moverKindFilter}
+                onKindFilter={setMoverKindFilter}
                 dockOpen={dockOpen}
                 locked={!inputUnlocked || submitting}
                 assetMap={assetMap}

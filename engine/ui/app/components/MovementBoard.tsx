@@ -1,4 +1,3 @@
-import { useState } from "preact/hooks";
 import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/client.js";
 import type { ObservedOperative } from "../../../core/projection/types.js";
 import type { CharacterDef, TransportDef } from "../../../core/campaign.js";
@@ -153,7 +152,7 @@ export function moveDestinationDetail(
     const friendlyOps = destEnvObs.operatives.filter(
       o => o.role === observed.viewerRole && (o.lane === "mission_stack" || o.lane === "military_stack"),
     ).length;
-    if (friendlyOps > 0) parts.push(`${friendlyOps} friendly op`);
+    if (friendlyOps > 0) parts.push(`${friendlyOps} friendly ${friendlyOps === 1 ? "op" : "ops"}`);
     if (enemyUnits > 0) parts.push(`${enemyUnits} enemy unit${enemyUnits === 1 ? "" : "s"}`);
   }
 
@@ -332,6 +331,8 @@ export function MoverSelector({
   movers,
   activeMover,
   onSelectMover,
+  kindFilter,
+  onKindFilter,
   dockOpen,
   locked,
   assetMap,
@@ -339,41 +340,48 @@ export function MoverSelector({
   readonly movers: readonly MoverInfo[];
   readonly activeMover: string | null;
   readonly onSelectMover: (key: string | null) => void;
+  readonly kindFilter: "all" | "transport" | "foot" | "military";
+  readonly onKindFilter: (kind: "all" | "transport" | "foot" | "military") => void;
   readonly dockOpen: boolean;
   readonly locked: boolean;
   readonly assetMap: Readonly<Record<string, string>>;
 }) {
-  const [kindFilter, setKindFilter] = useState<"all" | "transport" | "foot" | "military">("all");
   const hasTransport = movers.some(m => m.kind === "transport");
   const hasFoot = movers.some(m => m.kind === "foot");
   const hasMilitary = movers.some(m => m.kind === "military");
   const kindCount = Number(hasTransport) + Number(hasFoot) + Number(hasMilitary);
-  const shown = kindFilter === "all" ? movers : movers.filter(m => m.kind === kindFilter);
+  const effectiveFilter =
+    (kindFilter === "transport" && !hasTransport) ||
+    (kindFilter === "foot" && !hasFoot) ||
+    (kindFilter === "military" && !hasMilitary)
+      ? "all"
+      : kindFilter;
+  const shown = effectiveFilter === "all" ? movers : movers.filter(m => m.kind === effectiveFilter);
 
   return (
     <section aria-label="Available moves" class="sp-movers sp-movers-rework" data-testid="movement-selector">
       <div class="sp-movers-top">
         <p>{dockOpen ? "Drag a unit or ship onto the map, or click one to filter its destinations." : "Select a ship or operative to inspect its stats and destinations."}</p>
         <div class="sp-movers-filter-row">
-          <button type="button" class="sp-btn-xs" aria-pressed={!activeMover && kindFilter === "all"}
-            onClick={() => { setKindFilter("all"); onSelectMover(null); }}>
+          <button type="button" class="sp-btn-xs" aria-pressed={!activeMover && effectiveFilter === "all"}
+            onClick={() => { onKindFilter("all"); onSelectMover(null); }}>
             All routes ({movers.length})
           </button>
           {kindCount > 1 && hasTransport && (
-            <button type="button" class="sp-btn-xs" aria-pressed={kindFilter === "transport"}
-              onClick={() => { setKindFilter("transport"); onSelectMover(null); }}>
+            <button type="button" class="sp-btn-xs" aria-pressed={effectiveFilter === "transport"}
+              onClick={() => { onKindFilter("transport"); onSelectMover(null); }}>
               Flights
             </button>
           )}
           {kindCount > 1 && hasFoot && (
-            <button type="button" class="sp-btn-xs" aria-pressed={kindFilter === "foot"}
-              onClick={() => { setKindFilter("foot"); onSelectMover(null); }}>
+            <button type="button" class="sp-btn-xs" aria-pressed={effectiveFilter === "foot"}
+              onClick={() => { onKindFilter("foot"); onSelectMover(null); }}>
               On Foot
             </button>
           )}
           {kindCount > 1 && hasMilitary && (
-            <button type="button" class="sp-btn-xs" aria-pressed={kindFilter === "military"}
-              onClick={() => { setKindFilter("military"); onSelectMover(null); }}>
+            <button type="button" class="sp-btn-xs" aria-pressed={effectiveFilter === "military"}
+              onClick={() => { onKindFilter("military"); onSelectMover(null); }}>
               Military
             </button>
           )}

@@ -140,7 +140,8 @@ test("live engine emits mission.action_card_drawn with 1-based cardNumber matchi
             break;
           }
           const opt = (prompt.kind === "ops.move"
-            ? desc.options.find(o => o.enabled && o.id !== "end_movement")
+            ? desc.options.find(o => o.enabled && (o.id === "env_04" || o.data?.["destinationEnvironId"] === "env_04")) ??
+              desc.options.find(o => o.enabled && o.id !== "end_movement")
             : undefined) ?? desc.options.find(o => o.enabled);
           if (!opt) break;
           draft = { ...draft, ...(opt.data ?? {}) };
@@ -148,6 +149,8 @@ test("live engine emits mission.action_card_drawn with 1-based cardNumber matchi
       }
     } else if (prompt.kind === "missions.drawOrStop") {
       action = legal.actions.find(a => a.payload["decision"] === "draw") ?? action;
+    } else if (prompt.kind === "missions.bankOrContinue") {
+      action = legal.actions.find(a => a.payload["decision"] === "continue") ?? action;
     }
     if (!action) return false;
     const res = await client.submit({ expectedView: view.view, promptId: prompt.promptId, action });
@@ -158,16 +161,20 @@ test("live engine emits mission.action_card_drawn with 1-based cardNumber matchi
     const insView = await session.insurgentClient.getView();
     const evs = await session.insurgentClient.getEvents(0);
     const drawn = evs.find(e => e.kind === "mission.action_card_drawn");
-    if (drawn) {
+    const bonus = evs.find(e => e.kind === "mission.bonus_draw_resolved");
+    if (drawn && bonus) {
       const cardId = drawn.data["cardId"];
       const expectedNum = (insView.catalog.actionCards?.findIndex(c => c.id === cardId) ?? -2) + 1;
       assert.equal(drawn.data["cardNumber"], expectedNum);
       assert.equal(drawn.data["drawNumber"], 1);
       assert.ok(Array.isArray(drawn.data["letters"]));
+      // Opponent must never see private bonus draw missionCode/groupId events!
+      const hegEvs = await session.hegemonyClient.getEvents(0);
+      assert.equal(hegEvs.some(e => e.kind === "mission.bonus_draw_resolved"), false);
       return;
     }
     const progressed = (await stepRole(session.insurgentClient)) || (await stepRole(session.hegemonyClient));
     if (!progressed) break;
   }
-  assert.fail("Expected mission.action_card_drawn event to be emitted during live draw");
+  assert.fail("Expected mission.action_card_drawn and private mission.bonus_draw_resolved events");
 });

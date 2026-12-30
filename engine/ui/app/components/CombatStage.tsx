@@ -243,13 +243,14 @@ function findLatestEnvironRoll(
   events: readonly NormalizedEventRecord[],
   environId: string | null,
   kinds: readonly string[],
+  stopKinds: readonly string[] = [],
 ): NormalizedEventRecord | null {
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i]!;
-    if (ev.kind === "turn.started" || ev.kind === "phase.started") break;
+    if (ev.kind === "turn.started" || ev.kind === "phase.started" || stopKinds.includes(ev.kind)) break;
     if (!kinds.includes(ev.kind)) continue;
     const evEnv = asStr(ev.data["environId"]);
-    if (environId && evEnv && evEnv !== environId) continue;
+    if (environId && evEnv !== environId) continue;
     return ev;
   }
   return null;
@@ -398,10 +399,14 @@ export function CombatStage({
             op => op.role !== (attOps[0]?.role ?? prompt.role) && (op.lane === "mission_stack" || op.lane === "military_stack"),
           );
 
-    const latestOpRoll = findLatestEnvironRoll(mergedEvents, env.id, [
-      "opcombat.rolled",
-      "opcombat.round_resolved",
-    ]);
+    const latestOpRoll = prompt.kind === "opcombat.engage"
+      ? null
+      : findLatestEnvironRoll(
+          mergedEvents,
+          env.id,
+          ["opcombat.rolled", "opcombat.round_resolved"],
+          ["opcombat.started", "opcombat.finished"],
+        );
     const attRoll = latestOpRoll ? asNum(latestOpRoll.data["attackerRoll"]) : null;
     const defRoll = latestOpRoll ? asNum(latestOpRoll.data["defenderRoll"]) : null;
     const col = latestOpRoll ? asStr(latestOpRoll.data["column"]) : null;
@@ -660,7 +665,9 @@ export function ResolutionCard({
     const cards = asStrArr(d["cardIds"]).length;
     const matched = asNum(d["matchedCount"]) ?? 0;
     const blocked = d["blockedByLoyalty"] === true;
-    const missionName = catalog.missions.find(m => m.code === code)?.name ?? code;
+    const missionName = catalog.missions.find(
+      m => m.code === code && (!beat.actorRole || m.role === beat.actorRole),
+    )?.name ?? code;
     kicker = "Bonus Draws";
     title = `${missionName} · ${place}`;
     chips.push({ text: `${cards} card${cards === 1 ? "" : "s"}` });
