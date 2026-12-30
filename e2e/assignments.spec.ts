@@ -52,7 +52,11 @@ test("equipment transfers and custom mission teams share the live order builder"
   const drawer = await orders(page);
   const options = drawer.getByTestId("live-legal-options");
   await expect(drawer).not.toHaveAttribute("aria-modal", "true");
-  await drawer.getByTestId("landing-party").dragTo(page.locator('.sp-location[data-move-target="env_04"]'));
+  const landing = drawer.getByTestId("landing-party");
+  await expect(landing).toContainText(/NAV\s*\d+/);
+  await expect(landing).toContainText(/MAN\s*\d+/);
+  await expect(landing).toContainText(/EVA\s*\d+/);
+  await landing.dragTo(page.locator('.sp-location[data-move-target="env_04"]'));
   await expect(drawer.getByLabel("Review orders")).toContainText("Deep Cavern Network");
   await submit(page);
   await page.getByRole("button", { name: "End Movement", exact: true }).click();
@@ -125,9 +129,15 @@ test("an interplanetary flight can leave a passenger behind while preserving the
   await submit(page);
   await page.getByRole("button", { name: "Confirm Movement Start" }).click();
   await orders(page);
+  const moveSelector = drawer.getByTestId("movement-selector");
+  await expect(moveSelector.locator("[data-mover^=ship-]").first()).toContainText(/NAV\s*\d+/);
+  await expect(moveSelector.locator("[data-mover^=ship-]").first()).toContainText(/EVA\s*\d+/);
   await options.getByRole("button", { name: /Fly .*Citadel Concourse/i }).first().click();
   const manifest = drawer.getByTestId("boarding-party");
   await expect(manifest).toContainText("Pilot");
+  await expect(manifest).toContainText(/NAV\s*\d+/);
+  await expect(manifest).toContainText(/CMB\s*\d+/);
+  await expect(manifest).toContainText(/MAN\s*\d+/);
   const flying = manifest.getByTestId("team-assigned").locator("button[data-member]");
   const count = await flying.count();
   expect(count).toBeGreaterThan(0);

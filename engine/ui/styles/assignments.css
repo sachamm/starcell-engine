@@ -227,6 +227,22 @@
   font: .78rem/1.2 var(--sp-font-mono);
   color: #82e2d3;
 }
+.sp-item-status-pill {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--sp-border-strong);
+  background: var(--sp-canvas);
+  color: var(--sp-text-muted);
+  font: 700 .7rem/1.3 var(--sp-font-mono);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.sp-item-status-pill[data-active="true"] {
+  border-color: var(--sp-gold);
+  background: #efb84922;
+  color: var(--sp-gold);
+}
 .sp-item-declare-meta {
   display: block;
   margin-top: 2px;

@@ -1,0 +1,223 @@
+/* Tactile Movement Staging, Pilot Stat Cards, and Landing Manifest */
+
+.sp-landing-manifest {
+  margin: 10px 0 12px;
+  padding: 11px 12px;
+  border-radius: 7px;
+  border: 1px dashed #4ee3be99;
+  background: linear-gradient(155deg, #102a38, #0a1824 72%);
+  display: grid;
+  gap: 9px;
+}
+.sp-landing-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+.sp-landing-kicker {
+  font: 700 .76rem/1.2 var(--sp-font-mono);
+  text-transform: uppercase;
+  letter-spacing: .08em;
+  color: #82e2d3;
+}
+.sp-landing-hint {
+  font-size: .82rem;
+  color: var(--sp-text-muted);
+}
+
+.sp-pilot-card {
+  display: grid;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--sp-border-strong);
+  background: #091521;
+}
+.sp-pilot-card-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.sp-pilot-card-id { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.sp-pilot-card-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+.sp-pilot-card-title strong { font-size: .98rem; color: var(--sp-text); }
+.sp-pilot-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: .86rem;
+  color: var(--sp-text-muted);
+}
+.sp-pilot-name-row strong { color: var(--sp-gold); }
+.sp-spec-note {
+  font: 600 .74rem/1.2 var(--sp-font-mono);
+  color: #82e2d3;
+}
+
+.sp-ship-specs,
+.sp-mover-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: .82rem;
+  color: var(--sp-text-muted);
+}
+.sp-mover-sub b { color: var(--sp-text); }
+.sp-spec-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--sp-border-strong);
+  background: var(--sp-surface);
+  color: var(--sp-text-muted);
+  font: 600 .74rem/1.3 var(--sp-font-mono);
+}
+.sp-spec-chip b { color: var(--sp-text); }
+.sp-spec-eva {
+  border-color: #4ee3be66;
+  background: #123632;
+  color: #8cf5d8;
+}
+.sp-spec-eva b { color: #8cf5d8; }
+.sp-spec-danger {
+  border-color: #f26c6c88;
+  background: #3d161b;
+  color: #ffb8b8;
+}
+
+.sp-pilot-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font: 600 .74rem/1.2 var(--sp-font-mono);
+}
+.sp-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--sp-canvas);
+  border: 1px solid var(--sp-border);
+  color: var(--sp-text-muted);
+}
+.sp-stat-pill b { color: var(--sp-text); }
+.sp-stat-nav {
+  border-color: var(--sp-gold);
+  background: #efb8491a;
+  color: var(--sp-gold);
+}
+.sp-stat-nav b { color: var(--sp-gold); }
+.sp-stat-warn {
+  border-color: #f26c6c77;
+  background: #3d161b;
+  color: #ffb8b8;
+}
+
+.sp-landing-crew { display: grid; gap: 5px; }
+.sp-crew-kicker {
+  font: 700 .72rem/1.2 var(--sp-font-mono);
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--sp-text-muted);
+}
+.sp-crew-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.sp-crew-chip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-border);
+  font-size: .82rem;
+}
+.sp-crew-chip small {
+  font: .72rem/1.2 var(--sp-font-mono);
+  color: var(--sp-text-muted);
+}
+
+/* Reworked Movers Piece Cards (override legacy .sp-movers > div grid) */
+.sp-movers.sp-movers-rework { display: grid; gap: 8px; }
+.sp-movers.sp-movers-rework > .sp-movers-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.sp-movers-top p { margin: 0; color: #8be5d2; font-size: .92rem; }
+.sp-movers-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.sp-orders .sp-movers-filter-row button {
+  min-height: 30px;
+  padding: 3px 9px;
+  font-size: .82rem;
+}
+.sp-movers-filter-row button[aria-pressed="true"] {
+  border-color: var(--sp-gold);
+  background: #efb8491c;
+  color: var(--sp-gold);
+}
+
+.sp-movers.sp-movers-rework > .sp-mover-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 6px;
+}
+.sp-orders button.sp-mover-card {
+  display: grid;
+  gap: 7px;
+  width: 100%;
+  padding: 9px 10px;
+  min-height: 44px;
+  text-align: left;
+  border-radius: 6px;
+  border: 1px solid var(--sp-border-strong);
+  background: var(--sp-surface);
+  color: var(--sp-text);
+  white-space: normal;
+}
+.sp-orders button.sp-mover-card:hover:enabled {
+  border-color: var(--sp-brass);
+  background: var(--sp-surface-alt);
+}
+.sp-orders button.sp-mover-card[aria-pressed="true"] {
+  border-color: var(--sp-gold);
+  background: #efb84914;
+  box-shadow: inset 3px 0 var(--sp-gold);
+}
+.sp-mover-card-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  width: 100%;
+}
+.sp-mover-card-titles { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.sp-mover-card-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+.sp-mover-card-row strong { font-size: .95rem; color: var(--sp-text); }
+.sp-mover-origin {
+  font: 600 .76rem/1.2 var(--sp-font-mono);
+  color: #82e2d3;
+}

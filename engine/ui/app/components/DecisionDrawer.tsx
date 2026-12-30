@@ -52,6 +52,13 @@ import {
   DrawnCardBanner,
   MissionConsole, MissionSteps, assignmentForecast, continueDetail, eventChoiceLabel, missionDetail, missionReview,
 } from "./MissionConsole.js";
+import {
+  LandingManifest,
+  MoverSelector,
+  moveDestinationDetail,
+  moverForRoute,
+  type MoverInfo,
+} from "./MovementBoard.js";
 import type { MoveTarget } from "./MoveTargets.js";
 import { dragSource, dropTarget } from "./drag.js";
 import { OddsCard } from "./OddsCard.js";
@@ -212,45 +219,8 @@ function buildFixturePreviewModelForPrompt(
   );
 }
 
-interface Mover {
-  key: string;
-  label: string;
-  origin: string;
-}
-
-function moverForRoute(data: Readonly<Record<string, unknown>> | undefined, catalog: PublicCatalog, view: ObservedState): Mover | undefined {
-  const source = data?.["originEnvironId"];
-  if (typeof source !== "string") return;
-  const here = catalog.systems.flatMap(s => s.planets).flatMap(p => p.environs).find(e => e.id === source);
-  if (!here) return;
-  const origin = here.name;
-  switch (data?.["mode"]) {
-    case "transport": {
-      const ship = catalog.transports.find(t => t.id === data["transportId"]);
-      if (ship) return { key: "ship-" + ship.id, label: "Fly " + ship.name, origin };
-      break;
-    }
-    case "foot": {
-      const walkers = data["passengerIds"];
-      const op = catalog.characters.find(c => Array.isArray(walkers) && c.id === walkers[0]);
-      if (op) return { key: "walk-" + op.id, label: "Walk " + op.name, origin };
-      break;
-    }
-    case "military_escort": {
-      const ids = data["escortUnitIds"];
-      const group = view.planets?.flatMap(p => p.environs).find(e => e.id === source);
-      const unit = group?.military.find(u => u.kind === "revealed_unit" && Array.isArray(ids) && u.unitId === ids[0]);
-      if (unit?.kind === "revealed_unit") {
-        const template = catalog.units.find(t => t.id === unit.templateId);
-        const ordinal = group!.military.filter(u => u.kind === "revealed_unit" && u.templateId === unit.templateId).indexOf(unit);
-        return { key: "march-" + unit.unitId, label: (template?.name ?? "Unit") + " · " + (ordinal + 1), origin };
-      }
-    }
-  }
-}
-
 interface OrderChoice {
-  mover?: Mover | undefined;
+  mover?: MoverInfo | undefined;
   id: string;
   label: string;
   detail?: string | undefined;
@@ -571,15 +541,19 @@ export function DecisionDrawer({
       const label = step === "select_mission" && opt.id === "commit" ? "Return to team review"
         : prompt ? orderOptionLabel(prompt, observed, catalog, opt, raw) : raw;
       const location = prompt?.kind === "setup.placeForces" ? locations.get(opt.id) : undefined;
+      const moveDetail = prompt?.kind === "ops.move" && opt.id !== "end_movement"
+        ? moveDestinationDetail(opt.data, observed, catalog)
+        : undefined;
       return {
         id: opt.id,
         mover: prompt?.kind === "ops.move" ? moverForRoute(opt.data, catalog, observed) : undefined,
         label,
         detail: !opt.enabled
           ? opt.disabledReason
-          : mission ? missionDetail(mission) : location
+          : mission ? missionDetail(mission)
+          : moveDetail ?? (location
             ? `${location.environType} · Size ${location.size} · Resources ${location.resourceRating}`
-            : undefined,
+            : undefined),
         selected: liveResolution.activeOptionId === opt.id,
         enabled: opt.enabled,
         choose: () =>
@@ -588,7 +562,7 @@ export function DecisionDrawer({
     });
   }, [open, liveResolution, catalog, observed, prompt, deployment, hidingResponse, gearBoard, bonusPrompt]);
 
-  const movers = new Map<string, Mover>();
+  const movers = new Map<string, MoverInfo>();
   for (const choice of choices) {
     if (choice.mover && choice.enabled) movers.set(choice.mover.key, choice.mover);
   }
@@ -1046,27 +1020,23 @@ export function DecisionDrawer({
               <BoardingParty {...board} observed={observed} prompt={prompt} />
             )}
             {movers.size > 0 && (
-              <section aria-label="Available moves" class="sp-movers">
-                <p>{dockOpen ? "Drag a piece to the map or select it to see destinations." : "Select a piece to see its destinations."}</p>
-                <div>
-                  <button type="button" aria-pressed={!activeMover} onClick={() => setSelectedMover(null)}>All routes</button>
-                  {Array.from(movers.values(), mover => (
-                    <button key={mover.key} type="button" aria-pressed={mover.key === activeMover}
-                      data-mover={mover.key} onClick={() => setSelectedMover(mover.key)}
-                      {...dragSource("move", mover.key, mover.label, dockOpen && inputUnlocked && !submitting,
-                        () => setSelectedMover(mover.key))}>
-                      {mover.label}<small>{mover.origin}</small>
-                    </button>
-                  ))}
-                </div>
-              </section>
+              <MoverSelector
+                movers={Array.from(movers.values())}
+                activeMover={activeMover}
+                onSelectMover={setSelectedMover}
+                dockOpen={dockOpen}
+                locked={!inputUnlocked || submitting}
+                assetMap={assetMap}
+              />
             )}
-            {dockOpen && requiresLanding(prompt) && choices.length > 0 && (
-              <div class="sp-flight-source" data-testid="landing-party"
-                {...dragSource("move", "flight", guidance[0] ?? "Landing party", inputUnlocked && !submitting)}>
-                <strong>{guidance[0] ?? "Landing party"}</strong>
-                <span>Drag to a location on the map or choose one below.</span>
-              </div>
+            {requiresLanding(prompt) && choices.length > 0 && (
+              <LandingManifest
+                prompt={prompt}
+                catalog={catalog}
+                assetMap={assetMap}
+                canDrag={dockOpen && inputUnlocked && !submitting}
+                guidanceLead={guidance[0]}
+              />
             )}
 
             {!docked && choices.length >= 8 && (
@@ -1199,7 +1169,7 @@ export function DecisionDrawer({
                   <span class="sp-private-badge">Only you can see this</span>
                 </div>
                 <p class="sp-item-declare-note">
-                  Personal items stay secret until declared. Check an item to reveal it and apply its bonus here.
+                  Even permanent passive items stay hidden (OFF) until you check them here to reveal the item and apply its bonus.
                 </p>
                 {uniqueOwnedItems.length === 0 ? (
                   <div class="sp-muted">You have no items to declare.</div>
@@ -1211,6 +1181,7 @@ export function DecisionDrawer({
                       : undefined;
                     const ownerName = itemOwnerNameById.get(itemId);
                     const primaryMode = posDef?.modes[0];
+                    const isChecked = effectiveSelectedItems.includes(itemId);
                     const durabilityLabel =
                       primaryMode?.durability.kind === "permanent"
                         ? "Permanent"
@@ -1222,7 +1193,6 @@ export function DecisionDrawer({
                     const detailParts = [
                       primaryMode?.label ?? "Applies item effect",
                       durabilityLabel,
-                      "reveals item",
                     ].filter(Boolean);
                     return (
                       <Tooltip
@@ -1233,7 +1203,7 @@ export function DecisionDrawer({
                         <label class="sp-item-declare-row">
                           <input
                             type="checkbox"
-                            checked={effectiveSelectedItems.includes(itemId)}
+                            checked={isChecked}
                             onChange={() => toggleItem(itemId)}
                           />
                           {iconUrl !== undefined && (
@@ -1243,6 +1213,9 @@ export function DecisionDrawer({
                             <span class="sp-item-declare-title">
                               <strong>{itemNameById.get(itemId) ?? itemId}</strong>
                               {ownerName && <span class="sp-item-declare-owner">{ownerName}</span>}
+                              <span class="sp-item-status-pill" data-active={isChecked || undefined}>
+                                {isChecked ? "Active · Revealed" : "Hidden · OFF"}
+                              </span>
                             </span>
                             {detailParts.length > 0 && (
                               <small class="sp-item-declare-meta">{detailParts.join(" · ")}</small>

@@ -4,6 +4,7 @@ import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/
 import type { ActionBuilder, DecisionOptions } from "../../../rules/legal/types.js";
 import { listBoardingCandidates } from "../../../rules/legal/boarding.js";
 import { dragSource, dropTarget } from "./drag.js";
+import { ShipPilotSummary } from "./MovementBoard.js";
 import { buildPossessionTooltip, buildTransportTooltip } from "../../view-model/rules-glossary.js";
 import { Tooltip } from "./Tooltip.js";
 import "../../styles/assignments.css";
@@ -132,10 +133,15 @@ export function StackBoard(props: Common & { builder: ActionBuilder }) {
 }
 
 export function BoardingParty(props: Common & { observed: ObservedState; prompt: VisiblePrompt }) {
-  const { observed, prompt, draft, catalog } = props;
+  const { observed, prompt, draft, catalog, assetMap } = props;
   const ship = catalog.transports.find(t => t.id === draft["transportId"]);
   const pilot = draft["pilotId"];
   if (!ship || typeof pilot !== "string") return null;
+  const pilotDef = catalog.characters.find(c => c.id === pilot);
+  const originEnv = typeof draft["originEnvironId"] === "string"
+    ? observed.planets?.flatMap(p => p.environs).find(e => e.id === draft["originEnvironId"])
+    : undefined;
+  const pilotObs = originEnv?.operatives.find(o => o.id === pilot);
   const candidates = listBoardingCandidates(observed, catalog, prompt, pilot);
   const aboard = draft["passengerIds"] as readonly string[];
   const seats = (id: string) => candidates.find(op => op.id === id)?.seats ?? 1;
@@ -143,9 +149,17 @@ export function BoardingParty(props: Common & { observed: ObservedState; prompt:
   const destination = place(catalog, draft["destinationEnvironId"]);
   return (
     <div class="sp-assignment" data-testid="boarding-party">
-      <strong>{ship.name} · {used}/{ship.passengers} seats</strong>
-      <p>Pilot · {names(catalog, [pilot])} · {seats(pilot)} seat{seats(pilot) > 1 && "s"}</p>
-      <p>Drag or tap to board passengers for {destination}. Companions may need extra seats.</p>
+      <ShipPilotSummary
+        ship={ship}
+        pilot={pilotDef}
+        observedOp={pilotObs}
+        assetMap={assetMap}
+        seatsText={`${used}/${ship.passengers} seats`}
+        damaged={pilotObs?.transportDamaged === true}
+      />
+      <p>
+        Pilot takes {seats(pilot)} seat{seats(pilot) > 1 && "s"}. Drag or tap passengers for <strong>{destination}</strong>. Companions may need extra seats.
+      </p>
       <Lanes {...props} scope="passengers" labels={["Staying", "Flying"]}
         left={candidates.map(c => c.id).filter(id => !aboard.includes(id))}
         right={aboard.filter(id => id !== pilot)}

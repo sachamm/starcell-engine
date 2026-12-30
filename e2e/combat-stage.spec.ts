@@ -13,7 +13,8 @@ test("combat stage renders attacker vs defender and personal item secrecy copy i
   await expect(stage).toContainText("VS");
 
   const itemsPanel = drawer.getByLabel("Inline Item Declaration Panel");
-  await expect(itemsPanel).toContainText("Personal items stay secret until declared.");
+  await expect(itemsPanel).toContainText(/hidden \(OFF\) until you check them/i);
+  await expect(itemsPanel).toContainText("Active · Revealed");
 });
 
 test("live detection roll surfaces visual SVG die in the non-blocking resolution card", async ({ page }) => {
