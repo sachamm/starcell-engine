@@ -242,4 +242,21 @@ test("forecastDestinationMissions computes destination eligibility, bonus draws,
   assert.equal(scout.locationOnly, true);
   assert.ok(scout.eligible.length > 0);
   assert.equal(scout.eligible[0]!.bonusDraws, 0);
+
+  // Camp-only environ without allowLocationOnly restricts eligibility strictly to camp-allowed missions
+  const campObserved = {
+    ...observed,
+    planets: (observed.planets ?? []).map(p => ({
+      ...p,
+      environs: p.environs.map(e =>
+        e.id === "env_04" ? { ...e, hasInsurgentCamp: true, operatives: [] } : e,
+      ),
+    })),
+  };
+  const campOnly = forecastDestinationMissions(campObserved, catalog, "env_04", [], { allowLocationOnly: false });
+  assert.ok(campOnly);
+  assert.equal(campOnly.locationOnly, false);
+  assert.ok(campOnly.eligible.length > 0);
+  const campAllowed = new Set(catalog.missions.filter(m => m.role === "insurgent" && m.allowedForCamp).map(m => m.code));
+  assert.ok(campOnly.eligible.every(m => campAllowed.has(m.code as never)));
 });

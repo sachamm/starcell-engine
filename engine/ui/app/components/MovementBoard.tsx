@@ -232,7 +232,9 @@ export function DestinationMissionForecastCard({
       <small class="sp-muted">
         {forecast.locationOnly
           ? "Base-draw deck estimate (no friendly operatives here yet; bonus draws add on top)."
-          : "Full-deck estimate with local and arriving operatives."}
+          : forecast.crewCount === 0
+            ? "Camp-only base-draw deck estimate."
+            : "Full-deck estimate with the eligible operatives here."}
       </small>
 
       {forecast.eligible.length > 0 ? (

@@ -572,8 +572,9 @@ export function DecisionDrawer({
         ? moveDestinationDetail(opt.data, observed, catalog, prompt)
         : undefined;
       const locationMissionBrief = (() => {
-        if (!location || moveDetail) return undefined;
-        const f = forecastDestinationMissions(observed, catalog, location.id, [], { allowLocationOnly: true });
+        if (!location || moveDetail || !opt.enabled) return undefined;
+        const allowLocationOnly = prompt?.kind === "setup.placeForces";
+        const f = forecastDestinationMissions(observed, catalog, location.id, [], { allowLocationOnly });
         const top = f?.eligible.slice(0, 3).map(m => `${m.code} ${m.hitChancePct}%`).join(" · ");
         return `${location.environType} · Size ${location.size} · Resources ${location.resourceRating}` +
           (top ? ` · Missions: ${top}` : "");
@@ -857,7 +858,7 @@ export function DecisionDrawer({
           catalog,
           selectedPlaceEnvironId,
           prompt.kind === "ops.move" ? extractMovingOperativeIds(liveResolution?.draft, prompt) : [],
-          { allowLocationOnly: prompt.kind !== "ops.move" },
+          { allowLocationOnly: prompt.kind === "setup.placeForces" },
         )
       : null;
   const previewModel = skipMissions
