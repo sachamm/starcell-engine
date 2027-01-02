@@ -1,6 +1,10 @@
 import { compareOrdinal } from "../core/canonical.js";
 import type { ObservedState, PublicCatalog, Role } from "../core/client.js";
 import type { EnvironId } from "../core/ids.js";
+import {
+  resolveEffectiveProvincePoolLimit,
+  resolveEffectiveUnitTemplate,
+} from "../core/unit-resolve.js";
 
 /**
  * Public belief estimate for a concealed opponent military stack in a single Environ.
@@ -28,9 +32,15 @@ interface HiddenStrengthPrior {
 
 function computeHiddenStrengthPrior(observerRole: Role, catalog: PublicCatalog): HiddenStrengthPrior {
   const opponentRole: Role = observerRole === "insurgent" ? "hegemony" : "insurgent";
-  const hiddenTemplates = catalog.units.filter(
-    (u) => u.role === opponentRole && u.hiddenStrength && u.availableTiers.includes(catalog.ruleset.tier),
-  );
+  const isProvince = catalog.ruleset.tier === "province";
+  const hiddenTemplates = isProvince
+    ? catalog.units
+        .filter((u) => u.role === opponentRole && u.availableTiers.includes("province"))
+        .map((u) => resolveEffectiveUnitTemplate(u, "province"))
+        .filter((u) => u.hiddenStrength)
+    : catalog.units.filter(
+        (u) => u.role === opponentRole && u.hiddenStrength && u.availableTiers.includes(catalog.ruleset.tier),
+      );
 
   if (hiddenTemplates.length === 0) {
     // Default Star System mobile prior (patrol=1, line=3 => mean=2)
@@ -49,12 +59,21 @@ function computeHiddenStrengthPrior(observerRole: Role, catalog: PublicCatalog):
   const opponentFaction = catalog.factions.find((f) => f.role === opponentRole);
 
   for (const tpl of hiddenTemplates) {
-    const hasExplicitLimit =
-      opponentFaction !== undefined && Object.hasOwn(opponentFaction.unitPoolLimits, tpl.id);
-    const poolLimit = hasExplicitLimit ? opponentFaction.unitPoolLimits[tpl.id] : undefined;
-    // L-P2-11: Exclude zero-capacity templates from hidden-strength prior min/max/mean
-    if (poolLimit !== undefined && poolLimit <= 0) {
-      continue;
+    let poolLimit: number | undefined;
+    if (isProvince) {
+      poolLimit = resolveEffectiveProvincePoolLimit(catalog, opponentRole, tpl.id);
+      // Non-strict packs treat omitted pool limit as Infinity (> 0); explicit <= 0 is excluded.
+      if ((poolLimit ?? Number.POSITIVE_INFINITY) <= 0) {
+        continue;
+      }
+    } else {
+      const hasExplicitLimit =
+        opponentFaction !== undefined && Object.hasOwn(opponentFaction.unitPoolLimits, tpl.id);
+      poolLimit = hasExplicitLimit ? opponentFaction.unitPoolLimits[tpl.id] : undefined;
+      // L-P2-11: Exclude zero-capacity templates from hidden-strength prior min/max/mean
+      if (poolLimit !== undefined && poolLimit <= 0) {
+        continue;
+      }
     }
     if (tpl.environCombat < minUnitStrength) {
       minUnitStrength = tpl.environCombat;
