@@ -114,7 +114,7 @@ test("W5-5: all 38 headless Province and core rows are promoted to verified with
   }
 });
 
-test("W5-5: all 27 Tier 2 DecisionKinds remain in_progress with populated non-empty testIds", () => {
+test("W6D-4: all 27 Tier 2 DecisionKinds are verified with populated non-empty testIds", () => {
   const inv = loadRepoInventory();
   const t2Decisions = inv.decisionKinds.filter((d) => d.tier === "province");
   assert.equal(t2Decisions.length, 27);
@@ -123,7 +123,7 @@ test("W5-5: all 27 Tier 2 DecisionKinds remain in_progress with populated non-em
     const reqId = `REQ-DK-T2-${String(i).padStart(2, "0")}`;
     const entry = t2Decisions.find((d) => d.requirementId === reqId);
     assert.ok(entry !== undefined, `Missing ${reqId}`);
-    assert.equal(entry.verificationStatus, "in_progress", `Expected ${reqId} to remain in_progress until Wave 6 UI E2E`);
+    assert.equal(entry.verificationStatus, "verified", `Expected ${reqId} to be verified with Wave 6 UI E2E`);
     assert.ok(
       Array.isArray(entry.testIds) && entry.testIds.length > 0,
       `Expected ${reqId} to have populated non-empty testIds`,

@@ -10,6 +10,9 @@ async function quickSaves(page: Page) {
 async function loadQuickSave(page: Page) {
   const load = page.getByRole("button", { name: "Load", exact: true });
   const status = page.getByTestId("aria-live-region");
+  await expect(page.getByTestId("action-bar-summary")).not.toContainText("Opponent AI Resolving", {
+    timeout: 10_000,
+  });
   const before = await page.getByTestId("action-bar-summary").innerText();
   await load.click();
   const confirmation = page.getByRole("dialog", { name: /load/i });

@@ -223,7 +223,7 @@ test("check-inventory validates testIds across decisions, queries, variants, and
   const repoResult = runInventoryCheck(process.cwd());
   assert.equal(repoResult.ok, true, repoResult.errors.join("; "));
 
-  // Verify W5 promoted headless status, REQ-T2-04 exception fix, and UI-gated Tier 2 DecisionKinds
+  // Verify W6 promoted status across Tier 2 rules, decisions, queries, and REQ-T2-04 exception fix
   const t2Rules = base.rules.filter((r) => r.tier === "province");
   const t2Decisions = base.decisionKinds.filter((d) => d.tier === "province");
   const t2Queries = base.queries.filter((q) => q.tier === "province");
@@ -231,7 +231,7 @@ test("check-inventory validates testIds across decisions, queries, variants, and
   assert.equal(t2Decisions.length, 27);
   assert.equal(t2Queries.length, 11);
   assert.ok(t2Rules.every((r) => r.verificationStatus === "verified" && (r.testIds?.length ?? 0) > 0));
-  assert.ok(t2Decisions.every((d) => d.verificationStatus === "in_progress" && (d.testIds?.length ?? 0) > 0));
+  assert.ok(t2Decisions.every((d) => d.verificationStatus === "verified" && (d.testIds?.length ?? 0) > 0));
   assert.ok(t2Queries.every((q) => q.verificationStatus === "verified" && (q.testIds?.length ?? 0) > 0));
 
   const reqT204 = base.rules.find((r) => r.requirementId === "REQ-T2-04");

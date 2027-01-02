@@ -486,8 +486,12 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     [catalog, campaign, assetMap, illustrated]);
   const [playback, setPlayback] = useState<PlaybackState>(() => createPlaybackState(preferences.speed));
   const playbackPaused = playback.paused;
-  const [history, setHistory] = useState<{ view: PlaybackState["displayedObserved"]; window: RetainedPlaybackWindow } | null>(null);
-  const retained = history?.view === playback.displayedObserved ? history.window : null;
+  const [history, setHistory] = useState<{
+    session: SeatSession<Role>;
+    epoch: number;
+    view: PlaybackState["displayedObserved"];
+    window: RetainedPlaybackWindow;
+  } | null>(null);
   const [floor, setFloor] = useState<RoleView["replayFloor"]>();
   const [disclosure, setDisclosure] = useState<PostMatchDisclosurePayload | null>(null);
   const referenceTables = staticMeta?.referenceTablesByTier?.[catalog?.ruleset.tier ?? "star_system"]
@@ -607,6 +611,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [deploymentSource, setDeploymentSource] = useState<"staged_purchase" | "scheduled_reinforcement">("staged_purchase");
   const [deploymentSubmitting, setDeploymentSubmitting] = useState<boolean>(false);
   const [deploymentEpoch, setDeploymentEpoch] = useState<number>(0);
+  const retained =
+    history !== null && history.session === session && history.epoch === deploymentEpoch
+      ? history.window
+      : null;
   const [aiStatus, setAiStatus] = useState<{
     readonly state: "idle" | "running" | "failed";
     readonly message: string | null;
@@ -893,7 +901,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     let current = true;
     void session.client.getRetainedPlaybackWindow?.().then(window => {
       if (!current) return;
-      setHistory({ view: live, window });
+      setHistory({ session, epoch: deploymentEpoch, view: live, window });
       setPlayback(prev => prev.historyCursor === null ? prev : seekPlaybackHistory(prev, window, prev.historyCursor));
     }).catch(() => { if (current) setHistory(null); });
     return () => { current = false; };
