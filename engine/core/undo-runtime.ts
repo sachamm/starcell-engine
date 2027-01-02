@@ -4,7 +4,8 @@ import { canonicalStringify, deepCloneJson } from "./canonical.js";
 import type { DecisionKind, DecisionWindow } from "./decisions.js";
 import type { DomainEvent } from "./events.js";
 import type { Role } from "./ids.js";
-import { getTotalDraws } from "./rng.js";
+import type { HqMode } from "./config.js";
+import { getTotalDrawsAny } from "./rng-adapter.js";
 import { syncPendingDecisions } from "./scheduler/runner.js";
 import type { TransactionUndoFlags } from "./scheduler/types.js";
 import type { GameState, SequenceAllocators } from "./state.js";
@@ -36,9 +37,45 @@ export interface UndoCheckpoint {
   readonly state: GameState;
 }
 
-export interface SerializedUndoState {
-  readonly checkpoint: UndoCheckpoint | null;
+export const MAX_PHASE_REWIND_CHECKPOINTS = 16;
+
+export interface RewindTransitionSummary {
+  readonly fromRevision: number;
+  readonly toRevision: number;
+  readonly fromPhase: string;
+  readonly toPhase: string;
+  readonly fromTurn: number;
+  readonly toTurn: number;
+  readonly passedDecisionKind: string;
+  readonly eventCountDelta: number;
+}
+
+export interface InterveningBarrierSummary {
+  readonly rngDrawDelta: number;
+  readonly cardDrawn: boolean;
+  readonly hiddenDisclosure: boolean;
+  readonly phaseBoundaryCrossed: boolean;
+  readonly opponentVisibleEventDelta: number;
+}
+
+export interface PhaseRewindCheckpoint {
+  readonly role: Role;
+  readonly checkpointAuthoritativeRevision: number;
+  readonly targetPhase: string;
+  readonly targetTurn: number;
+  readonly snapshot: GameState;
+  readonly barrierSummary: InterveningBarrierSummary;
+  readonly transitionSummary?: RewindTransitionSummary;
+}
+
+export interface PhaseRewindState {
+  readonly phaseRewindCheckpoints?: readonly PhaseRewindCheckpoint[];
+  readonly interveningBarrierSummary?: InterveningBarrierSummary;
   readonly blockedReason: UndoBarrierReason | null;
+}
+
+export interface SerializedUndoState extends PhaseRewindState {
+  readonly checkpoint: UndoCheckpoint | null;
   readonly diagnosticReason?: UndoBarrierReason | null;
 }
 
@@ -69,6 +106,35 @@ export function createInitialUndoState(sessionMode: "solo" | "pvp"): SerializedU
 }
 
 export function getUndoStatusForSeat(
+  undoState: SerializedUndoState,
+  sessionMode: "solo" | "pvp",
+  humanRole: Role,
+  queryRole: Role,
+  activeDecisionWindow?: DecisionWindow | null,
+  rewindState?: PhaseRewindState,
+): UndoStatus {
+  const status = getActionUndoStatus(undoState, sessionMode, humanRole, queryRole, activeDecisionWindow);
+  if (!rewindState) return status;
+  const top = rewindState.phaseRewindCheckpoints?.at(-1);
+  let reason: UndoBarrierReason | null;
+  if (sessionMode !== "solo" || queryRole !== humanRole || activeDecisionWindow?.mode === "simultaneous") {
+    reason = status.blockedReason;
+  } else if (top?.role !== humanRole) {
+    reason = rewindState.blockedReason ?? "no_reversible_checkpoint";
+  } else if (activeDecisionWindow && activeDecisionWindow.prompt.role !== humanRole) {
+    reason = "opponent_or_ai_acted";
+  } else {
+    reason = summaryBarrier(rewindState.interveningBarrierSummary) ?? summaryBarrier(top.barrierSummary);
+  }
+  return {
+    ...status,
+    phaseRewindAvailable: reason === null,
+    phaseRewindTargetPhase: reason === null ? top?.targetPhase ?? null : null,
+    phaseRewindBlockedReason: reason,
+  };
+}
+
+function getActionUndoStatus(
   undoState: SerializedUndoState,
   sessionMode: "solo" | "pvp",
   humanRole: Role,
@@ -173,7 +239,7 @@ export function evaluateUndoAfterCommand(ctx: UndoEvaluationContext): Serialized
   }
 
   // 4. Any RNG draw consumed.
-  if (getTotalDraws(ctx.afterState.rng) > getTotalDraws(ctx.beforeState.rng)) {
+  if (getTotalDrawsAny(ctx.afterState.rng) > getTotalDrawsAny(ctx.beforeState.rng)) {
     return { checkpoint: null, blockedReason: "rng_consumed", diagnosticReason: "rng_consumed" };
   }
 
@@ -226,11 +292,195 @@ export function evaluateUndoAfterCommand(ctx: UndoEvaluationContext): Serialized
   };
 }
 
+export function createEmptyInterveningBarrierSummary(): InterveningBarrierSummary {
+  return {
+    rngDrawDelta: 0, cardDrawn: false, hiddenDisclosure: false,
+    phaseBoundaryCrossed: false, opponentVisibleEventDelta: 0,
+  };
+}
+
+function addCount(a: number, b: number): number {
+  if (a < 0 || b < 0 || !Number.isSafeInteger(a) || !Number.isSafeInteger(b) || !Number.isSafeInteger(a + b)) {
+    throw new RangeError("Invalid rewind count");
+  }
+  return a + b;
+}
+
+export function accumulateInterveningBarrierSummary(
+  prev: InterveningBarrierSummary,
+  delta: Partial<InterveningBarrierSummary>,
+): InterveningBarrierSummary {
+  return {
+    rngDrawDelta: addCount(prev.rngDrawDelta, delta.rngDrawDelta ?? 0),
+    cardDrawn: prev.cardDrawn || delta.cardDrawn === true,
+    hiddenDisclosure: prev.hiddenDisclosure || delta.hiddenDisclosure === true,
+    phaseBoundaryCrossed: prev.phaseBoundaryCrossed || delta.phaseBoundaryCrossed === true,
+    opponentVisibleEventDelta: addCount(prev.opponentVisibleEventDelta, delta.opponentVisibleEventDelta ?? 0),
+  };
+}
+
+function summaryBarrier(summary?: InterveningBarrierSummary): UndoBarrierReason | null {
+  if (!summary) return null;
+  if (summary.phaseBoundaryCrossed) return "phase_boundary_barrier";
+  if (summary.rngDrawDelta !== 0) return "rng_consumed";
+  if (summary.cardDrawn) return "card_accessed";
+  if (summary.hiddenDisclosure || summary.opponentVisibleEventDelta !== 0) return "opponent_disclosure";
+  return null;
+}
+
+export function clearPhaseRewindCheckpoints(reason: UndoBarrierReason): PhaseRewindState {
+  return { blockedReason: reason };
+}
+
+/** Record an audited pass against the post-command state. Oldest checkpoint comes first. */
+export function recordPhaseRewindCheckpoint(
+  state: GameState,
+  checkpoint: PhaseRewindCheckpoint,
+  existingStack: readonly PhaseRewindCheckpoint[],
+  summary?: InterveningBarrierSummary,
+): PhaseRewindState {
+  let previous = -1;
+  for (const entry of [...existingStack, checkpoint]) {
+    const revision = entry.checkpointAuthoritativeRevision;
+    if (!Number.isSafeInteger(revision) || revision <= previous || revision >= state.revision ||
+        entry.snapshot.revision !== revision || entry.role !== checkpoint.role ||
+        entry.targetPhase !== entry.snapshot.phase || entry.targetTurn !== entry.snapshot.turn) {
+      throw new RangeError("Invalid phase rewind checkpoint lineage");
+    }
+    previous = revision;
+    const reason = summaryBarrier(entry.barrierSummary);
+    if (reason) return clearPhaseRewindCheckpoints(reason);
+  }
+  const reason = summaryBarrier(summary);
+  if (reason) return clearPhaseRewindCheckpoints(reason);
+  return {
+    blockedReason: null,
+    phaseRewindCheckpoints: [...existingStack.slice(1 - MAX_PHASE_REWIND_CHECKPOINTS), deepCloneJson(checkpoint)],
+  };
+}
+
+/** Fold reverted excursions into the preceding live pass, preserving the revision and event span. */
+export function compactRewindLineageSummaries(
+  summaries: readonly RewindTransitionSummary[],
+  retainedCheckpoints: readonly PhaseRewindCheckpoint[],
+): readonly RewindTransitionSummary[] {
+  const retained = retainedCheckpoints.slice(-MAX_PHASE_REWIND_CHECKPOINTS);
+  if (!retained.length) return [];
+  const result: RewindTransitionSummary[] = [];
+  let destination: RewindTransitionSummary | undefined;
+  function verifyReturn(): void {
+    const last = result.at(-1);
+    if (last && (last.toPhase !== destination?.toPhase || last.toTurn !== destination.toTurn)) {
+      throw new RangeError("Unreverted phase rewind transition");
+    }
+  }
+  for (const step of summaries) {
+    const last = result.at(-1);
+    const next = retained[result.length];
+    if (!last && step.fromRevision < retained[0]!.checkpointAuthoritativeRevision) continue;
+    if (!Number.isSafeInteger(step.fromRevision) || !Number.isSafeInteger(step.toRevision) ||
+        !Number.isSafeInteger(step.eventCountDelta) || step.eventCountDelta < 0 ||
+        step.toRevision <= step.fromRevision || (last && (last.toRevision !== step.fromRevision ||
+        last.toPhase !== step.fromPhase || last.toTurn !== step.fromTurn))) {
+      throw new RangeError("Discontinuous phase rewind lineage");
+    }
+    if (next && next.checkpointAuthoritativeRevision === step.fromRevision) {
+      verifyReturn();
+      if (step.fromPhase !== next.targetPhase || step.fromTurn !== next.targetTurn) {
+        throw new RangeError("Phase rewind checkpoint does not match transition");
+      }
+      destination = step;
+      result.push(step);
+    } else {
+      if (!last) throw new RangeError("Missing initial phase rewind transition");
+      result[result.length - 1] = {
+        ...last, toRevision: step.toRevision, toPhase: step.toPhase, toTurn: step.toTurn,
+        eventCountDelta: addCount(last.eventCountDelta, step.eventCountDelta),
+      };
+    }
+  }
+  verifyReturn();
+  if (result.length !== retained.length) throw new RangeError("Missing phase rewind transition");
+  return result;
+}
+
+export interface PhaseRewindEvaluation {
+  readonly sessionMode: "solo" | "pvp";
+  readonly humanRole: Role;
+  readonly actingRole: Role;
+  readonly beforeState: GameState;
+  readonly afterState: GameState;
+  readonly isPhaseEndingPass: boolean;
+  readonly committedActionsInPhase: number;
+  readonly hqMode: HqMode;
+  /** Includes scheduler phases entered and left inside this transaction. */
+  readonly crossedPhases: readonly string[];
+  readonly opponentPrompted: boolean;
+  readonly hadSimultaneousWindow: boolean;
+  /** Exclude only the public clock advance from these disclosure signals. */
+  readonly opponentViewChanged: boolean;
+  readonly opponentEventsIncreased: boolean;
+  readonly transactionFlags?: TransactionUndoFlags;
+  readonly previousRewindState?: PhaseRewindState;
+  readonly interveningBarrierSummary?: InterveningBarrierSummary;
+}
+
+/** A null result permits recording. Every other result replaces the entire rewind stack. */
+export function evaluatePhaseRewindEligibility(input: PhaseRewindEvaluation): PhaseRewindState | null {
+  const { beforeState: before, afterState: after, humanRole, previousRewindState: prior } = input;
+  const block = clearPhaseRewindCheckpoints;
+  if (input.sessionMode !== "solo") return block("remote_session");
+  if (after.phase === "game_over" || after.board?.outcome != null) return block("terminal_outcome");
+  if (input.hadSimultaneousWindow || before.activeDecisionWindow?.mode === "simultaneous" ||
+      after.activeDecisionWindow?.mode === "simultaneous") return block("simultaneous_commitment");
+  if (input.actingRole !== humanRole || input.opponentPrompted ||
+      [before, after].some((state) => state.pendingDecisions.some((p) => p.role !== humanRole) ||
+        (state.activeDecisionWindow?.mode === "single" && state.activeDecisionWindow.prompt.role !== humanRole))) {
+    return block(prior?.phaseRewindCheckpoints?.at(-1)?.role === humanRole
+      ? "opponent_or_ai_acted" : prior?.blockedReason ?? "no_reversible_checkpoint");
+  }
+  const phases = [before.phase, ...input.crossedPhases, after.phase];
+  if (before.turn !== after.turn || before.activeTurnRole !== after.activeTurnRole ||
+      phases.some((phase) => phase === "end_of_player_turn" || phase.startsWith("control_checkpoint") ||
+        (phase === "hq_transit_init" && humanRole === "hegemony" && input.hqMode === "relocatable_extension"))) {
+    return block("phase_boundary_barrier");
+  }
+  const barrier = summaryBarrier(prior?.interveningBarrierSummary) ?? summaryBarrier(input.interveningBarrierSummary);
+  if (barrier) return block(barrier);
+  if (getTotalDrawsAny(after.rng) !== getTotalDrawsAny(before.rng)) return block("rng_consumed");
+  if (input.transactionFlags?.cardAccessed || didActionDeckChange(before, after)) return block("card_accessed");
+  const opponent = humanRole === "insurgent" ? "hegemony" : "insurgent";
+  if (input.opponentViewChanged || input.opponentEventsIncreased ||
+      didRevealGrantsChangeForOpponent(before, after, opponent)) return block("opponent_disclosure");
+  if (input.transactionFlags?.hiddenInspected || input.transactionFlags?.irreversibleEffect ||
+      !input.isPhaseEndingPass || input.committedActionsInPhase !== 0 || before.phase === after.phase) {
+    return block("irreversible_effect");
+  }
+  return null;
+}
+
 function mergeMonotonicAllocators(
   restored: SequenceAllocators,
   current: SequenceAllocators,
 ): SequenceAllocators {
+  const a = restored.nextPrivateEntitySeqByRole;
+  const b = current.nextPrivateEntitySeqByRole;
+  const framesA = restored.nextPrivateFrameSeqByRole;
+  const framesB = current.nextPrivateFrameSeqByRole;
+  const entities = (role: Role) => ({
+    hq: Math.max(a?.[role].hq ?? 0, b?.[role].hq ?? 0),
+    mod: Math.max(a?.[role].mod ?? 0, b?.[role].mod ?? 0),
+    reveal: Math.max(a?.[role].reveal ?? 0, b?.[role].reveal ?? 0),
+    reinf: Math.max(a?.[role].reinf ?? 0, b?.[role].reinf ?? 0),
+  });
   return {
+    ...(a || b ? { nextPrivateEntitySeqByRole: {
+      insurgent: entities("insurgent"), hegemony: entities("hegemony"),
+    } } : {}),
+    ...(framesA || framesB ? { nextPrivateFrameSeqByRole: {
+      insurgent: Math.max(framesA?.insurgent ?? 0, framesB?.insurgent ?? 0),
+      hegemony: Math.max(framesA?.hegemony ?? 0, framesB?.hegemony ?? 0),
+    } } : {}),
     nextPromptSeq: Math.max(restored.nextPromptSeq, current.nextPromptSeq),
     nextEventSeq: Math.max(restored.nextEventSeq, current.nextEventSeq),
     nextFrameSeq: Math.max(restored.nextFrameSeq, current.nextFrameSeq),
@@ -282,6 +532,40 @@ function reissueDecisionWindowPrompts(
   };
 }
 
+function restorationAllocators(restored: GameState, current: GameState): SequenceAllocators {
+  const live = current.board?.allocators ?? {
+    nextPromptSeq: checkedIncrementSafeInt(current.revision, "nextPromptSeq"),
+    nextEventSeq: checkedIncrementSafeInt(current.events?.length ?? 0, "nextEventSeq"),
+    nextFrameSeq: 1,
+    nextGrantSeq: 1,
+    nextEntitySeq: 1,
+  };
+  return mergeMonotonicAllocators(restored.board?.allocators ?? live, live);
+}
+
+/** The host advances both clocks and appends the public event and action after restoration. */
+export function restoreFromPhaseRewindCheckpoint(currentState: GameState, checkpoint: PhaseRewindCheckpoint): GameState {
+  const { revision, viewRevisions, events, actionLog, eventVisibilityBySeq } = currentState;
+  const {
+    viewRevisions: _views, events: _events, eventVisibilityBySeq: _visibility, ...restored
+  } = deepCloneJson(checkpoint.snapshot);
+  const allocators = restorationAllocators(restored, currentState);
+  const reissued = reissueDecisionWindowPrompts(restored.activeDecisionWindow, allocators.nextPromptSeq);
+  return {
+    ...restored,
+    revision,
+    actionLog,
+    ...(viewRevisions && { viewRevisions }),
+    ...(events && { events }),
+    ...(eventVisibilityBySeq && { eventVisibilityBySeq }),
+    ...(restored.board && { board: {
+      ...restored.board, allocators: { ...allocators, nextPromptSeq: reissued.nextPromptSeq },
+    } }),
+    activeDecisionWindow: reissued.window,
+    pendingDecisions: reissued.window ? syncPendingDecisions(reissued.window) : restored.pendingDecisions,
+  };
+}
+
 /**
  * Restores the gameplay state from `checkpoint` while strictly preserving:
  * - Monotonic authoritative `revision` (+1 from `currentState.revision`)
@@ -313,15 +597,7 @@ export function applyUndoCheckpoint(
   };
 
   // Preserve monotonic sequence allocators.
-  const currentAllocators: SequenceAllocators = currentState.board?.allocators ?? {
-    nextPromptSeq: checkedIncrementSafeInt(currentState.revision, "nextPromptSeq"),
-    nextEventSeq: checkedIncrementSafeInt(currentState.events?.length ?? 0, "nextEventSeq"),
-    nextFrameSeq: 1,
-    nextGrantSeq: 1,
-    nextEntitySeq: 1,
-  };
-  const restoredAllocators: SequenceAllocators = restored.board?.allocators ?? currentAllocators;
-  const mergedAllocators = mergeMonotonicAllocators(restoredAllocators, currentAllocators);
+  const mergedAllocators = restorationAllocators(restored, currentState);
 
   // Reissue fresh promptIds so pre-undo promptIds can never be replayed.
   const reissued = reissueDecisionWindowPrompts(
