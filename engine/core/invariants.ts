@@ -4,7 +4,10 @@ import {
   GENERATED_FRAME_ID_RE,
   GENERATED_GRANT_ID_RE,
   GENERATED_PROMPT_ID_RE,
+  MAX_PUBLIC_ENTITY_SEQ,
   parseAllocatedIdSuffix,
+  parsePrivateAllocatedId,
+  type PrivateEntitySubKind,
 } from "./allocators.js";
 import type { UnitTemplateDef } from "./campaign.js";
 import { compareOrdinal } from "./canonical.js";
@@ -24,7 +27,7 @@ import {
   isRevealGrantExpired,
   type RevealGrantActiveOptions,
 } from "./projection/military.js";
-import { restoreRng } from "./rng.js";
+import { restoreAnyRng } from "./rng-adapter.js";
 import type { DeckZonesState, GameState, StarSystemBoardState } from "./state.js";
 
 const VALID_DECISION_KINDS: ReadonlySet<string> = new Set(ALL_DECISION_KINDS);
@@ -42,6 +45,30 @@ const VALID_STAR_SYSTEM_PHASES: ReadonlySet<string> = new Set([
   "interphase",
   "game_over",
 ]);
+const VALID_PROVINCE_PHASES: ReadonlySet<string> = new Set([
+  "setup_purchase_deploy",
+  "setup_characters_possessions",
+  "setup_hq_select",
+  "reinforcements_and_fp",
+  "active_healing",
+  "interplanetary_movement",
+  "stationary_interception",
+  "space_combat",
+  "hq_transit_init",
+  "character_movement",
+  "surface_movement_and_landings",
+  "enemy_reaction",
+  "environ_military_combat",
+  "orbit_reorganization",
+  "opposing_search",
+  "active_missions",
+  "end_of_player_turn",
+  "control_checkpoint_recheck",
+  "control_checkpoint_cleanup",
+  "control_checkpoint_victory",
+  "control_checkpoint_cooldown",
+  "game_over",
+]);
 const VALID_PLANET_CONTROL_STATES: ReadonlySet<string> = new Set([
   "hegemony_controlled",
   "rebellion",
@@ -57,6 +84,13 @@ const VALID_UNIT_STATUSES: ReadonlySet<string> = new Set([
   "in_transit",
   "eliminated",
   "pool",
+]);
+const VALID_PROVINCE_UNIT_STATUSES: ReadonlySet<string> = new Set([
+  ...VALID_UNIT_STATUSES,
+  "in_orbit",
+  "in_drift",
+  "loaded_cargo",
+  "off_map_reserve",
 ]);
 const VALID_OPERATIVE_LANES: ReadonlySet<string> = new Set([
   "military_stack",
@@ -78,6 +112,17 @@ const VALID_TRANSPORT_ZONES: ReadonlySet<string> = new Set([
   "in_transit",
   "removed",
 ]);
+const VALID_PROVINCE_TRANSPORT_ZONES: ReadonlySet<string> = new Set([
+  ...VALID_TRANSPORT_ZONES,
+  "in_orbit",
+  "in_drift",
+]);
+const PRIVATE_ENTITY_SUB_KINDS: readonly PrivateEntitySubKind[] = [
+  "hq",
+  "mod",
+  "reveal",
+  "reinf",
+];
 const VALID_MISSION_CODES: ReadonlySet<string> = new Set([
   "A",
   "B",
@@ -145,6 +190,98 @@ function checkAllocatedIdBound(
   return true;
 }
 
+function checkPrivateAllocatedIdBound(
+  id: string,
+  expectedKind: "entity" | "frame",
+  allowedSubKinds: readonly PrivateEntitySubKind[] | null,
+  board: StarSystemBoardState | undefined,
+  hasUsableAllocators: boolean,
+  violations: InvariantViolation[],
+): boolean {
+  if (!id.startsWith("prv_")) {
+    return false;
+  }
+  const isProvince = board !== undefined && board.province !== undefined;
+  if (board !== undefined && !isProvince) {
+    violations.push({
+      code: "ALLOCATOR_PRIVATE_ID_FORBIDDEN_ON_TIER1",
+      message: `Private allocator id "${id}" is forbidden when board.province is undefined.`,
+      entityIds: [id],
+    });
+    return true;
+  }
+  const parsed = parsePrivateAllocatedId(id);
+  if (parsed === null) {
+    violations.push({
+      code: "ALLOCATOR_PRIVATE_ID_INVALID",
+      message: `Malformed private allocator id "${id}".`,
+      entityIds: [id],
+    });
+    return true;
+  }
+  if (parsed.kind !== expectedKind) {
+    violations.push({
+      code: "ALLOCATOR_PRIVATE_KIND_MISMATCH",
+      message: `Private allocator id "${id}" has kind "${parsed.kind}" where "${expectedKind}" was expected.`,
+      entityIds: [id],
+    });
+    return true;
+  }
+  if (
+    parsed.kind === "entity" &&
+    (allowedSubKinds === null || !allowedSubKinds.includes(parsed.subKind))
+  ) {
+    violations.push({
+      code: "ALLOCATOR_PRIVATE_KIND_MISMATCH",
+      message: `Private allocator id "${id}" with subKind "${parsed.subKind}" is not allowed in this collection.`,
+      entityIds: [id],
+    });
+    return true;
+  }
+  if (parsed.seq === null) {
+    violations.push({
+      code: "ALLOCATOR_UNSAFE_SUFFIX",
+      message: `Private allocated id "${id}" has an unsafe numeric suffix.`,
+      entityIds: [id],
+    });
+    return true;
+  }
+  if (!hasUsableAllocators || board === undefined) {
+    return true;
+  }
+  if (parsed.kind === "entity") {
+    const byRole = board.allocators.nextPrivateEntitySeqByRole;
+    const roleMap = isPlainRecord(byRole) ? byRole[parsed.role] : undefined;
+    const allocVal = isPlainRecord(roleMap) ? roleMap[parsed.subKind] : undefined;
+    if (
+      typeof allocVal !== "number" ||
+      !Number.isSafeInteger(allocVal) ||
+      allocVal <= parsed.seq
+    ) {
+      violations.push({
+        code: "ALLOCATOR_BOUND_VIOLATION",
+        message: `board.allocators.nextPrivateEntitySeqByRole.${parsed.role}.${parsed.subKind} (${formatUntrustedValue(allocVal)}) must exceed allocated id "${id}".`,
+        entityIds: [id],
+      });
+    }
+  } else {
+    const byRole = board.allocators.nextPrivateFrameSeqByRole;
+    const allocVal = isPlainRecord(byRole) ? byRole[parsed.role] : undefined;
+    if (
+      typeof allocVal !== "number" ||
+      !Number.isSafeInteger(allocVal) ||
+      allocVal <= parsed.seq
+    ) {
+      violations.push({
+        code: "ALLOCATOR_BOUND_VIOLATION",
+        message: `board.allocators.nextPrivateFrameSeqByRole.${parsed.role} (${formatUntrustedValue(allocVal)}) must exceed allocated id "${id}".`,
+        entityIds: [id],
+      });
+    }
+  }
+  return true;
+}
+
 /**
  * Reusable validator for `RevealGrant[]` shape, uniqueness, expiry union, and (when `board`
  * is provided) own-property target existence and allocator bounds. Used both at committed
@@ -205,7 +342,17 @@ export function validateRevealGrants(
       });
     } else {
       seenGrantIds.add(id);
-      if (hasUsableAllocators) {
+      if (
+        !checkPrivateAllocatedIdBound(
+          id,
+          "entity",
+          ["reveal"],
+          hasUsableBoard ? board : undefined,
+          hasUsableAllocators,
+          violations,
+        ) &&
+        hasUsableAllocators
+      ) {
         checkAllocatedIdBound(
           id,
           GENERATED_GRANT_ID_RE,
@@ -242,13 +389,53 @@ export function validateRevealGrants(
       const kind = expiry["kind"];
       if (kind === "permanent") {
         // valid
+      } else if (kind === "end_of_hyperjump") {
+        if (
+          typeof expiry["transitId"] !== "string" ||
+          expiry["transitId"].length === 0 ||
+          expiry["transitId"].length > 64
+        ) {
+          violations.push({
+            code: "REVEAL_GRANT_INVALID",
+            message:
+              "end_of_hyperjump RevealGrant must specify a non-empty transitId (<= 64 chars).",
+          });
+        } else if (
+          !checkPrivateAllocatedIdBound(
+            expiry["transitId"],
+            "entity",
+            PRIVATE_ENTITY_SUB_KINDS,
+            hasUsableBoard ? board : undefined,
+            hasUsableAllocators,
+            violations,
+          ) &&
+          hasUsableAllocators
+        ) {
+          checkAllocatedIdBound(
+            expiry["transitId"],
+            GENERATED_ENTITY_ID_RE,
+            "nextEntitySeq",
+            board.allocators.nextEntitySeq,
+            violations,
+          );
+        }
       } else if (kind === "end_of_combat") {
         if (typeof expiry["combatId"] !== "string" || expiry["combatId"].length === 0) {
           violations.push({
             code: "REVEAL_GRANT_INVALID",
             message: "end_of_combat RevealGrant must specify a non-empty combatId.",
           });
-        } else if (hasUsableAllocators) {
+        } else if (
+          !checkPrivateAllocatedIdBound(
+            expiry["combatId"],
+            "entity",
+            PRIVATE_ENTITY_SUB_KINDS,
+            hasUsableBoard ? board : undefined,
+            hasUsableAllocators,
+            violations,
+          ) &&
+          hasUsableAllocators
+        ) {
           checkAllocatedIdBound(
             expiry["combatId"],
             GENERATED_ENTITY_ID_RE,
@@ -263,6 +450,24 @@ export function validateRevealGrants(
             code: "REVEAL_GRANT_INVALID",
             message: "end_of_search RevealGrant must specify a non-empty searchId.",
           });
+        } else if (
+          !checkPrivateAllocatedIdBound(
+            expiry["searchId"],
+            "entity",
+            PRIVATE_ENTITY_SUB_KINDS,
+            hasUsableBoard ? board : undefined,
+            hasUsableAllocators,
+            violations,
+          ) &&
+          hasUsableAllocators
+        ) {
+          checkAllocatedIdBound(
+            expiry["searchId"],
+            GENERATED_ENTITY_ID_RE,
+            "nextEntitySeq",
+            board.allocators.nextEntitySeq,
+            violations,
+          );
         }
       } else if (kind === "end_of_turn") {
         if (
@@ -329,6 +534,24 @@ export type InvariantCheckResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly violations: readonly InvariantViolation[] };
 
+export interface LastKnownEvidenceEntry {
+  readonly entityId: string;
+  readonly observedSeq: number;
+  readonly observedTurn: number;
+  readonly occurredAtVisibility: string;
+  readonly attributedEnvirons: readonly string[];
+  readonly corroboratedDynamicFacts?: Readonly<Record<string, unknown>>;
+}
+
+export interface EventPrefixDigest {
+  readonly prefixChainHash: string;
+  readonly compactedEventCount: number;
+  readonly lastCompactedSeq: number;
+  readonly visibleCountByRole: Readonly<Record<Role, number>>;
+  readonly retainedCausalSeqsByRole: Readonly<Record<Role, readonly number[]>>;
+  readonly lastKnownEvidenceByRole: Readonly<Record<Role, readonly LastKnownEvidenceEntry[]>>;
+}
+
 export interface InvariantCheckOptions {
   readonly expectedDeckMultiset?: readonly CardId[];
   readonly keepMobileRevealed?: boolean;
@@ -336,6 +559,7 @@ export interface InvariantCheckOptions {
   readonly possessionCountsVisible?: boolean;
   readonly initialBoard?: StarSystemBoardState;
   readonly initialRevealGrants?: readonly RevealGrant[];
+  readonly eventPrefixDigest?: EventPrefixDigest;
 }
 
 const IN_TRANSIT_ALLOWED_FRAMES: ReadonlySet<ResolutionFrameKind> = new Set([
@@ -344,7 +568,173 @@ const IN_TRANSIT_ALLOWED_FRAMES: ReadonlySet<ResolutionFrameKind> = new Set([
   "defense_fire",
   "loss_allocation",
   "stabilization",
+  "province_drift_recovery",
+  "province_offmap_entry",
+  "province_interplanetary_move",
+  "province_transit_interrupt",
+  "province_landing_blockade",
 ]);
+
+function validateEventPrefixDigest(
+  raw: unknown,
+  violations: InvariantViolation[],
+): raw is EventPrefixDigest {
+  if (!isPlainRecord(raw)) {
+    violations.push({
+      code: "EVENT_PREFIX_DIGEST_INVALID",
+      message: "eventPrefixDigest must be a plain object when provided.",
+    });
+    return false;
+  }
+  const prefixChainHash = raw["prefixChainHash"];
+  const compactedEventCount = raw["compactedEventCount"];
+  const lastCompactedSeq = raw["lastCompactedSeq"];
+  const visibleCountByRole = raw["visibleCountByRole"];
+  const retainedCausalSeqsByRole = raw["retainedCausalSeqsByRole"];
+  const lastKnownEvidenceByRole = raw["lastKnownEvidenceByRole"];
+
+  let ok = true;
+  if (typeof prefixChainHash !== "string" || prefixChainHash.length === 0) {
+    violations.push({
+      code: "EVENT_PREFIX_DIGEST_INVALID",
+      message: "eventPrefixDigest.prefixChainHash must be a non-empty string.",
+    });
+    ok = false;
+  }
+  if (
+    typeof compactedEventCount !== "number" ||
+    !Number.isSafeInteger(compactedEventCount) ||
+    compactedEventCount < 0
+  ) {
+    violations.push({
+      code: "EVENT_PREFIX_DIGEST_INVALID",
+      message: "eventPrefixDigest.compactedEventCount must be a non-negative safe integer.",
+    });
+    ok = false;
+  }
+  if (
+    typeof lastCompactedSeq !== "number" ||
+    !Number.isSafeInteger(lastCompactedSeq) ||
+    lastCompactedSeq < 0 ||
+    (typeof compactedEventCount === "number" &&
+      Number.isSafeInteger(compactedEventCount) &&
+      lastCompactedSeq < compactedEventCount)
+  ) {
+    violations.push({
+      code: "EVENT_PREFIX_DIGEST_INVALID",
+      message:
+        "eventPrefixDigest.lastCompactedSeq must be a non-negative safe integer >= compactedEventCount.",
+    });
+    ok = false;
+  }
+  if (!isPlainRecord(visibleCountByRole)) {
+    violations.push({
+      code: "EVENT_PREFIX_DIGEST_INVALID",
+      message: "eventPrefixDigest.visibleCountByRole must be a plain object.",
+    });
+    ok = false;
+  } else {
+    for (const role of ["insurgent", "hegemony"] as const) {
+      const cnt = visibleCountByRole[role];
+      if (
+        typeof cnt !== "number" ||
+        !Number.isSafeInteger(cnt) ||
+        cnt < 0 ||
+        (typeof compactedEventCount === "number" &&
+          Number.isSafeInteger(compactedEventCount) &&
+          cnt > compactedEventCount)
+      ) {
+        violations.push({
+          code: "EVENT_PREFIX_DIGEST_INVALID",
+          message: `eventPrefixDigest.visibleCountByRole.${role} must be a safe integer in [0, compactedEventCount].`,
+        });
+        ok = false;
+      }
+    }
+  }
+  if (!isPlainRecord(retainedCausalSeqsByRole)) {
+    violations.push({
+      code: "EVENT_PREFIX_DIGEST_INVALID",
+      message: "eventPrefixDigest.retainedCausalSeqsByRole must be a plain object.",
+    });
+    ok = false;
+  } else {
+    for (const role of ["insurgent", "hegemony"] as const) {
+      const seqs = retainedCausalSeqsByRole[role];
+      if (!Array.isArray(seqs)) {
+        violations.push({
+          code: "EVENT_PREFIX_DIGEST_INVALID",
+          message: `eventPrefixDigest.retainedCausalSeqsByRole.${role} must be an array.`,
+        });
+        ok = false;
+      } else {
+        for (const s of seqs) {
+          if (
+            typeof s !== "number" ||
+            !Number.isSafeInteger(s) ||
+            s < 1 ||
+            (typeof lastCompactedSeq === "number" &&
+              Number.isSafeInteger(lastCompactedSeq) &&
+              s > lastCompactedSeq)
+          ) {
+            violations.push({
+              code: "EVENT_PREFIX_DIGEST_INVALID",
+              message: `eventPrefixDigest.retainedCausalSeqsByRole.${role} contains out-of-bounds seq ${formatUntrustedValue(s)}.`,
+            });
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (!isPlainRecord(lastKnownEvidenceByRole)) {
+    violations.push({
+      code: "EVENT_PREFIX_DIGEST_INVALID",
+      message: "eventPrefixDigest.lastKnownEvidenceByRole must be a plain object.",
+    });
+    ok = false;
+  } else {
+    for (const role of ["insurgent", "hegemony"] as const) {
+      const entries = lastKnownEvidenceByRole[role];
+      if (!Array.isArray(entries)) {
+        violations.push({
+          code: "EVENT_PREFIX_DIGEST_INVALID",
+          message: `eventPrefixDigest.lastKnownEvidenceByRole.${role} must be an array.`,
+        });
+        ok = false;
+      } else {
+        for (const entry of entries) {
+          if (
+            !isPlainRecord(entry) ||
+            typeof entry["entityId"] !== "string" ||
+            entry["entityId"].length === 0 ||
+            typeof entry["observedSeq"] !== "number" ||
+            !Number.isSafeInteger(entry["observedSeq"]) ||
+            entry["observedSeq"] < 1 ||
+            typeof entry["observedTurn"] !== "number" ||
+            !Number.isSafeInteger(entry["observedTurn"]) ||
+            entry["observedTurn"] < 1 ||
+            typeof entry["occurredAtVisibility"] !== "string" ||
+            entry["occurredAtVisibility"].length === 0 ||
+            !Array.isArray(entry["attributedEnvirons"]) ||
+            !entry["attributedEnvirons"].every((e) => typeof e === "string" && e.length > 0) ||
+            (entry["corroboratedDynamicFacts"] !== undefined &&
+              !isPlainRecord(entry["corroboratedDynamicFacts"]))
+          ) {
+            violations.push({
+              code: "EVENT_PREFIX_DIGEST_INVALID",
+              message: `eventPrefixDigest.lastKnownEvidenceByRole.${role} contains a malformed evidence entry.`,
+            });
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return ok;
+}
 
 const MISSION_DECK_ACTIVE_FRAMES: ReadonlySet<ResolutionFrameKind> = new Set([
   "mission_environ",
@@ -710,12 +1100,19 @@ export function checkStateInvariants(
   }
 
   try {
-    restoreRng(state.rng);
+    restoreAnyRng(state.rng);
   } catch (err) {
     violations.push({
       code: "INVALID_RNG_STATE",
       message: err instanceof Error ? err.message : "GameState.rng is invalid.",
     });
+  }
+
+  let validPrefixDigest: EventPrefixDigest | undefined;
+  if (options.eventPrefixDigest !== undefined) {
+    if (validateEventPrefixDigest(options.eventPrefixDigest, violations)) {
+      validPrefixDigest = options.eventPrefixDigest;
+    }
   }
 
   let eventsWellFormed = true;
@@ -727,7 +1124,7 @@ export function checkStateInvariants(
         message: "GameState.events must be an array when present.",
       });
     } else {
-      let prevSeq = 0;
+      let prevSeq = validPrefixDigest !== undefined ? validPrefixDigest.lastCompactedSeq : 0;
       for (const rawEvt of state.events) {
         if (!isPlainRecord(rawEvt)) {
           eventsWellFormed = false;
@@ -1104,9 +1501,11 @@ export function checkStateInvariants(
           eventsWellFormed && Array.isArray(state.events)
             ? state.events.filter((e) => e.visibility === "public" || e.visibility === role)
             : [];
+        const compactedVisibleCount =
+          validPrefixDigest !== undefined ? validPrefixDigest.visibleCountByRole[role] : 0;
         const maxViewerSeq = eventsWellFormed
-          ? countVisibleEventsForRole(state.events, role)
-          : 0;
+          ? compactedVisibleCount + countVisibleEventsForRole(state.events, role)
+          : compactedVisibleCount;
         const hiddenBaseLoc =
           isPlainRecord(state.secretBase) &&
           !state.secretBase.revealed &&
@@ -1208,8 +1607,65 @@ export function checkStateInvariants(
                   entityIds: [entityId],
                 });
               }
+            } else if (validPrefixDigest !== undefined && observedSeq <= compactedVisibleCount) {
+              const evidenceList = validPrefixDigest.lastKnownEvidenceByRole[role];
+              const evidence = evidenceList.find(
+                (ev) => ev.entityId === entityId && ev.observedSeq === observedSeq,
+              );
+              if (evidence === undefined) {
+                violations.push({
+                  code: "LAST_KNOWN_COMPACTED_EVIDENCE_MISMATCH",
+                  message: `lastKnownByRole.${role} snapshot for "${entityId}" at compacted observedSeq ${observedSeq} has no matching eventPrefixDigest evidence.`,
+                  entityIds: [entityId],
+                });
+              } else {
+                if (evidence.observedTurn !== observedTurn) {
+                  violations.push({
+                    code: "LAST_KNOWN_INVALID_TURN",
+                    message: `lastKnownByRole.${role} snapshot observedTurn (${formatUntrustedValue(observedTurn)}) does not match compacted evidence (${evidence.observedTurn}) at observedSeq ${observedSeq}.`,
+                    entityIds: [entityId],
+                  });
+                }
+                if (
+                  evidence.occurredAtVisibility !== "public" &&
+                  evidence.occurredAtVisibility !== role
+                ) {
+                  violations.push({
+                    code: "LAST_KNOWN_UNAUTHORIZED_FACT",
+                    message: `lastKnownByRole.${role} compacted evidence for "${entityId}" has unauthorized visibility ${formatUntrustedValue(evidence.occurredAtVisibility)}.`,
+                    entityIds: [entityId],
+                  });
+                }
+                if (
+                  typeof observedEnviron === "string" &&
+                  !evidence.attributedEnvirons.includes(observedEnviron)
+                ) {
+                  violations.push({
+                    code: "LAST_KNOWN_COMPACTED_EVIDENCE_MISMATCH",
+                    message: `lastKnownByRole.${role} snapshot observedEnviron "${observedEnviron}" is not in compacted evidence attributedEnvirons for "${entityId}".`,
+                    entityIds: [entityId],
+                  });
+                }
+                if (
+                  evidence.corroboratedDynamicFacts !== undefined &&
+                  isPlainRecord(disclosedFacts)
+                ) {
+                  for (const [fk, fv] of Object.entries(disclosedFacts)) {
+                    if (
+                      Object.hasOwn(evidence.corroboratedDynamicFacts, fk) &&
+                      JSON.stringify(evidence.corroboratedDynamicFacts[fk]) !== JSON.stringify(fv)
+                    ) {
+                      violations.push({
+                        code: "LAST_KNOWN_UNAUTHORIZED_FACT",
+                        message: `lastKnownByRole.${role} snapshot disclosedFact "${fk}" contradicts compacted evidence for "${entityId}".`,
+                        entityIds: [entityId],
+                      });
+                    }
+                  }
+                }
+              }
             } else {
-              const obsEvt = visibleEvents[observedSeq - 1];
+              const obsEvt = visibleEvents[observedSeq - compactedVisibleCount - 1];
               if (obsEvt === undefined || obsEvt.turn !== observedTurn) {
                 violations.push({
                   code: "LAST_KNOWN_INVALID_TURN",
@@ -1308,7 +1764,11 @@ export function checkStateInvariants(
       return { ok: false, violations };
     }
 
-    if (!VALID_STAR_SYSTEM_PHASES.has(board.activeTurnPhase)) {
+    const isProvince = board.province !== undefined;
+    if (
+      !VALID_STAR_SYSTEM_PHASES.has(board.activeTurnPhase) &&
+      !(isProvince && VALID_PROVINCE_PHASES.has(board.activeTurnPhase))
+    ) {
       violations.push({
         code: "BOARD_INVALID_PHASE",
         message: `board.activeTurnPhase has invalid value ${formatUntrustedValue(board.activeTurnPhase)}.`,
@@ -1325,13 +1785,131 @@ export function checkStateInvariants(
         });
       }
     }
+    if (
+      typeof board.allocators.nextEntitySeq === "number" &&
+      Number.isSafeInteger(board.allocators.nextEntitySeq) &&
+      board.allocators.nextEntitySeq > MAX_PUBLIC_ENTITY_SEQ
+    ) {
+      violations.push({
+        code: "ALLOCATOR_BOUND_VIOLATION",
+        message: `board.allocators.nextEntitySeq (${board.allocators.nextEntitySeq}) exceeds MAX_PUBLIC_ENTITY_SEQ (${MAX_PUBLIC_ENTITY_SEQ}).`,
+      });
+    }
     for (const [key, val] of Object.entries(board.allocators)) {
+      if (key === "nextPrivateEntitySeqByRole") {
+        if (!isProvince) {
+          violations.push({
+            code: "INVALID_ALLOCATOR",
+            message: `Private allocator "${key}" is forbidden when board.province is undefined.`,
+          });
+          continue;
+        }
+        if (!isPlainRecord(val)) {
+          violations.push({
+            code: "INVALID_ALLOCATOR",
+            message: `Sequence allocator "${key}" must be a plain object keyed by role.`,
+          });
+          continue;
+        }
+        for (const roleKey of Object.keys(val)) {
+          if (!VALID_ROLES.has(roleKey)) {
+            violations.push({
+              code: "INVALID_ALLOCATOR",
+              message: `Sequence allocator "${key}" contains invalid role key "${roleKey}".`,
+            });
+          }
+        }
+        for (const role of ["insurgent", "hegemony"] as const) {
+          const roleMap = val[role];
+          if (!isPlainRecord(roleMap)) {
+            violations.push({
+              code: "INVALID_ALLOCATOR",
+              message: `Sequence allocator "${key}.${role}" must be a plain object.`,
+            });
+            continue;
+          }
+          for (const subKey of Object.keys(roleMap)) {
+            if (!PRIVATE_ENTITY_SUB_KINDS.includes(subKey as PrivateEntitySubKind)) {
+              violations.push({
+                code: "INVALID_ALLOCATOR",
+                message: `Sequence allocator "${key}.${role}" contains unknown subKind "${subKey}".`,
+              });
+            }
+          }
+          for (const subKind of PRIVATE_ENTITY_SUB_KINDS) {
+            const subVal = roleMap[subKind];
+            if (
+              typeof subVal !== "number" ||
+              !Number.isSafeInteger(subVal) ||
+              subVal < 0 ||
+              subVal > MAX_PUBLIC_ENTITY_SEQ
+            ) {
+              violations.push({
+                code: "INVALID_ALLOCATOR",
+                message: `Sequence allocator "${key}.${role}.${subKind}" must be a safe integer in [0, ${MAX_PUBLIC_ENTITY_SEQ}].`,
+              });
+            }
+          }
+        }
+        continue;
+      }
+      if (key === "nextPrivateFrameSeqByRole") {
+        if (!isProvince) {
+          violations.push({
+            code: "INVALID_ALLOCATOR",
+            message: `Private allocator "${key}" is forbidden when board.province is undefined.`,
+          });
+          continue;
+        }
+        if (!isPlainRecord(val)) {
+          violations.push({
+            code: "INVALID_ALLOCATOR",
+            message: `Sequence allocator "${key}" must be a plain object keyed by role.`,
+          });
+          continue;
+        }
+        for (const roleKey of Object.keys(val)) {
+          if (!VALID_ROLES.has(roleKey)) {
+            violations.push({
+              code: "INVALID_ALLOCATOR",
+              message: `Sequence allocator "${key}" contains invalid role key "${roleKey}".`,
+            });
+          }
+        }
+        for (const role of ["insurgent", "hegemony"] as const) {
+          const roleVal = val[role];
+          if (
+            typeof roleVal !== "number" ||
+            !Number.isSafeInteger(roleVal) ||
+            roleVal < 0 ||
+            roleVal > MAX_PUBLIC_ENTITY_SEQ
+          ) {
+            violations.push({
+              code: "INVALID_ALLOCATOR",
+              message: `Sequence allocator "${key}.${role}" must be a safe integer in [0, ${MAX_PUBLIC_ENTITY_SEQ}].`,
+            });
+          }
+        }
+        continue;
+      }
       if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 0) {
         violations.push({
           code: "INVALID_ALLOCATOR",
           message: `Sequence allocator "${key}" must be a non-negative safe integer.`,
         });
       }
+    }
+
+    if (
+      validPrefixDigest !== undefined &&
+      typeof board.allocators.nextEventSeq === "number" &&
+      Number.isSafeInteger(board.allocators.nextEventSeq) &&
+      board.allocators.nextEventSeq <= validPrefixDigest.lastCompactedSeq
+    ) {
+      violations.push({
+        code: "ALLOCATOR_BOUND_VIOLATION",
+        message: `board.allocators.nextEventSeq (${board.allocators.nextEventSeq}) must exceed eventPrefixDigest.lastCompactedSeq (${validPrefixDigest.lastCompactedSeq}).`,
+      });
     }
 
     // Validate allocator bounds against existing events, prompts, frames, revealGrants, and allocated entity IDs
@@ -1394,13 +1972,17 @@ export function checkStateInvariants(
 
     for (const frame of frameStack) {
       if (isPlainRecord(frame) && typeof frame["frameId"] === "string") {
-        checkAllocatedIdBound(
-          frame["frameId"],
-          GENERATED_FRAME_ID_RE,
-          "nextFrameSeq",
-          board.allocators.nextFrameSeq,
-          violations,
-        );
+        if (
+          !checkPrivateAllocatedIdBound(frame["frameId"], "frame", null, board, true, violations)
+        ) {
+          checkAllocatedIdBound(
+            frame["frameId"],
+            GENERATED_FRAME_ID_RE,
+            "nextFrameSeq",
+            board.allocators.nextFrameSeq,
+            violations,
+          );
+        }
       }
     }
 
@@ -1436,8 +2018,23 @@ export function checkStateInvariants(
       }
     }
 
-    // Check nextEntitySeq bounds across ALL production allocated dynamic entities
-    const checkEntityAllocatorId = (id: string): void => {
+    // Check nextEntitySeq (and private allocator) bounds across ALL production allocated dynamic entities
+    const checkEntityAllocatorId = (
+      id: string,
+      allowedPrivateSubKinds: readonly PrivateEntitySubKind[] | null = null,
+    ): void => {
+      if (
+        checkPrivateAllocatedIdBound(
+          id,
+          "entity",
+          allowedPrivateSubKinds,
+          board,
+          true,
+          violations,
+        )
+      ) {
+        return;
+      }
       checkAllocatedIdBound(
         id,
         GENERATED_ENTITY_ID_RE,
@@ -1448,10 +2045,13 @@ export function checkStateInvariants(
     };
     for (const id of Object.keys(board.units)) checkEntityAllocatorId(id);
     for (const id of Object.keys(board.missionGroups)) checkEntityAllocatorId(id);
+    for (const id of Object.keys(board.operatives)) checkEntityAllocatorId(id);
+    for (const id of Object.keys(board.possessions)) checkEntityAllocatorId(id);
+    for (const id of Object.keys(board.transports)) checkEntityAllocatorId(id);
     if (Array.isArray(board.queuedReinforcements)) {
       for (const qr of board.queuedReinforcements) {
         if (isPlainRecord(qr) && typeof qr["id"] === "string") {
-          checkEntityAllocatorId(qr["id"]);
+          checkEntityAllocatorId(qr["id"], ["reinf"]);
         }
       }
     }
@@ -1677,6 +2277,7 @@ export function checkStateInvariants(
         (board.activeTurnPhase === "turn_start_heal" || board.activeTurnPhase === "movement"));
 
     // Units placement & enum checks
+    const validUnitStatuses = isProvince ? VALID_PROVINCE_UNIT_STATUSES : VALID_UNIT_STATUSES;
     for (const [unitKey, unit] of Object.entries(board.units)) {
       if (!isPlainRecord(unit)) {
         violations.push({
@@ -1699,7 +2300,7 @@ export function checkStateInvariants(
           entityIds: [unit.id],
         });
       }
-      if (!VALID_UNIT_STATUSES.has(unit.status)) {
+      if (!validUnitStatuses.has(unit.status)) {
         violations.push({
           code: "UNIT_INVALID_ENUM",
           message: `Unit "${unit.id}" has invalid status ${formatUntrustedValue(unit.status)}.`,
@@ -1743,6 +2344,44 @@ export function checkStateInvariants(
           message: `Unit "${unit.id}" is in_transit without an active transit/stabilization frame.`,
           entityIds: [unit.id],
         });
+      } else if (
+        isProvince &&
+        (unit.status === "in_orbit" ||
+          unit.status === "in_drift" ||
+          unit.status === "loaded_cargo" ||
+          unit.status === "off_map_reserve")
+      ) {
+        if (unit.environId !== null) {
+          violations.push({
+            code: "UNIT_INVALID_PLACEMENT",
+            message: `Province unit "${unit.id}" in status "${unit.status}" must have environId === null.`,
+            entityIds: [unit.id],
+          });
+        }
+        if (
+          unit.status === "in_orbit" &&
+          unit.planetId !== undefined &&
+          unit.planetId !== null &&
+          !planetIdsSet.has(unit.planetId)
+        ) {
+          violations.push({
+            code: "UNIT_INVALID_PLACEMENT",
+            message: `Orbital unit "${unit.id}" references missing planetId "${unit.planetId}".`,
+            entityIds: [unit.id, unit.planetId],
+          });
+        }
+        if (
+          unit.status === "loaded_cargo" &&
+          unit.carrierUnitId !== undefined &&
+          unit.carrierUnitId !== null &&
+          !Object.hasOwn(board.units, unit.carrierUnitId)
+        ) {
+          violations.push({
+            code: "UNIT_INVALID_PLACEMENT",
+            message: `Loaded cargo unit "${unit.id}" references missing carrierUnitId "${unit.carrierUnitId}".`,
+            entityIds: [unit.id, unit.carrierUnitId],
+          });
+        }
       }
     }
 
@@ -1788,12 +2427,17 @@ export function checkStateInvariants(
       if (Array.isArray(op.activeModifiers)) {
         for (const mod of op.activeModifiers) {
           if (isPlainRecord(mod) && typeof mod["id"] === "string") {
-            checkEntityAllocatorId(mod["id"]);
+            checkEntityAllocatorId(mod["id"], ["mod"]);
           }
         }
       }
       if (op.lane === "military_stack" || op.lane === "mission_stack" || op.lane === "prisoner") {
-        if (op.environId === null || !environIdsSet.has(op.environId)) {
+        const hasValidSpaceLoc =
+          isProvince &&
+          op.environId === null &&
+          ((typeof op.planetId === "string" && planetIdsSet.has(op.planetId)) ||
+            (typeof op.driftSystemId === "string" && op.driftSystemId.length > 0));
+        if (!hasValidSpaceLoc && (op.environId === null || !environIdsSet.has(op.environId))) {
           violations.push({
             code: "OPERATIVE_INVALID_PLACEMENT",
             message: `Operative "${op.id}" in lane "${op.lane}" must reference a valid environId.`,
@@ -1906,7 +2550,10 @@ export function checkStateInvariants(
               });
             } else {
               const validUnitStatus =
-                rawGuardUnit["status"] === "on_map" || rawGuardUnit["status"] === "in_transit";
+                rawGuardUnit["status"] === "on_map" ||
+                rawGuardUnit["status"] === "in_transit" ||
+                (isProvince &&
+                  (rawGuardUnit["status"] === "in_orbit" || rawGuardUnit["status"] === "in_drift"));
               if (
                 rawGuardUnit["role"] === op.role ||
                 !validUnitStatus ||
@@ -1982,6 +2629,7 @@ export function checkStateInvariants(
     }
 
     // Transports placement, enum, and owner checks
+    const validTransportZones = isProvince ? VALID_PROVINCE_TRANSPORT_ZONES : VALID_TRANSPORT_ZONES;
     for (const [trKey, tr] of Object.entries(board.transports)) {
       if (!isPlainRecord(tr)) {
         violations.push({
@@ -2004,7 +2652,7 @@ export function checkStateInvariants(
           entityIds: [tr.id],
         });
       }
-      if (!VALID_TRANSPORT_ZONES.has(tr.zone)) {
+      if (!validTransportZones.has(tr.zone)) {
         violations.push({
           code: "TRANSPORT_INVALID_ENUM",
           message: `Transport "${tr.id}" has invalid zone ${formatUntrustedValue(tr.zone)}.`,
@@ -2040,6 +2688,26 @@ export function checkStateInvariants(
           message: `Transport "${tr.id}" is in_transit without an active transit/stabilization frame.`,
           entityIds: [tr.id],
         });
+      } else if (isProvince && (tr.zone === "in_orbit" || tr.zone === "in_drift")) {
+        if (tr.environId !== null) {
+          violations.push({
+            code: "TRANSPORT_INVALID_PLACEMENT",
+            message: `Province transport "${tr.id}" in zone "${tr.zone}" must have environId === null.`,
+            entityIds: [tr.id],
+          });
+        }
+        if (
+          tr.zone === "in_orbit" &&
+          tr.planetId !== undefined &&
+          tr.planetId !== null &&
+          !planetIdsSet.has(tr.planetId)
+        ) {
+          violations.push({
+            code: "TRANSPORT_INVALID_PLACEMENT",
+            message: `Orbital transport "${tr.id}" references missing planetId "${tr.planetId}".`,
+            entityIds: [tr.id, tr.planetId],
+          });
+        }
       }
     }
 
