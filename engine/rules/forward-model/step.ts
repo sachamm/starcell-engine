@@ -1,3 +1,4 @@
+import { resolveCharacterDef, resolveCharacterDefById } from "../../core/character-resolve.js";
 import { createHqFact, createTransportSighting, resolveHqSweepResult } from "../queries/hq-facts.js";
 import { buildOrbitalDetectionProfile, resolveOrbitalDetectionRoll } from "../queries/orbital-detection.js";
 import { differentialToOperativeColumnIndex, OPERATIVE_CRT_COLUMNS, lookupBreakOffThresholds, lookupOperativeCrtCell } from "../tables/operative-crt.js";
@@ -1667,7 +1668,8 @@ export function step<S extends RulesState>(state: S, action: ActionPayload, chan
   if (state.tier !== "province" || state.terminalOutcome) return stepCore(state, action, chance);
   if (rules) state = { ...state, ruleset: rules.ruleset, unitTemplates: rules.catalog.units,
     encounterSystems: rules.catalog.systems, possessions: rules.catalog.possessions,
-    transports: rules.catalog.transports, characters: rules.catalog.characters,
+    transports: rules.catalog.transports, characters: rules.catalog.substituteTemplates?.length
+      ? [...rules.catalog.characters, ...rules.catalog.substituteTemplates] : rules.catalog.characters,
     ...(rules.catalog.sovereigns && { sovereignDefs: rules.catalog.sovereigns }),
     ...(rules.ruleset.tableOverrides && { tableOverrides: rules.ruleset.tableOverrides }),
     ...(action.type === "missions.assign" && { missionDefsByKey: Object.fromEntries(rules.catalog.missions.filter(m =>
@@ -1932,6 +1934,15 @@ function provinceCourierCheckpoint<S extends RulesState>(state: S, chance: Chanc
 function provinceAction<S extends RulesState>(state: S, action: ActionPayload, chance: ChanceSource,
   rules?: PublicRules): ForwardStepResult<S> | undefined {
   const p = state.province!, d = action.data ?? {};
+  function character(id: unknown) {
+    if (typeof id !== "string") return undefined;
+    const catalog = rules?.catalog ?? { characters: state.characters ?? [] };
+    for (const area of [...Object.values(p.orbits), ...p.driftStacks, ...Object.values(state.environs)]) {
+      const op = area.operatives.find(o => o.id === id);
+      if (op) return resolveCharacterDef(catalog, op);
+    }
+    return resolveCharacterDefById(catalog, id);
+  }
   const role = state.hasActiveDecision ? state.activeDecisionOwnerRole ?? state.activeTurnRole : state.activeTurnRole;
   const events: ForwardModelEvent[] = [];
   const same = { state, events, terminal: false, outcome: null };
@@ -2152,7 +2163,7 @@ function provinceAction<S extends RulesState>(state: S, action: ActionPayload, c
             ...(tpl?.navigationRating !== undefined && { navigationRating: tpl.navigationRating }) };
         });
         const profile = ships.length ? computeMilitaryHyperjumpProfile(ships,
-          actors.some(id => state.characters?.some(c => c.id === id && c.spaceLeadership)), !!mover["useConcealedNav2"]) : null;
+          actors.some(id => character(id)?.spaceLeadership), !!mover["useConcealedNav2"]) : null;
         const nav = profile?.effectiveNavigation ?? BigInt((state.pilotNavigationById[String(pilot)] ?? 0) +
           (state.transports?.find(t => t.id === mover["transportId"])?.hyperjumpNavBonus ?? 0));
         if (previous?.driftState === "deep_drift") difficulty = 2n;
@@ -2211,7 +2222,7 @@ function provinceAction<S extends RulesState>(state: S, action: ActionPayload, c
       const attacker = ctx["attackerRole"] ?? state.activeTurnRole;
       const attacking = role === attacker;
       const id = d["leaderId"];
-      const strength = state.characters?.find(c => c.id === id)?.spaceLeadership ??
+      const strength = character(id)?.spaceLeadership ??
         state.sovereignDefs?.find(s => s.id === id)?.spaceLeadership ?? 0;
       state = activateDeclarations(state, idsOf(d["declaredItemIds"]), "on_military_combat", chance, events).state;
       if (role === state.activeTurnRole && id) state = updateOperators(state, op => op.id === id ? { ...op, actedThisTurn: true } : op);
@@ -2314,7 +2325,7 @@ function provinceAction<S extends RulesState>(state: S, action: ActionPayload, c
       const who = (d["repairer"] as Draft)?.["operativeId"];
       const item = String(d["itemId"]);
       const stats = state.operativeStatsById?.[String(who)];
-      const automatic = !!state.characters?.find(c => c.id === who)?.autoRepairAllStacked;
+      const automatic = !!character(who)?.autoRepairAllStacked;
       const preview = previewRepairCheck({ itemKind: d["itemKind"] === "transport" ? "transport" : "possession",
         autoRepairAllStacked: automatic, damaged: true, nonRepairable: !!state.possessions?.find(t => t.id === item)?.nonRepairable,
         repairerNavigation: stats?.navigation ?? 0, repairerIntelligence: stats?.intelligence ?? 0, repairerIsElite: false,

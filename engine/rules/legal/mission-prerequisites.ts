@@ -1,3 +1,4 @@
+import { resolveCharacterDef, resolveCharacterDefById } from "../../core/character-resolve.js";
 import { provinceObservation, provinceStacks } from "./province.js";
 import type { Condition, MissionDef } from "../../core/campaign.js";
 import type { ObservedState, PublicCatalog } from "../../core/client.js";
@@ -203,8 +204,7 @@ export function evaluateObservedCondition(
       if (!hasEnemyMil) return false;
       return environ.operatives.some((o) => {
         if (o.role !== enemyRole || o.lane !== "military_stack") return false;
-        const c = province ? [...catalog.characters, ...catalog.substituteTemplates ?? []]
-          .find(x => x.id === (o.characterDefId ?? o.id)) : catalog.characters.find((x) => x.id === o.id);
+        const c = resolveCharacterDef(catalog, o);
         return c !== undefined && c.leadership >= 1;
       });
     }
@@ -322,8 +322,7 @@ export function evaluateObservedCondition(
       if (province && effective && candidate.role !== view.viewerRole) return "unknown";
       return members.some((id) => {
         const op = environ.operatives.find((o) => o.id === id);
-        const character = province ? [...catalog.characters, ...catalog.substituteTemplates ?? []]
-          .find(c => c.id === (op?.characterDefId ?? id)) : catalog.characters.find((c) => c.id === id);
+        const character = op && resolveCharacterDef(catalog, op);
         if (op === undefined || character === undefined) return false;
         const value = effective
           ? getEffectiveOperativeStat(
@@ -337,8 +336,7 @@ export function evaluateObservedCondition(
     case "actor_has_tag": {
       if (primaryOpId === undefined) return false;
       const op = environ.operatives.find(o => o.id === primaryOpId);
-      const c = province ? [...catalog.characters, ...catalog.substituteTemplates ?? []]
-        .find(x => x.id === (op?.characterDefId ?? primaryOpId)) : catalog.characters.find((x) => x.id === primaryOpId);
+      const c = resolveCharacterDefById(catalog, op?.characterDefId ?? primaryOpId);
       return c?.tags?.includes(cond.tag) ?? false;
     }
 
@@ -403,7 +401,7 @@ function conditionLabel(cond: Condition, catalog: PublicCatalog): string {
     case "environ_type_in": return cond.types.join(" or ") + " terrain";
     case "enemy_leader_with_military": return "an enemy leader with troops here";
     case "active_operatives_lte_starting_count": return "no more than the starting number of active operatives";
-    case "co_located_with": return (catalog.characters.find(c => c.id === cond.operativeId)?.name ?? "a specific operative") + " here";
+    case "co_located_with": return (resolveCharacterDefById(catalog, cond.operativeId)?.name ?? "a specific operative") + " here";
     case "mission_code_in": return "mission " + cond.codes.join(" or ");
     case "not": return "the absence of " + conditionLabel(cond.condition, catalog);
     case "all_of":
@@ -446,7 +444,7 @@ export function evaluateObservedMissionPrerequisites(
     if (!box.operatives.some(o => o.role === candidate.role && o.lane === "prisoner"))
       reasons.push("A friendly orbital prisoner is required.");
     if (!box.operatives.some(o => {
-      const def = [...catalog.characters, ...catalog.substituteTemplates ?? []].find(c => c.id === (o.characterDefId ?? o.id));
+      const def = resolveCharacterDef(catalog, o);
       return candidate.memberIds.includes(o.id) && o.transportId && !o.transportDamaged &&
         catalog.transports.some(t => t.id === o.transportId && t.passengers >= candidate.memberIds.length + 1) &&
         !box.transports?.some(t => (t.id ?? t.transportId) === o.transportId && (t.damaged || t.ownerOperativeId !== o.id)) &&

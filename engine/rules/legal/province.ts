@@ -1,3 +1,4 @@
+import { resolveCharacterDef, resolveCharacterDefById } from "../../core/character-resolve.js";
 import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import { getHqRelocationCost } from "../queries/hq-config.js";
 import type { ObservedHqViewV2 } from "../../core/observation.js";
@@ -258,7 +259,7 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
     if (!id(pilot) || !id(ship) || !ids(passengers) || passengers.includes(pilot)) return false;
     const owner = observedActor(pilot);
     const def = catalog.transports.find(t => t.id === ship);
-    const char = catalog.characters.find(c => c.id === (owner?.characterDefId ?? pilot));
+    const char = resolveCharacterDefById(catalog, owner?.characterDefId ?? pilot);
     if (!def || !char || char.navigation < 1 || (owner && (owner.transportId !== ship || (owner.transportDamaged && !allowDamaged)))) return false;
     const origin = actorArea(pilot);
     let seats = 0;
@@ -651,8 +652,7 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
 
   const corrections = catalog.ruleset.corrections;
   const maintenance = corrections.driftAllowsMaintenanceActions ?? corrections.clarificationProfile !== "strict_baseline";
-  const character = (op: Area["operatives"][number]) => [...catalog.characters, ...catalog.substituteTemplates ?? []]
-    .find(c => c.id === (op.characterDefId ?? op.id));
+  const character = (op: Area["operatives"][number]) => resolveCharacterDef(catalog, op);
   const active = (op: Area["operatives"][number]) => op.role === role && !op.disabledThisPhase &&
     (op.lane === "mission_stack" || op.lane === "military_stack");
 

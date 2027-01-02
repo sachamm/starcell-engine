@@ -6,6 +6,7 @@
  * depend ONLY on publicly observable state and manifest declaration order.
  */
 
+import { resolveCharacterDef, resolveCharacterDefById } from "../../core/character-resolve.js";
 import type { CharacterDef, StatKey, Condition, MissionDef } from "../../core/campaign.js";
 import type { ObservedPlanetV2, ObservedEnvironV2 } from "../../core/observation.js";
 import { isLoyaltyLocked, shiftLoyaltyValue } from "../queries/tables.js";
@@ -45,7 +46,8 @@ function mayMeetMissionPrerequisites(
 ): boolean {
   const role = mission.role;
   const enemy = role === "insurgent" ? "hegemony" : "insurgent";
-  const actor = rules.catalog.characters.find(c => c.id === members[0]);
+  const actor = members[0] === undefined ? undefined :
+    resolveCharacterDefById(rules.catalog, env.operatives.find(op => op.id === members[0])?.characterDefId ?? members[0]);
   const def = rules.catalog.systems.flatMap(s => s.planets).find(p => p.id === planet.id)
     ?.environs.find(e => e.id === env.id);
   function check(c: Condition): boolean | undefined {
@@ -65,10 +67,11 @@ function mayMeetMissionPrerequisites(
       case "actor_has_tag": return actor?.tags?.includes(c.tag) ?? false;
       case "actor_min_stat": return actor !== undefined && getBaseStat(actor, c.stat) >= c.min;
       case "group_any_min_stat": return members.some(id => {
-        const member = rules.catalog.characters.find(ch => ch.id === id);
+        const op = env.operatives.find(o => o.id === id);
+        const member = resolveCharacterDefById(rules.catalog, op?.characterDefId ?? id);
         if (!member) return false;
         const wounds = c.useEffective && c.stat === "combat"
-          ? env.operatives.find(op => op.id === id)?.wounds ?? 0 : 0;
+          ? op?.wounds ?? 0 : 0;
         return Math.max(0, getBaseStat(member, c.stat) - wounds) >= c.min;
       });
       case "mission_code_in": return c.codes.includes(mission.code);
@@ -567,7 +570,7 @@ function enumerateOperativeMoveActions(
       }
       // 2. Transport moves (same-planet & interplanetary) when operative owns a transport with navigation >= 1
       if (op.transportId !== null) {
-        const ch = rules.catalog.characters.find((c) => c.id === op.id);
+        const ch = resolveCharacterDef(rules.catalog, op);
         if (ch === undefined || ch.navigation >= 1) {
           const capacity = rules.catalog.transports.find(t => t.id === op.transportId)?.passengers ?? 4;
           const parties = [[op.id]];
@@ -657,7 +660,7 @@ function enumerateEligibleHqTransports(
         ) {
           continue;
         }
-        const ch = rules.catalog.characters.find((c) => c.id === op.id);
+        const ch = resolveCharacterDef(rules.catalog, op);
         if (ch !== undefined && ch.navigation < 1) {
           continue;
         }
@@ -1276,7 +1279,7 @@ function provincePrompt(obs: ObservedStateV2, rules: PublicRules, prompt: Active
     const party = area && boarding(area, d["operativeId"]);
     const ids = d["passengerIds"] === undefined ? [] : d["passengerIds"];
     return !!party && party.ship.id === d["transportId"] && !party.pilot.transportDamaged &&
-      catalog.characters.some(c => c.id === (party.pilot.characterDefId ?? party.pilot.id) && c.navigation >= 1) &&
+      (resolveCharacterDef(catalog, party.pilot)?.navigation ?? 0) >= 1 &&
       uniqueIds(ids) && ids.reduce((n, id) => n + (party.weights.get(id) ?? Infinity), 0) <= party.capacity;
   }
   function valid(d: Draft): boolean {
@@ -1368,7 +1371,7 @@ function provincePrompt(obs: ObservedStateV2, rules: PublicRules, prompt: Active
           if (kind === "reaction.move" && (!target || !destinations.includes(target) || planet.id !== planetId)) continue;
           for (const op of ops) {
             const party = boarding(area, op.id);
-            if (!party || (!catalog.characters.some(c => c.id === (op.characterDefId ?? op.id) && c.navigation > 0))) continue;
+            if (!party || (resolveCharacterDef(catalog, op)?.navigation ?? 0) <= 0) continue;
             const { weights, capacity } = party;
             for (const passengerIds of subsets([...weights.keys()], rng, 0, capacity, id => weights.get(id)!)) {
               const transportId = op.transportId;
@@ -1739,7 +1742,7 @@ export function buildLegalActionSpace(
     for (const searchType of remaining) {
       if (searchType === "military") {
         const leaders = eligible.filter(op =>
-          rules.catalog.characters.some(c => c.id === op.id && c.leadership >= 1));
+          (resolveCharacterDef(rules.catalog, op)?.leadership ?? 0) >= 1);
         for (const leaderId of [null, ...leaders.map(op => op.id)]) {
           actions.push({ type: "search.declare", data: { environId: env.id, searchType, leaderId } });
         }
@@ -1862,7 +1865,7 @@ export function buildLegalActionSpace(
               (o) => o.role === role && o.lane === op.lane && o.wounds > 0,
             );
             if (!hasWoundedInStack) continue;
-            const charDef = rules.catalog.characters.find((c) => c.id === op.id);
+            const charDef = resolveCharacterDef(rules.catalog, op);
             if (
               charDef?.traits?.some(
                 (t) =>
@@ -2114,7 +2117,7 @@ export function buildLegalActionSpace(
                 (op.lane === "mission_stack" || op.lane === "military_stack") &&
                 !op.disabledThisPhase
               ) {
-                const c = rules.catalog.characters.find((x) => x.id === op.id);
+                const c = resolveCharacterDef(rules.catalog, op);
                 if (c !== undefined && c.leadership >= 1) {
                   actions.push({ type: "combat.nameLeader", data: { leaderId: op.id } });
                 }

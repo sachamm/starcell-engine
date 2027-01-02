@@ -1,3 +1,4 @@
+import { resolveCharacterDef } from "../../core/character-resolve.js";
 import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../core/client.js";
 import type { EntityId, OperativeId, Role, TransportId, UnitId } from "../../core/ids.js";
 import {
@@ -20,7 +21,7 @@ export function listBoardingCandidates(
   if (prompt.kind !== "ops.move" || prompt.role !== view.viewerRole) return [];
   const area = view.planets?.flatMap(p => p.environs).find(e => e.operatives.some(op => op.id === pilotId));
   const pilot = area?.operatives.find(op => op.id === pilotId);
-  if (!area || !pilot?.transportId || (catalog.characters.find(c => c.id === pilotId)?.navigation ?? 0) < 1) return [];
+  if (!area || !pilot?.transportId || (resolveCharacterDef(catalog, pilot)?.navigation ?? 0) < 1) return [];
   const moved = new Set(Array.isArray(prompt.context["movedEntityIds"]) ? prompt.context["movedEntityIds"] : []);
   const eligible = (op: ObservedOperative) => op.role === prompt.role && op.lane === "mission_stack" &&
     !op.disabledThisPhase && !op.actedThisTurn && !moved.has(op.id);
@@ -31,7 +32,7 @@ export function listBoardingCandidates(
   return [pilot, ...area.operatives.filter(op => eligible(op) && op.transportId === null)]
     .map(op => ({
       id: op.id,
-      name: catalog.characters.find(c => c.id === op.id)?.name ?? op.id,
+      name: resolveCharacterDef(catalog, op)?.name ?? op.id,
       seats: 1 + (op.ownedPossessionIds ?? []).filter(id => companionIds.has(id)).length,
     }));
 }
