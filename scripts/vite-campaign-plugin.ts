@@ -1,18 +1,45 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { Plugin, ResolvedConfig } from "vite";
+import type { CampaignManifest, CampaignPack, FactionsDef } from "../engine/core/campaign.js";
+import { publicScenarioSummary, type PublicScenarioSummary } from "../engine/core/catalog.js";
 import { loadCampaignPackFromDir } from "../engine/loader/node.js";
 import { resolveContainedNoSymlinks } from "../engine/loader/fs-utils.js";
 import { sanitizeSvgContent } from "./sanitize-svg.js";
 
-const VIRTUAL_ID = "virtual:starcell-campaign";
-const RESOLVED_VIRTUAL_ID = "\0virtual:starcell-campaign";
+export const VIRTUAL_CAMPAIGN_ID = "virtual:starcell-campaign";
+export const VIRTUAL_CAMPAIGN_PUBLIC_ID = "virtual:starcell-campaign-public";
+export const VIRTUAL_CAMPAIGN_HOST_ID = "virtual:starcell-campaign-host";
+
+const RESOLVED_VIRTUAL_ID = `\0${VIRTUAL_CAMPAIGN_ID}`;
+const RESOLVED_VIRTUAL_PUBLIC_ID = `\0${VIRTUAL_CAMPAIGN_PUBLIC_ID}`;
+const RESOLVED_VIRTUAL_HOST_ID = `\0${VIRTUAL_CAMPAIGN_HOST_ID}`;
 const ASSET_PREFIX = "campaign-assets";
 
 const MIME_BY_EXT: Readonly<Record<string, string>> = {
   ".svg": "image/svg+xml; charset=utf-8",
   ".json": "application/json; charset=utf-8",
 };
+
+export interface PublicCampaignPackBundle {
+  readonly manifest: CampaignManifest;
+  readonly factions: FactionsDef;
+  readonly scenarios: readonly PublicScenarioSummary[];
+}
+
+/**
+ * Projects a full `CampaignPack` down to its strictly public UI subset.
+ * Strips all private scenario fields (`startingForces`, `reinforcements`,
+ * `reserveOperativeIds`, `startingInsurgentDeploymentPlanetIds`, `secretBase` /
+ * hidden placements, `events` deck order, `planetarySecrets`, etc.).
+ */
+export function buildPublicCampaignPack(pack: CampaignPack): PublicCampaignPackBundle {
+  return {
+    manifest: pack.manifest,
+    factions: pack.factions,
+    scenarios: pack.scenarios.map(publicScenarioSummary),
+  };
+}
 
 function collectSafeAssets(
   rootDir: string,
@@ -60,20 +87,27 @@ export interface StarcellCampaignVitePluginOptions {
   readonly defaultCampaignDir?: string;
 }
 
+interface LoadedCampaignBundle {
+  readonly hostCode: string;
+  readonly publicCode: string;
+  readonly assets: Map<string, string>;
+}
+
 /**
  * Generic Vite plugin that validates and bundles any conforming campaign pack
  * referenced by `STARCELL_CAMPAIGN_DIR` (falling back to `examples/minimal-sandbox`).
+ * Serves `virtual:starcell-campaign-public` (stripped public subset),
+ * `virtual:starcell-campaign-host` (full host pack), and preserves
+ * `virtual:starcell-campaign` for backwards compatibility during W6 migration.
  * Keeps all Node/filesystem logic strictly inside the Vite build plugin.
  */
 export function starcellCampaignPlugin(
   options: StarcellCampaignVitePluginOptions = {},
 ): Plugin {
   let config: ResolvedConfig | null = null;
-  let campaignDir = "";
-  let cachedCode: string | null = null;
-  let cachedAssets = new Map<string, string>();
+  let cached: LoadedCampaignBundle | null = null;
 
-  const loadCampaign = (isBuild: boolean): { readonly code: string; readonly assets: Map<string, string> } => {
+  const loadCampaign = (isBuild: boolean): LoadedCampaignBundle => {
     const envDir = process.env["STARCELL_CAMPAIGN_DIR"]?.trim();
     const rootDir = config?.root ? path.resolve(config.root, "../..") : process.cwd();
     const resolvedDir = path.resolve(
@@ -81,7 +115,6 @@ export function starcellCampaignPlugin(
         ? envDir
         : (options.defaultCampaignDir ?? path.join(rootDir, "examples/minimal-sandbox")),
     );
-    campaignDir = resolvedDir;
 
     const loaded = loadCampaignPackFromDir(resolvedDir);
     if (!loaded.ok) {
@@ -112,46 +145,72 @@ export function starcellCampaignPlugin(
       assetMap[rel] = isBuild ? `./${ASSET_PREFIX}/${rel}` : `/${ASSET_PREFIX}/${rel}`;
     }
 
-    const isProductCampaign = pack.manifest.id !== "minimal-sandbox" && pack.manifest.id !== "galactic-stress-sandbox";
-    const code = [
-      `export const BUNDLED_CAMPAIGN_PACK = ${JSON.stringify(pack)};`,
+    const isProductCampaign =
+      pack.manifest.id !== "minimal-sandbox" && pack.manifest.id !== "galactic-stress-sandbox";
+    const publicPack = buildPublicCampaignPack(pack);
+
+    const sharedExports = [
       `export const BUNDLED_THEME_TOKENS = ${JSON.stringify(themeTokens)};`,
       `export const BUNDLED_ASSET_MAP = ${JSON.stringify(assetMap)};`,
       `export const IS_PRODUCT_CAMPAIGN = ${JSON.stringify(isProductCampaign)};`,
+    ];
+
+    const hostCode = [
+      `export const BUNDLED_CAMPAIGN_PACK = ${JSON.stringify(pack)};`,
+      ...sharedExports,
     ].join("\n");
 
-    return { code, assets };
+    const publicCode = [
+      `export const BUNDLED_PUBLIC_CAMPAIGN_PACK = ${JSON.stringify(publicPack)};`,
+      ...sharedExports,
+    ].join("\n");
+
+    return { hostCode, publicCode, assets };
+  };
+
+  const ensureLoaded = (isBuild: boolean): LoadedCampaignBundle => {
+    if (cached === null) {
+      cached = loadCampaign(isBuild);
+    }
+    return cached;
   };
 
   return {
     name: "starcell-campaign-loader",
     configResolved(resolved) {
       config = resolved;
-      cachedCode = null;
+      cached = null;
     },
     resolveId(id) {
-      if (id === VIRTUAL_ID) {
+      if (id === VIRTUAL_CAMPAIGN_PUBLIC_ID) {
+        return RESOLVED_VIRTUAL_PUBLIC_ID;
+      }
+      if (id === VIRTUAL_CAMPAIGN_HOST_ID) {
+        return RESOLVED_VIRTUAL_HOST_ID;
+      }
+      if (id === VIRTUAL_CAMPAIGN_ID) {
         return RESOLVED_VIRTUAL_ID;
       }
       return null;
     },
     load(id) {
-      if (id !== RESOLVED_VIRTUAL_ID) {
+      if (
+        id !== RESOLVED_VIRTUAL_PUBLIC_ID &&
+        id !== RESOLVED_VIRTUAL_HOST_ID &&
+        id !== RESOLVED_VIRTUAL_ID
+      ) {
         return null;
       }
       const isBuild = config?.command === "build";
-      const loaded = loadCampaign(isBuild);
-      cachedCode = loaded.code;
-      cachedAssets = loaded.assets;
-      return loaded.code;
+      const loaded = ensureLoaded(isBuild);
+      if (id === RESOLVED_VIRTUAL_PUBLIC_ID) {
+        return loaded.publicCode;
+      }
+      return loaded.hostCode;
     },
     configureServer(server) {
       server.middlewares.use(`/${ASSET_PREFIX}/`, (req, res, next) => {
-        if (cachedCode === null) {
-          const loaded = loadCampaign(false);
-          cachedCode = loaded.code;
-          cachedAssets = loaded.assets;
-        }
+        const loaded = ensureLoaded(false);
         const rawPath = (req.url ?? "").split("?")[0] ?? "";
         let decoded: string;
         try {
@@ -161,7 +220,7 @@ export function starcellCampaignPlugin(
           res.end("Bad request");
           return;
         }
-        const safeAbsPath = cachedAssets.get(decoded);
+        const safeAbsPath = loaded.assets.get(decoded);
         if (safeAbsPath === undefined) {
           next();
           return;
@@ -193,12 +252,8 @@ export function starcellCampaignPlugin(
       if (config?.command !== "build") {
         return;
       }
-      if (cachedAssets.size === 0) {
-        const loaded = loadCampaign(true);
-        cachedCode = loaded.code;
-        cachedAssets = loaded.assets;
-      }
-      for (const [rel, absPath] of cachedAssets.entries()) {
+      const loaded = ensureLoaded(true);
+      for (const [rel, absPath] of loaded.assets.entries()) {
         this.emitFile({
           type: "asset",
           fileName: `${ASSET_PREFIX}/${rel}`,
