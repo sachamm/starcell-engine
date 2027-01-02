@@ -1,4 +1,6 @@
 import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../core/client.js";
+import { resolveCharacterDefById } from "../../core/character-resolve.js";
+import { resolveEffectiveMissionMinLetters } from "../../rules/queries/tables.js";
 
 type Draft = Readonly<Record<string, unknown>>;
 
@@ -11,7 +13,7 @@ function ids(raw: unknown): string[] {
 }
 
 function crew(catalog: PublicCatalog, members: readonly string[]): string {
-  return members.map(id => catalog.characters.find(c => c.id === id)?.name ?? "Operative").join(", ");
+  return members.map(id => resolveCharacterDefById(catalog, id)?.name ?? "Operative").join(", ");
 }
 
 function groupLabel(view: ObservedState, catalog: PublicCatalog, id: string, progress = false): string {
@@ -21,7 +23,8 @@ function groupLabel(view: ObservedState, catalog: PublicCatalog, id: string, pro
       if (!g) continue;
       const mission = catalog.missions.find(m => m.code === g.missionCode && m.role === g.role);
       const team = g.isCamp ? "Camp" : crew(catalog, g.memberIds);
-      const letters = progress && mission ? ` · ${g.accumulatedLetters}/${mission.minLetters} letters` : "";
+      const requiredLetters = mission ? resolveEffectiveMissionMinLetters(mission, planet.loyalty) : null;
+      const letters = progress && requiredLetters !== null ? ` · ${g.accumulatedLetters}/${requiredLetters} letters` : "";
       return `${g.missionCode} — ${mission?.name ?? "Mission"} (${team})${letters}`;
     }
   }
@@ -106,9 +109,19 @@ export function orderGuide(prompt: VisiblePrompt, view: ObservedState, catalog: 
   }
   if (prompt.kind !== "missions.bonusOrder" && prompt.kind !== "missions.drawOrStop") return [];
   const bonus = prompt.kind === "missions.bonusOrder";
+  const isDiceMode =
+    catalog.ruleset.variantFlags.actionResolutionMode === "dice_table" ||
+    catalog.ruleset.variantFlags.diceBasedMissionResolution === true;
   const groups = env.missionGroups.filter(g => g.role === view.viewerRole && !g.aborted);
   const order = bonus ? ids(draft["groupIds"] ?? ctx["groupIds"]) : groups.map(g => g.id);
-  const lines = [place, bonus ? "Bonus draw order" : `Ordinary draws used · ${ctx["drawCount"]} of ${ctx["drawLimit"]}`];
+  const modeHeader = bonus
+    ? isDiceMode
+      ? "Bonus dice roll order (36-row dice table)"
+      : "Bonus draw order"
+    : isDiceMode
+      ? `Ordinary dice rolls used · ${ctx["drawCount"]} of ${ctx["drawLimit"]} (36-row dice table)`
+      : `Ordinary draws used · ${ctx["drawCount"]} of ${ctx["drawLimit"]}`;
+  const lines = [place, modeHeader];
   order.forEach((id, i) => lines.push(`${i + 1}. ${groupLabel(view, catalog, id, true)}`));
   if (view.viewerRole === "insurgent" && groups.some(g => g.missionCode === "R")) {
     lines.push(planet.loyalty === -2 ? "Unrest reached. Uprising letters can count."

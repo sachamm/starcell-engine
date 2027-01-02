@@ -8,6 +8,7 @@ import {
   DETECTION_COLUMN_LABELS,
   DETECTION_TABLE,
   HIDING_VALUE_LABELS,
+  lookupSearchTable,
   MILITARY_COLUMN_LABELS,
   OPC_BREAK_ACTIVE,
   OPC_BREAK_INACTIVE,
@@ -42,21 +43,32 @@ function formatOpcCell(cell: (typeof OPERATIVE_CRT)[number][number]): string {
   return `${left} / ${right}`;
 }
 
+const SEARCH_REP_VALUES = [1, 2, 4, 7, 10, 14, 18, 23] as const;
+const HIDING_REP_VALUES = [1, 2, 4, 6, 8] as const;
+
 /**
  * Returns the complete authoritative reference tables for the in-game Codex,
- * routing Military CRT cells through `lookupMilitaryCrtCell(..., profile)`.
+ * routing Military CRT cells through `lookupMilitaryCrtCell(..., profile)` and
+ * Search cells through `lookupSearchTable(..., tableOverrides)`.
  */
 export function getReferenceTables(
   tier: RulesTier = "star_system",
   tableOverrides?: Partial<RuleTableMap>,
 ): readonly ReferenceTableSection[] {
-  const crtProfile = tier === "province" ? "province_strict" : "legacy";
+  const isProvince = tier === "province";
+  const crtProfile = isProvince ? "province_strict" : "legacy";
   const militaryRows = [1, 2, 3, 4, 5, 6].map((die) => ({
     rowLabel: `Roll ${die}`,
     cells: MILITARY_CRT_COLUMNS.map((_colKey, colIdx) => {
       const cell = lookupMilitaryCrtCell(colIdx, die, tableOverrides, crtProfile);
       return `${cell.attackerLoss} / ${cell.defenderLoss}`;
     }),
+  }));
+  const searchRows = HIDING_REP_VALUES.map((hidingVal, rowIdx) => ({
+    rowLabel: `Hiding ${HIDING_VALUE_LABELS[rowIdx] ?? ""}`,
+    cells: SEARCH_REP_VALUES.map((searchVal) =>
+      formatSearchCell(lookupSearchTable(searchVal, hidingVal, tableOverrides).cell),
+    ),
   }));
 
   return [
@@ -81,10 +93,7 @@ export function getReferenceTables(
       title: "Search & Hiding Table",
       subtitle: "Target found when 1d6 rolls less than or equal to the listed value.",
       columns: [...SEARCH_VALUE_LABELS],
-      rows: SEARCH_TABLE.map((row, idx) => ({
-        rowLabel: `Hiding ${HIDING_VALUE_LABELS[idx] ?? ""}`,
-        cells: row.map(formatSearchCell),
-      })),
+      rows: searchRows,
       notes: [
         "Only detected opposing operatives who are NOT stacked with friendly military units can be targeted by operative search.",
         "All-in military search commits and reveals ALL friendly military units in the environ.",
@@ -149,7 +158,14 @@ export function getReferenceTables(
         },
         {
           rowLabel: "In Rebellion",
-          cells: ["INS Only / None", "Down", "Neither", "Insurgent may restore PDB on Odd Game Turns."],
+          cells: [
+            "INS Only / None",
+            "Down",
+            "Neither",
+            isProvince
+              ? "Insurgent may restore or upgrade PDB with Force Points during Reinforcements & FP."
+              : "Insurgent may restore PDB on Odd Game Turns.",
+          ],
         },
         {
           rowLabel: "In Rebellion",
@@ -170,7 +186,9 @@ export function getReferenceTables(
       ],
       notes: [
         "Characters alone never grant planetary control.",
-        "PDB repairs follow faction parity: Insurgent on Odd turns, Hegemony on Even turns.",
+        isProvince
+          ? "On Province, Defense Base restoration and upgrades are purchased with Force Points during Reinforcements & FP (no odd/even free repair parity)."
+          : "PDB repairs follow faction parity: Insurgent on Odd turns, Hegemony on Even turns.",
       ],
     },
   ];

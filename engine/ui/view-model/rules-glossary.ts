@@ -16,7 +16,10 @@ import type {
   PublicCatalog,
   UndoBarrierReason,
 } from "../../core/client.js";
+import type { RulesetConfig, RulesTier } from "../../core/config.js";
+import type { LoyaltyLevel } from "../../core/ids.js";
 import type { ObservedEnviron, ObservedOperative, ObservedPlanet } from "../../core/projection/types.js";
+import { resolveEffectiveMissionMinLetters } from "../../rules/queries/tables.js";
 import { formatLoyaltyLevel } from "./odds-card.js";
 
 /**
@@ -84,13 +87,48 @@ export function formatBonusDrawFormulaText(formula: BonusDrawFormula): string {
   return parts.join(" + ");
 }
 
-export function buildPhaseTooltip(phaseStep: "ops" | "search" | "missions" | "interphase"): TooltipContent {
+export const ALTERNATE_CONTROL_CONVERSION_COPY =
+  "Rebelling planets convert only when Insurgent military alone is present (defense base status ignored)";
+
+export const STANDARD_CONTROL_CONVERSION_COPY =
+  "A planet In Rebellion with Defense Base UP and zero Hegemony troops converts to Insurgent Controlled at Interphase.";
+
+export function isAlternateControlConversionEnabled(
+  config?: Pick<RulesetConfig, "variantFlags"> | null,
+): boolean {
+  return (
+    config?.variantFlags.alternateControlConversion ??
+    config?.variantFlags.rebellionControlIgnoresPdb
+  ) === true;
+}
+
+export function formatControlConversionRule(
+  config?: Pick<RulesetConfig, "variantFlags"> | null,
+): string {
+  return isAlternateControlConversionEnabled(config)
+    ? ALTERNATE_CONTROL_CONVERSION_COPY
+    : STANDARD_CONTROL_CONVERSION_COPY;
+}
+
+export function formatOperativeVpRule(tier: RulesTier): string {
+  return tier === "province"
+    ? "Captured operatives score +1/-1 VP; eliminated operatives score 0 VP."
+    : "Captured operatives score +2/-2 VP; eliminated operatives score +1/-1 VP.";
+}
+
+export function buildPhaseTooltip(
+  phaseStep: "ops" | "search" | "missions" | "interphase",
+  catalog?: PublicCatalog | null,
+): TooltipContent {
+  const isProvince = catalog?.ruleset.tier === "province";
   switch (phaseStep) {
     case "ops":
       return {
         title: "A. Operations Phase",
         badge: "Movement & Combat",
-        body: "Start-of-turn Defense Base repair/reduction, optional reinforcements, prisoner reassignment, movement (with PDB Detection), stack reorganization, enemy reactions, and Environ Military Combat.",
+        body: isProvince
+          ? "Reinforcements & Force Point purchases/base upgrades, active healing, interplanetary movement, orbital interception, space combat, surface landings, reactions, and Environ Military Combat."
+          : "Start-of-turn Defense Base repair/reduction, optional reinforcements, prisoner reassignment, movement (with PDB Detection), stack reorganization, enemy reactions, and Environ Military Combat.",
         hint: "Foot moves within the same planet stay safe from Detection and clear existing Detected status.",
       };
     case "search":
@@ -111,10 +149,109 @@ export function buildPhaseTooltip(phaseStep: "ops" | "search" | "missions" | "in
       return {
         title: "Interphase & Control Check",
         badge: "Turn Boundary",
-        body: "Resolves planet control conversions (e.g., Rebellion + PDB UP + no Hegemony troops → Insurgent Controlled), instant victory checks, and end-of-game VP scoring.",
+        body: `Resolves planet control conversions (${formatControlConversionRule(catalog?.ruleset)}), instant victory checks, and end-of-game VP scoring.`,
         hint: "Simultaneous instant victories during a Player Turn favor the active turn owner; during Interphase, VP threshold breaks ties.",
       };
   }
+}
+
+function formatSignedVp(value: number): string {
+  return value > 0 ? `+${value}` : `${value}`;
+}
+
+function buildProvincePlanetAstVpLine(
+  planet: ObservedPlanet,
+  sysPlanet: PlanetDef | undefined,
+  catalog: PublicCatalog,
+): string {
+  const ast = catalog.victoryConditionAst;
+  if (ast === undefined) {
+    return "VP Values: Derived from scenario victory schedule.";
+  }
+  const homeworldPlanetIds = new Set(Object.values(catalog.populationHomeworlds ?? {}).flat());
+  const firstCapitalId = catalog.provinces?.[0]?.capitalPlanetId;
+  const capitalIds = new Set((catalog.provinces ?? []).map((pr) => pr.capitalPlanetId));
+
+  let currentVp = 0;
+  const parts: string[] = [];
+
+  for (const entry of ast.endOfGameScoring?.schedules ?? []) {
+    if (entry.scoringRole !== "insurgent") continue;
+    if (entry.subject.kind === "named_planet_ids" && !entry.subject.planetIds.includes(planet.id)) {
+      continue;
+    }
+    switch (entry.metric) {
+      case "controlled_planets_weighted": {
+        const w = entry.planetClassWeights ?? ast.runningTerritorialSchedule?.weights;
+        const unitWeight = w
+          ? sysPlanet?.isCentralGovernmentSeat
+            ? w.centralSeat
+            : firstCapitalId === planet.id
+              ? w.firstProvinceCapital
+              : (sysPlanet?.isProvincialCapital ?? capitalIds.has(planet.id))
+                ? w.otherCapital
+                : homeworldPlanetIds.has(planet.id)
+                  ? w.starFaringHomeworld
+                  : w.standardPlanet
+          : 1;
+        const vp = unitWeight * entry.weight;
+        parts.push(`Insurgent Controlled ${formatSignedVp(vp)}`);
+        if (planet.actualController === "insurgent") currentVp += vp;
+        break;
+      }
+      case "named_planet_subset_controlled": {
+        parts.push(`Target Controlled ${formatSignedVp(entry.weight)}`);
+        if (planet.actualController === "insurgent") currentVp += entry.weight;
+        break;
+      }
+      case "planets_in_control_state": {
+        const states = entry.controlStates ?? [];
+        const label = states.includes("insurgent_controlled")
+          ? "Insurgent Controlled"
+          : states.includes("rebellion")
+            ? "Rebellion"
+            : states.join("/");
+        parts.push(`${label} ${formatSignedVp(entry.weight)}`);
+        if (states.includes(planet.controlState)) currentVp += entry.weight;
+        break;
+      }
+      case "rebellions_active": {
+        parts.push(`Rebellion ${formatSignedVp(entry.weight)}`);
+        if (planet.controlState === "rebellion") currentVp += entry.weight;
+        break;
+      }
+      case "planets_at_loyalty": {
+        if (entry.loyalty !== undefined) {
+          const label = formatLoyaltyLevel(entry.loyalty);
+          parts.push(`${label} ${formatSignedVp(entry.weight)}`);
+          if (
+            planet.loyalty === entry.loyalty &&
+            !entry.excludeControlStates?.includes(planet.controlState)
+          ) {
+            currentVp += entry.weight;
+          }
+        }
+        break;
+      }
+      case "political_loyalty_delta": {
+        const init = catalog.initialLoyaltyByPlanet?.[planet.id];
+        if (planet.loyalty !== null && init !== undefined) {
+          const delta = (planet.loyalty - init) * -1 * entry.weight;
+          currentVp += delta;
+          parts.push(`Loyalty Shift ${formatSignedVp(delta)}`);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  const uniqueParts = [...new Set(parts)];
+  const currentText = `Current AST VP: ${formatSignedVp(currentVp)}`;
+  return uniqueParts.length > 0
+    ? `${currentText} (${uniqueParts.join(", ")})`
+    : currentText;
 }
 
 export function buildPlanetTooltip(
@@ -122,13 +259,19 @@ export function buildPlanetTooltip(
   sysPlanet: PlanetDef | undefined,
   catalog: PublicCatalog,
 ): TooltipContent {
-  const s = catalog.victorySchedule;
   const loyaltyLocked =
     planet.controlState === "rebellion" || planet.controlState === "insurgent_controlled";
+  const vpLine =
+    catalog.ruleset.tier === "province" && catalog.victoryConditionAst !== undefined
+      ? buildProvincePlanetAstVpLine(planet, sysPlanet, catalog)
+      : (() => {
+          const s = catalog.victorySchedule;
+          return `VP Values: Insurgent Controlled ${s.insurgentControlledPlanet}, Rebellion ${s.rebellionPlanet}, Unrest ${s.unrestNonRebellionPlanet}, Patriotic ${s.patrioticPlanet}`;
+        })();
   const details: string[] = [
     `Loyalty: ${formatLoyaltyLevel(planet.loyalty)}${loyaltyLocked ? " (Locked)" : ""}`,
     `Defense Base: Level ${planet.pdbLevel} (${planet.pdbStatus.toUpperCase()})`,
-    `VP Values: Insurgent Controlled ${s.insurgentControlledPlanet}, Rebellion ${s.rebellionPlanet}, Unrest ${s.unrestNonRebellionPlanet}, Patriotic ${s.patrioticPlanet}`,
+    vpLine,
   ];
   if (planet.coupMarker) {
     details.push("Coup Marker active on this planet.");
@@ -155,6 +298,21 @@ export function buildPdbTooltip(
   planet: ObservedPlanet,
   catalog: PublicCatalog,
 ): TooltipContent {
+  const isProvince = catalog.ruleset.tier === "province";
+  if (isProvince) {
+    return {
+      title: `Planetary Defense Base — L${planet.pdbLevel} ${planet.pdbStatus.toUpperCase()}`,
+      badge: planet.pdbStatus === "up" ? "Operational" : "Suppressed / Down",
+      body: "Defense Bases govern orbital arrival Detection checks, orbital raking fire, and can trade return fire against incoming transports.",
+      details: [
+        "Level 0 UP: Downgrades Dd and E detection hits to ordinary D.",
+        "Level 1–2 UP: Full detection lethality (includes Dd damage and E elimination).",
+        "DOWN: Skips arrival Detection checks until restored.",
+        "Province Upgrades & Restoration: Purchased with Force Points during Reinforcements & FP (max 1 upgrade step per planet per turn).",
+      ],
+      hint: "Sabotage (1 S) flips a base DOWN; Sabotage (2 S) drops its level by 1. Fixed-HQ upgrades at the HQ planet disclose HQ.",
+    };
+  }
   const parityOwner =
     planet.actualController === "insurgent" || planet.controlState === "rebellion"
       ? "Insurgent (Odd Game Turns)"
@@ -290,13 +448,25 @@ export function buildOperativeTooltip(
   };
 }
 
-export function buildMissionTooltip(mission: MissionDef): TooltipContent {
+export function buildMissionTooltip(
+  mission: MissionDef,
+  loyalty?: LoyaltyLevel | null,
+): TooltipContent {
+  const lettersText =
+    mission.code === "E"
+      ? "1 friendly / 2 neutral letter(s)"
+      : `${mission.minLetters}–${mission.maxLetters} letter(s)`;
+  const effectiveRequired =
+    loyalty !== undefined ? resolveEffectiveMissionMinLetters(mission, loyalty) : null;
   return {
     title: `${mission.code} — ${mission.name}`,
-    subtitle: `${mission.role === "insurgent" ? "Insurgent" : "Hegemony"} Mission · ${mission.minLetters}–${mission.maxLetters} letter(s)`,
+    subtitle: `${mission.role === "insurgent" ? "Insurgent" : "Hegemony"} Mission · ${lettersText}`,
     badge: mission.allowedForCamp ? "Camp OK" : "Operative Only",
     body: mission.description ?? "Declarative campaign mission resolved via the Action Deck.",
     details: [
+      ...(effectiveRequired !== null && mission.code === "E"
+        ? [`Current Effective Requirement: ${effectiveRequired} letter${effectiveRequired === 1 ? "" : "s"}`]
+        : []),
       `Bonus Draws: ${formatBonusDrawFormulaText(mission.bonusDrawFormula)}`,
       `Multi-letter: ${mission.multiLetterBehavior === "bank_or_continue" ? "May bank or push your luck" : "Single immediate check"}`,
     ],
@@ -379,7 +549,8 @@ export function buildSpeciesTooltip(sp: SpeciesProfileDef): TooltipContent {
   };
 }
 
-export function buildDecisionHint(kind: DecisionKind): string {
+export function buildDecisionHint(kind: DecisionKind, catalog?: PublicCatalog | null): string {
+  const isProvince = catalog?.ruleset.tier === "province";
   switch (kind) {
     case "setup.placeForces":
       return "Size 3 environs give the highest mission draw count; keep mobile troops ready to contest low-loyalty worlds.";
@@ -388,7 +559,9 @@ export function buildDecisionHint(kind: DecisionKind): string {
     case "turn.heal":
       return "Active healing uses abilities/items right now. Unwounded or idle operatives heal naturally at turn end.";
     case "ops.begin_movement":
-      return "Defense Bases repair on Odd turns (Insurgent) or Even turns (Hegemony). Voluntary reduction is permanent for the turn.";
+      return isProvince
+        ? "Defense Base upgrades and restorations are purchased with Force Points during Reinforcements & FP. Voluntary reduction is permanent for the turn."
+        : "Defense Bases repair on Odd turns (Insurgent) or Even turns (Hegemony). Voluntary reduction is permanent for the turn.";
     case "ops.move":
       return "Foot moves stay on the same planet, never roll Detection, and clear Detected status. Flights roll against UP Defense Bases.";
     case "ops.reorganize":
@@ -408,11 +581,15 @@ export function buildDecisionHint(kind: DecisionKind): string {
     case "search.respond":
       return "Hiding items apply before rolling the Search Table. Check 'Only you can see this' items before committing.";
     case "opcombat.engage":
-      return "Capture shifts the Operative CRT 2 columns left, yet captured operatives score double VP compared to kills.";
+      return isProvince
+        ? "Capture shifts the Operative CRT 2 columns left; captured operatives score +1/-1 VP while eliminated operatives score 0 VP."
+        : "Capture shifts the Operative CRT 2 columns left, yet captured operatives score +2/-2 VP compared to +1/-1 VP for kills.";
     case "opcombat.posture":
       return "Active defenders absorb wounds and fight back; inactive defenders take lighter risk. Shields apply BEFORE Firefight 2×.";
     case "opcombat.resolveDisabled":
-      return "A disabled sole enemy combatant lets the victor choose Capture (+2 VP swing) or Eliminate (+1 VP swing).";
+      return isProvince
+        ? "A disabled sole enemy combatant lets the victor choose Capture (+1/-1 VP) or Eliminate (0 VP)."
+        : "A disabled sole enemy combatant lets the victor choose Capture (+2/-2 VP) or Eliminate (+1/-1 VP).";
     case "item.respond":
       return "Item windows fire strictly on public triggers. Use 'Don't ask again this turn' to silence a single trigger type cleanly.";
     case "missions.rearrange":
@@ -500,3 +677,63 @@ export const GLOSSARY_SECTIONS: readonly GlossarySection[] = [
     ],
   },
 ];
+
+/**
+ * Returns tier- and variant-aware Rules Codex sections derived from the active catalog.
+ */
+export function getGlossarySections(catalog?: PublicCatalog | null): readonly GlossarySection[] {
+  if (!catalog) {
+    return GLOSSARY_SECTIONS;
+  }
+  const tier = catalog.ruleset.tier;
+  const isProvince = tier === "province";
+  const conversionRule = formatControlConversionRule(catalog.ruleset);
+  const operativeVpRule = formatOperativeVpRule(tier);
+
+  return GLOSSARY_SECTIONS.map((section) => {
+    if (section.id === "turn_structure" && isProvince) {
+      return {
+        ...section,
+        summary:
+          "Every Province Game Turn gives the Insurgent and Hegemony one Player Turn each, followed by Control Checkpoint resolution.",
+        bullets: [
+          "A. Reinforcements & Operations: Force Point unit purchases & Defense Base upgrades/restorations → Active Healing → Interplanetary Movement & Hyperjumps → Orbital Interception & Space Combat → HQ Transit → Surface Landings & Reactions → Environ Military Combat.",
+          "B. Opposing Search: Non-phasing player conducts Military Search, Operative Search, and public HQ Sweeps.",
+          "C. Active Missions: Rearrange → Start-of-Mission Repair → Camp Sweep → Assign Missions (including Orbital Rescue & Sovereign Summon) → Ordinary & Bonus Draws (or VAR-EO-04 36-row dice table) → Natural Healing.",
+          "Control Checkpoint: HQ destination recheck → Control conversion → Instant victory & VP scoring → Cooldown update.",
+        ],
+      };
+    }
+    if (section.id === "combat_and_losses") {
+      return {
+        ...section,
+        bullets: [...section.bullets, operativeVpRule],
+      };
+    }
+    if (section.id === "rebellion_and_control") {
+      return {
+        ...section,
+        bullets: [
+          "Start Rebellion (R) requires Unrest (-2) at completion, yet can be co-assigned with Diplomacy/Coup in the same environ.",
+          "Loyalty is LOCKED while a planet is In Rebellion or Insurgent Controlled.",
+          conversionRule,
+          "Stop Rebellion (2 R) is legal on BOTH In Rebellion and Insurgent Controlled planets.",
+        ],
+      };
+    }
+    if (section.id === "future_directions" && isProvince) {
+      return {
+        ...section,
+        title: "Campaign Tiers & Rules Variants",
+        summary:
+          "You are playing Tier 2 Province. All core mechanics scale seamlessly into Tier 3 Galactic campaigns.",
+        bullets: [
+          "Tier 2 — Province (Active): Inter-system hyperjumps & drift, orbital fleet interception, raking fire, carriers, regional sovereigns, star-faring dominoes, and Relocatable Hidden HQ.",
+          "Tier 3 — Galactic (Roadmap): 32 systems across 4 provinces with scheduled taxation, upkeep/elite replacement, Strategic Assignment queues, Planetary Secrets, Galactic Events, and Atrocity Protocols.",
+          "Typed Rules Variants: Configure Optional Balance and Extended Overhaul toggles (including VAR-OB-02 control conversion and VAR-EO-04 36-row dice mission resolution) in Scenario Setup.",
+        ],
+      };
+    }
+    return section;
+  });
+}
