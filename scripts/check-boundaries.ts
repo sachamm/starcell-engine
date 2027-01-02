@@ -192,7 +192,24 @@ function loadPackageSelfExports(rootDir: string): PackageSelfExports | null {
   }
 }
 
-function stripImportQuery(specifier: string): string {
+export const REQUIRED_WORKER_ROOTS = [
+  "engine/ai/worker-entry.ts",
+  "engine/ui/worker/ai-worker.ts",
+] as const;
+
+export interface CheckBoundariesOptions {
+  readonly requireWorkerRoots?: boolean;
+}
+
+export interface RawCharacterLookupViolation {
+  readonly file: string;
+  readonly line: number;
+  readonly pattern: string;
+  readonly snippet: string;
+  readonly reason: string;
+}
+
+export function stripImportQuery(specifier: string): string {
   const idx = specifier.search(/[?#]/);
   return idx === -1 ? specifier : specifier.slice(0, idx);
 }
@@ -257,11 +274,11 @@ function isUiPackageSpecifier(specifier: string): boolean {
   return UI_RUNTIME_PACKAGES.has(pkg);
 }
 
-function isVirtualSpecifier(specifier: string): boolean {
+export function isVirtualSpecifier(specifier: string): boolean {
   return stripImportQuery(specifier).startsWith("virtual:");
 }
 
-function isHostVirtualSpecifier(specifier: string): boolean {
+export function isHostVirtualSpecifier(specifier: string): boolean {
   const clean = stripImportQuery(specifier);
   return (
     clean === "virtual:starcell-campaign-host" ||
@@ -273,7 +290,7 @@ export function isWorkerRoot(rel: string): boolean {
   return rel === "engine/ai/worker-entry.ts" || rel.startsWith("engine/ui/worker/");
 }
 
-function isSimIsolatedFile(rel: string): boolean {
+export function isSimIsolatedFile(rel: string): boolean {
   return (
     rel.startsWith("engine/core/") ||
     rel.startsWith("engine/rules/") ||
@@ -301,7 +318,7 @@ const FORBIDDEN_HOST_TARGETS = new Set([
   "engine/loader/fs-utils.ts",
 ]);
 
-function isForbiddenForWorker(targetRel: string): string | null {
+export function isForbiddenForWorker(targetRel: string): string | null {
   if (FORBIDDEN_HOST_TARGETS.has(targetRel)) {
     return `Worker must not depend (directly or transitively) on authoritative/host module "${targetRel}".`;
   }
@@ -324,7 +341,7 @@ function isForbiddenForWorker(targetRel: string): string | null {
   return null;
 }
 
-function isForbiddenForAi(targetRel: string): string | null {
+export function isForbiddenForAi(targetRel: string): string | null {
   if (FORBIDDEN_HOST_TARGETS.has(targetRel)) {
     return `AI must not depend (directly or transitively) on authoritative/host module "${targetRel}".`;
   }
@@ -347,7 +364,7 @@ function isForbiddenForAi(targetRel: string): string | null {
   return null;
 }
 
-function isForbiddenForUi(fromRel: string, targetRel: string): string | null {
+export function isForbiddenForUi(fromRel: string, targetRel: string): string | null {
   if (fromRel === "engine/ui/app/main.tsx") {
     return null;
   }
@@ -373,7 +390,10 @@ function isForbiddenForUi(fromRel: string, targetRel: string): string | null {
   return null;
 }
 
-export function checkBoundaries(rootDir: string): BoundaryViolation[] {
+export function checkBoundaries(
+  rootDir: string,
+  options: CheckBoundariesOptions = {},
+): BoundaryViolation[] {
   const engineDir = path.resolve(rootDir, "engine");
   const files = collectSourceFiles(engineDir);
   const selfExports = loadPackageSelfExports(rootDir);
@@ -409,6 +429,19 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
   }
 
   const violations: BoundaryViolation[] = [];
+
+  if (options.requireWorkerRoots === true) {
+    for (const requiredRoot of REQUIRED_WORKER_ROOTS) {
+      if (!directImports.has(requiredRoot)) {
+        violations.push({
+          file: requiredRoot,
+          specifier: requiredRoot,
+          target: requiredRoot,
+          reason: `Required worker closure root "${requiredRoot}" is missing.`,
+        });
+      }
+    }
+  }
 
   for (const [startRel, edges] of directImports.entries()) {
     const isIsolatedModule =
@@ -655,13 +688,115 @@ export function checkBoundaries(rootDir: string): BoundaryViolation[] {
   return violations;
 }
 
+function isCatalogCharactersAccess(expr: ts.Expression): boolean {
+  const unwrapped = unwrapParens(expr);
+  if (!ts.isPropertyAccessExpression(unwrapped) || unwrapped.name.text !== "characters") {
+    return false;
+  }
+  const owner = unwrapParens(unwrapped.expression);
+  if (ts.isIdentifier(owner) && owner.text === "catalog") {
+    return true;
+  }
+  return ts.isPropertyAccessExpression(owner) && owner.name.text === "catalog";
+}
+
+/**
+ * Static check rejecting raw `catalog.characters` runtime-ID lookups inside
+ * `engine/rules/` and `engine/ui/` (which miss Province substitute templates /
+ * `characterDefId` resolution and should use `resolveCharacterDef` instead).
+ */
+export function checkRawCatalogCharacterLookups(rootDir: string): RawCharacterLookupViolation[] {
+  const roots = [path.resolve(rootDir, "engine/rules"), path.resolve(rootDir, "engine/ui")];
+  const files = roots.flatMap((dir) => collectSourceFiles(dir));
+  const violations: RawCharacterLookupViolation[] = [];
+
+  for (const absFile of files) {
+    const rel = normalizeRel(rootDir, absFile);
+    const content = readFileSync(absFile, "utf8");
+    const kind = absFile.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    const sf = ts.createSourceFile(absFile, content, ts.ScriptTarget.ES2023, true, kind);
+
+    const record = (node: ts.Node, pattern: string, reason: string): void => {
+      const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+      violations.push({
+        file: rel,
+        line: line + 1,
+        pattern,
+        snippet: node.getText(sf).replace(/\s+/g, " ").slice(0, 140),
+        reason,
+      });
+    };
+
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapParens(node.expression);
+        if (ts.isPropertyAccessExpression(callee) && isCatalogCharactersAccess(callee.expression)) {
+          const method = callee.name.text;
+          if (method === "find" || method === "some") {
+            record(
+              node,
+              `catalog.characters.${method}(...)`,
+              "Raw catalog.characters lookup misses Province substitute templates; resolve via shared character resolver instead.",
+            );
+          }
+        } else if (
+          ts.isPropertyAccessExpression(callee) &&
+          callee.name.text === "fromEntries" &&
+          ts.isIdentifier(unwrapParens(callee.expression)) &&
+          (unwrapParens(callee.expression) as ts.Identifier).text === "Object" &&
+          node.arguments.length >= 1
+        ) {
+          const arg0 = unwrapParens(node.arguments[0]!);
+          if (
+            ts.isCallExpression(arg0) &&
+            ts.isPropertyAccessExpression(unwrapParens(arg0.expression)) &&
+            (unwrapParens(arg0.expression) as ts.PropertyAccessExpression).name.text === "map" &&
+            isCatalogCharactersAccess((unwrapParens(arg0.expression) as ts.PropertyAccessExpression).expression)
+          ) {
+            record(
+              node,
+              "Object.fromEntries(catalog.characters.map(...))",
+              "Raw catalog.characters ID index misses Province substitute templates; resolve via shared character resolver instead.",
+            );
+          }
+        }
+      } else if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(unwrapParens(node.expression)) &&
+        (unwrapParens(node.expression) as ts.Identifier).text === "Map" &&
+        node.arguments !== undefined &&
+        node.arguments.length >= 1
+      ) {
+        const arg0 = unwrapParens(node.arguments[0]!);
+        if (
+          ts.isCallExpression(arg0) &&
+          ts.isPropertyAccessExpression(unwrapParens(arg0.expression)) &&
+          (unwrapParens(arg0.expression) as ts.PropertyAccessExpression).name.text === "map" &&
+          isCatalogCharactersAccess((unwrapParens(arg0.expression) as ts.PropertyAccessExpression).expression)
+        ) {
+          record(
+            node,
+            "new Map(catalog.characters.map(...))",
+            "Raw catalog.characters ID map misses Province substitute templates; resolve via shared character resolver instead.",
+          );
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+
+    visit(sf);
+  }
+
+  return violations;
+}
+
 const isMain =
   process.argv[1] !== undefined &&
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
   const rootDir = process.cwd();
-  const violations = checkBoundaries(rootDir);
+  const violations = checkBoundaries(rootDir, { requireWorkerRoots: true });
   if (violations.length > 0) {
     console.error("Boundary check FAILED:");
     for (const v of violations) {

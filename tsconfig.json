@@ -25,6 +25,7 @@
   "exclude": [
     "dist",
     "node_modules",
-    "engine/ui/app/**"
+    "engine/ui/app/**",
+    "engine/ui/worker/**"
   ]
 }
