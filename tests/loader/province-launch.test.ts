@@ -9,7 +9,10 @@ import type { CampaignPack, Effect, ScenarioDef } from "../../engine/core/campai
 import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG as defaults } from "../../engine/core/config.js";
 import { loadCampaignPackFromDir } from "../../engine/loader/node.js";
 import { validateScenarioForCampaignLaunch, validateCampaignPack } from "../../engine/loader/validate.js";
-import { provinceCatalogDiagnostics } from "../../engine/loader/validate-integrity.js";
+import {
+  provinceCatalogDiagnostics,
+  validateCampaignReferentialIntegrity,
+} from "../../engine/loader/validate-integrity.js";
 import { compileRuleset, computeCanonicalFingerprint } from "../../engine/rules/compile.js";
 import { lookupMilitaryCrtCell } from "../../engine/rules/queries/tables/military-crt.js";
 
@@ -544,4 +547,52 @@ test("off-map lift counts fixed and scheduled ships separately from turn-one pur
       insurgent: { turn1: 3, allowedEntrySystemIds: [s.activeSystemIds[0]!] },
     };
   });
+});
+
+test("mission uniqueness disambiguates locationScope while rejecting identical (code, role, locationScope)", () => {
+  const jMission = structuredClone(base.missions.find((m) => m.code === "J" && m.role === "insurgent")!) as Mutable<
+    CampaignPack["missions"][number]
+  >;
+  const distinctPack = structuredClone(base) as Mutable<CampaignPack>;
+  distinctPack.missions.push({
+    ...structuredClone(jMission),
+    id: "mis_test_orbital_atrocity_insurgent",
+    locationScope: "orbit_atrocity",
+    availableTiers: ["galactic"],
+  });
+  assert.deepEqual(validateCampaignReferentialIntegrity(distinctPack), []);
+
+  const duplicatePack = structuredClone(base) as Mutable<CampaignPack>;
+  duplicatePack.missions.push({
+    ...structuredClone(jMission),
+    id: "mis_test_duplicate_orbital_prisoner_insurgent",
+    availableTiers: ["galactic"],
+  });
+  assert.match(validateCampaignReferentialIntegrity(duplicatePack).join("\n"), /duplicate mission/);
+});
+
+test("multi-terrain mobile space-capable starters with explicit environType deploy to orbit when not surface_only", () => {
+  const saturateWithMobileStarter =
+    (mode: "surface_only" | "tier_source_specific"): Change =>
+    (p, s) => {
+      s.ruleset.purchaseDeploymentMode = mode;
+      const mobile = p.units.find(
+        (u) => u.id === "unit_ins_mobile_urban",
+      )!;
+      mobile.provinceOverrides = {
+        ...mobile.provinceOverrides,
+        purchasableEnvironTypes: ["urban", "subterranean"],
+      };
+      const startingUnit = s.startingForces.insurgent.units.find((row) => row.unitTemplateId === mobile.id);
+      if (startingUnit) {
+        startingUnit.environType = "urban";
+        startingUnit.count = 20;
+      } else {
+        s.startingForces.insurgent.units.push({ unitTemplateId: mobile.id, count: 20, environType: "urban" });
+      }
+      const faction = p.factions.factions.find((f) => f.role === "insurgent")!;
+      faction.unitPoolLimits[mobile.id] = 40;
+    };
+  pass(saturateWithMobileStarter("tier_source_specific"));
+  fail(saturateWithMobileStarter("surface_only"), /Infeasible fixed-force setup/);
 });

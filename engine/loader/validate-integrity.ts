@@ -684,9 +684,10 @@ export function validateCampaignReferentialIntegrity(pack: CampaignPack): readon
   for (let i = 0; i < pack.missions.length; i += 1) {
     const m = pack.missions[i]!;
     const base = `missions[${i}]`;
-    const pairKey = `${m.code}:${m.role}`;
+    const scope = m.locationScope ?? "environ";
+    const pairKey = `${m.code}:${m.role}:${scope}`;
     if (missionCodeRolePairs.has(pairKey)) {
-      errors.push(`${base}: duplicate mission (code="${m.code}", role="${m.role}").`);
+      errors.push(`${base}: duplicate mission (code="${m.code}", role="${m.role}", locationScope="${scope}").`);
     }
     missionCodeRolePairs.add(pairKey);
 
@@ -1632,7 +1633,7 @@ function checkUnits(
         else if (!t.spaceCapable) reject("Ineligible off-map starter " + t.id);
         continue;
       }
-      if (!row.environType && !surfaceOnly && t.spaceCapable && allowed.length) continue;
+      if (!surfaceOnly && t.spaceCapable && (!row.environType || t.mobile) && allowed.length) continue;
       const slots = environments.flatMap((e, i) =>
         templateSupportsEnvironType(t, e.environType) && (!row.environType || e.environType === row.environType)
           ? [i]
