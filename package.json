@@ -35,6 +35,8 @@
     }
   },
   "scripts": {
+    "arena": "npm run build && node dist/scripts/run-arena.js",
+    "soak:province": "npm run build && node dist/scripts/smoke-tiers.js --campaign examples/galactic-stress-sandbox --scenario scn_stress_province --seeds 20 --multi-profile",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:sim": "tsc -p tsconfig.sim.json --noEmit",
