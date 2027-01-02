@@ -1,3 +1,23 @@
+import { createHqFact, createTransportSighting, resolveHqSweepResult } from "../queries/hq-facts.js";
+import { buildOrbitalDetectionProfile, resolveOrbitalDetectionRoll } from "../queries/orbital-detection.js";
+import { differentialToOperativeColumnIndex, OPERATIVE_CRT_COLUMNS, lookupBreakOffThresholds, lookupOperativeCrtCell } from "../tables/operative-crt.js";
+import { findShortestSpaceRoute, previewRepairCheck, provinceLossMultiplier } from "../queries/province-queries.js";
+import { computeMilitaryHyperjumpProfile, resolveHyperjumpRoll } from "../queries/tables/hyperjump.js";
+import { clampMilitaryColumnBigInt, computeUnshiftedMilitaryColumnIndexBigInt } from "../queries/tables/military-crt.js";
+import { lookupPdbSpaceProfile, resolvePdbSpaceDamage } from "../queries/tables/pdb-space.js";
+import { evaluateObservedCondition } from "../../core/observed-conditions.js";
+import type { PossessionMode } from "../../core/campaign.js";
+import { computeTransportEvasion } from "../queries/tables/detection.js";
+import { evaluateDominoCascade, type DominoQuotaSource, type DominoTriggerFamily } from "../queries/province-queries.js";
+import { oppositeRole } from "../../core/loyalty.js";
+import { resolveEffectiveUnitTemplate, templateSupportsEnvironType } from "../../core/unit-resolve.js";
+import type { EnvironType } from "../../core/ids.js";
+import type { PublicRules, RulesProvinceState } from "./types.js";
+import { orderedOperatives, cleanupProvinceMission, resolveEffectiveMissionMinLetters, resumeProvinceUnitTargets, setInoperative, stripPossession } from "./mission-event.js";
+import { computeEnvironStackingUsage } from "../queries/stacking.js";
+import { resolveProvincePossessionDurability } from "../queries/possessions.js";
+import { canPurchaseProvinceTemplateCount } from "../queries/economy.js";
+import { getHqCooldownConfig, getHqRelocationCost } from "../queries/hq-config.js";
 import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import { allowsSameCardRebellion } from "../policies/index.js";
 import { detectionBaseDelta } from "../../core/catalog.js";
@@ -10,13 +30,12 @@ import { detectionBaseDelta } from "../../core/catalog.js";
  *   so median `step()` runs well under `30 µs` (Tiers 1–2) and `75 µs` (Tier 3).
  * - Preserves the exact Tier 3 Galactic 4-player-turn cycle (`turnSlot: 1 -> 2 -> 3 -> 4 -> nextTurn slot 1`)
  *   with monotonic `playerTurnOrdinal` and mid-turn / end-of-turn checkpoints.
- * - Evaluates terminal rollout outcomes using `state.victorySchedule` matching
- *   `evaluateTurnLimitVictory()` in `engine/rules/victory.ts`.
+ * - Uses the Province victory AST and preserves legacy scoring for other tiers.
  * - Resolves all randomness strictly through `ChanceSource` (supporting both `RngChanceSource`
  *   and `EnumeratingChanceSource`).
  */
 
-import { computeMaxFeasibleLossRemoval } from "../politics/state-helpers.js";
+
 import { applyMissionEffects, expireStatModifiers, removeMissionFatalities, removePlanetCamps, resolveCardEvent } from "./mission-event.js";
 import { stepOperativeCombat } from "./operative-combat.js";
 import type { ActionPayload } from "../../core/actions.js";
@@ -57,6 +76,19 @@ import type {
   RulesState,
   RulesUnitState,
 } from "./types.js";
+
+function computeMaxFeasibleLossRemoval(strengths: readonly number[], ceiling: number): number {
+  if (ceiling <= 0 || !strengths.length) return 0;
+  const reachable = new Uint8Array(ceiling + 1);
+  reachable[0] = 1;
+  for (const strength of strengths) {
+    if (strength <= 0) continue;
+    for (let n = ceiling; n >= strength; n--) if (reachable[n - strength]) reachable[n] = 1;
+    if (reachable[ceiling]) return ceiling;
+  }
+  while (ceiling > 0 && !reachable[ceiling]) ceiling--;
+  return ceiling;
+}
 
 const T1_PHASE_ORDER = [
   "turn_start_heal",
@@ -184,14 +216,114 @@ function appendHqTransportFact(
   return [...facts, fact];
 }
 
-/**
- * Evaluates Insurgent VP and terminal outcome strictly from `state.victorySchedule`,
- * matching `computeInsurgentVp()` / `evaluateTurnLimitVictory()` in `engine/rules/victory.ts`.
- */
+/** Deduplicate passengers during transfers and include losses absent from the live roster. */
+function provinceRoster(state: RulesState) {
+  const groups = [...Object.values(state.environs), ...Object.values(state.province?.orbits ?? {}),
+    ...(state.province?.driftStacks ?? [])];
+  const ops = new Map(groups.flatMap(g => g.operatives.map(o => [o.id, o] as const)));
+  for (const op of state.transit?.passengers ?? []) ops.set(op.id, op);
+  const captured = { insurgent: 0, hegemony: 0 };
+  const killed = { insurgent: 0, hegemony: 0 };
+  const living = { insurgent: 0, hegemony: 0 };
+  for (const op of ops.values()) {
+    if (op.lane === "prisoner") captured[op.role]++;
+    else if (op.lane === "eliminated") killed[op.role]++;
+    else if (op.lane !== "reserve") living[op.role]++;
+  }
+  for (const role of ["insurgent", "hegemony"] as const) {
+    killed[role] = Math.max(killed[role], state.eliminatedOperativesByRole?.[role] ?? 0) +
+      (state.province?.retiredSubstituteCountByRole?.[role] ?? 0);
+  }
+  return { captured, killed, living };
+}
+
+function containsHq(p: InstantVictoryPredicate): boolean {
+  return p.kind === "hq_revealed" || ((p.kind === "all_of" || p.kind === "any_of") && p.predicates.some(containsHq));
+}
+
+function provinceVictory(state: RulesState, window: "immediate" | "checkpoint" | "deadline"): ObservedTerminalOutcome | null {
+  const ast = state.victoryConditionAst;
+  if (!ast) return null;
+  const planets = Object.values(state.planets);
+  const running = ast.runningTerritorialSchedule;
+  const end = ast.endOfGameScoring;
+  function territory(worlds: typeof planets, role: Role, weights?: typeof state.galacticPlanetClassWeights) {
+    return worlds.reduce((sum, p) => p.actualController !== role ? sum : sum + BigInt(!weights ? 1 :
+      p.isCentralGovernmentSeat ? weights.centralSeat : p.isFirstProvinceCapital ? weights.firstProvinceCapital :
+      p.isProvincialCapital ? weights.otherCapital : p.isStarFaringHomeworld ? weights.starFaringHomeworld :
+      weights.standardPlanet), 0n);
+  }
+  let winner: Role | undefined;
+  let winningPredicateId: string | undefined;
+  for (const id of ast.terminalPrecedence) {
+    const pred = ast.instantPredicates.find(p => p.id === id);
+    if (pred && (window !== "immediate" || (pred.evaluationWindow === "immediate" && !containsHq(pred.condition))) &&
+        (window !== "checkpoint" || state.phase === "control_checkpoint_victory" || pred.evaluationWindow !== "end_of_game_turn") &&
+        evaluateForwardInstantPredicate(state, pred.condition)) winner = pred.winner;
+    else if (window === "immediate") continue;
+    else if (running?.id === id && territory(planets, running.role, running.weights) >= BigInt(running.threshold))
+      winner = running.role;
+    else if (end?.id !== id || state.turn < end.turnDeadline) continue;
+    winningPredicateId = id;
+    break;
+  }
+  if (!winner && !winningPredicateId && window !== "deadline") return null;
+  const scores = { insurgent: 0n, hegemony: 0n };
+  const parts = { worlds: 0n, losses: 0n, captives: 0n, intelligence: 0n };
+  const { captured, killed } = provinceRoster(state);
+  for (const e of end?.schedules ?? []) {
+    const { subject, scoringRole } = e;
+    const worlds = subject.kind === "named_planet_ids" ? planets.filter(p => subject.planetIds.includes(p.id)) : planets;
+    const role = "role" in subject ? subject.role : oppositeRole(scoringRole);
+    let n: bigint;
+    let part: keyof typeof parts = "worlds";
+    switch (e.metric) {
+      case "controlled_planets_weighted": n = territory(worlds, scoringRole, e.planetClassWeights ?? running?.weights); break;
+      case "named_planet_subset_controlled": n = territory(worlds, scoringRole); break;
+      case "planets_in_control_state": n = BigInt(worlds.filter(p => e.controlStates?.some(c => c === p.controlState)).length); break;
+      case "planets_at_loyalty": n = BigInt(worlds.filter(p => p.loyalty === e.loyalty &&
+        !e.excludeControlStates?.some(c => c === p.controlState)).length); break;
+      case "rebellions_active": n = BigInt(worlds.filter(p => p.controlState === "rebellion").length); break;
+      case "political_loyalty_delta": n = worlds.reduce((sum, p) => p.loyalty === null ? sum :
+        sum + BigInt(p.loyalty - (state.initialLoyaltyByPlanet?.[p.id] ?? p.loyalty)) * (scoringRole === "insurgent" ? -1n : 1n), 0n); break;
+      case "operatives_captured": n = BigInt(captured[role]); part = "captives"; break;
+      case "operatives_eliminated": n = BigInt(killed[role]); part = "losses"; break;
+      case "intel_mission_vp_capped": n = BigInt(state.intelObjective["role" in subject ? subject.role : scoringRole]); part = "intelligence"; break;
+      case "hq_revealed_status":
+        if (state.hq.mode === "relocatable_extension") throw new RangeError("Relocatable HQ cannot score disclosure");
+        n = BigInt(state.hq.mode !== "disabled" && state.hq.hqRevealed); break;
+    }
+    let delta = n * BigInt(e.weight);
+    if (e.cap !== undefined) {
+      const cap = BigInt(e.cap);
+      delta = delta > cap ? cap : delta < -cap ? -cap : delta;
+    }
+    scores[scoringRole] += delta;
+    if (scoringRole === "insurgent") parts[part] += delta;
+  }
+  const threshold = end?.deadlineScoreThreshold;
+  winner ??= threshold ? (scores[threshold.role] >= BigInt(threshold.minScore) ? threshold.role : oppositeRole(threshold.role))
+    : scores.insurgent === scores.hegemony ? end?.tieBreaker ?? "hegemony"
+    : scores.insurgent > scores.hegemony ? "insurgent" : "hegemony";
+  winningPredicateId ??= end?.id;
+  const clock = state.province?.clock;
+  return { winner, ...(winningPredicateId && { winningPredicateId }),
+    reason: winningPredicateId === end?.id ? "turn_limit_vp" : "instant_victory",
+    finalVp: { insurgent: Number(scores.insurgent), hegemony: Number(scores.hegemony) },
+    ...(clock && { endedAtPhase: clock.phase, endedAtTurnSlot: clock.turnSlot,
+      endedAtTurn: state.turn, endedAtActiveTurnRole: clock.activeRole }),
+    terminalCapturedCountsByRole: captured, terminalScoreContributions: { worlds: Number(parts.worlds),
+      intelligence: Number(parts.intelligence), losses: Number(parts.losses), captives: Number(parts.captives) } };
+}
+
+const activeMilitary = new Set(["on_map", "in_orbit", "in_drift", "loaded_cargo", "in_transit", "withheld", "off_map_reserve"]);
+
 export function evaluateForwardModelVictory(
   state: RulesState,
   reason: "turn_limit_vp" | "instant_victory" = "turn_limit_vp",
 ): ObservedTerminalOutcome {
+  if (state.tier === "province") return provinceVictory(state, "deadline") ??
+    { winner: null, reason, finalVp: { insurgent: 0, hegemony: 0 } };
   // Tier 3 Galactic uses Galactic territorial VP (5/5/4/3/1) against threshold 26 (5068650978).
   if (state.tier === "galactic") {
     const ast = state.victoryConditionAst;
@@ -343,11 +475,16 @@ function evaluateForwardInstantPredicate(
       return ctrl.includes(predicate.planetId) && ctrl.length - 1 >= predicate.otherCount;
     }
     case "min_operatives_neutralized": {
+      if (state.tier === "province") {
+        const { captured, killed, living } = provinceRoster(state);
+        const lost = captured[predicate.targetRole] + killed[predicate.targetRole];
+        return predicate.count === "all" ? lost > 0 && !living[predicate.targetRole] : lost >= predicate.count;
+      }
       const seen = new Set<string>();
       let activeCount = 0;
       let neutralized = state.eliminatedOperativesByRole?.[predicate.targetRole] ?? 0;
       const groups = Object.values(state.environs).map(env => env.operatives);
-      if (state.tier === "province" && state.transit) groups.push(state.transit.passengers);
+
       for (const group of groups) {
         for (const op of group) {
           if (op.role !== predicate.targetRole || op.lane === "reserve" || seen.has(op.id)) continue;
@@ -367,16 +504,18 @@ function evaluateForwardInstantPredicate(
     case "multi_named_planets_plus_others_controlled": {
       if (state.tier !== "province") return false;
       const ids = controlledBy(predicate.role);
-      return predicate.planetIds.every(id => ids.includes(id)) &&
+      return predicate.planetIds.length > 0 && new Set(predicate.planetIds).size === predicate.planetIds.length &&
+        predicate.planetIds.every(id => ids.includes(id)) &&
         ids.filter(id => !predicate.planetIds.includes(id)).length >= predicate.otherCount;
     }
     case "active_military_unit_count": {
       if (state.tier !== "province") return false;
       const units = new Map(Object.values(state.units).map(unit => [unit.id, unit]));
+      for (const unit of state.withheldRebels ?? []) units.set(unit.id, unit);
       for (const unit of state.transit?.units ?? []) units.set(unit.id, unit);
       const count = [...units.values()].filter(u => u.role === predicate.role &&
-        (predicate.includeSpecialists !== false ||
-          state.unitTemplates?.find(t => t.id === u.templateId)?.unitClass !== "specialist_ambush")).length;
+        activeMilitary.has(u.status ?? "on_map") && (predicate.includeSpecialists !== false ||
+          (u.unitClass ?? state.unitTemplates?.find(t => t.id === u.templateId)?.unitClass) !== "specialist_ambush")).length;
       return predicate.op === "eq" ? count === predicate.count :
         predicate.op === "gte" ? count >= predicate.count : count <= predicate.count;
     }
@@ -399,6 +538,7 @@ export function evaluateForwardModelInstantVictory(
   state: RulesState,
   timing: "active_turn" | "interphase",
 ): ObservedTerminalOutcome | null {
+  if (state.tier === "province") return provinceVictory(state, timing === "active_turn" ? "immediate" : "checkpoint");
   const suppressInstant = state.tier === "galactic" && state.variantFlags.graduatedEndgameWithoutInstantVictory;
   if (!suppressInstant && state.instantVictory !== undefined) {
     const insWin =
@@ -611,11 +751,21 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
               : state.phase;
 
     switch (normalizedPhase) {
+      case "setup_purchase_deploy":
+      case "setup_characters_possessions":
+      case "setup_hq_select": {
+        const phase = normalizedPhase === "setup_purchase_deploy" ?
+          state.activeTurnRole === "hegemony" ? "setup_purchase_deploy" : "setup_characters_possessions" :
+          normalizedPhase === "setup_characters_possessions" && state.hq.mode !== "disabled" ?
+            "setup_hq_select" : "reinforcements_and_fp";
+        return { phase, turn: phase === "reinforcements_and_fp" ? 1 : state.turn, activeTurnRole: "insurgent",
+          galactic: null, runCheckpoint: false, playerTurnEnded: false, terminal: false };
+      }
       case "reinforcements_and_fp":
         return {
           phase: "active_healing",
           turn: state.turn,
-          activeTurnRole: "insurgent",
+          activeTurnRole: state.activeTurnRole,
           galactic: null,
           runCheckpoint: false,
           playerTurnEnded: false,
@@ -633,7 +783,7 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
         };
       case "interplanetary_movement":
         return {
-          phase: "stationary_interception",
+          phase: state.ruleset?.allowStationaryOrbitalInterception === false ? "space_combat" : "stationary_interception",
           turn: state.turn,
           activeTurnRole: state.activeTurnRole,
           galactic: null,
@@ -747,7 +897,7 @@ function nextPhaseForTier(state: RulesState): NextPhaseTransition {
       case "end_of_player_turn":
         if (state.activeTurnRole === "insurgent") {
           return {
-            phase: "active_healing",
+            phase: "reinforcements_and_fp",
             turn: state.turn,
             activeTurnRole: "hegemony",
             galactic: null,
@@ -1063,6 +1213,22 @@ function reconcileCustody<S extends RulesState>(state: S, events: ForwardModelEv
       events.push({ kind: "custody.prisoner_freed", data: { ...context, reason: "no_guard_remaining" } });
     }
   }
+  if (state.tier === "province" && state.province) {
+    for (const stack of [...Object.values(state.province.orbits), ...state.province.driftStacks]) {
+      for (const op of stack.operatives) {
+        if (op.lane !== "prisoner") continue;
+        const owner = oppositeRole(op.role);
+        const eligibleGuardIds = guardOptions(state, op.id, owner);
+        if (op.guardedById && eligibleGuardIds.includes(op.guardedById)) continue;
+        if (!op.guardedById && stack.military.some(m => m.role === owner && m.kind === "concealed_stack")) continue;
+        if (eligibleGuardIds.length) return { ...state, hasActiveDecision: true, activeDecisionOwnerRole: owner,
+          activeDecisionKind: "custody.assignGuard", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          prisonerContext: { prisonerId: op.id, eligibleGuardIds, ...("planetId" in stack ?
+            { planetId: stack.planetId } : { driftStackId: stack.id }) } };
+        state = updateOperators(state, o => o.id === op.id ? { ...o, lane: "mission_stack", guardedById: null } : o);
+      }
+    }
+  }
   if (state.phase === "reaction" && state.tier === "star_system") {
     const eligibleDestinationIds = Object.values(state.environs).filter(env =>
       env.unitIds.some(id => state.units[id]?.role === state.activeTurnRole) ||
@@ -1090,9 +1256,11 @@ function advancePhaseStep<S extends RulesState>(
     for (const id of Object.keys(state.environs).sort()) {
       const env = state.environs[id]!;
       if (env.size === undefined) continue;
-      const friendly = env.unitIds.filter(id => state.units[id]?.role === state.activeTurnRole);
-      if (friendly.length <= env.size) continue;
-      const count = friendly.length - env.size;
+      const friendly = env.unitIds.filter(id => state.units[id]?.role === state.activeTurnRole &&
+        (state.tier !== "province" || state.units[id]?.unitClass !== "specialist_ambush"));
+      const usage = state.tier === "province" ? stacking(state, id, state.activeTurnRole) : friendly.length;
+      if (usage <= env.size) continue;
+      const count = usage - env.size;
       return { state: { ...state, ...clearDecisionMetadata(state), obsSeq: state.obsSeq + 1,
         hasActiveDecision: true, activeDecisionKind: "stack.overflow", activeDecisionOwnerRole: state.activeTurnRole,
         activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
@@ -1114,6 +1282,8 @@ function advancePhaseStep<S extends RulesState>(
   if (next.phase !== state.phase || next.turn !== state.turn) {
     state = expireStatModifiers(state, ["phase", "until_next_same_segment"], next.turn, next.phase);
   }
+  if (state.tier === "province" && state.province && next.runCheckpoint && state.hq.inTransitDestinationEnvironId)
+    state = provinceCourierCheckpoint(state, chance);
   let nextHq = state.hq;
   let nextEnvirons = state.environs;
   let nextPlanets = state.planets;
@@ -1212,7 +1382,8 @@ function advancePhaseStep<S extends RulesState>(
   }
 
   // 2. End-of-Player-Turn cooldown decrement & operative actedThisTurn reset
-  if (next.playerTurnEnded) {
+  if (state.tier === "province" ? state.phase === "control_checkpoint_cooldown" ||
+      (state.phase === "end_of_player_turn" && state.activeTurnRole === "insurgent") : next.playerTurnEnded) {
     nextEnvirons = resetOperativesActedThisTurn(nextEnvirons, state.activeTurnRole);
     if (nextHq.cooldownRemainingPlayerTurns > 0) {
       nextHq = {
@@ -1223,7 +1394,7 @@ function advancePhaseStep<S extends RulesState>(
   }
 
   // 2b. Evaluate instant victory at checkpoints (5068456335) BEFORE waiting for turnLimit
-  const shouldCheckInstantVictory =
+  const shouldCheckInstantVictory = state.tier === "province" ? state.phase === "control_checkpoint_victory" :
     ["movement", "military_combat", "search", "opposing_search", "mission"].includes(state.phase) ||
     next.runCheckpoint ||
     state.phase === "turn_end_heal" ||
@@ -1424,11 +1595,830 @@ function continueRebellion<S extends RulesState>(
   return { ...result, events: [...events, ...result.events] };
 }
 
-/**
- * Pure copy-on-write forward-model step function.
- * Preserves the exact input subtype `S` (including branded `SimState`).
- */
-export function step<S extends RulesState>(
+function missionRank(group: RulesEnvironState["missionGroups"][number] & { creationOrdinal?: number }) {
+  return group.creationOrdinal ?? group.creationRank ?? Infinity;
+}
+
+function beginProvinceDraw<S extends RulesState>(state: S, env: RulesEnvironState, events: ForwardModelEvent[]): ForwardStepResult<S> {
+  const province = state.province!;
+  const missionDraw = { environId: env.id, drawCount: 0, drawLimit: env.size ?? 1 };
+  events.push({ kind: "missions.environChosen", data: missionDraw });
+  return { state: { ...state, obsSeq: state.obsSeq + 1, missionDraw,
+    hasActiveDecision: true, activeDecisionOwnerRole: state.activeTurnRole,
+    activeDecisionKind: "missions.drawOrStop", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+    province: { ...province, missionSelectionContinuation: { ...province.missionSelectionContinuation,
+      stage: "resolving", selectedEnvironId: env.id, assignRetryCount: 0,
+      completedEnvironIds: [...new Set([...(province.missionSelectionContinuation?.completedEnvironIds ?? []),env.id])],
+      remainingEnvironIds: (province.missionSelectionContinuation?.remainingEnvironIds ?? []).filter(id => id !== env.id) } } }, events, terminal: false, outcome: null };
+}
+
+function resumeProvinceMissions<S extends RulesState>(state: S, chance: ChanceSource,
+  events: ForwardModelEvent[]): ForwardStepResult<S> {
+  if (state.hasActiveDecision) return { state, events, terminal: false, outcome: null };
+  const province = state.province!;
+  const prior = province.missionSelectionContinuation;
+  const completed = new Set(prior?.completedEnvironIds);
+  const role = state.activeTurnRole;
+  const all = Object.values(state.environs);
+  const areas = all.filter(e => !completed.has(e.id));
+  const existing = all.filter(e => e.missionGroups.some(g => g.role === role && !g.aborted));
+  const remainingEnvironIds = areas.filter(e => prior?.remainingEnvironIds?.length ? prior.remainingEnvironIds.includes(e.id) :
+    e.operatives.some(o => o.role === role && o.lane === "mission_stack" && !o.disabledThisPhase && !o.actedThisTurn) ||
+    (role === "insurgent" && e.hasInsurgentCamp && state.turn >= (e.campUsableTurn ?? 0))).map(e => e.id);
+  const eligibleEnvironIds = existing.length ? existing.map(e => e.id) : remainingEnvironIds;
+  const next: S = { ...state, province: { ...province, missionSelectionContinuation: { ...prior,
+    stage: existing.length ? "resolve_existing" : "choose_environ", selectedEnvironId: null,
+    remainingEnvironIds, eligibleEnvironIds, assignRetryCount: 0 } } };
+  const outcome = evaluateForwardModelInstantVictory(next, "active_turn");
+  if (outcome) return { state: { ...next, phase: "game_over", terminalOutcome: outcome, waitingOn: [] },
+    events, terminal: true, outcome };
+  if (!eligibleEnvironIds.length) return advancePhaseStep(next, chance, events);
+  return { state: { ...next, hasActiveDecision: true, activeDecisionKind: "missions.chooseEnviron",
+    activeDecisionOwnerRole: role, activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1 },
+    events, terminal: false, outcome: null };
+}
+
+function stacking(state: RulesState, id: string, role: Role) {
+  return computeEnvironStackingUsage(Object.values(state.units).map(u => ({ ...u, status: u.status ?? "on_map" })), id, role);
+}
+
+function placeWithheldRebellionUnits<S extends RulesState>(state: S): S {
+  if (!state.withheldRebels?.length || state.activeTurnRole !== "insurgent") return state;
+  const units = { ...state.units }, environs = { ...state.environs };
+  const withheldRebels: RulesUnitState[] = [];
+  const changed = new Set<string>();
+  for (const u of state.withheldRebels) {
+    const env = environs[u.environId];
+    if (!env || (u.unitClass !== "specialist_ambush" && stacking({ ...state, units }, env.id, u.role) >= (env.size ?? Infinity))) {
+      withheldRebels.push(u);
+      continue;
+    }
+    units[u.id] = { ...u, status: "on_map" };
+    environs[env.id] = { ...env, unitIds: [...env.unitIds, u.id] };
+    changed.add(env.planetId);
+  }
+  return { ...state, units, environs, withheldRebels,
+    planets: recomputePlanetsControl(state, state.planets, environs, units, [...changed]) };
+}
+
+/** Dispatch the submitted hub action while preserving the branded simulation subtype. */
+export function step<S extends RulesState>(state: S, action: ActionPayload, chance: ChanceSource,
+  rules?: PublicRules): ForwardStepResult<S> {
+  if (state.tier !== "province" || state.terminalOutcome) return stepCore(state, action, chance);
+  if (rules) state = { ...state, ruleset: rules.ruleset, unitTemplates: rules.catalog.units,
+    encounterSystems: rules.catalog.systems, possessions: rules.catalog.possessions,
+    transports: rules.catalog.transports, characters: rules.catalog.characters,
+    ...(rules.catalog.sovereigns && { sovereignDefs: rules.catalog.sovereigns }),
+    ...(rules.ruleset.tableOverrides && { tableOverrides: rules.ruleset.tableOverrides }),
+    ...(action.type === "missions.assign" && { missionDefsByKey: Object.fromEntries(rules.catalog.missions.filter(m =>
+      m.availableTiers.includes("province") && (m.locationScope ?? "environ") === "environ").map(m => [m.role + ":" + m.code,m])) }),
+    victoryConditionAst: rules.catalog.victoryConditionAst ?? state.victoryConditionAst };
+  if (state.province && state.phase === "interplanetary_movement" && state.withheldRebels?.length)
+    state = placeWithheldRebellionUnits(state);
+  const result = (state.province && provinceAction(state, action, chance, rules)) ?? stepCore(state, action, chance);
+  let next = result.state;
+  const province = next.province;
+  if (!province) return result;
+  if (state.economy && next.economy !== state.economy && next.hq?.mode === "relocatable_extension")
+    next = { ...next, hq: { ...next.hq, insurgentPrivateBalance: next.economy.forcePointsByRole.insurgent } };
+  if (next.phase === state.phase && next.turn === state.turn && next.activeTurnRole === state.activeTurnRole) {
+    if (!next.hasActiveDecision && next !== state && !next.missionDraw && !next.phase.startsWith("setup") &&
+        !next.phase.startsWith("control_checkpoint") && !next.pendingCombatLosses) {
+      const outcome = evaluateForwardModelInstantVictory(next, "active_turn");
+      if (outcome) return { state: { ...next, phase: "game_over", terminalOutcome: outcome, waitingOn: [],
+        province: { ...province, clock: { ...province.clock, phase: "game_over", strategicStage: "game_over" } } },
+        events: [...result.events, { kind: "game.ended", data: { winner: outcome.winner, reason: outcome.reason } }],
+        terminal: true, outcome };
+    }
+    return next === result.state ? result : { ...result, state: next };
+  }
+  if (state.phase === "control_checkpoint_cleanup") next = { ...next,
+    economy: { ...next.economy, forcePointsByRole: { insurgent: 0, hegemony: 0 } },
+    hq: { ...next.hq, insurgentPrivateBalance: 0 } };
+  const phase = next.phase as RulesProvinceState["clock"]["phase"];
+  const handover = next.activeTurnRole !== state.activeTurnRole || next.turn !== state.turn;
+  next = { ...next, province: { ...province, clock: { ...province.clock, phase, activeRole: next.activeTurnRole,
+    turnSlot: next.activeTurnRole === "hegemony" && !phase.startsWith("setup") ? 2 : 1,
+    segment: phase.startsWith("setup") ? "setup" : phase.startsWith("control_checkpoint") ? "control_checkpoint" :
+      phase === "reinforcements_and_fp" ? "reinforcements" : next.activeTurnRole + "_turn",
+    playerTurnOrdinal: state.phase.startsWith("setup") ? 1 : province.clock.playerTurnOrdinal + Number(handover),
+    strategicStage: phase === "game_over" ? "game_over" : phase.startsWith("control_checkpoint") ? "control_checkpoint" :
+      phase.startsWith("setup") ? "setup" : phase === "reinforcements_and_fp" ? "reinforcements" : "player_turn" },
+    ...(handover && { interceptionConsumedUnitIdsThisTurn: [], attackedPdbUnitIdsThisTurn: [],
+      repairedPossessionIdsThisTurn: [], openFleetBattleFoughtPlanetIds: [] }),
+    ...(next.turn !== state.turn && { pdbUpgradesThisTurn: {} }),
+    ...(state.phase === "control_checkpoint_cleanup" && { currentTurnAccrualByRole: {} }),
+    hqSearchGroupsUsedThisPhase: [], searchersConsumedThisPhase: [],
+    ...(phase !== "active_missions" && { missionSelectionContinuation: null }) } };
+  if (phase === "reinforcements_and_fp") {
+    const role = next.activeTurnRole;
+    const schedule = (rules?.catalog.provinceSetup ?? province.provinceSetup)?.recurringFpSchedule;
+    if (schedule) {
+      let amount = 0;
+      if (schedule.mode === "controlled_planet_fp_sum") {
+        if (next.turn !== 1 || !schedule.turn1Zero) amount = Math.min(schedule.cap ?? Infinity,
+          (next.encounterSystems ?? []).flatMap(s => s.planets).reduce((sum,w) =>
+            next.planets[w.id]?.controlState === role + "_controlled" ? sum + (w.forcePointValue ?? 0) : sum, 0));
+      } else {
+        const plan = schedule[role], ins = schedule.insurgent, burst = ins.burstTurn;
+        amount = plan.overridesByTurn?.[next.turn] ?? (next.turn === 1 ? plan.turn1 : role !== "insurgent" || !burst ?
+          plan.perTurnAfterTurn1 ?? 0 : next.turn === burst.turn ? burst.fp :
+          next.turn < burst.turn ? ins.preBurstPerTurn ?? 0 : ins.perTurnAfterBurst ?? 0);
+      }
+      const balance = next.economy.forcePointsByRole[role] + amount;
+      next = { ...next, economy: { ...next.economy, forcePointsByRole: { ...next.economy.forcePointsByRole, [role]: balance } },
+        province: { ...next.province, currentTurnAccrualByRole: { ...province.currentTurnAccrualByRole, [role]: amount } },
+        ...(role === "insurgent" && { hq: { ...next.hq, insurgentPrivateBalance: balance } }) };
+    }
+  }
+  if (state.phase === "end_of_player_turn" || state.phase === "control_checkpoint_cooldown") {
+    next = updateOperators(next, op => op.actedThisTurn ? { ...op, actedThisTurn: false } : op);
+    next = { ...next, eventOptOuts: [], province: { ...next.province, itemRespondOptOutsByRole: {},
+      sovereigns: next.province!.sovereigns.map(s => ({ ...s, performedActiveActionThisTurn: false })) } };
+  }
+  if (phase === "interplanetary_movement") next = placeWithheldRebellionUnits(next);
+  if (phase === "setup_hq_select") next = { ...next, hasActiveDecision: true, activeDecisionKind: "hq.setupSelect",
+    activeDecisionOwnerRole: "insurgent", activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0)+1 };
+  if (phase === "active_missions" && !next.hasActiveDecision)
+    return resumeProvinceMissions(next, chance, [...result.events]);
+  return { ...result, state: next };
+}
+
+type Operative = RulesEnvironState["operatives"][number];
+type Draft = Readonly<Record<string, unknown>>;
+const idsOf = (value: unknown): string[] => Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+
+function updateOperators<S extends RulesState>(state: S, change: (op: Operative) => Operative): S {
+  const p = state.province!;
+  function update<T extends { operatives: readonly Operative[] }>(area: T): T {
+    const ops = area.operatives.map(change);
+    return ops.some((o,i) => o !== area.operatives[i]) ? { ...area, operatives: ops } : area;
+  }
+  return { ...state, environs: Object.fromEntries(Object.entries(state.environs).map(([k,e]) => [k, update(e)])),
+    province: { ...p, orbits: Object.fromEntries(Object.entries(p.orbits).map(([k,e]) => [k, update(e)])),
+      driftStacks: p.driftStacks.map(update) } };
+}
+
+function guardOptions(state: RulesState, prisonerId: string, role: Role) {
+  const areas = [...Object.values(state.environs), ...Object.values(state.province!.orbits), ...state.province!.driftStacks];
+  const area = areas.find(a => a.operatives.some(o => o.id === prisonerId && o.role !== role && o.lane === "prisoner"));
+  if (!area) return [];
+  const guards = area.operatives.filter(o => o.role === role && (o.lane === "mission_stack" || o.lane === "military_stack")).map(o => o.id);
+  if ("unitIds" in area) return guards.concat(area.unitIds.filter(id => state.units[id]?.role === role));
+  for (const m of area.military) if (m.kind === "revealed_unit" && m.role === role) guards.push(m.unitId);
+  if ("planetId" in area) for (const u of Object.values(state.units))
+    if (u.planetId === area.planetId && u.status === "in_orbit" && u.role === role) guards.push(u.id);
+  return [...new Set(guards)];
+}
+
+function moveProvinceStack<S extends RulesState>(state: S, ids: string[], actors: string[], dest: Draft): S {
+  const province = state.province!;
+  const moving = new Set(ids);
+  const people = new Set(actors);
+  const units = { ...state.units }, environs = { ...state.environs }, orbits = { ...province.orbits };
+  const passengers: Operative[] = [];
+  const changed = new Set<string>();
+  const target = dest["kind"] === "environ" ? environs[String(dest["environId"])] : undefined;
+  const drift = dest["kind"] === "drift";
+  const planetId = target?.planetId ?? String(dest["planetId"]);
+  const systemId = String(dest["systemId"]);
+  const removing = dest["kind"] === "eliminated";
+  const take = (ops: readonly Operative[]) => ops.filter(o => {
+    if (removing) return true;
+    if (!people.has(o.id) && !(o.guardedById && (moving.has(o.guardedById) || people.has(o.guardedById))) &&
+        !moving.has(String("currentMilitaryUnitId" in o ? o.currentMilitaryUnitId : ""))) return true;
+    passengers.push({ ...o, environId: target?.id ?? null });
+    return false;
+  });
+  const keep = (m: RulesProvinceState["orbits"][string]["military"][number]) =>
+    m.kind !== "revealed_unit" || !moving.has(m.unitId);
+  for (const env of Object.values(environs)) {
+    const operatives = take(env.operatives), unitIds = env.unitIds.filter(id => !moving.has(id));
+    if (operatives.length !== env.operatives.length || unitIds.length !== env.unitIds.length) {
+      environs[env.id] = { ...env, operatives, unitIds };
+      changed.add(env.planetId);
+    }
+  }
+  for (const box of Object.values(orbits)) orbits[box.planetId] = { ...box,
+    operatives: take(box.operatives), military: box.military.filter(keep) };
+  const driftStacks = province.driftStacks.map(box => ({ ...box, operatives: take(box.operatives),
+    military: box.military.filter(keep) })).filter(b => b.operatives.length || b.military.length);
+  const status = removing ? "eliminated" : target ? "on_map" : drift ? "in_drift" : "in_orbit";
+  const military = ids.flatMap(id => {
+    const u = units[id];
+    if (!u) return [];
+    units[id] = { ...u, status, environId: target?.id ?? "", planetId: drift || target || removing ? null : planetId,
+      driftSystemId: drift ? systemId : null, orbitalStackKind: status === "in_orbit" ? "unintercepted" : null };
+    for (const cargo of u.loadedGroundUnitIds ?? []) if (units[cargo]) units[cargo] = { ...units[cargo]!,
+      environId: target?.id ?? "", ...(removing && { status: "eliminated", carrierUnitId: null }) };
+    return [{ kind: "revealed_unit" as const, unitId: id, templateId: u.templateId, role: u.role,
+      status: drift ? "in_drift" as const : "in_orbit" as const,
+      environCombat: u.environCombat, mobile: u.mobile, spaceCombat: u.spaceCombat ?? 0,
+      ...(u.loadedGroundUnitIds && { loadedGroundUnitIds: u.loadedGroundUnitIds }) }];
+  });
+  const transports = passengers.flatMap(o => o.transportId ? [{ id: o.transportId, role: o.role,
+    ownerOperativeId: o.id, damaged: !!o.transportDamaged }] : []);
+  const ships = new Set(transports.map(t => t.id));
+  for (const box of Object.values(orbits)) if (box.transports.some(t => ships.has(t.id)))
+    orbits[box.planetId] = { ...box, transports: box.transports.filter(t => !ships.has(t.id)) };
+  if (target) {
+    const env = environs[target.id]!;
+    environs[env.id] = { ...env, unitIds: [...env.unitIds, ...ids], operatives: [...env.operatives, ...passengers] };
+    changed.add(env.planetId);
+  } else if (drift) {
+    driftStacks.push({ id: "drift_" + state.obsSeq, systemId, role: state.activeTurnRole, military,
+      driftState: dest["deep"] ? "deep_drift" : "minor_drift", enteredPlayerTurnOrdinal: province.clock.playerTurnOrdinal,
+      operatives: passengers, transports });
+  } else if (!removing) {
+    const box = orbits[planetId] ?? { planetId, military: [], operatives: [], transports: [], missionGroups: [] };
+    orbits[planetId] = { ...box, transports: [...box.transports, ...transports], military: [...box.military, ...military], operatives: [...box.operatives, ...passengers] };
+  }
+  return { ...state, units, environs, province: { ...province, orbits, driftStacks },
+    planets: recomputePlanetsControl(state, state.planets, environs, units, [...changed]) };
+}
+
+function operable(state: RulesState, id: string) {
+  return state.tier !== "province" || !state.province?.inoperativePossessionIds?.includes(id);
+}
+
+function activateItem<S extends RulesState>(state: S, id: string, modeId: string,
+  durability: PossessionMode["durability"], chance: ChanceSource, events: ForwardModelEvent[], key: string) {
+  let brokeDown = false;
+  if (durability.kind === "breakdown" && durability.rollCadence === "per_use") {
+    const roll = chance.resolve(makeDieRollNode(key + "_breakdown_" + id, 6));
+    brokeDown = durability.failOn.includes(roll);
+    events.push({ kind: "possession.breakdown_roll", data: { possessionId: id, modeId, roll, brokeDown } });
+  }
+  const item = state.tier === "province" && state.possessions?.find(p => p.id === id);
+  if (!item) return { state, spent: durability.kind === "single_use" ||
+    (durability.kind === "breakdown" && brokeDown && durability.returnToDeck) };
+  const result = resolveProvincePossessionDurability(item, durability, brokeDown);
+  if (result.inoperative) state = setInoperative(state, id, true);
+  if (result.zone === "removed") state = { ...state, unavailablePossessionIds:
+    [...new Set([...(state.unavailablePossessionIds ?? []), id])] };
+  return { state, spent: result.zone !== "owned" };
+}
+
+function activateDeclarations<S extends RulesState>(state: S, ids: string[], trigger: PossessionMode["trigger"],
+  chance: ChanceSource, events: ForwardModelEvent[]) {
+  const selectedModes = (state.possessions ?? []).flatMap(item => {
+    if (!ids.includes(item.id) || !operable(state, item.id)) return [];
+    const mode = item.modes.find(m => m.trigger === trigger);
+    return mode ? [{ id: item.id, mode }] : [];
+  });
+  for (const { id, mode } of selectedModes) {
+    const use = activateItem(state,id,mode.id,mode.durability,chance,events,trigger);
+    state = use.spent ? updateOperators(use.state, op => op.ownedPossessionIds?.includes(id) ? stripPossession(op,id) : op) : use.state;
+  }
+  return { state, selectedModes };
+}
+
+function courierEncounter(state: RulesState, planetId: string, pilot: string, ship: string, detected: boolean,
+  withdraw: boolean, chance: ChanceSource) {
+  const planet = state.planets[planetId]!;
+  const hostile = planet.actualController === "hegemony";
+  const transport = state.transports?.find(t => t.id === ship);
+  const orbitalUnits = Object.values(state.units).filter(u => u.role === "hegemony" && u.planetId === planetId &&
+    u.status === "in_orbit").map(u => ({ unitId: u.id, spaceCombat: u.unitClass === "specialist_ambush" ? 0 : u.spaceCombat ?? 0,
+      isIntercepting: u.orbitalStackKind === "interception" }));
+  const profile = buildOrbitalDetectionProfile({ orbitalUnits, alreadyDetected: detected,
+    pilotNavigation: state.pilotNavigationById[pilot] ?? 1, maneuver: transport?.maneuver ?? state.transportStatsById[ship]?.maneuver ?? 0,
+    ignorePilotNavCap: transport?.ignorePilotNavCap ?? state.transportStatsById[ship]?.ignorePilotNavCap ?? false,
+    pdbLevel: hostile ? planet.pdbLevel as PdbLevel : null,
+    pdbStatus: hostile ? planet.pdbStatus === "up" ? "up" : "down" : "absent" });
+  if (profile.skipped) return "undetected";
+  const die = (name: string) => chance.resolve(makeDieRollNode("courier_" + name,6));
+  const result = resolveOrbitalDetectionRoll(profile, die("detection"), state.tableOverrides);
+  const damaged = Number(state.hq.inTransitCourierTransportId === ship && state.hq.departureOutcome === "detected_damaged");
+  let hits = result.outcome === "E" ? 2 : Number(result.outcome === "Dd");
+  if (result.specialAttack && hits + damaged < 2) {
+    const strength = Math.max(0,...orbitalUnits.filter(u => !u.isIntercepting).map(u => u.spaceCombat));
+    const defense = (transport?.shields ?? 0) + (!damaged && !hits && state.variantFlags.shipOffenseInDefensiveEncounters ?
+      transport?.offense ?? 0 : 0);
+    let col = differentialToOperativeColumnIndex(strength - defense);
+    if (!withdraw || die("break") > lookupBreakOffThresholds(col,state.tableOverrides).active) {
+      if (withdraw) col = Math.min(col + 1, OPERATIVE_CRT_COLUMNS.length - 1);
+      hits += lookupOperativeCrtCell(col,die("fire"),state.tableOverrides).defenderWounds;
+    }
+  }
+  return hits + damaged >= 2 ? "destroyed" : hits ? "detected_damaged" :
+    result.outcome === "U" ? "undetected" : "detected_undamaged";
+}
+
+function provinceCourierCheckpoint<S extends RulesState>(state: S, chance: ChanceSource): S {
+  const hq = state.hq;
+  const dest = state.environs[hq.inTransitDestinationEnvironId!];
+  const invalid = hq.interruptedPendingCheckpoint || !dest || dest.isHqEligible === false || dest.unitIds.some(id => state.units[id]?.role === "hegemony");
+  const arrival = invalid ? "undetected" : courierEncounter(state, dest.planetId, hq.inTransitCourierPilotId!,
+    hq.inTransitCourierTransportId!, !!hq.courierAlreadyDetected, !!hq.attemptBreakOffOnArrival, chance);
+  const detected = arrival !== "undetected";
+  const failed = invalid || arrival === "destroyed";
+  const facts = [...hq.immutableFacts];
+  let seq = hq.nextFactSeq ?? state.province!.nextFactSeq ?? facts.length + 1;
+  const ordinal = state.province!.clock.playerTurnOrdinal;
+  if (detected) facts.push(createTransportSighting(seq++, "arrival", state.turn, ordinal, dest!.planetId));
+  const revealed = hq.hqRevealed && (hq.departureDetected || detected);
+  if (!failed && revealed) facts.push(createHqFact(seq++, { kind: "hq_confirmed", turn: state.turn,
+    playerTurnOrdinal: ordinal, planetId: dest.planetId, environId: dest.id }));
+  const config = getHqCooldownConfig("province", state.ruleset);
+  return { ...state, hq: { ...hq, nextFactSeq: seq, immutableFacts: facts,
+    ...(!failed && { locationPlanetId: dest.planetId, locationEnvironId: dest.id, hqRevealed: revealed }),
+    inTransitDestinationEnvironId: null, inTransitDestinationPlanetId: null, departureDetected: false,
+    interruptedPendingCheckpoint: false, inTransitCourierPilotId: null, inTransitCourierTransportId: null,
+    courierAlreadyDetected: false, departureOutcome: null,
+    cooldownRemainingPlayerTurns: failed ? config.interruptedCooldown : hq.cooldownRemainingPlayerTurns } };
+}
+
+function provinceAction<S extends RulesState>(state: S, action: ActionPayload, chance: ChanceSource,
+  rules?: PublicRules): ForwardStepResult<S> | undefined {
+  const p = state.province!, d = action.data ?? {};
+  const role = state.hasActiveDecision ? state.activeDecisionOwnerRole ?? state.activeTurnRole : state.activeTurnRole;
+  const events: ForwardModelEvent[] = [];
+  const same = { state, events, terminal: false, outcome: null };
+  const done = (next: S, kind: S["activeDecisionKind"] = null, owner = role): ForwardStepResult<S> => ({
+    state: { ...next, obsSeq: state.obsSeq + 1, hasActiveDecision: !!kind, activeDecisionKind: kind,
+      activeDecisionOwnerRole: owner, activeDecisionOrdinal: kind ? (state.activeDecisionOrdinal ?? 0) + 1 : null },
+    events, terminal: false, outcome: null });
+  const ctx = state.leaderContext ?? state.reactionContext ?? state.lossContext ?? {};
+  const planetId = String(d["planetId"] ?? ctx["planetId"]);
+  const planet = state.planets[planetId];
+  const orbit = p.orbits[planetId];
+  const fleet = (side: Role) => Object.values(state.units).filter(u => u.planetId === planetId &&
+    u.status === "in_orbit" && u.role === side);
+  const fp = state.economy?.forcePointsByRole;
+  const debit = (cost: number) => ({ ...state.economy, forcePointsByRole: { ...fp, [role]: fp[role] - cost } });
+  const roll = (key: string) => chance.resolve(makeDieRollNode(key + "_" + state.obsSeq, 6));
+  if (d["pass"] === true && /^(province|space|landing|hq)\./.test(action.type) &&
+      !["space.nameLeader","space.combatPosture","landing.determinedAssault"].includes(action.type))
+    return advancePhaseStep(state, chance, events);
+  switch (action.type) {
+    case "missions.chooseTarget": {
+      const prompt = state.optionContext;
+      if (prompt?.["targetKind"] !== "domino_targets") return undefined;
+      const [entry = prompt, ...rest] = p.pendingDominoQueue ?? [];
+      if (d["pass"]) return done({ ...state, optionContext: null, province: { ...p, pendingDominoQueue: rest } });
+      const sub = d["homeworldSubstitution"] as Draft | undefined;
+      const id = String(sub?.["homeworldPlanetId"] ?? d["targetId"]);
+      const quota = (sub ? { populationId: String(sub["populationId"]) } : d["quotaSource"]) as DominoQuotaSource;
+      if (!quota || !state.planets[id] || idsOf(entry["shiftedPlanetIds"]).includes(id)) return same;
+      const families: Record<string, DominoTriggerFamily> = { 1: "diplomacy_or_coup_shift_gte_2",
+        2: "rebellion_start_or_stop", 3: "insurgent_control_acquired" };
+      const homes = rules?.catalog.populationHomeworlds ?? {};
+      const quotaCounts = { ...(entry["colonyQuotasByPopulation"] as Record<string, number | "all">) };
+      const system = Number(entry["systemTargetsRemaining"] ?? 0);
+      if (quota === "system" ? system < 1 : !quotaCounts[quota.populationId]) return same;
+      const cascade = evaluateDominoCascade({ family: families[String(entry["family"])] ?? entry["family"] as DominoTriggerFamily,
+        sourcePlanetId: String(entry["sourcePlanetId"]), direction: role === "insurgent" ? "toward_insurgent" : "toward_hegemony",
+        shiftMagnitude: 2 }, { selections: [{ planetId: id, quotaSource: quota }],
+        populationHomeworlds: sub && quota !== "system" ? { ...homes, [quota.populationId]: [] } : homes,
+        rebellionPropagationEligibility: !!state.variantFlags.rebellionPropagationEligibility,
+        planets: (state.encounterSystems ?? []).flatMap(s => s.planets.flatMap(t => {
+          const w = state.planets[t.id];
+          return w ? [{ planetId: w.id, systemId: s.id, loyalty: w.loyalty as LoyaltyLevel,
+            controlState: normalizePlanetControlState(w.controlState), isProvincialCapital: !!w.isProvincialCapital,
+            isCentralSeat: !!w.isCentralGovernmentSeat, starFaringPopulations: t.starFaringPopulations ?? [] }] : [];
+        })) });
+      const shift = cascade.shifts[0];
+      if (!shift) return same;
+      if (quota !== "system") {
+        const remaining = quotaCounts[quota.populationId];
+        if (typeof remaining === "number") quotaCounts[quota.populationId] = remaining - (sub ? 2 : 1);
+      }
+      const updated = { ...entry, shiftedPlanetIds: [...idsOf(entry["shiftedPlanetIds"]),id],
+        systemTargetsRemaining: system - Number(quota === "system"), colonyQuotasByPopulation: quotaCounts };
+      const candidates = idsOf(prompt["eligibleTargetIds"]).filter(k => k !== id);
+      const more = candidates.length && (updated.systemTargetsRemaining || Object.values(quotaCounts).some(Boolean));
+      const queue = [...(more ? [updated] : []), ...rest, ...cascade.delayedSecondaryTriggers.map(t => ({ ...t }))];
+      return done({ ...state, planets: { ...state.planets, [id]: { ...state.planets[id]!, loyalty: shift.afterLoyalty } },
+        province: { ...p, pendingDominoQueue: queue }, optionContext: more ? { ...prompt, ...updated,
+          eligibleTargetIds: candidates } : null }, more ? "missions.chooseTarget" : null);
+    }
+    case "ops.prisoners":
+    case "custody.assignGuard": {
+      const mandatory = action.type === "custody.assignGuard";
+      const assignments = mandatory ? [d] : d["assignments"];
+      if (!Array.isArray(assignments)) return same;
+      const offered = state.prisonerContext?.["prisonerIds"];
+      const changes = new Map<string,string>();
+      for (const a of assignments) {
+        if (!a || changes.has(a.prisonerId) || (Array.isArray(offered) && !offered.includes(a.prisonerId)) ||
+            (mandatory && state.prisonerContext?.["prisonerId"] !== a.prisonerId) ||
+            !guardOptions(state, a.prisonerId, role).includes(a.guardId)) return same;
+        changes.set(a.prisonerId, a.guardId);
+      }
+      const updated = updateOperators(state, op => changes.has(op.id) ? { ...op, guardedById: changes.get(op.id)! } : op);
+      const next = done({ ...updated, prisonerContext: null }, mandatory ? null : "ops.move");
+      if (!mandatory) return next;
+      const stabilized = reconcileCustody(next.state, events);
+      return p.missionSelectionContinuation?.stage === "resolving" && !state.missionDraw
+        ? resumeProvinceMissions(stabilized, chance, events) : { ...next, state: stabilized };
+    }
+    case "province.upgradePdb": {
+      const mode = d["action"];
+      const cost = mode === "raise_level" ? 3 : mode === "place_up" ? 1 : 0;
+      if (!planet || fp[role] < cost || (p.pdbUpgradesThisTurn?.[planetId] ?? 0) + cost > 4) return same;
+      const level = planet.pdbLevel + (mode === "raise_level" ? 1 : mode === "reduce_level" ? -1 : 0);
+      if (level < 0 || level > 2) return same;
+      const planets = { ...state.planets, [planetId]: { ...planet, pdbLevel: level,
+        pdbStatus: mode === "place_up" ? "up" : planet.pdbStatus } };
+      return done({ ...state, economy: debit(cost), province: { ...p, pdbUpgradesThisTurn: {
+        ...p.pdbUpgradesThisTurn, [planetId]: (p.pdbUpgradesThisTurn?.[planetId] ?? 0) + cost } },
+        planets: recomputePlanetsControl(state, planets, state.environs, state.units, [planetId]) });
+    }
+    case "province.purchaseUnits":
+    case "province.summonSovereign": {
+      const local = action.type === "province.summonSovereign";
+      const purchases = d["purchases"];
+      const source = d["source"];
+      if (!Array.isArray(purchases) || (!local && source !== "setup_fp" && source !== "turn_fp" && source !== "off_map_fp")) return same;
+      const pool = { ...p.unitPoolRemaining }, units = { ...state.units }, ids: string[] = [];
+      const caps = rules?.catalog.specialPurchaseCapsByRole?.[role];
+      const used = { ...p.purchasedCaps?.[role] };
+      let cost = 0;
+      let rank = Object.values(units).reduce((n,u) => Math.max(n,u.creationOrdinal ?? u.creationRank ?? 0),0);
+      for (const line of purchases) {
+        const base = state.unitTemplates?.find(t => t.id === line.unitTemplateId);
+        if (!base || !Number.isSafeInteger(line.count) || line.count < 1 || line.count > (pool[base.id] ?? 0)) return same;
+        const t = resolveEffectiveUnitTemplate(base, "province");
+        if (!local && !canPurchaseProvinceTemplateCount({ template: t, role, source: source as "setup_fp" | "turn_fp" | "off_map_fp",
+          count: line.count, poolRemaining: pool[t.id]!, balance: fp[role] - cost, purchasedCaps: used, ...(caps && { caps }) })) return same;
+        const affinity = line.environType ?? t.purchasableEnvironTypes?.[0] ?? t.environAffinity;
+        if (affinity && !templateSupportsEnvironType(t, affinity)) return same;
+        cost += line.count * t.forcePointCost;
+        pool[t.id] = pool[t.id]! - line.count;
+        if (t.unitClass === "elite" || t.unitClass === "specialist_ambush") used[t.unitClass] = (used[t.unitClass] ?? 0) + line.count;
+        if (t.atrocityCapabilities?.length) used["atrocity"] = (used["atrocity"] ?? 0) + line.count;
+        for (let i = 0; i < line.count; i++) {
+          const id = "purchase_" + state.obsSeq + "_" + ids.length;
+          ids.push(id);
+          units[id] = { id, templateId: t.id, role, status: "off_map_reserve", environId: "", creationOrdinal: ++rank,
+            mobile: t.mobile, revealed: !t.hiddenStrength, environCombat: t.environCombat, spaceCombat: t.spaceCombat,
+            ...(t.unitClass && { unitClass: t.unitClass }), ...(affinity && { environAffinity: affinity }) };
+        }
+      }
+      const next: S = { ...state, units, economy: local ? state.economy : debit(cost),
+        province: { ...p, unitPoolRemaining: pool, purchasedCaps: { ...p.purchasedCaps, [role]: used },
+          ...(local && { sovereigns: p.sovereigns.map(s => s.sovereignId === d["sovereignId"]
+            ? { ...s, activated: true, activeRole: role } : s) }) } };
+      if (local) return done(moveProvinceStack(next, ids, [], { kind: "environ", environId: d["environId"] }));
+      return done({ ...next, reorganizationContext: { unitIds: ids } }, ids.length ? "province.deployReinforcements" : null);
+    }
+    case "province.deployReinforcements": {
+      const placements = d["placements"];
+      if (!Array.isArray(placements)) return same;
+      let next = state;
+      for (const line of placements) {
+        const ids = idsOf(line.unitIds);
+        if (ids.some(id => next.units[id]?.role !== role)) return same;
+        if (line.destination?.kind === "off_map_entry") continue;
+        next = moveProvinceStack(next, ids, [], line.destination);
+      }
+      const orders = d["personalEntryOrders"];
+      if (Array.isArray(orders)) next = { ...next, province: { ...next.province,
+        pendingOffMapEntryByRole: { ...p.pendingOffMapEntryByRole, [role]: { ...p.pendingOffMapEntryByRole?.[role],
+          committedPersonalEntryOrders: orders } } } };
+      return done({ ...next, reorganizationContext: null });
+    }
+    case "space.loadTransport":
+    case "space.unloadTransport": {
+      const carrier = state.units[String(d["carrierUnitId"])], ground = state.units[String(d["groundUnitId"])];
+      const area = carrier && state.environs[carrier.environId];
+      const load = action.type === "space.loadTransport";
+      if (!carrier || !ground || !area || carrier.role !== role || ground.role !== role ||
+          (load ? !area.unitIds.includes(ground.id) : !carrier.loadedGroundUnitIds?.includes(ground.id))) return same;
+      const units = { ...state.units, [carrier.id]: { ...carrier, loadedGroundUnitIds: load ?
+        [...(carrier.loadedGroundUnitIds ?? []), ground.id] : carrier.loadedGroundUnitIds!.filter(i => i !== ground.id) },
+        [ground.id]: { ...ground, carrierUnitId: load ? carrier.id : null, status: load ? "loaded_cargo" : "on_map" } };
+      const environs = { ...state.environs, [area.id]: { ...area, unitIds: load ? area.unitIds.filter(i => i !== ground.id)
+        : [...area.unitIds, ground.id] } };
+      return done({ ...state, units, environs, planets: recomputePlanetsControl(state, state.planets, environs, units, [area.planetId]) });
+    }
+    case "space.transferCharacters": {
+      const dest = d["destination"] as Draft;
+      const target = dest?.["kind"] === "military_unit" ? String(dest["unitId"]) : null;
+      const next = updateOperators(state, op => op.id !== d["operativeId"] ? op : { ...op,
+        currentMilitaryUnitId: target, lane: target ? "military_stack" : "mission_stack" });
+      return done({ ...next, province: { ...next.province, sovereigns: p.sovereigns.map(s =>
+        s.sovereignId === d["operativeId"] ? { ...s, attachedMilitaryUnitId: target } : s) } });
+    }
+    case "ops.move":
+      if (!d["destination"]) return undefined;
+      // Personal transports use the same nested destination as military movers.
+    case "space.hyperjump":
+    case "space.recoverDrift":
+    case "space.move":
+    case "landing.surfaceMove":
+    case "landing.blockadeSelect": {
+      const landing = action.type.startsWith("landing.");
+      const mover = (d["mover"] ?? d) as Draft;
+      let ids = idsOf(mover["unitIds"] ?? d["landingUnitIds"] ?? d["landingPriorityOrder"]);
+      const actors = idsOf(mover["escortOperativeIds"] ?? mover["passengerIds"] ?? mover["operativeIds"] ?? d["accompanyingOperativeIds"] ?? ctx["accompanyingOperativeIds"]);
+      const pilot = mover["pilotId"];
+      if (typeof pilot === "string") actors.push(pilot);
+      if (ids.some(id => state.units[id]?.role !== role)) return same;
+      let destination = landing ? { kind: "environ", environId: d["targetEnvironId"] ?? ctx["targetEnvironId"] } :
+        d["destination"] as Draft;
+      if (!destination) return same;
+      let loss = 0;
+      let eligible = ids;
+      if (landing && (action.type === "landing.blockadeSelect" || (d["origin"] as Draft)?.["kind"] === "orbit")) {
+        const blockers = fleet(oppositeRole(role)).filter(u => u.orbitalStackKind !== "interception" && u.unitClass !== "specialist_ambush").length;
+        if (blockers && ids.length > 1 && action.type === "landing.surfaceMove")
+          return done({ ...state, reactionContext: { ...d, blockers } }, "landing.blockadeSelect");
+        ids = ids.slice(0, Math.max(0, ids.length - Number(ctx["blockers"] ?? blockers)));
+        if (!ids.length) actors.length = 0;
+      }
+      if (action.type === "space.hyperjump" || action.type === "space.recoverDrift") {
+        // id-sort-ok: Each unit or pilot belongs to exactly one drift stack.
+        const previous = p.driftStacks.find(b => b.military.some(m => m.kind === "revealed_unit" && ids.includes(m.unitId)) ||
+          b.operatives.some(o => o.id === pilot));
+        if (previous) actors.push(...previous.operatives.map(o => o.id));
+        const systems = state.encounterSystems ?? [];
+        const from = String(d["fromSystemId"] ?? previous?.systemId);
+        const to = String(d["toSystemId"] ?? d["targetSystemId"]);
+        const entry = systems.flatMap(s => s.offMapEntryRoutes ?? []).find(r => r.routeId === mover["entryRouteId"]);
+        const route = [entry?.entrySystemId ?? from, ...idsOf(d["waypointSystemIds"]), to];
+        let difficulty = BigInt(entry?.entryJumpDistance ?? 0) + BigInt(entry?.entryHazardModifier ?? 0);
+        for (let i = 1; i < route.length; i++) {
+          const leg = findShortestSpaceRoute(systems, route[i-1]!, route[i]!);
+          if (!leg.reachable) return same;
+          difficulty += leg.exactDifficulty;
+        }
+        const ships = ids.map(id => {
+          const u = state.units[id]!;
+          const base = state.unitTemplates?.find(t => t.id === u.templateId);
+          const tpl = base && resolveEffectiveUnitTemplate(base, "province");
+          return { ...u, spaceCombat: u.spaceCombat ?? tpl?.spaceCombat ?? 0,
+            ...(tpl?.navigationRating !== undefined && { navigationRating: tpl.navigationRating }) };
+        });
+        const profile = ships.length ? computeMilitaryHyperjumpProfile(ships,
+          actors.some(id => state.characters?.some(c => c.id === id && c.spaceLeadership)), !!mover["useConcealedNav2"]) : null;
+        const nav = profile?.effectiveNavigation ?? BigInt((state.pilotNavigationById[String(pilot)] ?? 0) +
+          (state.transports?.find(t => t.id === mover["transportId"])?.hyperjumpNavBonus ?? 0));
+        if (previous?.driftState === "deep_drift") difficulty = 2n;
+        if (previous?.driftState === "minor_drift" && previous.systemId === to) difficulty = -1n;
+        const { cell } = resolveHyperjumpRoll(difficulty, nav, difficulty < nav ? undefined : roll("jump"));
+        events.push({ kind: "space.hyperjump", data: { cell, unitIds: ids } });
+        if (cell !== "-") destination = { kind: "drift", systemId: to, deep: cell.startsWith("2") };
+        if (profile) {
+          eligible = profile.eligibleLossUnits.map(u => u.id);
+          loss = cell === "2E" ? profile.lossE : cell.endsWith("D") ? 1 : 0;
+        } else if (cell.endsWith("D") || cell === "2E") {
+          state = updateOperators(state, op => op.id === pilot ? { ...op, transportDamaged: true,
+            ...(cell === "2E" && { transportId: null }) } : op);
+        }
+      }
+      state = activateDeclarations(state, idsOf(mover["declaredItemIds"]), "on_detection_check", chance, events).state;
+      const moved = moveProvinceStack(state, ids, actors, destination);
+      return done({ ...moved, reactionContext: null, movedUnitIds: [...(state.movedUnitIds ?? []), ...ids],
+        movedOperativeIds: [...new Set([...(state.movedOperativeIds ?? []), ...actors])],
+        ...(mover["useConcealedNav2"] !== undefined && { province: { ...moved.province,
+          concealedNav2DeclaredThisSegment: !!mover["useConcealedNav2"] } }),
+        ...(loss && { lossContext: { source: "hyperjump", eligibleUnitIds: eligible, lossCeiling: loss, maxFeasibleRemoval: loss } }) },
+        loss ? "space.allocateLosses" : null);
+    }
+    case "space.interceptEntryExit":
+    case "space.interceptStationary":
+    case "space.reorganizeOrbit": {
+      const regroup = action.type === "space.reorganizeOrbit";
+      const ids = regroup ? fleet(role).map(u => u.id) : idsOf(d["interceptorUnitIds"]);
+      const units = { ...state.units };
+      for (const id of ids) {
+        if (units[id]?.role !== role) return same;
+        units[id] = { ...units[id]!, orbitalStackKind: regroup ? "unintercepted" : "interception" };
+      }
+      return done({ ...state, units, province: { ...p, interceptionConsumedUnitIdsThisTurn:
+        [...new Set([...(p.interceptionConsumedUnitIdsThisTurn ?? []), ...(regroup ? [] : ids)])],
+        orbits: orbit ? { ...p.orbits, [planetId]: { ...orbit, interceptionStack: regroup ? null :
+          { role, unitCount: ids.length, battleResolved: false } } } : p.orbits },
+        reactionContext: regroup ? null : { planetId, targetKind: "interception" } },
+        regroup ? null : "space.declareBattle", state.activeTurnRole);
+    }
+    case "space.declareBattle": {
+      const base = d["targetKind"] === "pdb";
+      const enemy = oppositeRole(role);
+      const posture = base ? fleet(enemy).some(u => u.unitClass !== "specialist_ambush") :
+        planet?.actualController === enemy && planet.pdbStatus === "up" && planet.pdbLevel > 0;
+      const battle = { ...d, battleId: "battle_" + state.obsSeq, attackerRole: role, domain: "space",
+        mode: base ? "fleet_aid_for_pdb" : "pdb_aid_for_fleet" };
+      return done({ ...state, leaderContext: battle, reactionContext: null, province: { ...p,
+        ...(base && { attackedPdbUnitIdsThisTurn: [...(p.attackedPdbUnitIdsThisTurn ?? []), ...fleet(role).map(u => u.id)] }),
+        ...(d["targetKind"] === "open_fleet" && { openFleetBattleFoughtPlanetIds:
+          [...(p.openFleetBattleFoughtPlanetIds ?? []), planetId] }) } },
+        posture ? "space.combatPosture" : "space.nameLeader", posture ? enemy : role);
+    }
+    case "space.nameLeader": {
+      const attacker = ctx["attackerRole"] ?? state.activeTurnRole;
+      const attacking = role === attacker;
+      const id = d["leaderId"];
+      const strength = state.characters?.find(c => c.id === id)?.spaceLeadership ??
+        state.sovereignDefs?.find(s => s.id === id)?.spaceLeadership ?? 0;
+      state = activateDeclarations(state, idsOf(d["declaredItemIds"]), "on_military_combat", chance, events).state;
+      if (role === state.activeTurnRole && id) state = updateOperators(state, op => op.id === id ? { ...op, actedThisTurn: true } : op);
+      const leaderContext = { ...ctx, [attacking ? "attackerLeadership" : "defenderLeadership"]: strength };
+      if (attacking) return done({ ...state, leaderContext }, "space.nameLeader", oppositeRole(role));
+      const next: S = { ...state, leaderContext, activeDecisionOwnerRole: state.activeTurnRole };
+      if (ctx["targetKind"] === "pdb" || fleet(state.activeTurnRole).some(u =>
+        u.unitClass !== "specialist_ambush" && (u.spaceCombat ?? 0) < 3))
+        return provinceAction(next, { type: "landing.determinedAssault", data: { declare: false } }, chance, rules);
+      return done(next, "landing.determinedAssault", state.activeTurnRole);
+    }
+    case "space.combatPosture":
+      return done({ ...state, leaderContext: { ...ctx, ...d } }, "space.nameLeader", state.activeTurnRole);
+    case "landing.determinedAssault":
+    case "space.rakeFire": {
+      const rake = action.type === "space.rakeFire";
+      if (rake && !d["fire"]) return done(state);
+      const attacker = state.activeTurnRole, defender = oppositeRole(attacker);
+      const ground = !!ctx["environId"];
+      const pdb = ctx["targetKind"] === "pdb";
+      const side = (r: Role) => (ground ? Object.values(state.units).filter(u => u.role === r && u.environId === ctx["environId"])
+        : fleet(r)).filter(u => u.unitClass !== "specialist_ambush");
+      const a = side(attacker);
+      const ordinary = side(defender);
+      const b = pdb ? ordinary.filter(u => idsOf(ctx["aidingUnitIds"]).includes(u.id)) :
+        ordinary.length || ground ? ordinary : fleet(defender);
+      const power = (u: RulesUnitState) => ground ? u.environCombat : u.spaceCombat ?? 0;
+      const total = (us: RulesUnitState[]) => us.reduce((sum,u) => sum + BigInt(power(u)),0n);
+      const base = lookupPdbSpaceProfile((planet?.pdbLevel ?? 0) as PdbLevel, planet?.pdbStatus === "up" ? "up" : "down", true);
+      const attack = total(a), defense = total(b) + (pdb ? BigInt(base.defense) : 0n);
+      if (d["declare"] && (pdb || a.some(u => power(u) < 3))) return same;
+      if (rake && base.rakingColumn === null) return done(state);
+      const shift = BigInt(Number(ctx["attackerLeadership"] ?? 0) - Number(ctx["defenderLeadership"] ?? 0) +
+        (ctx["usePdbAid"] ? base.aidShift : pdb ? base.defenseShift : 0) - (d["declare"] ? 2 : 0));
+      const col = rake ? base.rakingColumn! : clampMilitaryColumnBigInt(BigInt(computeUnshiftedMilitaryColumnIndexBigInt(attack, defense)) + shift);
+      const cell = lookupMilitaryCrtCell(col, roll("battle"), state.tableOverrides, "province_strict");
+      const defenseCell = rake ? cell : lookupMilitaryCrtCell(col, roll("defense"), state.tableOverrides, "province_strict");
+      const scale = rake ? 1 : provinceLossMultiplier(attack + defense, state.variantFlags.largeBattleCasualtyScaling, !!d["declare"]);
+      const pending: { role: Role; context: Draft }[] = [];
+      const queue = (r: Role, ships: RulesUnitState[], ceiling: number) => {
+        const max = computeMaxFeasibleLossRemoval(ships.map(power),ceiling);
+        if (max || !rake) pending.push({ role: r, context: { planetId, source: rake ? "raking_fire" : "space_battle",
+          battleId: ctx["battleId"], eligibleUnitIds: ships.map(u => u.id), lossCeiling: ceiling, maxFeasibleRemoval: max, ground } });
+      };
+      queue(attacker, a, scale * (rake ? cell.defenderLoss : defenseCell.attackerLoss));
+      if (!rake) queue(defender,pdb ? [] : b,pdb ? 0 : scale * cell.defenderLoss);
+      if (pdb && planet) {
+        const damage = resolvePdbSpaceDamage(planet.pdbLevel as PdbLevel, planet.pdbStatus === "up" ? "up" : "down",
+          scale * cell.defenderLoss, "immediate_down");
+        state = { ...state, planets: { ...state.planets, [planetId]: { ...planet,
+          pdbLevel: damage.nextLevel, pdbStatus: damage.nextStatus } } };
+      }
+      const first = pending.shift();
+      return done({ ...state, leaderContext: null, reactionContext: null, lossContext: first?.context ?? null,
+        pendingCombatLosses: first ? { selected: [], remaining: pending } : null,
+        province: p }, first ? "space.allocateLosses" : null, first?.role);
+    }
+    case "space.allocateLosses": {
+      const ids = idsOf(d["selectedUnitIds"]);
+      const eligible = idsOf(state.lossContext?.["eligibleUnitIds"]);
+      if (new Set(ids).size !== ids.length || ids.some(id => !eligible.includes(id))) return same;
+      const removed = ids.reduce((n,id) => n + (state.lossContext?.["source"] === "hyperjump" ? 1 :
+        state.lossContext?.["ground"] ? state.units[id]!.environCombat : state.units[id]!.spaceCombat ?? 0),0);
+      if (removed !== state.lossContext?.["maxFeasibleRemoval"]) return same;
+      const selected = [...(state.pendingCombatLosses?.selected ?? []), ...ids];
+      const [first,...remaining] = state.pendingCombatLosses?.remaining ?? [];
+      if (first) return done({ ...state, pendingCombatLosses: { selected, remaining }, lossContext: first.context },
+        "space.allocateLosses", first.role);
+      const next = moveProvinceStack(state, selected, [], { kind: "eliminated" });
+      const pool = { ...p.unitPoolRemaining };
+      const counts = { insurgent: { ...p.publicEliminatedUnitCountsByTemplate?.insurgent },
+        hegemony: { ...p.publicEliminatedUnitCountsByTemplate?.hegemony } };
+      for (const id of selected.flatMap(id => [id,...(state.units[id]?.loadedGroundUnitIds ?? [])])) {
+        const u = state.units[id]!;
+        pool[u.templateId] = (pool[u.templateId] ?? 0) + 1;
+        counts[u.role][u.templateId] = (counts[u.role][u.templateId] ?? 0) + 1;
+      }
+      const box = next.province!.orbits[planetId];
+      const orbits = box?.interceptionStack ? { ...next.province!.orbits, [planetId]: { ...box,
+        interceptionStack: { ...box.interceptionStack, battleResolved: true } } } : next.province!.orbits;
+      const settled = done({ ...next, province: { ...next.province, unitPoolRemaining: pool, orbits,
+        publicEliminatedUnitCountsByTemplate: counts }, lossContext: null, pendingCombatLosses: null }, null, state.activeTurnRole);
+      return { ...settled, state: reconcileCustody(settled.state, events) };
+    }
+    case "space.fleetDetachAttack": {
+      const pilot = orbit?.operatives.find(o => o.transportId === d["targetTransportId"]);
+      if (!pilot) return same;
+      const ship = state.transports?.find(t => t.id === pilot.transportId);
+      const strength = Number(ctx["detachmentStrength"] ?? Math.max(0,...fleet(oppositeRole(pilot.role)).map(u => u.spaceCombat ?? 0)));
+      const offense = state.variantFlags.shipOffenseInDefensiveEncounters && !pilot.transportDamaged &&
+        (state.pilotNavigationById[pilot.id] ?? 0) >= 1 ? ship?.offense ?? 0 : 0;
+      const effective = roll("detach") + strength - (ship?.shields ?? 0) - offense -
+        Number(!!(d["attemptBreakOff"] ?? d["withdrawRequested"]));
+      const destroyed = effective >= 6 || (effective >= 4 && pilot.transportDamaged);
+      if (effective < 4) return done(state);
+      return done(updateOperators(state, op => op.id === pilot.id ? { ...op, transportDamaged: !destroyed,
+        transportId: destroyed ? null : op.transportId } : op));
+    }
+    case "province.repairPossession": {
+      const who = (d["repairer"] as Draft)?.["operativeId"];
+      const item = String(d["itemId"]);
+      const stats = state.operativeStatsById?.[String(who)];
+      const automatic = !!state.characters?.find(c => c.id === who)?.autoRepairAllStacked;
+      const preview = previewRepairCheck({ itemKind: d["itemKind"] === "transport" ? "transport" : "possession",
+        autoRepairAllStacked: automatic, damaged: true, nonRepairable: !!state.possessions?.find(t => t.id === item)?.nonRepairable,
+        repairerNavigation: stats?.navigation ?? 0, repairerIntelligence: stats?.intelligence ?? 0, repairerIsElite: false,
+        itemAlreadyAttemptedThisPhase: p.repairedPossessionIdsThisTurn?.includes(item) ?? false });
+      if (preview.kind !== "exact" || !preview.value.eligible) return same;
+      const success = automatic || roll("repair") <= preview.value.targetNumber;
+      const items = new Set([item, ...(automatic ? idsOf(d["declaredItemIds"]) : [])]);
+      const next = success ? updateOperators(state, op => op.transportId === item ? { ...op, transportDamaged: false } : op) : state;
+      return done({ ...next, province: { ...next.province, repairedPossessionIdsThisTurn:
+        [...(p.repairedPossessionIdsThisTurn ?? []), ...items], inoperativePossessionIds:
+          (p.inoperativePossessionIds ?? []).filter(id => !success || !items.has(id)) } });
+    }
+    case "province.orbitalRescue": {
+      const prisoner = orbit?.operatives.find(o => o.role === role && o.lane === "prisoner");
+      if (!prisoner) return same;
+      const pilot = orbit?.operatives.find(o => o.id === d["pilotId"] && o.transportId === d["transportId"]);
+      const ship = state.transports?.find(t => t.id === d["transportId"]);
+      const nav = state.pilotNavigationById[String(d["pilotId"])] ?? 0;
+      if (!ship || !pilot || pilot.transportDamaged || nav < 2) return same;
+      const count = computeTransportEvasion(ship.maneuver, nav, ship.ignorePilotNavCap) + (ship.offense ?? 0);
+      const draw = [...(state.deck?.drawPile ?? [])], discard = [...(state.deck?.outsideDrawPile ?? [])];
+      let matched = false;
+      for (let i = 0; i < count && draw.length; i++) {
+        const index = state.deck?.shuffled && draw.length > 1 ? chance.resolve(makeDieRollNode("rescue_" + i,draw.length)) - 1 : 0;
+        const card = draw.splice(index,1)[0]!;
+        discard.push(card);
+        matched = matched || Object.values(state.actionCardLettersById?.[card] ?? {}).some(letters => letters.includes("J"));
+      }
+      const mishap = matched ? 0 : roll("rescue_mishap");
+      const members = [pilot.id, ...idsOf(d["passengerIds"])];
+      events.push({ kind: "mission.orbital_rescue", data: { planetId, matched, mishapDie: mishap || null } });
+      const next = updateOperators(state, op => {
+        if (op === prisoner && matched) return { ...op, lane: "mission_stack", guardedById: null, transportId: ship.id };
+        if (!members.includes(op.id)) return op;
+        return { ...op, actedThisTurn: true, ...(op === pilot && mishap === 4 && { transportDamaged: true }),
+          ...(mishap >= 5 && { transportId: null, lane: mishap === 5 ? "prisoner" : "eliminated",
+            guardedById: mishap === 5 ? prisoner.guardedById : null }) };
+      });
+      return done({ ...next, deck: state.deck && { ...state.deck, drawPile: draw, outsideDrawPile: discard,
+        discardPileCount: state.deck.discardPileCount + state.deck.drawPile.length - draw.length } });
+    }
+    case "hq.initiateRelocation": {
+      if (d["relocate"] === false) return advancePhaseStep(state, chance, events);
+      const hq = state.hq, pilot = String(d["pilotId"]), ship = String(d["transportId"]);
+      const target = state.environs[String(d["destinationEnvironId"])];
+      const cost = getHqRelocationCost("province");
+      if (!target || !hq.locationPlanetId || hq.destroyed || hq.cooldownRemainingPlayerTurns ||
+          hq.mode !== "relocatable_extension" || fp.insurgent < cost) return same;
+      const owner = state.environs[hq.locationEnvironId!]?.operatives.find(o => o.id === pilot);
+      const departureOutcome = courierEncounter(state,hq.locationPlanetId,pilot,ship,!!owner?.detected,
+        !!d["attemptBreakOffOnDeparture"], chance);
+      const departureDetected = departureOutcome !== "undetected";
+      const seq = hq.nextFactSeq ?? p.nextFactSeq ?? hq.immutableFacts.length + 1;
+      const facts = departureDetected ? [...hq.immutableFacts,createTransportSighting(seq,"departure",state.turn,
+        p.clock.playerTurnOrdinal,hq.locationPlanetId)] : hq.immutableFacts;
+      const sameSystem = state.encounterSystems?.some(s => s.planets.some(w => w.id === hq.locationPlanetId) &&
+        s.planets.some(w => w.id === target.planetId));
+      events.push({ kind: "hq.relocation_initiated", data: { departureDetected } });
+      return done({ ...state, economy: debit(cost), hq: { ...hq, departureDetected, departureOutcome,
+        immutableFacts: facts, nextFactSeq: seq + Number(departureDetected),
+        cooldownRemainingPlayerTurns: getHqCooldownConfig("province",state.ruleset).normalCooldown,
+        insurgentPrivateBalance: fp.insurgent - cost, inTransitDestinationEnvironId: target.id,
+        inTransitDestinationPlanetId: target.planetId, inTransitCourierPilotId: pilot, inTransitCourierTransportId: ship,
+        interruptedPendingCheckpoint: departureOutcome === "destroyed", attemptBreakOffOnArrival: !!d["attemptBreakOffOnArrival"],
+        courierAlreadyDetected: !!sameSystem && (departureDetected || !!owner?.detected) } });
+    }
+    case "hq.sweep": {
+      const env = state.environs[String(d["environId"])];
+      const key = env?.id + "::" + d["mode"];
+      if (!env || p.hqSearchGroupsUsedThisPhase?.includes(key)) return same;
+      const military = d["mode"] === "military";
+      const forces = env.unitIds.map(id => state.units[id]!).filter(u => u.role === "hegemony");
+      const ordinary = forces.filter(u => u.unitClass !== "specialist_ambush");
+      const searchers = idsOf(d["operativeIds"]);
+      const activation = activateDeclarations(state, idsOf(d["declaredItemIds"]), "on_search_attempt", chance, events);
+      state = activation.state;
+      const bonus = activation.selectedModes.flatMap(m => m.mode.effects).reduce((sum,e) => sum +
+        (e.kind === "modify_stat" && (e.stat === "search" || e.stat === "intelligence") ? e.delta : 0),0);
+      const strength = military ? ordinary.length ? ordinary.reduce((n,u) => n + u.environCombat,0) : forces.length :
+        searchers.reduce((n,id) => n + (state.operativeStatsById?.[id]?.intelligence ?? state.operativeIntelligenceById?.[id] ?? 0),0);
+      const config = getHqCooldownConfig("province", state.ruleset);
+      const publicSearchStrength = strength + bonus + (env.searchModifier ?? 0);
+      if (military) events.push({ kind: "military.hq_sweep_strength_revealed", data: { environId: env.id, strength,
+        units: forces.map(u => ({ unitId: u.id, templateId: u.templateId, environCombat: u.environCombat })) } });
+      const cell = lookupSearchCell(publicSearchStrength, (env.hidingCapacity ?? 0) + config.concealmentModifier, state.tableOverrides);
+      const { found } = resolveSearchCheck(cell, cell.consumesRng ? roll("sweep") : undefined);
+      const hq = state.hq, seq = hq.nextFactSeq ?? p.nextFactSeq ?? hq.immutableFacts.length + 1;
+      const result = resolveHqSweepResult(seq,{ found, hqPresent: !hq.destroyed && hq.locationEnvironId === env.id,
+        environId: env.id, planetId: env.planetId, publicSearchStrength, turn: state.turn, playerTurnOrdinal: p.clock.playerTurnOrdinal });
+      const destroyed = result.found && military && !env.unitIds.some(id => state.units[id]?.role === "insurgent");
+      const operatives = applyMissionStackContagion(state.environs[env.id]!.operatives.map(op =>
+        searchers.includes(op.id) ? { ...op, detected: true } : op), "hegemony");
+      return done({ ...state, environs: { ...state.environs, [env.id]: { ...env, operatives } },
+        province: { ...state.province, hqSearchGroupsUsedThisPhase: [...(p.hqSearchGroupsUsedThisPhase ?? []), key],
+          searchersConsumedThisPhase: [...(p.searchersConsumedThisPhase ?? []), ...searchers] },
+        hq: { ...hq, nextFactSeq: seq+1, immutableFacts: [...hq.immutableFacts, result.emittedFact],
+          ...(result.found && { hqRevealed: true, interruptedPendingCheckpoint: !!hq.inTransitDestinationEnvironId }),
+          ...(destroyed && { destroyed: true, locationEnvironId: null, locationPlanetId: null }) } });
+    }
+    default: return undefined;
+  }
+}
+
+function stepCore<S extends RulesState>(
   state: S,
   action: ActionPayload,
   chance: ChanceSource,
@@ -1562,7 +2552,7 @@ export function step<S extends RulesState>(
           return true;
         };
         if (Array.isArray(data["unitPlacements"])) for (const p of data["unitPlacements"]) place(p.unitId, p.environId);
-        for (const id of [...pool.keys()].sort()) allowed.some(eid => place(id, eid));
+        for (const id of state.tier === "province" ? pool.keys() : [...pool.keys()].sort()) allowed.some(eid => place(id, eid));
         const dest = allowed[0];
         if (dest) {
           const moving = Object.values(environs).flatMap(e => e.operatives)
@@ -1586,6 +2576,8 @@ export function step<S extends RulesState>(
       }
       const kind = placing && role === "hegemony" ? "setup.placeForces" :
         placing && Array.isArray(items) && items.length && operativeIds.length ? "setup.assignPossessions" : null;
+      if (!kind && state.tier === "province") return advancePhaseStep({ ...state, units, environs,
+        setupPool: [], rewardContext: null, phase: "setup_characters_possessions" }, chance, events);
       return { state: { ...state, units, environs, setupPool: [], obsSeq: state.obsSeq + 1,
         activeTurnRole: "insurgent", phase: kind ? state.phase : "turn_start_heal",
         activeDecisionKind: kind, hasActiveDecision: !!kind, activeDecisionOwnerRole: "insurgent",
@@ -1715,7 +2707,7 @@ export function step<S extends RulesState>(
       const ctx = state.itemResponseContext ?? {};
       const role = state.activeDecisionOwnerRole ?? state.viewerRole;
       const id = data["possessionId"];
-      const mode = data["pass"] ? undefined :
+      const mode = data["pass"] || !operable(state,String(id)) ? undefined :
         state.possessions?.find(p => p.id === id)?.modes.find(m => m.id === data["modeId"]);
       const environs = { ...state.environs };
       const ownerEnv = typeof id === "string" ? Object.values(environs).find(e =>
@@ -1728,16 +2720,12 @@ export function step<S extends RulesState>(
       let ignored = false;
       let negated = false;
       if (mode && owner && ownerEnv) {
-        let spent = mode.durability.kind === "single_use";
-        if (mode.durability.kind === "breakdown" && mode.durability.rollCadence === "per_use") {
-          const roll = chance.resolve(makeDieRollNode("item_breakdown_" + id, 6));
-          const brokeDown = mode.durability.failOn.includes(roll);
-          spent = brokeDown && mode.durability.returnToDeck;
-          events.push({ kind: "possession.breakdown_roll", data: { possessionId: id, modeId: mode.id, roll, brokeDown } });
-        }
+        const { state: activated, spent } = activateItem(next, String(id), mode.id, mode.durability, chance, events, "item");
+        next = activated;
         if (spent) {
           const ownedPossessionIds = owner.ownedPossessionIds!.filter(pid => pid !== id);
           environs[ownerEnv.id] = { ...ownerEnv, operatives: ownerEnv.operatives.map(op => op !== owner ? op :
+            state.tier === "province" ? stripPossession(op,String(id)) :
             { ...op, ownedPossessionIds, possessionCount: op.possessionCount === null ? null : ownedPossessionIds.length }) };
         }
         for (const effect of mode.effects) {
@@ -1752,7 +2740,8 @@ export function step<S extends RulesState>(
                 o.role !== role && !o.disabledThisPhase && (o.lane === "military_stack" ||
                   (o.lane === "mission_stack" && (!effect.targetFilter.detected || o.detected)))));
             const target = candidates.find(o => o.id === data["targetOperativeId"]) ??
-              candidates.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)[0];
+              (state.tier === "province" ? orderedOperatives(state,candidates) :
+                candidates.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0];
             const targetEnv = target?.environId ? environs[target.environId] : undefined;
             if (targetEnv) environs[targetEnv.id] = { ...targetEnv, operatives: targetEnv.operatives.map(o =>
               o === target ? { ...o, disabledThisPhase: true } : o) };
@@ -1780,6 +2769,12 @@ export function step<S extends RulesState>(
           }
         }
       }
+      const optOut = data["optOutTriggerKey"] ?? (data["optOut"] ? ctx["triggerKey"] : null);
+      if (state.tier === "province" && next.province && typeof optOut === "string" && optOut === ctx["triggerKey"]) {
+        const prior = next.province.itemRespondOptOutsByRole;
+        next = { ...next, province: { ...next.province, itemRespondOptOutsByRole:
+          { ...prior, [role]: [...new Set([...(prior?.[role] ?? []), optOut])] } } };
+      }
       events.push({ kind: "item.responded", data: { environId: envId, pass: !!data["pass"], ignored, negated } });
       const resume = (follow: ActionPayload) => {
         const result = step(next, follow, chance);
@@ -1792,7 +2787,8 @@ export function step<S extends RulesState>(
       if (env && ctx["triggerKey"] === "combat:round_gt_1") {
         return { state: { ...next, hasActiveDecision: true, activeDecisionKind: "opcombat.posture",
           activeDecisionOwnerRole: role, activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
-          operativeCombatContext: ctx }, events, terminal: false, outcome: null };
+          operativeCombatContext: state.tier === "province" ? { ...state.province?.operativeCombatContinuation,
+            ...state.operativeCombatContext, ...ctx } : ctx }, events, terminal: false, outcome: null };
       }
       if (env && ctx["trigger"] === "on_action_card_drawn" && state.pendingMissionCard) {
         const key = data["optOutTriggerKey"] ?? (data["optOut"] ? ctx["triggerKey"] : null);
@@ -1924,7 +2920,10 @@ export function step<S extends RulesState>(
         : op.transportId === ship ? { ...op, transportId: null, transportDamaged: false } : op);
       const next: S = { ...state, ...clearDecisionMetadata(state), prisonerContext: null, obsSeq: state.obsSeq + 1,
         environs: { ...state.environs, [env.id]: { ...env, operatives } } };
-      return { state: reconcileCustody(next, events), events, terminal: false, outcome: null };
+      const stabilized = reconcileCustody(next, events);
+      if (state.tier === "province" && state.province?.missionSelectionContinuation?.stage === "resolving" && !state.missionDraw)
+        return resumeProvinceMissions(stabilized, chance, events);
+      return { state: stabilized, events, terminal: false, outcome: null };
     }
     case "custody.assignGuard": {
       const ctx = state.prisonerContext;
@@ -1936,7 +2935,10 @@ export function step<S extends RulesState>(
       const operatives = env.operatives.map(o => o.id === data["prisonerId"] ? { ...o, guardedById: guard } : o);
       const next: S = { ...state, ...clearDecisionMetadata(state), prisonerContext: null, obsSeq: state.obsSeq + 1,
         environs: { ...state.environs, [env.id]: { ...env, operatives } } };
-      return { state: reconcileCustody(next, events), events, terminal: false, outcome: null };
+      const stabilized = reconcileCustody(next, events);
+      if (state.tier === "province" && state.province?.missionSelectionContinuation?.stage === "resolving" && !state.missionDraw)
+        return resumeProvinceMissions(stabilized, chance, events);
+      return { state: stabilized, events, terminal: false, outcome: null };
     }
     case "ops.reorganize": {
       const environs = { ...state.environs };
@@ -2169,7 +3171,7 @@ export function step<S extends RulesState>(
           const evasion = typeof data["evasion"] === "number" ? data["evasion"] : 3;
           const declared = data["declaredItemIds"];
           const effectivePdbDelta = detectionBaseDelta(state.possessions ?? [], Array.isArray(declared)
-            ? declared.filter(id => sameRoleOps.some(op => op.ownedPossessionIds?.includes(id))) : []);
+            ? declared.filter(id => operable(state,id) && sameRoleOps.some(op => op.ownedPossessionIds?.includes(id))) : []);
           const ship = departingShip;
           const shipStats = ship ? state.transportStatsById[ship] : undefined;
           const navigation = usedPilotId ? state.pilotNavigationById[usedPilotId] : undefined;
@@ -2480,22 +3482,39 @@ export function step<S extends RulesState>(
       const unitIds = [...env.unitIds];
       const withheld = [...(state.withheldRebels ?? [])];
       let fp = placement.availableFp;
-      let count = unitIds.filter(id => units[id]?.role === "insurgent").length;
-      for (const templateId of ids) {
-        const tpl = state.unitTemplates?.find(t => t.id === templateId && t.role === "insurgent" &&
-          (!t.environAffinity || t.environAffinity === env.environType));
+      const province = state.tier === "province" && state.province;
+      const pool = { ...state.province?.unitPoolRemaining };
+      let count = province ? stacking(state, env.id, "insurgent") : unitIds.filter(id => units[id]?.role === "insurgent").length;
+      const ordered = province ? (state.unitTemplates ?? []).flatMap(t => ids.filter(id => id === t.id)) : ids;
+      if (ordered.length !== ids.length) return { state, events, terminal: false, outcome: null };
+      for (const templateId of ordered) {
+        const base = state.unitTemplates?.find(t => t.id === templateId && t.role === "insurgent" &&
+          (province || !t.environAffinity || t.environAffinity === env.environType));
+        const tpl = province && base ? resolveEffectiveUnitTemplate(base, "province") : base;
+        if (province && tpl) {
+          if (!templateSupportsEnvironType(tpl, env.environType as EnvironType) || (pool[tpl.id] ?? 0) < 1)
+            return { state, events, terminal: false, outcome: null };
+          pool[tpl.id]!--;
+        }
         if (!tpl || tpl.forcePointCost > fp) return { state, events, terminal: false, outcome: null };
         fp -= tpl.forcePointCost;
         const id = "reb_" + state.obsSeq + "_" + (unitIds.length + withheld.length);
         const unit: RulesUnitState = { id, templateId: tpl.id, role: "insurgent", environId: env.id,
           environCombat: tpl.environCombat, mobile: tpl.mobile, revealed: true,
           ...(tpl.environAffinity && { environAffinity: tpl.environAffinity }) };
-        if (count++ >= (env.size ?? Infinity)) withheld.push(unit);
+        if (province) {
+          const placed = { ...unit, spaceCombat: tpl.spaceCombat, ...(tpl.unitClass && { unitClass: tpl.unitClass }),
+            creationOrdinal: Object.keys(units).length + withheld.length + 1 };
+          if (tpl.unitClass !== "specialist_ambush" && count++ >= (env.size ?? Infinity))
+            withheld.push({ ...placed, status: "withheld" });
+          else { units[id] = { ...placed, status: "on_map" }; unitIds.push(id); }
+        } else if (count++ >= (env.size ?? Infinity)) withheld.push(unit);
         else { units[id] = unit; unitIds.push(id); }
       }
       const contested = unitIds.length > env.unitIds.length && env.unitIds.some(id => units[id]?.role === "hegemony");
       events.push({ kind: "rebellion.purchased", data: { environId: env.id, spentFp: placement.availableFp - fp } });
       return continueRebellion<S>({ ...state, units, withheldRebels: withheld,
+        ...(province && { province: { ...province, unitPoolRemaining: pool } }),
         environs: { ...state.environs, [env.id]: { ...env, unitIds } },
         rebellion: { ...spawn, placements: spawn.placements.slice(1),
           battles: contested ? [...spawn.battles, env.id] : spawn.battles } }, chance, events);
@@ -2551,6 +3570,7 @@ export function step<S extends RulesState>(
           events, terminal: false, outcome: null };
       }
       if ((battle.attackerLeaderId || battle.defenderLeaderId) &&
+          !(state.tier === "province" && state.province?.itemRespondOptOutsByRole?.insurgent?.includes("military:leaders_named")) &&
           Object.values(next.environs).some(e => e.planetId === env.planetId && e.operatives.some(op =>
             op.role === "insurgent" && !op.disabledThisPhase && (op.lane === "mission_stack" || op.lane === "military_stack")))) {
         return { state: { ...next, ...decision, activeDecisionKind: "item.respond", activeDecisionOwnerRole: "insurgent",
@@ -2636,7 +3656,7 @@ export function step<S extends RulesState>(
       const hegUnits: RulesUnitState[] = [];
       for (const uid of env.unitIds) {
         const u = state.units[uid];
-        if (u === undefined) continue;
+        if (u === undefined || (state.tier === "province" && u.unitClass === "specialist_ambush")) continue;
         if (u.role === "insurgent") insUnits.push(u);
         else hegUnits.push(u);
       }
@@ -2668,13 +3688,15 @@ export function step<S extends RulesState>(
       const defenderUnits = attackerRole === "insurgent" ? hegUnits : insUnits;
 
       const attackerStrength = Math.max(
-        1,
+        state.tier === "province" ? 0 : 1,
         attackerUnits.reduce((sum, u) => sum + Math.max(0, u.environCombat), 0),
       );
       const defenderStrength = Math.max(
-        1,
+        state.tier === "province" ? 0 : 1,
         defenderUnits.reduce((sum, u) => sum + Math.max(0, u.environCombat), 0),
       );
+
+      if (!attackerStrength || !defenderStrength) return { state, events, terminal: false, outcome: null };
 
       // Compute best military-stack leader rating per role for CRT leadership & terrain checks (5068790372)
       const leaders: Partial<Record<Role, string>> = {};
@@ -2702,19 +3724,24 @@ export function step<S extends RulesState>(
           insUnits.some(unit => unit.environAffinity === env.environType),
         environActionSection: env.actionSection ?? "urban",
         hegemonyHasLeader: hegLeaderRating > 0,
+        ...(state.tier === "province" && { hegemonyHasElite: hegUnits.some(u => u.unitClass === "elite") }),
         isRebellionCombat: state.rebellion?.inCombat === true,
         insurgentHasLeader: insLeaderRating > 0,
       });
 
-      // Resolve BOTH attacker and defender losses from a SINGLE CRT roll (5068510482, 6 branches).
+      const provinceCombat = state.tier === "province";
       const combatRoll = chance.resolve(makeDieRollNode(`combat_${environId}`, 6));
       const crtCell = lookupMilitaryCrtCell(
         profile.finalColumnIndex,
         combatRoll,
-        state.tableOverrides,
+        state.tableOverrides, provinceCombat ? "province_strict" : "legacy",
       );
-      const defenderLossPoints = crtCell.defenderLoss;
-      const attackerLossPoints = crtCell.attackerLoss;
+      const defenderRoll = provinceCombat ? chance.resolve(makeDieRollNode("combat_defender_" + environId, 6)) : combatRoll;
+      const scale = provinceCombat ? provinceLossMultiplier(BigInt(attackerStrength) + BigInt(defenderStrength),
+        state.variantFlags.largeBattleCasualtyScaling, !!data["determinedAssault"]) : 1;
+      const defenderLossPoints = crtCell.defenderLoss * scale;
+      const attackerLossPoints = (provinceCombat ? lookupMilitaryCrtCell(profile.finalColumnIndex, defenderRoll,
+        state.tableOverrides, "province_strict") : crtCell).attackerLoss * scale;
 
       const nextUnits: Record<UnitId, RulesUnitState> = { ...state.units };
       const allocations = (["insurgent", "hegemony"] as const).flatMap(role => {
@@ -2778,6 +3805,7 @@ export function step<S extends RulesState>(
           attackerRole,
           columnKey: profile.finalColumnKey,
           combatRoll,
+          ...(provinceCombat && { attackerRoll: combatRoll, defenderRoll }),
           attackerLossPoints,
           defenderLossPoints,
           pendingLossRoles: allocations.map(a => a.role),
@@ -2815,7 +3843,7 @@ export function step<S extends RulesState>(
           }
           if (
             (medicId !== undefined && op.id === medicId) ||
-            (possessionId !== undefined && op.ownedPossessionIds?.includes(possessionId))
+            (possessionId !== undefined && operable(state,possessionId) && op.ownedPossessionIds?.includes(possessionId))
           ) {
             healerEnvId = eid;
             healerRole = op.role;
@@ -2832,28 +3860,24 @@ export function step<S extends RulesState>(
         const env = state.environs[healerEnvId]!;
         const durability = possessionId === undefined ? undefined :
           state.possessions?.find(p => p.id === possessionId)?.modes.find(m => m.id === data["modeId"])?.durability;
-        let spent = durability?.kind === "single_use";
-        if (durability?.kind === "breakdown" && durability.rollCadence === "per_use") {
-          const roll = chance.resolve(makeDieRollNode("healing_breakdown_" + possessionId, 6));
-          const brokeDown = durability.failOn.includes(roll);
-          spent = brokeDown && durability.returnToDeck;
-          events.push({ kind: "possession.breakdown_roll", data: {
-            possessionId, modeId: data["modeId"], roll, brokeDown,
-          } });
-        }
+        const use = durability && possessionId ? activateItem(state, possessionId, String(data["modeId"]), durability,
+          chance, events, "healing") : { state, spent: false };
+        const spent = use.spent;
+        workingState = use.state;
         const healedIds: string[] = [];
         const nextOps = env.operatives.map((op) => {
           const heals = op.role === healerRole && op.lane === healerLane && op.wounds > 0;
           if (heals) healedIds.push(op.id);
           const healed = heals ? { ...op, wounds: 0 } : op;
           if (!spent || op.id !== healerId || !op.ownedPossessionIds) return healed;
+          if (state.tier === "province") return stripPossession(healed, possessionId!);
           const ownedPossessionIds = op.ownedPossessionIds.filter(id => id !== possessionId);
           return { ...healed, ownedPossessionIds,
             possessionCount: op.possessionCount === null ? null : ownedPossessionIds.length };
         });
         if (spent || healedIds.length > 0) {
           workingState = {
-            ...state,
+            ...workingState,
             environs: {
               ...state.environs,
               [healerEnvId]: { ...env, operatives: nextOps },
@@ -3035,6 +4059,11 @@ export function step<S extends RulesState>(
             milSum += Math.max(0, u.environCombat);
           }
         }
+        if (state.tier === "province") {
+          const units = env.unitIds.map(id => state.units[id]!).filter(u => u.role === searchingRole);
+          const ordinary = units.filter(u => u.unitClass !== "specialist_ambush");
+          milSum = ordinary.length ? ordinary.reduce((sum,u) => sum + u.environCombat,0) : units.length;
+        }
         // 5069412722: Include selected leader's leadership rating in military search strength
         const leaderId = typeof data["leaderId"] === "string" ? data["leaderId"] : null;
         if (leaderId !== null) {
@@ -3068,16 +4097,25 @@ export function step<S extends RulesState>(
         computedSearchValue = opSum + (action.type === "hq.sweep" ? env.searchModifier ?? 0 : 0);
       }
 
+      if (state.tier === "province" && env && responding) {
+        const activation = activateDeclarations(state, idsOf(state.searchResponseContext?.["declaredItemIds"]),
+          "on_search_attempt", chance, events);
+        state = activation.state;
+        for (const { mode } of activation.selectedModes) for (const e of mode.effects) {
+          if (e.kind === "modify_stat" && (e.stat === "intelligence" || e.stat === "search")) computedSearchValue += e.delta;
+        }
+      }
       const group = env?.missionGroups.find(g => g.id === data["targetGroupId"]);
-      const hidingOps = env?.operatives.filter(op => op.role !== searchingRole && op.lane === "mission_stack" &&
+      const hidingOps = state.environs[environId]?.operatives.filter(op => op.role !== searchingRole && op.lane === "mission_stack" &&
         (!group?.memberIds || group.memberIds.includes(op.id))) ?? [];
       let hidingBonus = 0;
       let forceIntelligence = 0;
       const ownerIntelligence = new Map<string, number>();
       const spentItems = new Set<string>();
       const declared = responding ? action.data?.["declaredItemIds"] : undefined;
-      const declaredItemIds = Array.isArray(declared) ? [...new Set(declared.filter((id): id is string =>
-        typeof id === "string" && hidingOps.some(op => !op.disabledThisPhase && op.ownedPossessionIds?.includes(id))))] : [];
+      let declaredItemIds = Array.isArray(declared) ? [...new Set(declared.filter((id): id is string =>
+        typeof id === "string" && operable(state,id) && hidingOps.some(op => !op.disabledThisPhase && op.ownedPossessionIds?.includes(id))))] : [];
+      if (state.tier === "province") declaredItemIds = (state.possessions ?? []).map(item => item.id).filter(id => declaredItemIds.includes(id));
       for (const id of declaredItemIds) {
         const def = state.possessions?.find(p => p.id === id);
         for (const mode of def?.modes ?? []) {
@@ -3096,12 +4134,10 @@ export function step<S extends RulesState>(
         }
         const mode = def?.modes.find(m => m.trigger === "on_search_attempt");
         const durability = mode?.durability;
-        if (durability?.kind === "single_use") spentItems.add(id);
-        if (mode && durability?.kind === "breakdown" && durability.rollCadence === "per_use") {
-          const roll = chance.resolve(makeDieRollNode("search_breakdown_" + id, 6));
-          const brokeDown = durability.failOn.includes(roll);
-          if (brokeDown && durability.returnToDeck) spentItems.add(id);
-          events.push({ kind: "possession.breakdown_roll", data: { possessionId: id, modeId: mode.id, roll, brokeDown } });
+        if (mode && durability) {
+          const use = activateItem(state, id, mode.id, durability, chance, events, "search");
+          state = use.state;
+          if (use.spent) spentItems.add(id);
         }
       }
       let computedHidingValue: number;
@@ -3194,9 +4230,10 @@ export function step<S extends RulesState>(
       }
 
       let nextUnits = state.units;
-      let nextOps = env.operatives;
+      let nextOps = state.tier === "province" ? state.environs[env.id]!.operatives : env.operatives;
       if (spentItems.size) nextOps = nextOps.map(op => {
         if (!op.ownedPossessionIds?.some(id => spentItems.has(id))) return op;
+        if (state.tier === "province") return [...spentItems].reduce((o,id) => o.ownedPossessionIds?.includes(id) ? stripPossession(o,id) : o,op);
         const ownedPossessionIds = op.ownedPossessionIds.filter(id => !spentItems.has(id));
         return { ...op, ownedPossessionIds, possessionCount: op.possessionCount === null ? null : ownedPossessionIds.length };
       });
@@ -3266,7 +4303,7 @@ export function step<S extends RulesState>(
                 (op.lane === "mission_stack" || op.lane === "military_stack") &&
                 (!selectedSearcherIds || selectedSearcherIds.has(op.id))).map(op => op.id),
             defenderIds,
-            declaredDefenderItemIds: declaredItemIds,
+            ...(state.tier !== "province" && { declaredDefenderItemIds: declaredItemIds }),
           },
         }),
       } as S;
@@ -3532,7 +4569,9 @@ export function step<S extends RulesState>(
       const role = state.activeTurnRole;
       const assignments = Array.isArray(data["assignments"]) ? data["assignments"] : [data];
       for (const assignment of assignments) {
-        const env = environs[assignment?.environId];
+        const selected = state.tier === "province" ? state.province?.missionSelectionContinuation?.selectedEnvironId : null;
+        const env = environs[assignment?.environId ?? selected];
+        if (selected && env?.id !== selected) continue;
         if (!env || typeof assignment.missionCode !== "string") continue;
         const { missionCode } = assignment;
         if (state.missionDefsByKey && !state.missionDefsByKey[role + ":" + missionCode]) continue;
@@ -3544,25 +4583,49 @@ export function step<S extends RulesState>(
           op.role === role && op.lane === "mission_stack" && !op.disabledThisPhase &&
           (assignment.memberIds === undefined || assignment.memberIds.includes(op.id)) &&
           !active.some(g => g.memberIds.includes(op.id))).map(op => op.id);
-        if (!isCamp && !memberIds.length) continue;
+        if (!isCamp && !memberIds.length && !(state.tier === "province" && assignment.sovereignIds?.length)) continue;
         const target = missionCode === "A" ? env.operatives.find(op =>
           op.role !== role && (op.lane === "military_stack" || (op.lane === "mission_stack" && op.detected)) &&
           (assignment.targetOperativeId == null || assignment.targetOperativeId === op.id)) : undefined;
         if (missionCode === "A" && !target) continue;
         const declared = assignment.declaredPossessionIds ?? assignment.declaredItemIds;
-        const declaredPossessionIds = Array.isArray(declared) ? [...new Set(declared.filter(id =>
+        const declaredPossessionIds = Array.isArray(declared) ? [...new Set(declared.filter(id => operable(state,id) &&
           env.operatives.some(op => memberIds.includes(op.id) && op.ownedPossessionIds?.includes(id))))] : [];
+        const def = state.missionDefsByKey?.[role + ":" + missionCode];
+        const missionDefId = assignment.missionDefId ?? (def && "id" in def ? def.id : undefined);
         const group = {
+          ...(state.tier === "province" && { creationRank: env.missionGroups.length + 1,
+            ...(assignment.sovereignIds && { sovereignIds: assignment.sovereignIds }),
+            ...(missionDefId && { missionDefId }) }),
           ...(declaredPossessionIds.length && { declaredPossessionIds }),
           ...(target && { targetOperativeId: target.id }),
           id: ["sim", state.obsSeq, role, env.id, missionCode].join("_"),
           role, environId: env.id, missionCode, memberIds, isCamp,
           accumulatedLetters: 0, aborted: false,
         };
-        environs[env.id] = { ...env, missionGroups: [...env.missionGroups, group] };
+        environs[env.id] = { ...env, missionGroups: [...env.missionGroups, group],
+          ...(state.tier === "province" && { operatives: env.operatives.map(o =>
+            memberIds.includes(o.id) ? { ...o, actedThisTurn: true } : o) }) };
         events.push({ kind: "missions.assigned", data: { groupId: group.id, environId: env.id } });
       }
-      const assigned = { ...state, environs } as S;
+      const assignedSovereigns = state.tier === "province" ? new Set(assignments.flatMap(a => idsOf(a?.sovereignIds))) : null;
+      const assigned = { ...state, environs, ...(assignedSovereigns?.size && state.province && {
+        province: { ...state.province, sovereigns: state.province.sovereigns.map(s => assignedSovereigns.has(s.sovereignId)
+          ? { ...s, performedActiveActionThisTurn: true } : s) } }) } as S;
+      const selection = state.province?.missionSelectionContinuation;
+      if (state.tier === "province" && state.province && selection?.selectedEnvironId) {
+        const id = selection.selectedEnvironId;
+        const area = environs[id]!;
+        if (!area.missionGroups.some(g => g.role === role && !g.aborted)) {
+          if (assignments.length && !data["pass"] && (selection.assignRetryCount ?? 0) < 3) return { state: { ...state, obsSeq: state.obsSeq + 1,
+            province: { ...state.province, missionSelectionContinuation: { ...selection,
+              assignRetryCount: (selection.assignRetryCount ?? 0) + 1 } } }, events, terminal: false, outcome: null };
+          return resumeProvinceMissions({ ...assigned, ...clearDecisionMetadata(state), obsSeq: state.obsSeq + 1,
+            province: { ...state.province, missionSelectionContinuation: { ...selection,
+              completedEnvironIds: [...(selection.completedEnvironIds ?? []), id] } } }, chance, events);
+        }
+        return beginProvinceDraw(assigned, area, events);
+      }
       if (!Object.values(environs).some(env => env.missionGroups.some(g => g.role === role && !g.aborted))) {
         return advancePhaseStep(assigned, chance, events);
       }
@@ -3575,6 +4638,22 @@ export function step<S extends RulesState>(
     case "missions.chooseEnviron": {
       const id = data["environId"];
       const env = typeof id === "string" ? state.environs[id] : undefined;
+      if (state.tier === "province" && data["pass"] && !state.missionDraw) return advancePhaseStep(state, chance, events);
+      if (state.tier === "province" && state.province && env && !state.missionDraw) {
+        const selection = state.province.missionSelectionContinuation;
+        const allowed = selection?.eligibleEnvironIds ?? selection?.remainingEnvironIds;
+        if ((selection?.stage !== "resolve_existing" && selection?.completedEnvironIds?.includes(env.id)) ||
+            (allowed?.length && !allowed.includes(env.id)))
+          return { state, events, terminal: false, outcome: null };
+        if (env.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted))
+          return beginProvinceDraw(state, env, events);
+        if (selection?.stage === "resolve_existing") return { state, events, terminal: false, outcome: null };
+        return { state: { ...state, obsSeq: state.obsSeq + 1, hasActiveDecision: true,
+          activeDecisionOwnerRole: state.activeTurnRole, activeDecisionKind: "missions.assign",
+          activeDecisionOrdinal: (state.activeDecisionOrdinal ?? 0) + 1,
+          province: { ...state.province, missionSelectionContinuation: { ...selection, stage: "assign_environ",
+            selectedEnvironId: env.id, assignRetryCount: 0 } } }, events, terminal: false, outcome: null };
+      }
       if (state.missionDraw || !env?.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted)) {
         return { state, events, terminal: false, outcome: null };
       }
@@ -3592,6 +4671,19 @@ export function step<S extends RulesState>(
 
     case "missions.chooseTarget": {
       const context = state.optionContext;
+      if (state.tier === "province" && state.pendingEffectChoice?.unitEffect) {
+        const pending = state.pendingEffectChoice;
+        const outcome = pending.stage === "outcome";
+        const prior = outcome ? { ...state, pendingEffectChoice: { ...pending, remaining: [] } } : state;
+        const next = resumeProvinceUnitTargets<S>(prior, data, chance, events, step);
+        if (next === prior) return { state, events, terminal: false, outcome: null };
+        if (next.hasActiveDecision) return { state: { ...next, obsSeq: state.obsSeq + 1 }, events, terminal: false, outcome: null };
+        const resumed = outcome ? step<S>({ ...next, pendingEffectChoice: pending, optionContext: context },
+          { type: "missions.drawOrStop", data: { decision: "letters", environId: context?.["environId"] } }, chance)
+          : step(next, { type: "missions.drawOrStop", data: { environId: context?.["environId"],
+            decision: state.pendingMissionCard ? "letters" : "stop" } }, chance);
+        return { ...resumed, events: [...events, ...resumed.events] };
+      }
       const id = data["targetId"];
       const eligible = context?.["eligibleTargetIds"];
       const env = state.environs[String(context?.["environId"])];
@@ -3646,9 +4738,11 @@ export function step<S extends RulesState>(
     case "missions.bonusOrder":
     case "missions.bankOrContinue":
     case "missions.drawOrStop": {
-      const rescued = action.type === "missions.drawOrStop" && state.optionContext?.["targetKind"] === "prisoner" &&
+      const resumedTarget = action.type === "missions.drawOrStop" &&
+        (state.optionContext?.["targetKind"] === "prisoner" ||
+          (state.tier === "province" && state.optionContext?.["targetKind"] === "unit")) &&
         state.pendingEffectChoice?.stage === "outcome";
-      const option = action.type === "event.chooseOption" || rescued ? state.optionContext : null;
+      const option = action.type === "event.chooseOption" || resumedTarget ? state.optionContext : null;
       const selected = data["optionId"];
       if (action.type === "event.chooseOption" && (!option || typeof selected !== "string" ||
           !Array.isArray(option["options"]) || !option["options"].includes(selected))) {
@@ -3673,7 +4767,7 @@ export function step<S extends RulesState>(
           state = { ...state, environs: { ...state.environs,
             [env.id]: { ...env, missionGroups: [group, ...env.missionGroups] } } };
         }
-        if (!rescued) state = { ...state, optionContext: { ...option, selected } };
+        if (!resumedTarget) state = { ...state, optionContext: { ...option, selected } };
       }
       const bonus = action.type === "missions.bonusOrder";
       const banking = action.type === "missions.bankOrContinue";
@@ -3682,7 +4776,7 @@ export function step<S extends RulesState>(
           const def = state.missionDefsByKey?.[group.role + ":" + group.missionCode];
           return group.role === state.activeTurnRole && !group.aborted &&
             def?.multiLetterBehavior === "bank_or_continue" &&
-            group.accumulatedLetters >= def.minLetters && group.accumulatedLetters < def.maxLetters;
+            group.accumulatedLetters >= resolveEffectiveMissionMinLetters(state, group, def.minLetters) && group.accumulatedLetters < def.maxLetters;
         })?.id : undefined;
       if ((banking && !groupId) || (!banking && !option && state.pendingBankGroupIds?.length)) {
         return { state, events, terminal: false, outcome: null };
@@ -3709,22 +4803,26 @@ export function step<S extends RulesState>(
         // cleanup, without reserving any bonus cards.
         if (current?.missionGroups.some(g => {
           const def = state.missionDefsByKey?.[g.role + ":" + g.missionCode];
-          return g.role === state.activeTurnRole && !g.aborted && def && g.accumulatedLetters >= def.minLetters;
+          return g.role === state.activeTurnRole && !g.aborted && def && g.accumulatedLetters >= resolveEffectiveMissionMinLetters(state, g, def.minLetters);
         })) {
           return step(state, { type: "missions.bonusOrder", data: { environId: current.id, groupIds: [] } }, chance);
         }
         if (current) {
-          for (const original of current.missionGroups) {
+          const cleanup = state.tier === "province" ? [...current.missionGroups].sort((a,b) =>
+            missionRank(a) - missionRank(b)) : current.missionGroups;
+          for (const original of cleanup) {
             const env = state.environs[current.id]!;
             const group = env.missionGroups.find(g => g.id === original.id);
             if (!group || group.aborted || group.role !== state.activeTurnRole) continue;
             const def = state.missionDefsByKey?.[group.role + ":" + group.missionCode];
-            if (def?.onFailureEffects?.length && group.accumulatedLetters < def.minLetters) {
+            const minimum = resolveEffectiveMissionMinLetters(state, group, def?.minLetters ?? 3);
+            state = cleanupProvinceMission(state, group, minimum);
+            if (def?.onFailureEffects?.length && group.accumulatedLetters < minimum) {
               state = applyMissionEffects(state, env, group, def.onFailureEffects, chance, events, step);
               const updated = state.environs[env.id]!;
               state = { ...state, environs: { ...state.environs, [env.id]: { ...updated,
                 missionGroups: updated.missionGroups.map(g => g.id === group.id ? { ...g, aborted: true } : g) } } };
-              if (state.pendingEffectChoice) return { state: { ...state, obsSeq: state.obsSeq + 1 },
+              if (state.pendingEffectChoice || (state.tier === "province" && state.hasActiveDecision && state.activeDecisionKind !== "missions.drawOrStop")) return { state: { ...state, obsSeq: state.obsSeq + 1 },
                 events, terminal: false, outcome: null };
             }
           }
@@ -3747,6 +4845,15 @@ export function step<S extends RulesState>(
           reservedBonusCount: 0,
         };
         events.push({ kind: "missions.stopped", data: { role: state.activeTurnRole, environId: targetEnvironId } });
+        if (state.tier === "province" && state.province && env) {
+          const prior = state.province.missionSelectionContinuation;
+          const completedEnvironIds = [...new Set([...(prior?.completedEnvironIds ?? []), env.id])];
+          const stabilized = reconcileCustody<S>({ ...state, ...clearDecisionMetadata(state), missionDraw: null,
+            missionEventHistory: [], deck: nextDeck, environs: nextEnvirons, obsSeq: state.obsSeq + 1,
+            province: { ...state.province, missionSelectionContinuation: { ...prior, stage: "resolving",
+              selectedEnvironId: env.id, completedEnvironIds } } }, events);
+          return resumeProvinceMissions(stabilized, chance, events);
+        }
         if (Object.values(nextEnvirons).some(e =>
           e.missionGroups.some(g => g.role === state.activeTurnRole && !g.aborted))) {
           // Free or reassign prisoners whose guard was lost in this environ before the next one starts.
@@ -3840,13 +4947,26 @@ export function step<S extends RulesState>(
         if (!current || !formula || group.isCamp || state.missionEventHistory?.includes("block_bonus_draws")) return 0;
         let extra = 0;
         const statsDelta: Record<string, number> = {};
-        for (const id of new Set(group.declaredPossessionIds ?? [])) {
+        const declared = new Set(group.declaredPossessionIds ?? []);
+        // Freeze all selections before any single-use or breakdown effect can change eligibility.
+        const selectedModes = new Map((state.tier === "province" ? state.possessions ?? [] : []).flatMap(item => {
+          if (!declared.has(item.id) || !operable(state,item.id)) return [];
+          const planet = state.planets[current.planetId]!;
+          const mode = item.modes.find(m => m.trigger === "on_declare_mission" && (!m.when ||
+            evaluateObservedCondition(m.when, { role: group.role, missionCode: group.missionCode,
+              loyalty: planet.loyalty as LoyaltyLevel, environType: current.environType as EnvironType,
+              isCamp: group.isCamp, members: group.memberIds.map(id => ({ stats: state.operativeStatsById?.[id] ?? {} })) }) === true));
+          return [[item.id, mode] as const];
+        }));
+        const skipWhenRecheck = state.tier === "province";
+        for (const id of skipWhenRecheck ? selectedModes.keys() : declared) {
           const area = (nextEnvirons ?? state.environs)[current.id]!;
           const owner = area.operatives.find(op => group.memberIds.includes(op.id) && op.ownedPossessionIds?.includes(id));
           if (!owner) continue;
           const item = state.possessions?.find(p => p.id === id);
           for (const mode of item?.modes ?? []) {
             if (mode.trigger !== "on_declare_mission" && mode.trigger !== "passive") continue;
+            if (skipWhenRecheck && mode.trigger !== "passive" && mode !== selectedModes.get(id)) continue;
             if (mode.when?.kind === "mission_code_in" && !mode.when.codes.includes(group.missionCode)) continue;
             for (const effect of mode.effects) {
               if (effect.kind === "modify_bonus_draws") extra += effect.delta;
@@ -3857,20 +4977,16 @@ export function step<S extends RulesState>(
             }
             if (!activate || mode.trigger !== "on_declare_mission") continue;
             const durability = mode.durability;
-            let spent = durability.kind === "single_use";
-            if (durability.kind === "breakdown" && durability.rollCadence === "per_use") {
-              const roll = chance.resolve(makeDieRollNode("mission_breakdown_" + id, 6));
-              const brokeDown = durability.failOn.includes(roll);
-              spent = brokeDown && durability.returnToDeck;
-              events.push({ kind: "possession.breakdown_roll", data: { possessionId: id, modeId: mode.id, roll, brokeDown } });
-            }
+            const use = activateItem(state, id, mode.id, durability, chance, events, "mission");
+            state = use.state;
+            const spent = use.spent;
             if (spent) {
-              if (durability.kind === "single_use" && !durability.returnToDeck) state = { ...state,
+              if (state.tier !== "province" && durability.kind === "single_use" && !durability.returnToDeck) state = { ...state,
                 unavailablePossessionIds: [...(state.unavailablePossessionIds ?? []), id] };
               const ownedPossessionIds = owner.ownedPossessionIds!.filter(pid => pid !== id);
               nextEnvirons ??= { ...state.environs };
               nextEnvirons[current.id] = { ...area, operatives: area.operatives.map(op => op !== owner ? op :
-                { ...op, ownedPossessionIds, possessionCount: ownedPossessionIds.length }) };
+                state.tier === "province" ? stripPossession(op,id) : { ...op, ownedPossessionIds, possessionCount: ownedPossessionIds.length }) };
             }
           }
         }
@@ -3962,7 +5078,7 @@ export function step<S extends RulesState>(
             data: { groupId: grp.id, missionCode: grp.missionCode, loyalty: drawnLoyalty } });
           const nextLetters = grp.accumulatedLetters + (ignored ? 0 : hits);
           const mDef = state.missionDefsByKey?.[`${grp.role}:${grp.missionCode}`];
-          const minLetters = mDef?.minLetters ?? 3;
+          const minLetters = resolveEffectiveMissionMinLetters(state, grp, mDef?.minLetters ?? 3);
           const maxLetters = mDef?.maxLetters ?? minLetters;
           const needsChoice = !choosing && !bonus && !banking && mDef?.multiLetterBehavior === "bank_or_continue" &&
             nextLetters >= minLetters && nextLetters < maxLetters;
@@ -3988,13 +5104,35 @@ export function step<S extends RulesState>(
             mDef?.outcomesByLetterCount[String(minLetters)] ??
             [];
 
-          const queue = choosing && continuation && (picked || rescued)
+          const queue = choosing && continuation && (picked || resumedTarget)
             ? [...(picked?.effects ?? []), ...continuation.remaining] : [...configuredEffects];
           while (queue.length) {
             const effect = queue.shift()!;
             const planet = (nextPlanets ?? state.planets)[env.planetId];
             const enemies = Object.values(nextUnits ?? state.units).filter(u => u.role !== grp.role &&
               u.environId === eid);
+            if (state.tier === "province" && (effect.kind === "subvert_enemy_units" || effect.kind === "eliminate_enemy_units")) {
+              const rest = groups.slice(groups.indexOf(grp) + 1);
+              const active = { ...grp, accumulatedLetters: nextLetters };
+              const area = { ...(nextEnvirons ?? state.environs)[eid]!, missionGroups: [...remainingGroups, active, ...rest] };
+              const result: S = applyMissionEffects<S>({ ...state, ...clearDecisionMetadata(state), deck: nextDeck, missionDraw,
+                pendingEffectChoice: null, optionContext: null, intelObjective: nextIntelObjective,
+                planets: nextPlanets ?? state.planets, units: nextUnits ?? state.units,
+                environs: { ...(nextEnvirons ?? state.environs), [eid]: area } }, area, active, [effect], chance, events, step);
+              if (result.pendingEffectChoice) {
+                return { state: { ...result, obsSeq: state.obsSeq + 1, pendingBankGroupIds: pending,
+                  pendingEffectChoice: { ...result.pendingEffectChoice, stage: "outcome", remaining: queue },
+                  optionContext: { ...result.optionContext, groupId: grp.id, remainingGroupIds: rest.filter(g =>
+                    !banking && !bonus && (Array.isArray(remainingIds) ? remainingIds.includes(g.id) :
+                      !hasCatalogCards || sectionLetters?.includes(g.missionCode))).map(g => g.id) } },
+                  events, terminal: false, outcome: null };
+              }
+              state = result;
+              nextUnits = { ...result.units };
+              nextEnvirons = { ...result.environs };
+              nextPlanets = { ...result.planets };
+              continue;
+            }
             if (effect.kind === "establish_camp") {
               nextEnvirons ??= { ...state.environs };
               const usableTurn = state.turn + 1;
@@ -4078,7 +5216,13 @@ export function step<S extends RulesState>(
               const used = new Set([...(state.unavailablePossessionIds ?? []), ...rewards.map(r => r.possessionId),
                 ...Object.values(nextEnvirons ?? state.environs).flatMap(e =>
                   e.operatives.flatMap(o => o.ownedPossessionIds ?? []))]);
-              const pool = defs.filter(p => !used.has(p.id)).sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+              if (state.tier === "province" && state.province) {
+                for (const area of [...Object.values(state.province.orbits), ...state.province.driftStacks])
+                  for (const op of area.operatives) for (const id of op.ownedPossessionIds ?? []) used.add(id);
+                for (const op of state.transit?.passengers ?? []) for (const id of op.ownedPossessionIds ?? []) used.add(id);
+              }
+              const pool = defs.filter(p => !used.has(p.id));
+              if (state.tier !== "province") pool.sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
               for (let i = 0; i < effect.count && pool.length; i++) {
                 const index = pool.length === 1 ? 0 : chance.resolve(makeDieRollNode("possession_" + grp.id + "_" + i, pool.length)) - 1;
                 const picked = pool.splice(index, 1)[0]!;
@@ -4093,7 +5237,7 @@ export function step<S extends RulesState>(
                 });
                 if (!eligible.length) continue;
                 if (eligible.length > 1 && effect.count === 1) {
-                  rewards.push({ environId: eid, possessionId: picked.id, eligibleOperativeIds: eligible.sort() });
+                  rewards.push({ environId: eid, possessionId: picked.id, eligibleOperativeIds: state.tier === "province" ? eligible : eligible.sort() });
                   continue;
                 }
                 nextEnvirons ??= { ...state.environs };
@@ -4103,7 +5247,8 @@ export function step<S extends RulesState>(
             } else if (effect.kind === "free_prisoners") {
               const area = (nextEnvirons ?? state.environs)[eid]!;
               const operativeIds = area.operatives.filter(op => op.role === grp.role && op.lane === "prisoner")
-                .map(op => op.id).sort();
+                .map(op => op.id);
+              if (state.tier !== "province") operativeIds.sort();
               if (effect.maxCount <= 0) continue;
               if (operativeIds.length > effect.maxCount) {
                 const rest = groups.slice(groups.indexOf(grp) + 1);
@@ -4197,7 +5342,7 @@ export function step<S extends RulesState>(
                 const defs = state.encounterSystems?.flatMap(sys => sys.planets).find(p => p.id === planet.id)?.environs;
                 nextEnvirons ??= { ...state.environs };
                 const placements = [];
-                for (const id of [...planet.environIds].sort()) {
+                for (const id of state.tier === "province" ? planet.environIds : [...planet.environIds].sort()) {
                   const area = nextEnvirons[id];
                   if (!area) continue;
                   nextEnvirons[id] = { ...area, hasInsurgentCamp: false };
@@ -4338,7 +5483,7 @@ export function step<S extends RulesState>(
         // Continuing at the limit still earns the deferred result at the accumulated letter count.
         if (!bonus && remaining.some(g => {
           const def = state.missionDefsByKey?.[g.role + ":" + g.missionCode];
-          return def && g.accumulatedLetters >= def.minLetters;
+          return def && g.accumulatedLetters >= resolveEffectiveMissionMinLetters(state, g, def.minLetters);
         })) {
           const deferred = step(nextState, { type: "missions.bonusOrder", data: { groupIds: [] } }, chance);
           return { ...deferred, events: [...events, ...deferred.events] };
@@ -4443,10 +5588,11 @@ export function step<S extends RulesState>(
     case "concede": {
       const concedingRole = (data["role"] as Role | undefined) ?? state.activeTurnRole;
       const winner: Role = concedingRole === "insurgent" ? "hegemony" : "insurgent";
+      const score = state.tier === "province" ? provinceVictory(state, "deadline") : null;
       const outcome: ObservedTerminalOutcome = {
-        winner,
-        reason: "concession",
-        finalVp: { insurgent: 0, hegemony: 0 },
+        winner, reason: "concession", finalVp: score?.finalVp ?? { insurgent: 0, hegemony: 0 },
+        ...(state.tier === "province" && state.province && { endedAtPhase: state.province.clock.phase,
+          endedAtTurnSlot: state.province.clock.turnSlot, endedAtTurn: state.turn, endedAtActiveTurnRole: state.activeTurnRole }),
       };
       const nextState = {
         ...state,
