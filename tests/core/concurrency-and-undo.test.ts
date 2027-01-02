@@ -4,7 +4,8 @@ import type { GameAction } from "../../engine/core/actions.js";
 import type { LossAllocationFrame } from "../../engine/core/frames.js";
 import { LocalGameHost } from "../../engine/core/host.js";
 import type { Role } from "../../engine/core/ids.js";
-import { createRng, rollDie } from "../../engine/core/rng.js";
+import { createRng } from "../../engine/core/rng.js";
+import { rollDieRouted } from "../../engine/core/rng-adapter.js";
 import type { GameState } from "../../engine/core/state.js";
 import { composeRulesKernel } from "../../engine/rules/compose.js";
 import type { FrameHandler } from "../../engine/rules/contracts.js";
@@ -326,7 +327,7 @@ test("Gate C: undo barriers immediately invalidate on RNG draw, card access, irr
 
   const rngConsumingDriver = {
     advance(state: GameState) {
-      const rolled = rollDie(state.rng, 6, "dice");
+      const rolled = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       return {
         state: { ...state, rng: rolled.next },
         step: {

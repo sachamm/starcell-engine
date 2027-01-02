@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createRng, nextUint32 } from "../../engine/core/rng.js";
+import { createRng } from "../../engine/core/rng.js";
+import { nextUint32Routed } from "../../engine/core/rng-adapter.js";
 import { createRngV2, drawHqSubstreamUint32, nextUint32V2, RNG_V2_DOMAINS } from "../../engine/core/rng-v2.js";
 import type { GameState, SequenceAllocators } from "../../engine/core/state.js";
 import {
@@ -99,7 +100,7 @@ test("only the human's empty phase pass can advance the clock reversibly", () =>
     [{ isPhaseEndingPass: false }, "irreversible_effect"],
     [{ committedActionsInPhase: 1 }, "irreversible_effect"],
     [{ afterState: before }, "irreversible_effect"],
-    [{ afterState: { ...after, rng: nextUint32(before.rng).next } }, "rng_consumed"],
+    [{ afterState: { ...after, rng: nextUint32Routed(before.rng, { legacyStream: "dice", v3Domain: "combat" }).next } }, "rng_consumed"],
     [{ transactionFlags: { ...flags, cardAccessed: true } }, "card_accessed"],
     [{ transactionFlags: { ...flags, hiddenInspected: true } }, "irreversible_effect"],
     [{ transactionFlags: { ...flags, irreversibleEffect: true } }, "irreversible_effect"],

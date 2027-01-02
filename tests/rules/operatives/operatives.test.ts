@@ -2,7 +2,7 @@ import { CREATURE_SOAK_FIXTURES } from "../../support/creature-soak-fixtures.js"
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { OperativeCombatFrame, SearchFrame } from "../../../engine/core/frames.js";
-import { getTotalDraws } from "../../../engine/core/rng.js";
+import { getTotalDrawsAny } from "../../../engine/core/rng-adapter.js";
 import {
   applyEndOfTurnNaturalHealing,
   applyStartOfTurnActiveHealing,
@@ -208,11 +208,11 @@ test("OperativeCombatFrame enforces shield-before-firefight, ERR-03, ERR-17, RUL
   assert.equal(nc1.step.kind, "complete");
   assert.equal(nc1.state.board!.operatives["op_ins_1"]!.wounds, 1);
   assert.equal(nc1.state.board!.oncePerGameCreaturesUsed.includes("creature_noncombat"), true);
-  const drawsBefore = getTotalDraws(nc1.state.rng);
+  const drawsBefore = getTotalDrawsAny(nc1.state.rng);
   const nc2 = handleOperativeCombatFrame(nc1.state, nonCombatFrame, services, { kind: "enter" });
   assert.equal(nc2.step.kind, "complete");
   assert.equal(nc2.state.board!.operatives["op_ins_1"]!.wounds, 1);
-  assert.equal(getTotalDraws(nc2.state.rng), drawsBefore);
+  assert.equal(getTotalDrawsAny(nc2.state.rng), drawsBefore);
 });
 
 test("Creature round hooks affect the encountered mission group before combat ends", () => {
