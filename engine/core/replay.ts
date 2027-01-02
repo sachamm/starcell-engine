@@ -28,8 +28,9 @@ import { getTotalDrawsAny, restoreAnyRng } from "./rng-adapter.js";
 import {
   advanceEventPrefixDigest, computeCheckpointEnvelopeHash, createInitialEventPrefixDigest,
   decodeScv3Header, encodeFixedGen, encodeScv3Header,
-  inspectRawEnvelopeBindingSpan, MAX_PUBLIC_PAYLOAD_BINARY_BYTES, MAX_SCV3_BINARY_BYTES,
-  MAX_SCV3_TEXT_BYTES, packPrivateBlock, PRIVATE_BLOCK_BYTES, RECENT_ACTION_SUFFIX_MAX_ACTIONS,
+  decodeProvinceCheckpointBinary, encodeProvinceCheckpointBinary, MAX_PUBLIC_PAYLOAD_BINARY_BYTES, MAX_SCV3_BINARY_BYTES,
+  MAX_SCV3_TEXT_BYTES, packPrivateBlock, PRIVATE_BLOCK_BYTES, PROVINCE_CHECKPOINT_RAW_MAX_BYTES,
+  RECENT_ACTION_SUFFIX_MAX_ACTIONS,
   SCV3_TOP_KEYS, sha256Hex as hashBytes, TIER1_MAX_UTF8_BYTES, unpackPrivateBlock,
   type EnvelopeBinding, type EventPrefixDigest, type Scv3Header,
 } from "./scv3-codec.js";
@@ -753,10 +754,19 @@ function normalizeProvince(core: Omit<GameState, "actionLog">, board: StarSystem
     (positions.get(a) ?? Infinity) - (positions.get(b) ?? Infinity) || compareOrdinal(a, b));
   const orderedMap = (map: Readonly<Record<string, readonly string[]>>) =>
     Object.fromEntries(Object.entries(map).map(([id, ids]) => [id, ordered(ids)]));
+  const ledger = board.province!.preMoveLedger;
+  const normalized = ledger && Object.fromEntries(Object.entries(ledger).map(([key, value]) => {
+    if ((key === "loadedPairKeys" || key === "unloadedPairKeysAtBoundary") && Array.isArray(value))
+      return [key, ordered(value)];
+    if (key === "visitedTransferTargetsByOperative" && isPlainRecord(value))
+      return [key, orderedMap(value as Record<string, string[]>)];
+    return [key, value];
+  }));
   return {
     ...rest, revealGrants: grants,
     board: {
-      ...otherBoard, units: retainedUnits, operatives: retainedOperatives,
+      ...otherBoard, ...(normalized && { province: { ...board.province, preMoveLedger: normalized } }),
+      units: retainedUnits, operatives: retainedOperatives,
       hqSearchGroupsUsedThisPhase: board.hqSearchGroupsUsedThisPhase && ordered(board.hqSearchGroupsUsedThisPhase),
       searchersConsumedThisPhase: board.searchersConsumedThisPhase && ordered(board.searchersConsumedThisPhase),
       closedOrdinarySearchEnvironIds: board.closedOrdinarySearchEnvironIds && ordered(board.closedOrdinarySearchEnvironIds),
@@ -859,14 +869,6 @@ function fromBase64(text: unknown): Uint8Array {
   const result = bytes.subarray(0, size);
   requireSave(toBase64(result) === text);
   return result;
-}
-
-// decodeURIComponent rejects malformed UTF-8, including non-shortest encodings.
-function decodeUtf8(bytes: Uint8Array): string {
-  const escapes = Array.from({ length: 256 }, (_, i) => "%" + i.toString(16).padStart(2, "0"));
-  let text = "";
-  for (const byte of bytes) text += escapes[byte];
-  return decodeURIComponent(text);
 }
 
 function requireSave(condition: unknown): asserts condition {
@@ -1044,13 +1046,13 @@ export function encodeScv3SaveEnvelope(input: Scv3ProvinceSaveInput | Scv3StarSy
         publicationId: header.publicationId, publicPayloadDigest },
     };
     validateCheckpoint(inner, fullHeader);
-    const json = JSON.stringify(inner);
-    inspectRawEnvelopeBindingSpan(json);
+    const binary = encodeProvinceCheckpointBinary(inner);
     let block;
     try {
-      block = packPrivateBlock(encodeUtf8(json));
+      if (binary.length > PROVINCE_CHECKPOINT_RAW_MAX_BYTES) throw new RangeError();
+      block = packPrivateBlock(binary);
     } catch (error) {
-      if (error instanceof RangeError) throw new ReplayValidationError("SAVE_TOO_LARGE", "Private block overflow.");
+      if (error instanceof RangeError) throw new ReplayValidationError("PRIVATE_CONTAINER_OVERFLOW", "Private block overflow.");
       throw error;
     }
     const text = "scv3:" + canonicalStringify({ formatVersion: 3, header: wireHeader,
@@ -1083,9 +1085,7 @@ export function decodeScv3SaveEnvelope(text: string): DecodedScv3Envelope {
     checkSize(publicPayload.length, MAX_PUBLIC_PAYLOAD_BINARY_BYTES);
     checkSize(publicPayload.length + PRIVATE_BLOCK_BYTES + encodeUtf8(headerText).length, MAX_SCV3_BINARY_BYTES);
     requireSave(hashBytes(publicPayload) === header.publicPayloadDigest);
-    const json = decodeUtf8(unpackPrivateBlock(fromBase64(wire["privateBlock"])));
-    inspectRawEnvelopeBindingSpan(json);
-    const checkpoint: BoundCheckpoint = JSON.parse(json);
+    const checkpoint = decodeProvinceCheckpointBinary(unpackPrivateBlock(fromBase64(wire["privateBlock"]))) as BoundCheckpoint;
     validateCheckpoint(checkpoint, header);
     return { ...checkpoint, tierBodyKind, header, publicPayload };
   });

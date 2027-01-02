@@ -83,14 +83,15 @@ function measure(text: string) {
   const block = Buffer.from(JSON.parse(text.slice(5)).privateBlock, "base64");
   assert.equal(block.length, 262_144);
   const raw = codec.unpackPrivateBlock(block);
-  const inner = JSON.parse(Buffer.from(raw).toString());
-  const state = size(inner.checkpointBaseState);
-  const continuation = size(inner.checkpointBaseContinuation) + size(inner.eventPrefixDigest);
-  const suffix = size(inner.recentActionSuffix);
-  const seats = size(inner.seatStreamBasesByRole);
-  const agent = size(inner.agentContinuation);
-  const framing = raw.length - state - continuation - suffix - seats - agent;
-  return { state, continuation, suffix, seats, agent, framing, total: raw.length, compressed: block.readUInt32BE() };
+  assert.equal(Buffer.from(raw.subarray(0, 4)).toString(), "SC3B");
+  const m = codec.measureProvinceCheckpointRawBytes(raw);
+  assert.equal(m.total, raw.length);
+  assert.equal(m.framing + m.state + m.continuation + m.suffix + m.seats + m.agent, raw.length);
+  for (const [key, limit] of Object.entries({ framing: 16384, state: 110592, continuation: 28672,
+    suffix: 32768, seats: 49152, agent: 4096, total: 241664 }))
+    assert.ok(m[key as keyof typeof m] <= limit, key + " exceeds budget " + JSON.stringify(m));
+  assert.ok(codec.PRIVATE_BLOCK_USABLE_BYTES - raw.length >= 20444);
+  return { ...m, compressed: block.readUInt32BE() };
 }
 
 function parity(host: LocalGameHost, restored: LocalGameHost) {
@@ -104,6 +105,15 @@ function parity(host: LocalGameHost, restored: LocalGameHost) {
 test("live stress campaign enters turn two and resumes both seats within the empirical budget", t => {
   assert.deepEqual(validateScenarioForCampaignLaunch(campaign, scenarioId, ruleset), []);
   const host = start();
+  for (const role of roles) {
+    const sovereigns = host.getObservedStateV2(role).sovereigns!;
+    assert.ok(sovereigns.length > 0);
+    for (const row of sovereigns) {
+      const def = campaign.sovereigns!.find(s => s.id === row.sovereignId)!;
+      assert.equal(row.homePlanetId, def.homePlanetId);
+      assert.equal(row.provinceId, def.provinceId);
+    }
+  }
   for (let i = 0; i < 64 && host.getStateSnapshot().turn < 2; i++) step(host);
   assert.equal(host.getStateSnapshot().turn, 2);
   const save = host.exportScv3Save(header);
@@ -111,7 +121,7 @@ test("live stress campaign enters turn two and resumes both seats within the emp
   t.diagnostic(JSON.stringify(m));
   assert.ok(m.compressed < 45 * 1024);
   assert.ok(m.state <= 110592 && m.continuation <= 28672 && m.seats <= 49152);
-  assert.ok(m.agent <= 4096 && m.suffix <= 32768 && m.framing <= 4096);
+  assert.ok(m.agent <= 4096 && m.suffix <= 32768 && m.framing <= 16384);
   assert.ok(m.total <= 241664 && 262108 - m.total >= 20444 && 262108 / m.total > 1.08);
   const restored = start();
   restored.importScv3Save(save);
@@ -194,8 +204,7 @@ test("two six-affinity maps, participant spans and invalid ordinals", () => {
   assert.throws(() => codec.encodeFrozenParticipantBonuses([...all, all[0]!]));
   const mask = codec.encodeCombatItemBitmask(rows(64, i => i));
   assert.deepEqual(codec.decodeCombatItemBitmask(mask), rows(64, i => i));
-  // The generic 80-participant codec has two extra zero bytes for a 64-item catalog.
-  assert.deepEqual([...mask.subarray(8)], [0, 0]);
+  assert.equal(mask.length, 8);
 });
 
 test("HQ fact archive, pinned exclusions and latest confirmations use dense active ordinals", () => {
@@ -304,8 +313,7 @@ test("all ten handle families round-trip with full-width aliases and raw sequenc
   const save = encodeScv3SaveEnvelope({ ...cp, header, seatStreamBasesByRole: seats });
   assert.deepEqual(checkpoint(save).seatStreamBasesByRole, seats);
   const m = measure(save);
-  assert.equal(m.seats, size(seats));
-  if (m.seats > 49152) t.diagnostic("JSON seat bases exceed 48 KiB even though the binary tables fit.");
+  assert.ok(m.seats <= 49152);
   t.diagnostic("Envelope with maximal handle tables " + JSON.stringify(m));
 });
 
@@ -523,7 +531,6 @@ test("opposite start-of-turn and opt-out ledger orders hash equally before and a
     assert.equal(board.allocators.nextEntitySeq, max);
     const m = measure(text);
     t.diagnostic(JSON.stringify(m));
-    if (m.continuation > 28672) t.diagnostic("Live undo continuation exceeds 28 KiB.");
     const restored = fixture();
     restored.importScv3Save(text);
     parity(host, restored);
@@ -634,7 +641,7 @@ test("asymmetric PRIVATE_CONTAINER_OVERFLOW leaves prior slot, index and desktop
   // Also exercise the actual host error mapping with deliberately non-admitted agent data.
   const oversized = start();
   oversized.setAgentContinuation({ noise: ids(9000, "z", 64) });
-  assert.throws(() => oversized.exportScv3Save(header), { code: "SAVE_TOO_LARGE" });
+  assert.throws(() => oversized.exportScv3Save(header), { code: "PRIVATE_CONTAINER_OVERFLOW" });
   const overflow = await saveGameToSlot({ storage, metadata, persistence: persistence(oversized, 2) });
   assert.deepEqual([...storage.slots], prior);
   step(host);
@@ -885,7 +892,7 @@ test("independent raw layout for dense ledgers, opt-outs, fixed masks and UTF-8 
   assert.equal(Buffer.concat(disclosure).length, 192);
 });
 
-test("high-entropy live state measures raw JSON separately from compact modifier records", t => {
+test("high-entropy live state fits the raw binary budget", t => {
   const operatives = Object.fromEntries(ids(64, "actor").map((id, i) => [id, {
     ...op, id, lane: "reserve" as const, environId: null,
     activeModifiers: rows(16, j => {
@@ -920,25 +927,35 @@ test("high-entropy live state measures raw JSON separately from compact modifier
       status: i < 250 ? "pool" : "eliminated", environId: null, originEnvironId: null,
       movedThisSegment: false, reactedThisSegment: false, revealed: true }];
   }));
-  const startOfTurnMilitaryUnitIdsByActor = { [Object.keys(operatives)[0]!]: Object.keys(units).slice(250) };
+  const actors = [...Object.keys(operatives), ...rulers], ships = Object.keys(transports);
+  const active = Object.keys(units).slice(0, 250), retainedIds = Object.keys(units).slice(250);
+  const pairs = active.slice(0, 125).flatMap(carrier => active.slice(125).map(id => carrier + ":" + id));
+  const targets = [...active, ...ships, "mission_stack", "orbit_detach"];
+  const preMoveLedger = { loadedPairKeys: pairs, unloadedPairKeysAtBoundary: pairs.toReversed(),
+    visitedTransferTargetsByOperative: Object.fromEntries(actors.map(id => [id, targets])) };
+  const startOfTurnMilitaryUnitIdsByActor = Object.fromEntries([...actors, ...ships].map(id => [id, retainedIds]));
+  const triggers = [...ids(256, "tag"), ...ids(256, "event")].map(id => "event:" + id);
+  triggers.push("combat:round_gt_1", "mission:hegemony_I", "search:attempt");
+  const itemRespondOptOutsByRole = { insurgent: triggers, hegemony: triggers.toReversed() };
   const host = fixture({ operatives, possessions, transports, allocators, planets, environs, units,
-    startOfTurnMilitaryUnitIdsByActor, province: { clock, sovereigns } });
+    startOfTurnMilitaryUnitIdsByActor, itemRespondOptOutsByRole, oncePerGameCreaturesUsed: ids(64, "creature"),
+    province: { clock, sovereigns, preMoveLedger } });
   const save = host.exportScv3Save(header), m = measure(save);
   t.diagnostic(JSON.stringify(m));
   const base = checkpoint(save).checkpointBaseState.board!;
   assert.deepEqual(base.allocators, allocators);
+  assert.deepEqual(base.province!.preMoveLedger, preMoveLedger);
+  assert.deepEqual(base.itemRespondOptOutsByRole, itemRespondOptOutsByRole);
+  assert.deepEqual(base.startOfTurnMilitaryUnitIdsByActor, startOfTurnMilitaryUnitIdsByActor);
   assert.deepEqual(base.operatives, operatives);
   assert.deepEqual(base.units, units);
   assert.deepEqual(base.planets, planets);
   assert.deepEqual(base.environs, environs);
   const retained = Object.fromEntries(Object.entries(base.units).filter(([, u]) => u.status === "eliminated"));
   assert.equal(Object.keys(retained).length, 250);
-  t.diagnostic("Raw unit map bytes " + size(base.units) + ", retained " + size(retained) + " vs 9000");
   const restored = fixture();
   restored.importScv3Save(save);
   parity(host, restored);
-  if (m.state > 110592 || m.total > 241664)
-    t.diagnostic("Live JSON exceeds the positional state or total raw budget before compression.");
 });
 
 test("admitted HQ sequence counts project the active tail across save and restore", () => {
@@ -953,7 +970,9 @@ test("admitted HQ sequence counts project the active tail across save and restor
     assert.equal(view.nextFactSeq, nextFactSeq);
     assert.equal(view.immutableFacts?.length, 256);
     const restored = fixture();
-    restored.importScv3Save(host.exportScv3Save(header));
+    const save = host.exportScv3Save(header);
+    measure(save);
+    restored.importScv3Save(save);
     parity(host, restored);
   }
 });
@@ -1038,8 +1057,10 @@ test("dense transfer history and both 125-square ledgers measure actual uncompre
   const board = { ...initial.board, province: { clock, preMoveLedger }, startOfTurnMilitaryUnitIdsByActor };
   const state = { ...initial, board };
   const reversed = { ...board, province: { clock, preMoveLedger: { ...preMoveLedger,
-    loadedPairKeys: pairs.toReversed(), unloadedPairKeysAtBoundary: pairs } } };
+    loadedPairKeys: pairs.toReversed(), unloadedPairKeysAtBoundary: pairs,
+    visitedTransferTargetsByOperative: Object.fromEntries(actorIds.map(id => [id, targets.toReversed()])) } } };
   const equal = computeStateHashV3(state) === computeStateHashV3({ ...state, board: reversed });
+  assert.equal(equal, true);
   t.diagnostic("Raw ledger bytes " + size(preMoveLedger) + ", start-of-turn bytes " +
     size(startOfTurnMilitaryUnitIdsByActor) + ", permutation-invariant hash " + equal);
   const host = fixture({ province: board.province, startOfTurnMilitaryUnitIdsByActor,
@@ -1094,6 +1115,7 @@ test("isolated trigger-universe vectors preserve both roles without a 32-key cut
     const itemRespondOptOutsByRole = { insurgent: keys, hegemony: keys.toReversed() };
     const host = fixture({ itemRespondOptOutsByRole });
     const text = host.exportScv3Save(header);
+    measure(text);
     const decoded = checkpoint(text).checkpointBaseState.board!;
     assert.deepEqual(decoded.itemRespondOptOutsByRole, itemRespondOptOutsByRole);
     const restored = fixture();

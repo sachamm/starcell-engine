@@ -101,9 +101,9 @@ import { ALIAS_KINDS, EphemeralHandleTable as RuntimeHandles, isRawGeneratedId,
   formatCargoCarrierRawKey, formatConcealedStackRawKey, type ConcealedStackLocationKind, resolveAliasedActionFields, type AliasKind } from "./ephemeral-handles.js";
 import { advanceEventPrefixDigest, createInitialEventPrefixDigest, PUBLIC_HISTORY_ROLLOVER_BYTES,
   PUBLIC_HISTORY_ROLLOVER_EVENTS, RECENT_ACTION_SUFFIX_MAX_ACTIONS, RECENT_ACTION_SUFFIX_MAX_BYTES,
-  deflateRaw, inflateRawExact } from "./scv3-codec.js";
+  deflateRaw, inflateRawExact, retainProvinceCheckpoint } from "./scv3-codec.js";
 import { computeStateHashV3, encodeUtf8, encodeScv3SaveEnvelope, decodeScv3SaveEnvelope,
-  type Scv3SaveHeaderInput, type Scv3ProvinceSaveInput } from "./replay.js";
+  type Scv3SaveHeaderInput } from "./replay.js";
 import { foldObservations } from "./observation.js";
 import { projectProvinceSlice } from "./projection/index.js";
 import { isUnitVisibleToViewer } from "./projection/military.js";
@@ -673,8 +673,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   #importedViewerObsSeqByRole: Record<Role, number | null> = { insurgent: null, hegemony: null };
   #lastPublicTurnStartObsSeqByRole = { insurgent: 0, hegemony: 0 };
   #playbackBase!: Record<Role, ObservedStateV2>;
-  #checkpoint?: Pick<Scv3ProvinceSaveInput, "checkpointBaseState" | "checkpointBaseContinuation" |
-    "seatStreamBasesByRole" | "eventPrefixDigest">;
+  #checkpoint?: ReturnType<typeof retainProvinceCheckpoint<GameState>>;
   #archivedActions: RecordedAction[] = [];
   #publicHistoryBytes = { insurgent: 2, hegemony: 2 };
   #committedInPhase = 0;
@@ -4144,6 +4143,18 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       );
 
       return this.#alias(role, { ...baseV2, planets, orbits, driftStacks, hq: projected.hq,
+        ...(board.province.sovereigns !== undefined && {
+          sovereigns: (this.#catalog.sovereigns ?? []).flatMap(({ id, provinceId, homePlanetId, homeEnvironId }) => {
+            const view = projected.sovereigns[id];
+            if (!view) return [];
+            const { location, status, controller, currentMilitaryUnitId, wounds } = view;
+            return [{ sovereignId: id, provinceId, homePlanetId, ...(homeEnvironId && { homeEnvironId }),
+              activeRole: controller, activated: status === "summoned", capturedOrRemoved: status === "removed",
+              assassinated: status === "assassinated", wounds,
+              ...(location.kind === "orbit" ? { planetId: location.planetId } : { environId: location.environId }),
+              ...(currentMilitaryUnitId !== undefined && { attachedMilitaryUnitId: currentMilitaryUnitId }) }];
+          }),
+        }),
         turnSlot: board.province.clock.turnSlot, playerTurnOrdinal: board.province.clock.playerTurnOrdinal,
         withheldUnits: projected.withheldUnits, oncePerGameCreaturesUsed: board.oncePerGameCreaturesUsed,
         inoperativePossessionIds,
@@ -4368,8 +4379,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ...digest, lastCompactedSeq: state.board.allocators.nextEventSeq - 1,
       lastKnownEvidenceByRole: { insurgent: evidence("insurgent"), hegemony: evidence("hegemony") },
     };
-    this.#checkpoint = deepCloneJson({
-      checkpointBaseState: withoutHistory(state), checkpointBaseContinuation: this.#continuation(),
+    this.#checkpoint = retainProvinceCheckpoint({
+      checkpointBaseState: deepCloneJson(withoutHistory(state)), checkpointBaseContinuation: this.#continuation(),
       eventPrefixDigest: this.#eventPrefixDigest,
       seatStreamBasesByRole: { insurgent: this.#seatBase("insurgent"), hegemony: this.#seatBase("hegemony") },
     });
@@ -4388,7 +4399,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   }
 
   #recentSuffix(): readonly RecordedAction[] {
-    const count = this.#state.revision - (this.#checkpoint?.checkpointBaseState.revision ?? 0);
+    const count = this.#state.revision - (this.#checkpoint?.revision ?? 0);
     return count ? this.#state.actionLog.slice(-count) : [];
   }
 
@@ -4411,7 +4422,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const role = options.viewerRole ?? this.#humanRole;
     const playback = this.getRetainedPlaybackWindowForRole(role);
     return encodeScv3SaveEnvelope({
-      tierBodyKind: "province_checkpoint_suffix", header, ...this.#checkpoint!,
+      tierBodyKind: "province_checkpoint_suffix", header, ...this.#checkpoint!.expand(),
       publicPayload: deflateRaw(encodeUtf8(canonicalStringify(playback))),
       agentContinuation: this.#agentContinuation ?? null, recentActionSuffix: this.#recentSuffix(),
       terminalUndoStateHash: computeCanonicalHash(this.#undoState),
@@ -4514,8 +4525,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       decoded.eventPrefixDigest.lastCompactedSeq === base.board.allocators.nextEventSeq - 1);
     const sandbox = new LocalGameHost(base, this.#buildSandboxHostOptions(this.getReplayHeader()));
     sandbox.#eventPrefixDigest = decoded.eventPrefixDigest;
-    sandbox.#checkpoint = { checkpointBaseState: base, checkpointBaseContinuation: decoded.checkpointBaseContinuation,
-      eventPrefixDigest: decoded.eventPrefixDigest, seatStreamBasesByRole: decoded.seatStreamBasesByRole };
+    sandbox.#checkpoint = retainProvinceCheckpoint({ checkpointBaseState: base, checkpointBaseContinuation: decoded.checkpointBaseContinuation,
+      eventPrefixDigest: decoded.eventPrefixDigest, seatStreamBasesByRole: decoded.seatStreamBasesByRole });
     sandbox.#state = base;
     sandbox.#undoState = cp.undoState;
     sandbox.#barrierCommitments = cp.barrierCommitments;

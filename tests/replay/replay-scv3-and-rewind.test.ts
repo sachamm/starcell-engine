@@ -11,7 +11,8 @@ import {
 import { createRng } from "../../engine/core/rng.js";
 import {
   advanceEventPrefixDigest, createInitialEventPrefixDigest, MAX_PUBLIC_PAYLOAD_BINARY_BYTES,
-  packPrivateBlock, PRIVATE_BLOCK_BYTES, sha256Hex, TIER1_MAX_UTF8_BYTES, unpackPrivateBlock,
+  decodeProvinceCheckpointBinary, encodeProvinceCheckpointBinary, packPrivateBlock, PRIVATE_BLOCK_BYTES,
+  sha256Hex, TIER1_MAX_UTF8_BYTES, unpackPrivateBlock,
 } from "../../engine/core/scv3-codec.js";
 import type { GameState, StarSystemBoardState } from "../../engine/core/state.js";
 import { createEmptyInterveningBarrierSummary } from "../../engine/core/undo-runtime.js";
@@ -160,6 +161,18 @@ test("Province envelope preserves checkpoint, suffix and public bytes with fixed
     { code: "SAVE_TOO_LARGE" });
 });
 
+test("Province binary preserves extension data and reports private overflow separately", () => {
+  const custom = { nested: [true, false, null, 0.5, Number.MIN_SAFE_INTEGER, "文", "\ud800"], state: { label: "ok" } };
+  const result = decodeScv3SaveEnvelope(encodeScv3SaveEnvelope({ ...input, agentContinuation: custom,
+    checkpointBaseContinuation: { promptTokenState: custom } }));
+  assert.equal(result.tierBodyKind, "province_checkpoint_suffix");
+  assert.deepEqual(result.agentContinuation, custom);
+  assert.deepEqual(result.checkpointBaseContinuation["promptTokenState"], custom);
+  const noise = Array.from({ length: 9000 }, (_, i) => sha256Hex(String(i)));
+  assert.throws(() => encodeScv3SaveEnvelope({ ...input, agentContinuation: noise }),
+    { code: "PRIVATE_CONTAINER_OVERFLOW" });
+});
+
 test("rejects corrupt framing and repacked private data even with a fresh trailer", () => {
   assert.throws(() => decodeScv3SaveEnvelope("scv3:{"), ReplayValidationError);
   reject({ ...wire(), publicPayload: "AAAA" });
@@ -169,14 +182,23 @@ test("rejects corrupt framing and repacked private data even with a fresh traile
     bytes[index] = bytes[index]! ^ 1;
     reject({ ...wire(), privateBlock: bytes.toString("base64") });
   }
-  const inner = JSON.parse(Buffer.from(unpackPrivateBlock(Buffer.from(wire().privateBlock, "base64"))).toString()) as {
-    envelopeBinding: typeof slot; recentActionSuffix: RecordedAction[];
-  };
+  const raw = unpackPrivateBlock(Buffer.from(wire().privateBlock, "base64"));
+  const inner = decodeProvinceCheckpointBinary(raw);
+  const binding = Buffer.from(raw.subarray(6, 6 + Buffer.from(raw).readUInt16BE(4))).toString();
+  assert.equal(binding, canonicalStringify(inner.envelopeBinding));
+  for (const extra of ['"extra":true', '"slotId":"other"']) {
+    const span = Buffer.from("{" + extra + "," + binding.slice(1));
+    const prefix = Buffer.from(raw.subarray(0, 6));
+    prefix.writeUInt16BE(span.length, 4);
+    const altered = Buffer.concat([prefix, span, raw.subarray(6 + Buffer.byteLength(binding))]);
+    reject({ ...wire(), privateBlock: Buffer.from(packPrivateBlock(altered)).toString("base64") });
+  }
+  for (const bad of [raw.slice(1), raw.slice(0, -1), Buffer.concat([raw, Buffer.from([0])])])
+    reject({ ...wire(), privateBlock: Buffer.from(packPrivateBlock(bad)).toString("base64") });
   for (const change of [{ checkpointEnvelopeHash: "0".repeat(64) }, { recentActionSuffix: [] },
     { checkpointBaseState: { ...state, turn: 9 } },
-    { envelopeBinding: { ...inner.envelopeBinding, slotId: "other" } },
-    { envelopeBinding: { ...inner.envelopeBinding, extra: true } }]) {
-    const block = packPrivateBlock(Buffer.from(JSON.stringify({ ...inner, ...change })));
+    { envelopeBinding: { ...inner.envelopeBinding, slotId: "other" } }]) {
+    const block = packPrivateBlock(encodeProvinceCheckpointBinary({ ...inner, ...change }));
     reject({ ...wire(), privateBlock: Buffer.from(block).toString("base64") });
   }
 });

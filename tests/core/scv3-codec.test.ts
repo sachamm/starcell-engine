@@ -201,8 +201,10 @@ test("participant spans and dense item masks reject bad ordinals and truncation"
     assert.throws(() => c.encodeCombatItemBitmask(ords));
   }
   assert.throws(() => c.encodeFrozenParticipantBonuses([{ ...rows[0]!, attackStatDelta: -1025 }]));
-  assert.deepEqual(c.decodeCombatItemBitmask(c.encodeCombatItemBitmask([0, 9, 79])), [0, 9, 79]);
-  for (const n of [9, 11]) assert.throws(() => c.decodeCombatItemBitmask(new Uint8Array(n)));
+  assert.deepEqual(c.decodeCombatItemBitmask(c.encodeCombatItemBitmask([0, 9, 63])), [0, 9, 63]);
+  assert.throws(() => c.encodeCombatItemBitmask([64]));
+  assert.equal(c.encodeCombatItemBitmask([63]).length, 8);
+  for (const n of [7, 9, 10]) assert.throws(() => c.decodeCombatItemBitmask(new Uint8Array(n)));
 });
 
 test("all modifier flags, canonical filters, tri-state and 1,024-record budget", () => {

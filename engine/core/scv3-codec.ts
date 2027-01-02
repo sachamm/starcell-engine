@@ -1,8 +1,11 @@
+import { ALIAS_KINDS, EphemeralHandleTable, encodeHandleTableSnapshotBytes, decodeHandleTableSnapshotBytes,
+  serializeHandleTableState, restoreHandleTableState, type ResolvedAliasEntry } from "./ephemeral-handles.js";
 import { canonicalStringify } from "./canonical.js";
 
 export const PRIVATE_BLOCK_BYTES = 262_144;
 export const PRIVATE_BLOCK_TRAILER_BYTES = 32;
 export const PRIVATE_BLOCK_USABLE_BYTES = 262_108;
+export const PROVINCE_CHECKPOINT_RAW_MAX_BYTES = 236 * 1024;
 export const PUBLIC_HISTORY_ROLLOVER_EVENTS = 512;
 export const PUBLIC_HISTORY_ROLLOVER_BYTES = 524_288;
 export const RECENT_ACTION_SUFFIX_MAX_ACTIONS = 64;
@@ -497,18 +500,18 @@ export function decodeFrozenParticipantBonuses(bytes: Uint8Array, count?: number
   return out;
 }
 export function encodeCombatItemBitmask(ords: readonly number[]) {
-  const out = new Uint8Array(10),
+  const out = new Uint8Array(8),
     seen = new Set<number>();
   for (const ord of ords) {
-    participant(seen, ord);
+    participant(seen, range(ord, 63));
     out[ord >> 3] = out[ord >> 3]! | (1 << (ord % 8));
   }
   return out;
 }
 export function decodeCombatItemBitmask(bytes: Uint8Array) {
-  check(bytes.length === 10);
+  check(bytes.length === 8);
   const out: number[] = [];
-  for (let i = 0; i < 80; i++) if (bytes[i >> 3]! & (1 << (i % 8))) out.push(i);
+  for (let i = 0; i < 64; i++) if (bytes[i >> 3]! & (1 << (i % 8))) out.push(i);
   return out;
 }
 const stats = [
@@ -960,4 +963,628 @@ export function decodeScv3Header(text: string): Scv3Header {
   const { value } = scanJson(text.slice(5));
   validateHeader(value);
   return { ...value, generation: decodeFixedGen(value.generation) };
+}
+
+// SC3B: binding span, four SHA-256 digests, residual dictionary, five section
+// lengths and their payloads. Record shapes and entity ordinals persist across
+// sections so actions, seats and rewind deltas can refer to the base catalog.
+type Fields = Record<string, unknown>;
+
+// Gameplay types and validation stay in replay. This layer handles only wire data.
+interface BinaryCheckpoint {
+  readonly envelopeBinding: EnvelopeBinding;
+  readonly checkpointBaseHash: string;
+  readonly checkpointEnvelopeHash: string;
+  readonly terminalUndoStateHash: string;
+  readonly terminalAuthoritativeStateHash: string;
+  readonly checkpointBaseState: unknown;
+  readonly checkpointBaseContinuation: unknown;
+  readonly eventPrefixDigest: EventPrefixDigest;
+  readonly recentActionSuffix: unknown;
+  readonly seatStreamBasesByRole: unknown;
+  readonly agentContinuation: unknown;
+}
+const objectValue = (v: unknown): v is Fields => v !== null && typeof v === "object" && !Array.isArray(v);
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === "string");
+const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const escapes = Array.from({ length: 256 }, (_, i) => "%" + i.toString(16).padStart(2, "0"));
+function readText(bytes: Uint8Array) {
+  let text = "";
+  for (const b of bytes) text += escapes[b];
+  return decodeURIComponent(text);
+}
+
+enum Tag {
+  Null, False, True, Integer, Float, String, Reference, List, Object, Shape, Bytes,
+  Matrix, Pairs, Modifiers, Handles, Units, Delta, Combat, Facts, Bonuses, Digest, Dictionary,
+  Affinity, Creatures, Disclosure, Clock, UnitId, Utf16, HexId,
+  Small = 32,
+}
+class Packed {
+  constructor(readonly tag: Tag, readonly value: unknown) {}
+}
+
+// Use a shared column universe. A row whose insertion order differs from
+// ordinal order carries a permutation so loading never reorders game data.
+function matrix(value: Fields, pairs = false) {
+  const rows = Object.values(value);
+  if (!rows.every(strings)) return;
+  const cols = [...new Set(rows.flat())];
+  const index = new Map(cols.map((id, i) => [id, i]));
+  const width = cols.length;
+  if (width * rows.length > 524288) return;
+  const bits = new Uint8Array(Math.ceil(width * rows.length / 8));
+  const orders: Fields = {};
+  for (const [i, row] of rows.entries()) {
+    let last = -1;
+    for (const id of row) {
+      const n = index.get(id)!;
+      if (n <= last && !orders[i]) orders[i] = row.map(x => index.get(x)!);
+      last = n;
+      const bit = width * i + n;
+      bits[bit >> 3] = bits[bit >> 3]! | (1 << (bit & 7));
+    }
+    if (orders[i] && row.every((id, j) => !j || index.get(id)! < index.get(row[j - 1]!)!)) orders[i] = -1;
+  }
+  return new Packed(pairs ? Tag.Pairs : Tag.Matrix, [Object.keys(value), cols, bits, orders]);
+}
+function pairMatrix(keys: string[]) {
+  const rows = new Map<string, string[]>();
+  let previous = "";
+  for (const key of keys) {
+    const split = key.indexOf(":");
+    if (split < 1) return;
+    const id = key.slice(0, split);
+    if (id !== previous && rows.has(id)) return;
+    if (!rows.has(id)) rows.set(id, []);
+    rows.get(id)!.push(key.slice(split + 1));
+    previous = id;
+  }
+  const table = Object.fromEntries(rows);
+  if (!sameValue(Object.keys(table), [...rows.keys()])) return;
+  return matrix(table, true);
+}
+function expandMatrix([ids, cols, bits, orders]: [string[], string[], Uint8Array, (number[] | -1)[]], pairs: boolean) {
+  const width = cols.length;
+  check(strings(ids) && strings(cols) && bits instanceof Uint8Array && bits.length === Math.ceil(width * ids.length / 8) &&
+    ids.length * cols.length <= 524288);
+  const rows = ids.map((id, i) => {
+    const order = orders[i];
+    const row = Array.isArray(order) ? order.map(n => entry(cols, n)) : cols.filter((_, n) => {
+      const bit = i * width + n;
+      return bits[bit >> 3]! & (1 << (bit & 7));
+    });
+    if (order === -1) row.reverse();
+    return pairs ? row.map(x => id + ":" + x) : row;
+  });
+  return pairs ? rows.flat() : Object.fromEntries(ids.map((id, i) => [id, rows[i]]));
+}
+
+type Family = { kind: ResolvedAliasEntry["kind"]; next: number; entries: ResolvedAliasEntry[] };
+function expandHandles([templates, bytes]: [string[], Uint8Array]) {
+  const table = restoreHandleTableState(decodeHandleTableSnapshotBytes(bytes), templates);
+  return ALIAS_KINDS.map(kind => ({ kind, next: table.getNextAliasOrdinal(kind), entries: table.entriesForKind(kind)
+    .toSorted((a, b) => a.aliasOrdinal - b.aliasOrdinal) }));
+}
+function packHandles(families: Family[], role: string) {
+  if (role !== "insurgent" && role !== "hegemony") return;
+  const table = new EphemeralHandleTable(role);
+  const templates = new Map<string, number>();
+  for (const { kind, next, entries } of families) {
+    table._setNextOrdinal(kind, next);
+    for (const row of entries) {
+      if (row.templateId && !templates.has(row.templateId)) templates.set(row.templateId, templates.size);
+      table._restoreDirectEntry(row);
+    }
+  }
+  const bytes = encodeHandleTableSnapshotBytes(serializeHandleTableState(table, templates));
+  const data: [string[], Uint8Array] = [[...templates.keys()], bytes];
+  if (canonicalStringify(expandHandles(data)) === canonicalStringify(families)) return new Packed(Tag.Handles, data);
+}
+
+// The source and expiry dictionaries are local to the operative. Two flag
+// bits preserve reverse-order two-element filters without changing their masks.
+type ModifierBlock = [string[], string[], Uint8Array];
+function expandModifiers([sources, phases, bytes]: ModifierBlock) {
+  const r = new Reader(bytes), rows = [];
+  while (r.pos < bytes.length) {
+    const flags = r.byte(), length = flags & 63;
+    const { idSeq, idTag: _tag, source, expiresAtPhase, ...rest } =
+      decodeActiveStatModifier(bytes.subarray(r.pos, r.pos + length));
+    r.pos += length;
+    const id = "mod_" + idSeq;
+    rows.push({ ...rest, id, sourceId: source.kind === "self" ? id : entry(sources, source.ordinal),
+      ...(expiresAtPhase !== undefined && { expiresAtPhase: entry(phases, expiresAtPhase) }),
+      ...(flags & 64 && { missionCodeFilter: rest.missionCodeFilter!.toReversed() }),
+      ...(flags & 128 && { searcherKinds: rest.searcherKinds!.toReversed() }) });
+  }
+  return rows;
+}
+function packModifiers(rows: Fields[]) {
+  const sources = [...new Set(rows.map(x => String(x["sourceId"])))];
+  const phases = [...new Set(rows.map(x => String(x["expiresAtPhase"])))];
+  const bytes: number[] = [];
+  for (const row of rows) {
+    const id = String(row["id"]), source = row["sourceId"];
+    const encoded = encodeActiveStatModifier({ ...row, idTag: 0, idSeq: Number(id.slice(4)),
+      source: source === id ? { kind: "self" } : { kind: "catalog_owner", ordinal: sources.indexOf(String(source)) },
+      ...(row["expiresAtPhase"] !== undefined && { expiresAtPhase: phases.indexOf(String(row["expiresAtPhase"])) }),
+    } as ActiveStatModifierRecord);
+    const decoded = decodeActiveStatModifier(encoded);
+    bytes.push(encoded.length | (sameValue(decoded.missionCodeFilter, row["missionCodeFilter"]) ? 0 : 64) |
+      (sameValue(decoded.searcherKinds, row["searcherKinds"]) ? 0 : 128), ...encoded);
+  }
+  const data: ModifierBlock = [sources, phases, Uint8Array.from(bytes)];
+  if (canonicalStringify(expandModifiers(data)) === canonicalStringify(rows)) return new Packed(Tag.Modifiers, data);
+}
+
+// Rows carry allocator sequence, template/status ordinals and three flags.
+// Additional location and scenario fields share the regular shape codec.
+type UnitBlock = [string[], string[], Uint8Array, Fields[]];
+function packUnits(units: Fields) {
+  const templates = new Set<string>(), statuses = new Set<string>(), bytes: number[] = [], extra = [];
+  for (const [key, row] of Object.entries(units)) {
+    record(row);
+    const { id, creationOrdinal, templateId, role, status, movedThisSegment, reactedThisSegment, revealed, ...rest } = row;
+    if (key !== id || id !== "unit_" + role + "_" + creationOrdinal ||
+      (role !== "insurgent" && role !== "hegemony") || typeof templateId !== "string" || typeof status !== "string" ||
+      ![movedThisSegment, reactedThisSegment, revealed].every(x => typeof x === "boolean")) return;
+    templates.add(templateId); statuses.add(status);
+    bytes.push(...encodeLeb128U32(creationOrdinal as number), ordinal([...templates], templateId),
+      range(ordinal([...statuses], status), 15) | (role === "insurgent" ? 16 : 0) |
+      (movedThisSegment ? 32 : 0) | (reactedThisSegment ? 64 : 0) | (revealed ? 128 : 0));
+    extra.push(rest);
+  }
+  if (templates.size <= 256) return new Packed(Tag.Units, [[...templates], [...statuses], Uint8Array.from(bytes), extra]);
+}
+function expandUnits([templates, statuses, bytes, extra]: UnitBlock) {
+  const r = new Reader(bytes);
+  const units = Object.fromEntries(extra.map(rest => {
+    const creationOrdinal = r.variable(), templateId = entry(templates, r.byte()), flags = r.byte();
+    const role = flags & 16 ? "insurgent" : "hegemony", id = "unit_" + role + "_" + creationOrdinal;
+    return [id, { id, creationOrdinal, templateId, role, status: entry(statuses, flags & 15),
+      movedThisSegment: !!(flags & 32), reactedThisSegment: !!(flags & 64), revealed: !!(flags & 128), ...rest }];
+  }));
+  r.end();
+  return units;
+}
+
+type FactBlock = [string[], string[], string[], Uint8Array];
+function expandFacts([planets, environs, texts, bytes]: FactBlock) {
+  const r = new Reader(bytes), rows = [];
+  while (r.pos < bytes.length) {
+    const text = entry(texts, r.variable()), length = r.byte();
+    const f = decodeArchivedHqFact(bytes.subarray(r.pos, r.pos + length));
+    r.pos += length;
+    rows.push({ id: "hq_fact_" + f.seq, text, kind: f.kind, turn: f.turn,
+      playerTurnOrdinal: f.playerTurnOrdinal, planetId: entry(planets, f.planetOrdinal),
+      ...(f.environOrdinal !== null && { environId: entry(environs, f.environOrdinal) }),
+      ...(f.publicSearchStrength !== null && { publicSearchStrength: f.publicSearchStrength }) });
+  }
+  return rows;
+}
+function packFacts(rows: Fields[]) {
+  const column = (key: string) => [...new Set(rows.map(row => String(row[key])))];
+  const planets = column("planetId"), environs = column("environId"), texts = column("text"), bytes = [];
+  for (const row of rows) {
+    const b = encodeArchivedHqFact({ ...row, seq: Number(String(row["id"]).slice(8)),
+      planetOrdinal: planets.indexOf(String(row["planetId"])),
+      environOrdinal: row["environId"] === undefined ? null : environs.indexOf(String(row["environId"])),
+      publicSearchStrength: row["publicSearchStrength"] ?? null } as ArchivedHqFact);
+    bytes.push(...encodeLeb128U32(texts.indexOf(String(row["text"]))), b.length, ...b);
+  }
+  const data: FactBlock = [planets, environs, texts, Uint8Array.from(bytes)];
+  if (canonicalStringify(expandFacts(data)) === canonicalStringify(rows)) return new Packed(Tag.Facts, data);
+}
+
+type Patch = [string[], unknown?];
+function delta(base: unknown, next: unknown, path: string[] = [], out: Patch[] = []): Patch[] {
+  if (sameValue(base, next)) return out;
+  if (objectValue(base) && objectValue(next)) {
+    for (const k of Object.keys(base)) if (!Object.hasOwn(next, k)) out.push([[...path, k]]);
+    for (const [k, v] of Object.entries(next)) delta(Object.hasOwn(base, k) ? base[k] : undefined, v, [...path, k], out);
+  } else out.push([path, next]);
+  return out;
+}
+function applyDelta(base: unknown, changes: Patch[]) {
+  // Copy only changed branches. Never mutate the base or walk inherited keys.
+  const result = { ...base as Fields };
+  const copied = new Set<Fields>([result]);
+  for (const patch of changes) {
+    const [path, value] = patch;
+    check(strings(path) && path.length > 0 && path.length <= 128);
+    let target = result;
+    for (const key of path.slice(0, -1)) {
+      const child = target[key];
+      check(Object.hasOwn(target, key) && objectValue(child));
+      if (!copied.has(child)) {
+        target[key] = { ...child };
+        copied.add(target[key] as Fields);
+      }
+      target = target[key] as Fields;
+    }
+    const last = path.at(-1)!;
+    if (patch.length === 1) delete target[last];
+    else Object.defineProperty(target, last, { value, writable: true, enumerable: true, configurable: true });
+  }
+  return result;
+}
+
+function specialize(key: string, parent: string, value: unknown, base: unknown): Packed | undefined {
+  if (objectValue(value)) {
+    if (base && (key === "state" || key === "snapshot") && Array.isArray(value["actionLog"])) {
+      const changes = delta(base, value);
+      if (sameValue(applyDelta(base, changes), value)) return new Packed(Tag.Delta, changes);
+    }
+    if (["startOfTurnMilitaryUnitIdsByActor", "visitedTransferTargetsByOperative", "itemRespondOptOutsByRole"].includes(key))
+      return matrix(value);
+    if (key === "units") return packUnits(value);
+    if (parent === "publicEliminatedUnitCountsByAffinity" || parent === "publicScheduledReinforcementsDeliveredByAffinity")
+      return packAffinity(value);
+    if (key === "clock" && parent === "province") {
+      const { gameTurn, playerTurnOrdinal, turnSlot, activeRole, ...rest } = value;
+      const footer = Uint8Array.of(range(gameTurn as number, 255), range(playerTurnOrdinal as number, 255),
+        range(turnSlot as number, 2, 1), ordinal(["insurgent", "hegemony"], String(activeRole)));
+      if (typeof activeRole === "string") return new Packed(Tag.Clock, [rest, footer]);
+    }
+  }
+  if (!Array.isArray(value) || !value.length) return;
+  if ((key === "loadedPairKeys" || key === "unloadedPairKeysAtBoundary") && strings(value)) return pairMatrix(value);
+  if (key === "oncePerGameCreaturesUsed" && strings(value) && value.length <= 64)
+    return new Packed(Tag.Creatures, [value, encodeCombatItemBitmask(value.map((_, i) => i))]);
+  if (key === "disclosedPossessions" && value.every(objectValue)) return packDisclosure(value);
+  if (key === "aliases") return packHandles(value, parent);
+  if (key === "activeModifiers") return packModifiers(value);
+  if (key === "hegemonyImmutableFacts" || key === "archivedHqFacts") return packFacts(value);
+  if (key === "activatedCombatItemIds" && value.length === 2) {
+    const view = new DataView(new ArrayBuffer(8));
+    value.forEach((v, i) => view.setUint32(i * 4, range(v, 0xffffffff), true));
+    return new Packed(Tag.Combat, new Uint8Array(view.buffer));
+  }
+  if (key === "frozenParticipantBonuses" && value.every(objectValue)) {
+    const extra = value.map(({ attackStatDelta, enduranceDelta, groupStatDelta, ...rest }) => rest);
+    const rows = value.map((v, ord) => ({ ord, attackStatDelta: v["attackStatDelta"] as number,
+      enduranceDelta: v["enduranceDelta"] as number, groupStatDelta: v["groupStatDelta"] as number }));
+    return new Packed(Tag.Bonuses, [extra, encodeFrozenParticipantBonuses(rows)]);
+  }
+}
+
+function digestBytes(hash: string) {
+  check(hashPattern.test(hash));
+  return Uint8Array.from(hash.match(/../g)!, b => parseInt(b, 16));
+}
+
+class CheckpointWriter {
+  out: number[] = [];
+  readonly symbols = new Map<string, number>();
+  readonly shapes = new Map<string, number>();
+  readonly dictionary = new Map<string, number>();
+  dictionaryBytes = 0;
+  base: unknown;
+  specializeFields = true;
+  variable(n: number) { this.out.push(...encodeLeb128U32(n)); }
+  blob(bytes: Uint8Array) {
+    this.variable(bytes.length);
+    for (const b of bytes) this.out.push(b);
+  }
+  string(s: string, field = false) {
+    const known = this.dictionary.get(s);
+    if (known !== undefined) return void this.out.push(Tag.Dictionary, known);
+    const ref = this.symbols.get(s);
+    if (ref !== undefined) {
+      this.out.push(Tag.Reference);
+      return this.variable(ref);
+    }
+    if (hashPattern.test(s)) return void this.out.push(Tag.Digest, ...digestBytes(s));
+    const bytes = utf8(s);
+    if (field && s.length <= 32 && this.dictionary.size < RESIDUAL_DICT_MAX_ENTRIES &&
+      this.dictionaryBytes + 1 + bytes.length <= RESIDUAL_DICT_MAX_BYTES && bytes.length <= 255 && readText(bytes) === s) {
+      this.out.push(Tag.Dictionary, this.dictionary.size);
+      this.dictionary.set(s, this.dictionary.size);
+      this.dictionaryBytes += 1 + bytes.length;
+      return;
+    }
+    this.symbols.set(s, this.symbols.size);
+    const unit = /^unit_(insurgent|hegemony)_(0|[1-9][0-9]{0,8})$/.exec(s);
+    if (unit) {
+      this.out.push(Tag.UnitId);
+      return this.variable(Number(unit[2]) * 2 + Number(unit[1] === "hegemony"));
+    }
+    // Long hexadecimal identifiers can be represented as a prefix and nibbles.
+    const tail = /[0-9a-f]{16,128}$/.exec(s)?.[0];
+    if (tail && readText(bytes) === s) {
+      const digits = tail.slice(tail.length % 2);
+      this.out.push(Tag.HexId);
+      this.blob(utf8(s.slice(0, -digits.length)));
+      return this.blob(Uint8Array.from(digits.match(/../g)!, pair => parseInt(pair, 16)));
+    }
+    if (/[\ud800-\udfff]/u.test(s)) {
+      this.out.push(Tag.Utf16);
+      this.variable(s.length);
+      for (let i = 0; i < s.length; i++) this.out.push(...word(s.charCodeAt(i)));
+      return;
+    }
+    this.out.push(Tag.String);
+    this.blob(bytes);
+  }
+  write(value: unknown, key = "", parent = ""): void {
+    if (value == null) return void this.out.push(Tag.Null);
+    if (typeof value === "boolean") return void this.out.push(value ? Tag.True : Tag.False);
+    if (typeof value === "string") return this.string(value);
+    if (typeof value === "number") {
+      if (Number.isInteger(value) && value >= 0 && value < 224) return void this.out.push(Tag.Small + value);
+      if (Number.isSafeInteger(value)) return void this.out.push(Tag.Integer, ...encodeZigZagSafeInt(value));
+      const view = new DataView(new ArrayBuffer(8));
+      view.setFloat64(0, value);
+      return void this.out.push(Tag.Float, ...new Uint8Array(view.buffer));
+    }
+    if (value instanceof Uint8Array) {
+      this.out.push(Tag.Bytes);
+      return this.blob(value);
+    }
+    let packed;
+    // Extensible JSON may use a reserved field name with a different shape.
+    // Only specialize records that match the lossless positional representation.
+    try { if (this.specializeFields) packed = specialize(key, parent, value, this.base); }
+    catch (error) { if (!(error instanceof TypeError || error instanceof RangeError)) throw error; }
+    if (packed) {
+      this.out.push(packed.tag);
+      return this.write(packed.value);
+    }
+    if (Array.isArray(value)) {
+      this.out.push(Tag.List);
+      this.variable(value.length);
+      for (const item of value) this.write(item);
+      return;
+    }
+    record(value);
+    const keys = Object.keys(value).filter(k => value[k] !== undefined);
+    const shape = JSON.stringify(keys), ref = this.shapes.get(shape);
+    if (ref === undefined) {
+      this.shapes.set(shape, this.shapes.size);
+      this.out.push(Tag.Object);
+      this.variable(keys.length);
+      for (const k of keys) this.string(k, true);
+    } else {
+      this.out.push(Tag.Shape);
+      this.variable(ref);
+    }
+    for (const k of keys) this.write(value[k], k, key);
+  }
+  section(value: unknown, specializeFields = true) {
+    this.specializeFields = specializeFields;
+    this.out = [];
+    this.write(value);
+    return Uint8Array.from(this.out);
+  }
+}
+
+class CheckpointReader extends Reader {
+  readonly symbols: string[] = [];
+  readonly shapes: string[][] = [];
+  readonly dictionary: string[] = [];
+  base: unknown;
+  take(length: number) {
+    range(length, this.bytes.length - this.pos);
+    const start = this.pos;
+    this.pos += length;
+    return this.bytes.subarray(start, this.pos);
+  }
+  read(depth = 0): unknown {
+    range(depth, 128);
+    const tag = this.byte();
+    if (tag >= Tag.Small) return tag - Tag.Small;
+    const next = () => this.read(depth + 1);
+    switch (tag) {
+      case Tag.Null: return null;
+      case Tag.False: return false;
+      case Tag.True: return true;
+      case Tag.Integer: return this.variable(true);
+      case Tag.Float: return new DataView(this.take(8).slice().buffer).getFloat64(0);
+      case Tag.UnitId:
+      case Tag.Utf16:
+      case Tag.HexId:
+      case Tag.String: {
+        let s = "";
+        if (tag === Tag.UnitId) {
+          const n = this.variable();
+          s = (n & 1 ? "unit_hegemony_" : "unit_insurgent_") + (n >>> 1);
+        } else if (tag === Tag.Utf16) {
+          const count = this.variable();
+          for (let i = 0; i < count; i++) s += String.fromCharCode(this.word());
+        } else {
+          s = readText(this.take(this.variable()));
+          if (tag === Tag.HexId) s += hex(this.take(this.variable()));
+        }
+        this.symbols.push(s);
+        return s;
+      }
+      case Tag.Reference: return entry(this.symbols, this.variable());
+      case Tag.Dictionary: return entry(this.dictionary, this.byte());
+      case Tag.Digest: return hex(this.take(32));
+      case Tag.Bytes: return this.take(this.variable());
+      case Tag.List: return Array.from({ length: range(this.variable(), this.bytes.length - this.pos) }, next);
+      case Tag.Object:
+      case Tag.Shape: {
+        let keys;
+        if (tag === Tag.Object) {
+          keys = Array.from({ length: range(this.variable(), this.bytes.length - this.pos) }, next);
+          check(strings(keys) && new Set(keys).size === keys.length);
+          this.shapes.push(keys);
+        } else keys = entry(this.shapes, this.variable());
+        return Object.fromEntries(keys.map(k => [k, next()]));
+      }
+      case Tag.Matrix:
+      case Tag.Pairs: return expandMatrix(next() as Parameters<typeof expandMatrix>[0], tag === Tag.Pairs);
+      case Tag.Modifiers: return expandModifiers(next() as ModifierBlock);
+      case Tag.Handles: return expandHandles(next() as [string[], Uint8Array]);
+      case Tag.Units: return expandUnits(next() as UnitBlock);
+      case Tag.Facts: return expandFacts(next() as FactBlock);
+      case Tag.Delta: return applyDelta(this.base, next() as Patch[]);
+      case Tag.Combat: {
+        const bytes = next() as Uint8Array;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, 8);
+        return [view.getUint32(0, true), view.getUint32(4, true)];
+      }
+      case Tag.Clock: {
+        const [rest, footer] = next() as [Fields, Uint8Array];
+        check(footer.length === 4);
+        return { ...rest, gameTurn: footer[0], playerTurnOrdinal: footer[1], turnSlot: footer[2],
+          activeRole: entry(["insurgent", "hegemony"], footer[3]!) };
+      }
+      case Tag.Creatures: {
+        const [ids, mask] = next() as [string[], Uint8Array];
+        return decodeCombatItemBitmask(mask).map(ord => entry(ids, ord));
+      }
+      case Tag.Affinity: return expandAffinity(next() as [string[], Uint8Array]);
+      case Tag.Disclosure: return expandDisclosure(next() as DisclosureBlock);
+      case Tag.Bonuses: {
+        const [extra, bytes] = next() as [Fields[], Uint8Array];
+        return decodeFrozenParticipantBonuses(bytes).map(({ ord, ...row }) => ({ ...extra[ord], ...row }));
+      }
+      default: throw new RangeError("Unknown checkpoint tag");
+    }
+  }
+}
+
+function bindingSpan(text: string) {
+  const { binding } = inspectRawEnvelopeBindingSpan('{"envelopeBinding":' + text + '}');
+  check(canonicalStringify(binding) === text);
+  return binding;
+}
+export function encodeProvinceCheckpointBinary(cp: BinaryCheckpoint): Uint8Array {
+  const binding = canonicalStringify(cp.envelopeBinding);
+  bindingSpan(binding);
+  const span = utf8(binding);
+  const w = new CheckpointWriter();
+  const state = w.section(cp.checkpointBaseState);
+  w.base = cp.checkpointBaseState;
+  const continuation = w.section([cp.checkpointBaseContinuation, cp.eventPrefixDigest]);
+  w.base = undefined;
+  const sections = [state, continuation, w.section(cp.recentActionSuffix, false),
+    w.section(cp.seatStreamBasesByRole), w.section(cp.agentContinuation, false)];
+  const header = [...utf8("SC3B"), ...word(span.length), ...span];
+  for (const hash of [cp.checkpointBaseHash, cp.checkpointEnvelopeHash, cp.terminalUndoStateHash,
+    cp.terminalAuthoritativeStateHash]) header.push(...digestBytes(hash));
+  header.push(...word(w.dictionary.size));
+  for (const key of w.dictionary.keys()) {
+    const b = utf8(key);
+    header.push(b.length, ...b);
+  }
+  for (const section of sections) header.push(...encodeLeb128U32(section.length));
+  return concat(Uint8Array.from(header), ...sections);
+}
+function checkpointHeader(raw: Uint8Array) {
+  range(raw.length, PROVINCE_CHECKPOINT_RAW_MAX_BYTES);
+  const r = new CheckpointReader(raw);
+  check(readText(r.take(4)) === "SC3B");
+  const envelopeBinding = bindingSpan(readText(r.take(r.word())));
+  const checkpointBaseHash = hex(r.take(32)), checkpointEnvelopeHash = hex(r.take(32));
+  const terminalUndoStateHash = hex(r.take(32)), terminalAuthoritativeStateHash = hex(r.take(32));
+  const count = range(r.word(), RESIDUAL_DICT_MAX_ENTRIES);
+  let size = 0;
+  for (let i = 0; i < count; i++) {
+    const length = r.byte();
+    size += 1 + length;
+    range(size, RESIDUAL_DICT_MAX_BYTES);
+    r.dictionary.push(readText(r.take(length)));
+  }
+  const state = r.variable(), continuation = r.variable(), suffix = r.variable(), seats = r.variable(), agent = r.variable();
+  const framing = r.pos, total = raw.length;
+  check(framing + state + continuation + suffix + seats + agent === total, "section lengths");
+  return { r, fields: { envelopeBinding, checkpointBaseHash, checkpointEnvelopeHash, terminalUndoStateHash,
+    terminalAuthoritativeStateHash }, sizes: { framing, state, continuation, suffix, seats, agent, total } };
+}
+
+export function measureProvinceCheckpointRawBytes(input: BinaryCheckpoint | Uint8Array) {
+  return checkpointHeader(input instanceof Uint8Array ? input : encodeProvinceCheckpointBinary(input)).sizes;
+}
+
+export function decodeProvinceCheckpointBinary(raw: Uint8Array): BinaryCheckpoint {
+  const { r, fields, sizes } = checkpointHeader(raw);
+  function section(size: number) {
+    const end = r.pos + size, value = r.read();
+    check(r.pos === end, "section boundary");
+    return value;
+  }
+  const checkpointBaseState = section(sizes.state);
+  r.base = checkpointBaseState;
+  const continuation = section(sizes.continuation);
+  check(Array.isArray(continuation) && continuation.length === 2);
+  r.base = undefined;
+  const cp = { ...fields, checkpointBaseState, checkpointBaseContinuation: continuation[0],
+    eventPrefixDigest: continuation[1], recentActionSuffix: section(sizes.suffix),
+    seatStreamBasesByRole: section(sizes.seats), agentContinuation: section(sizes.agent) } as BinaryCheckpoint;
+  r.end();
+  return cp;
+}
+
+const affinityKinds = ["urban", "wild", "liquid", "subterranean", "fire", "air"];
+function packAffinity(value: Fields) {
+  const rows = Object.values(value).map((counts, tplOrd) => {
+    record(counts);
+    const keys = affinityKinds.filter(k => Object.hasOwn(counts, k));
+    check(keys.length === Object.keys(counts).length);
+    return { tplOrd, mask: maskOf(affinityKinds, keys), counts: keys.map(k => counts[k] as number) };
+  });
+  return new Packed(Tag.Affinity, [Object.keys(value), encodeAffinityCompanionMap(rows)]);
+}
+function expandAffinity([ids, bytes]: [string[], Uint8Array]) {
+  return Object.fromEntries(decodeAffinityCompanionMap(bytes).map(({ tplOrd, mask, counts }) =>
+    [entry(ids, tplOrd), Object.fromEntries(affinityKinds.filter((_, i) => mask & (1 << i)).map((k, i) => [k, counts[i]]))]));
+}
+
+type DisclosureBlock = [string[], (string | null)[], Uint8Array];
+const dispositions = ["held", "removed", "confiscated"];
+const captors = [undefined, "insurgent", "hegemony"];
+function packDisclosure(rows: Fields[]) {
+  const items = [...new Set(rows.map(row => row["possessionId"] as string))];
+  const owners = [...new Set(rows.map(row => row["lastKnownOwnerOrCaptorId"] as string | null))];
+  const bytes = Uint8Array.from(rows.flatMap(row => [
+    range(items.indexOf(row["possessionId"] as string), 63),
+    ordinal(dispositions, row["disposition"] as string) | (row["inoperative"] ? 4 : 0) |
+      (ordinal(captors, row["captorRole"] as string) << 3),
+    range(owners.indexOf(row["lastKnownOwnerOrCaptorId"] as string | null), 255),
+  ]));
+  const data: DisclosureBlock = [items, owners, bytes];
+  if (canonicalStringify(expandDisclosure(data)) === canonicalStringify(rows)) return new Packed(Tag.Disclosure, data);
+}
+function expandDisclosure([items, owners, bytes]: DisclosureBlock) {
+  const r = new Reader(bytes), rows = [];
+  while (r.pos < bytes.length) {
+    const possessionId = entry(items, r.byte()), flags = r.byte(), captorRole = entry(captors, flags >> 3);
+    rows.push({ possessionId, disposition: entry(dispositions, flags & 3), inoperative: !!(flags & 4),
+      lastKnownOwnerOrCaptorId: entry(owners, r.byte()), ...(captorRole && { captorRole }) });
+  }
+  return rows;
+}
+
+// The host keeps the immutable base once. Expand the continuation and the
+// viewer-local alias tables only while constructing a save envelope.
+interface RetainedCheckpoint {
+  readonly checkpointBaseState: { readonly revision: number };
+  readonly checkpointBaseContinuation: Readonly<Fields>;
+  readonly seatStreamBasesByRole: Readonly<Record<"insurgent" | "hegemony", unknown>>;
+  readonly eventPrefixDigest: EventPrefixDigest;
+}
+export function retainProvinceCheckpoint<S extends RetainedCheckpoint["checkpointBaseState"]>(
+  input: RetainedCheckpoint & { readonly checkpointBaseState: S },
+) {
+  const { checkpointBaseState, eventPrefixDigest } = input;
+  const writer = new CheckpointWriter();
+  writer.base = checkpointBaseState;
+  const bytes = writer.section([input.checkpointBaseContinuation, input.seatStreamBasesByRole]);
+  const dictionary = [...writer.dictionary.keys()];
+  return {
+    revision: checkpointBaseState.revision,
+    expand() {
+      const reader = new CheckpointReader(bytes);
+      reader.dictionary.push(...dictionary);
+      reader.base = checkpointBaseState;
+      const [checkpointBaseContinuation, seatStreamBasesByRole] = reader.read() as [
+        RetainedCheckpoint["checkpointBaseContinuation"], RetainedCheckpoint["seatStreamBasesByRole"]];
+      reader.end();
+      return { checkpointBaseState, eventPrefixDigest, checkpointBaseContinuation, seatStreamBasesByRole };
+    },
+  };
 }
