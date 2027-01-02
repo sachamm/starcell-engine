@@ -25,7 +25,7 @@ function inspect(raw: string) {
 
 async function quick(page: Page, role: string) {
   await page.goto("/?mode=live&scenario=" + scenario + "&role=" + role + "&seed=province");
-  await expect(button(page, role === "insurgent" ? "Confirm Orbital Staging" : "Auto-Deploy")).toBeVisible();
+  await expect(button(page, "Auto-Deploy")).toBeVisible();
   await button(page, "Save").click();
   await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
   const raw = await page.evaluate(async role => {
@@ -112,7 +112,7 @@ for (const role of ["hegemony", "insurgent"] as const) {
         expect(await page.evaluate(() => (window as any).advanceSetup())).toBe(true);
       }
     } else {
-      await expect(button(page, "Confirm Orbital Staging")).toBeVisible();
+      await expect(button(page, "Confirm Deployment")).toBeVisible();
     }
     const log = () => page.evaluate(() => (window as any).workerLog as string[]);
     await expect.poll(log).toContain("snapshot");
@@ -161,7 +161,7 @@ test("reload and Continue select the newest compatible autosave and retain playb
   const resume = button(page, /Continue Operation/);
   await expect(resume).toContainText("Latest Province");
   await resume.click();
-  await expect(button(page, "Confirm Orbital Staging")).toBeVisible();
+  await expect(button(page, "Confirm Deployment")).toBeVisible();
   const bounds = await page.evaluate(async () => {
     const path = "/view-model/playback.ts";
     const { seekPlaybackHistory } = await import(path);
