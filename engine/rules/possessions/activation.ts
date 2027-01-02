@@ -1,6 +1,6 @@
 import type { ActivationWindow, PossessionMode, TriggerTiming } from "../../core/campaign.js";
 import type { DomainEvent } from "../../core/events.js";
-import type { PossessionId, Role } from "../../core/ids.js";
+import type { OperativeId, PossessionId, Role } from "../../core/ids.js";
 import { rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState } from "../../core/state.js";
 import type { RuleContext } from "../contracts.js";
@@ -15,6 +15,29 @@ export interface ActivationCheckContext {
   readonly activeTurnRole: Role;
   readonly currentPhase: "movement" | "search" | "mission";
   readonly evalContext: EffectEvalContext;
+}
+
+interface FlightContext {
+  readonly pilotId?: OperativeId;
+  readonly passengerIds?: readonly OperativeId[];
+  readonly operativeIds?: readonly OperativeId[];
+  readonly cohortIds?: readonly OperativeId[];
+  readonly survivorIds?: readonly OperativeId[];
+  readonly declaredItemIds?: readonly PossessionId[];
+}
+
+function isDeclaredFlightUse(state: GameState, ownerId: OperativeId, itemId: PossessionId, check: ActivationCheckContext) {
+  if (!state.board?.province || check.currentPhase !== "movement" ||
+    (check.trigger !== "on_detection_check" && check.trigger !== "on_activated_use")) return false;
+  const frame = state.frameStack?.findLast(f => f.kind === "detection" || f.kind === "movement" ||
+    f.kind === "province_transit_interrupt" || f.kind === "province_interplanetary_move" ||
+    f.kind === "province_offmap_entry" || f.kind === "province_drift_recovery");
+  if (!frame) return false;
+  const context = frame as FlightContext & { readonly flight?: FlightContext };
+  const flight = context.flight ?? context;
+  return !!flight.declaredItemIds?.includes(itemId) && (flight.pilotId === ownerId ||
+    !!flight.survivorIds?.includes(ownerId) || !!flight.passengerIds?.includes(ownerId) ||
+    !!flight.operativeIds?.includes(ownerId) || !!flight.cohortIds?.includes(ownerId));
 }
 
 function matchesActivationWindows(
@@ -53,7 +76,8 @@ export function canActivatePossessionMode(
   const owner = board.operatives[pos.ownerOperativeId];
   if (
     owner === undefined ||
-    (owner.lane !== "military_stack" && owner.lane !== "mission_stack") ||
+    (owner.lane !== "military_stack" && owner.lane !== "mission_stack" &&
+      !(owner.lane === "in_transit" && isDeclaredFlightUse(state, owner.id, possessionId, check))) ||
     owner.disabledThisPhase
   ) {
     return { ok: false, reason: "Possession owner is not active." };
