@@ -1,4 +1,3 @@
-import type { GameState } from "../../core/state.js";
 import type { DecisionKind } from "../../core/decisions.js";
 import { handleProvinceSetupStageFrame } from "./setup-frame.js";
 import { handleProvinceTurnEconomyFrame } from "./economy.js";
@@ -11,12 +10,11 @@ import type { DomainModule, FrameHandler, RuleContext, RulesKernel } from "../co
 import { createIntentKernel } from "../legal/index.js";
 import { ws3bDomainModule } from "../missions/module.js";
 import { ws3aDomainModule } from "../politics/module.js";
-import { provincePhaseDriver, provinceVictoryData } from "./phase-driver.js";
-
-const pendingHandler = (state: GameState) => ({
-  state,
-  step: { kind: "fault", code: "UNREGISTERED_FRAME_HANDLER" },
-} as const);
+import { handleProvinceControlCheckpointFrame, provincePhaseDriver, provinceVictoryData } from "./phase-driver.js";
+import { handleProvinceRepairWindowFrame, handleProvinceSovereignGrantFrame } from "./sovereigns-and-repair.js";
+import type { ProvinceBoard } from "./types.js";
+import { handleProvinceDominoCascadeFrame } from "./domino.js";
+import { handleProvinceHqTransitFrame, latchProvinceCourierInterruption, resolveProvinceHqOrigin } from "../hq/relocatable.js";
 
 // A single decision window owns the alternative actions at a movement boundary.
 function movementHub<K extends "province_interplanetary_move" | "province_landing_blockade">(
@@ -53,7 +51,7 @@ const provinceModule: DomainModule = {
   id: "province",
   handlers: {
     province_setup_stage: (state, ...args) => state.board?.province
-      ? handleProvinceSetupStageFrame(state, ...args) : pendingHandler(state),
+      ? handleProvinceSetupStageFrame(state, ...args) : { state, step: { kind: "fault", code: "UNREGISTERED_FRAME_HANDLER" } },
     province_turn_economy: handleProvinceTurnEconomyFrame,
     province_drift_recovery: handleProvinceDriftRecoveryFrame,
     province_offmap_entry: handleProvinceOffmapEntryFrame,
@@ -62,11 +60,11 @@ const provinceModule: DomainModule = {
     province_transit_interrupt: handleProvinceTransitInterruptFrame,
     province_space_combat: handleProvinceSpaceCombatFrame,
     province_landing_blockade: movementHub(handleProvinceLandingBlockadeFrame),
-    province_repair_window: pendingHandler,
-    province_sovereign_grant: pendingHandler,
-    province_domino_cascade: pendingHandler,
-    province_hq_transit: pendingHandler,
-    province_control_checkpoint: pendingHandler,
+    province_repair_window: handleProvinceRepairWindowFrame,
+    province_sovereign_grant: handleProvinceSovereignGrantFrame,
+    province_domino_cascade: handleProvinceDominoCascadeFrame,
+    province_hq_transit: handleProvinceHqTransitFrame,
+    province_control_checkpoint: handleProvinceControlCheckpointFrame,
   },
   profiles: {},
   modifiers: [],
@@ -82,6 +80,31 @@ export function composeProvinceKernel(context: RuleContext): RulesKernel {
   );
   return {
     ...kernel,
+    // Observe intermediate moves and casualties even when a parent frame resumes immediately.
+    handlers: Object.fromEntries(Object.entries(kernel.handlers).map(([kind, handler]) => {
+      const observed: FrameHandler = (initial, frame, services, input) => {
+        const result = (handler as FrameHandler)(initial, frame, services, input);
+        const { step } = result;
+        let state = result.state;
+        if (step.kind === "fault" || !state.board?.province) return result;
+        // Combat is confirmed when losses are frozen. Check survival separately at segment end.
+        if (step.kind === "push" && step.parent.kind === "military_combat" &&
+            step.child.kind === "loss_allocation" && step.parent.currentEnvironId)
+          state = resolveProvinceHqOrigin(state, step.parent.currentEnvironId, true, false);
+        // The shared spawn frame updates the surface planet. Keep its Province record in sync.
+        if (frame.kind === "rebellion_spawn" && input.kind === "enter") {
+          const board = state.board as ProvinceBoard;
+          const { planetId } = frame;
+          const planets = { ...board.province.planets, [planetId]: {
+            ...board.province.planets[planetId]!, ...board.planets[planetId]!,
+          } };
+          const updated: ProvinceBoard = { ...board, province: { ...board.province, planets } };
+          state = { ...state, board: updated };
+        }
+        return { ...result, state: latchProvinceCourierInterruption(state) };
+      };
+      return [kind, observed];
+    })) as typeof kernel.handlers,
     evaluateProvinceVictory(state) {
       return provinceVictoryData(state, context)?.summary ?? null;
     },

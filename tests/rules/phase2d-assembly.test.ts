@@ -121,17 +121,13 @@ test("Phase 2D: compileRuleset supports star_system, province, and galactic tier
   assert.equal(t2.capabilities.galacticAtrocity, false);
   assert.equal(t2.variants.activeIds.includes("VAR-OB-02"), true);
 
-  // Complete profiles still depend on later variants.
-  assert.throws(
-    () =>
-      compileRuleset({
-        ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
-        tier: "province",
-        hqMode: "relocatable_extension",
-        variantProfile: "optional_balance",
-      }),
-    (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
-  );
+  for (const variantProfile of ["optional_balance", "extended_overhaul"] as const) {
+    const compiled = compileRuleset({ ...t2Config, variantProfile });
+    assert.equal(compiled.variants.profile, variantProfile);
+    assert.ok(!compiled.variants.activeIds.includes("VAR-EO-12"));
+    assert.ok(variantProfile === "optional_balance" ? compiled.config.variantFlags.rebellionPropagationEligibility :
+      compiled.config.variantFlags.expandedSovereignActivationAndPolitics);
+  }
 
   const t3Config: RulesetConfig = {
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
@@ -170,9 +166,19 @@ test("Phase 2D: compileRuleset supports star_system, province, and galactic tier
   for (const flag of ["rebellionPropagationEligibility", "permanentOperativeEliminationWithCappedSubs",
     "diceBasedMissionResolution", "expandedMissionEventsAndAbortShield", "alternateHomeworldPropagation",
     "expandedSovereignActivationAndPolitics", "actionResolutionMode"]) {
-    assert.throws(() => compileRuleset({ ...t2Config, variantFlags: {
+    assert.doesNotThrow(() => compileRuleset({ ...t2Config, variantFlags: {
       ...t2Config.variantFlags, [flag]: flag === "actionResolutionMode" ? "dice_table" : true,
-    } }), (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT");
+    } }));
+  }
+
+  for (const flag of ["restrictEmergencyCrossProvinceMove", "disableExposedHqInstantDefeat",
+    "revisedSecretsAndEvents", "revisedAtrocityTargetingAndDestruction", "graduatedEndgameWithoutInstantVictory"]) {
+    assert.throws(() => compileRuleset({ ...t2Config, variantFlags: { ...t2Config.variantFlags, [flag]: true } }),
+      (err: unknown) => err instanceof RulesCompilationError && err.message.includes("TIER_INAPPLICABLE"));
+  }
+  for (const capability of ["provincialEvents", "galacticAtrocity"]) {
+    assert.throws(() => compileRuleset({ ...t2Config, capabilities: { [capability]: true } }),
+      (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_CAPABILITY");
   }
 
   // VAR-EO-12 is Galactic-only and must be rejected on Province
@@ -191,7 +197,7 @@ test("Phase 2D: compileRuleset supports star_system, province, and galactic tier
   );
   assert.throws(
     () => compileRuleset(varEo12Config),
-    (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
+    (err: unknown) => err instanceof RulesCompilationError && err.code === "INVALID_VARIANT_CONFIGURATION" && err.message.includes("TIER_INAPPLICABLE"),
   );
 });
 
@@ -1038,7 +1044,6 @@ test("Phase 2D regression: compileRuleset rejects unwired dice-based mission res
     (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
   );
 
-  // The full profile still requires the remaining Province variants.
   const optedOutConfig: RulesetConfig = {
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
     tier: "province",
@@ -1048,10 +1053,7 @@ test("Phase 2D regression: compileRuleset rejects unwired dice-based mission res
       diceBasedMissionResolution: false,
     },
   };
-  assert.throws(
-    () => compileRuleset(optedOutConfig),
-    (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
-  );
+  assert.equal(compileRuleset(optedOutConfig).variants.activeIds.includes("VAR-EO-04"), false);
   // Explicit opt-out keeps province extended_overhaul resolver output without VAR-EO-04 (and excludes Galactic-only VAR-EO-12)
   const optedOut = variantRules.resolveVariants(optedOutConfig);
   assert.equal(optedOut.suppressions["suppressStandardBonusDraws"], false);

@@ -339,6 +339,12 @@ export function compileRuleset(
   const hqMode: HqMode = resolvedVariants.hqMode;
   const capabilities = buildTierCapabilities(config, hqMode);
   const normalizedConfig = deepCloneJson(config);
+  // Province handlers consume effective flags directly, including profile defaults and aliases.
+  if (config.tier === "province") {
+    for (const [key, enabled] of Object.entries(resolvedVariants.flags)) {
+      if (enabled) Object.assign(normalizedConfig.variantFlags, { [key]: true });
+    }
+  }
   const variantsSummary = Object.freeze({
     profile: resolvedVariants.profile,
     tier: resolvedVariants.tier,
@@ -404,17 +410,6 @@ export function provinceConfigDiagnostics(config: RulesetConfig) {
     add("UNSUPPORTED_VISIBILITY_MODE", "Province cannot use hidden_from_opponent.");
   if (!config.visibility.missionAssignmentsVisible)
     add("UNSUPPORTED_MISSION_VISIBILITY", "Province requires missionAssignmentsVisible.");
-  if (config.variantProfile && config.variantProfile !== "standard")
-    add("UNSUPPORTED_VARIANT", "Unwired Province profile " + config.variantProfile);
-  for (const [key, value] of Object.entries(config.variantFlags)) {
-    if (
-      !["rebellionControlIgnoresPdb", "alternateControlConversion", "persistInspectedMobileVisibility",
-        "largeBattleCasualtyScaling", "unitDependentSquadGeneration", "alternateLandingBlockadeEligibility",
-        "shipOffenseInDefensiveEncounters", "unifiedOrbitalBattlesAndPdbParticipation"].includes(key) &&
-      (value === true || value === "dice_table")
-    )
-      add("UNSUPPORTED_VARIANT", "Unwired Province variant " + key);
-  }
   const tables = config.tableOverrides;
   for (let col = 0; col <= 10; col++) {
     if (col < 10) {

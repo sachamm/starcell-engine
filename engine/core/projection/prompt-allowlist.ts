@@ -206,6 +206,9 @@ const baseKeys: Readonly<Record<DecisionKind, ReadonlySet<string>>> = {
 };
 
 const provinceKeys: Partial<Record<DecisionKind, readonly string[]>> = {
+  "rebellion.purchase": ["fpByEnviron"],
+  "province.repairPossession": ["canPass"],
+  "province.summonSovereign": ["sovereignId", "canPass"],
   "event.chooseOption": ["choicePathOrdinal", "continuationStage"],
   "reward.assign": ["continuationStage"],
   "missions.chooseTarget": [
@@ -608,11 +611,30 @@ export function sanitizeColonyQuotasByPopulation(value: unknown) {
       ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return undefined;
   const entries = Object.entries(value);
   if (entries.length > 8 || entries.some(([id, n]) =>
-    !id || (n !== "all" && bounded(n, 0, 48) === undefined))) return undefined;
+    !id || id.length > 48 || (n !== "all" && bounded(n, 0, 48) === undefined))) return undefined;
   return Object.fromEntries(entries);
 }
 
 function provinceValue(kind: DecisionKind, key: string, value: unknown, raw: Readonly<Record<string, unknown>>) {
+  if (kind === "rebellion.purchase" && key === "fpByEnviron") {
+    if (!value || typeof value !== "object" || Array.isArray(value) ||
+        ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return undefined;
+    const entries = Object.entries(value);
+    return entries.length <= 96 && entries.every(([id, fp]) => id.length && id.length <= 48 &&
+      bounded(fp, 0, Number.MAX_SAFE_INTEGER) !== undefined) ? Object.fromEntries(entries) : undefined;
+  }
+  if (kind === "missions.chooseTarget" && key === "continuationStage" &&
+      (value === "mission_card" || value === "mission_group_resolution" ||
+        value === "bonus_draw_batch" || value === "mission_cleanup")) return value;
+  if (kind === "province.repairPossession" || kind === "province.summonSovereign" ||
+      kind === "province.orbitalRescue" || kind === "hq.initiateRelocation" || kind === "hq.sweep" ||
+      kind === "hq.setupSelect") {
+    if (key === "canPass") return value === true ? true : undefined;
+    if (key === "turn") return bounded(value, 1, 30);
+    if (key.endsWith("Ids")) return Array.isArray(value) && value.length <= (key === "eligibleEnvironIds" ? 96 : 64) &&
+      value.every(id => isId(id) && id.length <= 64) && new Set(value).size === value.length ? value : undefined;
+    return isId(value) && value.length <= 64 ? value : undefined;
+  }
   if (key === "eligibleStackIds" || key === "seg4MovedUnitIds" || key === "landingUnitIds" ||
       key === "eligibleTargetStackIds" || (key === "eligibleUnitIds" && (kind === "ops.move" || kind === "space.combatPosture")))
     return Array.isArray(value) && value.length <= 250 && value.every(id => isId(id) && id.length <= 64) &&
@@ -655,6 +677,11 @@ function provinceValue(kind: DecisionKind, key: string, value: unknown, raw: Rea
     if (key === "targetKind" && (domino || sovereign || target === "wound_operative" || target === "kill_operatives")) return target;
     if (key === "canPass") return domino ? true : sovereign ? false : undefined;
     if (dominoKeys.has(key) && !domino) return undefined;
+    if (domino && (key === "triggerId" || key === "sourcePlanetId"))
+      return isId(value) && value.length <= 64 ? value : undefined;
+    if (domino && (key === "homeworldSubstitutionEligiblePopIds" || key === "eligibleTargetIds"))
+      return Array.isArray(value) && value.length <= (key === "eligibleTargetIds" ? 48 : 8) &&
+        value.every(id => isId(id) && id.length <= 48) && new Set(value).size === value.length ? value : undefined;
     if (key === "family") return bounded(value, 1, 3);
     if (key === "systemTargetsRemaining") return bounded(value, 0, 48);
     if (key === "colonyQuotasByPopulation") return sanitizeColonyQuotasByPopulation(value);

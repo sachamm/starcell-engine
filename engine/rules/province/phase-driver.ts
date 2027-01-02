@@ -2,11 +2,13 @@ import type { GameOutcome, ResolutionFrame, Tier2FrameKind } from "../../core/fr
 import { computeActualController } from "../../core/projection/board.js";
 import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import type { GameState, OperativeState } from "../../core/state.js";
-import type { FrameStepInput, HandlerServices, PhaseDriver, RuleContext } from "../contracts.js";
+import type { FrameHandler, FrameStepInput, HandlerServices, PhaseDriver, RuleContext } from "../contracts.js";
 import { expireModifiersForPhase } from "../effects/interpreter.js";
 import { evaluateCondition } from "../effects/conditions.js";
 import { allocateId } from "../effects/helpers.js";
-import { decrementHqCooldown } from "../hq/relocatable.js";
+import { createDominoTrigger, enqueueDominoTrigger } from "./domino.js";
+import { provinceRepairOptions, type MaintenanceBoard } from "./sovereigns-and-repair.js";
+import { decrementHqCooldown, latchProvinceCourierInterruption, resolveProvinceHqOrigin, resolveProvinceHqRecheck } from "../hq/relocatable.js";
 import { isInsurgentCampUsable } from "../missions/camp-sweep.js";
 import { applyPrisonerReassignment, placeWithheldRebellionUnits } from "../movement/begin-movement.js";
 import { computeEligibleReactionDestinations } from "../movement/reaction.js";
@@ -260,16 +262,17 @@ function endTurn(state: GameState, context: RuleContext): GameState {
       extraBonusDraws: 0, usedFirstIgnoreEventTagsByGroup: {} },
   }]));
   const planets = Object.fromEntries(Object.values(board.planets).map(p => [p.id, { ...p, popularSurgeEnvironId: null }]));
+  const { repairLedger, ...rest } = (board as MaintenanceBoard).province;
   const next = { ...board, operatives, environs, planets, missionGroups: {}, attemptedCampSweepEnvironIds: [],
     itemRespondOptOutsByRole: { insurgent: [], hegemony: [] }, closedOrdinarySearchEnvironIds: [],
     closedHqSweepEnvironIds: [], searchersConsumedThisPhase: [], hqSearchGroupsUsedThisPhase: [],
-    province: { ...(province.clock.turnSlot === 1 ? resolveEndOfInsurgentPlayerTurn(province) : province), sovereigns } };
+    province: { ...(province.clock.turnSlot === 1 ? resolveEndOfInsurgentPlayerTurn(rest) : rest), sovereigns } };
   return expireRevealGrants({ ...state, board: next }, context.campaign, context.ruleset.config,
     { kind: "end_of_turn", turn: state.turn });
 }
 
-function conversions(state: GameState, context: RuleContext): GameState {
-  const board = expireProvinceTreasury(state.board as ProvinceBoard);
+function conversions(state: GameState, context: RuleContext, interactive = true): GameState {
+  let board = expireProvinceTreasury(state.board as ProvinceBoard);
   const planets = { ...board.planets };
   const records = { ...board.province.planets };
   for (const { id } of context.campaign.galaxy.systems.flatMap(s => s.planets)) {
@@ -280,6 +283,11 @@ function conversions(state: GameState, context: RuleContext): GameState {
       p.controlState === "rebellion_stopped" && cell.note3InstantHegemonyControl ? "hegemony_controlled" : p.controlState;
     planets[id] = { ...p, controlState };
     records[id] = { ...records[id]!, ...planets[id], orbitalRescueUsedThisPhase: false };
+    if (interactive && controlState !== p.controlState && controlState === "insurgent_controlled") {
+      const { frameId, allocators } = allocateFrameId(state.board!, "domino");
+      state = { ...state, board: { ...state.board!, allocators } };
+      board = enqueueDominoTrigger(board, context, createDominoTrigger(board, context, frameId, 3, "insurgent", id));
+    }
     if (controlState !== p.controlState) state = appendDomainEvent(state, { kind: "planet.control_transition",
       actorRole: null, visibility: "public", payload: { planetId: id, controlState } });
   }
@@ -305,6 +313,44 @@ function victory(state: GameState, context: RuleContext): Result | undefined {
     clock: { ...board.province.clock, phase: "game_over", strategicStage: "game_over", interruptStack: [] } } }),
     step: { kind: "terminal", outcome } };
 }
+
+// The clock is the persisted continuation. A returning cascade has already run cleanup.
+export const handleProvinceControlCheckpointFrame: FrameHandler<"province_control_checkpoint"> =
+  (state, frame, { context }, input) => {
+    const fault = { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } } as const;
+    if (!state.board?.province || (input.kind !== "enter" &&
+        !(input.kind === "child_complete" && input.result.kind === "province_domino_cascade"))) return fault;
+    const board = state.board as ProvinceBoard;
+    const { province } = board;
+    switch (province.clock.phase) {
+      case "control_checkpoint_recheck":
+        state = resolveProvinceHqRecheck(state, context);
+        break;
+      case "control_checkpoint_cleanup": {
+        if (input.kind === "enter") state = conversions(state, context);
+        const current = state.board as ProvinceBoard;
+        if (current.province.pendingDominoQueue?.length) {
+          const { frameId, allocators } = allocateFrameId(current, "domino");
+          return { state: { ...state, board: { ...current, allocators } },
+            step: { kind: "push", parent: frame, child: { kind: "province_domino_cascade", frameId } } };
+        }
+        break;
+      }
+      case "control_checkpoint_victory": {
+        const terminal = victory(state, context);
+        if (terminal) return terminal;
+        break;
+      }
+      case "control_checkpoint_cooldown":
+        return { state: sync(state, { ...board, province: advanceProvincePhase({
+          ...province, hq: decrementHqCooldown(province.hq),
+        }) }), step: { kind: "complete", result: { ...frame, status: "completed", payload: {} } } };
+      default: return fault;
+    }
+    const current = state.board as ProvinceBoard;
+    return { state: sync(state, { ...current, province: advanceProvincePhase(current.province) }),
+      step: { kind: "continue", frame } };
+  };
 
 type MissionBoard = ProvinceBoard & {
   completedMissionEnvironIds?: readonly string[];
@@ -362,14 +408,24 @@ function missions(state: GameState, services: HandlerServices, input?: FrameStep
 export const provincePhaseDriver: PhaseDriver = {
   advance(initial, services, input) {
     if (!initial.board?.province) return { state: initial, step: { kind: "fault", code: "UNREGISTERED_FRAME_HANDLER" } };
-    let state = sync(initial);
+    let state = latchProvinceCourierInterruption(sync(initial));
     const { context } = services;
+    // A caller advancing an isolated economy snapshot can supply just the board clock.
+    // Live checkpoints, including restored frames, always use the scheduler.
+    const economyOnly = initial.phase !== state.phase && state.phase === "control_checkpoint_recheck" &&
+      !context.campaign.scenarios.find(s => s.id === state.scenarioId)?.victoryConditionAst;
     for (let i = 0; i < 32; i++) {
       const board = state.board as ProvinceBoard;
       const { province } = board;
       const { phase, activeRole: role } = province.clock;
       const child = input?.kind === "child_complete" ? input.result : undefined;
       const frame = (kind: Tier2FrameKind) => launch(state, { kind });
+      if (!economyOnly && phase.startsWith("control_checkpoint_"))
+        return frame("province_control_checkpoint");
+      if (phase === "game_over") return { state, step: board.outcome ? { kind: "terminal", outcome: board.outcome } :
+        { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      if ((board as MaintenanceBoard).province.pendingSovereignGrant) return frame("province_sovereign_grant");
+      if (province.pendingDominoQueue?.length) return frame("province_domino_cascade");
       switch (phase) {
         case "setup_purchase_deploy":
         case "setup_characters_possessions":
@@ -440,8 +496,10 @@ export const provincePhaseDriver: PhaseDriver = {
           if (child?.kind !== "province_space_combat") return frame("province_space_combat");
           break;
         case "hq_transit_init":
-        case "control_checkpoint_recheck":
-          // HQ relocation and its destination recheck enter together in W3.
+          if (child?.kind !== "province_hq_transit" && province.hqMode === "relocatable_extension" &&
+              role === "insurgent" && Object.values(board.transports).some(t => t.role === role && t.ownerOperativeId &&
+                (t.zone === "on_map" || t.zone === "in_orbit")))
+            return frame("province_hq_transit");
           break;
         case "surface_movement_and_landings":
           if (child?.kind !== "province_landing_blockade") return frame("province_landing_blockade");
@@ -460,6 +518,8 @@ export const provincePhaseDriver: PhaseDriver = {
             return launch(state, { kind: "military_combat", phasingRole: role, remainingEnvironIds,
               currentEnvironId: null, declarationStage: "select_environ", attackerRole: null,
               attackerLeaderId: null, defenderLeaderId: null, revealGrantIds: [], frozenInputs: null, rolledLosses: null });
+          const origin = province.hq.locationEnvironId;
+          if (origin) state = resolveProvinceHqOrigin(state, origin, false, true);
           break;
         }
         case "orbit_reorganization":
@@ -484,10 +544,13 @@ export const provincePhaseDriver: PhaseDriver = {
               targetEnvironId: e.id, targetGroupId: null, remainingSearchTypes, chosenOrder: [],
               detachedOperativeIds: [], revealedMilitaryGrantIds: [], consumedSearcherIds: [], returnStage: "choose_order" });
           }
+          if (role === "insurgent" && province.hqMode === "relocatable_extension" &&
+              child?.kind !== "province_hq_transit") return frame("province_hq_transit");
           state = clearPhase(state, context);
           break;
         }
         case "active_missions": {
+          if ((!input || input.kind === "enter") && provinceRepairOptions(board, context).length) return frame("province_repair_window");
           const result = missions(state, services, input);
           if ("step" in result) return result;
           state = result;
@@ -496,23 +559,20 @@ export const provincePhaseDriver: PhaseDriver = {
         case "end_of_player_turn":
           state = endTurn(state, context);
           break;
+        case "control_checkpoint_recheck":
+          state = resolveProvinceHqRecheck(state, context);
+          break;
         case "control_checkpoint_cleanup":
-          state = conversions(state, context);
+          state = conversions(state, context, false);
           break;
-        case "control_checkpoint_victory": {
-          const terminal = victory(state, context);
-          if (terminal) return terminal;
+        case "control_checkpoint_victory":
           break;
-        }
         case "control_checkpoint_cooldown":
           state = sync(state, { ...board, province: { ...province, hq: decrementHqCooldown(province.hq) } });
           break;
-        case "game_over":
-          return { state, step: board.outcome ? { kind: "terminal", outcome: board.outcome } :
-            { kind: "fault", code: "INVARIANT_VIOLATION" } };
       }
       const next = state.board as ProvinceBoard;
-      state = sync(state, { ...next, province: advanceProvincePhase(next.province) });
+      state = latchProvinceCourierInterruption(sync(state, { ...next, province: advanceProvincePhase(next.province) }));
       input = undefined;
     }
     return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
