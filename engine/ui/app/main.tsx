@@ -424,7 +424,7 @@ export function createLiveSoloSeatSession(options: LiveSoloSessionOptions): Seat
     queries: live.queries,
     scheduler,
     publication: publication.barrier,
-    ...(workerPort && { workerPort }),
+    ...(workerPort && { workerPort, segmentMs: 900 }),
     reservedFallbackBudgetMs: options.reservedFallbackBudgetMs ?? 60,
     ...(options.stepDelayMs !== undefined ? { baseStepDelayMs: options.stepDelayMs } : {}),
   });

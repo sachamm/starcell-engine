@@ -238,6 +238,7 @@ test("production UI and inline worker exclude private scenario data", async ({ p
   const chunks = assets.filter(name => /^ui-.*\.js$/.test(name));
   expect(chunks.some(name => name.startsWith("ui-app-"))).toBe(true);
   await page.route("**/*", route => {
+    if (/^(blob|data):/.test(route.request().url())) return route.continue();
     const path = new URL(route.request().url()).pathname;
     if (path === "/") return route.fulfill({ path: "dist/ui/index.html" });
     if (path.startsWith("/assets/") && assets.includes(path.slice(8)))

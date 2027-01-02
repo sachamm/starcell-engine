@@ -13,7 +13,7 @@ async function loadQuickSave(page: Page) {
   await expect(page.getByTestId("action-bar-summary")).not.toContainText("Opponent AI Resolving", {
     timeout: 10_000,
   });
-  const before = await page.getByTestId("action-bar-summary").innerText();
+  const before = (await page.getByTestId("action-bar-summary").textContent()) ?? "";
   await load.click();
   const confirmation = page.getByRole("dialog", { name: /load/i });
   await expect(confirmation.or(status.filter({ hasText: /Loaded snapshot/i }))).toHaveCount(1);

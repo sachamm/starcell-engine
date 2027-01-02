@@ -589,6 +589,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const refreshSlots = useCallback(() => setRows(slots.listSlots()), [slots]);
   const saveSlots = rows.flatMap(row => row.metadata ?? []);
   const [hydrated, setHydrated] = useState(false);
+  const startupPromiseRef = useRef<Promise<void> | null>(null);
   const [resumeMarker, setResumeMarker] = useState<ReturnType<AsyncSlotStorage["getUnfinishedSessionMarker"]>>(null);
   const autosaveEnabled = useRef(false);
   const deepLink = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("mode") === "live";
@@ -679,13 +680,14 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   useEffect(() => {
     let disposed = false;
-    void slots.startup().then(async () => {
+    const p = slots.startup().then(async () => {
       const marker = deepLink || !initial.startAtHome ? null : await slots.revalidateResume();
       if (disposed) return;
       setResumeMarker(marker);
       refreshSlots();
       setHydrated(true);
     }).catch(() => notifyUserStatus("Unable to open saved operations.", "error"));
+    startupPromiseRef.current = p;
     return () => { disposed = true; };
   }, [slots, deepLink, refreshSlots, notifyUserStatus]);
 
@@ -1328,11 +1330,15 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   const handleSave = async () => {
     const epoch = saveEpoch.current;
-    const revision = slots.quickSaveRevision(quickKey);
     try {
+      if (!hydrated && startupPromiseRef.current !== null) {
+        await startupPromiseRef.current;
+      }
+      if (epoch !== saveEpoch.current) return;
+      const revision = slots.quickSaveRevision(quickKey);
       const result = await effectivePersistence?.exportOpaqueDownloadPayload();
       if (epoch !== saveEpoch.current) return;
-      if (!hydrated || !result?.ok) throw new Error();
+      if (!result?.ok) throw new Error();
       await slots.writeQuick(quickKey, result.payload, revision);
       setStorageRecoveryMessage(null);
       notifyUserStatus("Saved snapshot.");

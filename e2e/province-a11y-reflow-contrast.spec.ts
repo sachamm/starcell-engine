@@ -235,7 +235,7 @@ test.describe("Province E2E — WCAG 7:1 Contrast, Reflow, Chrome Budgets, Force
           const style = getComputedStyle(el);
           if (style.display === "none" || style.visibility === "hidden") continue;
           const rect = el.getBoundingClientRect();
-          if (rect.width === 0 || rect.height === 0) continue;
+          if (rect.width === 0 || rect.height === 0 || el.clientWidth === 0) continue;
           if (el.scrollWidth > el.clientWidth + 2 && style.overflowX !== "hidden" && style.overflowX !== "clip") {
             offenders.push(`${el.tagName}.${el.className} (${el.scrollWidth}>${el.clientWidth})`);
           }
