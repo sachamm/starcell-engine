@@ -10,7 +10,7 @@ import type { GameAction } from "./actions.js";
 import type { DecisionKind } from "./decisions.js";
 import type { GameOutcome } from "./frames.js";
 import type { Role } from "./ids.js";
-import type { ObservationBatch, ObservedStateV2 } from "./observation.js";
+import type { ObservationBatch, ObservedHqImmutableFactV2, ObservedStateV2 } from "./observation.js";
 
 /**
  * Uniform V2 session error codes.
@@ -37,6 +37,7 @@ export interface WireDecisionRequest {
   readonly kind: DecisionKind;
   readonly deadlinePhase: string;
   readonly context: Readonly<Record<string, unknown>>;
+  readonly draftResumeKey?: string;
 }
 
 export interface SessionDecisionSubmission {
@@ -77,6 +78,10 @@ export interface PostMatchDisclosurePayload {
   readonly secretBaseLocationId: string | null;
   readonly secretBaseRevealed: boolean;
   readonly totalAuthoritativeActions: number;
+  readonly provinceDisclosure?: {
+    readonly hqHistory: readonly ObservedHqImmutableFactV2[];
+    readonly aiBeliefDiagnostics?: Readonly<Record<string, unknown>>;
+  };
 }
 
 /**

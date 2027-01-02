@@ -10,7 +10,23 @@ import { deepCloneJson } from "./canonical.js";
 import type { PublicCatalog } from "./catalog.js";
 import type { HqMode, RulesTier } from "./config.js";
 import type { DecisionKind } from "./decisions.js";
-import type { EnvironId, PlanetId, Role } from "./ids.js";
+import type {
+  CombatMode,
+  CombatObjective,
+  CreatureId,
+  EntityId,
+  EnvironId,
+  EnvironType,
+  MissionId,
+  OperativeId,
+  PlanetId,
+  PossessionId,
+  Role,
+  SystemId,
+  TransportId,
+  UnitId,
+  UnitTemplateId,
+} from "./ids.js";
 import type {
   ObservedDeckSummary,
   ObservedMissionGroup,
@@ -34,11 +50,35 @@ export const FORBIDDEN_V2_OBSERVATION_KEYS = new Set<string>([
   "decisionToken",
 ]);
 
+export type ObservedTransitParentContinuationKind =
+  | "movement"
+  | "hyperjump"
+  | "off_map_entry"
+  | "orbital_landing"
+  | "reaction"
+  | "drift_recovery";
+
+export interface ObservedTransitEndpoint {
+  readonly kind: "environ" | "orbit" | "drift" | "off_map";
+  readonly planetId?: PlanetId | null;
+  readonly environId?: EnvironId | null;
+  readonly systemId?: SystemId | null;
+}
+
+export interface ObservedCargoGroupV2 {
+  readonly carrierHandle: string;
+  readonly cargoUnitIds: readonly UnitId[];
+}
+
 /** Military identities remain private to the mover. Detection exposes no item inventory. */
 export interface ObservedTransit {
   readonly planetId: PlanetId;
   readonly destinationEnvironId: EnvironId;
   readonly cohortCount: number;
+  readonly moverRole?: Role;
+  readonly parentContinuationKind?: ObservedTransitParentContinuationKind;
+  readonly origin?: ObservedTransitEndpoint;
+  readonly destination?: ObservedTransitEndpoint;
   readonly detection?: {
     readonly leg: "departure" | "arrival" | "intra_planet";
     readonly pilotId: string;
@@ -46,7 +86,15 @@ export interface ObservedTransit {
     readonly effectivePdbDelta?: number;
     readonly damaged: boolean;
   };
-  readonly units?: readonly { id: string; templateId: string }[];
+  readonly units?: readonly {
+    readonly id: string;
+    readonly templateId: string;
+    readonly environAffinity?: EnvironType;
+    readonly loadedGroundUnitIds?: readonly UnitId[];
+  }[];
+  readonly loadedCargoUnits?: readonly ObservedRevealedUnit[];
+  readonly cargoGroups?: readonly ObservedCargoGroupV2[];
+  readonly hasEscorts?: boolean;
   readonly passengers?: readonly ObservedOperative[];
 }
 
@@ -69,6 +117,8 @@ export interface ObservedConcealedStackV2 {
   readonly environId: EnvironId;
   readonly role: Role;
   readonly count: number;
+  readonly hasAttachedMilitaryUnits?: boolean;
+  readonly cargoGroups?: readonly ObservedCargoGroupV2[];
 }
 
 export type ObservedMilitaryEntryV2 = ObservedRevealedUnit | ObservedConcealedStackV2;
@@ -112,6 +162,20 @@ export interface ObservedHqImmutableFactV2 {
   readonly text: string;
 }
 
+export interface ObservedHqTransitViewV2 {
+  readonly originEnvironId: EnvironId;
+  readonly originPlanetId: PlanetId;
+  readonly destinationEnvironId: EnvironId;
+  readonly destinationPlanetId: PlanetId;
+  readonly courierOperativeId: OperativeId;
+  readonly courierTransportId: TransportId;
+  readonly initiatedTurn: number;
+  readonly departureDetected?: boolean;
+  readonly alreadyDetected?: boolean;
+  readonly attemptBreakOffOnArrival?: boolean;
+  readonly interruptedPendingCheckpoint?: boolean;
+}
+
 export type ObservedHqViewV2 =
   | { readonly mode: "disabled" }
   | {
@@ -122,8 +186,12 @@ export type ObservedHqViewV2 =
       readonly hqRevealed: boolean;
       readonly destroyed: boolean;
       readonly inTransitDestinationPlanetId: PlanetId | null;
+      readonly inTransit?: ObservedHqTransitViewV2 | null;
       readonly cooldownRemainingPlayerTurns: number;
       readonly privateBalance: number | null;
+      readonly immutableFacts?: readonly ObservedHqImmutableFactV2[];
+      readonly excludedPlanetIds?: readonly PlanetId[];
+      readonly nextFactSeq?: number;
     }
   | {
       readonly mode: "fixed_baseline";
@@ -132,6 +200,7 @@ export type ObservedHqViewV2 =
       readonly destroyed: boolean;
       readonly disclosedLocationEnvironId: EnvironId | null;
       readonly excludedPlanetIds: readonly PlanetId[];
+      readonly nextFactSeq?: number;
     }
   | {
       /**
@@ -144,7 +213,140 @@ export type ObservedHqViewV2 =
       readonly destroyed: boolean;
       readonly excludedPlanetIds: readonly PlanetId[];
       readonly immutableFacts: readonly ObservedHqImmutableFactV2[];
+      readonly nextFactSeq?: number;
     };
+
+export interface ObservedTransportV2 {
+  readonly id: TransportId;
+  readonly role: Role;
+  readonly ownerOperativeId: OperativeId | null;
+  readonly damaged: boolean;
+  readonly currentMilitaryUnitId?: UnitId | null;
+  readonly pendingNonRepairableReturnAtCheckpoint?: boolean;
+}
+
+export interface ObservedOrbitInterceptionStackV2 {
+  readonly role: Role;
+  readonly stackHandle?: string;
+  readonly unitCount: number;
+  readonly battleResolved?: boolean;
+}
+
+export interface ObservedOrbitBoxV2 {
+  readonly planetId: PlanetId;
+  readonly military: readonly ObservedMilitaryEntryV2[];
+  readonly operatives: readonly ObservedOperative[];
+  readonly transports: readonly ObservedTransportV2[];
+  readonly missionGroups: readonly ObservedMissionGroup[];
+  readonly interceptionStack?: ObservedOrbitInterceptionStackV2 | null;
+}
+
+export interface ObservedDriftStackV2 {
+  readonly id: EntityId;
+  readonly systemId: SystemId;
+  readonly role: Role;
+  readonly driftState: "minor_drift" | "deep_drift";
+  readonly enteredPlayerTurnOrdinal?: number;
+  readonly military: readonly ObservedMilitaryEntryV2[];
+  readonly operatives: readonly ObservedOperative[];
+  readonly transports?: readonly ObservedTransportV2[];
+}
+
+export interface ObservedWithheldUnit {
+  readonly unitId: UnitId;
+  readonly templateId: UnitTemplateId;
+  readonly role: Role;
+  readonly originEnvironId: EnvironId | null;
+  readonly environAffinity?: EnvironType;
+  readonly creationRank: number;
+}
+
+export interface ObservedSearchContinuationV2 {
+  readonly searchScopeId: string;
+  readonly searchingRole: Role;
+  readonly targetEnvironId: EnvironId;
+  readonly targetGroupId: EntityId | null;
+  readonly remainingSearchTypes: readonly ("military" | "operative")[];
+  readonly chosenOrder: readonly ("military" | "operative")[];
+  readonly returnStage: "choose_order" | "run_search" | "post_combat" | "complete";
+  readonly isHqSweep?: boolean;
+}
+
+export interface ObservedMissionSelectionContinuationV2 {
+  readonly planetId?: PlanetId;
+  readonly environId?: EnvironId;
+  readonly missionDefId?: MissionId;
+  readonly groupId?: EntityId;
+  readonly targetKind?: string;
+  readonly eligibleTargetIds?: readonly EntityId[];
+  readonly remainingDominoCount?: number;
+}
+
+export interface ObservedOperativeCombatContinuationV2 {
+  readonly combatScopeId: string;
+  readonly source: "operatives" | "squad" | "creature" | "hostile_residents" | "security_drones";
+  readonly environId: EnvironId;
+  readonly attackerRole: Role | null;
+  readonly defenderRole: Role;
+  readonly round: number;
+  readonly weaponMode: CombatMode | null;
+  readonly objective: CombatObjective | null;
+  readonly creatureId?: CreatureId | null;
+  readonly creatureWounds?: number;
+  readonly activeDefenderIds: readonly EntityId[];
+  readonly inactiveDefenderIds: readonly EntityId[];
+  readonly returnStage:
+    | "engage"
+    | "posture"
+    | "resolve_round"
+    | "allocate_wounds"
+    | "resolve_disabled"
+    | "complete";
+}
+
+export interface ObservedProvinceEconomyV2 {
+  readonly forcePointsByRole: Readonly<Partial<Record<Role, number>>>;
+  readonly poolRemainingByTemplate: Readonly<Record<UnitTemplateId, number>>;
+  readonly purchasedCaps?: Readonly<Partial<Record<Role, Readonly<Partial<Record<string, number>>>>>>;
+  readonly pdbUpgradesThisTurn?: Readonly<Record<PlanetId, number>>;
+  readonly pendingOffMapReinforcements?: readonly {
+    readonly id: EntityId;
+    readonly role: Role;
+    readonly unitTemplateId: UnitTemplateId;
+    readonly count: number;
+    readonly elite: boolean;
+    readonly entrySystemId: SystemId;
+  }[];
+}
+
+export interface ObservedSovereignV2 {
+  readonly sovereignId: EntityId;
+  readonly provinceId: EntityId;
+  readonly homePlanetId: PlanetId;
+  readonly homeEnvironId?: EnvironId;
+  readonly activeRole: Role | null;
+  readonly activated: boolean;
+  readonly capturedOrRemoved: boolean;
+  readonly assassinated: boolean;
+  readonly wounds?: number;
+  readonly environId?: EnvironId | null;
+  readonly planetId?: PlanetId | null;
+  readonly attachedMilitaryUnitId?: UnitId | null;
+}
+
+export interface ObservedDisclosedPossessionV2 {
+  readonly possessionId: PossessionId;
+  readonly disposition: "held" | "removed" | "confiscated";
+  readonly lastKnownOwnerOrCaptorId: OperativeId | null;
+  readonly inoperative: boolean;
+  readonly captorRole?: Role;
+}
+
+export type ObservedUnitCountsByRole = Readonly<Record<Role, Readonly<Record<UnitTemplateId, number>>>>;
+export type ObservedAffinityCounts = Readonly<Partial<Record<EnvironType, number>>>;
+export type ObservedUnitAffinityCountsByRole = Readonly<
+  Record<Role, Readonly<Record<UnitTemplateId, ObservedAffinityCounts>>>
+>;
 
 export interface RebellionContinuation {
   readonly planetId: string;
@@ -195,7 +397,16 @@ export interface ObservedStateV2 {
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly eventOptOuts?: readonly string[];
   readonly missionEventHistory?: readonly string[];
-  readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number; readonly drawnPlanetLoyalty?: number; readonly interruptedCardId?: string } | null;
+  readonly missionDraw?: {
+    readonly environId: string;
+    readonly drawCount: number;
+    readonly drawLimit: number;
+    readonly drawnPlanetLoyalty?: number;
+    readonly interruptedCardId?: string;
+    readonly bonusPhaseActive?: boolean;
+    readonly activeBonusGroupId?: EntityId | null;
+    readonly remainingBonusGroupIds?: readonly EntityId[];
+  } | null;
   /** Environs whose military combat has already been resolved in the current combat phase. */
   readonly resolvedCombatEnvironIds?: readonly string[];
   /** Environs where the phasing side declined combat and the non-phasing side may now attack. */
@@ -216,6 +427,38 @@ export interface ObservedStateV2 {
   readonly activeDecisionOrdinal?: number | null;
   readonly hq: ObservedHqViewV2;
   readonly terminalOutcome: ObservedTerminalOutcome | null;
+  // Province-only optional V2 observation fields (omitted on Tier 1/3)
+  readonly orbits?: Readonly<Record<PlanetId, ObservedOrbitBoxV2>>;
+  readonly driftStacks?: readonly ObservedDriftStackV2[];
+  readonly sovereigns?: readonly ObservedSovereignV2[];
+  readonly economy?: ObservedProvinceEconomyV2;
+  readonly withheldUnits?: readonly ObservedWithheldUnit[];
+  readonly searchContinuation?: ObservedSearchContinuationV2 | null;
+  readonly missionSelectionContinuation?: ObservedMissionSelectionContinuationV2 | null;
+  readonly operativeCombatContinuation?: ObservedOperativeCombatContinuationV2 | null;
+  readonly retiredSubstituteCountByRole?: Readonly<Record<Role, number>>;
+  readonly publicEliminatedUnitCountsByTemplate?: ObservedUnitCountsByRole;
+  readonly publicScheduledReinforcementsDeliveredByTemplate?: ObservedUnitCountsByRole;
+  readonly publicEliminatedUnitCountsByAffinity?: ObservedUnitAffinityCountsByRole;
+  readonly publicScheduledReinforcementsDeliveredByAffinity?: ObservedUnitAffinityCountsByRole;
+  readonly disclosedPossessionsByRole?: Readonly<Record<Role, readonly ObservedDisclosedPossessionV2[]>>;
+  readonly inoperativePossessionIds?: readonly PossessionId[];
+  readonly oncePerGameCreaturesUsed?: readonly CreatureId[];
+  readonly archivedHqFacts?: readonly ObservedHqImmutableFactV2[];
+  readonly replayFloorObsSeq?: number;
+  readonly ownerUnplacedOrOffMapFixedCounts?: Readonly<Record<UnitTemplateId, number>>;
+  readonly ownerUnplacedFixedAffinities?: Readonly<Record<UnitTemplateId, ObservedAffinityCounts>>;
+}
+
+/**
+ * Structured delta patch applied by `applyObservationPatch` / `foldObservations`.
+ * Supports keyed partial planet updates via `planetDeltas` (merged by `delta.id`
+ * preserving canonical `state.planets` order) as well as legacy full-array `planets`
+ * replacement and explicit `null` / `[]` / `{}` Province resets.
+ */
+export interface ObservationPatchV2 extends Partial<Omit<ObservedStateV2, "hq">> {
+  readonly planetDeltas?: readonly ObservedPlanetV2[];
+  readonly hq?: ObservedHqViewV2 | null;
 }
 
 export interface ObservationBatch {
@@ -457,7 +700,16 @@ export interface ToObservedStateV2Options {
   readonly operativeCombatContext?: Readonly<Record<string, unknown>> | null;
   readonly eventOptOuts?: readonly string[];
   readonly missionEventHistory?: readonly string[];
-  readonly missionDraw?: { readonly environId: string; readonly drawCount: number; readonly drawLimit: number; readonly drawnPlanetLoyalty?: number; readonly interruptedCardId?: string } | null;
+  readonly missionDraw?: {
+    readonly environId: string;
+    readonly drawCount: number;
+    readonly drawLimit: number;
+    readonly drawnPlanetLoyalty?: number;
+    readonly interruptedCardId?: string;
+    readonly bonusPhaseActive?: boolean;
+    readonly activeBonusGroupId?: EntityId | null;
+    readonly remainingBonusGroupIds?: readonly EntityId[];
+  } | null;
   readonly resolvedCombatEnvironIds?: readonly string[];
   readonly setupPool?: readonly { readonly id: string; readonly templateId: string }[];
   readonly consumedSearcherIds?: readonly string[];
@@ -619,7 +871,7 @@ export function toObservedStateV2(
     ...(options.movedOperativeIds !== undefined ? { movedOperativeIds: [...options.movedOperativeIds] } : {}),
     ...(options.eventOptOuts && { eventOptOuts: [...options.eventOptOuts] }),
     ...(options.missionEventHistory && { missionEventHistory: [...options.missionEventHistory] }),
-    ...(options.missionDraw !== undefined ? { missionDraw: options.missionDraw && { ...options.missionDraw } } : {}),
+    ...(options.missionDraw !== undefined ? { missionDraw: options.missionDraw === null ? null : deepCloneJson(options.missionDraw) } : {}),
     ...(options.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(options.searchResponseContext) } : {}),
     ...(options.rebellion !== undefined ? { rebellion: deepCloneJson(options.rebellion) } : {}),
     ...(options.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(options.campSweepContext) } : {}),
@@ -727,11 +979,62 @@ export function stripForbiddenV2Keys<T>(value: T): T {
   return out as T;
 }
 
+function findForbiddenV2Key(value: unknown): string | null {
+  if (value === null || typeof value !== "object") {
+    return null;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findForbiddenV2Key(item);
+      if (found !== null) {
+        return found;
+      }
+    }
+    return null;
+  }
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_V2_OBSERVATION_KEYS.has(key)) {
+      return key;
+    }
+    const found = findForbiddenV2Key(val);
+    if (found !== null) {
+      return found;
+    }
+  }
+  return null;
+}
+
+function mergePlanetDeltas(
+  currentPlanets: readonly ObservedPlanetV2[],
+  planetDeltas: readonly ObservedPlanetV2[],
+): readonly ObservedPlanetV2[] {
+  const knownIds = new Set<PlanetId>(currentPlanets.map((p) => p.id));
+  const deltaById = new Map<PlanetId, ObservedPlanetV2>();
+  for (const delta of planetDeltas) {
+    if (deltaById.has(delta.id)) {
+      throw new RangeError(`Duplicate planetDelta id: "${delta.id}".`);
+    }
+    if (!knownIds.has(delta.id)) {
+      throw new RangeError(`Unknown planetDelta id: "${delta.id}".`);
+    }
+    deltaById.set(delta.id, deepCloneJson(delta));
+  }
+  return currentPlanets.map((p) => deltaById.get(p.id) ?? p);
+}
+
 function applyObservationPatch(
   state: ObservedStateV2,
   evt: ObservationEvent,
-  patch: Partial<ObservedStateV2>,
+  patch: ObservationPatchV2,
 ): ObservedStateV2 {
+  let nextPlanets: readonly ObservedPlanetV2[] | undefined;
+  if (patch.planets !== undefined) {
+    nextPlanets = deepCloneJson(patch.planets);
+  }
+  if (patch.planetDeltas !== undefined) {
+    nextPlanets = mergePlanetDeltas(nextPlanets ?? state.planets, patch.planetDeltas);
+  }
+
   return {
     ...state,
     obsSeq: evt.seq,
@@ -753,13 +1056,17 @@ function applyObservationPatch(
     ...(patch.movedOperativeIds !== undefined ? { movedOperativeIds: [...patch.movedOperativeIds] } : {}),
     ...(patch.eventOptOuts && { eventOptOuts: [...patch.eventOptOuts] }),
     ...(patch.missionEventHistory && { missionEventHistory: [...patch.missionEventHistory] }),
-    ...(patch.missionDraw !== undefined ? { missionDraw: patch.missionDraw && { ...patch.missionDraw } } : {}),
+    ...(patch.missionDraw !== undefined
+      ? { missionDraw: patch.missionDraw === null ? null : deepCloneJson(patch.missionDraw) }
+      : {}),
     ...(patch.searchResponseContext !== undefined ? { searchResponseContext: deepCloneJson(patch.searchResponseContext) } : {}),
     ...(patch.rebellion !== undefined ? { rebellion: deepCloneJson(patch.rebellion) } : {}),
     ...(patch.campSweepContext !== undefined ? { campSweepContext: deepCloneJson(patch.campSweepContext) } : {}),
     ...(patch.prisonerContext !== undefined ? { prisonerContext: deepCloneJson(patch.prisonerContext) } : {}),
     ...(patch.bonusOrderContext !== undefined ? { bonusOrderContext: deepCloneJson(patch.bonusOrderContext) } : {}),
-    ...(patch.transit !== undefined ? { transit: deepCloneJson(patch.transit) } : {}),
+    ...(patch.transit !== undefined
+      ? { transit: patch.transit === null ? null : deepCloneJson(patch.transit) }
+      : {}),
     ...(patch.lossContext !== undefined ? { lossContext: deepCloneJson(patch.lossContext) } : {}),
     ...(patch.optionContext !== undefined ? { optionContext: deepCloneJson(patch.optionContext) } : {}),
     ...(patch.rewardContext !== undefined ? { rewardContext: deepCloneJson(patch.rewardContext) } : {}),
@@ -786,7 +1093,7 @@ function applyObservationPatch(
     ...(patch.taxationResolvedThisTurn !== undefined
       ? { taxationResolvedThisTurn: patch.taxationResolvedThisTurn }
       : {}),
-    ...(patch.planets !== undefined ? { planets: deepCloneJson(patch.planets) } : {}),
+    ...(nextPlanets !== undefined ? { planets: nextPlanets } : {}),
     ...(patch.deckSummary !== undefined
       ? { deckSummary: patch.deckSummary === null ? null : deepCloneJson(patch.deckSummary) }
       : {}),
@@ -800,12 +1107,99 @@ function applyObservationPatch(
     ...(patch.activeDecisionOrdinal !== undefined
       ? { activeDecisionOrdinal: patch.activeDecisionOrdinal }
       : {}),
-    ...(patch.hq !== undefined ? { hq: deepCloneJson(patch.hq) } : {}),
+    ...(patch.hq !== undefined
+      ? { hq: patch.hq === null ? { mode: "disabled" } : deepCloneJson(patch.hq) }
+      : {}),
     ...(patch.terminalOutcome !== undefined
       ? {
           terminalOutcome:
             patch.terminalOutcome === null ? null : deepCloneJson(patch.terminalOutcome),
         }
+      : {}),
+    ...(patch.orbits !== undefined ? { orbits: deepCloneJson(patch.orbits) } : {}),
+    ...(patch.driftStacks !== undefined ? { driftStacks: deepCloneJson(patch.driftStacks) } : {}),
+    ...(patch.sovereigns !== undefined ? { sovereigns: deepCloneJson(patch.sovereigns) } : {}),
+    ...(patch.economy !== undefined ? { economy: deepCloneJson(patch.economy) } : {}),
+    ...(patch.withheldUnits !== undefined
+      ? { withheldUnits: deepCloneJson(patch.withheldUnits) }
+      : {}),
+    ...(patch.searchContinuation !== undefined
+      ? {
+          searchContinuation:
+            patch.searchContinuation === null ? null : deepCloneJson(patch.searchContinuation),
+        }
+      : {}),
+    ...(patch.missionSelectionContinuation !== undefined
+      ? {
+          missionSelectionContinuation:
+            patch.missionSelectionContinuation === null
+              ? null
+              : deepCloneJson(patch.missionSelectionContinuation),
+        }
+      : {}),
+    ...(patch.operativeCombatContinuation !== undefined
+      ? {
+          operativeCombatContinuation:
+            patch.operativeCombatContinuation === null
+              ? null
+              : deepCloneJson(patch.operativeCombatContinuation),
+        }
+      : {}),
+    ...(patch.retiredSubstituteCountByRole !== undefined
+      ? { retiredSubstituteCountByRole: deepCloneJson(patch.retiredSubstituteCountByRole) }
+      : {}),
+    ...(patch.publicEliminatedUnitCountsByTemplate !== undefined
+      ? {
+          publicEliminatedUnitCountsByTemplate: deepCloneJson(
+            patch.publicEliminatedUnitCountsByTemplate,
+          ),
+        }
+      : {}),
+    ...(patch.publicScheduledReinforcementsDeliveredByTemplate !== undefined
+      ? {
+          publicScheduledReinforcementsDeliveredByTemplate: deepCloneJson(
+            patch.publicScheduledReinforcementsDeliveredByTemplate,
+          ),
+        }
+      : {}),
+    ...(patch.publicEliminatedUnitCountsByAffinity !== undefined
+      ? {
+          publicEliminatedUnitCountsByAffinity: deepCloneJson(
+            patch.publicEliminatedUnitCountsByAffinity,
+          ),
+        }
+      : {}),
+    ...(patch.publicScheduledReinforcementsDeliveredByAffinity !== undefined
+      ? {
+          publicScheduledReinforcementsDeliveredByAffinity: deepCloneJson(
+            patch.publicScheduledReinforcementsDeliveredByAffinity,
+          ),
+        }
+      : {}),
+    ...(patch.disclosedPossessionsByRole !== undefined
+      ? { disclosedPossessionsByRole: deepCloneJson(patch.disclosedPossessionsByRole) }
+      : {}),
+    ...(patch.inoperativePossessionIds !== undefined
+      ? { inoperativePossessionIds: [...patch.inoperativePossessionIds] }
+      : {}),
+    ...(patch.oncePerGameCreaturesUsed !== undefined
+      ? { oncePerGameCreaturesUsed: [...patch.oncePerGameCreaturesUsed] }
+      : {}),
+    ...(patch.archivedHqFacts !== undefined
+      ? { archivedHqFacts: deepCloneJson(patch.archivedHqFacts) }
+      : {}),
+    ...(patch.replayFloorObsSeq !== undefined
+      ? { replayFloorObsSeq: patch.replayFloorObsSeq }
+      : {}),
+    ...(patch.ownerUnplacedOrOffMapFixedCounts !== undefined
+      ? {
+          ownerUnplacedOrOffMapFixedCounts: deepCloneJson(
+            patch.ownerUnplacedOrOffMapFixedCounts,
+          ),
+        }
+      : {}),
+    ...(patch.ownerUnplacedFixedAffinities !== undefined
+      ? { ownerUnplacedFixedAffinities: deepCloneJson(patch.ownerUnplacedFixedAffinities) }
       : {}),
   };
 }
@@ -829,6 +1223,20 @@ export function foldObservations(
         if (snapshot !== undefined) {
           state = deepCloneJson(snapshot);
         }
+        break;
+      }
+      case "resync_snapshot": {
+        const snapshot = body["snapshot"] as ObservedStateV2 | undefined;
+        if (snapshot === undefined || snapshot === null || typeof snapshot !== "object") {
+          throw new RangeError("resync_snapshot event requires a non-null snapshot object.");
+        }
+        const forbiddenKey = findForbiddenV2Key(body);
+        if (forbiddenKey !== null) {
+          throw new RangeError(
+            `resync_snapshot contains forbidden V2 observation key: "${forbiddenKey}".`,
+          );
+        }
+        state = deepCloneJson(snapshot);
         break;
       }
       case "turn.advanced": {
@@ -859,7 +1267,7 @@ export function foldObservations(
       }
       case "game.conceded":
       case "game.ended": {
-        const patchObj = body["patch"] as Partial<ObservedStateV2> | undefined;
+        const patchObj = body["patch"] as ObservationPatchV2 | undefined;
         const patched = patchObj !== undefined ? applyObservationPatch(state, evt, patchObj) : state;
         const outcome =
           (body["terminalOutcome"] as ObservedTerminalOutcome | null | undefined) ??
@@ -890,7 +1298,7 @@ export function foldObservations(
           };
           break;
         }
-        const patch = (body["patch"] ?? body) as Partial<ObservedStateV2>;
+        const patch = (body["patch"] ?? body) as ObservationPatchV2;
         state = applyObservationPatch(state, evt, patch);
         break;
       }
@@ -1001,7 +1409,7 @@ export function createObservationDeltaEvent(
     patch["missionEventHistory"] = [...next.missionEventHistory];
   }
   if (next.missionDraw !== undefined && JSON.stringify(prev.missionDraw) !== JSON.stringify(next.missionDraw)) {
-    patch["missionDraw"] = next.missionDraw && { ...next.missionDraw };
+    patch["missionDraw"] = next.missionDraw === null ? null : deepCloneJson(next.missionDraw);
   }
   if (
     JSON.stringify(prev.movedUnitIds) !== JSON.stringify(next.movedUnitIds) &&
@@ -1042,7 +1450,23 @@ export function createObservationDeltaEvent(
     patch["taxationResolvedThisTurn"] = next.taxationResolvedThisTurn;
   }
   if (JSON.stringify(prev.planets) !== JSON.stringify(next.planets)) {
-    patch["planets"] = deepCloneJson(next.planets);
+    const samePlanetOrder =
+      next.tier === "province" &&
+      prev.planets.length > 0 &&
+      prev.planets.length === next.planets.length &&
+      prev.planets.every((p, idx) => p.id === next.planets[idx]!.id);
+    if (samePlanetOrder) {
+      const changed = next.planets.filter(
+        (p, idx) => JSON.stringify(p) !== JSON.stringify(prev.planets[idx]),
+      );
+      if (changed.length > 0 && changed.length < next.planets.length) {
+        patch["planetDeltas"] = deepCloneJson(changed);
+      } else {
+        patch["planets"] = deepCloneJson(next.planets);
+      }
+    } else {
+      patch["planets"] = deepCloneJson(next.planets);
+    }
   }
   if (JSON.stringify(prev.deckSummary) !== JSON.stringify(next.deckSummary)) {
     patch["deckSummary"] = next.deckSummary === null ? null : deepCloneJson(next.deckSummary);
@@ -1068,6 +1492,152 @@ export function createObservationDeltaEvent(
   if (JSON.stringify(prev.terminalOutcome) !== JSON.stringify(next.terminalOutcome)) {
     patch["terminalOutcome"] =
       next.terminalOutcome === null ? null : deepCloneJson(next.terminalOutcome);
+  }
+  if (next.orbits !== undefined && JSON.stringify(prev.orbits) !== JSON.stringify(next.orbits)) {
+    patch["orbits"] = deepCloneJson(next.orbits);
+  }
+  if (
+    next.driftStacks !== undefined &&
+    JSON.stringify(prev.driftStacks) !== JSON.stringify(next.driftStacks)
+  ) {
+    patch["driftStacks"] = deepCloneJson(next.driftStacks);
+  }
+  if (
+    next.sovereigns !== undefined &&
+    JSON.stringify(prev.sovereigns) !== JSON.stringify(next.sovereigns)
+  ) {
+    patch["sovereigns"] = deepCloneJson(next.sovereigns);
+  }
+  if (
+    next.economy !== undefined &&
+    JSON.stringify(prev.economy) !== JSON.stringify(next.economy)
+  ) {
+    patch["economy"] = deepCloneJson(next.economy);
+  }
+  if (
+    next.withheldUnits !== undefined &&
+    JSON.stringify(prev.withheldUnits) !== JSON.stringify(next.withheldUnits)
+  ) {
+    patch["withheldUnits"] = deepCloneJson(next.withheldUnits);
+  }
+  if (
+    next.searchContinuation !== undefined &&
+    JSON.stringify(prev.searchContinuation) !== JSON.stringify(next.searchContinuation)
+  ) {
+    patch["searchContinuation"] =
+      next.searchContinuation === null ? null : deepCloneJson(next.searchContinuation);
+  }
+  if (
+    next.missionSelectionContinuation !== undefined &&
+    JSON.stringify(prev.missionSelectionContinuation) !==
+      JSON.stringify(next.missionSelectionContinuation)
+  ) {
+    patch["missionSelectionContinuation"] =
+      next.missionSelectionContinuation === null
+        ? null
+        : deepCloneJson(next.missionSelectionContinuation);
+  }
+  if (
+    next.operativeCombatContinuation !== undefined &&
+    JSON.stringify(prev.operativeCombatContinuation) !==
+      JSON.stringify(next.operativeCombatContinuation)
+  ) {
+    patch["operativeCombatContinuation"] =
+      next.operativeCombatContinuation === null
+        ? null
+        : deepCloneJson(next.operativeCombatContinuation);
+  }
+  if (
+    next.retiredSubstituteCountByRole !== undefined &&
+    JSON.stringify(prev.retiredSubstituteCountByRole) !==
+      JSON.stringify(next.retiredSubstituteCountByRole)
+  ) {
+    patch["retiredSubstituteCountByRole"] = deepCloneJson(next.retiredSubstituteCountByRole);
+  }
+  if (
+    next.publicEliminatedUnitCountsByTemplate !== undefined &&
+    JSON.stringify(prev.publicEliminatedUnitCountsByTemplate) !==
+      JSON.stringify(next.publicEliminatedUnitCountsByTemplate)
+  ) {
+    patch["publicEliminatedUnitCountsByTemplate"] = deepCloneJson(
+      next.publicEliminatedUnitCountsByTemplate,
+    );
+  }
+  if (
+    next.publicScheduledReinforcementsDeliveredByTemplate !== undefined &&
+    JSON.stringify(prev.publicScheduledReinforcementsDeliveredByTemplate) !==
+      JSON.stringify(next.publicScheduledReinforcementsDeliveredByTemplate)
+  ) {
+    patch["publicScheduledReinforcementsDeliveredByTemplate"] = deepCloneJson(
+      next.publicScheduledReinforcementsDeliveredByTemplate,
+    );
+  }
+  if (
+    next.publicEliminatedUnitCountsByAffinity !== undefined &&
+    JSON.stringify(prev.publicEliminatedUnitCountsByAffinity) !==
+      JSON.stringify(next.publicEliminatedUnitCountsByAffinity)
+  ) {
+    patch["publicEliminatedUnitCountsByAffinity"] = deepCloneJson(
+      next.publicEliminatedUnitCountsByAffinity,
+    );
+  }
+  if (
+    next.publicScheduledReinforcementsDeliveredByAffinity !== undefined &&
+    JSON.stringify(prev.publicScheduledReinforcementsDeliveredByAffinity) !==
+      JSON.stringify(next.publicScheduledReinforcementsDeliveredByAffinity)
+  ) {
+    patch["publicScheduledReinforcementsDeliveredByAffinity"] = deepCloneJson(
+      next.publicScheduledReinforcementsDeliveredByAffinity,
+    );
+  }
+  if (
+    next.disclosedPossessionsByRole !== undefined &&
+    JSON.stringify(prev.disclosedPossessionsByRole) !==
+      JSON.stringify(next.disclosedPossessionsByRole)
+  ) {
+    patch["disclosedPossessionsByRole"] = deepCloneJson(next.disclosedPossessionsByRole);
+  }
+  if (
+    next.inoperativePossessionIds !== undefined &&
+    JSON.stringify(prev.inoperativePossessionIds) !==
+      JSON.stringify(next.inoperativePossessionIds)
+  ) {
+    patch["inoperativePossessionIds"] = [...next.inoperativePossessionIds];
+  }
+  if (
+    next.oncePerGameCreaturesUsed !== undefined &&
+    JSON.stringify(prev.oncePerGameCreaturesUsed) !==
+      JSON.stringify(next.oncePerGameCreaturesUsed)
+  ) {
+    patch["oncePerGameCreaturesUsed"] = [...next.oncePerGameCreaturesUsed];
+  }
+  if (
+    next.archivedHqFacts !== undefined &&
+    JSON.stringify(prev.archivedHqFacts) !== JSON.stringify(next.archivedHqFacts)
+  ) {
+    patch["archivedHqFacts"] = deepCloneJson(next.archivedHqFacts);
+  }
+  if (
+    next.replayFloorObsSeq !== undefined &&
+    prev.replayFloorObsSeq !== next.replayFloorObsSeq
+  ) {
+    patch["replayFloorObsSeq"] = next.replayFloorObsSeq;
+  }
+  if (
+    next.ownerUnplacedOrOffMapFixedCounts !== undefined &&
+    JSON.stringify(prev.ownerUnplacedOrOffMapFixedCounts) !==
+      JSON.stringify(next.ownerUnplacedOrOffMapFixedCounts)
+  ) {
+    patch["ownerUnplacedOrOffMapFixedCounts"] = deepCloneJson(
+      next.ownerUnplacedOrOffMapFixedCounts,
+    );
+  }
+  if (
+    next.ownerUnplacedFixedAffinities !== undefined &&
+    JSON.stringify(prev.ownerUnplacedFixedAffinities) !==
+      JSON.stringify(next.ownerUnplacedFixedAffinities)
+  ) {
+    patch["ownerUnplacedFixedAffinities"] = deepCloneJson(next.ownerUnplacedFixedAffinities);
   }
 
   return {
