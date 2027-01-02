@@ -46,6 +46,7 @@
     "check:clean-room": "npm run build && node dist/scripts/check-clean-room.js",
     "check:inventory": "npm run build && node dist/scripts/check-inventory.js",
     "check:oracle-manifest": "npm run build && node dist/scripts/check-oracle-manifest.js",
+    "check:id-sort-invariance": "node dist/scripts/check-id-sort-invariance.js",
     "check:ledger": "npm run build && node dist/scripts/check-compliance-ledger.js --strict-engine",
     "check:licenses": "npm run build && node dist/scripts/check-licenses.js",
     "sanitize:svg": "npm run build && node dist/scripts/sanitize-svg.js",
@@ -56,7 +57,7 @@
     "dev:ui": "vite",
     "build:release": "npm run build && node dist/scripts/package-release.js",
     "test:e2e": "playwright test",
-    "check": "npm run typecheck && npm run typecheck:sim && npm run typecheck:ui && npm run build && node --test \"dist/tests/**/*.test.js\" && node dist/scripts/validate-campaign.js && node dist/scripts/check-boundaries.js && node dist/scripts/check-clean-room.js && node dist/scripts/check-compliance-ledger.js --strict-engine && node dist/scripts/check-licenses.js && node dist/scripts/check-inventory.js && node dist/scripts/check-oracle-manifest.js"
+    "check": "npm run typecheck && npm run typecheck:sim && npm run typecheck:ui && npm run build && node --test \"dist/tests/**/*.test.js\" && node dist/scripts/validate-campaign.js && node dist/scripts/check-boundaries.js && node dist/scripts/check-clean-room.js && node dist/scripts/check-compliance-ledger.js --strict-engine && node dist/scripts/check-licenses.js && node dist/scripts/check-inventory.js && node dist/scripts/check-oracle-manifest.js && node dist/scripts/check-id-sort-invariance.js"
   },
   "dependencies": {
     "@preact/signals": "^2.12.0",
