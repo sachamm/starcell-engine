@@ -122,6 +122,12 @@ export interface DomainModule {
  * Immutable composed rules kernel returned by `composeRulesKernel`.
  */
 export interface RulesKernel {
+  readonly evaluateProvinceVictory?: (state: GameState) => {
+    readonly insurgentVp: number;
+    readonly vpThreshold: number;
+    readonly terminalCapturedCountsByRole?: Readonly<Record<Role, number>>;
+    readonly terminalScoreContributions?: Readonly<Record<string, number>>;
+  } | null;
   readonly context: RuleContext;
   readonly handlers: HandlerRegistry;
   readonly profiles: Readonly<ProfileProviders>;

@@ -58,6 +58,7 @@ import {
   countVisibleEventsForRole,
   materializeSingleEventForRole,
   projectPromptContext,
+  projectLastKnownForRole,
   projectStateForSide,
   type EventProjectionOptions,
   type ProjectionOptions,
@@ -88,7 +89,20 @@ import {
   type SeatPromptTokenSnapshot,
   type UndoCheckpointVerificationContext,
 } from "./replay.js";
-import { createRng, restoreRng, RNG_ALGORITHM, RNG_INITIALIZATION_VERSION } from "./rng.js";
+import { createRngForTier, restoreAnyRng } from "./rng-adapter.js";
+import { ALIAS_KINDS, EphemeralHandleTable as RuntimeHandles, isRawGeneratedId,
+  formatConcealedStackRawKey, type ConcealedStackLocationKind, resolveAliasedActionFields, type AliasKind } from "./ephemeral-handles.js";
+import { advanceEventPrefixDigest, createInitialEventPrefixDigest, PUBLIC_HISTORY_ROLLOVER_BYTES,
+  PUBLIC_HISTORY_ROLLOVER_EVENTS, RECENT_ACTION_SUFFIX_MAX_ACTIONS, RECENT_ACTION_SUFFIX_MAX_BYTES,
+  deflateRaw, inflateRawExact } from "./scv3-codec.js";
+import { computeStateHashV3, encodeUtf8, encodeScv3SaveEnvelope, decodeScv3SaveEnvelope,
+  type Scv3SaveHeaderInput, type Scv3ProvinceSaveInput } from "./replay.js";
+import { foldObservations } from "./observation.js";
+import { projectProvinceSlice } from "./projection/index.js";
+import type { RetainedPlaybackWindow } from "./client.js";
+import { recordPhaseRewindCheckpoint, clearPhaseRewindCheckpoints, compactRewindLineageSummaries,
+  createEmptyInterveningBarrierSummary, evaluatePhaseRewindEligibility, restoreFromPhaseRewindCheckpoint,
+  type PhaseRewindCheckpoint } from "./undo-runtime.js";
 import {
   CANONICAL_ROLE_ORDER,
   collectCanonicalBarrierActions,
@@ -143,6 +157,7 @@ export interface CreateInitialStateOptions {
   readonly campaignId: string;
   readonly scenarioId: string;
   readonly seed: string | number;
+  readonly tier?: RulesetConfig["tier"];
   readonly initialPhase?: string;
   readonly initialPendingDecisions?: readonly PendingDecision[];
   readonly secretBaseLocationId?: string | null;
@@ -208,7 +223,7 @@ export function createInitialGameState(options: CreateInitialStateOptions): Game
     revision: 0,
     turn: 1,
     phase: options.initialPhase ?? "setup",
-    rng: createRng(options.seed),
+    rng: createRngForTier(options.tier ?? "star_system", options.seed),
     pendingDecisions: options.initialPendingDecisions
       ? options.initialPendingDecisions.map((d) => ({ ...d }))
       : [{ role: "insurgent", kind: "setup", promptId: "initial-setup" }],
@@ -251,7 +266,41 @@ function defaultReducer(state: GameState, envelope: ActionEnvelope): GameState {
 function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): PublicCatalog {
   const { campaign, ruleset } = kernel.context;
   const scenario = campaign.scenarios.find((s) => s.id === scenarioId);
+  const province = ruleset.config.tier === "province" && scenario;
+  const systems = province ? campaign.galaxy.systems.filter(s => province.activeSystemIds.includes(s.id)) : campaign.galaxy.systems;
+  const counts = (role: Role) => {
+    const totals: Record<string, number> = {};
+    const affinities: Record<string, Record<string, number>> = {};
+    for (const { unitTemplateId: id, count, environType } of scenario!.startingForces[role].units) {
+      totals[id] = (totals[id] ?? 0) + count;
+      if (environType) {
+        const row = affinities[id] ??= {};
+        row[environType] = (row[environType] ?? 0) + count;
+      }
+    }
+    return { totals, affinities };
+  };
+  const setup = province && province.provinceSetup;
+  const starting = province && { insurgent: counts("insurgent"), hegemony: counts("hegemony") };
   return {
+    ...(province && starting && deepCloneJson({
+      entrySystems: systems.flatMap(s => s.offMapEntryRoutes?.length ? [{ systemId: s.id, routes: s.offMapEntryRoutes }] : []),
+      sovereigns: (campaign.sovereigns ?? []).filter(s => !province.activeSovereignIds || province.activeSovereignIds.includes(s.id)),
+      royalHomePlanetIds: [...new Set(campaign.characters.flatMap(c => c.royalHomePlanetIds ?? []))],
+      expandedDiceRows: campaign.expandedDiceRows ?? [],
+      substituteTemplates: campaign.substituteTemplates ?? [],
+      ...(campaign.substituteCapsByRole && { substituteCapsByRole: campaign.substituteCapsByRole }),
+      populationHomeworlds: campaign.galaxy.populationHomeworlds ?? {},
+      ...(setup && { provinceSetup: { ...setup, insurgentStartsOffMap:
+        setup.insurgentZeroControlledStartPolicy === "off_map_entry_turn1" &&
+        !systems.some(s => s.planets.some(p => (province.planetOverrides?.[p.id]?.controlState ??
+          (province.setupMode === "late_uprising" && p.lateStartInsurgentControlled ? "insurgent_controlled" : null))
+          === "insurgent_controlled")) } }),
+      specialPurchaseCapsByRole: province.specialPurchaseCapsByRole ?? { insurgent: {}, hegemony: {} },
+      startingForceCountsByRole: { insurgent: starting.insurgent.totals, hegemony: starting.hegemony.totals },
+      startingForceAffinitiesByRole: { insurgent: starting.insurgent.affinities, hegemony: starting.hegemony.affinities },
+      scheduledReinforcements: province.reinforcements,
+    })),
     manifest: deepCloneJson(campaign.manifest),
     scenarioId,
     scenarioName: scenario?.name ?? scenarioId,
@@ -265,7 +314,7 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
     campaignScenarios: campaign.scenarios.map(publicScenarioSummary),
     turnLimit: scenario?.turnLimit ?? 6,
     ruleset: deepCloneJson(ruleset.config),
-    systems: deepCloneJson(campaign.galaxy.systems),
+    systems: deepCloneJson(systems),
     ...(campaign.galaxy.provinces && { provinces: campaign.galaxy.provinces.map(publicProvinceSummary) }),
     speciesProfiles: deepCloneJson(campaign.galaxy.speciesProfiles),
     sentryFallbacks: deepCloneJson(campaign.galaxy.sentryFallbacks),
@@ -298,7 +347,7 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
         },
     ...(scenario?.victoryConditionAst && {
       victoryConditionAst: deepCloneJson(scenario.victoryConditionAst),
-      initialLoyaltyByPlanet: Object.fromEntries(campaign.galaxy.systems.flatMap(sys =>
+      initialLoyaltyByPlanet: Object.fromEntries(systems.flatMap(sys =>
         sys.planets.map(p => [p.id, scenario.planetOverrides?.[p.id]?.loyalty ??
           (scenario.setupMode === "early_uprising" ? p.earlyStart : p.lateStart)]))),
     }),
@@ -356,6 +405,175 @@ function buildFallbackCatalog(state: GameState): PublicCatalog {
       hegemonyIntelObjective: -1,
     },
   };
+}
+
+interface CheckpointContinuation {
+  undoState: SerializedUndoState;
+  barrierCommitments: BarrierCommitments | null;
+  promptTokenState: SeatPromptTokenSnapshot;
+  committedInPhase: number;
+  beforeUndoCount: number;
+  beforeUndoStack: readonly PhaseRewindCheckpoint[];
+  humanRole: Role;
+  sessionMode: "solo" | "pvp";
+}
+
+interface SeatBase {
+  obsSeq: number;
+  promptOrdinal: number;
+  lastPublicTurnStartObsSeq: number;
+  handleTable: ReturnType<EphemeralHandleTable["serialize"]>;
+  aliases: readonly { kind: AliasKind; next: number; entries: ReturnType<RuntimeHandles["entriesForKind"]> }[];
+}
+
+export type HostSaveOptions = (Scv3SaveHeaderInput | { readonly header: Scv3SaveHeaderInput }) & {
+  readonly viewerRole?: Role;
+  readonly scv2Blob?: string;
+};
+
+function decodeText(bytes: Uint8Array): string {
+  let text = "";
+  for (const byte of bytes) text += "%" + byte.toString(16).padStart(2, "0");
+  return decodeURIComponent(text);
+}
+
+// Match the legacy solo storage format without importing the UI into the simulation.
+const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function maskLegacy(bytes: Uint8Array): Uint8Array {
+  const key = encodeUtf8("starcell-opaque-v1-storage-mask");
+  return bytes.map((byte, i) => byte ^ key[i % key.length]! ^ (i * 31));
+}
+
+function wrapLegacy(hostBlob: OpaqueSaveBlob): string {
+  const bytes = maskLegacy(encodeUtf8(JSON.stringify({ formatVersion: 1, hostBlob })));
+  let result = "scv2:";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = bytes[i]! * 65536 + (bytes[i + 1] ?? 0) * 256 + (bytes[i + 2] ?? 0);
+    result += alphabet[n >>> 18]! + alphabet[(n >>> 12) & 63]! +
+      (i + 1 < bytes.length ? alphabet[(n >>> 6) & 63] : "=") + (i + 2 < bytes.length ? alphabet[n & 63] : "=");
+  }
+  return result;
+}
+
+function unwrapLegacy(text: string): OpaqueSaveBlob {
+  const bytes = new Uint8Array(Math.floor((text.length - 5) * 3 / 4));
+  let value = 0, bits = 0, length = 0;
+  for (const char of text.slice(5)) {
+    if (char === "=") break;
+    const digit = alphabet.indexOf(char);
+    if (digit < 0) throw new ReplayValidationError("INVALID_SAVE", "Invalid legacy envelope");
+    value = value * 64 + digit;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes[length++] = value >>> bits;
+      value &= (1 << bits) - 1;
+    }
+  }
+  const envelope = JSON.parse(decodeText(maskLegacy(bytes.subarray(0, length))));
+  if (envelope.formatVersion !== 1) throw new ReplayValidationError("INVALID_SAVE", "Invalid legacy envelope");
+  return envelope.hostBlob;
+}
+
+function saveCheck(valid: unknown): asserts valid {
+  if (!valid) throw new ReplayValidationError("INVALID_SAVE", "Invalid checkpoint continuation");
+}
+
+function withoutHistory(state: GameState): GameState {
+  return { ...state, actionLog: [], events: [], eventVisibilityBySeq: {} };
+}
+
+function normalizeConcededBoard(board: StarSystemBoardState): StarSystemBoardState {
+  const province = board.province!;
+  const units = { ...board.units };
+  const operatives = { ...board.operatives };
+  const transports = { ...board.transports };
+  const pool = { ...province.economy?.poolRemainingByTemplate };
+  const returned = new Set<string>();
+  const links = { environId: null, planetId: null, driftSystemId: null, orbitalStackKind: null };
+  for (const [id, u] of Object.entries(units)) {
+    if (!["in_transit", "in_orbit", "in_drift", "loaded_cargo", "off_map_reserve"].includes(u.status)) continue;
+    returned.add(id);
+    units[id] = { ...u, ...links, status: "pool", originEnvironId: null, carrierUnitId: null,
+      movedThisSegment: false, reactedThisSegment: false };
+    pool[u.templateId] = (pool[u.templateId] ?? 0) + 1;
+  }
+  const spaceTransports = new Set(Object.values(transports).filter(t =>
+    ["in_transit", "in_orbit", "in_drift"].includes(t.zone) ||
+    returned.has(t.currentMilitaryUnitId ?? "")).map(t => t.id));
+  const moved = new Set<string>();
+  for (const [id, op] of Object.entries(operatives)) {
+    if (op.lane === "eliminated") continue;
+    if (op.lane === "in_transit" || (op.environId === null && (op.planetId != null || op.driftSystemId != null)) ||
+        returned.has(op.currentMilitaryUnitId ?? "") || spaceTransports.has(op.transportId ?? "")) {
+      moved.add(id);
+      operatives[id] = { ...op, ...links, lane: "reserve", currentMilitaryUnitId: null,
+        guardedById: null, transportId: null, movedThisSegment: false };
+    }
+  }
+  for (const [id, tr] of Object.entries(transports)) {
+    const deck = spaceTransports.has(id) || moved.has(tr.ownerOperativeId ?? "");
+    if (deck) spaceTransports.add(id);
+    transports[id] = { ...tr,
+      ...(deck && { ...links, zone: "deck", ownerOperativeId: null, currentMilitaryUnitId: null, movedThisSegment: false }),
+      ...(tr.pendingNonRepairableReturnAtCheckpoint && { pendingNonRepairableReturnAtCheckpoint: false }),
+    };
+  }
+  for (const [id, op] of Object.entries(operatives)) {
+    if (op.transportId && spaceTransports.has(op.transportId)) operatives[id] = { ...op, transportId: null };
+  }
+  return { ...board, units, operatives, transports,
+    ...(board.pendingOffMapRoster && { pendingOffMapRoster: {
+      insurgent: { operativeIds: [], transportIds: [] }, hegemony: { operativeIds: [], transportIds: [] },
+    } }),
+    province: {
+      ...province,
+      clock: { ...province.clock, phase: "game_over", strategicStage: "game_over", interruptStack: [] },
+      orbits: {}, driftStacks: {}, cargoByCarrier: {},
+      sovereigns: Object.fromEntries(Object.entries(province.sovereigns ?? {}).map(([id, s]) =>
+        [id, { ...s, currentMilitaryUnitId: null, orbitalStackKind: null }])),
+      ...(province.economy && { economy: { ...province.economy, poolRemainingByTemplate: pool,
+        pendingPurchases: [], dueReinforcements: [], deferredReinforcements: [] } }),
+      ...(province.hq && "inTransit" in province.hq && { hq: { ...province.hq, inTransit: null } }),
+      pendingDominoQueue: [], pendingOffMapEntryByRole: {}, openFleetBattleFoughtPlanetIds: [],
+      preMoveLedger: {}, blockingLedgerByPlanet: {}, driftRecoveryEligibleStackIds: [], resolvingMissionEnvironId: null,
+    },
+  };
+}
+
+function aliasKind(id: string): AliasKind | null {
+  if (!isRawGeneratedId(id)) return null;
+  if (/^(unit|u_subvert)_/.test(id)) return "unit";
+  if (/^(grp|mg)_/.test(id)) return "group";
+  if (/^(reinf|prv_\w+_reinf)_/.test(id)) return "reinf";
+  if (id.startsWith("sub_")) return "substitute";
+  if (id.startsWith("drift_")) return "drift";
+  if (id.startsWith("batch_")) return "batch";
+  if (id.startsWith("domino_")) return "domino";
+  return "scope";
+}
+
+// Visit identifiers in records (including keyed selections) and nested arrays alike.
+function mapIds<T>(value: T, convert: (id: string, field: string) => string, field = ""): T {
+  if (typeof value === "string") return convert(value, field) as T;
+  if (Array.isArray(value)) return value.map(item => mapIds(item, convert, field)) as T;
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) =>
+    [convert(k, field), mapIds(v, convert, k)])) as T;
+  return value;
+}
+
+function canonicalSubmission(action: GameAction, table: RuntimeHandles): GameAction {
+  return mapIds(action, (value, field) => {
+    if (!value.startsWith("vh_") && !isRawGeneratedId(value)) return value;
+    const expectedKinds: readonly AliasKind[] = /unit|carrier/i.test(field) ? ["unit"] :
+      /group/i.test(field) ? ["group"] : /operative|pilot|passenger/i.test(field) ? ["substitute"] :
+      /drift/i.test(field) ? ["drift"] : /batch/i.test(field) ? ["batch"] :
+      /scope|crossing|stack/i.test(field) ? ["scope"] : /reinf/i.test(field) ? ["reinf"] :
+      /domino/i.test(field) ? ["domino"] : ALIAS_KINDS;
+    const resolved = resolveAliasedActionFields(table, { value }, [{ path: "value", expectedKinds }]);
+    if (!resolved.ok) throw new RangeError("Invalid viewer handle");
+    return resolved.canonicalAction.value;
+  });
 }
 
 function isPhase1State(state: GameState, hasKernel: boolean): boolean {
@@ -424,6 +642,68 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   #activeInitialBoard: StarSystemBoardState | undefined;
   #activeInitialRevealGrants: readonly RevealGrant[] | undefined;
   #sessionGeneration = 0;
+  #runtimeHandles = { insurgent: new RuntimeHandles("insurgent"), hegemony: new RuntimeHandles("hegemony") };
+  #focusedKind: Partial<Record<Role, DecisionKind>> = {};
+  #drafts = { insurgent: new Map<string, string>(), hegemony: new Map<string, string>() };
+  #draftOrdinal = { insurgent: 0, hegemony: 0 };
+  #eventPrefixDigest = createInitialEventPrefixDigest();
+  #streamBaseSeqByRole = { insurgent: 0, hegemony: 0 };
+  #replayFloorObsSeqByRole = { insurgent: 0, hegemony: 0 };
+  #importedViewerObsSeqByRole: Record<Role, number | null> = { insurgent: null, hegemony: null };
+  #lastPublicTurnStartObsSeqByRole = { insurgent: 0, hegemony: 0 };
+  #playbackBase!: Record<Role, ObservedStateV2>;
+  #checkpoint?: Pick<Scv3ProvinceSaveInput, "checkpointBaseState" | "checkpointBaseContinuation" |
+    "seatStreamBasesByRole" | "eventPrefixDigest">;
+  #archivedActions: RecordedAction[] = [];
+  #publicHistoryBytes = { insurgent: 2, hegemony: 2 };
+  #committedInPhase = 0;
+  #beforeUndoCount = 0;
+  #beforeUndoStack: readonly PhaseRewindCheckpoint[] = [];
+
+  #visibleCursor(role: Role, state = this.#state): number {
+    return this.#eventPrefixDigest.visibleCountByRole[role] + countVisibleEventsForRole(state.events, role);
+  }
+
+  #nextObsSeq(role: Role): number {
+    return this.#streamBaseSeqByRole[role] + this.#v2EventsByRole[role].length;
+  }
+
+  #alias<T>(role: Role, value: T): T {
+    return mapIds(value, id => {
+      const kind = aliasKind(id);
+      return kind ? this.#runtimeHandles[role].toAlias(kind, id) : id;
+    });
+  }
+
+  focusHubTab(role: Role, kind: DecisionKind): boolean {
+    const w = this.#state.activeDecisionWindow;
+    if (!this.#state.board?.province || w?.mode !== "single" || w.prompt.role !== role) return false;
+    const kinds = w.prompt.context["availableKinds"];
+    if (!Array.isArray(kinds) || !kinds.includes(kind)) return false;
+    this.#focusedKind[role] = kind;
+    return true;
+  }
+
+  #hubPrompt(state: GameState, prompt: VisiblePrompt, requested?: DecisionKind): VisiblePrompt {
+    const w = state.activeDecisionWindow;
+    if (w?.mode !== "single" || w.prompt.role !== prompt.role) return prompt;
+    const raw = w.prompt.context;
+    const available = raw["availableKinds"];
+    if (!Array.isArray(available)) return prompt;
+    const role = prompt.role;
+    const preferred = requested ?? (state === this.#state ? this.#focusedKind[role] : undefined);
+    const kind = preferred && available.includes(preferred) ? preferred : prompt.kind;
+    const key = String(raw["frameId"] ?? state.frameStack?.at(-1)?.frameId ?? w.prompt.promptId);
+    let draftResumeKey = this.#drafts[role].get(key);
+    if (!draftResumeKey) {
+      draftResumeKey = "drk_" + role[0] + "_" + (++this.#draftOrdinal[role]);
+      this.#drafts[role].set(key, draftResumeKey);
+    }
+    return { ...prompt, kind, draftResumeKey, context: {
+      ...projectPromptContext(kind, raw, { isProvince: true, viewerRole: role, promptRole: role }),
+      availableKinds: [...available],
+    } };
+  }
   readonly #notificationQueue: (QueuedNotification | { role: Role; batch: ObservationBatch })[] = [];
   #dispatchingNotifications = false;
   readonly #listenersByRole: Record<Role, Set<(update: ViewUpdate<Role>) => void>> = {
@@ -480,6 +760,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     reducerOrOptions: StateReducer | LocalGameHostOptions = defaultReducer,
   ) {
     const clonedInitial = deepCloneJson(initialState);
+    if (clonedInitial.board?.province && (clonedInitial.rng.algorithm !== "xoshiro256ss-v2" ||
+        clonedInitial.rng.initializationVersion !== 3)) {
+      throw new RangeError("Province sessions require a tier-specific genesis RNG");
+    }
 
     if (typeof reducerOrOptions === "function") {
       this.#reducer = reducerOrOptions;
@@ -551,6 +835,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         : undefined;
     this.#v2OrderMaps = buildManifestOrderMaps(this.#catalog);
     this.#initV2Streams();
+    if (this.#state.board?.province) this.#captureCheckpoint();
   }
 
   #makeViewVersion<R extends Role>(
@@ -682,7 +967,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         if (evt.visibility !== "public" && evt.visibility !== role) {
           continue;
         }
-        const localSeq = staged.eventsByRole[role].length + 1;
+        const localSeq = this.#eventPrefixDigest.visibleCountByRole[role] + staged.eventsByRole[role].length + 1;
         staged.globalToLocalSeqByRole[role].set(evt.seq, localSeq);
         const { entry, beat } = materializeSingleEventForRole(
           evt,
@@ -693,8 +978,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
             ? { ...eventOpts, overrideConcealedEnemyUnitIds: new Set(visEntry[role]) }
             : eventOpts,
         );
-        staged.eventsByRole[role].push(entry);
-        staged.beatsByRole[role].push(beat);
+        staged.eventsByRole[role].push(occurrenceState.board?.province ? this.#alias(role, entry) : entry);
+        staged.beatsByRole[role].push(occurrenceState.board?.province ? this.#alias(role, beat) : beat);
       }
       staged.projectedEventCount += 1;
     }
@@ -833,6 +1118,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     state: GameState,
     barrier: BarrierCommitments | null,
   ): string {
+    if (state.board?.province) return computeStateHashV3(state, {
+      barrierCommitments: barrier, eventPrefixDigest: this.#eventPrefixDigest,
+    });
     return computeStateHash(state, {
       barrierCommitments: barrier,
     });
@@ -911,7 +1199,13 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   }
 
   #buildInvariantCheckOptions(): InvariantCheckOptions {
+    const evidence = this.#eventPrefixDigest.lastKnownEvidenceByRole;
     return {
+      ...(this.#eventPrefixDigest.lastCompactedSeq && { eventPrefixDigest: {
+        ...this.#eventPrefixDigest, lastKnownEvidenceByRole: {
+          insurgent: Object.values(evidence.insurgent), hegemony: Object.values(evidence.hegemony),
+        } as import("./invariants.js").EventPrefixDigest["lastKnownEvidenceByRole"],
+      } }),
       ...(this.#expectedDeckMultiset !== undefined
         ? { expectedDeckMultiset: this.#expectedDeckMultiset }
         : {}),
@@ -952,6 +1246,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#humanRole,
       role,
       state.activeDecisionWindow,
+      state.board?.province ? undoState : undefined,
     );
     const seatToken = promptTokens.activeTokenByRole[role]?.publicToken;
     const effInitialBoard =
@@ -989,7 +1284,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     if (!isPhase1State(state, this.#kernel !== undefined)) {
       return projectStateForSide(state, role);
     }
-    return projectStateForSide(
+    const observed = projectStateForSide(
       state,
       role,
       this.#buildProjectionOptions(
@@ -1001,6 +1296,19 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         initialGenesisOverride,
       ),
     );
+    if (!state.board?.province) return observed;
+    return this.#alias(role, {
+      ...observed, eventCursor: this.#visibleCursor(role, state),
+      ...(this.#eventPrefixDigest.visibleCountByRole[role] > 0 && {
+        lastKnown: projectLastKnownForRole(state.lastKnownByRole?.[role], role, this.#visibleCursor(role, state),
+          state.turn, state.board, role === "hegemony" && state.board.province.hq?.mode === "relocatable_extension"
+            ? { ...state.secretBase, revealed: false } : state.secretBase,
+          this.#unitTemplatesById, state.revealGrants, this.#getRulesetConfig().variantFlags.keepMobileRevealed,
+          this.#getRulesetConfig().visibility.possessionCountsVisible, state.revision === 0,
+          this.#activeInitialBoard, this.#activeInitialRevealGrants),
+      }),
+      ...(observed.visiblePrompts && { visiblePrompts: observed.visiblePrompts.map(p => this.#hubPrompt(state, p)) }),
+    });
   }
 
   getViewRevision(role: Role): number {
@@ -1020,6 +1328,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       view: this.#makeViewVersion(role, this.getViewRevision(role)),
       observed,
       catalog: deepCloneJson(this.#catalog),
+      ...(this.#replayFloorObsSeqByRole[role] > 0 && { replayFloor: {
+        obsSeq: this.#replayFloorObsSeqByRole[role], turn: this.#playbackBase[role].turn,
+      } }),
     };
   }
 
@@ -1047,6 +1358,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#humanRole,
       role,
       this.#state.activeDecisionWindow,
+      this.#state.board?.province ? this.#undoState : undefined,
     );
   }
 
@@ -1086,8 +1398,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       hegemony: computeCanonicalViewSignature(this.getObservedState("hegemony")),
     };
     const beforeEventCursors: Record<Role, number> = {
-      insurgent: countVisibleEventsForRole(this.#state.events, "insurgent"),
-      hegemony: countVisibleEventsForRole(this.#state.events, "hegemony"),
+      insurgent: this.#visibleCursor("insurgent", this.#state),
+      hegemony: this.#visibleCursor("hegemony", this.#state),
     };
 
     try {
@@ -1247,10 +1559,21 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     // 4. Validate observable intent via IntentKernel
     const currentObserved = this.getObservedState(role);
     try {
+      const aliasedAction = clonedAction;
+      if (this.#state.board?.province) {
+        const available = window.mode === "single" ? window.prompt.context["availableKinds"] : undefined;
+        if (Array.isArray(available) ? !available.includes(clonedAction.kind) : clonedAction.kind !== matchedPrompt.kind) {
+          return makeSeatError("INVALID_ACTION");
+        }
+        matchedPrompt = this.#alias(role, this.#hubPrompt(this.#state,
+          currentObserved.visiblePrompts?.[0] ?? matchedPrompt, clonedAction.kind));
+        try { clonedAction = canonicalSubmission(aliasedAction, this.#runtimeHandles[role]); }
+        catch { return makeSeatError("INVALID_ACTION"); }
+      }
       const validation = this.#kernel.intents.validateIntent(
         currentObserved,
         matchedPrompt,
-        clonedAction,
+        aliasedAction,
         this.#catalog,
       );
       if (!validation.valid) {
@@ -1267,8 +1590,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       hegemony: computeCanonicalViewSignature(this.getObservedState("hegemony")),
     };
     const beforeEventCursors: Record<Role, number> = {
-      insurgent: countVisibleEventsForRole(beforeState.events, "insurgent"),
-      hegemony: countVisibleEventsForRole(beforeState.events, "hegemony"),
+      insurgent: this.#visibleCursor("insurgent", beforeState),
+      hegemony: this.#visibleCursor("hegemony", beforeState),
     };
     const prevViewRevs: Readonly<Record<Role, number>> = beforeState.viewRevisions ?? {
       insurgent: 0,
@@ -1396,10 +1719,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       const opponentViewChanged =
         computeCanonicalViewSignature(prelimOppObs) !== beforeSigs[opponentRole];
       const opponentEventsIncreased =
-        countVisibleEventsForRole(workingState.events, opponentRole) >
+        this.#visibleCursor(opponentRole, workingState) >
         beforeEventCursors[opponentRole];
 
-      const nextUndoState = evaluateUndoAfterCommand({
+      let nextUndoState = evaluateUndoAfterCommand({
         sessionMode: this.#sessionMode,
         humanRole: this.#humanRole,
         actingRole: role,
@@ -1414,6 +1737,47 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         previousUndoState: this.#undoState,
         ...(transactionFlags !== undefined ? { transactionFlags } : {}),
       });
+
+      const phaseChanged = workingState.phase !== beforeState.phase || workingState.turn !== beforeState.turn;
+      if (beforeState.board?.province) {
+        const added = (workingState.events ?? []).slice(beforeState.events?.length ?? 0);
+        const summary = createEmptyInterveningBarrierSummary();
+        const withoutClock = (obs: ObservedState) => {
+          const { phase, turnContext, turn, eventCursor, actionCount, revision, viewRevision,
+            pendingDecisions, undoStatus, ...disclosures } = obs;
+          return canonicalStringify(disclosures);
+        };
+        const blocked = evaluatePhaseRewindEligibility({
+          sessionMode: this.#sessionMode, humanRole: this.#humanRole, actingRole: role,
+          beforeState, afterState: workingState, hadSimultaneousWindow,
+          isPhaseEndingPass: clonedAction.payload["pass"] === true && phaseChanged,
+          committedActionsInPhase: this.#committedInPhase,
+          hqMode: this.#getRulesetConfig().hqMode ?? "disabled",
+          crossedPhases: added.map(e => e.phase), opponentPrompted: false,
+          opponentViewChanged: withoutClock(prelimOppObs) !== withoutClock(this.getObservedState(opponentRole)),
+          opponentEventsIncreased: added.some(e => e.visibility === opponentRole ||
+            (e.visibility === "public" && !["phase.advanced", "phase.started", "phase.changed", "phase.ended"].includes(e.kind))),
+          previousRewindState: this.#undoState,
+          ...(transactionFlags && { transactionFlags }),
+        });
+        if (!blocked) {
+          const rewind = recordPhaseRewindCheckpoint(workingState, {
+            role, checkpointAuthoritativeRevision: beforeState.revision, targetTurn: beforeState.turn,
+            targetPhase: beforeState.phase, snapshot: withoutHistory(beforeState), barrierSummary: summary,
+            transitionSummary: {
+              fromRevision: beforeState.revision, toRevision: nextRevision, fromPhase: beforeState.phase,
+              toPhase: workingState.phase, fromTurn: beforeState.turn, toTurn: workingState.turn,
+              passedDecisionKind: clonedAction.kind, eventCountDelta: added.length,
+            },
+          }, this.#undoState.phaseRewindCheckpoints ?? []);
+          nextUndoState = { ...rewind, checkpoint: null, interveningBarrierSummary: summary };
+        } else if (nextUndoState.checkpoint && !phaseChanged) {
+          nextUndoState = { ...nextUndoState, checkpoint: { ...nextUndoState.checkpoint,
+            state: withoutHistory(beforeState) }, interveningBarrierSummary: summary };
+        } else {
+          nextUndoState = { ...blocked, checkpoint: null };
+        }
+      }
 
       // 9. Compute final canonical view signatures for both roles (including final undoStatus)
       //    and increment viewRevisions[r] iff role r's canonical projection changed.
@@ -1492,6 +1856,16 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       };
 
       // 10. Atomic commit (zero fallible work between mutations).
+      if (beforeState.board?.province) {
+        this.#beforeUndoCount = nextUndoState.checkpoint ? this.#committedInPhase : 0;
+        this.#beforeUndoStack = nextUndoState.checkpoint ? this.#undoState.phaseRewindCheckpoints ?? [] : [];
+        this.#committedInPhase = phaseChanged ? 0 : this.#committedInPhase + 1;
+        delete this.#focusedKind[role];
+        const liveFrames = new Set(committedState.frameStack?.map(f => f.frameId));
+        const next = committedState.activeDecisionWindow;
+        if (next?.mode === "single") liveFrames.add(String(next.prompt.context["frameId"] ?? next.prompt.promptId));
+        for (const key of this.#drafts[role].keys()) if (!liveFrames.has(key)) this.#drafts[role].delete(key);
+      }
       this.#state = committedState;
       this.#barrierCommitments = workingBarrier;
       this.#undoState = nextUndoState;
@@ -1516,6 +1890,51 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
    * reissues fresh `promptId`s, and appends an explicit undo record.
    */
   undoForRole<R extends Role>(role: R, expected: ViewVersion<R>): SeatResult<R> {
+    return this.#restoreForRole(role, expected, false);
+  }
+
+  rewindPhaseForRole<R extends Role>(role: R, expected: ViewVersion<R>): SeatResult<R> {
+    return this.#restoreForRole(role, expected, true);
+  }
+
+  #retargetLineage(stack: readonly PhaseRewindCheckpoint[], state: GameState): SerializedUndoState {
+    if (!stack.length) return { checkpoint: null, ...clearPhaseRewindCheckpoints("no_reversible_checkpoint") };
+    const top = stack.at(-1)!;
+    const transitionSummary = { ...top.transitionSummary!, toRevision: state.revision,
+      eventCountDelta: state.board!.allocators.nextEventSeq - top.snapshot.board!.allocators.nextEventSeq };
+    return { checkpoint: null, blockedReason: null, interveningBarrierSummary: createEmptyInterveningBarrierSummary(),
+      phaseRewindCheckpoints: [...stack.slice(0, -1), { ...top, transitionSummary }] };
+  }
+
+  #rewindState(role: Role): { state: GameState; nextUndoState: SerializedUndoState } {
+    const stack = this.#undoState.phaseRewindCheckpoints!;
+    const cp = stack.at(-1)!;
+    const restored = restoreFromPhaseRewindCheckpoint(this.#state, cp);
+    const board = restored.board!;
+    const seq = board.allocators.nextEventSeq;
+    const revision = checkedIncrementSafeInt(restored.revision, "revision");
+    const { targetTurn, targetPhase, checkpointAuthoritativeRevision: restoredCheckpointRevision } = cp;
+    const state: GameState = {
+      ...restored, revision,
+      board: { ...board, allocators: { ...board.allocators, nextEventSeq: checkedIncrementSafeInt(seq, "nextEventSeq") } },
+      viewRevisions: {
+        insurgent: checkedIncrementSafeInt(this.getViewRevision("insurgent"), "viewRevisions.insurgent"),
+        hegemony: checkedIncrementSafeInt(this.getViewRevision("hegemony"), "viewRevisions.hegemony"),
+      },
+      events: [...restored.events ?? [], {
+        id: "evt_rewind_" + seq, seq, turn: targetTurn, phase: targetPhase, actorRole: role,
+        visibility: "public", kind: "system.phaseRewind",
+        payload: { procedureRoot: "system.phaseRewind", summary: "Rewound empty phase" },
+      }],
+      actionLog: [...restored.actionLog, {
+        revision, turn: targetTurn, phase: targetPhase, role, action: { type: "system.phaseRewind",
+          data: { restoredCheckpointRevision, clearedCount: 1, targetPhase, targetTurn } },
+      }],
+    };
+    return { state, nextUndoState: this.#retargetLineage(stack.slice(0, -1), state) };
+  }
+
+  #restoreForRole<R extends Role>(role: R, expected: ViewVersion<R>, rewind: boolean): SeatResult<R> {
     if (this.#getAuthoritativeOutcome() !== null) {
       return makeSeatError("INVALID_ACTION");
     }
@@ -1532,26 +1951,25 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     // Independently enforce public undo eligibility (C-P1-5).
     const publicEligibility = this.getUndoStatusForRole(role);
     if (
-      !publicEligibility.available ||
+      !(rewind ? publicEligibility.phaseRewindAvailable : publicEligibility.available) ||
       this.#barrierCommitments !== null ||
       this.#sessionMode !== "solo" ||
       role !== this.#humanRole ||
-      this.#undoState.checkpoint === null ||
-      this.#undoState.checkpoint.role !== role
+      (!rewind && this.#undoState.checkpoint?.role !== role)
     ) {
       return makeSeatError("INVALID_ACTION");
     }
 
     const beforeEventCursors: Record<Role, number> = {
-      insurgent: countVisibleEventsForRole(this.#state.events, "insurgent"),
-      hegemony: countVisibleEventsForRole(this.#state.events, "hegemony"),
+      insurgent: this.#visibleCursor("insurgent", this.#state),
+      hegemony: this.#visibleCursor("hegemony", this.#state),
     };
 
     try {
-      const { state: undoneState, nextUndoState } = applyUndoCheckpoint(
-        this.#state,
-        this.#undoState.checkpoint,
-      );
+      const { state: undoneState, nextUndoState: undo } = rewind
+        ? this.#rewindState(role) : applyUndoCheckpoint(this.#state, this.#undoState.checkpoint!);
+      const nextUndoState = !rewind && this.#beforeUndoStack.length
+        ? this.#retargetLineage(this.#beforeUndoStack, undoneState) : undo;
 
       const inv = checkStateInvariants(undoneState, this.#buildInvariantCheckOptions());
       if (!inv.ok) {
@@ -1582,7 +2000,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         hegemony: this.#projectFor(committedUndoneState, "hegemony", null, nextUndoState, nextPromptTokens),
       };
       const { beatsByRole, notifications } = this.#stageNotifications(
-        [role],
+        rewind ? CANONICAL_ROLE_ORDER : [role],
         stagedHistory,
         beforeEventCursors,
         stagedObservedByRole,
@@ -1604,8 +2022,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#stateHashesByRevision = stagedHashes;
       this.#commitProjectedHistory(stagedHistory);
 
-      // Only the undoing seat's viewRevision changed.
-      this.#syncV2Streams([role]);
+      this.#committedInPhase = rewind ? 0 : this.#beforeUndoCount;
+      this.#beforeUndoStack = [];
+      this.#beforeUndoCount = 0;
+      this.#focusedKind = {};
+      this.#syncV2Streams(rewind ? CANONICAL_ROLE_ORDER : [role]);
       this.#dispatchNotifications(notifications);
 
       return returnResult;
@@ -1640,11 +2061,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       campaignFingerprint,
       scenarioId: this.#state.scenarioId,
       setup: this.#replayHeaderOverrides?.setup ?? {},
-      rng: {
-        algorithm: RNG_ALGORITHM,
-        initializationVersion: RNG_INITIALIZATION_VERSION,
+      rng: this.#state.rng.algorithm === "xoshiro128ss-v1" ? {
+        algorithm: this.#state.rng.algorithm,
+        initializationVersion: this.#state.rng.initializationVersion,
         seed: this.#state.rng.seed,
-      },
+      } : { algorithm: this.#state.rng.algorithm, initializationVersion: this.#state.rng.initializationVersion, seed: this.#state.rng.seed },
     };
   }
 
@@ -1715,11 +2136,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         activeDecisionTokensByRole: {
           insurgent:
             this.#v2ActiveDecisionTokensByRole.insurgent !== null
-              ? { ...this.#v2ActiveDecisionTokensByRole.insurgent }
+              ? { ...this.#v2ActiveDecisionTokensByRole.insurgent, decisionToken: this.#formatDecisionToken("insurgent", 0) }
               : null,
           hegemony:
             this.#v2ActiveDecisionTokensByRole.hegemony !== null
-              ? { ...this.#v2ActiveDecisionTokensByRole.hegemony }
+              ? { ...this.#v2ActiveDecisionTokensByRole.hegemony, decisionToken: this.#formatDecisionToken("hegemony", 0) }
               : null,
         },
         tokenCounterByRole: {
@@ -1928,8 +2349,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     computeCanonicalViewSignature(stagedObservedByRole.hegemony);
 
     const beforeEventCursors: Record<Role, number> = {
-      insurgent: countVisibleEventsForRole(candidateState.events, "insurgent"),
-      hegemony: countVisibleEventsForRole(candidateState.events, "hegemony"),
+      insurgent: this.#visibleCursor("insurgent", candidateState),
+      hegemony: this.#visibleCursor("hegemony", candidateState),
     };
     const candidateViewRevs = candidateState.viewRevisions ?? {
       insurgent: candidateState.revision,
@@ -1964,6 +2385,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       this.#v2PromptOrdinalsByRole = stagedV2.promptOrdinalsByRole;
       this.#v2ActiveDecisionTokensByRole = stagedV2.activeDecisionTokensByRole;
       this.#v2TokenCounterByRole = stagedV2.tokenCounterByRole;
+      this.#refreshDecisionTokens();
       this.#v2ForwardedEventCountByRole = stagedV2.forwardedEventCountByRole;
       // Forwarded domain events have a summary and actorRole. Snapshot and
       // delta events interleave with them but do not consume a domain sequence.
@@ -1987,6 +2409,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       }
     } else {
       this.#concessionOutcome = null;
+      this.#v2ActiveDecisionTokensByRole = { insurgent: null, hegemony: null };
       this.#syncV2Streams(CANONICAL_ROLE_ORDER);
     }
     this.#dispatchNotifications(notifications);
@@ -2260,6 +2683,17 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       };
     }
 
+    if (record.action.type === "system.phaseRewind") {
+      const cp = this.#undoState.phaseRewindCheckpoints?.at(-1);
+      const data = record.action.data;
+      if (!cp || cp.role !== record.role || cp.targetTurn !== record.turn || cp.targetPhase !== record.phase ||
+          data?.["targetPhase"] !== cp.targetPhase || data["targetTurn"] !== cp.targetTurn ||
+          data["restoredCheckpointRevision"] !== cp.checkpointAuthoritativeRevision || data["clearedCount"] !== 1) {
+        return { ok: false, error: "Invalid phase rewind checkpoint" };
+      }
+      return this.rewindPhaseForRole(record.role, this.#makeViewVersion(record.role, this.getViewRevision(record.role)));
+    }
+
     if (record.action.type === "system.undo") {
       if (
         this.#undoState.checkpoint === null ||
@@ -2310,10 +2744,25 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         };
       }
       const viewRev = this.getViewRevision(record.role);
+      let action = record.gameAction!;
+      if (this.#state.board?.province) {
+        // Replay may translate only identities already projected for this seat.
+        const table = this.#runtimeHandles[record.role];
+        let invalid = false;
+        action = mapIds(action, id => {
+          const kind = aliasKind(id);
+          if (id.startsWith("vh_")) invalid = true;
+          if (!kind) return id;
+          const alias = table.getAlias(kind, id);
+          if (!alias) invalid = true;
+          return alias ?? id;
+        });
+        if (invalid) return { ok: false, error: "Invalid canonical replay identifier" };
+      }
       const res = this.submitDecision(record.role, {
         expectedView: this.#makeViewVersion(record.role, viewRev),
         promptId: activeToken.publicToken,
-        action: record.gameAction!,
+        action,
       });
       return res.ok ? { ok: true } : { ok: false, error: `${res.code}: ${res.message}` };
     }
@@ -2579,7 +3028,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
             message: "Legacy v2 undo checkpoint revision could not be reconstructed.",
           };
         }
-        const normCpRng = restoreRng(ctx.undoCheckpointState.rng);
+        const normCpRng = restoreAnyRng(ctx.undoCheckpointState.rng);
         const normLegacyCp: GameState = { ...ctx.undoCheckpointState, rng: normCpRng };
         if (
           computeStateHash(stripVis(capturedCheckpointState), { barrierCommitments: null }) !==
@@ -2720,7 +3169,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
    * Host-only replay log accessor.
    */
   getActionLog(): readonly RecordedAction[] {
-    return deepCloneJson(this.#state.actionLog);
+    return deepCloneJson([...this.#archivedActions, ...this.#state.actionLog]);
   }
 
   /**
@@ -2741,6 +3190,13 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     return { ...this.#stateHashesByRevision };
   }
 
+  exportFullGenesisReplay(): ReplayRecord {
+    if (this.#archivedActions.length + this.#state.actionLog.length !== this.#state.revision) {
+      throw new ReplayValidationError("INVALID_SAVE", "Full replay requires continuous history from genesis");
+    }
+    return this.getReplayRecord();
+  }
+
   getReplayRecord(): ReplayRecord {
     return {
       header: this.getReplayHeader(),
@@ -2753,15 +3209,29 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   // Phase 3.0 V2 Information Barrier, ObservationBatch & PlayerSession API
   // -------------------------------------------------------------------------
 
+  #refreshDecisionTokens(): void {
+    for (const role of CANONICAL_ROLE_ORDER) {
+      const internalPromptId = this.#getActiveInternalPromptId(this.#state, role, this.#barrierCommitments);
+      this.#v2ActiveDecisionTokensByRole[role] = internalPromptId && !this.#getAuthoritativeOutcome() ? {
+        internalPromptId, promptOrdinal: this.#v2PromptOrdinalsByRole[role],
+        decisionToken: this.#formatDecisionToken(role, this.#sessionGeneration),
+      } : null;
+    }
+  }
+
   #issueOpaqueDecisionToken(role: Role): string {
     this.#v2TokenCounterByRole[role] += 1;
+    return this.#formatDecisionToken(role, this.#sessionGeneration);
+  }
+
+  #formatDecisionToken(role: Role, generation: number): string {
     const seatCounter = this.#v2TokenCounterByRole[role];
     // Strictly seat-local opaque token independent of peer prompts, hidden state,
     // authoritative revision, and matchSeed (5068456338).
     const prefix = role === "insurgent" ? "dt_i" : "dt_h";
     const roleSalt = role === "insurgent" ? 0x5bf03635 : 0x6c8e9cf5;
     const mixed = ((seatCounter * 0x9e3779b1) ^ roleSalt) >>> 0;
-    return `${prefix}_${seatCounter}_${mixed.toString(16).padStart(8, "0")}`;
+    return `${prefix}${generation ? "_g" + generation : ""}_${seatCounter}_${mixed.toString(16).padStart(8, "0")}`;
   }
 
   #syncV2DecisionTokens(): void {
@@ -2808,7 +3278,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const movedUnitIds =
       this.#state.board !== undefined
         ? Object.values(this.#state.board.units)
-            .filter((u) => u.role === role && u.status === "on_map" && u.movedThisSegment)
+            .filter((u) => u.role === role && u.movedThisSegment && (u.status === "on_map" ||
+              (this.#state.board?.province && (u.status === "in_orbit" || u.status === "in_drift"))))
             .map((u) => u.id)
         : undefined;
     const movedOperativeIds = Object.values(this.#state.board?.operatives ?? {})
@@ -2983,6 +3454,72 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         },
       };
     }
+    if (board?.province) {
+      const economy = board.province.economy;
+      const projected = projectProvinceSlice({ ...board, province: { ...board.province,
+        ...(economy && { economy: { ...economy, forcePointsByRole: economy.forcePointsByRole ??
+          board.forcePointsByRole ?? { insurgent: 0, hegemony: 0 } } }),
+      } }, role, {
+        unitTemplatesById: this.#unitTemplatesById,
+        ...(this.#state.revealGrants && { revealGrants: this.#state.revealGrants }),
+        keepMobileRevealed: ruleset.variantFlags.keepMobileRevealed,
+        possessionCountsVisible: ruleset.visibility.possessionCountsVisible,
+        visibleUnitPoolRemaining: economy?.poolRemainingByTemplate ?? {},
+      })!;
+      const table = this.#runtimeHandles[role];
+      const contacts = new Set<string>();
+      const military = (entries: readonly import("./projection/types.js").ObservedMilitaryEntry[],
+        locationKind: ConcealedStackLocationKind, locationOrdinal: number) => entries.map(entry => {
+        if (entry.kind === "revealed_unit") return entry;
+        const location = { locationKind, locationOrdinal };
+        const key = formatConcealedStackRawKey(location);
+        contacts.add(key);
+        const handle = table.getAlias("concealedStack", key) ?? table.rotateConcealedStackHandle(location, obsSeq);
+        return { ...entry, handle, firstObservedSeq: table.fromAlias(handle)!.firstObservedSeq ?? obsSeq };
+      });
+      let surfaceIndex = 0;
+      const planets = baseV2.planets.map(p => ({ ...p, environs: p.environs.map(e => ({
+        ...e, military: military(e.military, "surface_environ", surfaceIndex++),
+      })) }));
+      const transports = (entries: readonly { transportId: string; role: Role; damaged: boolean;
+        ownerOperativeId: string | null }[]) => entries.map(({ transportId: id, ...tr }) => ({
+        ...tr, id, pendingNonRepairableReturnAtCheckpoint: board.transports[id]?.pendingNonRepairableReturnAtCheckpoint ?? false,
+      }));
+      const orbits = Object.fromEntries(Object.entries(projected.orbits).map(([planetId, box], ordinal) => {
+        const intercepted = box.interceptionStack;
+        const stack = intercepted && military(intercepted.military, "orbit_interception", ordinal);
+        return [planetId, {
+          planetId, military: military(box.military, "orbit_unintercepted", ordinal),
+          operatives: box.operatives, transports: transports(box.transports), missionGroups: box.missionGroups,
+          interceptionStack: intercepted && stack ? {
+            role: intercepted.attackerRole, battleResolved: intercepted.battleResolved ?? false,
+            unitCount: stack.reduce((n, u) => n + (u.kind === "revealed_unit" ? 1 : u.count), 0),
+          } : null,
+        }];
+      }));
+      const driftStacks = Object.entries(projected.driftStacks).map(([id, stack], ordinal) => ({
+        id, systemId: stack.driftSystemId,
+        role: stack.military[0]?.role ?? stack.operatives[0]?.role ?? stack.transports[0]?.role ?? role,
+        driftState: stack.severity === "minor" ? "minor_drift" as const : "deep_drift" as const,
+        enteredPlayerTurnOrdinal: stack.enteredPlayerTurnOrdinal,
+        military: military(stack.military, "drift_entry", ordinal),
+        operatives: stack.operatives, transports: transports(stack.transports),
+      }));
+      table.pruneInactiveEntries({ concealedStack: contacts });
+      return this.#alias(role, { ...baseV2, planets, orbits, driftStacks, hq: projected.hq,
+        turnSlot: board.province.clock.turnSlot, playerTurnOrdinal: board.province.clock.playerTurnOrdinal,
+        withheldUnits: projected.withheldUnits, oncePerGameCreaturesUsed: board.oncePerGameCreaturesUsed,
+        ...(economy && { economy: {
+          forcePointsByRole: { [role]: economy.forcePointsByRole?.[role] ?? board.forcePointsByRole?.[role] ?? 0 },
+          poolRemainingByTemplate: economy.poolRemainingByTemplate ?? {},
+        } }),
+        ...(board.publicEliminatedUnitCountsByTemplate && { publicEliminatedUnitCountsByTemplate: board.publicEliminatedUnitCountsByTemplate }),
+        ...(board.publicEliminatedUnitCountsByAffinity && { publicEliminatedUnitCountsByAffinity: board.publicEliminatedUnitCountsByAffinity }),
+        ...(board.publicScheduledReinforcementsDeliveredByTemplate && { publicScheduledReinforcementsDeliveredByTemplate: board.publicScheduledReinforcementsDeliveredByTemplate }),
+        ...(board.publicScheduledReinforcementsDeliveredByAffinity && { publicScheduledReinforcementsDeliveredByAffinity: board.publicScheduledReinforcementsDeliveredByAffinity }),
+        ...(board.retiredSubstituteCountByRole && { retiredSubstituteCountByRole: board.retiredSubstituteCountByRole }),
+      });
+    }
     return baseV2;
   }
 
@@ -3003,6 +3540,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ];
     }
     this.#v2LatestSnapshotByRole = snapshots;
+    this.#playbackBase = { ...snapshots };
+    if (this.#state.board?.province) for (const role of CANONICAL_ROLE_ORDER) {
+      this.#publicHistoryBytes[role] = encodeUtf8(canonicalStringify(snapshots[role])).length;
+    }
   }
 
   #syncV2Streams(candidateRoles: readonly Role[], eventKind = "observation.delta"): void {
@@ -3010,13 +3551,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     for (const role of candidateRoles) {
       const appended: ObservationEvent[] = [];
       let prev = this.#v2LatestSnapshotByRole[role];
+      const previousTurn = prev.turn;
 
       // 1. Forward newly arrived role-projected domain events (5068456332) even when snapshot did not change.
       const projectedDomainEvents = this.#projectedEventsByRole[role];
-      const alreadyForwarded = this.#v2ForwardedEventCountByRole[role];
+      const offset = this.#eventPrefixDigest.visibleCountByRole[role];
+      const alreadyForwarded = this.#v2ForwardedEventCountByRole[role] - offset;
       for (let i = alreadyForwarded; i < projectedDomainEvents.length; i += 1) {
         const entry = projectedDomainEvents[i]!;
-        const domainV2Seq = this.#v2EventsByRole[role].length;
+        const domainV2Seq = this.#nextObsSeq(role);
         this.#v2DomainSeqToV2SeqByRole[role].set(entry.seq, domainV2Seq);
         const mappedCauseSeq =
           entry.causalParentSeq !== null
@@ -3044,11 +3587,22 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
           phase: entry.phase,
         };
       }
-      this.#v2ForwardedEventCountByRole[role] = projectedDomainEvents.length;
+      this.#v2ForwardedEventCountByRole[role] = offset + projectedDomainEvents.length;
 
       // 2. Emit snapshot delta event iff observable state changed (excluding obsSeq) or explicit concession.
-      const nextSeq = this.#v2EventsByRole[role].length;
+      const nextSeq = this.#nextObsSeq(role);
       const next = this.#projectV2Snapshot(role, nextSeq);
+      if (this.#state.board?.province) {
+        // A historical alias never authorizes a selection once contact is lost.
+        const table = this.#runtimeHandles[role];
+        const active = new Map(ALIAS_KINDS.map(kind => [kind, new Set<string>()]));
+        mapIds([next, this.getObservedState(role), this.getWireDecisionRequest(role)], id => {
+          const entry = table.fromAlias(id);
+          if (entry) active.get(entry.kind)!.add(entry.rawKey);
+          return id;
+        });
+        table.pruneInactiveEntries(Object.fromEntries(active));
+      }
 
       const { obsSeq: _pSeq, ...prevComparable } = prev;
       const { obsSeq: _nSeq, ...nextComparable } = next;
@@ -3065,6 +3619,22 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         this.#v2LatestSnapshotByRole[role] = prev;
       }
 
+      if (this.#state.board?.province && appended.length) {
+        if (next.turn !== previousTurn) {
+          this.#lastPublicTurnStartObsSeqByRole[role] = appended.find(e => e.turn === next.turn)?.seq ?? next.obsSeq;
+        }
+        this.#publicHistoryBytes[role] += encodeUtf8(canonicalStringify(appended)).length - 1;
+        if (next.obsSeq - this.#playbackBase[role].obsSeq >= PUBLIC_HISTORY_ROLLOVER_EVENTS ||
+            this.#publicHistoryBytes[role] > PUBLIC_HISTORY_ROLLOVER_BYTES) {
+          const base = this.#v2LatestSnapshotByRole[role];
+          this.#playbackBase[role] = base;
+          this.#publicHistoryBytes[role] = encodeUtf8(canonicalStringify(base)).length;
+          this.#replayFloorObsSeqByRole[role] = base.obsSeq;
+          this.#streamBaseSeqByRole[role] = base.obsSeq + 1;
+          this.#v2EventsByRole[role] = [];
+          this.#v2DomainSeqToV2SeqByRole[role].clear();
+        }
+      }
       if (appended.length === 0) {
         continue;
       }
@@ -3081,6 +3651,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         this.#notificationQueue.push({ role, batch });
       }
     }
+    if (this.#state.board?.province) this.#rollover();
   }
 
   createPlayerSession<R extends Role>(role: R): PlayerSession<R> {
@@ -3091,11 +3662,267 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     return deepCloneJson(this.#v2LatestSnapshotByRole[role]);
   }
 
+  getRetainedPlaybackWindowForRole(role: Role): RetainedPlaybackWindow {
+    const baseObservation = this.#playbackBase[role];
+    const replayFloorObsSeq = baseObservation.obsSeq;
+    return deepCloneJson({
+      replayFloorObsSeq, replayFloorTurn: baseObservation.turn, baseObservation,
+      latestObsSeq: this.#v2LatestSnapshotByRole[role].obsSeq,
+      v2Deltas: this.#v2EventsByRole[role].filter(e => e.seq > replayFloorObsSeq),
+      timelineCursorMap: Array.from(this.#v2DomainSeqToV2SeqByRole[role], ([domainEventSeq, obsSeq]) =>
+        ({ domainEventSeq, obsSeq })).filter(entry => entry.obsSeq > replayFloorObsSeq),
+    });
+  }
+
+  #seatBase(role: Role) {
+    const table = this.#runtimeHandles[role];
+    return {
+      obsSeq: this.#v2LatestSnapshotByRole[role].obsSeq,
+      promptOrdinal: this.#v2PromptOrdinalsByRole[role],
+      lastPublicTurnStartObsSeq: this.#lastPublicTurnStartObsSeqByRole[role],
+      handleTable: this.#v2HandleTables[role].serialize(),
+      aliases: ALIAS_KINDS.map(kind => ({
+        kind, next: table.getNextAliasOrdinal(kind), entries: table.entriesForKind(kind),
+      })),
+    };
+  }
+
+  #continuation() {
+    const stack = this.#undoState.phaseRewindCheckpoints ?? [];
+    return {
+      undoState: this.#undoState,
+      interveningAction: this.#undoState.checkpoint ? this.#state.actionLog.at(-1) : null,
+      rewindTransitionSummaries: compactRewindLineageSummaries(stack.map(c => c.transitionSummary!), stack),
+      barrierCommitments: this.#barrierCommitments, promptTokenState: this.#promptTokens,
+      committedInPhase: this.#committedInPhase, beforeUndoCount: this.#beforeUndoCount,
+      beforeUndoStack: this.#beforeUndoStack,
+      humanRole: this.#humanRole, sessionMode: this.#sessionMode,
+    };
+  }
+
+  #captureCheckpoint(): void {
+    const state = this.#state;
+    if (!state.board?.province) return;
+    let digest = this.#eventPrefixDigest;
+    for (const evt of state.events ?? []) {
+      digest = advanceEventPrefixDigest(digest, evt, state.eventVisibilityBySeq?.[evt.seq] ?? {});
+    }
+    const evidence = (role: Role) => Object.fromEntries((state.lastKnownByRole?.[role] ?? [])
+      .filter(f => f.observedSeq > 0).map(f => [f.entityId, {
+        entityId: f.entityId, observedSeq: f.observedSeq, observedTurn: f.observedTurn,
+        occurredAtVisibility: (state.events ?? []).find(e =>
+          this.#globalToLocalSeqByRole[role].get(e.seq) === f.observedSeq)?.visibility ?? role,
+        attributedEnvirons: f.observedEnviron ? [f.observedEnviron] : [], corroboratedDynamicFacts: f.disclosedFacts,
+      }]));
+    this.#eventPrefixDigest = {
+      ...digest, lastCompactedSeq: state.board.allocators.nextEventSeq - 1,
+      lastKnownEvidenceByRole: { insurgent: evidence("insurgent"), hegemony: evidence("hegemony") },
+    };
+    this.#checkpoint = deepCloneJson({
+      checkpointBaseState: withoutHistory(state), checkpointBaseContinuation: this.#continuation(),
+      eventPrefixDigest: this.#eventPrefixDigest,
+      seatStreamBasesByRole: { insurgent: this.#seatBase("insurgent"), hegemony: this.#seatBase("hegemony") },
+    });
+    this.#archivedActions.push(...state.actionLog);
+    this.#state = withoutHistory(state);
+    this.#projectedEventCount = 0;
+    this.#eventVisibilityBySeq = {};
+    for (const role of CANONICAL_ROLE_ORDER) {
+      this.#projectedEventsByRole[role] = [];
+      this.#projectedBeatsByRole[role] = [];
+      this.#v2ForwardedEventCountByRole[role] = digest.visibleCountByRole[role];
+      const retained = digest.retainedCausalSeqsByRole[role];
+      this.#globalToLocalSeqByRole[role] = new Map(retained.map((seq, i) =>
+        [seq, digest.visibleCountByRole[role] - retained.length + i + 1]));
+    }
+  }
+
+  #recentSuffix(): readonly RecordedAction[] {
+    const count = this.#state.revision - (this.#checkpoint?.checkpointBaseState.revision ?? 0);
+    return count ? this.#state.actionLog.slice(-count) : [];
+  }
+
+  #rollover(): void {
+    const suffix = this.#recentSuffix();
+    if (!this.#state.revision || suffix.length >= RECENT_ACTION_SUFFIX_MAX_ACTIONS ||
+        encodeUtf8(canonicalStringify(suffix)).length > RECENT_ACTION_SUFFIX_MAX_BYTES) {
+      this.#captureCheckpoint();
+    }
+  }
+
+  exportScv3Save(options: HostSaveOptions): string {
+    const header = ("header" in options ? options.header : {
+      slotId: options.slotId, publicationId: options.publicationId, generation: options.generation,
+    }) as Scv3SaveHeaderInput;
+    if (!this.#state.board?.province) {
+      return encodeScv3SaveEnvelope({ tierBodyKind: "star_system_full_genesis", header,
+        scv2Blob: options.scv2Blob ?? wrapLegacy(this.exportSave()) });
+    }
+    const role = options.viewerRole ?? this.#humanRole;
+    const playback = this.getRetainedPlaybackWindowForRole(role);
+    return encodeScv3SaveEnvelope({
+      tierBodyKind: "province_checkpoint_suffix", header, ...this.#checkpoint!,
+      publicPayload: deflateRaw(encodeUtf8(canonicalStringify(playback))),
+      agentContinuation: this.#agentContinuation ?? null, recentActionSuffix: this.#recentSuffix(),
+      terminalUndoStateHash: computeCanonicalHash(this.#undoState),
+      terminalAuthoritativeStateHash: this.getStateHash(),
+    });
+  }
+
+  #installSeatBase(role: Role, base: SeatBase): void {
+    saveCheck(base.handleTable.role === role && Number.isSafeInteger(base.obsSeq) && base.obsSeq >= 0 &&
+      Number.isSafeInteger(base.promptOrdinal) && base.promptOrdinal >= 0);
+    const table = new RuntimeHandles(role);
+    for (const { kind, next, entries } of base.aliases) {
+      table._setNextOrdinal(kind, next);
+      for (const entry of entries) {
+        saveCheck(entry.kind === kind && entry.aliasOrdinal < next);
+        table._restoreDirectEntry(entry);
+      }
+    }
+    this.#runtimeHandles[role] = table;
+    this.#v2HandleTables[role] = EphemeralHandleTable.restore(base.handleTable);
+    this.#v2PromptOrdinalsByRole[role] = base.promptOrdinal;
+    this.#v2TokenCounterByRole[role] = base.promptOrdinal;
+    this.#lastPublicTurnStartObsSeqByRole[role] = base.lastPublicTurnStartObsSeq;
+    this.#v2ForwardedEventCountByRole[role] = this.#eventPrefixDigest.visibleCountByRole[role];
+    const retained = this.#eventPrefixDigest.retainedCausalSeqsByRole[role];
+    this.#globalToLocalSeqByRole[role] = new Map(retained.map((seq, i) =>
+      [seq, this.#eventPrefixDigest.visibleCountByRole[role] - retained.length + i + 1]));
+    this.#streamBaseSeqByRole[role] = base.obsSeq + 1;
+    this.#replayFloorObsSeqByRole[role] = base.obsSeq;
+    this.#v2EventsByRole[role] = [];
+  }
+
+  #adoptSandbox(sandbox: LocalGameHost, agent: unknown): void {
+    const generation = checkedIncrementSafeInt(this.#sessionGeneration, "sessionGeneration");
+    const notifications = CANONICAL_ROLE_ORDER.map(role => ({ role, update: {
+      view: sandbox.#makeViewVersion(role, sandbox.getViewRevision(role), generation),
+      observed: sandbox.getObservedState(role), beats: [],
+    } }));
+    this.#sessionGeneration = generation;
+    this.#agentContinuation = (agent ?? undefined) as Readonly<Record<string, unknown>> | undefined;
+    this.#checkpoint = sandbox.#checkpoint!;
+    this.#commitProjectedHistory(sandbox.#cloneProjectedHistory());
+    this.#archivedActions = sandbox.#archivedActions;
+    this.#publicHistoryBytes = sandbox.#publicHistoryBytes;
+    this.#state = sandbox.#state;
+    this.#stateHashesByRevision = sandbox.#stateHashesByRevision;
+    this.#barrierCommitments = sandbox.#barrierCommitments;
+    this.#undoState = sandbox.#undoState;
+    this.#promptTokens = sandbox.#promptTokens;
+    this.#committedInPhase = sandbox.#committedInPhase;
+    this.#beforeUndoCount = sandbox.#beforeUndoCount;
+    this.#beforeUndoStack = sandbox.#beforeUndoStack;
+    this.#eventPrefixDigest = sandbox.#eventPrefixDigest;
+    this.#runtimeHandles = sandbox.#runtimeHandles;
+    this.#streamBaseSeqByRole = sandbox.#streamBaseSeqByRole;
+    this.#replayFloorObsSeqByRole = sandbox.#replayFloorObsSeqByRole;
+    this.#importedViewerObsSeqByRole = sandbox.#importedViewerObsSeqByRole;
+    this.#lastPublicTurnStartObsSeqByRole = sandbox.#lastPublicTurnStartObsSeqByRole;
+    this.#playbackBase = sandbox.#playbackBase;
+    this.#v2EventsByRole = sandbox.#v2EventsByRole;
+    this.#v2LatestSnapshotByRole = sandbox.#v2LatestSnapshotByRole;
+    this.#v2PromptOrdinalsByRole = sandbox.#v2PromptOrdinalsByRole;
+    this.#v2ForwardedEventCountByRole = sandbox.#v2ForwardedEventCountByRole;
+    this.#v2DomainSeqToV2SeqByRole = sandbox.#v2DomainSeqToV2SeqByRole;
+    this.#concessionOutcome = sandbox.#concessionOutcome;
+    this.#drafts = sandbox.#drafts;
+    this.#draftOrdinal = sandbox.#draftOrdinal;
+    this.#focusedKind = {};
+    this.#v2TokenCounterByRole = sandbox.#v2TokenCounterByRole;
+    this.#refreshDecisionTokens();
+    for (const role of CANONICAL_ROLE_ORDER) {
+      this.#v2HandleTables[role] = sandbox.#v2HandleTables[role];
+      if (this.#v2SessionListenersByRole[role].size) {
+        this.#notificationQueue.push({ role, batch: this.getObservationBatch(role, 0) });
+      }
+    }
+    this.#dispatchNotifications(notifications);
+  }
+
+  importScv3Save(text: string): void {
+    const decoded = decodeScv3SaveEnvelope(text);
+    if (decoded.tierBodyKind === "star_system_full_genesis") {
+      saveCheck(!this.#state.board?.province);
+      this.importSave(unwrapLegacy(decoded.scv2Blob));
+      return;
+    }
+    const base = decoded.checkpointBaseState;
+    const cp = decoded.checkpointBaseContinuation as unknown as CheckpointContinuation;
+    saveCheck(this.#state.board?.province && base.board?.province && base.campaignId === this.#state.campaignId &&
+      base.scenarioId === this.#state.scenarioId && base.campaignFingerprint === this.#state.campaignFingerprint &&
+      base.rulesFingerprint === this.#state.rulesFingerprint && cp.humanRole === this.#humanRole &&
+      cp.sessionMode === this.#sessionMode && base.rng.algorithm === "xoshiro256ss-v2" &&
+      base.rng.initializationVersion === 3 && !base.events?.length &&
+      decoded.eventPrefixDigest.lastCompactedSeq === base.board.allocators.nextEventSeq - 1);
+    const sandbox = new LocalGameHost(base, this.#buildSandboxHostOptions(this.getReplayHeader()));
+    sandbox.#eventPrefixDigest = decoded.eventPrefixDigest;
+    sandbox.#checkpoint = { checkpointBaseState: base, checkpointBaseContinuation: decoded.checkpointBaseContinuation,
+      eventPrefixDigest: decoded.eventPrefixDigest, seatStreamBasesByRole: decoded.seatStreamBasesByRole };
+    sandbox.#state = base;
+    sandbox.#undoState = cp.undoState;
+    sandbox.#barrierCommitments = cp.barrierCommitments;
+    sandbox.#promptTokens = cp.promptTokenState;
+    sandbox.#committedInPhase = cp.committedInPhase;
+    sandbox.#beforeUndoCount = cp.beforeUndoCount;
+    sandbox.#beforeUndoStack = cp.beforeUndoStack;
+    sandbox.#stateHashesByRevision = { [base.revision]: decoded.checkpointBaseHash };
+    sandbox.#activeInitialBoard = this.#activeInitialBoard;
+    sandbox.#activeInitialRevealGrants = this.#activeInitialRevealGrants;
+    if (cp.barrierCommitments) {
+      const w = base.activeDecisionWindow;
+      saveCheck(w?.mode === "simultaneous" && w.barrierId === cp.barrierCommitments.barrierId &&
+        Object.keys(cp.barrierCommitments.actions).length === 1 && !isBarrierComplete(cp.barrierCommitments, w));
+    }
+    saveCheck(checkStateInvariants(base, sandbox.#buildInvariantCheckOptions()).ok);
+    for (const role of CANONICAL_ROLE_ORDER) {
+      saveCheck((cp.promptTokenState.activeTokenByRole[role]?.internalPromptId ?? null) ===
+        sandbox.#getActiveInternalPromptId(base, role, cp.barrierCommitments));
+      sandbox.#installSeatBase(role, decoded.seatStreamBasesByRole[role] as SeatBase);
+    }
+    sandbox.#refreshDecisionTokens();
+    for (const role of CANONICAL_ROLE_ORDER) {
+      const snapshot = sandbox.#projectV2Snapshot(role, sandbox.#replayFloorObsSeqByRole[role]);
+      sandbox.#playbackBase[role] = sandbox.#v2LatestSnapshotByRole[role] = snapshot;
+      sandbox.#publicHistoryBytes[role] = encodeUtf8(canonicalStringify(snapshot)).length;
+    }
+    for (const action of decoded.recentActionSuffix) saveCheck(sandbox.replayRecordedAction(action).ok);
+    saveCheck(sandbox.getStateHash() === decoded.terminalAuthoritativeStateHash &&
+      computeCanonicalHash(sandbox.#undoState) === decoded.terminalUndoStateHash);
+    const inflated = inflateRawExact(decoded.publicPayload);
+    saveCheck(inflated.bytesRead === decoded.publicPayload.length);
+    const playback = JSON.parse(decodeText(inflated.data)) as RetainedPlaybackWindow;
+    const viewer = playback.baseObservation.viewerRole;
+    saveCheck(CANONICAL_ROLE_ORDER.includes(viewer) && playback.latestObsSeq === sandbox.#v2LatestSnapshotByRole[viewer].obsSeq &&
+      playback.baseObservation.obsSeq === playback.replayFloorObsSeq &&
+      playback.v2Deltas.every((e, i) => e.seq === playback.replayFloorObsSeq + i + 1) &&
+      canonicalStringify(foldObservations(playback.baseObservation, playback.v2Deltas)) ===
+        canonicalStringify(sandbox.#v2LatestSnapshotByRole[viewer]));
+    sandbox.#playbackBase[viewer] = playback.baseObservation;
+    sandbox.#publicHistoryBytes[viewer] = encodeUtf8(canonicalStringify(playback.baseObservation)).length +
+      encodeUtf8(canonicalStringify(playback.v2Deltas)).length - 2;
+    sandbox.#replayFloorObsSeqByRole[viewer] = playback.replayFloorObsSeq;
+    sandbox.#streamBaseSeqByRole[viewer] = playback.replayFloorObsSeq + 1;
+    sandbox.#v2EventsByRole[viewer] = [...playback.v2Deltas];
+    sandbox.#v2DomainSeqToV2SeqByRole[viewer] = new Map(playback.timelineCursorMap.map(m => [m.domainEventSeq, m.obsSeq]));
+    sandbox.#importedViewerObsSeqByRole[viewer] = playback.latestObsSeq;
+    this.#adoptSandbox(sandbox, decoded.agentContinuation);
+  }
+
   getObservationBatch(role: Role, fromSeq = 0): ObservationBatch {
     const events = this.#v2EventsByRole[role];
     const clampedFrom = Math.max(0, Math.floor(fromSeq));
+    const imported = this.#importedViewerObsSeqByRole[role];
+    if (fromSeq < this.#replayFloorObsSeqByRole[role] || (imported !== null && fromSeq <= imported) ||
+        fromSeq < this.#lastPublicTurnStartObsSeqByRole[role]) {
+      const snapshot = this.getObservedStateV2(role);
+      return { role, fromSeq: snapshot.obsSeq, toSeq: snapshot.obsSeq, snapshot,
+        events: [{ seq: snapshot.obsSeq, turn: snapshot.turn, phase: snapshot.phase,
+          kind: "resync_snapshot", body: { snapshot: deepCloneJson(snapshot) } }] };
+    }
     const slice = events.filter((e) => e.seq >= clampedFrom);
-    const toSeq = events.length > 0 ? events[events.length - 1]!.seq : 0;
+    const toSeq = this.#nextObsSeq(role) - 1;
     return {
       role,
       fromSeq: clampedFrom,
@@ -3142,6 +3969,13 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         };
       }
     }
+    if (this.#state.board?.province) {
+      const visible = this.#hubPrompt(this.#state, { ...prompt,
+        context: projectPromptContext(prompt.kind, context, { isProvince: true, viewerRole: role, promptRole: role }) });
+      return { promptOrdinal: tokenInfo.promptOrdinal, decisionToken: tokenInfo.decisionToken,
+        kind: visible.kind, deadlinePhase: this.#state.phase, context: this.#alias(role, visible.context),
+        ...(visible.draftResumeKey && { draftResumeKey: visible.draftResumeKey }) };
+    }
     return {
       promptOrdinal: tokenInfo.promptOrdinal,
       decisionToken: tokenInfo.decisionToken,
@@ -3177,9 +4011,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       return makeSessionError("INVALID_DECISION_TOKEN");
     }
 
-    const beforeSeq = this.#v2EventsByRole[role].length;
+    const beforeSeq = this.#nextObsSeq(role);
     const res = this.submitDecision(role, {
-      expectedView: { role, revision: this.getViewRevision(role) },
+      expectedView: this.#makeViewVersion(role, this.getViewRevision(role), this.#sessionGeneration),
       promptId: legacyPublicToken,
       action: submission.action,
     });
@@ -3215,15 +4049,27 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     }
 
     const winner: Role = role === "insurgent" ? "hegemony" : "insurgent";
+    const province = this.#state.board?.province;
+    const score = province && this.#kernel?.evaluateProvinceVictory?.(this.#state);
     const outcome: GameOutcome = {
       winner,
       reason: "concession",
       insurgentVp: 0,
       vpThreshold: this.#catalog.victorySchedule.vpThreshold,
+      ...(province && {
+        ...(score && {
+          insurgentVp: score.insurgentVp, vpThreshold: score.vpThreshold,
+          ...(score.terminalCapturedCountsByRole && { terminalCapturedCountsByRole: score.terminalCapturedCountsByRole }),
+          ...(score.terminalScoreContributions && { terminalScoreContributions: {
+            worlds: 0, captives: 0, losses: 0, intelligence: 0, ...score.terminalScoreContributions,
+          } }),
+        }), endedAtPhase: province.clock.phase, endedAtTurn: province.clock.gameTurn,
+        endedAtTurnSlot: province.clock.turnSlot, endedAtActiveTurnRole: province.clock.activeRole,
+      }),
       turn: this.#state.turn,
     };
 
-    const nextRevision = this.#state.revision + 1;
+    const nextRevision = checkedIncrementSafeInt(this.#state.revision, "revision");
     const recorded: RecordedAction = {
       revision: nextRevision,
       turn: this.#state.turn,
@@ -3264,7 +4110,9 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
             outcome,
           }
         : undefined;
-    if (nextBoard !== undefined) {
+    if (nextBoard?.province) {
+      nextBoard = { ...normalizeConcededBoard(nextBoard), activeTurnPhase: "game_over", outcome };
+    } else if (nextBoard !== undefined) {
       let unitsChanged = false;
       const cleanedUnits = { ...nextBoard.units };
       for (const [uid, unit] of Object.entries(nextBoard.units)) {
@@ -3338,10 +4186,20 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     };
 
     const beforeEventCursors: Record<Role, number> = {
-      insurgent: countVisibleEventsForRole(this.#state.events, "insurgent"),
-      hegemony: countVisibleEventsForRole(this.#state.events, "hegemony"),
+      insurgent: this.#visibleCursor("insurgent", this.#state),
+      hegemony: this.#visibleCursor("hegemony", this.#state),
     };
-    const beforeSeq = this.#v2EventsByRole[role].length;
+    const beforeSeq = this.#nextObsSeq(role);
+    if (province) {
+      if (!checkStateInvariants(nextState, this.#buildInvariantCheckOptions()).ok) {
+        return { ok: false, code: "ENGINE_FAULT", message: STATIC_SESSION_ERROR_MESSAGES.ENGINE_FAULT };
+      }
+      this.#beforeUndoStack = [];
+      this.#beforeUndoCount = this.#committedInPhase = 0;
+      this.#focusedKind = {};
+      this.#drafts.insurgent.clear();
+      this.#drafts.hegemony.clear();
+    }
     this.#concessionOutcome = outcome;
     this.#state = nextState;
     this.#barrierCommitments = null;
@@ -3381,12 +4239,16 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     if (outcome === null) {
       return null;
     }
+    const province = this.#state.board?.province;
+    const hq = province?.hq;
+    const live = hq && "locationEnvironId" in hq ? hq : null;
     return {
       authorized: true,
       outcome: deepCloneJson(outcome),
-      secretBaseLocationId: this.#state.secretBase.locationId,
-      secretBaseRevealed: this.#state.secretBase.revealed,
-      totalAuthoritativeActions: this.#state.actionLog.length,
+      secretBaseLocationId: province ? live?.locationEnvironId ?? null : this.#state.secretBase.locationId,
+      secretBaseRevealed: province ? live?.hqRevealed ?? false : this.#state.secretBase.revealed,
+      ...(province && { provinceDisclosure: { hqHistory: deepCloneJson(live?.hegemonyImmutableFacts ?? []) } }),
+      totalAuthoritativeActions: this.#state.revision,
     };
   }
 

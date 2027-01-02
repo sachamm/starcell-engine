@@ -60,6 +60,14 @@ export class LocalSeatClient<R extends Role> implements SeatClient<R> {
     return this.#host.undoForRole(this.#role, expected);
   }
 
+  async rewindPhase(expected: ViewVersion<R>): Promise<SeatResult<R>> {
+    return this.#host.rewindPhaseForRole(this.#role, expected);
+  }
+
+  async getRetainedPlaybackWindow() {
+    return this.#host.getRetainedPlaybackWindowForRole(this.#role);
+  }
+
   subscribe(listener: (update: ViewUpdate<R>) => void): () => void {
     return this.#host.subscribeRole(this.#role, listener);
   }

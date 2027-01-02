@@ -595,6 +595,7 @@ test("C-P1-4: fault during event materialization rolls back atomically with zero
         ...modA,
         phaseDriver: {
           advance(state) {
+            assert.equal(state.rng.algorithm, "xoshiro128ss-v1");
             const rolled = rollDie(state.rng, 6, "dice");
             const b = state.board!;
             return {
@@ -686,6 +687,7 @@ test("C-P1-5: rejects RNG-consuming and simultaneous-commitment undo save-import
         ...modA,
         phaseDriver: {
           advance(state) {
+            assert.equal(state.rng.algorithm, "xoshiro128ss-v1");
             const rolled = rollDie(state.rng, 6, "dice");
             const b = state.board!;
             return {
@@ -1037,6 +1039,7 @@ test("C-P2-4 & C-P2-5: invariants validate missing actionDeck, deck shapes, RNG,
   assert.equal(checkStateInvariants(badDeck).ok, false);
 
   // Invalid RNG
+  assert.equal(base.rng.algorithm, "xoshiro128ss-v1");
   const badRng = makeState({
     rng: { ...base.rng, streams: { ...base.rng.streams, dice: { s: [0, 0, 0, 0], draws: 0 } } },
   });

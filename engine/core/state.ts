@@ -27,7 +27,7 @@ import type {
   UnitId,
   UnitTemplateId,
 } from "./ids.js";
-import type { SeededRngState } from "./rng.js";
+import type { GameRngState } from "./rng-adapter.js";
 
 export interface SecretBaseState {
   readonly locationId: string | null;
@@ -200,6 +200,26 @@ export interface SequenceAllocators {
 
 /** Structural clock shared with the Province rules without importing a rules module. */
 export interface ProvinceStateSlice {
+  readonly hq?: import("./projection/province.js").ProvinceProjectionInput["hq"];
+  readonly economy?: {
+    readonly poolRemainingByTemplate?: Readonly<Record<string, number>>;
+    readonly pendingPurchases?: readonly unknown[];
+    readonly dueReinforcements?: readonly unknown[];
+    readonly deferredReinforcements?: readonly unknown[];
+    readonly forcePointsByRole?: Readonly<Record<Role, number>>;
+  };
+  readonly sovereigns?: Readonly<Record<string, { readonly currentMilitaryUnitId?: string | null; readonly orbitalStackKind?: string | null }>>;
+  readonly orbits?: Readonly<Record<string, unknown>>;
+  readonly driftStacks?: Readonly<Record<string, unknown>>;
+  readonly cargoByCarrier?: Readonly<Record<string, unknown>>;
+  readonly pendingDominoQueue?: readonly unknown[];
+  readonly pendingOffMapEntryByRole?: Partial<Record<Role, unknown>>;
+  readonly openFleetBattleFoughtPlanetIds?: readonly PlanetId[];
+  readonly preMoveLedger?: Readonly<Record<string, unknown>>;
+  readonly blockingLedgerByPlanet?: Readonly<Record<string, unknown>>;
+  readonly driftRecoveryEligibleStackIds?: readonly string[];
+  readonly resolvingMissionEnvironId?: string | null;
+  readonly intelMissionVpByRole?: Partial<Record<Role, number>>;
   readonly clock: {
     readonly gameTurn: number;
     readonly strategicStage: "setup" | "reinforcements" | "player_turn" | "control_checkpoint" | "game_over";
@@ -273,7 +293,7 @@ export interface GameState {
   readonly revision: number;
   readonly turn: number;
   readonly phase: string;
-  readonly rng: SeededRngState;
+  readonly rng: GameRngState;
   readonly pendingDecisions: readonly PendingDecision[];
   readonly secretBase: SecretBaseState;
   readonly actionLog: readonly RecordedAction[];
