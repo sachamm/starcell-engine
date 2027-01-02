@@ -897,7 +897,7 @@ function markLeader(board: StarSystemBoardState, id: string): StarSystemBoardSta
   return { ...board, province: { ...slice, sovereigns: { ...slice.sovereigns, [id]: actor } } };
 }
 
-function applyCasualties(board: StarSystemBoardState, participants: readonly SpaceUnitState[], dead: Set<string>) {
+function applyCasualties(board: StarSystemBoardState, planetId: PlanetId, participants: readonly SpaceUnitState[], dead: Set<string>) {
   const units = { ...board.units };
   const slice = board.province!;
   const cargoByCarrier = { ...slice.cargoByCarrier };
@@ -913,7 +913,21 @@ function applyCasualties(board: StarSystemBoardState, participants: readonly Spa
   function replacement(host: string) {
     return participants.find(s => s.role === units[host]!.role && !dead.has(s.unitId) && ordinary(s))?.unitId ?? null;
   }
-  return resolveLostHosts({ ...board, units, province: { ...slice, cargoByCarrier,
+  // Resolve custody before ordinary host loss can eliminate a prisoner with the guard.
+  const operatives = { ...board.operatives };
+  const survivors = Object.values(units).filter(u => u.status === "in_orbit" && u.planetId === planetId)
+    .sort((a, b) => (a.creationOrdinal ?? Infinity) - (b.creationOrdinal ?? Infinity));
+  for (const op of Object.values(operatives)) {
+    if (op.lane !== "prisoner" || !op.guardedById || !dead.has(op.guardedById)) continue;
+    const guard = survivors.find(u => u.role !== op.role);
+    const host = guard ?? survivors[0];
+    operatives[op.id] = host
+      ? { ...op, lane: guard ? "prisoner" : "military_stack", guardedById: guard?.id ?? null,
+          planetId, environId: null, currentMilitaryUnitId: guard ? null : host.id, orbitalStackKind: host.orbitalStackKind ?? null }
+      : { ...op, lane: "mission_stack", guardedById: null, currentMilitaryUnitId: null,
+          planetId: null, orbitalStackKind: null, environId: board.planets[planetId]!.environIds[0]! };
+  }
+  return resolveLostHosts({ ...board, units, operatives, province: { ...slice, cargoByCarrier,
     ...(slice.economy?.poolRemainingByTemplate && { economy: { ...slice.economy, poolRemainingByTemplate: pool } }) } },
     dead, replacement);
 }
@@ -946,8 +960,9 @@ export function resolveLostHosts(board: StarSystemBoardState, dead: ReadonlySet<
 
 function endBattle(state: GameState, context: RuleContext, frame: BattleCursor, ships: readonly SpaceUnitState[],
   participants: readonly SpaceUnitState[], dead: Set<string>, unified: boolean): GameState {
-  let board: StarSystemBoardState = applyCasualties(requireBoard(state), participants, dead);
-  const planetId = frame.planetId!, planet = board.planets[planetId]!;
+  const planetId = frame.planetId!;
+  let board: StarSystemBoardState = applyCasualties(requireBoard(state), planetId, participants, dead);
+  const planet = board.planets[planetId]!;
   let suppressed = !!boxAt(board.province!, planetId).pdbTemporarilySuppressed;
   if (frame.targetKind === "pdb") {
     const damage = resolvePdbSpaceDamage(planet.pdbLevel, planet.pdbStatus, frame.resolution!.defenderLossBudget,

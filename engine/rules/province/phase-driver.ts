@@ -14,13 +14,14 @@ import { applyPrisonerReassignment, placeWithheldRebellionUnits } from "../movem
 import { computeEligibleReactionDestinations } from "../movement/reaction.js";
 import { applyStartOfTurnActiveHealing } from "../operatives/healing.js";
 import { starSystemPhaseDriver } from "../phases.js";
+import { provinceSpaceGuardIds } from "../politics/stabilization.js";
 import { allocateFrameId, appendDomainEvent, evaluatePlanetControl, expireRevealGrants, findEnvironDef,
   getOnMapUnitsInEnviron, getOperativesInEnviron, makePrompt, opponentOf } from "../politics/state-helpers.js";
 import { activatePossessionMode, canActivatePossessionMode, resetPossessionPhaseCounters } from "../possessions/activation.js";
 import { expireProvinceTreasury, recordProvinceEntryDeparture } from "./economy.js";
 import { advanceProvincePhase, resolveEndOfInsurgentPlayerTurn } from "./fsm.js";
 import type { ProvinceBoard } from "./types.js";
-import { evaluateVictoryConditionAst, scoreVictoryConditionAst, type VictorySnapshot } from "./victory.js";
+import { evaluateVictoryConditionAst, scoreVictoryConditionAst, scoreVictoryConditionAstContributions, type VictorySnapshot } from "./victory.js";
 
 type Result = ReturnType<PhaseDriver["advance"]>;
 
@@ -60,16 +61,7 @@ export function provinceVictoryData(state: GameState, context: RuleContext) {
     ...(province.intelMissionVpByRole && { intelMissionVpByRole: province.intelMissionVpByRole }),
   };
   const scores = scoreVictoryConditionAst(snapshot, ast);
-  const contributions = { worlds: 0, captives: 0, losses: 0, intelligence: 0 };
-  const end = ast.endOfGameScoring;
-  if (end) for (const schedule of end.schedules) {
-    const bucket = schedule.metric === "operatives_captured" ? "captives" :
-      schedule.metric === "operatives_eliminated" ? "losses" :
-      schedule.metric === "intel_mission_vp_capped" ? "intelligence" : "worlds";
-    contributions[bucket] += Number(scoreVictoryConditionAst(snapshot, {
-      ...ast, endOfGameScoring: { ...end, schedules: [schedule] },
-    }).insurgent);
-  }
+  const contributions = scoreVictoryConditionAstContributions(snapshot, ast);
   return {
     ast, snapshot,
     summary: {
@@ -461,7 +453,7 @@ export const provincePhaseDriver: PhaseDriver = {
           }
           if (personal) {
             const prisoners = Object.values(board.operatives).filter(o => o.lane === "prisoner" && o.role !== role &&
-              (o.environId || o.planetId));
+              (o.environId || o.planetId || o.driftSystemId));
             if (input?.kind === "action" && input.action.kind === "ops.prisoners") {
               const assignments = (input.action.payload["assignments"] ?? []) as { prisonerId: string; guardId: string }[];
               if (input.role !== role || !Array.isArray(assignments) || assignments.some(a =>
@@ -473,11 +465,9 @@ export const provincePhaseDriver: PhaseDriver = {
               for (const a of assignments) {
                 const prisoner = operatives[a.prisonerId]!;
                 if (prisoner.environId) continue;
-                const guard = operatives[a.guardId] ?? board.units[a.guardId];
-                if (!guard || guard.role !== role || guard.environId !== null || guard.planetId !== prisoner.planetId ||
-                    ("lane" in guard ? guard.lane !== "military_stack" && guard.lane !== "mission_stack" : guard.status !== "in_orbit"))
+                if (!provinceSpaceGuardIds(board, prisoner).includes(a.guardId))
                   return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
-                operatives[prisoner.id] = { ...prisoner, guardedById: guard.id };
+                operatives[prisoner.id] = { ...prisoner, guardedById: a.guardId };
               }
               state = applyPrisonerReassignment({ ...state, board: { ...board, operatives } }, role,
                 assignments.filter(a => operatives[a.prisonerId]!.environId));

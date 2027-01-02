@@ -1560,6 +1560,10 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     const currentObserved = this.getObservedState(role);
     try {
       const aliasedAction = clonedAction;
+      // V2 exposes the role's projected province fields directly on its snapshot.
+      const intentView = this.#state.board?.province
+        ? { ...currentObserved, province: this.getObservedStateV2(role) }
+        : currentObserved;
       if (this.#state.board?.province) {
         const available = window.mode === "single" ? window.prompt.context["availableKinds"] : undefined;
         if (Array.isArray(available) ? !available.includes(clonedAction.kind) : clonedAction.kind !== matchedPrompt.kind) {
@@ -1571,7 +1575,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         catch { return makeSeatError("INVALID_ACTION"); }
       }
       const validation = this.#kernel.intents.validateIntent(
-        currentObserved,
+        intentView,
         matchedPrompt,
         aliasedAction,
         this.#catalog,

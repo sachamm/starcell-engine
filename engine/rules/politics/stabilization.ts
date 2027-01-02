@@ -6,9 +6,11 @@ import type {
   GameState,
   OperativeState,
   PlanetState,
+  StarSystemBoardState,
   TransportState,
 } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
+import type { ProvinceState } from "../province/types.js";
 import { evaluateInstantVictory, evaluateProvinceVictory } from "../victory.js";
 import {
   allocateFrameId,
@@ -23,6 +25,24 @@ import {
   opponentOf,
   requireBoard,
 } from "./state-helpers.js";
+
+export function provinceSpaceGuardIds(board: StarSystemBoardState, prisoner: OperativeState): EntityId[] {
+  const captor = opponentOf(prisoner.role);
+  const { driftSystemId, planetId } = prisoner;
+  const stacks = (board.province as ProvinceState).driftStacks;
+  const entry = driftSystemId && Object.values(stacks ?? {}).find(s =>
+    s.driftSystemId === driftSystemId && s.operativeIds.includes(prisoner.id));
+  if (driftSystemId ? !entry : !planetId) return [];
+  const ops = Object.values(board.operatives).filter(o =>
+    o.role === captor && o.environId === null && (o.lane === "mission_stack" || o.lane === "military_stack") &&
+    (entry ? o.driftSystemId === driftSystemId && entry.operativeIds.includes(o.id)
+      : !o.driftSystemId && o.planetId === planetId));
+  const units = Object.values(board.units).filter(u =>
+    u.role === captor && u.environId === null &&
+    (entry ? u.status === "in_drift" && u.driftSystemId === driftSystemId && entry.memberUnitIds.includes(u.id)
+      : u.status === "in_orbit" && u.planetId === planetId));
+  return [...ops.map(o => o.id), ...units.map(u => u.id)];
+}
 
 /**
  * Resumable `StabilizationFrame` handler executing atomic boundary reconciliation:
@@ -48,7 +68,9 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
       const prisonerId = input.action.payload["prisonerId"] as OperativeId;
       const guardId = input.action.payload["guardId"] as EntityId;
       const prisoner = b.operatives[prisonerId];
-      if (prisoner === undefined || prisoner.lane !== "prisoner") {
+      if (prisoner === undefined || prisoner.lane !== "prisoner" ||
+          (b.province && prisoner.environId === null && (input.role !== opponentOf(prisoner.role) ||
+            prisonerId !== currentFrame.pendingCustodyIds[0] || !provinceSpaceGuardIds(b, prisoner).includes(guardId)))) {
         return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
       }
       nextState = {
@@ -130,7 +152,8 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
     const prisonerId = currentFrame.pendingCustodyIds[0]!;
     const b = requireBoard(nextState);
     const prisoner = b.operatives[prisonerId];
-    if (prisoner === undefined || prisoner.lane !== "prisoner" || prisoner.environId === null) {
+    if (prisoner === undefined || prisoner.lane !== "prisoner" ||
+        (prisoner.environId === null && (!b.province || !(prisoner.planetId || prisoner.driftSystemId)))) {
       currentFrame = {
         ...currentFrame,
         pendingCustodyIds: currentFrame.pendingCustodyIds.slice(1),
@@ -138,13 +161,10 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
       continue;
     }
     const captorRole = opponentOf(prisoner.role);
-    const eligibleGuardOps = getOperativesInEnviron(b, prisoner.environId, captorRole).filter(
-      (o) => o.lane === "mission_stack" || o.lane === "military_stack",
-    );
-    const eligibleGuardUnits = getOnMapUnitsInEnviron(b, prisoner.environId, captorRole);
-    const eligibleGuardIds: EntityId[] = [
-      ...eligibleGuardOps.map((o) => o.id),
-      ...eligibleGuardUnits.map((u) => u.id),
+    const eligibleGuardIds = prisoner.environId === null ? provinceSpaceGuardIds(b, prisoner) : [
+      ...getOperativesInEnviron(b, prisoner.environId, captorRole)
+        .filter(o => o.lane === "mission_stack" || o.lane === "military_stack").map(o => o.id),
+      ...getOnMapUnitsInEnviron(b, prisoner.environId, captorRole).map(u => u.id),
     ];
 
     if (eligibleGuardIds.length === 0) {
@@ -157,10 +177,12 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
             ...prisoner,
             lane: "mission_stack" as const,
             guardedById: null,
+            ...(prisoner.environId === null && { currentMilitaryUnitId: null }),
           },
         },
       };
-      updatedBoard = applyMissionStackContagion(updatedBoard, prisoner.environId, prisoner.role);
+      if (prisoner.environId !== null)
+        updatedBoard = applyMissionStackContagion(updatedBoard, prisoner.environId, prisoner.role);
       nextState = { ...nextState, board: updatedBoard };
       nextState = appendDomainEvent(nextState, {
         kind: "custody.prisoner_freed",
