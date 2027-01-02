@@ -9,7 +9,7 @@ import type {
   TransportState,
 } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
-import { evaluateInstantVictory } from "../victory.js";
+import { evaluateInstantVictory, evaluateProvinceVictory } from "../victory.js";
 import {
   allocateFrameId,
   appendDomainEvent,
@@ -438,9 +438,13 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
     currentFrame = { ...currentFrame, controlFixpointPending: false };
   }
 
-  // 5. Instant Victory check (RUL-08 / RUL-09)
+  // 5. Instant Victory check (Province routes through victoryConditionAst "immediate"; Tier 1 RUL-08 / RUL-09)
   if (currentFrame.instantVictoryCheckPending) {
-    const outcome = evaluateInstantVictory(nextState, services.context, "active_turn");
+    const preBoard = requireBoard(nextState);
+    const outcome =
+      preBoard.province !== undefined
+        ? evaluateProvinceVictory(nextState, services.context, "immediate")
+        : evaluateInstantVictory(nextState, services.context, "active_turn");
     if (outcome !== null) {
       const b = requireBoard(nextState);
       nextState = {
@@ -452,6 +456,19 @@ export const stabilizationFrameHandler: FrameHandler<"stabilization"> = (
           ...b,
           activeTurnPhase: "game_over",
           outcome,
+          ...(b.province !== undefined
+            ? {
+                province: {
+                  ...b.province,
+                  clock: {
+                    ...b.province.clock,
+                    phase: "game_over",
+                    strategicStage: "game_over",
+                    interruptStack: [],
+                  },
+                },
+              }
+            : {}),
         },
       };
       nextState = appendDomainEvent(nextState, {

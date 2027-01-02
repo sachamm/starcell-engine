@@ -14,10 +14,16 @@ import { DEFAULT_HQ_CONCEALMENT_MODIFIER, getHqCooldownConfig, getHqRelocationCo
  * host RNG, `engine/rules/province/**`, `engine/rules/hq/**`, or any `node:*` module.
  */
 
-import type { SpaceRouteDef, StarSystemDef } from "../../core/campaign.js";
-import type { Preview } from "../../core/client.js";
-import type { HqMode, RuleTableMap } from "../../core/config.js";
 import type {
+  CharacterDef,
+  SpaceRouteDef,
+  StarSystemDef,
+  StatKey,
+} from "../../core/campaign.js";
+import type { Preview } from "../../core/client.js";
+import type { HqMode, RulesTier, RuleTableMap } from "../../core/config.js";
+import type {
+  CombatMode,
   EntityId,
   EnvironId,
   LoyaltyLevel,
@@ -27,11 +33,15 @@ import type {
   SystemId,
   UnitId,
 } from "../../core/ids.js";
+import type { ObservedConditionContext } from "../../core/observed-conditions.js";
+import { getEffectiveOperativeStat, type CombatStatModifier } from "../../core/operative-stats.js";
+import { evaluateOperativeTraits } from "../../core/trait-resolve.js";
 import {
   clampLoyalty,
   clampMilitaryColumn,
   fractionToPercentage,
   isLoyaltyLocked,
+  lookupSearchCell,
   lookupSearchTable,
   makeFraction,
   MILITARY_COLUMN_LABELS,
@@ -1215,9 +1225,17 @@ export function previewHqDisclosure(
   if (!pdb && input.hqMode !== "relocatable_extension") return { kind: "unknown", reason: "not_applicable" };
   const lostOnDeparture = !pdb && (input.courierOutcome === "destroyed_at_departure" || input.departureOutcome.kind === "destroyed");
   const lostOnArrival = !pdb && (input.courierOutcome === "destroyed_at_arrival" || input.arrivalOutcome?.kind === "destroyed");
-  const departureDetected = !pdb && (lostOnDeparture || input.departureOutcome.kind !== "undetected");
-  const arrivalDetected = !pdb && !lostOnDeparture && input.destinationRecheckPassed &&
-    (lostOnArrival || (input.arrivalOutcome !== undefined && input.arrivalOutcome.kind !== "undetected"));
+  const departureDetected =
+    !pdb &&
+    (lostOnDeparture ||
+      input.departureOutcome.kind !== "undetected" ||
+      (input.courierOutcome === "damaged" && input.arrivalOutcome === undefined));
+  const arrivalDetected =
+    !pdb &&
+    !lostOnDeparture &&
+    input.destinationRecheckPassed &&
+    (lostOnArrival ||
+      (input.arrivalOutcome !== undefined && input.arrivalOutcome.kind !== "undetected"));
   if (pdb || !input.destinationRecheckPassed || lostOnDeparture || lostOnArrival) {
     const reveal = pdb && input.atHqPlanet && input.operation === "raise_level" && input.hqMode === "fixed_baseline";
     const summary = pdb ? (reveal ? "HQ disclosed by base upgrade." : "No new disclosure.") : "Relocation interrupted. HQ stays at origin.";
@@ -1283,7 +1301,11 @@ export interface HqSweepPreviewInput {
   readonly environSearchModifier: number;
   readonly hqConcealmentModifier?: number;
   readonly rawSearchStrength: number;
+  readonly searcherBonusDelta?: number;
   readonly mode: "character" | "military";
+  readonly tableOverrides?: Partial<RuleTableMap>;
+  readonly possibleSearchStrengths?: readonly number[];
+  readonly concealedStrengthRange?: readonly [number, number];
 }
 
 export interface HqSweepPreview {
@@ -1306,20 +1328,30 @@ export function previewHqSweep(input: HqSweepPreviewInput): Preview<HqSweepPrevi
   }
   const concealmentMod = input.hqConcealmentModifier ?? DEFAULT_HQ_CONCEALMENT_MODIFIER;
   const effectiveHiding = input.environHidingCapacity + concealmentMod;
-  const effectiveSearchValue = input.rawSearchStrength + input.environSearchModifier;
-  const lookup = lookupSearchTable(effectiveSearchValue, effectiveHiding);
-  const foundProb = lookup.foundProbability;
-  const consumesRng = lookup.consumesRng;
-  const targetLabel =
-    lookup.cell === null
-      ? "Impossible (0/6)"
-      : lookup.cell === "found"
-        ? "Auto-Found (6/6)"
-        : `Roll <= ${lookup.cell} on d6`;
+  const searcherBonus = input.searcherBonusDelta ?? 0;
 
-  return {
-    kind: "exact",
-    value: Object.freeze({
+  const buildSweepPreview = (rawStrength: number): HqSweepPreview => {
+    const effectiveSearchValue = rawStrength + input.environSearchModifier + searcherBonus;
+    const cell = lookupSearchCell(effectiveSearchValue, effectiveHiding, input.tableOverrides);
+    const lookup = lookupSearchTable(effectiveSearchValue, effectiveHiding, input.tableOverrides);
+    const foundProb = lookup.foundProbability;
+    const consumesRng = cell.consumesRng;
+    const targetLabel =
+      cell.kind === "impossible"
+        ? "Impossible (0/6)"
+        : cell.kind === "auto_found"
+          ? "Auto-Found (6/6)"
+          : `Roll <= ${cell.threshold} on d6`;
+    const terms: Term[] = [
+      { label: "Raw search strength", delta: rawStrength },
+      { label: "Environ search modifier", delta: input.environSearchModifier },
+      { label: "Environ hiding capacity", delta: input.environHidingCapacity },
+      { label: "HQ concealment modifier", delta: concealmentMod },
+    ];
+    if (searcherBonus !== 0) {
+      terms.push({ label: "Searcher item/trait bonus", delta: searcherBonus });
+    }
+    return Object.freeze({
       legalPublicly: true,
       effectiveHiding,
       effectiveSearchValue,
@@ -1328,12 +1360,7 @@ export function previewHqSweep(input: HqSweepPreviewInput): Preview<HqSweepPrevi
       breakdown: Object.freeze({
         title: "HQ Sweep Odds (Public)",
         baseLabel: `${input.environId} (${input.mode} search)`,
-        terms: Object.freeze([
-          { label: "Raw search strength", delta: input.rawSearchStrength },
-          { label: "Environ search modifier", delta: input.environSearchModifier },
-          { label: "Environ hiding capacity", delta: input.environHidingCapacity },
-          { label: "HQ concealment modifier", delta: concealmentMod },
-        ]),
+        terms: Object.freeze(terms),
         finalColumnOrTarget: targetLabel,
         probability: foundProb,
         percentage: fractionToPercentage(foundProb),
@@ -1344,7 +1371,51 @@ export function previewHqSweep(input: HqSweepPreviewInput): Preview<HqSweepPrevi
           "Miss or absence emits uniform negative_hq_search(environ, publicSearchStrength).",
         ]),
       }),
-    }),
+    });
+  };
+
+  let candidateStrengths: number[] | null = null;
+  if (input.possibleSearchStrengths !== undefined && input.possibleSearchStrengths.length > 0) {
+    candidateStrengths = [...input.possibleSearchStrengths];
+  } else if (input.concealedStrengthRange !== undefined) {
+    const [lo, hi] = input.concealedStrengthRange;
+    if (hi > lo) {
+      candidateStrengths = [];
+      for (let s = lo; s <= hi; s += 1) {
+        candidateStrengths.push(s);
+      }
+    }
+  }
+
+  if (candidateStrengths !== null && candidateStrengths.length > 1) {
+    const compareFrac = (a: Fraction, b: Fraction): number => {
+      const lhs = BigInt(a.numerator) * BigInt(b.denominator);
+      const rhs = BigInt(b.numerator) * BigInt(a.denominator);
+      return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+    };
+    let lower = buildSweepPreview(candidateStrengths[0]!);
+    let upper = lower;
+    for (let i = 1; i < candidateStrengths.length; i += 1) {
+      const cur = buildSweepPreview(candidateStrengths[i]!);
+      if (compareFrac(cur.foundProbabilityIfPresent, lower.foundProbabilityIfPresent) < 0) {
+        lower = cur;
+      }
+      if (compareFrac(cur.foundProbabilityIfPresent, upper.foundProbabilityIfPresent) > 0) {
+        upper = cur;
+      }
+    }
+    if (
+      compareFrac(lower.foundProbabilityIfPresent, upper.foundProbabilityIfPresent) === 0 &&
+      lower.consumesRng === upper.consumesRng
+    ) {
+      return { kind: "exact", value: lower };
+    }
+    return { kind: "bounded", lower, upper };
+  }
+
+  return {
+    kind: "exact",
+    value: buildSweepPreview(candidateStrengths?.[0] ?? input.rawSearchStrength),
   };
 }
 
@@ -1386,6 +1457,243 @@ export function binomialAtLeastK(draws: number, hits: number, k: number, total =
     n += combinations(draws, i) * BigInt(hits) ** BigInt(i) * BigInt(total - hits) ** BigInt(draws - i);
   }
   return exactFraction(n, BigInt(total) ** BigInt(draws));
+}
+
+export interface ReshuffleDeckOddsInput {
+  readonly drawPileSize: number;
+  readonly drawPileHits: number;
+  readonly discardPileSize: number;
+  readonly discardPileHits: number;
+  readonly ordinaryDraws: number;
+  readonly bonusDraws: number;
+  readonly minLetters: number;
+}
+
+/**
+ * 3-regime exact BigInt reshuffle-aware card-draw probability calculator:
+ * - Ordinary draws go to discard immediately and participate in any subsequent reshuffle.
+ * - Bonus draws are reserved out of the discard pile and never reshuffle back in.
+ */
+export function computeReshuffleAwareMissionOdds(input: ReshuffleDeckOddsInput): Fraction {
+  const {
+    drawPileSize: D,
+    drawPileHits: HD,
+    discardPileSize: C,
+    discardPileHits: HC,
+    ordinaryDraws: ord,
+    bonusDraws: bonus,
+    minLetters: k,
+  } = input;
+  if (
+    ![D, HD, C, HC, ord, bonus, k].every((x) => Number.isSafeInteger(x) && x >= 0) ||
+    HD > D ||
+    HC > C ||
+    D + C <= 0
+  ) {
+    throw new RangeError("Invalid reshuffle-aware mission draw counts");
+  }
+  if (k <= 0) return { numerator: 1, denominator: 1 };
+  if (ord + bonus <= 0) return { numerator: 0, denominator: 1 };
+
+  // Regime 3: Reshuffle occurs during ordinary draws (ord > D)
+  if (ord > D) {
+    const remK1 = k - HD;
+    if (remK1 <= 0) return { numerator: 1, denominator: 1 };
+    const remOrd1 = ord - D;
+    const fullDeck = D + C;
+    const fullHits = HD + HC;
+    const fullCycles = Math.floor(remOrd1 / fullDeck);
+    const remK2 = remK1 - fullCycles * fullHits;
+    if (remK2 <= 0) return { numerator: 1, denominator: 1 };
+    const finalOrd = remOrd1 - fullCycles * fullDeck;
+    return computeReshuffleAwareMissionOdds({
+      drawPileSize: fullDeck,
+      drawPileHits: fullHits,
+      discardPileSize: 0,
+      discardPileHits: 0,
+      ordinaryDraws: finalOrd,
+      bonusDraws: bonus,
+      minLetters: remK2,
+    });
+  }
+
+  // Regime 1: No reshuffle needed (ord + bonus <= D)
+  if (ord + bonus <= D) {
+    return hypergeometricAtLeastK(D, HD, ord + bonus, k);
+  }
+
+  // Regime 2: Ordinary draws fit in draw pile, reshuffle occurs at/during bonus draws (ord <= D < ord + bonus)
+  const D1 = D - ord;
+  const C1 = C + ord;
+  const b2 = Math.min(bonus - D1, C1);
+  const denomOrd = combinations(D, ord);
+  const denomPost = combinations(C1, b2);
+  const totalDenom = denomOrd * denomPost;
+  if (totalDenom <= 0n) return { numerator: 0, denominator: 1 };
+
+  const minI = Math.max(0, ord - (D - HD));
+  const maxI = Math.min(ord, HD);
+  let totalNum = 0n;
+  for (let i = minI; i <= maxI; i += 1) {
+    const waysOrd = combinations(HD, i) * combinations(D - HD, ord - i);
+    const hc1 = HC + i;
+    const needPost = Math.max(0, k - HD);
+    const minJ = Math.max(needPost, b2 - (C1 - hc1));
+    const maxJ = Math.min(b2, hc1);
+    let waysPost = 0n;
+    for (let j = minJ; j <= maxJ; j += 1) {
+      waysPost += combinations(hc1, j) * combinations(C1 - hc1, b2 - j);
+    }
+    totalNum += waysOrd * waysPost;
+  }
+  return exactFraction(totalNum, totalDenom);
+}
+
+/**
+ * Canonical Province active-defender normalizer:
+ * - Filters out disabled/ineligible IDs.
+ * - Orders active operatives before active summoned sovereigns.
+ * - Falls back to `[firstEligibleOperative]` (or `[firstEligibleSovereign]`) when requested list has no active defenders.
+ */
+export function normalizeProvinceActiveDefenders(
+  requestedIds: readonly EntityId[],
+  eligibleOperativeIds: readonly EntityId[],
+  eligibleSovereignIds: readonly EntityId[] = [],
+): readonly EntityId[] {
+  const opSet = new Set(eligibleOperativeIds);
+  const sovSet = new Set(eligibleSovereignIds);
+  const seen = new Set<EntityId>();
+  const ops: EntityId[] = [];
+  const sovs: EntityId[] = [];
+  for (const id of requestedIds) {
+    if (seen.has(id)) continue;
+    if (opSet.has(id)) {
+      seen.add(id);
+      ops.push(id);
+    } else if (sovSet.has(id)) {
+      seen.add(id);
+      sovs.push(id);
+    }
+  }
+  if (ops.length > 0 || sovs.length > 0) {
+    return Object.freeze([...ops, ...sovs]);
+  }
+  if (eligibleOperativeIds.length > 0) {
+    return Object.freeze([eligibleOperativeIds[0]!]);
+  }
+  if (eligibleSovereignIds.length > 0) {
+    return Object.freeze([eligibleSovereignIds[0]!]);
+  }
+  return Object.freeze([]);
+}
+
+export interface CreatureGroupStatDefender {
+  readonly id: EntityId;
+  readonly disabled?: boolean;
+  readonly wounds: number;
+  readonly characterDef: CharacterDef;
+  readonly statModifiers: readonly (CombatStatModifier & {
+    readonly includeBoostableTraits?: boolean;
+    readonly appliesTo?: "owner" | "owner_force";
+  })[];
+  readonly context?: Partial<ObservedConditionContext>;
+}
+
+export type CreatureMaxGroupStatResult =
+  | { readonly exact: true; readonly maxStat: number }
+  | {
+      readonly exact: false;
+      readonly minStat: number;
+      readonly maxStat: number;
+      readonly reason: "hidden_trait_condition";
+    };
+
+/**
+ * Pure browser-safe evaluator for `creature.strengthReducedByGroupStat`:
+ * includes effective operative stats (including modifier-only stats like `wound_reduction`/`hiding`),
+ * authored passive traits via `evaluateOperativeTraits`, and excludes disabled defenders & mismatched sides/modes.
+ */
+export function resolveCreatureMaxGroupStat(
+  statKey: StatKey,
+  defenders: readonly CreatureGroupStatDefender[],
+  options: {
+    readonly tier: RulesTier;
+    readonly role: Role;
+    readonly combatMode?: CombatMode;
+    readonly conditionContext?: Partial<ObservedConditionContext>;
+  },
+): CreatureMaxGroupStatResult {
+  let minBest = 0;
+  let maxBest = 0;
+  let hasHidden = false;
+
+  for (const def of defenders) {
+    if (def.disabled) continue;
+    const baseAndMods = getEffectiveOperativeStat(
+      { wounds: def.wounds, activeModifiers: def.statModifiers },
+      def.characterDef,
+      statKey,
+      {
+        combatSide: "defender",
+        ...(options.combatMode !== undefined ? { combatMode: options.combatMode } : {}),
+      },
+    );
+
+    const traitRes = evaluateOperativeTraits({
+      role: options.role,
+      ...options.conditionContext,
+      ...def.context,
+      tier: options.tier,
+      trigger: "passive",
+      stat: statKey,
+      combatSide: "defender",
+      ...(options.combatMode !== undefined ? { combatMode: options.combatMode } : {}),
+      participants: [
+        {
+          id: def.id,
+          ...(def.characterDef.traits !== undefined ? { traits: def.characterDef.traits } : {}),
+          activeModifiers: def.statModifiers,
+          baseStat: baseAndMods,
+          ...(def.context !== undefined ? { context: def.context } : {}),
+        },
+      ],
+    });
+
+    const minVal = Math.max(0, baseAndMods + traitRes.delta);
+    let maxVal = minVal;
+    if (!traitRes.exact) {
+      hasHidden = true;
+      // Compute upper bound assuming all unknown conditional traits on this stat apply
+      let unknownUpperDelta = 0;
+      for (const trait of def.characterDef.traits ?? []) {
+        if (trait.trigger !== "passive" || trait.when === undefined) continue;
+        for (const eff of trait.effects) {
+          if (eff.kind !== "modify_stat" || eff.stat !== statKey) continue;
+          if (eff.combatSide !== undefined && eff.combatSide !== "any" && eff.combatSide !== "defender") {
+            continue;
+          }
+          if (
+            eff.combatModeFilter !== undefined &&
+            eff.combatModeFilter !== "any" &&
+            options.combatMode !== undefined &&
+            eff.combatModeFilter !== options.combatMode
+          ) {
+            continue;
+          }
+          if (eff.delta > 0) unknownUpperDelta += eff.delta;
+        }
+      }
+      maxVal = Math.max(minVal, baseAndMods + traitRes.delta + unknownUpperDelta);
+    }
+
+    if (minVal > minBest) minBest = minVal;
+    if (maxVal > maxBest) maxBest = maxVal;
+  }
+
+  if (hasHidden && maxBest > minBest) {
+    return { exact: false, minStat: minBest, maxStat: maxBest, reason: "hidden_trait_condition" };
+  }
+  return { exact: true, maxStat: minBest };
 }
 
 export interface SubstituteEligibilityInput {

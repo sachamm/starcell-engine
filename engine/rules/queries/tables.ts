@@ -2,7 +2,7 @@ import { actorRelativeLoyalty } from "../../core/loyalty.js";
 import { DEFAULT_DETECTION_TABLE, type DetectionOutcomeCode as DetectionOutcome } from "./tables/detection.js";
 import { DEFAULT_MILITARY_CRT, computeUnshiftedMilitaryColumnIndexBigInt } from "./tables/military-crt.js";
 import { lookupSquadProfile as squadProfile } from "./tables/squad.js";
-import type { BonusDrawFormula, StatKey } from "../../core/campaign.js";
+import type { BonusDrawFormula, CreatureDef, MissionDef, StatKey } from "../../core/campaign.js";
 import type { RulesetConfig, RuleTableMap } from "../../core/config.js";
 import type {
   ActualController,
@@ -131,6 +131,45 @@ export function evaluateBonusDrawFormulaRaw(
   return total;
 }
 
+export function resolveEffectiveMissionMinLetters(
+  missionDef: Pick<MissionDef, "code" | "minLetters">,
+  loyalty: LoyaltyLevel | null,
+): number {
+  if (missionDef.code === "E" && loyalty === 0) {
+    return Math.max(2, missionDef.minLetters);
+  }
+  return missionDef.minLetters;
+}
+
+export interface EffectiveMissionBonusDrawsInput {
+  readonly formula: BonusDrawFormula;
+  readonly ctx: BonusDrawEvalContext;
+  readonly bonusDrawDelta?: number;
+  readonly traitBonusDraws?: number;
+  readonly homeworldRoyaltyDrawDelta?: number;
+  readonly sovereignDiplomacyDrawDelta?: number;
+  readonly bonusDrawsBlocked?: boolean;
+  readonly maxBonusDraws?: number;
+}
+
+export function resolveEffectiveMissionBonusDraws(input: EffectiveMissionBonusDrawsInput): number {
+  if (input.bonusDrawsBlocked === true) {
+    return 0;
+  }
+  const extra =
+    (input.ctx.extraBonusDraws ?? 0) +
+    (input.bonusDrawDelta ?? 0) +
+    (input.traitBonusDraws ?? 0) +
+    (input.homeworldRoyaltyDrawDelta ?? 0) +
+    (input.sovereignDiplomacyDrawDelta ?? 0);
+  const raw = evaluateBonusDrawFormulaRaw(input.formula, {
+    ...input.ctx,
+    extraBonusDraws: extra,
+  });
+  const ceiling = Math.min(64, input.maxBonusDraws ?? 64);
+  return Math.max(0, Math.min(ceiling, raw));
+}
+
 // --- Search Table (SS-TBL-SRC, 40 cells) ---
 
 export * from "./tables/search.js";
@@ -254,15 +293,80 @@ export const OPERATIVE_CRT: readonly (readonly OperativeCombatCell[])[] = [
   ],
 ];
 
+export function scaleResidentCombatBigInt(
+  combat: number | bigint,
+  numerator: number | bigint,
+  denominator: number | bigint,
+  rounding: "up" | "down",
+): bigint {
+  const c = BigInt(combat);
+  const den = BigInt(denominator);
+  if (den <= 0n) return c;
+  const num = c * BigInt(numerator);
+  if (num <= 0n) return 1n;
+  const scaled = rounding === "up" ? (num + den - 1n) / den : num / den;
+  return scaled < 1n ? 1n : scaled;
+}
+
 export function scaleResidentCombat(
   combat: number,
   numerator: number,
   denominator: number,
   rounding: "up" | "down",
 ): number {
-  if (denominator <= 0) return combat;
-  const scaled = (combat * numerator) / denominator;
-  return Math.max(1, rounding === "up" ? Math.ceil(scaled) : Math.floor(scaled));
+  return Number(scaleResidentCombatBigInt(combat, numerator, denominator, rounding));
+}
+
+export function computeEffectiveCreatureCombatBigInt(
+  creature: Pick<
+    CreatureDef,
+    | "combat"
+    | "growth"
+    | "woundsReduceStrength"
+    | "woundsIgnoredForStrength"
+    | "strengthDeltaPerWound"
+    | "strengthReducedByGroupStat"
+  >,
+  round: number | undefined,
+  creatureWounds: number | undefined,
+  maxGroupStat: number | bigint = 0n,
+): bigint {
+  let eff = BigInt(creature.combat);
+  if (
+    creature.growth !== undefined &&
+    round !== undefined &&
+    round >= creature.growth.fromRound
+  ) {
+    const steps = BigInt(
+      Math.floor((round - creature.growth.fromRound) / Math.max(1, creature.growth.everyRounds)) + 1,
+    );
+    eff += steps * BigInt(creature.growth.strength);
+  }
+  if (creature.woundsReduceStrength === true && creatureWounds !== undefined) {
+    const ignored = creature.woundsIgnoredForStrength ?? 0;
+    const effectiveWounds = BigInt(Math.max(0, creatureWounds - ignored));
+    const delta = BigInt(creature.strengthDeltaPerWound ?? -1);
+    eff += effectiveWounds * delta;
+  }
+  if (eff < 0n) eff = 0n;
+  if (creature.strengthReducedByGroupStat !== undefined) {
+    eff -= BigInt(maxGroupStat);
+    if (eff < 0n) eff = 0n;
+  }
+  return eff;
+}
+
+export function operativeDiffBaseColumnBigInt(diff: bigint): number {
+  if (diff <= -7n) return 0;
+  if (diff <= -4n) return 1;
+  if (diff <= -2n) return 2;
+  if (diff === -1n) return 3;
+  if (diff === 0n) return 4;
+  if (diff === 1n) return 5;
+  if (diff <= 3n) return 6;
+  if (diff <= 6n) return 7;
+  if (diff <= 10n) return 8;
+  return 9;
 }
 
 export function operativeDiffBaseColumn(diff: number): number {
