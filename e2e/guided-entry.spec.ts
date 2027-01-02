@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { decisionSurface } from "./helpers.js";
 
 test("browsing the guide resumes at movement and orbital entry requires a destination", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -17,7 +18,7 @@ test("browsing the guide resumes at movement and orbital entry requires a destin
   // The sandbox transport seats the entire starting party.
   await expect(end).toHaveCount(0);
   await page.locator("footer.sp-action-bar button.sp-btn-primary").click();
-  const drawer = page.getByRole("dialog");
+  const drawer = decisionSurface(page);
   await expect(end).toHaveCount(0);
   const guide = drawer.getByTestId("order-guide");
   await expect(guide).toContainText("Deep-Range Explorer");

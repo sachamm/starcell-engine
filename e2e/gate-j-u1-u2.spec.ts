@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
+import { collectClientLeakSurface } from "./helpers.js";
 
 const SECRET_CANARIES = [
   "CANARY_HEG_STR_99",
@@ -7,34 +8,6 @@ const SECRET_CANARIES = [
   "CANARY_RNG_SEED_33",
   "checksum ",
 ];
-
-async function dumpAllSurfaces(page: Page, consoleLogs: readonly string[]): Promise<string> {
-  const surfaceDump = await page.evaluate(() => {
-    const ariaAttrs: string[] = [];
-    for (const el of document.querySelectorAll("*")) {
-      for (const attr of el.getAttributeNames()) {
-        if (attr.startsWith("aria-") || attr === "title") {
-          ariaAttrs.push(el.getAttribute(attr) ?? "");
-        }
-      }
-    }
-    const ls = Object.entries(window.localStorage)
-      .map(([k, v]) => `${k}=${v}`)
-      .join(" ");
-    const ss = Object.entries(window.sessionStorage)
-      .map(([k, v]) => `${k}=${v}`)
-      .join(" ");
-    return [
-      document.title,
-      document.documentElement.innerHTML,
-      document.body.innerText,
-      ariaAttrs.join(" "),
-      ls,
-      ss,
-    ].join("\n");
-  });
-  return `${surfaceDump}\n${consoleLogs.join("\n")}`;
-}
 
 test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Isolation", () => {
   test("U1: 1280x720 zero overflow, 5+ environ card expansion, reaction badges, computed grayscale & focus-ring verification", async ({
@@ -140,7 +113,7 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     // Open decision drawer and scan intermediate dialog surface
     await page.getByRole("button", { name: /Open Move Units/i }).click();
     await expect(page.getByRole("dialog")).toBeVisible();
-    const dialogDump = await dumpAllSurfaces(page, consoleLogs);
+    const dialogDump = await collectClientLeakSurface(page, consoleLogs);
     for (const canary of SECRET_CANARIES) {
       expect(dialogDump).not.toContain(canary);
     }
@@ -151,9 +124,10 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     // Save announces "Saved snapshot." with zero checksum AND shows visible non-blocking toast even with active prompt (U-P2-5)
     await page.getByRole("button", { name: "Save" }).click();
     await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
-    await expect(page.getByTestId("status-toast")).toBeVisible();
+    await expect(page.getByTestId("status-toast")).toHaveRole("region");
+    await expect(page.getByTestId("status-toast")).toHaveAttribute("data-tone", "info");
     await expect(page.getByTestId("status-toast")).toContainText("Saved snapshot.");
-    const saveDump = await dumpAllSurfaces(page, consoleLogs);
+    const saveDump = await collectClientLeakSurface(page, consoleLogs);
     for (const canary of SECRET_CANARIES) {
       expect(saveDump).not.toContain(canary);
     }
@@ -163,9 +137,8 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     await undoBtn.click();
     await expect(page.getByRole("button", { name: /Open Move Units/i })).toBeVisible();
     await expect(page.getByTestId("status-toast")).toContainText("Undid last reversible step.");
-    await page.getByRole("button", { name: "Dismiss notification" }).click();
-    await expect(page.getByTestId("status-toast")).toHaveCount(0);
-    const undoDump = await dumpAllSurfaces(page, consoleLogs);
+    await expect(page.getByRole("button", { name: "Dismiss notification" })).toHaveCount(0);
+    const undoDump = await collectClientLeakSurface(page, consoleLogs);
     for (const canary of SECRET_CANARIES) {
       expect(undoDump).not.toContain(canary);
     }
@@ -174,14 +147,14 @@ test.describe("Gate J — U1 Orbital Survey & Grayscale + U2 Opponent-Secret Iso
     await page.goto("/?mode=fixtures&preset=u1_orbital");
     await page.goBack();
     await expect(page.getByText("Starcell Survey")).toBeVisible();
-    const backDump = await dumpAllSurfaces(page, consoleLogs);
+    const backDump = await collectClientLeakSurface(page, consoleLogs);
     for (const canary of SECRET_CANARIES) {
       expect(backDump).not.toContain(canary);
     }
 
     await page.reload();
     await expect(page.getByText("Starcell Survey")).toBeVisible();
-    const reloadDump = await dumpAllSurfaces(page, consoleLogs);
+    const reloadDump = await collectClientLeakSurface(page, consoleLogs);
     for (const canary of SECRET_CANARIES) {
       expect(reloadDump).not.toContain(canary);
     }

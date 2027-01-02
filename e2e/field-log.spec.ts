@@ -1,7 +1,11 @@
 import { expect, test } from "@playwright/test";
+import { assertLoadedCampaign } from "./helpers.js";
 
 test("field log links a projected landing to the inspector and searches its passengers", async ({ page }) => {
   await page.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=guide-entry");
+  await assertLoadedCampaign(page, {
+    campaignId: "minimal-sandbox", scenarioId: "scn_spark", tier: "star_system", role: "insurgent",
+  });
   await page.getByLabel("Playback Speed").selectOption("Instant");
   await page.getByTestId("deployment-confirm-btn").click();
   await page.getByRole("button", { name: "Confirm Movement Start" }).click();

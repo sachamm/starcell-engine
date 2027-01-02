@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { commitButton, decisionSurface } from "./helpers.js";
 
 test("locating a roster member moves keyboard focus to their inspector without issuing an order", async ({ page }) => {
   await page.goto("/?mode=fixtures&preset=u1_orbital");
@@ -15,11 +16,13 @@ test("a save notice leaves the equipment confirmation accessible", async ({ page
   await page.goto("/?mode=live&scenario=scn_spark&role=insurgent&seed=notice");
   await page.getByLabel("Playback Speed").selectOption("Instant");
   await page.getByRole("button", { name: "Assign gear", exact: true }).click();
+  await page.getByRole("button", { name: "Open Assign Starting Possessions" }).click();
   await expect(page.getByTestId("assign-possessions-board")).toBeVisible();
   await page.getByRole("button", { name: "Save", exact: true }).click();
   const notice = page.getByTestId("status-toast");
-  await expect(notice).toBeVisible();
-  const confirm = page.locator(".sp-orders-commit button");
+  await expect(notice).toContainText("Saved snapshot.");
+  await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
+  const confirm = commitButton(decisionSurface(page));
   await expect(confirm).toBeEnabled();
   const [a, b] = await Promise.all([notice.boundingBox(), confirm.boundingBox()]);
   expect(a!.y).toBeGreaterThanOrEqual(b!.y + b!.height);
@@ -68,7 +71,7 @@ test("one landing draft can compare several sites with no extra submission", asy
   await expect(page.getByRole("button", { name: "Commit Move Order" })).toBeInViewport();
   await expect(page.locator(".sp-phase-step[aria-current]")).toHaveAttribute("data-stage", "movement");
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(page.getByTestId("decision-drawer")).toHaveAttribute("aria-modal", "true");
+  await expect(decisionSurface(page)).toHaveAttribute("aria-modal", "true");
   await page.keyboard.press("Escape");
   await expect(page.locator(".sp-phase-step[aria-current]")).toBeInViewport();
 });
@@ -78,12 +81,12 @@ test("dragging a ship sets its route before selecting the passenger manifest", a
   await page.getByLabel("Playback Speed").selectOption("Instant");
   const orders = page.locator("footer.sp-action-bar button.sp-btn-primary");
   await orders.click();
-  const drawer = page.getByTestId("decision-drawer");
+  const drawer = decisionSurface(page);
   await drawer.getByRole("button", { name: /Deep Cavern Network/ }).first().click();
-  await drawer.locator(".sp-orders-commit button").click();
+  await commitButton(drawer).click();
   await page.getByRole("button", { name: "Confirm Movement Start" }).click();
   await orders.click();
   await drawer.locator("[data-mover^=ship-]").first().dragTo(page.locator('[data-environ-id="env_01"]'));
   await expect(drawer.getByTestId("boarding-party")).toContainText("Citadel Concourse");
-  await expect(drawer.locator(".sp-orders-commit button")).toBeEnabled();
+  await expect(commitButton(drawer)).toBeEnabled();
 });

@@ -1,5 +1,29 @@
 import { expect, test, type Page } from "@playwright/test";
+import { assertNoRejection, collectClientLeakSurface, commitButton, decisionSurface, enabledButtons, saveStores } from "./helpers.js";
 import { decodeTrustedSoloSaveEnvelope } from "../engine/ui/view-model/live-decision.js";
+
+async function quickSaves(page: Page) {
+  const entries = (await saveStores(page))["quick_saves"] ?? {};
+  return Object.values(entries).filter((raw): raw is string => typeof raw === "string");
+}
+
+async function loadQuickSave(page: Page) {
+  const load = page.getByRole("button", { name: "Load", exact: true });
+  const status = page.getByTestId("aria-live-region");
+  const before = await page.getByTestId("action-bar-summary").innerText();
+  await load.click();
+  const confirmation = page.getByRole("dialog", { name: /load/i });
+  await expect(confirmation.or(status.filter({ hasText: /Loaded snapshot/i }))).toHaveCount(1);
+  if (await confirmation.isVisible()) {
+    await confirmation.getByRole("button", { name: "Cancel" }).click();
+    await expect(confirmation).toBeHidden();
+    await expect(page.getByTestId("action-bar-summary")).toHaveText(before);
+    await expect(status).not.toContainText(/Loaded snapshot/i);
+    await load.click();
+    await confirmation.getByRole("button", { name: /load/i }).click();
+  }
+  await expect(status).toContainText(/Loaded snapshot/i);
+}
 
 async function readDecodedLiveSaveState(
   page: Page,
@@ -17,7 +41,7 @@ async function readDecodedLiveSaveState(
   }>;
   readonly actionDeck?: { readonly drawPile?: readonly string[] };
 } | null> {
-  const rawValues = await page.evaluate(() => Object.values(window.localStorage));
+  const rawValues = await quickSaves(page);
   for (const raw of rawValues) {
     const env = decodeTrustedSoloSaveEnvelope(raw);
     if (env === null) continue;
@@ -60,42 +84,6 @@ async function readDecodedLiveSaveState(
   return null;
 }
 
-/**
- * Collects every client-visible surface for Gate B opponent-secret canary scanning:
- * document.title, DOM HTML & text, ARIA/title attributes, localStorage, sessionStorage,
- * and browser console messages.
- */
-async function collectClientSurfaces(
-  page: Page,
-  consoleLogs: readonly string[],
-): Promise<string> {
-  const surfaceDump = await page.evaluate(() => {
-    const ariaAttrs: string[] = [];
-    for (const el of document.querySelectorAll("*")) {
-      for (const attr of el.getAttributeNames()) {
-        if (attr.startsWith("aria-") || attr === "title") {
-          ariaAttrs.push(el.getAttribute(attr) ?? "");
-        }
-      }
-    }
-    const ls = Object.entries(window.localStorage)
-      .map(([k, v]) => `${k}=${v}`)
-      .join(" ");
-    const ss = Object.entries(window.sessionStorage)
-      .map(([k, v]) => `${k}=${v}`)
-      .join(" ");
-    return [
-      document.title,
-      document.documentElement.innerHTML,
-      document.body.innerText,
-      ariaAttrs.join(" "),
-      ls,
-      ss,
-    ].join("\n");
-  });
-  return `${surfaceDump}\n${consoleLogs.join("\n")}`;
-}
-
 const INSURGENT_FORBIDDEN_CANARIES = [
   "xoshiro128ss",
   "unit_heg_line",
@@ -127,7 +115,7 @@ async function assertNoCanaryLeaks(
   consoleLogs: readonly string[],
   canaries: readonly string[],
 ): Promise<void> {
-  const combined = await collectClientSurfaces(page, consoleLogs);
+  const combined = await collectClientLeakSurface(page, consoleLogs);
   for (const canary of canaries) {
     expect(combined).not.toContain(canary);
   }
@@ -179,7 +167,7 @@ async function playLiveHumanSteps(
   let reachedGameOver = false;
 
   for (let i = 0; i < maxSteps; i += 1) {
-    const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
+    const openBtn = page.locator("footer.sp-action-bar:not(:has([data-testid=terminal-outcome])) button.sp-btn-primary");
     const terminalOutcome = page.getByTestId("terminal-outcome");
 
     const ready = await Promise.race([
@@ -218,13 +206,15 @@ async function playLiveHumanSteps(
     }
 
     await openBtn.click();
-    const dialog = page.getByRole("dialog");
+    const dialog = decisionSurface(page);
     await expect(dialog).toBeVisible();
 
     if (scanIntermediateDialogCanaries !== undefined && i === 0) {
       await assertNoCanaryLeaks(page, consoleLogs, scanIntermediateDialogCanaries);
     }
 
+    await expect(dialog).toHaveAttribute("role", "region");
+    await expect(dialog.locator(".sp-orders-body + .sp-orders-commit")).toBeVisible();
     const oddsCard = dialog.locator(".sp-odds-card");
     if ((await oddsCard.count()) > 0) {
       sawOddsCard = true;
@@ -232,14 +222,12 @@ async function playLiveHumanSteps(
 
     const decisionKind = await dialog.getAttribute("data-decision-kind");
     const isSearchDeclare = decisionKind === "search.declare";
-    const optionButtons = dialog.locator(
-      '[data-testid="live-legal-options"] button:not([disabled])',
-    );
+    const optionButtons = enabledButtons(dialog.getByTestId("live-legal-options"));
     const optCount = await optionButtons.count();
 
     if (isSearchDeclare && optCount > 0) {
       // R3-P1-1: Verify search.declare does NOT auto-select Pass and lets user pick Military & Operative Search
-      const commitBtnBeforePick = dialog.locator(".sp-odds-card button.sp-btn-primary");
+      const commitBtnBeforePick = commitButton(dialog);
       await expect(commitBtnBeforePick).toBeDisabled();
 
       const milBtn = dialog.getByRole("button", { name: /Military Search/i });
@@ -290,7 +278,7 @@ async function playLiveHumanSteps(
       }
     }
 
-    const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
+    const commitBtn = commitButton(dialog);
     await expect(commitBtn).toBeEnabled({ timeout: 5000 });
     const prevSubmitSeq = Number(
       (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
@@ -304,8 +292,7 @@ async function playLiveHumanSteps(
       String(prevSubmitSeq + 1),
       { timeout: 5000 },
     );
-    const liveRegionText = await page.getByTestId("aria-live-region").innerText();
-    expect(liveRegionText).not.toMatch(/Submission rejected/i);
+    await assertNoRejection(page);
     submittedSteps += 1;
 
     await page.waitForTimeout(40);
@@ -398,8 +385,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     const turnBeforeReload = await page.getByTestId("turn-indicator").innerText();
     await page.reload();
     await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
-    await page.getByRole("button", { name: "Load" }).click();
-    await expect(page.getByTestId("aria-live-region")).toContainText(/Loaded snapshot/i);
+    await loadQuickSave(page);
     await expect(page.getByTestId("turn-indicator")).toHaveText(turnBeforeReload);
 
     expect(consoleErrors).toEqual([]);
@@ -530,7 +516,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       ]);
 
       const readAgentSeed = async (pg: Page): Promise<string | undefined> => {
-        const vals = await pg.evaluate(() => Object.values(window.localStorage));
+        const vals = await quickSaves(pg);
         for (const raw of vals) {
           const env = decodeTrustedSoloSaveEnvelope(raw);
           if (env?.aiContinuation?.agentSeed !== undefined) {
@@ -580,46 +566,28 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     let steps = 0;
     for (let i = 0; i < 160; i += 1) {
       const terminal = page.getByTestId("terminal-outcome");
+      // The debrief trigger also uses the primary style, but is behind the terminal modal.
+      const openBtn = page.locator("footer.sp-action-bar:not(:has([data-testid=terminal-outcome])) button.sp-btn-primary:enabled");
+      await expect(openBtn.or(terminal)).toBeVisible({ timeout: 10000 });
       if (await terminal.isVisible()) {
         reachedGameOver = true;
         break;
       }
-      const passBtn = page.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
-      const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
-
-      const ready = await Promise.race([
-        openBtn
-          .waitFor({ state: "visible", timeout: 10000 })
-          .then(() => "prompt" as const)
-          .catch(() => "timeout" as const),
-        terminal
-          .waitFor({ state: "visible", timeout: 10000 })
-          .then(() => "complete" as const)
-          .catch(() => "timeout" as const),
-      ]);
-
-      if (ready === "complete") {
-        reachedGameOver = true;
-        break;
-      }
-      expect(ready, `Full-game loop timed out at step ${i + 1}`).toBe("prompt");
-
+      const passBtn = page.locator("footer.sp-action-bar button.sp-btn-primary + button");
       const prevSubmitSeq = Number(
         (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
       );
-      if ((await passBtn.count()) > 0 && (await passBtn.isEnabled()) && !(await passBtn.innerText()).includes("Skip Beats")) {
+      if (await passBtn.isVisible() && await passBtn.isEnabled()) {
         await passBtn.click();
       } else {
         await openBtn.click();
-        const dialog = page.getByRole("dialog");
+        const dialog = decisionSurface(page);
         await expect(dialog).toBeVisible();
-        const firstOpt = dialog
-          .locator('[data-testid="live-legal-options"] button:not([disabled])')
-          .first();
+        const firstOpt = enabledButtons(dialog.getByTestId("live-legal-options")).first();
         if ((await firstOpt.count()) > 0) {
           await firstOpt.click();
         }
-        const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
+        const commitBtn = commitButton(dialog);
         await expect(commitBtn).toBeEnabled({ timeout: 5000 });
         await commitBtn.click();
         await expect(dialog).toBeHidden({ timeout: 5000 });
@@ -629,8 +597,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
         String(prevSubmitSeq + 1),
         { timeout: 5000 },
       );
-      const liveText = await page.getByTestId("aria-live-region").innerText();
-      expect(liveText).not.toMatch(/Submission rejected/i);
+      await assertNoRejection(page);
       steps += 1;
       await page.waitForTimeout(25);
     }
@@ -644,6 +611,8 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     const log = debrief.getByRole("listbox", { name: "Replay events" });
     const selected = debrief.getByTestId("replay-scrubber-entry");
     const slider = debrief.getByLabel("Replay timeline cursor");
+    await expect(slider).toBeVisible();
+    expect((await slider.boundingBox())!.height).toBeGreaterThanOrEqual(32);
     await expect(selected).toContainText(/Outcome.*Match Complete/);
     await log.press("Home");
     await expect(slider).toHaveValue("0");
@@ -703,10 +672,11 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
 
     let reachedSearch = false;
     for (let i = 0; i < 60; i += 1) {
+      await expect(page.locator("footer.sp-action-bar button.sp-btn-primary")).toBeEnabled();
       const summary = await page.getByTestId("action-bar-summary").innerText();
-      if (summary.includes("search.declare")) {
+      if (summary.includes("search.declare · Surface")) {
         await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
-        const checkDlg = page.getByRole("dialog");
+        const checkDlg = decisionSurface(page);
         await expect(checkDlg).toBeVisible();
         const milEnabled = await checkDlg.getByRole("button", { name: /Military Search/i }).isEnabled();
         const opEnabled = await checkDlg.getByRole("button", { name: /Operative Search/i }).isEnabled();
@@ -719,24 +689,18 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       }
       const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
       await expect(openBtn).toBeEnabled({ timeout: 8000 });
-      const passBtn = page.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
-      if (
-        (await passBtn.count()) > 0 &&
-        (await passBtn.isEnabled()) &&
-        !(await passBtn.innerText()).includes("Skip Beats")
-      ) {
+      const passBtn = page.locator("footer.sp-action-bar button.sp-btn-primary + button");
+      if (await passBtn.isVisible() && await passBtn.isEnabled()) {
         await passBtn.click();
       } else {
         await openBtn.click();
-        const dialog = page.getByRole("dialog");
+        const dialog = decisionSurface(page);
         await expect(dialog).toBeVisible();
-        const firstOpt = dialog
-          .locator('[data-testid="live-legal-options"] button:not([disabled])')
-          .first();
+        const firstOpt = enabledButtons(dialog.getByTestId("live-legal-options")).first();
         if ((await firstOpt.count()) > 0) {
           await firstOpt.click();
         }
-        const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
+        const commitBtn = commitButton(dialog);
         await expect(commitBtn).toBeEnabled({ timeout: 5000 });
         await commitBtn.click();
         await expect(dialog).toBeHidden({ timeout: 5000 });
@@ -744,7 +708,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       await page.waitForTimeout(30);
     }
 
-    expect(reachedSearch, "Expected live scn_spark session to reach search.declare").toBe(true);
+    expect(reachedSearch, "Expected live scn_flashpoint session to reach search.declare").toBe(true);
 
     // Save pre-search state so we can deterministically execute BOTH Military Search and Operative Search
     await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -752,9 +716,9 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
 
     // 1. Initiate Military Search (and verify no implicit Pass auto-apply + Back & Reset Draft)
     await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
-    const dialog1 = page.getByRole("dialog");
+    const dialog1 = decisionSurface(page);
     await expect(dialog1).toBeVisible();
-    const commitBtn1 = dialog1.locator(".sp-odds-card button.sp-btn-primary");
+    const commitBtn1 = commitButton(dialog1);
     await expect(commitBtn1).toBeDisabled();
 
     const milBtn = dialog1.getByRole("button", { name: /Military Search/i });
@@ -791,17 +755,16 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       "data-last-submitted-kind",
       "search.declare",
     );
-    await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
+    await assertNoRejection(page);
 
     // 2. Load pre-search save and initiate Operative Search
-    await page.getByRole("button", { name: "Load" }).click();
-    await expect(page.getByTestId("aria-live-region")).toContainText(/Loaded snapshot/i);
+    await loadQuickSave(page);
     await expect(page.getByTestId("action-bar-summary")).toContainText("search.declare");
 
     await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
-    const dialog2 = page.getByRole("dialog");
+    const dialog2 = decisionSurface(page);
     await expect(dialog2).toBeVisible();
-    const commitBtn2 = dialog2.locator(".sp-odds-card button.sp-btn-primary");
+    const commitBtn2 = commitButton(dialog2);
     await expect(commitBtn2).toBeDisabled();
     const prevSeq2 = Number(
       (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
@@ -819,7 +782,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       "data-last-submitted-kind",
       "search.declare",
     );
-    await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
+    await assertNoRejection(page);
 
     expect(pageErrors).toEqual([]);
   });
@@ -865,15 +828,16 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
       await expect(openBtn).toBeEnabled({ timeout: 8000 });
       await openBtn.click();
-      const dialog = page.getByRole("dialog");
+      const dialog = decisionSurface(page);
       await expect(dialog).toBeVisible();
 
       const decisionKind = await dialog.getAttribute("data-decision-kind");
-      const optionButtons = dialog.locator(
-        '[data-testid="live-legal-options"] button:not([disabled])',
-      );
+      const optionButtons = enabledButtons(dialog.getByTestId("live-legal-options"));
       const optCount = await optionButtons.count();
-      if (optCount > 1 && decisionKind === "missions.assign") {
+      const operativeSearch = dialog.getByRole("button", { name: /Operative Search/i });
+      if (decisionKind === "search.declare" && await operativeSearch.isVisible() && await operativeSearch.isEnabled()) {
+        await operativeSearch.click();
+      } else if (optCount > 1 && decisionKind === "missions.assign") {
         // Pick an environ mission assignment so eligible inline items appear
         await optionButtons.nth(1).click();
       } else if (optCount > 0) {
@@ -884,7 +848,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       const itemCheckboxes = dialog.locator(
         'section[aria-label="Inline Item Declaration Panel"] input[type="checkbox"]',
       );
-      const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
+      const commitBtn = commitButton(dialog);
       if ((await itemCheckboxes.count()) > 0 && (await commitBtn.isEnabled())) {
         await itemCheckboxes.first().check();
         const prevSeq = Number(
@@ -897,8 +861,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
           String(prevSeq + 1),
           { timeout: 5000 },
         );
-        const liveText = await page.getByTestId("aria-live-region").innerText();
-        expect(liveText).not.toMatch(/Submission rejected/i);
+        await assertNoRejection(page);
 
         // FS3-P2-4: Verify the human player's accepted action in persisted live save contains declaredItemIds
         await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -908,9 +871,12 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
         const lastHumanAction = [...savedActionLog]
           .reverse()
           .find((rec) => rec.role === "insurgent");
-        const submittedItems =
-          lastHumanAction?.gameAction?.payload?.["declaredItemIds"] ??
-          lastHumanAction?.action?.data?.["declaredItemIds"];
+        const payload = lastHumanAction?.gameAction?.payload ?? lastHumanAction?.action?.data;
+        const assignments = payload?.["assignments"];
+        const submittedItems = Array.isArray(assignments)
+          ? assignments.flatMap(row => row.declaredPossessionIds ?? [])
+          : payload?.["declaredItemIds"];
+
         expect(
           Array.isArray(submittedItems) && submittedItems.length > 0,
           "Expected the newly accepted human actionLog entry to include non-empty declaredItemIds",
@@ -926,8 +892,8 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       } else {
         await page.keyboard.press("Escape");
         await expect(dialog).toBeHidden();
-        const passBtn = page.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
-        if ((await passBtn.count()) > 0 && (await passBtn.isEnabled())) {
+        const passBtn = page.locator("footer.sp-action-bar button.sp-btn-primary + button");
+        if (await passBtn.isVisible() && await passBtn.isEnabled()) {
           await passBtn.click();
         }
       }
@@ -938,6 +904,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     );
 
     // 2. Live search preview-vs-resolution parity (Hegemony military search on scn_flashpoint)
+    await saveStores(page, true);
     await page.evaluate(() => window.localStorage.clear());
     await page.goto("/?mode=live&scenario=scn_flashpoint&role=hegemony&seed=e2e-search-both-1");
     await expect(page.locator('[data-session-mode="live"]')).toBeVisible();
@@ -945,10 +912,11 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
 
     let verifiedSearchParity = false;
     for (let i = 0; i < 60; i += 1) {
+      await expect(page.locator("footer.sp-action-bar button.sp-btn-primary")).toBeEnabled();
       const summary = await page.getByTestId("action-bar-summary").innerText();
-      if (summary.includes("search.declare")) {
+      if (summary.includes("search.declare · Surface")) {
         await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
-        const dialog = page.getByRole("dialog");
+        const dialog = decisionSurface(page);
         await expect(dialog).toBeVisible();
         const milBtn = dialog.getByRole("button", { name: /Military Search/i });
         if ((await milBtn.count()) > 0 && (await milBtn.isEnabled())) {
@@ -967,7 +935,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
           const prevSeq = Number(
             (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
           );
-          await dialog.locator(".sp-odds-card button.sp-btn-primary").click();
+          await commitButton(dialog).click();
           await expect(dialog).toBeHidden();
           await expect(page.getByTestId("aria-live-region")).toHaveAttribute(
             "data-submit-seq",
@@ -979,6 +947,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
             .poll(
               async () => {
                 await page.getByRole("button", { name: "Save", exact: true }).click();
+                await expect(page.getByTestId("aria-live-region")).toHaveText("Saved snapshot.");
                 const s = await readDecodedLiveSaveState(page, "scn_flashpoint");
                 return (s?.events ?? []).some((e) => e.kind === "search.resolved");
               },
@@ -1014,22 +983,16 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       }
       const openBtn = page.locator("footer.sp-action-bar button.sp-btn-primary").first();
       await expect(openBtn).toBeEnabled({ timeout: 8000 });
-      const passBtn = page.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
-      if (
-        (await passBtn.count()) > 0 &&
-        (await passBtn.isEnabled()) &&
-        !(await passBtn.innerText()).includes("Skip Beats")
-      ) {
+      const passBtn = page.locator("footer.sp-action-bar button.sp-btn-primary + button");
+      if (await passBtn.isVisible() && await passBtn.isEnabled()) {
         await passBtn.click();
       } else {
         await openBtn.click();
-        const dialog = page.getByRole("dialog");
+        const dialog = decisionSurface(page);
         await expect(dialog).toBeVisible();
-        const firstOpt = dialog
-          .locator('[data-testid="live-legal-options"] button:not([disabled])')
-          .first();
+        const firstOpt = enabledButtons(dialog.getByTestId("live-legal-options")).first();
         if ((await firstOpt.count()) > 0) await firstOpt.click();
-        await dialog.locator(".sp-odds-card button.sp-btn-primary").click();
+        await commitButton(dialog).click();
         await expect(dialog).toBeHidden();
       }
       await page.waitForTimeout(25);
@@ -1085,25 +1048,20 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       const advanceDeterministicStep = async (p: Page) => {
         const openBtn = p.locator("footer.sp-action-bar button.sp-btn-primary").first();
         await expect(openBtn).toBeEnabled({ timeout: 8000 });
-        const passBtn = p.locator("footer.sp-action-bar button:not(.sp-btn-primary)").last();
+        const passBtn = p.locator("footer.sp-action-bar button.sp-btn-primary + button");
         const prevSeq = Number(
           (await p.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
         );
-        if (
-          (await passBtn.count()) > 0 &&
-          (await passBtn.isEnabled()) &&
-          !(await passBtn.innerText()).includes("Skip Beats")
-        ) {
+        if (await passBtn.isVisible() && await passBtn.isEnabled()) {
           await passBtn.click();
         } else {
           await openBtn.click();
-          const dlg = p.getByRole("dialog");
+          const dlg = decisionSurface(p);
           await expect(dlg).toBeVisible();
-          const firstOpt = dlg
-            .locator('[data-testid="live-legal-options"] button:not([disabled])')
+          const firstOpt = enabledButtons(dlg.getByTestId("live-legal-options"))
             .first();
           if ((await firstOpt.count()) > 0) await firstOpt.click();
-          await dlg.locator(".sp-odds-card button.sp-btn-primary").click();
+          await commitButton(dlg).click();
           await expect(dlg).toBeHidden({ timeout: 5000 });
         }
         await expect(p.getByTestId("aria-live-region")).toHaveAttribute(
@@ -1187,10 +1145,10 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       );
 
       await openBtn.click();
-      const dialog = page.getByRole("dialog");
+      const dialog = decisionSurface(page);
       await expect(dialog).toBeVisible();
 
-      const env04Btn = dialog.locator('[data-testid="live-legal-options"] button:not([disabled])', {
+      const env04Btn = enabledButtons(dialog.getByTestId("live-legal-options")).filter({
         hasText: /Deep Cavern Network/i,
       });
       if ((summary.includes("setup.placeForces") || (summary.includes("ops.move") && !landedInEnv04)) && (await env04Btn.count()) > 0) {
@@ -1199,15 +1157,13 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
           landedInEnv04 = true;
         }
       } else {
-        const firstOpt = dialog
-          .locator('[data-testid="live-legal-options"] button:not([disabled])')
-          .first();
+        const firstOpt = enabledButtons(dialog.getByTestId("live-legal-options")).first();
         if ((await firstOpt.count()) > 0) {
           await firstOpt.click();
         }
       }
 
-      const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
+      const commitBtn = commitButton(dialog);
       await expect(commitBtn).toBeEnabled({ timeout: 5000 });
       await commitBtn.click();
       await expect(dialog).toBeHidden({ timeout: 5000 });
@@ -1223,11 +1179,11 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
 
     // Open DecisionDrawer on missions.assign and exercise the upgraded multi-step builder
     await page.locator("footer.sp-action-bar button.sp-btn-primary").first().click();
-    const dialog = page.getByRole("dialog");
+    const dialog = decisionSurface(page);
     await expect(dialog).toBeVisible();
 
     // If select_environ step appears (multiple environs), select Deep Cavern Network (env_04)
-    const envSelectBtn = dialog.locator('[data-testid="live-legal-options"] button:not([disabled])', {
+    const envSelectBtn = enabledButtons(dialog.getByTestId("live-legal-options")).filter({
       hasText: /Deep Cavern Network/i,
     });
     if ((await envSelectBtn.count()) > 0) {
@@ -1251,8 +1207,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
 
     // Co-assign Diplomacy (D) to a solo operative first so Start Rebellion (R) unlocks via co-assignment on Neutral planet_02
     await diplomacyBtn.click();
-    const soloForD = dialog
-      .locator('[data-testid="live-legal-options"] button:not([disabled])', { hasText: /only$/i })
+    const soloForD = enabledButtons(dialog.getByTestId("live-legal-options")).filter({ hasText: /only$/i })
       .first();
     await expect(soloForD).toBeVisible();
     await soloForD.click();
@@ -1267,13 +1222,12 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
     await startRebellionBtn.click();
 
     // Assign a solo operative to R so we can also add Sabotage (S) as a second non-default mission
-    const soloForR = dialog
-      .locator('[data-testid="live-legal-options"] button:not([disabled])', { hasText: /only$/i })
+    const soloForR = enabledButtons(dialog.getByTestId("live-legal-options")).filter({ hasText: /only$/i })
       .first();
     if ((await soloForR.count()) > 0) {
       await soloForR.click();
     } else {
-      await dialog.locator('[data-testid="live-legal-options"] button:not([disabled])').first().click();
+      await enabledButtons(dialog.getByTestId("live-legal-options")).first().click();
     }
 
     // Verify live OddsCard computes a real Mission Summary preview (not unavailable) for the composed Start Rebellion group
@@ -1284,14 +1238,14 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       await addAnotherBtn.click();
       await expect(sabotageBtn).toBeEnabled();
       await sabotageBtn.click();
-      await dialog.locator('[data-testid="live-legal-options"] button:not([disabled])').first().click();
+      await enabledButtons(dialog.getByTestId("live-legal-options")).first().click();
     }
 
     // Commit the composed multi-mission assignment cleanly
     const prevSeq = Number(
       (await page.getByTestId("aria-live-region").getAttribute("data-submit-seq")) ?? "0",
     );
-    const commitBtn = dialog.locator(".sp-odds-card button.sp-btn-primary");
+    const commitBtn = commitButton(dialog);
     await expect(commitBtn).toBeEnabled({ timeout: 5000 });
     await commitBtn.click();
     await expect(dialog).toBeHidden({ timeout: 5000 });
@@ -1301,7 +1255,7 @@ test.describe("Gate J — Live Solo vs. AI Wiring, Persistence & Opponent-Secret
       { timeout: 5000 },
     );
     await expect(page.getByTestId("aria-live-region")).toContainText(/Submitted missions\.assign/i);
-    await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
+    await assertNoRejection(page);
 
     // Verify persisted authoritative actionLog recorded the non-default Start Rebellion ('R') assignment
     await page.getByRole("button", { name: "Save", exact: true }).click();

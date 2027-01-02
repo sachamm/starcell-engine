@@ -113,8 +113,8 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     await expect(page.getByRole("dialog")).toBeHidden();
     expect(await page.evaluate(() => document.activeElement?.tagName ?? "")).not.toBe("BODY");
 
-    // List View toggle via keyboard shortcut 'l' and U-P2-15 table parity check (Coup Marker, Missions, Camp, Prisoners)
-    await page.keyboard.press("l");
+    // List View toggle via keyboard shortcut 'v' and U-P2-15 table parity check (Coup Marker, Missions, Camp, Prisoners)
+    await page.keyboard.press("v");
     const planetsTable = page.getByRole("table", { name: "Planets table" });
     const environsTable = page.getByRole("table", { name: "Environs table" });
     const operativesTable = page.getByRole("table", { name: "Operatives table" });
@@ -134,10 +134,10 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     const helpDialog = page.getByRole("dialog", { name: "Help & Keyboard Shortcuts" });
     await expect(helpDialog).toBeVisible();
 
-    // Global shortcut 'u' (undo) and 'l' (toggle view) MUST be suspended while HelpDialog is open
+    // Global shortcut 'u' (undo) and 'v' (toggle view) MUST be suspended while HelpDialog is open
     await page.keyboard.press("u");
     await expect(page.getByTestId("aria-live-region")).not.toContainText(/Undid/i);
-    await page.keyboard.press("l");
+    await page.keyboard.press("v");
     await expect(page.getByRole("table", { name: "Planets table" })).toBeVisible();
 
     // Tab and Shift+Tab trap focus strictly inside HelpDialog
@@ -158,9 +158,13 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
 
     // Remap shortcut input ignores global shortcuts while typing
     const toggleKeyInput = helpDialog.getByLabel("Toggle Map / List View shortcut key");
+    const bindings = helpDialog.getByRole("textbox");
+    const defaults = ["v", "l", "s", "m", "i", "r", "z", "p", "d", "u", "Shift+Z", "k", "?"];
+    const keys = () => bindings.evaluateAll(inputs => inputs.map(input => (input as HTMLInputElement).value));
+    expect(await keys()).toEqual(defaults);
     await toggleKeyInput.focus();
-    await toggleKeyInput.fill("v");
-    await expect(toggleKeyInput).toHaveValue("v");
+    await toggleKeyInput.fill("q");
+    await expect(toggleKeyInput).toHaveValue("q");
 
     // Escape closes HelpDialog and returns focus to the '?' trigger button
     await page.keyboard.press("Escape");
@@ -170,6 +174,13 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     );
     expect(returnedLabel).toBe("Help and Keyboard Shortcuts");
     await expect(page.getByRole("table", { name: "Planets table" })).toBeVisible();
+    await page.reload();
+    await helpTrigger.click();
+    await expect(bindings).toHaveCount(13);
+    expect(await keys()).toEqual(["q", ...defaults.slice(1)]);
+    await toggleKeyInput.press("m");
+    await expect(toggleKeyInput).toHaveValue("m");
+    await expect(helpDialog.getByLabel("Open Move shortcut key")).toHaveValue("q");
   });
 
   test("U5 A11y: >=32px hit targets, computed WCAG AA contrast (incl. primary button :hover >= 4.5:1), focus ring, reduced motion, forced colors, and 200% zoom", async ({
@@ -182,7 +193,7 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
     // 1. All visible interactive buttons & selects >= 32px height and width
     const targetAudit = await page.evaluate(() => {
       const failures: string[] = [];
-      for (const el of document.querySelectorAll<HTMLElement>("button, select")) {
+      for (const el of document.querySelectorAll<HTMLElement>('button, select, input[type="range"]')) {
         const rect = el.getBoundingClientRect();
         if (rect.width === 0 || rect.height === 0) continue;
         if (rect.height < 32 || rect.width < 32) {
@@ -252,7 +263,7 @@ test.describe("Gate J — U5 Playback Parity, List View & Full Accessibility (No
       const fcAudit = await page.evaluate(() => {
         const bodyStyle = getComputedStyle(document.body);
         const headerEl = document.querySelector(".sp-header")!;
-        const btn = document.querySelector("header.sp-header button:not(:disabled)")!;
+        const btn = document.querySelector("header.sp-header button:not(:disabled):not([aria-disabled=\"true\"])")!;
         const primary = document.querySelector("footer.sp-action-bar button.sp-btn-primary")!;
         const insChip = document.querySelector(".sp-chip-insurgent")!;
         const hegChip = document.querySelector(".sp-chip-hegemony")!;

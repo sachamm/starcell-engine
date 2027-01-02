@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { assertNoRejection, commitButton, decisionSurface } from "./helpers.js";
 
 async function start(page: Page, scenario = "scn_spark") {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -7,7 +8,7 @@ async function start(page: Page, scenario = "scn_spark") {
 }
 
 async function orders(page: Page) {
-  const drawer = page.getByTestId("decision-drawer");
+  const drawer = decisionSurface(page);
   if (!(await drawer.isVisible())) {
     await page.locator("footer.sp-action-bar button.sp-btn-primary").click();
   }
@@ -16,10 +17,10 @@ async function orders(page: Page) {
 }
 
 async function submit(page: Page) {
-  const drawer = page.getByTestId("decision-drawer");
-  await drawer.locator(".sp-orders-commit button").click();
+  const drawer = decisionSurface(page);
+  await commitButton(drawer).click();
   await expect(drawer).toBeHidden();
-  await expect(page.getByTestId("aria-live-region")).not.toContainText(/Submission rejected/i);
+  await assertNoRejection(page);
 }
 
 test("starting gear can be dragged, reassigned by keyboard and undone before submission", async ({ page }) => {
@@ -59,7 +60,12 @@ test("equipment transfers and custom mission teams share the live order builder"
   await landing.dragTo(page.locator('.sp-location[data-move-target="env_04"]'));
   await expect(drawer.getByLabel("Review orders")).toContainText("Deep Cavern Network");
   await expect(drawer.getByTestId("move-mission-forecast")).toContainText(/Mission Likelihoods Here/i);
-  await expect(drawer.getByTestId("move-mission-forecast")).toContainText(/~\d+%/);
+  const destination = drawer.getByTestId("move-mission-forecast");
+  await expect(destination).toContainText("3 base draws");
+  const unknown = destination.getByTestId("move-forecast-unknown");
+  for (const mission of ["Sabotage", "Diplomacy"]) {
+    await expect(unknown.getByRole("listitem").filter({ hasText: mission })).toContainText("Unknown");
+  }
   await submit(page);
   await page.getByRole("button", { name: "End Movement", exact: true }).click();
 
@@ -101,11 +107,13 @@ test("equipment transfers and custom mission teams share the live order builder"
   await expect(reviewOrders.getByTestId("composed-draft-summary").locator("li")).toHaveCount(2);
   // Clicking each mission card in Review orders switches the Order forecast to that mission's draws!
   const forecast = drawer.getByLabel("Order forecast");
-  await expect(forecast).toContainText(/Estimated draws · Sabotage/i);
-  await reviewOrders.getByRole("button", { name: /Diplomacy.*Envoy Solis/i }).click();
-  await expect(forecast).toContainText(/Estimated draws · Diplomacy/i);
+  await expect(forecast).toContainText(/Mission S .*\(\d+\/\d+\)/);
+  const diplomacy = reviewOrders.getByRole("button", { name: /Diplomacy.*Envoy Solis/i });
+  await diplomacy.click();
+  await expect(diplomacy).toHaveAttribute("aria-pressed", "true");
+  await expect.soft(forecast).toContainText(/Mission D .*\(\d+\/\d+\)/);
   await reviewOrders.getByRole("button", { name: /Sabotage/i }).first().click();
-  await expect(forecast).toContainText(/Estimated draws · Sabotage/i);
+  await expect(forecast).toContainText(/Mission S .*\(\d+\/\d+\)/);
   await reviewOrders.getByRole("button", { name: "Delete Sabotage mission" }).click();
   await expect(reviewOrders.getByTestId("composed-draft-summary").locator("li")).toHaveCount(1);
   await drawer.getByRole("button", { name: /Add Another Mission Group/ }).click();

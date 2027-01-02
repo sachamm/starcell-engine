@@ -9,7 +9,7 @@ test("settings remember the score, illustration choice and keyboard bindings aft
   await page.getByLabel(/Illustrated portraits/).uncheck();
   await page.getByLabel(/Show detailed hover/).uncheck();
   await page.getByLabel("Toggle Map / List View shortcut").fill("u");
-  await expect(page.getByLabel("Undo Last Reversible Step shortcut")).toHaveValue("l");
+  await expect(page.getByLabel("Undo Last Reversible Step shortcut")).toHaveValue("v");
   await page.keyboard.press("Escape");
   await page.reload();
   await settings.click();
