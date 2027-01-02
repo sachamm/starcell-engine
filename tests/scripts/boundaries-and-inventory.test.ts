@@ -223,16 +223,16 @@ test("check-inventory validates testIds across decisions, queries, variants, and
   const repoResult = runInventoryCheck(process.cwd());
   assert.equal(repoResult.ok, true, repoResult.errors.join("; "));
 
-  // Verify Tier 2 downgrades, REQ-T2-04 exception fix, and updated variant/errata statuses
+  // Verify W5 promoted headless status, REQ-T2-04 exception fix, and UI-gated Tier 2 DecisionKinds
   const t2Rules = base.rules.filter((r) => r.tier === "province");
   const t2Decisions = base.decisionKinds.filter((d) => d.tier === "province");
   const t2Queries = base.queries.filter((q) => q.tier === "province");
   assert.equal(t2Rules.length, 7);
   assert.equal(t2Decisions.length, 27);
   assert.equal(t2Queries.length, 11);
-  assert.ok(t2Rules.every((r) => r.verificationStatus === "in_progress"));
-  assert.ok(t2Decisions.every((d) => d.verificationStatus === "in_progress"));
-  assert.ok(t2Queries.every((q) => q.verificationStatus === "in_progress"));
+  assert.ok(t2Rules.every((r) => r.verificationStatus === "verified" && (r.testIds?.length ?? 0) > 0));
+  assert.ok(t2Decisions.every((d) => d.verificationStatus === "in_progress" && (d.testIds?.length ?? 0) > 0));
+  assert.ok(t2Queries.every((q) => q.verificationStatus === "verified" && (q.testIds?.length ?? 0) > 0));
 
   const reqT204 = base.rules.find((r) => r.requirementId === "REQ-T2-04");
   assert.ok(reqT204 !== undefined);
@@ -242,7 +242,7 @@ test("check-inventory validates testIds across decisions, queries, variants, and
   const reqVar18 = base.variants.find((v) => v.requirementId === "REQ-VAR-18");
   assert.equal(reqVar18?.verificationStatus, "verified");
 
-  const downgradedVarIds = new Set([
+  const promotedVarIds = new Set([
     "REQ-VAR-01",
     "REQ-VAR-02",
     "REQ-VAR-03",
@@ -258,14 +258,16 @@ test("check-inventory validates testIds across decisions, queries, variants, and
     "REQ-VAR-15",
     "REQ-VAR-17",
   ]);
-  for (const id of downgradedVarIds) {
+  for (const id of promotedVarIds) {
     const entry = base.variants.find((v) => v.requirementId === id);
-    assert.equal(entry?.verificationStatus, "in_progress", `Expected ${id} to be in_progress`);
+    assert.equal(entry?.verificationStatus, "verified", `Expected ${id} to be verified`);
+    assert.ok((entry?.testIds?.length ?? 0) > 0, `Expected ${id} to list testIds`);
   }
 
   for (const id of ["REQ-ERR-04", "REQ-ERR-05", "REQ-ERR-08", "REQ-ERR-09", "REQ-ERR-16"]) {
     const entry = base.errata.find((e) => e.requirementId === id);
-    assert.equal(entry?.verificationStatus, "in_progress", `Expected ${id} to be in_progress`);
+    assert.equal(entry?.verificationStatus, "verified", `Expected ${id} to be verified`);
+    assert.ok((entry?.testIds?.length ?? 0) > 0, `Expected ${id} to list testIds`);
   }
 
   // Bad testIds rejected on all 4 entry types (invalid elements + empty array on verified)
