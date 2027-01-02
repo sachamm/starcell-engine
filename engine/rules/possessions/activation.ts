@@ -149,6 +149,7 @@ export function activatePossessionMode(
   options?: {
     readonly contextTag?: string;
     readonly choices?: EffectChoices;
+    readonly skipPersistingStatModifiers?: boolean;
   },
 ): ActivationResult {
   const eligibility = canActivatePossessionMode(state, possessionId, modeId, check);
@@ -190,7 +191,10 @@ export function activatePossessionMode(
     ...(options?.choices !== undefined ? { choices: options.choices } : {}),
   };
 
-  const executed = executeEffects(mode.effects, nextState, evalCtx);
+  const effectsToRun = options?.skipPersistingStatModifiers
+    ? mode.effects.filter((effect) => effect.kind !== "modify_stat")
+    : mode.effects;
+  const executed = executeEffects(effectsToRun, nextState, evalCtx);
   nextState = executed.state;
   const events: DomainEvent[] = [...executed.events];
 
