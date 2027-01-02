@@ -1,4 +1,6 @@
 import { resolveCharacterDefById } from "./conditions.js";
+import type { ObservedStateV2 } from "../../core/observation.js";
+import { buildOrbitalDetectionProfile, resolveOrbitalDetectionRoll } from "./orbital-detection.js";
 import { computeEnvironStackingUsage } from "./stacking.js";
 import { resolveProvincePossessionDurability } from "./possessions.js";
 import { hypergeometricAtLeastK, binomialAtLeastK, provinceLossMultiplier } from "./province-queries.js";
@@ -250,6 +252,65 @@ export function createRulesQuerySet(
       const declared = params.declaredItemIds ?? [];
       const terms: Term[] = [];
       const notes: string[] = [];
+
+      const observed = view as ObservedState & Pick<ObservedStateV2, "orbits"> & {
+        readonly province?: Pick<ObservedStateV2, "orbits">;
+      };
+      if (catalog.ruleset.tier === "province" || observed.province !== undefined) {
+        const orbit = (observed.province?.orbits ?? observed.orbits)?.[planet.id];
+        const military = orbit?.military ?? planet.orbitMilitary ?? [];
+        const crew = [...(orbit?.operatives ?? []), ...planet.environs.flatMap(e => e.operatives)];
+        const flight = params as typeof params & { survivorIds?: readonly OperativeId[]; extraColumnShift?: number };
+        const pilotView = pilotOp ?? crew.find(op => op.id === params.pilotId);
+        const enemy = (pilotView?.role ?? view.viewerRole) === "insurgent" ? "hegemony" : "insurgent";
+        if (military.some(entry => entry.role === enemy && entry.kind === "concealed_stack"))
+          return { kind: "unknown", reason: "concealed_enemy_units" };
+        const hostile = planet.actualController === enemy;
+        let scannerPdbShift = 0;
+        let ignorePilotNavCap = transport.ignorePilotNavCap === true;
+        for (const id of new Set(declared)) {
+          const def = findPossession(catalog, id);
+          for (const mode of def?.modes ?? []) {
+            if (mode.trigger !== "on_detection_check" && mode.trigger !== "passive") continue;
+            for (const effect of mode.effects) {
+              if (effect.kind === "modify_pdb_level" && effect.effectiveOnly) scannerPdbShift += effect.delta;
+              if (effect.kind === "override_rule_flag" && effect.flag === "ignore_pilot_nav_maneuver_cap")
+                ignorePilotNavCap = true;
+            }
+          }
+        }
+        // The main orbit stack excludes the separately projected interception stack.
+        const orbitalUnits = military.flatMap(entry => {
+          if (entry.kind !== "revealed_unit" || entry.role !== enemy || entry.status === "loaded_cargo") return [];
+          const raw = findUnitTemplate(catalog, entry.templateId);
+          const unit = raw && resolveEffectiveUnitTemplate(raw, "province");
+          if (unit?.unitClass === "specialist_ambush") return [];
+          return [{ unitId: entry.unitId, spaceCombat: unit?.spaceCombat ?? entry.spaceCombat ?? 0, isIntercepting: false }];
+        });
+        const profile = buildOrbitalDetectionProfile({
+          maneuver: transport.maneuver, pilotNavigation: pilot.navigation, ignorePilotNavCap,
+          pdbLevel: hostile || planet.pdbStatus === "down" ? planet.pdbLevel : null,
+          pdbStatus: hostile ? planet.pdbStatus : "absent",
+          alreadyDetected: pilotView?.detected === true || crew.some(op => op.detected && flight.survivorIds?.includes(op.id)),
+          scannerMode: catalog.ruleset.corrections.scannerVsLevel0Mode, scannerPdbShift, orbitalUnits,
+          extraColumnShift: flight.extraColumnShift ?? 0,
+        });
+        const counts = { U: 0, D: 0, Dd: 0, E: 0 };
+        const faces = profile.skipped ? 1 : 6;
+        for (let die = 1; die <= faces; die++) {
+          counts[resolveOrbitalDetectionRoll(profile, die, catalog.ruleset.tableOverrides).outcome]++;
+        }
+        const probability = makeFraction(counts.U, faces);
+        return { kind: "exact", value: {
+          breakdown: {
+            title: "Detection Check", baseLabel: `Evasion ${profile.baseEvasion}`, terms: [...profile.shifts],
+            finalColumnOrTarget: profile.skipped ? "Undetected (No Roll)" : profile.finalColumnKey,
+            probability, percentage: fractionToPercentage(probability), notes: profile.skipReason ? [profile.skipReason] : [],
+          },
+          outcomes: { U: probability, D: makeFraction(counts.D, faces),
+            Dd: makeFraction(counts.Dd, faces), E: makeFraction(counts.E, faces) },
+        } };
+      }
 
       let effectiveBaseLevel: PdbLevel = planet.pdbLevel;
       let scannerShiftRight2 = false;

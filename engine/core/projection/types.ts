@@ -121,6 +121,7 @@ export interface ObservedPlanet {
   readonly pdbStatus: PdbStatus;
   readonly popularSurgeEnvironId: EnvironId | null;
   readonly environs: readonly ObservedEnviron[];
+  readonly orbitMilitary?: readonly ObservedMilitaryEntry[];
 }
 
 export interface ObservedDeckSummary {

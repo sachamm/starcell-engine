@@ -155,6 +155,7 @@ export function selectOrbitalBattle(input: {
   readonly interceptionPending: boolean;
   readonly fleetBattleFought: boolean;
   readonly declaration?: Role | "pdb";
+  readonly uncontrolledPdbAttackAllowed?: boolean;
   readonly pdb?: { readonly level: PdbLevel; readonly status: PdbStatus; readonly controller: Role | "neither" };
 }) {
   const { phasingRole, unified, interceptionPending, declaration, pdb } = input;
@@ -163,7 +164,8 @@ export function selectOrbitalBattle(input: {
   const participants = ships.filter(u => unified || u.isIntercepting === interceptionPending);
   const targetKind: "interception" | "pdb" | "open_fleet" =
     interceptionPending ? "interception" : declaration === "pdb" ? "pdb" : "open_fleet";
-  if (targetKind === "pdb" && (!pdb || pdb.controller === phasingRole)) return null;
+  if (targetKind === "pdb" && (!pdb || pdb.controller === phasingRole ||
+      (pdb.controller === "neither" && input.uncontrolledPdbAttackAllowed === false))) return null;
   let attacker = interceptionPending
     ? unified && ships.some(u => u.role === phasingRole && !u.isIntercepting) ? phasingRole : oppositeRole(phasingRole)
     : declaration === "pdb" ? phasingRole : declaration!;
@@ -850,9 +852,9 @@ function markLeader(board: StarSystemBoardState, id: string): StarSystemBoardSta
 }
 
 function applyCasualties(board: StarSystemBoardState, participants: readonly SpaceUnitState[], dead: Set<string>) {
-  const units = { ...board.units }, transports = { ...board.transports }, operatives = { ...board.operatives };
+  const units = { ...board.units };
   const slice = board.province!;
-  const sovereigns = { ...slice.sovereigns }, cargoByCarrier = { ...slice.cargoByCarrier };
+  const cargoByCarrier = { ...slice.cargoByCarrier };
   const pool = { ...slice.economy?.poolRemainingByTemplate };
   for (const id of dead) {
     const u = units[id]!;
@@ -865,26 +867,35 @@ function applyCasualties(board: StarSystemBoardState, participants: readonly Spa
   function replacement(host: string) {
     return participants.find(s => s.role === units[host]!.role && !dead.has(s.unitId) && ordinary(s))?.unitId ?? null;
   }
+  return resolveLostHosts({ ...board, units, province: { ...slice, cargoByCarrier,
+    ...(slice.economy?.poolRemainingByTemplate && { economy: { ...slice.economy, poolRemainingByTemplate: pool } }) } },
+    dead, replacement);
+}
+
+export function resolveLostHosts(board: StarSystemBoardState, dead: ReadonlySet<string>,
+  replacement: (host: string) => string | null): StarSystemBoardState {
+  const transports = { ...board.transports }, operatives = { ...board.operatives };
+  const slice = board.province!;
+  const sovereigns = { ...slice.sovereigns };
   for (const t of Object.values(transports)) {
     if (!t.currentMilitaryUnitId || !dead.has(t.currentMilitaryUnitId)) continue;
     const host = replacement(t.currentMilitaryUnitId);
     transports[t.id] = { ...t, currentMilitaryUnitId: host, ...(!host && {
-      zone: "removed" as const, planetId: null, orbitalStackKind: null, ownerOperativeId: null }) };
+      zone: "removed" as const, environId: null, planetId: null, orbitalStackKind: null, ownerOperativeId: null }) };
   }
   for (const op of Object.values(operatives)) {
     const old = op.currentMilitaryUnitId;
     if (!old || !dead.has(old)) continue;
     const host = replacement(old);
     operatives[op.id] = { ...op, currentMilitaryUnitId: host, ...(!host && {
-      lane: "eliminated" as const, planetId: null, orbitalStackKind: null, transportId: null }) };
+      lane: "eliminated" as const, environId: null, planetId: null, orbitalStackKind: null, transportId: null }) };
   }
   for (const [id, actor] of Object.entries(sovereigns)) {
     if (!actor.currentMilitaryUnitId || !dead.has(actor.currentMilitaryUnitId)) continue;
     const host = replacement(actor.currentMilitaryUnitId);
     sovereigns[id] = { ...actor, currentMilitaryUnitId: host, ...(!host && { status: "removed", orbitalStackKind: null }) };
   }
-  return { ...board, units, operatives, transports, province: { ...slice, cargoByCarrier, sovereigns,
-    ...(slice.economy?.poolRemainingByTemplate && { economy: { ...slice.economy, poolRemainingByTemplate: pool } }) } };
+  return { ...board, operatives, transports, province: { ...slice, sovereigns } };
 }
 
 function endBattle(state: GameState, context: RuleContext, frame: BattleCursor, ships: readonly SpaceUnitState[],
@@ -969,6 +980,7 @@ export const handleProvinceSpaceCombatFrame: FrameHandler<"province_space_combat
       stage === "interception" ? "phasing" : stage === "phasing" ? "opposing" : "pdb");
     if (mandatory && (!box.interceptionStack || box.interceptionStack.battleResolved)) return skip();
     const battle = selectOrbitalBattle({ units: ships, phasingRole: active, unified, interceptionPending: mandatory,
+      uncontrolledPdbAttackAllowed: config.corrections.uncontrolledPdbAttackAllowed ?? true,
       fleetBattleFought: false, declaration: stage === "pdb" ? "pdb" : stage === "opposing" ? oppositeRole(active) : active, pdb });
     if (!battle) {
       if (mandatory && unified) return next({ ...state, board: writeOrbit(board, planetId, new Set(), true,

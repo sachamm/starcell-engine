@@ -9,6 +9,9 @@ import {
   unitCanOccupySurface,
 } from "../../core/unit-resolve.js";
 import type { FrameHandler } from "../contracts.js";
+import { activateDetectionLeg, detectionModifiers } from "./detection.js";
+import { isDetectionOptional } from "../policies/index.js";
+import type { ProvinceFlightFrame } from "../province/orbital-detection.js";
 import { clearDanglingPrisonerGuards } from "../effects/helpers.js";
 import {
   resolveTransportLandingDisposition,
@@ -66,7 +69,7 @@ interface PendingProvinceOrbitReaction {
 }
 
 interface ProvinceReactionRuntimeFrame extends ReactionFrame {
-  readonly provinceSubStage?: "idle" | "await_rake_fire" | "await_fleet_detach";
+  readonly provinceSubStage?: "idle" | "await_rake_fire" | "await_fleet_detach" | "await_detection";
   readonly pendingOrbitReaction?: PendingProvinceOrbitReaction | null;
 }
 
@@ -270,7 +273,7 @@ function finalizeProvinceOrbitTransportLanding(
         orbitalStackKind: null,
         lane: targetLane,
         currentMilitaryUnitId: null,
-        detected: detected || op.detected,
+        detected,
       };
     }
   }
@@ -404,8 +407,23 @@ export const reactionFrameHandler: FrameHandler<"reaction"> = (
   });
 
   if (input.kind === "child_complete") {
-    // Returning from intra-planet transport DetectionFrame during reaction
     const outcome = input.result.payload["outcome"] as "U" | "D" | "Dd" | "E" | undefined;
+    if (isProvince && frame.provinceSubStage === "await_detection") {
+      const pending = frame.pendingOrbitReaction;
+      if (!pending || !outcome || input.result.status !== "completed")
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      if (outcome === "E") {
+        const updated: ProvinceReactionRuntimeFrame = {
+          ...frame, consumedDestinationIds: pending.nextConsumed, usedMoverIds: pending.nextUsed,
+          provinceSubStage: "idle", pendingOrbitReaction: null,
+        };
+        return promptNextReactionOrComplete(clearDanglingPrisonerGuards(state), updated,
+          remainingDestinations.filter(id => id !== pending.destinationEnvironId));
+      }
+      return finalizeProvinceOrbitTransportLanding(state, frame, pending, remainingDestinations,
+        outcome === "D" || outcome === "Dd", board.transports[pending.transportId!]!.damaged);
+    }
+    // Returning from intra-planet transport DetectionFrame during reaction
     const survivorIds =
       (input.result.payload["survivorIds"] as readonly OperativeId[] | undefined) ?? [];
     const destId = frame.currentDestinationId;
@@ -1148,11 +1166,19 @@ export const reactionFrameHandler: FrameHandler<"reaction"> = (
 
         const alreadyDetected =
           op.detected || passengerIds.some((pid) => nextOps[pid]?.detected === true);
+        const flight = {
+          role: frame.reactingRole, planetId: destEnv.planetId, transportId, pilotId: operativeId,
+          survivorIds: [operativeId, ...passengerIds],
+          declaredItemIds: (input.action.payload["declaredItemIds"] as readonly string[] | undefined) ?? [],
+        };
+        const mods = detectionModifiers(state, flight, services);
         const detProfile = buildOrbitalDetectionProfile({
           maneuver: transportDef.maneuver,
           pilotNavigation: opDef.navigation,
-          ignorePilotNavCap: transportDef.ignorePilotNavCap ?? false,
-          pdbLevel: planet.pdbLevel,
+          ignorePilotNavCap: transportDef.ignorePilotNavCap || mods.ignorePilotNavCap,
+          scannerPdbShift: mods.effectivePdbDelta,
+          extraColumnShift: mods.extraColumnShift,
+          pdbLevel: controller === phasingRole || planet.pdbStatus === "down" ? planet.pdbLevel : null,
           pdbStatus: controller === phasingRole ? planet.pdbStatus : "absent",
           alreadyDetected,
           scannerMode: config.corrections.scannerVsLevel0Mode,
@@ -1182,11 +1208,23 @@ export const reactionFrameHandler: FrameHandler<"reaction"> = (
             frame,
             pending,
             remainingDestinations,
-            alreadyDetected,
+            false,
             transport.damaged,
           );
         }
+        if (isDetectionOptional(config)) {
+          const { frameId, allocators } = allocateFrameId(board, "react_detect");
+          const child: ProvinceFlightFrame = {
+            ...flight, frameId, kind: "province_transit_interrupt", leg: "departure",
+            accumulatedDamage: Number(transport.damaged),
+          };
+          const parent: ProvinceReactionRuntimeFrame = {
+            ...frame, provinceSubStage: "await_detection", pendingOrbitReaction: pending,
+          };
+          return { state: { ...state, board: { ...board, allocators } }, step: { kind: "push", parent, child } };
+        }
 
+        state = activateDetectionLeg(state, flight, services);
         const roll = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "detection" });
         const detRes = resolveOrbitalDetectionRoll(detProfile, roll.value, config.tableOverrides);
         let nextState: GameState = { ...state, rng: roll.next };
@@ -1256,7 +1294,7 @@ export const reactionFrameHandler: FrameHandler<"reaction"> = (
           );
         }
 
-        const isDetected = alreadyDetected || finalOutcome === "D" || finalOutcome === "Dd";
+        const isDetected = finalOutcome === "D" || finalOutcome === "Dd";
         if (detRes.specialAttack && maxDetachmentStrength > 0) {
           const prompted = makePrompt(nextState, frame.reactingRole, "space.fleetDetachAttack", {
             planetId: destEnv.planetId,

@@ -13,7 +13,7 @@ import {
   type MilitaryPresenceCategory,
 } from "../planet-control.js";
 import type { PlanetState, StarSystemBoardState, UnitState } from "../state.js";
-import { projectEnvironMilitary, type AliasFn } from "./military.js";
+import { projectEnvironMilitary, projectMilitaryEntries, type AliasFn } from "./military.js";
 import { projectEnvironMissionGroups } from "./missions.js";
 import { projectEnvironOperatives } from "./operatives.js";
 import type { ObservedEnviron, ObservedPlanet } from "./types.js";
@@ -115,6 +115,13 @@ export function projectPlanets(
       pdbStatus: planet.pdbStatus,
       popularSurgeEnvironId: planet.popularSurgeEnvironId,
       environs,
+      ...(isProvince && {
+        orbitMilitary: projectMilitaryEntries(
+          Object.values(board.units).filter(unit => unit.status === "in_orbit" &&
+            unit.planetId === planet.id && unit.orbitalStackKind !== "interception"),
+          planet.id, viewerRole, { ...options, isProvince },
+        ),
+      }),
     };
   });
 }

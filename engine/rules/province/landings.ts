@@ -12,7 +12,9 @@ import {
 import type { FrameHandler } from "../contracts.js";
 import { clearDanglingPrisonerGuards } from "../effects/helpers.js";
 import {
+  resolveCauseReassignmentHost,
   resolvePostBlockadeAttachmentDisposition,
+  unitCanHostMilitaryAttachments,
   resolveTransportLandingDisposition,
   validateAttachmentPartition,
   type PartitionAttachment,
@@ -846,10 +848,23 @@ function finalizeOrbitalLandingAfterRaking(
     }
   }
 
+  const sovereigns = { ...(board as ProvinceBoard).province.sovereigns };
+  const landedHosts = landedPartitionUnits.filter(unitCanHostMilitaryAttachments);
+  const hosts = landedHosts.length ? landedHosts : blockedPartitionUnits.filter(unitCanHostMilitaryAttachments);
+  for (const [id, actor] of Object.entries(sovereigns)) {
+    const old = actor.currentMilitaryUnitId;
+    if (actor.status !== "summoned" || !old || !pending.landingUnitIds.includes(old)) continue;
+    const host = resolveCauseReassignmentHost(3, hosts, old);
+    sovereigns[id] = host.ok ? { ...actor, currentMilitaryUnitId: host.hostId,
+      ...(landedHosts.length > 0 && { location: { kind: "environ" as const, environId: pending.targetEnvironId },
+        orbitalStackKind: null }) } : { ...actor, status: "removed", currentMilitaryUnitId: null, orbitalStackKind: null };
+  }
+
   let nextState: GameState = clearDanglingPrisonerGuards({
     ...state,
     board: {
       ...board,
+      ...(board.province?.sovereigns && { province: { ...board.province, sovereigns } }),
       units: nextUnits,
       operatives: nextOps,
       transports: nextTransports,

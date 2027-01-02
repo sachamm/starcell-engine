@@ -352,6 +352,11 @@ function interrupt(state: GameState, frame: Parent, flight: Flight, leg: "depart
   const alloc = allocateId(state, "frame", orbital ? "province_intercept" : "province_interrupt");
   const parent = { ...frame, flight, leg, frozenEscortedPrisonerIds: flight.frozenEscortedPrisonerIds };
   const child = { ...flight, leg, frameId: alloc.id,
+    ...(!orbital && {
+      role: flight.moverRole, survivorIds: flight.operativeIds,
+      accumulatedDamage: flight.transportId && state.board?.transports[flight.transportId]?.damaged ? 1 : 0,
+      ...(!flight.transportId && { targetUnitIds: flight.unitIds }),
+    }),
     kind: orbital ? "province_orbital_intercept" as const : "province_transit_interrupt" as const,
     planetId: endpoint.kind === "space_origin" ? null : endpoint.planetId,
   };
@@ -370,6 +375,7 @@ function depart(state: GameState, frame: Parent, context: Context, kind: Flight[
   const province: Province = board.province!;
   const role = province.clock.activeRole;
   const mover = order.mover ?? order;
+  if (kind === "space.recoverDrift" && (mover.declaredItemIds?.length ?? 0) > 0) return fault(state);
   const ship = mover.transportId ? board.transports[mover.transportId] : undefined;
   const unitIds = (mover.unitIds ?? []).filter(id => !order.cargoAssignments?.some(a => a.groundUnitId === id));
   const first = ship ?? board.units[unitIds[0] ?? ""];
@@ -785,6 +791,8 @@ function handleMovement(state: GameState, frame: Parent, services: HandlerServic
     const survivors = flight.unitIds.filter(id => state.board!.units[id]?.status === "in_transit");
     if (flight.unitIds.length && !survivors.length) return resume(expire(state, flight, context), frame, context);
     const remaining = { ...flight, unitIds: survivors,
+      frozenEscortedPrisonerIds: flight.frozenEscortedPrisonerIds.filter(id =>
+        state.board!.operatives[id]?.lane === "in_transit"),
       operativeIds: flight.operativeIds.filter(id => state.board!.operatives[id]?.lane === "in_transit"),
       transportIds: flight.transportIds.filter(id => state.board!.transports[id]?.zone === "in_transit") };
     if (flight.transportId && !remaining.transportIds.length) return resume(expire(state, flight, context), frame, context);
