@@ -20,7 +20,12 @@ import type {
 import { resolvePolicies } from "../rules/policies/index.js";
 import { getHqCooldownConfig } from "../rules/queries/hq-config.js";
 import { isCourierTransitIrreversiblyInterrupted } from "../rules/queries/hq-facts.js";
-import { createStarSystemAiAgent, type AiPersonality } from "./profiles.js";
+import {
+  createProvinceAiAgent,
+  createStarSystemAiAgent,
+  type AiPersonality,
+} from "./profiles.js";
+import { ProvinceHeuristicAgentV2 } from "./province-agent.js";
 import { ProvinceBeliefTracker } from "./province-belief.js";
 import {
   adaptV1Agent,
@@ -39,7 +44,8 @@ import {
 export type WorkerAiAgentKind =
   | "uniform_random_v2"
   | "aggressive_random_v2"
-  | "star_system_heuristic";
+  | "star_system_heuristic"
+  | "province_heuristic_v2";
 
 export type WorkerAiRequest =
   | {
@@ -225,6 +231,14 @@ export function createWorkerAiRuntime(): WorkerAiRuntime {
               ...(request.agentId !== undefined ? { id: request.agentId } : {}),
               role: roleSetup.role,
             });
+          } else if (agentKind === "province_heuristic_v2") {
+            created = createProvinceAiAgent({
+              ...(request.agentId !== undefined ? { id: request.agentId } : {}),
+              role: roleSetup.role,
+              agentSeed: request.agentSeed,
+              difficulty: cfg.difficulty,
+              ...(request.personality !== undefined ? { personality: request.personality } : {}),
+            });
           } else {
             const v1 = createStarSystemAiAgent({
               ...(request.agentId !== undefined ? { id: request.agentId } : {}),
@@ -242,7 +256,9 @@ export function createWorkerAiRuntime(): WorkerAiRuntime {
           profile = cfg;
           agentSeed = request.agentSeed;
 
-          if (rules.ruleset.tier === "province") {
+          if (created instanceof ProvinceHeuristicAgentV2) {
+            provinceBelief = created.getProvinceBeliefTracker();
+          } else if (rules.ruleset.tier === "province") {
             provinceBelief = new ProvinceBeliefTracker(roleSetup.role, {
               agentSeed: request.agentSeed,
             });
@@ -278,7 +294,11 @@ export function createWorkerAiRuntime(): WorkerAiRuntime {
             request.sampleIndex ?? 0,
           );
           agent.observe(request.batch, ctx);
-          if (provinceBelief !== null && request.batch.snapshot !== undefined) {
+          if (
+            provinceBelief !== null &&
+            !(agent instanceof ProvinceHeuristicAgentV2) &&
+            request.batch.snapshot !== undefined
+          ) {
             provinceBelief.update(
               request.batch.snapshot,
               publicRules.catalog,
@@ -380,7 +400,7 @@ export function createWorkerAiRuntime(): WorkerAiRuntime {
             request.sampleIndex ?? 0,
           );
           agent.restore(request.snapshot, request.tail, request.tailDecisions, ctx);
-          if (provinceBelief !== null) {
+          if (provinceBelief !== null && !(agent instanceof ProvinceHeuristicAgentV2)) {
             if (
               request.provinceBeliefContinuation !== undefined &&
               request.provinceBeliefContinuation !== null

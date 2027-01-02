@@ -811,6 +811,104 @@ export class StarSystemHeuristicAgent implements StarSystemAgent {
         return 2;
       }
 
+      // Safe Province fallback scoring for V1 bridge callers (Tier 1/3 behavior unchanged)
+      case "hq.setupSelect": {
+        if (environId !== null) {
+          const stats = findEnvironDefSize(catalog, environId);
+          return stats.size * 3 + stats.coupRating * 2;
+        }
+        return 4;
+      }
+
+      case "hq.initiateRelocation": {
+        if (isPassAction(action)) {
+          return observed.secretBaseRevealed ? -10 : 8;
+        }
+        return observed.secretBaseRevealed ? 16 : 2;
+      }
+
+      case "hq.sweep": {
+        return isPassAction(action) ? 0 : w.searchSuccessWeight * 0.8 + 4;
+      }
+
+      case "province.purchaseUnits": {
+        if (isPassAction(action)) {
+          return 0;
+        }
+        const purchases = Array.isArray(p["purchases"]) ? p["purchases"].length : 0;
+        return purchases > 0 ? 6 + purchases * 3 : 4;
+      }
+
+      case "province.upgradePdb": {
+        return isPassAction(action) ? 1 : w.baseControlWeight * 0.6;
+      }
+
+      case "province.deployReinforcements": {
+        if (isPassAction(action)) {
+          return -2;
+        }
+        if (environId !== null) {
+          const found = findObservedEnviron(observed, environId);
+          if (found !== null) {
+            return this.#scoreMissionEnvironUtility(found.planet, found.environ, catalog) * 0.4 + 6;
+          }
+        }
+        return 6;
+      }
+
+      case "province.repairPossession": {
+        return isPassAction(action) ? 1 : w.operativePreservationWeight * 0.6;
+      }
+
+      case "province.summonSovereign": {
+        return isPassAction(action) ? 0 : w.baseControlWeight * 0.8;
+      }
+
+      case "province.orbitalRescue": {
+        return isPassAction(action) ? 0 : w.operativePreservationWeight * 0.9;
+      }
+
+      case "space.recoverDrift": {
+        return isPassAction(action) ? 0 : 12;
+      }
+
+      case "space.nameLeader": {
+        const leaderId = asString(p["leaderId"]);
+        if (leaderId === null) return 0;
+        const charDef = catalog.characters.find((c) => c.id === leaderId);
+        return (charDef?.leadership ?? 1) * 8 + 2;
+      }
+
+      case "space.move":
+      case "space.hyperjump":
+      case "space.interceptEntryExit":
+      case "space.interceptStationary":
+      case "space.declareBattle":
+      case "space.fleetDetachAttack":
+      case "space.rakeFire":
+      case "landing.surfaceMove":
+      case "landing.blockadeSelect":
+      case "landing.determinedAssault": {
+        if (isPassAction(action)) {
+          return 1;
+        }
+        if (environId !== null) {
+          const ownStr = this.#estimateEnvironStrength(observed, environId, this.role);
+          const oppStr = this.#estimateEnvironStrength(observed, environId, opponentRole);
+          return 4 + (ownStr - oppStr) * 2;
+        }
+        return 4;
+      }
+
+      case "space.combatPosture":
+      case "space.allocateLosses":
+      case "space.reorganizeOrbit":
+      case "space.loadTransport":
+      case "space.unloadTransport":
+      case "space.transferCharacters": {
+        return isPassAction(action) ? 1 : 3;
+      }
+
       default: {
         return isPassAction(action) ? 0 : 2;
       }

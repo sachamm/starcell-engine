@@ -11,6 +11,11 @@ import {
   StarSystemHeuristicAgent,
   type HeuristicWeightProfile,
 } from "./heuristic-agent.js";
+import {
+  ProvinceHeuristicAgentV2,
+  type ProvinceForwardModelHooks,
+} from "./province-agent.js";
+import { DEFAULT_WORK_BUDGETS, type AiProfileConfig } from "./v2/types.js";
 
 export type AiDifficulty = "novice" | "standard" | "veteran" | "expert";
 
@@ -250,5 +255,61 @@ export function createStarSystemAiAgent(
     seed: options.seed,
     weights,
     tieBreakNoise,
+  });
+}
+
+export interface CreateProvinceAiAgentOptions {
+  readonly id?: string;
+  readonly role: Role;
+  readonly agentSeed?: string;
+  readonly difficulty?: AiDifficulty;
+  readonly personality?: AiPersonality;
+  readonly maxEnumerateCandidates?: number;
+  readonly forwardModel?: ProvinceForwardModelHooks;
+}
+
+export const PROVINCE_AI_DIFFICULTY_REGISTRY: Readonly<Record<AiDifficulty, AiDifficultyMeta>> = {
+  novice: AI_DIFFICULTY_META[0]!,
+  standard: AI_DIFFICULTY_META[1]!,
+  veteran: AI_DIFFICULTY_META[2]!,
+  expert: AI_DIFFICULTY_META[3]!,
+};
+
+export const PROVINCE_AI_PERSONALITY_REGISTRY: Readonly<Record<AiPersonality, AiPersonalityMeta>> = {
+  balanced: AI_PERSONALITY_META[0]!,
+  iron_garrison: AI_PERSONALITY_META[1]!,
+  hunter_killer: AI_PERSONALITY_META[2]!,
+  political_technocrat: AI_PERSONALITY_META[3]!,
+  shadow_cell: AI_PERSONALITY_META[4]!,
+  mass_uprising: AI_PERSONALITY_META[5]!,
+  strike_vanguard: AI_PERSONALITY_META[6]!,
+};
+
+export function resolveProvinceAiProfileConfig(
+  difficulty: AiDifficulty = "standard",
+  personality: AiPersonality = "balanced",
+): AiProfileConfig {
+  return {
+    difficulty,
+    budget: DEFAULT_WORK_BUDGETS[difficulty],
+    params: { personality },
+  };
+}
+
+export function createProvinceAiAgent(
+  options: CreateProvinceAiAgentOptions,
+): ProvinceHeuristicAgentV2 {
+  const difficulty: AiDifficulty = options.difficulty ?? "standard";
+  const personality: AiPersonality = options.personality ?? "balanced";
+  return new ProvinceHeuristicAgentV2({
+    ...(options.id !== undefined ? { id: options.id } : {}),
+    role: options.role,
+    difficulty,
+    personality,
+    ...(options.agentSeed !== undefined ? { agentSeed: options.agentSeed } : {}),
+    ...(options.maxEnumerateCandidates !== undefined
+      ? { maxEnumerateCandidates: options.maxEnumerateCandidates }
+      : {}),
+    ...(options.forwardModel !== undefined ? { forwardModel: options.forwardModel } : {}),
   });
 }
