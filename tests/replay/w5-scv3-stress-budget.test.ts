@@ -977,7 +977,7 @@ test("admitted HQ sequence counts project the active tail across save and restor
   }
 });
 
-test("combat round boundary distinguishes the generic codec from live frame admission", t => {
+test("combat round boundary distinguishes the generic codec from live frame admission", () => {
   for (const round of [199, 200, 201, 300]) {
     const result = handleOperativeCombatFrame(initial, {
       kind: "operative_combat", frameId: "combat_1", source: "squad", environId: "env_01",
@@ -988,10 +988,7 @@ test("combat round boundary distinguishes the generic codec from live frame admi
       itemResponseResolvedThisRound: false, consecutiveNonProgressRounds: 99,
     }, kernel, { kind: "enter" });
     if (round <= 200) assert.equal(result.step.kind, "await");
-    else if (result.step.kind !== "fault") {
-      assert.equal(result.step.kind, "await");
-      t.diagnostic("Live handler admitted round " + round + " despite the 200-round limit.");
-    }
+    else assert.equal(result.step.kind, "complete", `Expected live handler to terminate round ${round} (> 200)`);
   }
 });
 
@@ -1072,7 +1069,7 @@ test("dense transfer history and both 125-square ledgers measure actual uncompre
   assert.deepEqual(saved.startOfTurnMilitaryUnitIdsByActor, startOfTurnMilitaryUnitIdsByActor);
 });
 
-test("last allocatable modifier preserves expiry and canonical mission filters in the live interpreter", t => {
+test("last allocatable modifier preserves expiry and canonical mission filters in the live interpreter", () => {
   for (const missionCodeFilter of [["S", "H"], ["I", "D"]] as const) {
     const state = { ...initial, board: { ...initial.board, operatives: { [op.id]: op },
       allocators: { ...initial.board.allocators, nextEntitySeq: max - 1 } } };
@@ -1087,8 +1084,7 @@ test("last allocatable modifier preserves expiry and canonical mission filters i
     assert.equal(m.expiresAtTurn, 2);
     assert.equal(m.expiresAtPhase, state.phase);
     assert.deepEqual(m.missionCodeFilter, [...missionCodeFilter].sort());
-    assert.deepEqual(m.searcherKinds?.toSorted(), ["military", "operative"]);
-    if (m.searcherKinds![0] !== "military") t.diagnostic("Interpreter leaves searcherKinds in input order.");
+    assert.deepEqual(m.searcherKinds, ["military", "operative"]);
   }
 });
 

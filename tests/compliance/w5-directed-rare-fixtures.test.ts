@@ -2114,50 +2114,27 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
     );
     const sovReq = sovHost.getWireDecisionRequest("insurgent");
     assert.equal(sovReq?.kind, "province.summonSovereign");
-    // Production finding (engine/core/host.ts:4146): `#projectV2Snapshot` omits `sovereigns: projected.sovereigns`
-    // from `ObservedStateV2`, so `provinceSovereigns(view, role)` in `engine/rules/legal/province.ts:668` returns `[]`
-    // and live `LocalGameHost.submitSessionDecision` rejects `province.summonSovereign` with `INVALID_ACTION`.
-    // Verify: (a) live host omits `sovereigns` on V2 snapshot and rejects submission, (b) `legalForProvince` accepts
-    // the payload when `sovereigns` is present, and (c) `applySovereignGrant` executes cleanly on the live snapshot!
-    const sovView = sovHost.getRoleView("insurgent");
     const sovObsV2 = sovHost.getObservedStateV2("insurgent");
-    assert.equal(sovObsV2.sovereigns, undefined);
-    const sovViewWithSov = {
-      ...sovView.observed,
-      province: {
-        ...sovObsV2,
-        sovereigns: {
-          sov_home_elder: {
-            status: "summoned",
-            controller: "insurgent" as const,
-            location: { kind: "environ" as const, environId: "env_home_u" },
-            currentMilitaryUnitId: null,
-          },
-        },
+    assert.ok(Array.isArray(sovObsV2.sovereigns), "ObservedStateV2 must project sovereigns array");
+    assert.ok(
+      sovObsV2.sovereigns.some((s) => s.sovereignId === "sov_home_elder" && s.activeRole === "insurgent" && s.activated),
+      "Projected sovereigns must include summoned sov_home_elder",
+    );
+    submitLive(
+      sovHost,
+      "insurgent",
+      "province.summonSovereign",
+      {
+        role: "insurgent",
+        sovereignId: "sov_home_elder",
+        environId: "env_home_u",
+        purchases: [{ unitTemplateId: "tpl_ins_militia", count: 1 }],
       },
-    };
-    const sovLegal = createIntentKernel().legalFor(
-      sovViewWithSov as unknown as typeof sovView.observed,
-      { role: "insurgent", kind: "province.summonSovereign", promptId: "chk", context: sovReq!.context },
-      sovView.catalog,
+      sovCamp,
+      sovRules,
+      coveredKinds,
     );
-    assert.equal(sovLegal.mode, "composed");
-    const builtGrant = sovLegal.builder.build({
-      role: "insurgent",
-      sovereignId: "sov_home_elder",
-      environId: "env_home_u",
-      purchases: [{ unitTemplateId: "tpl_ins_militia", count: 1 }],
-    });
-    assert.ok(builtGrant !== null, "legalForProvince must accept valid province.summonSovereign when sovereigns is projected");
-    const grantedBoard = applySovereignGrant(
-      sovHost.getStateSnapshot().board as Parameters<typeof applySovereignGrant>[0],
-      { campaign: sovCamp, ruleset: compileRuleset(sovRules) },
-      sovHost.getStateSnapshot().scenarioId,
-      [{ unitTemplateId: "tpl_ins_militia", count: 1 }],
-    );
-    assert.ok(grantedBoard !== undefined, "applySovereignGrant must succeed on live snapshot");
-    assert.equal(checkStateInvariants({ ...sovHost.getStateSnapshot(), board: grantedBoard }).ok, true);
-    coveredKinds.add("province.summonSovereign");
+    assert.equal(checkStateInvariants(sovHost.getStateSnapshot()).ok, true);
 
     // 4. rebellion.purchase (widened Province kind via rebellion_spawn frame)
     const { host: rebHost, campaign: rebCamp, ruleset: rebRules } = createLiveProvinceHost(
