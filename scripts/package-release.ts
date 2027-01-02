@@ -318,6 +318,53 @@ function countFilesRecursive(dir: string): number {
   return count;
 }
 
+export const DESKTOP_CSP_META = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'\">";
+
+export function injectDesktopCsp(html: string): string {
+  const head = /<head\b[^>]*>/i.exec(html);
+  if (!head || /<(?:script|link)\b/i.test(html.slice(0, head.index))) throw new Error("Missing or late desktop head");
+  const offset = head.index + head[0].length;
+  return html.slice(0, offset) + "\n    " + DESKTOP_CSP_META + html.slice(offset);
+}
+
+const WINDOWS_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$)(?:\..*)?$/i;
+
+export function validateCloudDir(name: string): string {
+  if (!name || /[\\/:<>"|?*\x00-\x1f]|\.\.|[. ]$/.test(name) || WINDOWS_RESERVED_RE.test(name)) {
+    throw new Error("Campaign productName must be a safe directory name");
+  }
+  return name;
+}
+
+export function configureAutoCloud(json: string, name: string): string {
+  const starcellCloudDir = validateCloudDir(name);
+  const config = JSON.parse(json) as { autoCloud: { rootOverrides: { path: string }[] } };
+  for (const override of config.autoCloud.rootOverrides) override.path = starcellCloudDir + "/saves";
+  return JSON.stringify(config, null, 2) + "\n";
+}
+
+export function checkReleaseProvenance(campaignDir: string, schemaVersion: string, hasAssets: boolean) {
+  // Data-only sandboxes have neither an assets path nor a provenance log.
+  if (!hasAssets) return { ok: true, assetCount: 0, rowCount: 0, errors: [] };
+  const result = schemaVersion === "0.2.0"
+    ? runProvenanceCheck(campaignDir, { checkOrphans: true })
+    : runProvenanceCheck(campaignDir);
+  if (!result.ok) throw new Error("Provenance check failed:\n  - " + result.errors.join("\n  - "));
+  return result;
+}
+
+export async function launchProvince(page: Page, aiFirst = false): Promise<void> {
+  const setup = page.getByTestId("scenario-setup-modal");
+  await setup.getByRole("tab", { name: /Province/i }).click();
+  const scenario = setup.locator(".sp-launch-select:enabled").first();
+  await scenario.waitFor({ timeout: 5000 });
+  await scenario.click();
+  if (aiFirst) await setup.locator('.sp-faction-pick[data-role="insurgent"]').click();
+  await setup.locator(".sp-launch-footer .sp-btn-primary").click();
+  await setup.waitFor({ state: "hidden" });
+  await page.getByTestId("turn-indicator").waitFor();
+}
+
 export async function packageCampaignRelease(options: CliOptions): Promise<void> {
   const engineRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const { campaignDir, outDir, skipScreenshots } = options;
@@ -334,12 +381,7 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
   const hasAssetsDir =
     packRes.value.manifest.paths.assets !== undefined ||
     existsSync(path.join(campaignDir, "assets"));
-  const provRes = hasAssetsDir
-    ? runProvenanceCheck(campaignDir)
-    : { ok: true, assetCount: 0, rowCount: 0, errors: [] };
-  if (!provRes.ok) {
-    throw new Error(`Provenance check failed:\n  - ${provRes.errors.join("\n  - ")}`);
-  }
+  const provRes = checkReleaseProvenance(campaignDir, packRes.value.manifest.schemaVersion, hasAssetsDir);
   const deckRes = runDeckBalanceCheck(campaignDir);
   if (!deckRes.ok) {
     throw new Error(`Deck balance check failed:\n  - ${deckRes.errors.join("\n  - ")}`);
@@ -347,6 +389,7 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
 
   const campaign = packRes.value;
   const manifest = campaign.manifest;
+  const starcellCloudDir = validateCloudDir(manifest.name);
   const webDir = path.join(outDir, "web");
   const desktopOutDir = path.join(outDir, "desktop");
   const steamAssetsDir = path.join(outDir, "steam-assets");
@@ -377,6 +420,9 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
   });
   cpSync(webDir, path.join(desktopOutDir, "web"), { recursive: true });
 
+  const indexPath = path.join(desktopOutDir, "web", "index.html");
+  writeFileSync(indexPath, injectDesktopCsp(readFileSync(indexPath, "utf8")));
+
   const desktopPkgPath = path.join(desktopOutDir, "package.json");
   const desktopPkg = JSON.parse(readFileSync(desktopPkgPath, "utf8")) as Record<string, unknown>;
   const safeId = manifest.id.toLowerCase().replace(/[^a-z0-9-]/g, "-");
@@ -389,10 +435,7 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
   writeFileSync(desktopPkgPath, `${JSON.stringify(desktopPkg, null, 2)}\n`, "utf8");
 
   const cloudCfgPath = path.join(desktopOutDir, "steam", "steam_cloud_config.json");
-  if (existsSync(cloudCfgPath)) {
-    const updatedCloudCfg = readFileSync(cloudCfgPath, "utf8").replaceAll("starcell-campaign", safeId);
-    writeFileSync(cloudCfgPath, updatedCloudCfg, "utf8");
-  }
+  writeFileSync(cloudCfgPath, configureAutoCloud(readFileSync(cloudCfgPath, "utf8"), starcellCloudDir));
 
   writeFileSync(
     path.join(desktopOutDir, "THIRD_PARTY_LICENSES.txt"),
@@ -526,23 +569,26 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
           pageErrors: pageErrors.length,
         });
 
-        // Screenshot 3: Tactical Star System map with Guided Tutorial coach
-        await page.getByRole("button", { name: /Close|Back/i }).first().click();
-        await page.getByRole("button", { name: /Guided Tutorial/i }).click();
-        await page.getByTestId("scenario-briefing-modal").waitFor({ state: "visible" });
-        await page
-          .getByTestId("scenario-briefing-modal")
-          .getByRole("button", { name: /Tutorial|Deploy/i })
-          .first()
-          .click();
-        await page.getByTestId("tutorial-overlay").waitFor({ state: "visible" });
+        const tutorial = page.getByRole("button", { name: /Guided Tutorial/i }).first();
+        await page.getByTestId("scenario-setup-modal").getByRole("button", { name: /^Back$|^Close$/i }).first().click();
+        const hasTutorial = campaign.scenarios.some(s => s.ruleset.tier === "star_system") &&
+          await tutorial.isVisible() && await tutorial.isEnabled();
+        if (hasTutorial) {
+          await tutorial.click();
+          await page.getByTestId("scenario-briefing-modal").getByRole("button", { name: /Tutorial|Deploy/i }).first().click();
+          await page.getByTestId("tutorial-overlay").waitFor();
+        } else {
+          await page.getByRole("button", { name: /New Operation/i }).click();
+          await launchProvince(page);
+        }
+        const third = hasTutorial ? "screenshot_03_tactical_tutorial" : "screenshot_03_province_operations";
         await page.waitForTimeout(450);
-        const s3Imgs = await assertPageHealthy(page, "screenshot_03_tactical_tutorial");
-        const s3Path = path.join(steamAssetsDir, "screenshot_03_tactical_tutorial.png");
+        const s3Imgs = await assertPageHealthy(page, third);
+        const s3Path = path.join(steamAssetsDir, third + ".png");
         await page.screenshot({ path: s3Path, type: "png" });
         steamAssets.push(recordAsset(outDir, s3Path, 1920, 1080));
         screenshotHealth.push({
-          file: "steam-assets/screenshot_03_tactical_tutorial.png",
+          file: "steam-assets/" + third + ".png",
           imgCount: s3Imgs,
           consoleErrors: consoleErrors.length,
           pageErrors: pageErrors.length,
@@ -604,6 +650,7 @@ export async function packageCampaignRelease(options: CliOptions): Promise<void>
       units: campaign.units.length,
       missions: campaign.missions.length,
       scenarios: campaign.scenarios.length,
+      provinceScenarioIds: campaign.scenarios.filter(s => s.ruleset.tier === "province").map(s => s.id),
       playableStarSystemScenarios: campaign.scenarios.filter((s) => s.ruleset.tier === "star_system").length,
     },
     validation: {

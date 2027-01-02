@@ -18,6 +18,10 @@ export const ALLOWED_LICENSES: ReadonlySet<string> = new Set([
   "ISC",
 ]);
 
+const DESKTOP_BUILD_LICENSES = new Set([
+  ...ALLOWED_LICENSES, "BlueOak-1.0.0", "Python-2.0", "WTFPL", "CC0-1.0", "Zlib", "Unlicense",
+]);
+
 const BANNED_LICENSE_RE = /\b(?:MPL|LGPL|GPL|AGPL)(?:-[0-9.]+(?:-only|-or-later)?)?\b/i;
 const BANNED_PACKAGE_NAMES: ReadonlySet<string> = new Set(["axe-core"]);
 
@@ -237,14 +241,14 @@ function parseSpdxExpression(expression: string): SpdxAst | null {
   return ast;
 }
 
-function evaluateSpdxAst(ast: SpdxAst): boolean {
+function evaluateSpdxAst(ast: SpdxAst, allowed = ALLOWED_LICENSES): boolean {
   switch (ast.kind) {
     case "id":
-      return ALLOWED_LICENSES.has(ast.value);
+      return allowed.has(ast.value);
     case "or":
-      return evaluateSpdxAst(ast.left) || evaluateSpdxAst(ast.right);
+      return evaluateSpdxAst(ast.left, allowed) || evaluateSpdxAst(ast.right, allowed);
     case "and":
-      return evaluateSpdxAst(ast.left) && evaluateSpdxAst(ast.right);
+      return evaluateSpdxAst(ast.left, allowed) && evaluateSpdxAst(ast.right, allowed);
   }
 }
 
@@ -271,7 +275,7 @@ function extractPackageName(pkgPath: string, entry: Record<string, unknown>): st
   return pkgPath;
 }
 
-export function checkLockfileLicenses(lockfileData: unknown): {
+export function checkLockfileLicenses(lockfileData: unknown, scope: "root" | "desktop" = "root"): {
   readonly checkedCount: number;
   readonly violations: readonly LicenseViolation[];
 } {
@@ -337,7 +341,9 @@ export function checkLockfileLicenses(lockfileData: unknown): {
       continue;
     }
 
-    if (!isLicenseExpressionAllowed(rawLicense)) {
+    const buildOnly = scope === "desktop" && pkgPath !== "" && entry["dev"] === true && !entry["devOptional"];
+    const ast = parseSpdxExpression(rawLicense);
+    if (!ast || BANNED_LICENSE_RE.test(rawLicense) || !evaluateSpdxAst(ast, buildOnly ? DESKTOP_BUILD_LICENSES : ALLOWED_LICENSES)) {
       const copyleftNote = BANNED_LICENSE_RE.test(rawLicense)
         ? " (copyleft license banned by ADR 0003 D10)"
         : "";
@@ -370,7 +376,14 @@ export function runLicenseCheck(rootDir: string): {
     };
   }
   const parsed: unknown = JSON.parse(readFileSync(lockPath, "utf8"));
-  return checkLockfileLicenses(parsed);
+  const root = checkLockfileLicenses(parsed);
+  const desktopPath = path.resolve(rootDir, "desktop/package-lock.json");
+  if (!existsSync(desktopPath)) return root;
+  const desktop = checkLockfileLicenses(JSON.parse(readFileSync(desktopPath, "utf8")), "desktop");
+  return {
+    checkedCount: root.checkedCount + desktop.checkedCount,
+    violations: [...root.violations, ...desktop.violations.map(v => ({ ...v, packagePath: "desktop/" + v.packagePath }))],
+  };
 }
 
 const isMain =

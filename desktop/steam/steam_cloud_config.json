@@ -6,23 +6,23 @@
       {
         "os": "windows",
         "root": "WinAppDataRoaming",
-        "path": "starcell-campaign/saves",
+        "path": "Starcell Campaign/saves",
         "pattern": "*.json"
       },
       {
         "os": "linux",
         "root": "LinuxXdgConfigHome",
-        "path": "starcell-campaign/saves",
+        "path": "Starcell Campaign/saves",
         "pattern": "*.json"
       },
       {
         "os": "macos",
         "root": "MacAppSupport",
-        "path": "starcell-campaign/saves",
+        "path": "Starcell Campaign/saves",
         "pattern": "*.json"
       }
     ],
-    "quotaBytes": 104857600,
+    "quotaBytes": 150994944,
     "maxFiles": 64
   }
 }

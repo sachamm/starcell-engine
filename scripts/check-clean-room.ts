@@ -406,7 +406,8 @@ export function scanContentForCleanRoomViolations(
   if (
     lowerNormalizedPath.endsWith(".json") &&
     lowerNormalizedPath !== "package.json" &&
-    lowerNormalizedPath !== "package-lock.json"
+    lowerNormalizedPath !== "package-lock.json" &&
+    lowerNormalizedPath !== "desktop/package-lock.json"
   ) {
     try {
       const parsed: unknown = JSON.parse(content);
