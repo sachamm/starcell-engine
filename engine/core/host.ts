@@ -299,11 +299,16 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
       substituteTemplates: campaign.substituteTemplates ?? [],
       ...(campaign.substituteCapsByRole && { substituteCapsByRole: campaign.substituteCapsByRole }),
       populationHomeworlds: campaign.galaxy.populationHomeworlds ?? {},
-      ...(setup && { provinceSetup: { ...setup, insurgentStartsOffMap:
-        setup.insurgentZeroControlledStartPolicy === "off_map_entry_turn1" &&
-        !systems.some(s => s.planets.some(p => (province.planetOverrides?.[p.id]?.controlState ??
-          (province.setupMode === "late_uprising" && p.lateStartInsurgentControlled ? "insurgent_controlled" : null))
-          === "insurgent_controlled")) } }),
+      ...(setup && { provinceSetup: {
+        ...setup,
+        ...(province.startingInsurgentDeploymentPlanetIds !== undefined
+          ? { startingInsurgentDeploymentPlanetIds: province.startingInsurgentDeploymentPlanetIds }
+          : {}),
+        insurgentStartsOffMap:
+          setup.insurgentZeroControlledStartPolicy === "off_map_entry_turn1" &&
+          !systems.some(s => s.planets.some(p => (province.planetOverrides?.[p.id]?.controlState ??
+            (province.setupMode === "late_uprising" && p.lateStartInsurgentControlled ? "insurgent_controlled" : null))
+            === "insurgent_controlled")) } }),
       specialPurchaseCapsByRole: province.specialPurchaseCapsByRole ?? { insurgent: {}, hegemony: {} },
       startingForceCountsByRole: { insurgent: starting.insurgent.totals, hegemony: starting.hegemony.totals },
       startingForceAffinitiesByRole: { insurgent: starting.insurgent.affinities, hegemony: starting.hegemony.affinities },
@@ -3842,7 +3847,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         (board.province && wireReq?.kind === "province.deployReinforcements")) ? Object.values(board.units)
         .filter(u => u.role === role && (wireReq.kind === "setup.placeForces" ? u.status === "pool" :
           stagedIds?.has(u.id) ?? u.status === "off_map_reserve"))
-        .map(({ id, templateId }) => ({ id, templateId })) : [],
+        .map(({ id, templateId, environAffinity }) => ({
+          id,
+          templateId,
+          ...(board.province && environAffinity !== undefined ? { environAffinity } : {}),
+        })) : [],
       consumedSearcherIds: [
         ...new Set([
           ...(wireReq?.kind === "search.declare" && Array.isArray(wireReq.context["consumedSearcherIds"])

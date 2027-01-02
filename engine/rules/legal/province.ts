@@ -290,6 +290,9 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
           !take(actors, [o["pilotId"], ...o["passengerIds"]]) || !take(ships, [o["transportId"]])) return false;
     }
     let escortCapacity = false;
+    const insurgentHasControlled = view.planets?.some(
+      v => v.controlState === "insurgent_controlled" || v.controlState === "rebellion",
+    ) ?? false;
     for (const placement of placements) {
       if (!onlyKeys(placement, "unitIds", "destination")) return false;
       const keys = placement["unitIds"], dest = placement["destination"];
@@ -303,10 +306,13 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
             !onlyKeys(dest, "kind", orbit ? "planetId" : "environId") ||
             (orbit && catalog.ruleset.purchaseDeploymentMode === "surface_only")) return false;
         const observed = view.planets?.find(v => v.id === p.id);
-        if (observed && (setup ? observed.controlState !== role + "_controlled" &&
+        if (observed && (setup
+          ? observed.controlState !== role + "_controlled" &&
             !(role === "insurgent" && observed.controlState === "rebellion") &&
-            catalog.provinceSetup?.insurgentZeroControlledStartPolicy !== "designated_planets" :
-            observed.actualController !== role || !(p.isProvincialCapital || p.isCentralGovernmentSeat ||
+            !(role === "insurgent" && !insurgentHasControlled &&
+              catalog.provinceSetup?.insurgentZeroControlledStartPolicy === "designated_planets" &&
+              (catalog.provinceSetup.startingInsurgentDeploymentPlanetIds?.includes(p.id) ?? false))
+          : observed.actualController !== role || !(p.isProvincialCapital || p.isCentralGovernmentSeat ||
               catalog.provinces?.some(a => a.capitalPlanetId === p.id)))) return false;
         for (const k of keys) {
           const t = template(k);
@@ -318,7 +324,8 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
           }
           if (!t) continue;
           const affinity = staged.get(k)?.environAffinity ?? t.environAffinity;
-          const needsStar = setup && role === "insurgent" && mode === "staged_purchase" && starred(t);
+          const needsStar = setup && role === "insurgent" && mode === "staged_purchase" &&
+            ctx["isFixedStartingBatch"] !== true && starred(t);
           if (t.role !== role || (orbit ? !t.mobile || !t.spaceCapable : !unitCanOccupySurface(t)) ||
               ((!orbit || needsStar) && !p.environs.some(e => (orbit || e.id === dest["environId"]) &&
                 (!needsStar || e.resourceStarred) && (!affinity || affinity === e.environType) &&
@@ -360,6 +367,20 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
       if (moving.every(k => template(k)?.unitClass === "specialist_ambush")) {
         if (ops.length || transports.length) return false;
       } else if (moving.some(k => template(k) && template(k)?.unitClass !== "specialist_ambush")) escortCapacity = true;
+    }
+    if (setup && role === "hegemony" && catalog.ruleset.hqMode !== "disabled") {
+      const homes = new Set(Object.values(catalog.populationHomeworlds ?? {}).flat());
+      const hasHqSite = catalog.systems.some(sys =>
+        !sys.hqForbidden && sys.planets.some(pl => {
+          if (homes.has(pl.id)) return false;
+          const obsPlanet = view.planets?.find(v => v.id === pl.id);
+          return pl.environs.some(env => {
+            if (env.isHqEligible === false || (surfaceCounts.get(env.id) ?? 0) > 0) return false;
+            const obsEnv = obsPlanet?.environs.find(e => e.id === env.id);
+            return !obsEnv?.military.some(m => m.role === "hegemony");
+          });
+        }));
+      if (!hasHqSite) return false;
     }
     return (!roster || !escortCapacity || actors.size === roster.operativeIds.length) &&
       (ctx["queuedReinforcementCount"] === undefined || ctx["queuedReinforcementCount"] === placed.size);

@@ -106,7 +106,7 @@ export const handleProvinceSetupStageFrame: FrameHandler<"province_setup_stage">
     const role = board.province.clock.activeRole;
     const batch = pendingBatch(board);
     if (batch) return economyPrompt(state, board, frame, "province.deployReinforcements",
-      { role, queuedReinforcementCount: batch.unitIds.length });
+      { role, queuedReinforcementCount: batch.unitIds.length, ...(batch.fixed ? { isFixedStartingBatch: true } : {}) });
     if (hasSetupPurchase(board, ctx)) return economyPrompt(state, board, frame, "province.purchaseUnits",
       { role, availableFp: board.province.economy.forcePointsByRole[role], turn: 1 });
     board = advance(board);

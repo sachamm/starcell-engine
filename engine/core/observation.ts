@@ -470,7 +470,7 @@ export interface ObservedStateV2 {
   /** Environs where the phasing side declined combat and the non-phasing side may now attack. */
   readonly phasingDeclinedCombatEnvironIds?: readonly string[];
   /** Search keys (`${environId}::${searchType}` / `${environId}::hq_sweep::${mode}`) already resolved this phase. */
-  readonly setupPool?: readonly { readonly id: string; readonly templateId: string }[];
+  readonly setupPool?: readonly { readonly id: string; readonly templateId: string; readonly environAffinity?: EnvironType }[];
   readonly consumedSearcherIds?: readonly string[];
   readonly resolvedSearchKeys?: readonly string[];
   /** Whether Tier 3 taxation has already been resolved during the current Game Turn. */
@@ -789,7 +789,7 @@ export interface ToObservedStateV2Options {
     readonly remainingBonusGroupIds?: readonly EntityId[];
   } | null;
   readonly resolvedCombatEnvironIds?: readonly string[];
-  readonly setupPool?: readonly { readonly id: string; readonly templateId: string }[];
+  readonly setupPool?: readonly { readonly id: string; readonly templateId: string; readonly environAffinity?: EnvironType }[];
   readonly consumedSearcherIds?: readonly string[];
   readonly resolvedSearchKeys?: readonly string[];
   readonly taxationResolvedThisTurn?: boolean;

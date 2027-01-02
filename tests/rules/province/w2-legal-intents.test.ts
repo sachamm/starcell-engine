@@ -294,3 +294,130 @@ test("the last surface slot admits one landing and excludes a second unit", () =
   check("landing.surfaceMove", { planetId }, { planetId, origin: { kind: "environ", environId },
     targetEnvironId: "other", landingUnitIds: ["carrier"] });
 });
+
+test("designated_planets setup deployment restricts Hegemony to controlled worlds and allows Insurgent designated worlds", () => {
+  const designatedCatalog: PublicCatalog = {
+    ...catalog,
+    provinceSetup: {
+      recurringFpSchedule: {
+        mode: "scenario_schedule",
+        hegemony: { turn1: 0, perTurnAfterTurn1: 2 },
+        insurgent: { turn1: 0, perTurnAfterTurn1: 2, allowedEntrySystemIds: ["a"] },
+      },
+      insurgentZeroControlledStartPolicy: "designated_planets",
+      insurgentStartsOffMap: false,
+      startingInsurgentDeploymentPlanetIds: [planetId],
+    },
+  };
+  const hegPlanet = { ...planet, id: "remote", controlState: "hegemony_controlled" as const, actualController: "hegemony" as const,
+    environs: [{ ...surface, id: "heg_env", military: [] }] };
+  const neutralDesignated = { ...planet, controlState: "rebellion_stopped" as const, actualController: "neither" as const,
+    environs: [{ ...surface, military: [] }] };
+  const hegCatalog: PublicCatalog = {
+    ...designatedCatalog,
+    units: [...designatedCatalog.units, { ...ship, id: "heg_ship", role: "hegemony" as const }],
+    systems: [
+      designatedCatalog.systems[0]!,
+      { ...designatedCatalog.systems[1]!, planets: [{ ...world, id: "remote", environs: [{ ...env, id: "heg_env", size: 4 }] }] },
+    ],
+  };
+  const hegView = {
+    ...setup,
+    viewerRole: "hegemony" as const,
+    planets: [neutralDesignated, hegPlanet],
+    province: { ...province, economy: { unitPoolRemaining: { heg_ship: 2 } },
+      setupPool: [{ id: "h1", templateId: "heg_ship" }] },
+  };
+  check("province.deployReinforcements", { role: "hegemony", queuedReinforcementCount: 1 },
+    { role: "hegemony", deploymentKind: "staged_purchase", placements: [{ unitIds: ["h1"], destination: { kind: "environ", environId } }] },
+    false, hegView, hegCatalog);
+  check("province.deployReinforcements", { role: "hegemony", queuedReinforcementCount: 1 },
+    { role: "hegemony", deploymentKind: "staged_purchase", placements: [{ unitIds: ["h1"], destination: { kind: "environ", environId: "heg_env" } }] },
+    true, hegView, hegCatalog);
+
+  const insView = {
+    ...setup,
+    viewerRole: "insurgent" as const,
+    planets: [neutralDesignated, hegPlanet],
+    province: { ...province, setupPool: [{ id: "i1", templateId: "ship" }] },
+  };
+  check("province.deployReinforcements", { role: "insurgent", queuedReinforcementCount: 1 },
+    { role: "insurgent", deploymentKind: "staged_purchase", placements: [{ unitIds: ["i1"], destination: { kind: "environ", environId } }] },
+    true, insView, designatedCatalog);
+  check("province.deployReinforcements", { role: "insurgent", queuedReinforcementCount: 1 },
+    { role: "insurgent", deploymentKind: "staged_purchase", placements: [{ unitIds: ["i1"], destination: { kind: "environ", environId: "heg_env" } }] },
+    false, insView, designatedCatalog);
+});
+
+test("isFixedStartingBatch exempts starred-unit starting forces from resourceStarred requirement", () => {
+  const raiderCatalog: PublicCatalog = {
+    ...catalog,
+    units: [...catalog.units, { ...ship, id: "raider", environCombat: 2, spaceCombat: 3 }],
+    systems: [{ ...catalog.systems[0]!, planets: [{ ...world, environs: [{ ...env, size: 4, resourceStarred: false }] }] }],
+    provinceSetup: {
+      recurringFpSchedule: {
+        mode: "scenario_schedule",
+        hegemony: { turn1: 0, perTurnAfterTurn1: 2 },
+        insurgent: { turn1: 0, perTurnAfterTurn1: 2, allowedEntrySystemIds: ["a"] },
+      },
+      insurgentZeroControlledStartPolicy: "designated_planets",
+      insurgentStartsOffMap: false,
+      startingInsurgentDeploymentPlanetIds: [planetId],
+    },
+  };
+  const raiderView = {
+    ...setup,
+    planets: [{ ...planet, controlState: "rebellion_stopped" as const, actualController: "neither" as const, environs: [{ ...surface, military: [] }] }],
+    province: { ...province, setupPool: [{ id: "r1", templateId: "raider", environAffinity: env.environType }] },
+  };
+  const placeSurface = { ...staged, placements: [{ unitIds: ["r1"], destination: { kind: "environ", environId } }] };
+  const placeOrbit = { ...staged, placements: [{ unitIds: ["r1"], destination: orbit }] };
+  check("province.deployReinforcements", { role, queuedReinforcementCount: 1, isFixedStartingBatch: true },
+    placeSurface, true, raiderView, raiderCatalog);
+  check("province.deployReinforcements", { role, queuedReinforcementCount: 1, isFixedStartingBatch: true },
+    placeOrbit, true, raiderView, raiderCatalog);
+  check("province.deployReinforcements", { role, queuedReinforcementCount: 1 },
+    placeSurface, false, raiderView, raiderCatalog);
+  check("province.deployReinforcements", { role, queuedReinforcementCount: 1 },
+    placeOrbit, false, raiderView, raiderCatalog);
+});
+
+test("Hegemony setup deployment rejects occupying the last HQ-eligible Environ when hqMode is enabled", () => {
+  const hqCatalog: PublicCatalog = {
+    ...catalog,
+    ruleset: { ...catalog.ruleset, hqMode: "relocatable_extension" },
+    units: [...catalog.units, { ...ship, id: "heg_ship", role: "hegemony" as const }],
+    systems: [{
+      ...catalog.systems[0]!,
+      hqForbidden: false,
+      planets: [{
+        ...world,
+        environs: [
+          { ...env, id: environId, size: 4, isHqEligible: true },
+          { ...env, id: "other", size: 4, isHqEligible: false },
+        ],
+      }],
+    }],
+  };
+  const hqView = {
+    ...setup,
+    viewerRole: "hegemony" as const,
+    planets: [{
+      ...planet,
+      controlState: "hegemony_controlled" as const,
+      actualController: "hegemony" as const,
+      environs: [
+        { ...surface, id: environId, military: [] },
+        { ...surface, id: "other", military: [] },
+      ],
+    }],
+    province: { ...province, economy: { unitPoolRemaining: { heg_ship: 2 } },
+      setupPool: [{ id: "h1", templateId: "heg_ship" }] },
+  };
+  check("province.deployReinforcements", { role: "hegemony", queuedReinforcementCount: 1 },
+    { role: "hegemony", deploymentKind: "staged_purchase", placements: [{ unitIds: ["h1"], destination: { kind: "environ", environId } }] },
+    false, hqView, hqCatalog);
+  check("province.deployReinforcements", { role: "hegemony", queuedReinforcementCount: 1 },
+    { role: "hegemony", deploymentKind: "staged_purchase", placements: [{ unitIds: ["h1"], destination: { kind: "environ", environId: "other" } }] },
+    true, hqView, hqCatalog);
+});

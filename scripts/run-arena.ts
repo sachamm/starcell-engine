@@ -210,10 +210,10 @@ async function play(campaign: CampaignPack, scenarioId: string, suite: string, i
       const data = { role, deploymentKind: setup || purchasing.has(role) ? "staged_purchase" : "scheduled_reinforcement", placements };
       for (const u of observed.setupPool) {
         const prefix = buildLegalActionSpace(observed, rules, { kind, context: { ...context, queuedReinforcementCount: placements.length + 1 } });
-        const affinity = purchasedTerrain[role] ?? (setup
+        const affinity = u.environAffinity ?? purchasedTerrain[role] ?? (setup
           ? Object.entries(affinities[u.templateId] ?? {}).find(([, n]) => n > 0)?.[0]
           : catalog.scheduledReinforcements?.find(r => r.role === role && r.unitTemplateId === u.templateId)?.environType);
-        if (setup && affinity && !purchasedTerrain[role]) (affinities[u.templateId] as Counts)[affinity]!--;
+        if (setup && affinity && !u.environAffinity && !purchasedTerrain[role]) (affinities[u.templateId] as Counts)[affinity]!--;
         const destination = sites.find(destination => (!affinity || !("environId" in destination) ||
           environs.get(destination.environId)?.environType === affinity) &&
           prefix.contains({ type: kind, data: {

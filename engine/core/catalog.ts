@@ -94,6 +94,7 @@ export interface PublicProvinceSetup {
   readonly recurringFpSchedule: ProvinceSetupDef["recurringFpSchedule"];
   readonly insurgentZeroControlledStartPolicy: ProvinceSetupDef["insurgentZeroControlledStartPolicy"];
   readonly insurgentStartsOffMap: boolean;
+  readonly startingInsurgentDeploymentPlanetIds?: readonly PlanetId[];
 }
 
 /**

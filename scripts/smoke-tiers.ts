@@ -298,11 +298,14 @@ function provinceSmokeActions(
       { kind: "orbit", planetId: p.id },
       ...p.environs.map(e => ({ kind: "environ", environId: e.id, terrain: e.environType })),
     ]));
-    const partial = buildLegalActionSpace(observed, publicRules, { kind, context: { role } });
+    const partial = buildLegalActionSpace(observed, publicRules, {
+      kind,
+      context: { role, ...(context["isFixedStartingBatch"] === true ? { isFixedStartingBatch: true } : {}) },
+    });
     const placements: { unitIds: string[]; destination: Record<string, string> }[] = [];
     const deployment = () => ({ type: kind, data: { role, deploymentKind: "staged_purchase", placements } });
     for (const unit of observed.setupPool ?? []) {
-      const affinity = Object.keys(catalog.startingForceAffinitiesByRole?.[role][unit.templateId] ?? {})[0];
+      const affinity = unit.environAffinity ?? Object.keys(catalog.startingForceAffinitiesByRole?.[role][unit.templateId] ?? {})[0];
       const placed = groups.some(destinations => destinations.some((site, index) => {
         if ("terrain" in site && affinity && site.terrain !== affinity) return false;
         const destination = "terrain" in site ? { kind: site.kind, environId: site.environId } : site;
