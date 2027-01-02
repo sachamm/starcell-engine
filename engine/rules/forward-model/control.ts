@@ -11,7 +11,8 @@ export function normalizePlanetControlState(raw: string): PlanetControlState {
 
 export function canRepairBase(turn: number, role: "insurgent" | "hegemony",
   planet: { controlState: string; pdbStatus: string }, hasHeg: boolean, hasIns: boolean,
-  config: Pick<RulesState, "variantFlags" | "tableOverrides">): boolean {
+  config: Pick<RulesState, "variantFlags" | "tableOverrides"> & Partial<Pick<RulesState, "tier">>): boolean {
+  if (config.tier === "province") return false;
   if (planet.pdbStatus !== "down" || planet.controlState === "destroyed") return false;
   const control = normalizePlanetControlState(planet.controlState);
   const cell = lookupPlanetControlCell(control, "down", classifyMilitaryPresence(hasHeg, hasIns), config);
