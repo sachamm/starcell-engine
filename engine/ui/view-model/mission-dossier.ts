@@ -1,16 +1,21 @@
-import { computeTransportEvasion } from "../../rules/queries/tables/detection.js";
+import { getBaseStat, getEffectiveOperativeStat } from "../../core/operative-stats.js";
+import type { ObservedOperative } from "../../core/projection/types.js";
+import type { MissionCode } from "../../core/ids.js";
+import { resolveCharacterDef } from "../../core/character-resolve.js";
+import { evaluateObservedCondition, explainMissionEligibility } from "../../rules/queries/index.js";
+import { provinceStacks } from "./deployment.js";
+import { previewMissionSummary, hypergeometricAtLeastK as exactHits, resolveEffectiveMissionMinLetters } from "../../rules/queries/index.js";
+import type { Fraction, RulesQuerySet } from "../../rules/queries/types.js";
 import type {
   BonusDrawFormula,
-  CharacterDef,
   Condition,
   Effect,
   MissionDef,
   StatKey,
 } from "../../core/campaign.js";
-import type { ActionDeckSection, LoyaltyLevel, Role } from "../../core/ids.js";
+import type { ActionDeckSection, LoyaltyLevel } from "../../core/ids.js";
 import type { ObservedState, PublicCatalog } from "../../core/client.js";
-import type { ObservedEnviron, ObservedPlanet } from "../../core/projection/types.js";
-import { formatLoyaltyLevel } from "./odds-card.js";
+import { formatFraction, formatLoyaltyLevel } from "./odds-card.js";
 
 export interface MissionTierRow {
   readonly count: number;
@@ -18,6 +23,8 @@ export interface MissionTierRow {
 }
 
 export interface MissionDossierModel {
+  readonly effectiveMinLetters: number;
+  readonly drawMode: "dice_table" | "action_deck";
   readonly code: string;
   readonly name: string;
   readonly description: string | null;
@@ -340,16 +347,17 @@ export function buildMissionDossier(
   mission: MissionDef,
   catalog: PublicCatalog,
   environId?: string | null,
+  observed?: ObservedState,
 ): MissionDossierModel {
-  const envDef = environId
-    ? catalog.systems.flatMap((s) => s.planets).flatMap((p) => p.environs).find((e) => e.id === environId)
-    : undefined;
+  const planet = catalog.systems.flatMap(s => s.planets).find(p => p.environs.some(e => e.id === environId));
+  const envDef = planet?.environs.find(e => e.id === environId);
+  const loyalty = observed ? observed.planets?.find(p => p.id === planet?.id)?.loyalty :
+    planet && catalog.initialLoyaltyByPlanet?.[planet.id];
+  const effectiveMinLetters = resolveEffectiveMissionMinLetters(mission, (loyalty ?? null) as LoyaltyLevel | null);
   const actionSection = envDef?.actionSection ?? null;
-  const cards = catalog.actionCards ?? [];
-  const deckMatchCount =
-    actionSection !== null && cards.length > 0
-      ? cards.filter((c) => c[actionSection].letters.includes(mission.code)).length
-      : null;
+  const { cards, drawMode, complete } = missionRows(catalog);
+  const deckMatchCount = complete && actionSection
+    ? cards.filter(c => c[actionSection].letters.includes(mission.code)).length : null;
 
   const { summary: bonusSummary, keyStats: bonusStats } = formatBonusFormula(mission.bonusDrawFormula);
   const reqStats = extractRequiredStats(mission.assignPrerequisites);
@@ -399,9 +407,9 @@ export function buildMissionDossier(
       "R letters only count once planet loyalty reaches Unrest (−2). Resolve Diplomacy or Coup first if loyalty is higher.",
     );
   }
-  if (mission.multiLetterBehavior === "bank_or_continue" && mission.maxLetters > mission.minLetters) {
+  if (mission.multiLetterBehavior === "bank_or_continue" && mission.maxLetters > effectiveMinLetters) {
     consequences.push(
-      `Multi-letter: May bank at ${mission.minLetters}×${mission.code} or keep drawing up to ${mission.maxLetters}×${mission.code} (risking later card events aborting the mission).`,
+      `Multi-letter: May bank at ${effectiveMinLetters}×${mission.code} or keep drawing up to ${mission.maxLetters}×${mission.code} (risking later events aborting the mission).`,
     );
   }
   if (mission.triggersRebellionOnAttempt) {
@@ -418,6 +426,8 @@ export function buildMissionDossier(
     tacticalHint: mission.tacticalHint ?? null,
     bonusSummary,
     keyStats,
+    effectiveMinLetters,
+    drawMode,
     deckMatchCount,
     deckTotal: cards.length,
     actionSection,
@@ -428,20 +438,39 @@ export function buildMissionDossier(
   };
 }
 
+export function observedMissionMember(catalog: PublicCatalog, op: ObservedOperative, missionCode?: MissionCode) {
+  const def = resolveCharacterDef(catalog, op);
+  if (!def) return {};
+  const keys = Object.keys(STAT_SHORT) as StatKey[];
+  const stats = Object.fromEntries(keys.map(k => [k, getBaseStat(def, k)]));
+  const effectiveStats = Object.fromEntries(keys.map(k => [k, getEffectiveOperativeStat({
+    wounds: op.wounds, activeModifiers: op.statModifiers ?? [],
+  }, def, k, missionCode ? { missionCode } : {})]));
+  return { stats, effectiveStats, tags: def.tags ?? [] };
+}
+
 export function formatMissionOptionSummary(
   mission: MissionDef,
   catalog: PublicCatalog,
   environId?: string | null,
+  observed?: ObservedState,
 ): string {
-  const dossier = buildMissionDossier(mission, catalog, environId);
+  const dossier = buildMissionDossier(mission, catalog, environId, observed);
   const parts: string[] = [];
-  if (dossier.tiers.length > 0) {
-    parts.push(dossier.tiers.map((t) => `${t.count}×${dossier.code}: ${t.summary}`).join(" | "));
+  if (observed && environId) {
+    const planet = observed.planets?.find(p => p.environs.some(e => e.id === environId));
+    if (!planet || (mission.code === "E" && planet.loyalty === null)) return "Unknown";
+    const forecast = forecastDestinationMissions(observed, catalog, environId, [], { allowLocationOnly: true });
+    if (forecast?.unknown.some(row => row.code === mission.code)) return "Unknown";
+  }
+  const tiers = dossier.tiers.filter(t => t.count >= dossier.effectiveMinLetters);
+  if (tiers.length > 0) {
+    parts.push(tiers.map((t) => `${t.count}×${dossier.code}: ${t.summary}`).join(" | "));
   }
   parts.push(`Bonus: ${dossier.bonusSummary}`);
   if (dossier.deckMatchCount !== null) {
-    parts.push(`${dossier.deckMatchCount}/${dossier.deckTotal} cards here`);
-  }
+    parts.push(`${dossier.deckMatchCount}/${dossier.deckTotal} ${dossier.drawMode === "dice_table" ? "dice rows" : "cards"} here`);
+  } else if (environId) parts.push("Unknown");
   if (mission.onFailureEffects && mission.onFailureEffects.length > 0) {
     parts.push("⚠ Failure risk");
   }
@@ -454,6 +483,8 @@ export function formatMissionOptionSummary(
 // --- Destination Mission Likelihood Forecast (for Movement planning) ---
 
 export interface DestinationMissionEntry {
+  readonly drawMode: MissionDossierModel["drawMode"];
+  readonly exactFraction: Fraction;
   readonly code: string;
   readonly name: string;
   readonly eligible: boolean;
@@ -478,251 +509,33 @@ export interface DestinationMissionForecast {
   readonly locationOnly: boolean;
   readonly eligible: readonly DestinationMissionEntry[];
   readonly blocked: readonly DestinationMissionEntry[];
+  readonly unknown: readonly { readonly code: string; readonly name: string; readonly reason: "Unknown";
+    readonly hitChancePct: null; readonly drawMode: MissionDossierModel["drawMode"] }[];
 }
 
-function chooseN(n: number, k: number): number {
-  if (k < 0 || k > n) return 0;
-  if (k === 0 || k === n) return 1;
-  const r = Math.min(k, n - k);
-  let res = 1;
-  for (let i = 1; i <= r; i++) {
-    res = (res * (n - r + i)) / i;
-  }
-  return res;
+function missionRows(catalog: PublicCatalog) {
+  const flags = catalog.ruleset.variantFlags;
+  const dice = flags.actionResolutionMode === "dice_table" || flags.diceBasedMissionResolution === true;
+  const cards = [...catalog.actionCards ?? [], ...(dice ? catalog.expandedDiceRows ?? [] : [])];
+  return { cards, drawMode: dice ? "dice_table" as const : "action_deck" as const,
+    complete: dice ? cards.length === 36 : cards.length > 0 };
 }
 
-export function hypergeometricAtLeastK(
-  deckSize: number,
-  matchingCards: number,
-  draws: number,
-  minHits: number,
-): number {
-  if (minHits <= 0) return 100;
-  if (deckSize <= 0 || matchingCards < minHits || draws < minHits) return 0;
-  const d = Math.min(draws, deckSize);
-  const totalComb = chooseN(deckSize, d);
-  if (totalComb <= 0) return 0;
-  let probLess = 0;
-  for (let h = 0; h < minHits; h++) {
-    probLess += (chooseN(matchingCards, h) * chooseN(deckSize - matchingCards, d - h)) / totalComb;
-  }
-  return Math.max(0, Math.min(100, Math.round((1 - probLess) * 100)));
+// Compatibility percentage API. All distribution arithmetic belongs to the query layer.
+export function hypergeometricAtLeastK(total: number, hits: number, draws: number, k: number): number {
+  if (k <= 0) return 100;
+  if (total <= 0 || hits <= 0 || draws <= 0) return 0;
+  return formatFraction(exactHits(total, hits, Math.min(draws, total), k)).percentage;
 }
 
-function evaluateFormulaLocally(
-  formula: BonusDrawFormula,
-  role: Role,
-  ops: readonly { readonly def: CharacterDef; readonly wounds: number }[],
-  loyalty: LoyaltyLevel,
-  coupRating: number | null,
-  evasion = 0,
-  transportOffense = 0,
-): number {
-  if (ops.length === 0) return 0;
-  let total = 0;
-  for (const term of formula.terms) {
-    switch (term.kind) {
-      case "constant":
-        total += term.value;
-        break;
-      case "max_group_stat": {
-        const best = Math.max(
-          0,
-          ...ops.map(({ def, wounds }) => {
-            switch (term.stat) {
-              case "combat":
-                return Math.max(0, def.combat - wounds);
-              case "endurance":
-                return def.endurance;
-              case "intelligence":
-                return def.intelligence;
-              case "leadership":
-                return def.leadership;
-              case "diplomacy":
-                return def.diplomacy;
-              case "navigation":
-                return def.navigation;
-              default:
-                return 0;
-            }
-          }),
-        );
-        total += best * term.coefficient;
-        break;
-      }
-      case "evasion_plus_transport_offense":
-        total += evasion + transportOffense;
-        break;
-      case "extra_operatives":
-        total += Math.max(0, ops.length - 1) * term.coefficient;
-        break;
-      case "actor_relative_loyalty":
-        total += (role === "hegemony" ? loyalty : -loyalty) * term.coefficient;
-        break;
-      case "environ_coup_rating":
-        total += (coupRating ?? 0) * term.coefficient;
-        break;
-    }
-  }
-  return Math.max(0, total);
-}
-
-function evalDestinationCondition(
-  cond: Condition,
-  role: Role,
-  planet: ObservedPlanet,
-  env: ObservedEnviron,
-  envDef: { readonly environType: string; readonly coupRating?: number | null },
-  ops: readonly { readonly def: CharacterDef; readonly wounds: number }[],
-): { readonly ok: boolean; readonly reason: string | null } {
-  const enemyRole: Role = role === "insurgent" ? "hegemony" : "insurgent";
-  switch (cond.kind) {
-    case "actor_role":
-      return { ok: cond.role === role, reason: null };
-    case "actor_kind":
-      return { ok: cond.is === "operative_group" ? ops.length > 0 : env.hasInsurgentCamp, reason: null };
-    case "planet_control_state": {
-      const ok = cond.states.includes(planet.controlState);
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "planet_controlled_by": {
-      const expected =
-        cond.controller === "actor"
-          ? role
-          : cond.controller === "opponent"
-            ? enemyRole
-            : cond.controller === "none"
-              ? null
-              : cond.controller;
-      const ok = planet.actualController === expected;
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "planet_loyalty_in": {
-      const ok = planet.loyalty !== null && cond.levels.includes(planet.loyalty);
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "has_coup_rating": {
-      const has = typeof envDef.coupRating === "number" && envDef.coupRating > 0;
-      return { ok: has === cond.expected, reason: has === cond.expected ? null : formatCondition(cond) };
-    }
-    case "has_coup_marker": {
-      const ok = planet.coupMarker === cond.expected;
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "friendly_camp_in_environ": {
-      const hasCamp = role === "insurgent" && env.hasInsurgentCamp;
-      return { ok: hasCamp === cond.expected, reason: hasCamp === cond.expected ? null : formatCondition(cond) };
-    }
-    case "enemy_present_in_environ": {
-      const hasMil = env.military.some((m) => m.role === enemyRole);
-      const hasOp = env.operatives.some(
-        (o) => o.role === enemyRole && (o.lane === "mission_stack" || o.lane === "military_stack"),
-      );
-      const ok = cond.unitKind === "military" ? hasMil : cond.unitKind === "operative" ? hasOp : hasMil || hasOp;
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "detected_enemy_operative_present": {
-      const areas = cond.scope === "planet" ? planet.environs : [env];
-      const ok = areas.some((a) =>
-        a.operatives.some(
-          (o) => o.role === enemyRole && o.detected && (o.lane === "mission_stack" || o.lane === "military_stack"),
-        ),
-      );
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "base_state": {
-      const expectedOwner = cond.owner === "actor" ? role : enemyRole;
-      const ok =
-        planet.actualController === expectedOwner &&
-        planet.pdbStatus === cond.status &&
-        planet.pdbLevel >= (cond.minLevel ?? 0);
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "sovereign_eligible":
-    case "friendly_prisoner_in_orbit":
-      return { ok: false, reason: formatCondition(cond) };
-    case "friendly_prisoner_present": {
-      const areas = cond.scope === "planet" ? planet.environs : [env];
-      const ok = areas.some((a) => a.operatives.some((o) => o.role === role && o.lane === "prisoner"));
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "enemy_prisoner_present": {
-      const areas = cond.scope === "planet" ? planet.environs : [env];
-      const ok = areas.some((a) => a.operatives.some((o) => o.role === enemyRole && o.lane === "prisoner"));
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "environ_type_in": {
-      const ok = cond.types.includes(envDef.environType as never);
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "actor_min_stat":
-    case "group_any_min_stat": {
-      if (ops.length === 0) return { ok: true, reason: null };
-      const ok = ops.some(({ def, wounds }) => {
-        const val =
-          cond.stat === "combat"
-            ? Math.max(0, def.combat - wounds)
-            : cond.stat === "intelligence"
-              ? def.intelligence
-              : cond.stat === "diplomacy"
-                ? def.diplomacy
-                : cond.stat === "leadership"
-                  ? def.leadership
-                  : cond.stat === "navigation"
-                    ? def.navigation
-                    : cond.stat === "endurance"
-                      ? def.endurance
-                      : 0;
-        return val >= cond.min;
-      });
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "co_assigned_mission_can_reach_loyalty": {
-      // Allow Start Rebellion preview when a co-assigned D or C could reach Unrest (-2)
-      const loyalty = planet.loyalty ?? 0;
-      const canCoup =
-        cond.codes.includes("C") &&
-        !planet.coupMarker &&
-        typeof envDef.coupRating === "number" &&
-        envDef.coupRating > 0 &&
-        ops.length >= 2 &&
-        ops.some((o) => o.def.intelligence >= 2);
-      const canDip = cond.codes.includes("D") && ops.length >= 2 && loyalty - 2 <= cond.level;
-      const ok = canCoup || canDip;
-      return { ok, reason: ok ? null : formatCondition(cond) };
-    }
-    case "not": {
-      const inner = evalDestinationCondition(cond.condition, role, planet, env, envDef, ops);
-      return { ok: !inner.ok, reason: !inner.ok ? null : formatCondition(cond) };
-    }
-    case "all_of": {
-      for (const c of cond.conditions) {
-        const r = evalDestinationCondition(c, role, planet, env, envDef, ops);
-        if (!r.ok) return r;
-      }
-      return { ok: true, reason: null };
-    }
-    case "any_of": {
-      const reasons: string[] = [];
-      for (const c of cond.conditions) {
-        const r = evalDestinationCondition(c, role, planet, env, envDef, ops);
-        if (r.ok) return { ok: true, reason: null };
-        if (r.reason) reasons.push(r.reason);
-      }
-      return { ok: false, reason: reasons[0] ?? formatCondition(cond) };
-    }
-    default:
-      // Deck / pool conditions cannot be known privately without host state; treat as potentially available.
-      return { ok: true, reason: null };
-  }
-}
+type Composition = NonNullable<Parameters<RulesQuerySet["previewMissionSummary"]>[2]["deckComposition"]>;
 
 export function forecastDestinationMissions(
   observed: ObservedState,
   catalog: PublicCatalog,
   environId: string,
   movingOperativeIds: readonly string[],
-  options?: { readonly allowLocationOnly?: boolean },
+  options?: { readonly allowLocationOnly?: boolean; readonly deckCompositionByCode?: Readonly<Record<string, Composition>> },
 ): DestinationMissionForecast | null {
   const planetDef = catalog.systems
     .flatMap((s) => s.planets)
@@ -733,72 +546,85 @@ export function forecastDestinationMissions(
   if (!planetDef || !envDef || !planetObs || !envObs) return null;
 
   const role = observed.viewerRole;
-  const obsById = new Map(
-    (observed.planets ?? []).flatMap((p) => p.environs.flatMap((e) => e.operatives)).map((o) => [o.id, o]),
-  );
-
-  // Combine moving operatives with friendly mission-ready operatives already at the destination.
-  const combinedIds = new Set<string>(movingOperativeIds);
-  for (const op of envObs.operatives) {
-    if (op.role === role && op.lane === "mission_stack" && !op.disabledThisPhase) {
-      combinedIds.add(op.id);
-    }
-  }
-  const crewOps = [...combinedIds]
-    .map((id) => {
-      const def = catalog.characters.find((c) => c.id === id);
-      if (!def) return null;
-      return { def, wounds: obsById.get(id)?.wounds ?? 0 };
-    })
-    .filter((x): x is { def: CharacterDef; wounds: number } => x !== null);
-
-  const cards = catalog.actionCards ?? [];
+  const allOps = [...(observed.planets ?? []).flatMap(p => p.environs.flatMap(e => e.operatives)),
+    ...provinceStacks(observed).flatMap(a => a.stack.operatives)];
+  const memberIds = [...new Set([...movingOperativeIds, ...envObs.operatives
+    .filter(o => o.role === role && o.lane === "mission_stack" && !o.disabledThisPhase).map(o => o.id)])];
+  const crew = memberIds.map(id => {
+    const op = allOps.find(o => o.id === id && o.role === role);
+    if (op || catalog.ruleset.tier !== "star_system" || observed.phase !== "setup") return op;
+    // Before placement the selected starting roster is the only source of crew information.
+    if (resolveCharacterDef(catalog, { id })?.role !== role) return undefined;
+    return { id, role, environId, lane: "mission_stack" as const, wounds: 0, detected: false,
+      actedThisTurn: false, disabledThisPhase: false, ownedPossessionIds: null,
+      possessionCount: null, transportId: null, guardedById: null };
+  });
+  const locationOnly = !memberIds.length && options?.allowLocationOnly === true;
+  const isCamp = !locationOnly && !memberIds.length && role === "insurgent" && envObs.hasInsurgentCamp;
+  const destination = { ...envObs, operatives: [...envObs.operatives.filter(o => !memberIds.includes(o.id)),
+    ...crew.flatMap(o => o ? [{ ...o, environId, lane: "mission_stack" as const }] : [])] };
+  const view = { ...observed, ...(observed.turnContext && {
+    turnContext: { ...observed.turnContext, activeTurnRole: role },
+  }), planets: (observed.planets ?? []).map(p => ({ ...p,
+    environs: p.environs.map(e => e.id === environId ? destination :
+      { ...e, operatives: e.operatives.filter(o => !memberIds.includes(o.id)) }) })) };
+  const { cards, drawMode, complete } = missionRows(catalog);
   const deckTotal = cards.length;
   const baseDraws = envDef.size;
-  const loyalty: LoyaltyLevel = planetObs.loyalty ?? 0;
-
-  const roleMissions = catalog.missions.filter(
-    (m) => m.role === role && m.availableTiers.includes(catalog.ruleset.tier),
-  );
-
   const eligible: DestinationMissionEntry[] = [];
   const blocked: DestinationMissionEntry[] = [];
+  const unknown: Array<DestinationMissionForecast["unknown"][number]> = [];
 
-  const locationOnly = crewOps.length === 0 && options?.allowLocationOnly === true;
+  for (const mission of catalog.missions) {
+    if (mission.role !== role || !mission.availableTiers.includes(catalog.ruleset.tier) ||
+        (catalog.ruleset.tier === "province" && (mission.code === "H" || mission.code === "Q")) ||
+        (mission.locationScope ?? "environ") !== "environ") continue;
+    const candidate = { role, environId, memberIds, missionCode: mission.code, isCamp };
+    const conditions = mission.assignPrerequisites.map(c => evaluateObservedCondition(c, {
+      ...candidate, ...planetObs, location: { kind: "environ", environId },
+      environType: envDef.environType, coupRating: envDef.coupRating ?? null,
+      friendlyCamp: envObs.hasInsurgentCamp, enemyMilitary: envObs.military.some(m => m.role !== role),
+      ...(crew.length && { members: crew.map(o => o ? observedMissionMember(catalog, o, mission.code) : {}) }),
+      detectedEnemy: {
+        environ: envObs.operatives.some(o => o.role !== role && o.detected),
+        planet: planetObs.environs.some(e => e.operatives.some(o => o.role !== role && o.detected)),
+      },
+      friendlyPrisoner: {
+        environ: envObs.operatives.some(o => o.role === role && o.lane === "prisoner"),
+        planet: planetObs.environs.some(e => e.operatives.some(o => o.role === role && o.lane === "prisoner")),
+      },
+    }));
+    const eligibility = explainMissionEligibility(view, catalog, candidate);
+    const deckComposition = options?.deckCompositionByCode?.[mission.code];
+    const deckMatches = cards.filter(c => c[envDef.actionSection].letters.includes(mission.code)).length;
+    const deck = observed.deckSummary;
+    const fullDeck = { drawPileSize: deckTotal, drawPileHits: deckMatches, discardPileSize: 0, discardPileHits: 0 };
 
-  for (const mission of roleMissions) {
-    let isEligible =
-      locationOnly ||
-      crewOps.length > 0 ||
-      (role === "insurgent" && envObs.hasInsurgentCamp && mission.allowedForCamp);
-    let blockedReason: string | null = isEligible ? null : "Needs an operative here";
-
-    if (isEligible) {
-      for (const cond of mission.assignPrerequisites) {
-        const res = evalDestinationCondition(cond, role, planetObs, envObs, envDef, crewOps);
-        if (!res.ok) {
-          isEligible = false;
-          blockedReason = res.reason ?? formatCondition(cond);
-          break;
-        }
-      }
+    const incomplete = drawMode === "action_deck" && !deckComposition && deck &&
+      (deck.resolvingCount || deck.reservedBonusCount || deck.drawPileCount + deck.discardPileCount !== deckTotal || (deck.drawPileCount && deck.discardPileCount));
+    const preview = incomplete ? null : previewMissionSummary(view, catalog, {
+      ...candidate, expandedDiceRows: catalog.expandedDiceRows ?? [],
+      ...(drawMode === "action_deck" && complete && { deckComposition: deckComposition ?? fullDeck }),
+    });
+    const fraction = preview?.kind === "exact" ? preview.value.exactFraction : undefined;
+    if (eligibility.kind !== "exact" || !complete || incomplete || !fraction || preview?.kind !== "exact" ||
+        (mission.code === "E" && planetObs.loyalty === null) ||
+        crew.some(o => !o || !resolveCharacterDef(catalog, o)) ||
+        conditions.some(c => c !== true && c !== false)) {
+      unknown.push({ code: mission.code, name: mission.name, reason: "Unknown", hitChancePct: null, drawMode });
+      continue;
     }
-
-    const deckMatches = cards.filter((c) => c[envDef.actionSection].letters.includes(mission.code)).length;
-    const pilot = crewOps.find(({ def }) => def.navigation >= 2 && obsById.get(def.id)?.transportId &&
-      !obsById.get(def.id)?.transportDamaged)?.def;
-    const transport = pilot && catalog.transports.find(t => t.id === obsById.get(pilot.id)?.transportId);
-    const bonusDraws = evaluateFormulaLocally(
-      mission.bonusDrawFormula,
-      role,
-      crewOps,
-      loyalty,
-      envDef.coupRating ?? null,
-      pilot && transport ? computeTransportEvasion(transport.maneuver, pilot.navigation, transport.ignorePilotNavCap) : 0,
-      transport?.offense ?? 0,
-    );
+    const reasons = locationOnly || isCamp ? [] : [...eligibility.value.reasons];
+    if ((locationOnly || isCamp) && envObs.missionGroups.some(g => g.role === role && g.missionCode === mission.code && !g.aborted)) reasons.push("Already assigned here.");
+    if (isCamp && !mission.allowedForCamp) reasons.push("Requires an operative.");
+    mission.assignPrerequisites.forEach((c, i) => {
+      if (conditions[i] === false) reasons.push(formatCondition(c));
+    });
+    const isEligible = !reasons.length;
+    const blockedReason = isEligible ? null : reasons.join(" ");
+    const bonusDraws = preview.value.bonusDraws;
     const totalDraws = baseDraws + bonusDraws;
-    const hitChancePct = hypergeometricAtLeastK(deckTotal, deckMatches, totalDraws, mission.minLetters);
+    const hitChancePct = formatFraction(fraction).percentage;
 
     let note: string | null = null;
     if (mission.code === "R" && role === "insurgent" && planetObs.loyalty !== -2) {
@@ -812,7 +638,9 @@ export function forecastDestinationMissions(
       name: mission.name,
       eligible: isEligible,
       blockedReason,
-      minLetters: mission.minLetters,
+      drawMode,
+      exactFraction: fraction,
+      minLetters: resolveEffectiveMissionMinLetters(mission, planetObs.loyalty),
       baseDraws,
       bonusDraws,
       totalDraws,
@@ -835,7 +663,8 @@ export function forecastDestinationMissions(
     planetName: planetDef.name,
     actionSection: envDef.actionSection,
     baseDraws,
-    crewCount: crewOps.length,
+    crewCount: memberIds.length,
+    unknown,
     locationOnly,
     eligible,
     blocked,

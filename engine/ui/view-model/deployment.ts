@@ -1,3 +1,7 @@
+import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
+import { resolveCharacterDef } from "../../core/character-resolve.js";
+import type { ObservedOperative } from "../../core/projection/types.js";
+import type { ObservedStateV2 } from "../../core/observation.js";
 import type {
   GameAction,
   ObservedState,
@@ -192,8 +196,7 @@ export function extractDeploymentRoster(
       ? ctx["entersFromSpace"]
       : controlledPlanetIds.length === 0;
 
-  const unitTplById = new Map(catalog.units.map((u) => [u.id, u]));
-  const charById = new Map(catalog.characters.map((c) => [c.id, c]));
+  const unitTplById = new Map(catalog.units.map(u => [u.id, resolveEffectiveUnitTemplate(u, catalog.ruleset.tier)]));
   const trpById = new Map(catalog.transports.map((t) => [t.id, t]));
 
   const units: StagedUnitEntry[] = [];
@@ -208,6 +211,7 @@ export function extractDeploymentRoster(
         continue;
       }
       const tpl = unitTplById.get(templateId);
+      const affinity = rec["environAffinity"] ?? rec["environType"] ?? tpl?.environAffinity;
       const counterIcon = tpl?.assetRefs?.counterIcon;
       units.push({
         unitId,
@@ -216,7 +220,7 @@ export function extractDeploymentRoster(
         environCombat: tpl?.environCombat ?? 1,
         mobile: tpl?.mobile ?? false,
         concealed,
-        ...(tpl?.environAffinity !== undefined ? { environAffinity: tpl.environAffinity } : {}),
+        ...(typeof affinity === "string" ? { environAffinity: affinity } : {}),
         ...(counterIcon !== undefined ? { counterIcon } : {}),
         ...(tpl?.description !== undefined ? { description: tpl.description } : {}),
       });
@@ -250,7 +254,8 @@ export function extractDeploymentRoster(
       ) {
         continue;
       }
-      const ch = charById.get(operativeId);
+      const ch = resolveCharacterDef(catalog, { id: operativeId,
+        ...(typeof rec["characterDefId"] === "string" && { characterDefId: rec["characterDefId"] }) });
       const trp = transportId !== null ? trpById.get(transportId) : undefined;
       const portrait = ch?.assetRefs?.portrait;
       operatives.push({
@@ -974,5 +979,74 @@ export function buildDeploymentCommitState(
           : {}),
       },
     },
+  };
+}
+
+type ProvinceFields = Partial<Pick<ObservedStateV2, "orbits" | "driftStacks" | "withheldUnits" |
+  "pendingOffMapRoster" | "hq" | "inoperativePossessionIds" | "sovereigns">>;
+
+/** Seat projections may carry the Province slice directly or under province. */
+export function provinceObservation(view: ObservedState): ProvinceFields {
+  const projected = view as ObservedState & ProvinceFields & { province?: ProvinceFields };
+  return projected.province ? { ...projected, ...projected.province } : projected;
+}
+
+export function provinceStacks(view: ObservedState) {
+  const slice = provinceObservation(view);
+  return [
+    ...Object.entries(slice.orbits ?? {}).map(([id, stack]) => ({ kind: "orbit" as const, id, stack })),
+    ...Object.entries(slice.driftStacks ?? {}).map(([key, stack]) => ({ kind: "drift" as const, id: stack.id ?? key, stack })),
+  ];
+}
+
+interface PersonalRoster {
+  readonly operativeIds: readonly string[];
+  readonly transportIds: readonly string[];
+  readonly operatives?: readonly ObservedOperative[];
+}
+
+export function personalOffMapRoster(view: ObservedState): PersonalRoster | undefined {
+  const pending = provinceObservation(view).pendingOffMapRoster;
+  const roster: PersonalRoster | undefined = pending?.[view.viewerRole];
+  if (!roster) return undefined;
+  const operatives = roster.operatives?.filter(o => o.role === view.viewerRole && roster.operativeIds.includes(o.id));
+  return { ...roster, ...(operatives && { operatives }) };
+}
+
+export interface PersonalEntryOrder {
+  readonly transportId: string;
+  readonly pilotId: string;
+  readonly passengerIds: readonly string[];
+}
+
+export function buildPersonalOffMapManifest(view: ObservedState, orders: readonly PersonalEntryOrder[],
+  catalog?: PublicCatalog) {
+  const roster = personalOffMapRoster(view);
+  if (!roster) return null;
+  const actors = new Set(roster.operativeIds);
+  const ships = new Set(roster.transportIds);
+  for (const order of orders) {
+    if (catalog) {
+      const transport = catalog.transports.find(t => t.id === order.transportId);
+      const pilot = roster.operatives?.find(o => o.id === order.pilotId);
+      const def = resolveCharacterDef(catalog, pilot ?? { id: order.pilotId });
+      if (!transport || !def || def.navigation < 1 || (pilot && (pilot.transportDamaged ||
+          pilot.transportId !== order.transportId))) return null;
+      let seats = order.passengerIds.length + 1;
+      for (const id of [order.pilotId, ...order.passengerIds]) {
+        const op = roster.operatives?.find(o => o.id === id);
+        if (op?.disabledThisPhase || (id !== order.pilotId && op?.transportId)) return null;
+        const profile = catalog.ruleset.corrections.possessionClassification;
+        seats += (op?.ownedPossessionIds ?? []).filter(item => catalog.possessions
+          .find(p => p.id === item)?.classificationByProfile[profile].countsAsPassenger).length;
+      }
+      if (seats > transport.passengers) return null;
+    }
+    if (!ships.delete(order.transportId) || !actors.delete(order.pilotId) ||
+        order.passengerIds.some(id => !actors.delete(id))) return null;
+  }
+  return {
+    role: view.viewerRole, deploymentKind: "personal_off_map_manifest" as const, placements: [],
+    personalEntryOrders: orders.map(o => ({ ...o, passengerIds: [...o.passengerIds] })),
   };
 }
