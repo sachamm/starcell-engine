@@ -1,4 +1,22 @@
-import { readPreferences, rebind, writePreferences } from "./preferences.js";
+import { explainVictory } from "../../rules/queries/index.js";
+import type { RetainedPlaybackWindow, VisiblePrompt, RoleView } from "../../core/client.js";
+import type { PostMatchDisclosurePayload } from "../../core/session.js";
+import type { ObservedStateV2 } from "../../core/observation.js";
+import { foldRetainedPlayback, formatRetainedHistory, seekPlaybackHistory, playbackCursorForBeat,
+  setPlaybackPaused as pausePlayback } from "../view-model/playback.js";
+import type { ProvinceBoardRenderContext } from "./components/DecisionDrawer.js";
+import { ProvinceMap } from "./components/ProvinceMap.js";
+import { OrbitBoxCard } from "./components/OrbitBoxCard.js";
+import { HqIntelPanel } from "./components/HqIntelPanel.js";
+import { ForceStoreBoard } from "./components/ForceStoreBoard.js";
+import { SpaceMovementBoard } from "./components/SpaceMovementBoard.js";
+import { SpaceCombatStage } from "./components/SpaceCombatStage.js";
+import { TransitInterruptStage } from "./components/TransitInterruptStage.js";
+import { CarrierManifestBoard } from "./components/CarrierManifestBoard.js";
+import { LandingBlockadeBoard } from "./components/LandingBlockadeBoard.js";
+import { RepairBoard } from "./components/RepairBoard.js";
+import { HqSweepBoard } from "./components/HqSweepBoard.js";
+import { matchesShortcut, readPreferences, rebind, writePreferences } from "./preferences.js";
 import { debriefReason } from "../view-model/debrief.js";
 import { Objectives } from "./components/Objectives.js";
 import { TurnSequence } from "./components/TurnSequence.js";
@@ -35,6 +53,7 @@ import {
 import {
   deploymentLocations,
   findLegalPassAction,
+  listEligibleDrawerItemIds,
   isTriggerSuppressedForTurn,
   pruneSuppressedTriggersForTurn,
   resolveDecidingRole,
@@ -60,10 +79,7 @@ import {
 } from "../view-model/rules-glossary.js";
 import {
   AUTOSAVE_SLOT_ID,
-  deleteSaveSlot,
-  listSaveSlotMetadata,
-  loadGameFromSlot,
-  saveGameToSlot,
+  MANUAL_SLOT_IDS,
   type SaveSlotMetadata,
 } from "../view-model/save-slots.js";
 import { resolveSafeThemeTokens } from "../view-model/theme-runtime.js";
@@ -118,10 +134,7 @@ import { TutorialOverlay } from "./components/TutorialOverlay.js";
 import {
   getDesktopBridge,
   getSafeLocalStorage,
-  hydrateDesktopSavesIntoStorage,
-  refreshDesktopSlotIntoStorage,
-  syncDesktopSlotDelete,
-  syncDesktopSlotWrite,
+  AsyncSlotStorage,
 } from "./storage.js";
 
 export interface AppProps {
@@ -234,37 +247,199 @@ function parseInitialParams(): {
 }
 
 function buildSaveStorageKey(mode: SessionMode, scenarioId: string, role: Role): string {
-  return `starcell_save_v1:${mode}:${scenarioId}:${role}`;
+  return `${mode}:${scenarioId}:${role}`;
 }
 
-function computeInsurgentVp(
-  observed: PlaybackState["displayedObserved"],
-  catalog: PublicCatalog | null,
-): { readonly vp: number; readonly threshold: number } {
-  const threshold = catalog?.victorySchedule.vpThreshold ?? 12;
-  if (observed === null || catalog === null) {
-    return { vp: 0, threshold };
+interface Toast {
+  readonly message: string;
+  readonly tone: "info" | "warning" | "error";
+}
+
+export function queueToast(queue: readonly Toast[], next: Toast): readonly Toast[] {
+  const pending = queue.filter(t => t.tone !== "info");
+  if (next.tone === "info" && pending.length) return pending;
+  return [...pending, next];
+}
+
+export function effectivePrompt(prompt: VisiblePrompt | null, focusedKind?: DecisionKind) {
+  const available = prompt?.context["availableKinds"];
+  return prompt && focusedKind && Array.isArray(available) && available.includes(focusedKind)
+    ? { ...prompt, kind: focusedKind } : prompt;
+}
+
+export function deploymentDraftKey(sessionKey: string, prompt: VisiblePrompt) {
+  return JSON.stringify([sessionKey, prompt.draftResumeKey ?? prompt.promptId, prompt.kind]);
+}
+
+function downloadSave(payload: string | null, name: string) {
+  if (!payload) throw new Error("Save unavailable.");
+  const url = URL.createObjectURL(new Blob([payload], { type: "text/plain;charset=utf-8" }));
+  const anchor = document.createElement("a");
+  try {
+    anchor.href = url;
+    anchor.download = name + ".scsave";
+    document.body.appendChild(anchor);
+    anchor.click();
+  } finally {
+    anchor.remove();
+    URL.revokeObjectURL(url);
   }
-  const s = catalog.victorySchedule;
-  let vp = 0;
-  for (const p of observed.planets ?? []) {
-    if (p.controlState === "insurgent_controlled") {
-      vp += s.insurgentControlledPlanet;
-    } else if (p.controlState === "rebellion") {
-      vp += s.rebellionPlanet;
-    } else if (p.loyalty === -2) {
-      vp += s.unrestNonRebellionPlanet;
-    } else if (p.loyalty === 2) {
-      vp += s.patrioticPlanet;
+}
+
+// All commits go through the released seat's builder, including selections
+// originating in a specialized board rather than the drawer's option list.
+export function provinceBoardRenderer(ctx: ProvinceBoardRenderContext, observed: ObservedStateV2,
+  selectedPlanetId: string, selectedEnvironId: string, warn: (message: string) => void, deploy: () => void) {
+  const { prompt, catalog, legal, locked } = ctx;
+  const { kind, context, role } = prompt;
+  const ids = (key: string): string[] => {
+    const value = context[key];
+    return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+  };
+  const string = (key: string) => typeof context[key] === "string" ? context[key] : undefined;
+  const number = (key: string) => typeof context[key] === "number" ? context[key] : undefined;
+  const planetId = string("planetId") ?? selectedPlanetId;
+  const battleId = string("battleId");
+  const eligible = ids("eligibleUnitIds");
+  const areas = [...observed.planets.flatMap(p => p.environs), ...Object.values(observed.orbits ?? {}),
+    ...observed.driftStacks ?? []];
+  const units = areas.flatMap(a => a.military).filter(u => u.kind === "revealed_unit").filter(u => u.role === role);
+  const options = legal?.mode === "composed"
+    ? legal.builder.describe(ctx.draft).options.flatMap(o => o.enabled && o.data ? [o.data] : [])
+    : legal?.actions.map(a => a.payload) ?? [];
+  type Data = Readonly<Record<string, unknown>>;
+  function commit(data?: Data) {
+    if (locked) return;
+    const action = data && (legal?.mode === "composed" ? legal.builder.build(data) :
+      legal?.actions.find(a => a.payload === data));
+    if (action) void ctx.onSubmitAction(action);
+    else warn("Review the available orders and select a legal option.");
+  }
+  const choose = (key: string, value: unknown) => commit(options.find(o => o[key] === value));
+  const pass = () => {
+    const action = legal && findLegalPassAction(legal);
+    if (!locked && action) void ctx.onSubmitAction(action);
+    else if (!locked) commit({ pass: true });
+  };
+  const common = { observed, catalog, disabled: locked, key: deploymentDraftKey("board", prompt) };
+  const unitOption = (unitId: string) => {
+    const unit = units.find(u => u.unitId === unitId);
+    return { unitId, label: catalog.units.find(t => t.id === unit?.templateId)?.name ?? unitId,
+      strength: unit?.spaceCombat ?? unit?.environCombat ?? 0 };
+  };
+  switch (kind) {
+    case "province.purchaseUnits":
+    case "province.upgradePdb":
+      return <ForceStoreBoard {...common} mode={kind === "province.purchaseUnits" ? "purchase" : "upgrade_pdb"}
+        onSkip={pass} onCommitPurchase={({ templateId, count, environType }) => commit({
+          role, source: observed.phase.startsWith("setup") ? "setup_fp" : role === "hegemony" ? "turn_fp" : "off_map_fp",
+          purchases: [{ unitTemplateId: templateId, count, ...(environType && { environType }) }],
+        })} onCommitPdbUpgrade={d => commit({ role, planetId: d.planetId, action: d.operation })} />;
+    case "province.deployReinforcements":
+      return <button type="button" disabled={locked} onClick={deploy}>Review reinforcement placements</button>;
+    case "province.orbitalRescue":
+      // DecisionDrawer supplies the live mission summary and pilot selection.
+      return null;
+    case "space.move":
+    case "space.hyperjump":
+    case "space.recoverDrift":
+    case "space.reorganizeOrbit": {
+      const drift = observed.driftStacks?.find(s => s.role === role &&
+        (!ids("eligibleStackIds").length || ids("eligibleStackIds").includes(s.id)));
+      const from = string("fromSystemId") ?? string("systemId") ?? (kind === "space.recoverDrift" ? drift?.systemId : undefined) ??
+        catalog.systems.find(s => s.planets.some(p => p.id === planetId))?.id ?? "";
+      const destination = { kind: "orbit", planetId: selectedPlanetId };
+      return <SpaceMovementBoard {...common} decisionKind={kind} fromSystemId={from}
+        driftStack={drift} eligibleItemIds={listEligibleDrawerItemIds(ctx.observed, catalog, prompt, ctx.draft)}
+        onPass={pass} onCommitSimple={() => commit(kind === "space.reorganizeOrbit" ? { planetId } :
+          { unitIds: eligible, destination, stopInOrbit: true })}
+        onCommitDriftRecovery={() => commit({ mover: { kind: "military_stack",
+          unitIds: drift?.military.flatMap(u => u.kind === "revealed_unit" && u.role === role ? [u.unitId] : []) ?? eligible },
+          targetSystemId: catalog.systems.find(s => s.planets.some(p => p.id === selectedPlanetId))?.id,
+          waypointSystemIds: [], destination })}
+        onCommitHyperjump={d => {
+          const system = catalog.systems.find(s => s.id === d.toSystemId);
+          const target = system?.planets.find(p => p.id === selectedPlanetId) ?? system?.planets[0];
+          const pilot = areas.flatMap(a => a.operatives).find(o => o.role === role && o.transportId);
+          const mover = d.mover.kind === "unit"
+            ? { kind: "military_stack", unitIds: d.mover.unitIds ?? eligible, useConcealedNav2: !!d.useConcealedNav2 }
+            : { kind: "personal_transport", pilotId: pilot?.id, transportId: pilot?.transportId, passengerIds: [] };
+          commit({ mover: { ...mover, declaredItemIds: d.mover.declaredItemIds }, fromSystemId: from,
+            toSystemId: d.toSystemId, waypointSystemIds: d.waypointSystemIds, destination: { kind: "orbit", planetId: target?.id } });
+        }} />;
     }
+    case "space.declareBattle":
+    case "space.nameLeader":
+    case "space.combatPosture":
+    case "space.allocateLosses":
+    case "space.fleetDetachAttack":
+    case "space.rakeFire":
+      return <SpaceCombatStage {...common} decisionKind={kind} planetId={planetId}
+        attackerSpaceStrength={number("attackerSpaceStrength")} defenderSpaceStrength={number("defenderSpaceStrength")}
+        lossCeiling={number("lossCeiling") ?? number("lossBudget")} maxFeasibleRemoval={number("maxFeasibleRemoval")}
+        eligibleLeaderIds={ids("eligibleOperativeIds")} eligibleLossUnitIds={eligible.map(unitOption)}
+        onPass={pass} onCommit={data => {
+          if (kind === "space.nameLeader") commit({ battleId, leaderId: data["leaderId"], declaredItemIds: ctx.selectedItems });
+          else if (kind === "space.allocateLosses") commit({ source: context["lossSource"] ?? context["source"] ??
+            { kind: "space_battle", battleId }, selectedUnitIds: data["unitIds"], ...(battleId && { battleId }) });
+          else if (kind === "space.rakeFire") choose("fire", true);
+          else {
+            const choices = options.filter(o => !o["pass"]);
+            commit(choices.length === 1 ? choices[0] : ctx.draft);
+          }
+        }} />;
+    case "space.interceptEntryExit":
+    case "space.interceptStationary": {
+      const handles = kind === "space.interceptStationary" ? ids("eligibleTargetStackIds") :
+        [string("enteringStackId") ?? string("crossingId") ?? ""].filter(Boolean);
+      return <TransitInterruptStage {...common} decisionKind={kind} planetId={planetId}
+        crossingId={string("crossingId")} eligibleInterceptorUnitIds={eligible}
+        totalInterceptorStrength={eligible.reduce((n, id) => n + unitOption(id).strength, 0)}
+        targetStacks={handles.map((targetStackHandle, i) => ({ targetStackHandle, label: "Contact " + (i + 1),
+          unitCount: number("unitCount") ?? 0, visibleStrength: number("visibleStrength") ?? 0 }))}
+        onCommitIntercept={id => kind === "space.interceptStationary" ? choose("targetStackId", id) :
+          commit(options.find(o => o["interceptorUnitIds"]))} onDecline={pass} />;
+    }
+    case "space.loadTransport":
+    case "space.unloadTransport":
+    case "space.transferCharacters":
+      return <CarrierManifestBoard {...common} decisionKind={kind}
+        candidateCarriers={units.filter(u => !eligible.length || eligible.includes(u.unitId))}
+        candidateCargoUnits={units.filter(u => !u.mobile)} transferOperativeIds={ids("eligibleOperativeIds")}
+        transferTargets={units.map(u => ({ id: u.unitId, label: unitOption(u.unitId).label }))}
+        onCommitPair={(carrierUnitId, groundUnitId) => commit({ carrierUnitId, groundUnitId })}
+        onCommitTransfer={(operativeId, unitId) => commit({ operativeId, destination: { kind: "military_unit", unitId } })}
+        onDone={pass} />;
+    case "landing.surfaceMove":
+    case "landing.blockadeSelect":
+    case "landing.determinedAssault":
+      return <LandingBlockadeBoard {...common} decisionKind={kind}
+        landingUnits={(ids("landingUnitIds").length ? ids("landingUnitIds") : eligible).map(unitOption)}
+        opposingOrbitalBlockerCount={number("opposingOrbitalBlockerCount") ?? 0}
+        onCommitLandingOrder={order => commit(kind === "landing.blockadeSelect" ?
+          { planetId, landingPriorityOrder: order } : { planetId, origin: { kind: "orbit", planetId },
+            targetEnvironId: selectedEnvironId, landingUnitIds: order, accompanyingOperativeIds: [], escortTransportIds: [] })}
+        onCommitDeterminedAssault={yes => yes ? choose("declare", true) : pass()} onPass={pass} />;
+    case "province.repairPossession":
+    case "province.summonSovereign":
+      return <RepairBoard {...common} mode={kind} sovereignId={string("sovereignId")}
+        grantBudgetFp={number("grantBudgetFp")} repairerId={string("repairerId")}
+        onCommitRepair={id => choose("itemId", id)} onSkip={pass}
+        onCommitSovereignPurchase={id => commit(options.find(o => Array.isArray(o["purchases"]) &&
+          o["purchases"].some(line => line.unitTemplateId === id)))} />;
+    case "hq.setupSelect":
+    case "hq.initiateRelocation":
+    case "hq.sweep":
+      return <HqSweepBoard {...common} observedLegacy={ctx.observed} decisionKind={kind}
+        eligibleEnvironIds={ids("eligibleEnvironIds").length ? ids("eligibleEnvironIds") :
+          observed.planets.flatMap(p => p.environs.map(e => e.id))}
+        candidateItemIds={listEligibleDrawerItemIds(ctx.observed, catalog, prompt, ctx.draft)}
+        hasEligibleOwnerTransport={options.some(o => !!o["transportId"])}
+        onCommitSetup={id => choose("environId", id)} onCommitRelocation={id => choose("destinationEnvironId", id)}
+        onCommitSweep={data => commit({ ...options.find(o => o["environId"] === data.environId && o["mode"] === data.mode), ...data })}
+        onSkip={pass} />;
+    default: return null;
   }
-  if (observed.turnContext?.intelObjective.insurgent) {
-    vp += s.insurgentIntelObjective;
-  }
-  if (observed.turnContext?.intelObjective.hegemony) {
-    vp += s.hegemonyIntelObjective;
-  }
-  return { vp, threshold };
 }
 
 export function App({ clientFactory, staticMeta }: AppProps) {
@@ -272,13 +447,19 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const campaign = useMemo(() => loadBundledCampaignPack(), []);
   const assetMap = BUNDLED_CAMPAIGN_ASSET_MAP;
   const preferences = useMemo(readPreferences, []);
+  const shell = useRef<HTMLDivElement>(null);
   const [illustrated, setIllustrated] = useState(preferences.illustrated);
   const [objectivesOpen, setObjectivesOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const vpButton = useRef<HTMLButtonElement | null>(null);
   const cast = useMemo(() => illustrated ? castPortraits(campaign, assetMap) : null,
     [campaign, assetMap, illustrated]);
-  const referenceTables = staticMeta?.referenceTables ?? [];
+  const [reducedMotion, setReducedMotion] = useState(preferences.reducedMotion);
+  const [announcementVerbosity, setAnnouncementVerbosity] = useState(preferences.announcementVerbosity);
+  useEffect(() => {
+    document.documentElement.dataset["reducedMotion"] = String(reducedMotion);
+    return () => { delete document.documentElement.dataset["reducedMotion"]; };
+  }, [reducedMotion]);
   const variantCatalog = staticMeta?.variantCatalog ?? [];
   const desktopBridge = useMemo(() => getDesktopBridge(), []);
 
@@ -297,20 +478,27 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [session, setSession] = useState<SeatSession<Role> | null>(null);
   const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
   const [playback, setPlayback] = useState<PlaybackState>(() => createPlaybackState(preferences.speed));
-  const [playbackPaused, setPlaybackPaused] = useState<boolean>(false);
+  const playbackPaused = playback.paused;
+  const [history, setHistory] = useState<{ view: PlaybackState["displayedObserved"]; window: RetainedPlaybackWindow } | null>(null);
+  const retained = history?.view === playback.displayedObserved ? history.window : null;
+  const [floor, setFloor] = useState<RoleView["replayFloor"]>();
+  const [disclosure, setDisclosure] = useState<PostMatchDisclosurePayload | null>(null);
+  const referenceTables = staticMeta?.referenceTablesByTier?.[catalog?.ruleset.tier ?? "star_system"]
+    ?? staticMeta?.referenceTables ?? [];
   const [seededEvents, setSeededEvents] = useState<readonly EventLogEntry[]>([]);
   const [statusMessage, setStatusMessage] = useState<string>("");
-  const [statusToast, setStatusToast] = useState<{
-    readonly message: string;
-    readonly tone: "info" | "error";
-  } | null>(null);
+  const [toasts, setToasts] = useState<readonly Toast[]>([]);
+  const statusToast = toasts[0];
+  const [hovered, setHovered] = useState(false);
+  const [focusWithin, setFocusWithin] = useState(false);
   const [drawerRejectionMessage, setDrawerRejectionMessage] = useState<string | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
   const [initAttempt, setInitAttempt] = useState<number>(0);
   const [submitSeq, setSubmitSeq] = useState<number>(0);
   const [lastSubmittedKind, setLastSubmittedKind] = useState<string>("");
 
-  const [viewMode, setViewMode] = useState<"map" | "list">("map");
+  const [viewMode, setViewMode] = useState<"map" | "list">(() =>
+    typeof window !== "undefined" && window.matchMedia?.("(max-width: 639px)").matches ? "list" : "map");
   const [rightTab, setRightTab] = useState<RightPanelTab>("inspect");
   const [rightPanelOpenMobile, setRightPanelOpenMobile] = useState<boolean>(false);
   const panelTrigger = useRef<HTMLElement | SVGElement | null>(null);
@@ -342,6 +530,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     return () => desktop.removeEventListener("change", onResize);
   }, [rightPanelOpenMobile]);
 
+  const [waypoints, setWaypoints] = useState<readonly string[]>([]);
   const [selectedPlanetId, setSelectedPlanetId] = useState<string>("");
   const [selectedEnvironId, setSelectedEnvironId] = useState<string>("");
 
@@ -380,9 +569,17 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [confirmConcedeOpen, setConfirmConcedeOpen] = useState<boolean>(false);
   const [debriefDismissed, setDebriefDismissed] = useState<boolean>(false);
 
-  const [saveSlots, setSaveSlots] = useState<readonly SaveSlotMetadata[]>(() =>
-    listSaveSlotMetadata(getSafeLocalStorage()),
-  );
+  const slots = useMemo(() => new AsyncSlotStorage({
+    compatible: meta => !meta || (meta.campaignId === campaign.manifest.id &&
+      BUNDLED_SCENARIO_OPTIONS.some(s => s.id === meta.scenarioId)),
+  }), [campaign]);
+  const [rows, setRows] = useState(() => slots.listSlots());
+  const refreshSlots = useCallback(() => setRows(slots.listSlots()), [slots]);
+  const saveSlots = rows.flatMap(row => row.metadata ?? []);
+  const [hydrated, setHydrated] = useState(false);
+  const [resumeMarker, setResumeMarker] = useState<ReturnType<AsyncSlotStorage["getUnfinishedSessionMarker"]>>(null);
+  const autosaveEnabled = useRef(false);
+  const deepLink = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("mode") === "live";
   const [tutorial, setTutorial] = useState<TutorialState>(() =>
     createInitialTutorialState(initial.startTutorial),
   );
@@ -399,6 +596,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
   const [suppressedItemTriggers, setSuppressedItemTriggers] = useState<SuppressedTriggerMap>({});
   const [deploymentDraft, setDeploymentDraft] = useState<DeploymentDraftState | null>(null);
+  const [deploymentSource, setDeploymentSource] = useState<"staged_purchase" | "scheduled_reinforcement">("staged_purchase");
   const [deploymentSubmitting, setDeploymentSubmitting] = useState<boolean>(false);
   const [deploymentEpoch, setDeploymentEpoch] = useState<number>(0);
   const [aiStatus, setAiStatus] = useState<{
@@ -411,8 +609,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const [shortcutsEnabled, setShortcutsEnabled] = useState(preferences.shortcutsEnabled);
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(preferences.shortcuts);
   useEffect(() => {
-    writePreferences({ speed: playback.speed, tooltips: tooltipsEnabled, shortcutsEnabled, shortcuts, illustrated });
-  }, [playback.speed, tooltipsEnabled, shortcutsEnabled, shortcuts, illustrated]);
+    writePreferences({ speed: playback.speed, tooltips: tooltipsEnabled, shortcutsEnabled, shortcuts, illustrated, reducedMotion, announcementVerbosity });
+  }, [playback.speed, tooltipsEnabled, shortcutsEnabled, shortcuts, illustrated, reducedMotion, announcementVerbosity]);
   useEffect(() => {
     setObjectivesOpen(false);
     setMoreOpen(false);
@@ -427,7 +625,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const lastAutoSuppressedPromptIdRef = useRef<string | null>(null);
   const suppressedEditedPromptIdRef = useRef<string | null>(null);
   const prevPhaseRef = useRef<string>("");
-  const pendingLoadSlotIdRef = useRef<string | null>(null);
+  const candidateSession = useRef<SeatSession | null>(null);
+  const saveEpoch = useRef(0);
+  const awaitingRelease = useRef<PlaybackState["latestView"]>(null);
+  const deploymentDrafts = useRef(new Map<string, DeploymentDraftState>());
   const submittingRef = useRef<boolean>(false);
   const modalOpenRef = useRef<boolean>(false);
   modalOpenRef.current =
@@ -453,31 +654,73 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   }, [campaign.manifest.name]);
 
   const notifyUserStatus = useCallback(
-    (message: string, tone: "info" | "error" = "info", showVisibleToast = true) => {
-      setStatusMessage(message);
-      if (showVisibleToast) {
-        setStatusToast({ message, tone });
-      }
-    },
-    [],
+    (message: string, tone: Toast["tone"] = "info", showVisibleToast = true) => {
+      setStatusMessage(tone === "info" ? message : "");
+      if (showVisibleToast) setToasts(queue => queueToast(queue, { message, tone }));
+    }, [],
   );
 
-  // Hydrate desktop filesystem saves (Electron Steam Auto-Cloud) on startup
   useEffect(() => {
-    const storage = getSafeLocalStorage();
-    void hydrateDesktopSavesIntoStorage(storage).then((hydrated) => {
-      if (hydrated) {
-        setSaveSlots(listSaveSlotMetadata(storage));
-      }
-    });
-  }, []);
+    let disposed = false;
+    void slots.startup().then(async () => {
+      const marker = deepLink || !initial.startAtHome ? null : await slots.revalidateResume();
+      if (disposed) return;
+      setResumeMarker(marker);
+      refreshSlots();
+      setHydrated(true);
+    }).catch(() => notifyUserStatus("Unable to open saved operations.", "error"));
+    return () => { disposed = true; };
+  }, [slots, deepLink, refreshSlots, notifyUserStatus]);
 
-  // Auto-dismiss non-error toasts cleanly after 6s
   useEffect(() => {
-    if (statusToast === null || statusToast.tone === "error") return;
-    const t = window.setTimeout(() => setStatusToast(null), 6000);
-    return () => window.clearTimeout(t);
+    if (!hydrated || screen !== "game" || sessionMode !== "live") return;
+    let disposed = false;
+    void slots.acquireActiveSession(deepLink).then(enabled => {
+      if (disposed) slots.releaseActiveSession();
+      else autosaveEnabled.current = enabled;
+    }).catch(() => notifyUserStatus("Autosave is unavailable.", "warning"));
+    return () => {
+      disposed = true;
+      autosaveEnabled.current = false;
+      slots.releaseActiveSession();
+    };
+  }, [slots, hydrated, screen, sessionMode, deepLink, notifyUserStatus]);
+
+  useEffect(() => {
+    if (!statusToast) {
+      setHovered(false);
+      setFocusWithin(false);
+    }
   }, [statusToast]);
+
+  const timer = useRef({ toast: statusToast, remaining: 6000 });
+  useEffect(() => {
+    if (statusToast?.tone !== "info" || hovered || focusWithin) return;
+    if (timer.current.toast !== statusToast) timer.current = { toast: statusToast, remaining: 6000 };
+    const start = performance.now();
+    const id = window.setTimeout(() => setToasts(q => q[0] === statusToast ? q.slice(1) : q), timer.current.remaining);
+    return () => {
+      window.clearTimeout(id);
+      timer.current.remaining -= performance.now() - start;
+    };
+  }, [statusToast, hovered, focusWithin]);
+
+  const toast = statusToast && (
+    <div class={`sp-toast sp-toast-${statusToast.tone}`} data-tone={statusToast.tone}
+      role={statusToast.tone !== "info" ? "alert" : screen === "home" ? "status" : "region"}
+      aria-label="Notification" data-testid="status-toast" tabIndex={0}
+      onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
+      onFocusIn={() => setFocusWithin(true)}
+      onFocusOut={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocusWithin(false); }}>
+      <span class="sp-toast-message">{statusToast.message}</span>
+      {statusToast.tone !== "info" && <button type="button" class="sp-toast-dismiss"
+        aria-label="Dismiss notification" onClick={() => {
+          setHovered(false);
+          setFocusWithin(false);
+          setToasts(q => q.slice(1));
+        }}>Dismiss</button>}
+    </div>
+  );
 
   const effectivePersistence = useMemo(() => {
     if (session === null) {
@@ -499,25 +742,40 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     setDeploymentDraft(null);
     setDeploymentSubmitting(false);
     if (screen === "home") {
+      setSession(null);
       return;
     }
-    const created = clientFactory({
-      mode: sessionMode,
-      role: seatRole,
-      scenarioId,
-      seed,
-      presetId,
-      aiDifficulty,
-      aiPersonality,
-      rulesetOverrides,
-      ...(fixtureKind !== undefined ? { fixtureKind } : {}),
-    });
+    const restored = candidateSession.current;
+    candidateSession.current = null;
+    let created: SeatSession;
+    try {
+      created = restored ?? clientFactory({
+        mode: sessionMode,
+        role: seatRole,
+        scenarioId,
+        seed,
+        presetId,
+        aiDifficulty,
+        aiPersonality,
+        rulesetOverrides,
+        ...(fixtureKind !== undefined ? { fixtureKind } : {}),
+      });
+    } catch {
+      setInitError("Failed to initialize bound seat view.");
+      setPlayback(prev => createPlaybackState(prev.speed));
+      return;
+    }
     setSession(created);
+    setWaypoints([]);
+    setDeploymentSource("staged_purchase");
     setDrawerOpen(false);
     setDebriefDismissed(false);
-    setPlaybackPaused(false);
+    setHistory(null);
+    setDisclosure(null);
+    setPlayback(prev => createPlaybackState(prev.speed));
+    deploymentDrafts.current.clear();
     setStatusMessage("");
-    setStatusToast(null);
+    setToasts(q => q.filter(t => t.tone !== "info"));
     setDrawerRejectionMessage(null);
     setInitError(null);
     setStorageRecoveryMessage(null);
@@ -528,33 +786,12 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     prevPhaseRef.current = "";
 
     let cancelled = false;
-    const pendingSlotId = pendingLoadSlotIdRef.current;
-    pendingLoadSlotIdRef.current = null;
 
     void (async () => {
       try {
-        let restoredTurn: number | null = null;
-        let loadError: string | null = null;
-        if (pendingSlotId !== null) {
-          const persistence =
-            created.localPersistence ??
-            (created.storage !== null ? createFixtureLocalPersistence(created.storage) : null);
-          if (persistence !== null) {
-            const storage = getSafeLocalStorage();
-            await refreshDesktopSlotIntoStorage(pendingSlotId, storage);
-            const loadRes = await loadGameFromSlot({
-              persistence,
-              storage,
-              slotId: pendingSlotId,
-            });
-            if (cancelled) return;
-            if (!loadRes.ok) {
-              loadError = loadRes.message;
-            }
-          }
-        }
         const roleView = await created.client.getView();
         if (cancelled) return;
+        setFloor(roleView.replayFloor);
         catalogRef.current = roleView.catalog;
         setCatalog(roleView.catalog);
         setPlayback((prev) =>
@@ -573,19 +810,12 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         const existingEvents = await created.client.getEvents(0);
         if (cancelled) return;
         setSeededEvents(existingEvents);
-        if (pendingSlotId !== null && loadError === null) {
-          restoredTurn = roleView.observed.turn;
-        }
-        if (loadError !== null) {
-          notifyUserStatus(loadError, "error", true);
-        } else if (restoredTurn !== null) {
-          notifyUserStatus(`Loaded snapshot (Turn ${restoredTurn}).`, "info", true);
-        }
+        if (restored) notifyUserStatus(`Loaded snapshot (Turn ${roleView.observed.turn}).`);
       } catch {
         if (!cancelled) {
           const msg = "Failed to initialize bound seat view.";
           setInitError(msg);
-          notifyUserStatus(msg, "error", true);
+          setStatusMessage("");
         }
       }
     })();
@@ -608,6 +838,9 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       cancelled = true;
       unsubscribe();
       unsubscribeAiStatus?.();
+      saveEpoch.current++;
+      awaitingRelease.current = null;
+      created.cancelQueuedSaves?.();
       created.dispose?.();
     };
   }, [
@@ -643,7 +876,62 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     return () => window.clearTimeout(timer);
   }, [playbackPaused, playback.queue.length, playback.speed, playback.applied.length]);
 
-  const observed = playback.displayedObserved;
+  const sessionKey = String(deploymentEpoch);
+  const [hub, setHub] = useState<{ source: VisiblePrompt; prompt: VisiblePrompt } | null>(null);
+  const live = playback.displayedObserved;
+  useEffect(() => {
+    if (!session || !live || screen !== "game") return;
+    let current = true;
+    void session.client.getRetainedPlaybackWindow?.().then(window => {
+      if (!current) return;
+      setHistory({ view: live, window });
+      setPlayback(prev => prev.historyCursor === null ? prev : seekPlaybackHistory(prev, window, prev.historyCursor));
+    }).catch(() => { if (current) setHistory(null); });
+    return () => { current = false; };
+  }, [session, live, screen, deploymentEpoch]);
+
+  const tier = catalog?.ruleset.tier;
+  const hqMode = catalog?.ruleset.hqMode ?? "disabled";
+  const snapshot = useMemo(() => retained && live && retained.baseObservation.viewerRole === live.viewerRole &&
+    retained.baseObservation.scenarioId === live.scenarioId
+    ? foldRetainedPlayback(retained, playback.historyCursor) : null, [retained, live, playback.historyCursor]);
+  const province = tier === "province" ? snapshot : null;
+  const observed = useMemo<PlaybackState["displayedObserved"]>(() => {
+    if (!live || !snapshot) return live;
+    if (playback.historyCursor === null) return province ? { ...live, province,
+      itemRespondOptOutsByRole: province.itemRespondOptOutsByRole, playerTurnOrdinal: province.playerTurnOrdinal } : live;
+    const { terminalOutcome: _terminal, undoStatus: _undo, ...base } = live;
+    return { ...base, province: snapshot, planets: snapshot.planets as NonNullable<typeof live.planets>,
+      ...(snapshot.terminalOutcome && { terminalOutcome: snapshot.terminalOutcome }),
+      ...(live.turnContext && { turnContext: { ...live.turnContext, turn: snapshot.turn,
+        activeTurnRole: snapshot.activeTurnRole, intelObjective: snapshot.intelObjective } }),
+      ...(snapshot.eliminatedOperativesByRole && { eliminatedOperativeCountsByRole: snapshot.eliminatedOperativesByRole }),
+      phase: snapshot.phase, turn: snapshot.turn, visiblePrompts: [], pendingDecisions: [] };
+  }, [live, province, snapshot, playback.historyCursor]);
+  const rawPrompt = observed?.visiblePrompts?.[0] ?? null;
+  const activePrompt = hub?.source === rawPrompt ? hub.prompt : rawPrompt;
+  async function onFocusHubTab(kind: DecisionKind) {
+    if (!session || !rawPrompt || !playback.inputUnlocked || submittingRef.current) return false;
+    if (!await session.client.focusHubTab?.(kind)) return false;
+    const refreshed = (await session.client.getView()).observed.visiblePrompts?.[0];
+    if (!refreshed || refreshed.promptId !== rawPrompt.promptId) return false;
+    const prompt = effectivePrompt(refreshed, kind);
+    if (!prompt) return false;
+    setHub({ source: rawPrompt, prompt });
+    setDrawerRejectionMessage(null);
+    return true;
+  }
+
+  useEffect(() => {
+    setDisclosure(null);
+    if (live?.phase !== "game_over" || !session) return;
+    if (autosaveEnabled.current) void slots.setUnfinishedSessionMarker(null).catch(() => {});
+    let current = true;
+    void session.playerSession?.getPostMatchDisclosure().then(result => {
+      if (current && result?.authorized === true) setDisclosure(result);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [session, live?.phase, deploymentEpoch, slots]);
   useEffect(() => {
     if (observed?.phase !== "game_over" || !session) return;
     let current = true;
@@ -655,45 +943,78 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   useEffect(() => {
     uiAudio.setScene(screen === "game" ? observed?.phase : undefined);
   }, [screen, observed?.phase]);
-  const activePrompt = observed?.visiblePrompts?.[0] ?? null;
   const activePresentation =
     activePrompt !== null ? getDecisionPresentation(activePrompt.kind) : null;
-  const activeCopy = activePrompt !== null ? getDecisionCopy(activePrompt.kind) : null;
+  const activeCopy = activePrompt !== null ? getDecisionCopy(activePrompt.kind,
+    catalog ? { tier: catalog.ruleset.tier, variantFlags: catalog.ruleset.variantFlags } : undefined) : null;
 
-  const deploymentRoster = useMemo(
-    () =>
-      isInteractiveDeploymentPrompt(activePrompt) && observed !== null && catalog !== null
-        ? extractDeploymentRoster(observed, activePrompt, catalog)
-        : null,
-    [activePrompt, observed, catalog],
-  );
+  const deploymentRoster = useMemo(() => {
+    if (!observed || !catalog || !activePrompt) return null;
+    if (activePrompt.kind === "province.deployReinforcements") {
+      if (!province) return null;
+      const context = activePrompt.context;
+      const eligible = context["eligibleUnitIds"];
+      const stagingUnits = context["stagingUnits"] ?? province?.setupPool
+        ?.filter(u => !Array.isArray(eligible) || eligible.includes(u.id))
+        .map(u => ({ ...u, unitId: u.id, concealed: false }));
+      return extractDeploymentRoster(observed, { ...activePrompt, context: { ...context, stagingUnits } }, catalog);
+    }
+    return isInteractiveDeploymentPrompt(activePrompt) ? extractDeploymentRoster(observed, activePrompt, catalog) : null;
+  }, [activePrompt, observed, catalog, province]);
 
   const lastDeployKeyRef = useRef<string | null>(null);
-  const sessionReadyRef = useRef<boolean>(false);
-  useEffect(() => {
-    if (!sessionReadyRef.current) {
-      return;
+  const sessionReadyRef = useRef(false);
+  const draftPhase = useRef<string>("");
+  const draftKey = deploymentRoster && activePrompt ? deploymentDraftKey(sessionKey, activePrompt) : null;
+  useLayoutEffect(() => {
+    if (draftKey && draftKey === lastDeployKeyRef.current && deploymentDraft)
+      deploymentDrafts.current.set(draftKey, deploymentDraft);
+  }, [deploymentDraft, draftKey]);
+  useLayoutEffect(() => {
+    if (!sessionReadyRef.current || !observed || !catalog) return;
+    const drafts = deploymentDrafts.current;
+    // Interrupt prompts can temporarily hide a parent hub. A new hub or phase retires it.
+    if (activePrompt?.draftResumeKey || observed.phase === "game_over" ||
+        (activePrompt && !activePrompt.draftResumeKey && observed.phase !== draftPhase.current)) {
+      for (const key of drafts.keys()) {
+        if (JSON.parse(key)[1] !== activePrompt?.draftResumeKey) drafts.delete(key);
+      }
     }
-    if (deploymentRoster !== null && activePrompt !== null && observed !== null) {
-      const nextKey = `${deploymentEpoch}::${observed.scenarioId}::${observed.viewerRole}::${activePrompt.promptId}`;
-      if (lastDeployKeyRef.current !== nextKey) {
-        lastDeployKeyRef.current = nextKey;
-        setDeploymentDraft(
-          createInitialDeploymentDraft(deploymentRoster, catalog ?? undefined, observed),
-        );
-        setDeploymentSubmitting(false);
-        setRightTab("deploy");
+    if (!draftKey || !deploymentRoster) {
+      if (lastDeployKeyRef.current) {
+        lastDeployKeyRef.current = null;
+        setRightPanelOpenMobile(false);
+        setRightTab(prev => prev === "deploy" ? "inspect" : prev);
       }
       return;
     }
-    if (lastDeployKeyRef.current !== null) {
-      lastDeployKeyRef.current = null;
-      setDeploymentDraft(null);
-      setDeploymentSubmitting(false);
-      setRightPanelOpenMobile(false);
-      setRightTab((prev) => (prev === "deploy" ? "inspect" : prev));
+    if (lastDeployKeyRef.current === draftKey) return;
+    lastDeployKeyRef.current = draftKey;
+    draftPhase.current = observed.phase;
+    const prior = drafts.get(draftKey);
+    let next = createInitialDeploymentDraft(deploymentRoster, catalog, observed);
+    const invalid: string[] = [];
+    if (prior) {
+      for (const kind of ["unit", "operative"] as const) {
+        const assignments = kind === "unit" ? prior.unitAssignments : prior.operativeAssignments;
+        for (const [id, target] of Object.entries(assignments)) {
+          const result = assignTokenToEnviron(next, deploymentRoster, observed, catalog, { kind, id }, target);
+          if (result.accepted) next = result.draft;
+          else invalid.push(id);
+        }
+      }
     }
-  }, [deploymentEpoch, deploymentRoster, activePrompt?.promptId, observed, catalog]);
+    if (prior?.selectedToken) {
+      const selected = prior.selectedToken;
+      if (selected.kind === "unit" ? deploymentRoster.units.some(u => u.unitId === selected.id) :
+          deploymentRoster.operatives.some(o => o.operativeId === selected.id))
+        next = { ...next, selectedToken: selected };
+    }
+    if (invalid.length) notifyUserStatus("Review invalidated placements: " + invalid.join(", "), "warning");
+    setDeploymentDraft(next);
+    setDeploymentSubmitting(false);
+    setRightTab("deploy");
+  }, [draftKey, deploymentRoster, activePrompt, observed, catalog, notifyUserStatus]);
 
   const deploymentEval = useMemo(
     () =>
@@ -733,8 +1054,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     if (observed === null) return;
     if (prevPhaseRef.current.length > 0 && prevPhaseRef.current !== observed.phase) {
       if (observed.phase === "game_over" && catalog !== null) {
-        const outcome = resolveTerminalOutcome(observed, catalog, null, computeInsurgentVp(observed, catalog));
-        uiAudio.play(outcome.winner === observed.viewerRole ? "victory" : "defeat");
+        uiAudio.play(observed.terminalOutcome?.winner === observed.viewerRole ? "victory" : "defeat");
       } else if (observed.phase !== "game_over") {
         uiAudio.play("phase");
       }
@@ -770,52 +1090,70 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     [activeLegal, activePrompt],
   );
 
-  const autosaveMetadata = useMemo(
-    () => saveSlots.find((s) => s.slotId === AUTOSAVE_SLOT_ID) ?? null,
-    [saveSlots],
-  );
+  // The adapter selects across the primary and protected alternate autosaves.
+  const newestId = hydrated ? slots.newestCompatibleAutosave() : null;
+  const newest = saveSlots.find(m => m.slotId === newestId);
+  const autosaveMetadata = newest && newest.role !== "unresolved" ? { ...newest, role: newest.role } : null;
 
-  const performAutosave = useCallback(
-    async (postSubmitObserved: NonNullable<PlaybackState["latestObserved"]>) => {
-      if (
-        !BUNDLED_IS_PRODUCT_CAMPAIGN ||
-        sessionMode !== "live" ||
-        effectivePersistence === null ||
-        catalogRef.current === null ||
-        postSubmitObserved.phase === "game_over"
-      ) {
-        return;
+  const cancelSaves = useCallback(() => {
+    saveEpoch.current++;
+    awaitingRelease.current = null;
+    session?.cancelQueuedSaves?.();
+  }, [session]);
+
+  const saveSnapshot = useCallback(async (slotId: string, label: string,
+    view: NonNullable<PlaybackState["latestObserved"]>, observationHandleId?: string) => {
+    if (!effectivePersistence || !catalog || !hydrated) return;
+    const epoch = saveEpoch.current;
+    const metadata: SaveSlotMetadata = {
+      slotId, label, campaignId: catalog.manifest.id, scenarioId: catalog.scenarioId,
+      scenarioName: catalog.scenarioName, role: view.viewerRole, turn: view.turn,
+      turnLimit: catalog.turnLimit, difficulty: aiDifficulty, aiPersonality,
+      rulesetOverrides: { ...rulesetOverrides }, savedAtIso: new Date().toISOString(),
+    };
+    try {
+      const snapshot = effectivePersistence.captureSlotSnapshot
+        ? await effectivePersistence.captureSlotSnapshot(metadata)
+        : { metadata, ...await effectivePersistence.exportOpaqueDownloadPayload() };
+      if (epoch !== saveEpoch.current) return;
+      if (!("payload" in snapshot)) throw new Error("Snapshot unavailable.");
+      if (slotId === AUTOSAVE_SLOT_ID) {
+        if (!autosaveEnabled.current) return;
+        const id = await slots.autosave(snapshot.metadata, snapshot.payload);
+        if (epoch === saveEpoch.current) await slots.setUnfinishedSessionMarker(id);
+      } else {
+        if (!observationHandleId) throw new Error("Missing slot observation.");
+        await slots.saveManual(snapshot.metadata, snapshot.payload, observationHandleId);
+        notifyUserStatus(`Saved to ${label}.`);
       }
-      const storage = getSafeLocalStorage();
-      if (storage === null) return;
-      const cat = catalogRef.current;
-      const meta: SaveSlotMetadata = {
-        slotId: AUTOSAVE_SLOT_ID,
-        label: "Autosave",
-        campaignId: cat.manifest.id,
-        scenarioId: cat.scenarioId,
-        scenarioName: cat.scenarioName,
-        role: postSubmitObserved.viewerRole,
-        turn: postSubmitObserved.turn,
-        turnLimit: cat.turnLimit,
-        difficulty: aiDifficulty,
-        aiPersonality,
-        rulesetOverrides: { ...rulesetOverrides },
-        savedAtIso: new Date().toISOString(),
-      };
-      const res = await saveGameToSlot({ persistence: effectivePersistence, storage, metadata: meta });
-      if (res.ok) {
-        setSaveSlots(listSaveSlotMetadata(storage));
-        void syncDesktopSlotWrite(AUTOSAVE_SLOT_ID, storage);
-      }
-    },
-    [sessionMode, effectivePersistence, aiDifficulty, aiPersonality, rulesetOverrides],
-  );
+      setStorageRecoveryMessage(null);
+    } catch {
+      if (epoch !== saveEpoch.current) return;
+      setStorageRecoveryMessage("Unable to save. Check saved operations or export a backup.");
+      notifyUserStatus("", "error", false);
+    } finally {
+      refreshSlots();
+    }
+  }, [effectivePersistence, catalog, hydrated, aiDifficulty, aiPersonality, rulesetOverrides, slots, notifyUserStatus, refreshSlots]);
+
+  const performAutosave = useCallback(async (view: NonNullable<PlaybackState["latestObserved"]>) => {
+    if (sessionMode === "live" && autosaveEnabled.current && view.phase !== "game_over")
+      await saveSnapshot(AUTOSAVE_SLOT_ID, "Autosave", view);
+  }, [sessionMode, saveSnapshot]);
+
+  // A simultaneous submission has no public post-action view until release.
+  useEffect(() => {
+    const expected = awaitingRelease.current;
+    if (!expected || !playback.latestView || !playback.latestObserved ||
+        expected.revision === playback.latestView.revision) return;
+    awaitingRelease.current = null;
+    void performAutosave(playback.latestObserved);
+  }, [playback.latestView, playback.latestObserved, performAutosave]);
 
   const handleSubmitAction = useCallback(
     async (action: GameAction): Promise<boolean> => {
       if (
-        submittingRef.current ||
+        !playback.inputUnlocked || awaitingRelease.current !== null || submittingRef.current ||
         session === null ||
         activePrompt === null ||
         playback.latestView === null
@@ -835,7 +1173,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           const msg = `Submission rejected (${result.code}): ${result.message}`;
           setLastSubmittedKind("");
           setDrawerRejectionMessage(msg);
-          notifyUserStatus(msg, "error", true);
+          notifyUserStatus(msg, "error", !(drawerOpen && activePrompt !== null));
           return false;
         }
         uiAudio.play("confirm");
@@ -849,22 +1187,51 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         } else {
           setStatusMessage(`Submitted ${action.kind}.`);
         }
-        setStatusToast((prev) => (prev?.tone === "error" ? null : prev));
-        if ("awaitingPeer" in result) return true;
+        deploymentDrafts.current.delete(deploymentDraftKey(sessionKey, { ...activePrompt, kind: action.kind }));
+        if (deploymentRoster) lastDeployKeyRef.current = null;
+        if ("awaitingPeer" in result) {
+          awaitingRelease.current = playback.latestView;
+          return true;
+        }
         void performAutosave(result.observed);
         return true;
       } finally {
         submittingRef.current = false;
       }
     },
-    [session, activePrompt, playback.latestView, playback.displayedObserved, playback.applied.length, notifyUserStatus, performAutosave],
+    [session, activePrompt, sessionKey, deploymentRoster, drawerOpen, playback.inputUnlocked, playback.latestView, playback.displayedObserved, playback.applied.length, notifyUserStatus, performAutosave],
   );
 
+  const rewindButton = useRef<HTMLButtonElement>(null);
+  const rewindAvailable = !!(session?.client.rewindPhase && playback.inputUnlocked && observed?.undoStatus?.phaseRewindAvailable);
+  const rewindHint = rewindAvailable ? "Rewind to " + observed?.undoStatus?.phaseRewindTargetPhase :
+    !playback.inputUnlocked ? "Resume live play first." : formatUndoBlockedTooltip(observed?.undoStatus?.phaseRewindBlockedReason);
+  async function handleRewind() {
+    if (!rewindAvailable || !session?.client.rewindPhase || !playback.latestView || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      const result = await session.client.rewindPhase(playback.latestView);
+      if (result.ok) {
+        setHub(null);
+        deploymentDrafts.current.clear();
+        setDeploymentEpoch(n => n + 1);
+        setDrawerOpen(false);
+        notifyUserStatus("Rewound to " + result.observed.phase + ".");
+      } else notifyUserStatus(result.message, "warning");
+    } finally {
+      submittingRef.current = false;
+      requestAnimationFrame(() => (rewindButton.current?.disabled ? actionBarRef.current : rewindButton.current)?.focus());
+    }
+  }
+
   const handleUndo = useCallback(async () => {
+    if (!playback.inputUnlocked || submittingRef.current) return;
     if (session === null || playback.latestView === null) {
       return;
     }
-    const result = await session.client.undo(playback.latestView as ViewVersion<Role>);
+    submittingRef.current = true;
+    const result = await session.client.undo(playback.latestView as ViewVersion<Role>)
+      .finally(() => { submittingRef.current = false; });
     if (!result.ok) {
       uiAudio.play("alert");
       notifyUserStatus(`Undo unavailable (${result.code}): ${result.message}`, "error", true);
@@ -872,7 +1239,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       uiAudio.play("select");
       notifyUserStatus("Undid last reversible step.", "info", true);
     }
-  }, [session, playback.latestView, notifyUserStatus]);
+  }, [session, playback.latestView, playback.inputUnlocked, notifyUserStatus]);
 
   useEffect(() => {
     if (observed === null) return;
@@ -884,6 +1251,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       session === null ||
       observed === null ||
       activePrompt === null ||
+      tier === "province" ||
       activePrompt.kind !== "item.respond" ||
       !playback.inputUnlocked ||
       drawerOpen
@@ -920,53 +1288,43 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     handleSubmitAction,
   ]);
 
-  const handleExportSave = useCallback(async () => {
-    if (effectivePersistence === null) {
-      notifyUserStatus("Export unavailable for this session.", "error", true);
-      return;
+  const quickKey = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
+  const deferredQuick = hydrated && screen === "game"
+    ? slots.listDeferred().find(d => d.quick && d.id === quickKey) : undefined;
+  const resolveQuick = (choice: "keep_local" | "use_fallback") => {
+    const migration = deferredQuick?.fallbackMigrationId;
+    if (migration) void changeSlot(() => slots.resolveQuickFallbackDeferred(quickKey, migration, choice));
+  };
+  const handleExportSave = async () => {
+    const epoch = saveEpoch.current;
+    try {
+      const result = await effectivePersistence?.exportOpaqueDownloadPayload();
+      if (epoch !== saveEpoch.current) return;
+      if (!result?.ok) throw new Error();
+      downloadSave(result.payload, `${campaign.manifest.id}-${scenarioId}-${seatRole}`);
+      setStorageRecoveryMessage(null);
+      notifyUserStatus("Exported save snapshot file.");
+    } catch {
+      if (epoch === saveEpoch.current) notifyUserStatus("Unable to export snapshot.", "error");
     }
-    const exported = await effectivePersistence.exportOpaqueDownloadPayload();
-    if (!exported.ok) {
-      notifyUserStatus(exported.message, "error", true);
-      return;
-    }
-    if (typeof window !== "undefined" && typeof document !== "undefined") {
-      try {
-        const blob = new Blob([exported.payload], { type: "text/plain;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = `${campaign.manifest.id}-${scenarioId}-${seatRole}.scsave`;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-        URL.revokeObjectURL(url);
-        setStorageRecoveryMessage(null);
-        notifyUserStatus("Exported save snapshot file.", "info", true);
-        return;
-      } catch {
-        notifyUserStatus("Export failed: unable to initiate file download.", "error", true);
-        return;
-      }
-    }
-    notifyUserStatus("Exported save snapshot.", "info", true);
-  }, [effectivePersistence, campaign.manifest.id, scenarioId, seatRole, notifyUserStatus]);
+  };
 
-  const handleSave = useCallback(async () => {
-    if (effectivePersistence === null) {
-      notifyUserStatus("Local save storage unavailable for this session.", "error", true);
-      return;
+  const handleSave = async () => {
+    const epoch = saveEpoch.current;
+    const revision = slots.quickSaveRevision(quickKey);
+    try {
+      const result = await effectivePersistence?.exportOpaqueDownloadPayload();
+      if (epoch !== saveEpoch.current) return;
+      if (!hydrated || !result?.ok) throw new Error();
+      await slots.writeQuick(quickKey, result.payload, revision);
+      setStorageRecoveryMessage(null);
+      notifyUserStatus("Saved snapshot.");
+    } catch {
+      if (epoch !== saveEpoch.current) return;
+      notifyUserStatus("", "error", false);
+      setStorageRecoveryMessage("Unable to save snapshot. Export a backup.");
     }
-    const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
-    const result = await effectivePersistence.saveToLocalSlot(key);
-    if (!result.ok) {
-      notifyUserStatus(result.message, "error", true);
-      setStorageRecoveryMessage(result.offerExport ? result.message : null);
-      return;
-    }
-    setStorageRecoveryMessage(null);
-    notifyUserStatus("Saved snapshot.", "info", true);
-  }, [effectivePersistence, sessionMode, scenarioId, seatRole, notifyUserStatus]);
+  };
 
   const refreshAfterRestore = useCallback(
     async (verb: "Loaded" | "Imported") => {
@@ -978,6 +1336,11 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       setDrawerRejectionMessage(null);
       const roleView = await session.client.getView();
       const events = await session.client.getEvents(0);
+      setFloor(roleView.replayFloor);
+      setHistory(null);
+      setDisclosure(null);
+      setDebriefDismissed(false);
+      deploymentDrafts.current.clear();
       catalogRef.current = roleView.catalog;
       setCatalog(roleView.catalog);
       setSeededEvents(events);
@@ -994,141 +1357,87 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     [session, notifyUserStatus],
   );
 
-  const handleLoad = useCallback(async () => {
-    if (effectivePersistence === null) {
-      notifyUserStatus("Local save storage unavailable for this session.", "error", true);
-      return;
-    }
-    const key = buildSaveStorageKey(sessionMode, scenarioId, seatRole);
-    const result = await effectivePersistence.loadFromLocalSlot(key);
-    if (!result.ok) {
-      notifyUserStatus(result.message, "error", true);
-      return;
-    }
-    try {
-      await refreshAfterRestore("Loaded");
-    } catch {
-      notifyUserStatus("Load failed: unable to refresh session state.", "error", true);
-    }
-  }, [effectivePersistence, sessionMode, scenarioId, seatRole, refreshAfterRestore, notifyUserStatus]);
-
   const handleImportSaveText = useCallback(
-    async (raw: string) => {
+    async (raw: string, verb: "Loaded" | "Imported" = "Imported") => {
       if (effectivePersistence === null) {
         notifyUserStatus("Import unavailable for this session.", "error", true);
         return;
       }
+      cancelSaves();
       const result = await effectivePersistence.importOpaqueDownloadPayload(raw.trim());
       if (!result.ok) {
         notifyUserStatus(result.message, "error", true);
         return;
       }
       try {
-        await refreshAfterRestore("Imported");
+        await refreshAfterRestore(verb);
       } catch {
         notifyUserStatus("Import failed: unable to refresh session state.", "error", true);
       }
     },
-    [effectivePersistence, refreshAfterRestore, notifyUserStatus],
+    [effectivePersistence, refreshAfterRestore, notifyUserStatus, cancelSaves],
   );
 
-  const handleSaveToSlot = useCallback(
-    async (slotId: string, label: string) => {
-      if (effectivePersistence === null || catalog === null || observed === null) {
-        return;
-      }
-      const storage = getSafeLocalStorage();
-      const meta: SaveSlotMetadata = {
-        slotId,
-        label,
-        campaignId: catalog.manifest.id,
-        scenarioId: catalog.scenarioId,
-        scenarioName: catalog.scenarioName,
-        role: observed.viewerRole,
-        turn: observed.turn,
-        turnLimit: catalog.turnLimit,
-        difficulty: aiDifficulty,
-        aiPersonality,
-        rulesetOverrides: { ...rulesetOverrides },
-        savedAtIso: new Date().toISOString(),
-      };
-      const res = await saveGameToSlot({ persistence: effectivePersistence, storage, metadata: meta });
-      if (!res.ok) {
-        notifyUserStatus(res.message, "error", true);
-        setStorageRecoveryMessage(res.offerExport ? res.message : null);
-        return;
-      }
-      setSaveSlots(listSaveSlotMetadata(storage));
-      void syncDesktopSlotWrite(slotId, storage);
-      notifyUserStatus(`Saved to ${label}.`, "info", true);
-    },
-    [effectivePersistence, catalog, observed, aiDifficulty, aiPersonality, rulesetOverrides, notifyUserStatus],
-  );
+  const handleLoad = async () => {
+    const raw = slots.readQuick(quickKey);
+    if (!raw) return notifyUserStatus("No saved snapshot found.", "error");
+    await handleImportSaveText(raw, "Loaded");
+  };
 
-  const handleLoadFromSlot = useCallback(
-    async (slotId: string) => {
-      const storage = getSafeLocalStorage();
-      const meta = listSaveSlotMetadata(storage).find((m) => m.slotId === slotId);
+  function handleSaveToSlot(slotId: string, label: string, _overwrite: boolean, observationHandleId?: string) {
+    if (observed) void saveSnapshot(slotId, label, observed, observationHandleId);
+  }
+
+  async function handleLoadFromSlot(slotId: string, chosenRole?: Role) {
+    cancelSaves();
+    const epoch = saveEpoch.current;
+    let candidate: SeatSession | undefined;
+    try {
+      const publication = rows.find(row => row.slotId === slotId)?.publicationId;
+      if (desktopBridge) await slots.reconcileDesktopSlot(slotId);
+      const row = slots.listSlots().find(r => r.slotId === slotId);
+      const meta = row?.metadata;
+      if (!meta || row.localCorruptBlocked || row.reconciliationDeferred || row.versionRejected ||
+          publication !== row.publicationId) throw new Error();
+      const role = meta.role === "unresolved" ? chosenRole : meta.role;
+      const raw = await slots.exportSlot(slotId);
+      if (!role || !raw || epoch !== saveEpoch.current) throw new Error();
+      const difficulty = parseAiDifficulty(meta.difficulty);
+      const personality = (meta.aiPersonality ?? "balanced") as UiAiPersonality;
+      const overrides = meta.rulesetOverrides ?? {};
+      candidate = clientFactory({ mode: "live", role, scenarioId: meta.scenarioId, seed, presetId,
+        aiDifficulty: difficulty, aiPersonality: personality, rulesetOverrides: overrides });
+      const persistence = candidate.localPersistence ??
+        (candidate.storage && createFixtureLocalPersistence(candidate.storage));
+      const result = await persistence?.importOpaqueDownloadPayload(raw);
+      if (!result?.ok) throw new Error();
+      const loaded = await candidate.client.getView();
+      if (loaded.observed.viewerRole !== role || loaded.catalog.scenarioId !== meta.scenarioId ||
+          epoch !== saveEpoch.current) throw new Error();
+      candidateSession.current = candidate;
+      candidate = undefined;
+      setScenarioId(meta.scenarioId);
+      setSeatRole(role);
+      setAiDifficulty(difficulty);
+      setAiPersonality(personality);
+      setRulesetOverrides(overrides);
+      setSessionMode("live");
       setSavesOpen(false);
-      const savedDifficulty = parseAiDifficulty(meta?.difficulty);
-      const savedPersonality = (meta?.aiPersonality ?? "balanced") as UiAiPersonality;
-      const savedOverrides = (meta?.rulesetOverrides as StarSystemRulesetOverrides | undefined) ?? {};
-      const overridesChanged =
-        meta !== undefined &&
-        JSON.stringify(savedOverrides) !== JSON.stringify(rulesetOverrides);
-      if (
-        screen === "home" ||
-        (meta !== undefined &&
-          (meta.scenarioId !== scenarioId ||
-            meta.role !== seatRole ||
-            savedDifficulty !== aiDifficulty ||
-            savedPersonality !== aiPersonality ||
-            overridesChanged))
-      ) {
-        pendingLoadSlotIdRef.current = slotId;
-        if (meta !== undefined) {
-          setScenarioId(meta.scenarioId);
-          setSeatRole(meta.role);
-          setAiDifficulty(savedDifficulty);
-          setAiPersonality(savedPersonality);
-          setRulesetOverrides(savedOverrides);
-        }
-        setSessionMode("live");
-        setScreen("game");
-        setSessionNonce((n) => n + 1);
-        return;
-      }
-      if (effectivePersistence === null) return;
-      await refreshDesktopSlotIntoStorage(slotId, storage);
-      const res = await loadGameFromSlot({ persistence: effectivePersistence, storage, slotId });
-      if (!res.ok) {
-        notifyUserStatus(res.message, "error", true);
-        return;
-      }
-      try {
-        await refreshAfterRestore("Loaded");
-      } catch {
-        notifyUserStatus("Loaded snapshot, but failed to refresh view.", "error", true);
-      }
-    },
-    [
-      screen,
-      scenarioId,
-      seatRole,
-      aiDifficulty,
-      aiPersonality,
-      rulesetOverrides,
-      effectivePersistence,
-      refreshAfterRestore,
-      notifyUserStatus,
-    ],
-  );
+      setScreen("game");
+      setSessionNonce(n => n + 1);
+    } catch {
+      if (epoch === saveEpoch.current) notifyUserStatus("Unable to load this save. Check its side and compatibility.", "error");
+    } finally {
+      candidate?.dispose?.();
+      refreshSlots();
+    }
+  }
 
-  const handleDeleteSlot = useCallback((slotId: string) => {
-    const storage = getSafeLocalStorage();
-    setSaveSlots(deleteSaveSlot(storage, slotId));
-    void syncDesktopSlotDelete(slotId, storage);
-  }, []);
+  async function changeSlot(work: () => Promise<unknown>) {
+    try { await work(); }
+    catch { notifyUserStatus("Save operation failed. Review the current slots and try again.", "warning"); }
+    finally { refreshSlots(); }
+  }
 
   const launchMatch = useCallback((cfg: ScenarioSetupConfig, enableTutorial: boolean) => {
     uiAudio.play("confirm");
@@ -1183,17 +1492,22 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const handleSpeedChange = useCallback((speed: PlaybackSpeed) => {
     setPlayback((prev) => setPlaybackSpeed(prev, speed, catalogRef.current));
   }, []);
+  const releasedOptOuts: SuppressedTriggerMap = Object.fromEntries(
+    (province?.itemRespondOptOutsByRole?.[province.viewerRole] ?? []).map(id => [id, province?.turn ?? 0]));
+  // DecisionDrawer owns the uncommitted Province checkbox.
+  const effectiveOptOuts = tier === "province" ? releasedOptOuts : suppressedItemTriggers;
   const handleToggleSuppress = useCallback(
     (triggerId: string, suppressed: boolean) => {
       if (observed === null) return;
       if (activePrompt !== null) {
         suppressedEditedPromptIdRef.current = activePrompt.promptId;
       }
+      if (tier === "province") return;
       setSuppressedItemTriggers((prev) =>
         setTriggerSuppressedForTurn(prev, triggerId, observed.turn, suppressed),
       );
     },
-    [observed, activePrompt],
+    [observed, activePrompt, tier],
   );
 
   const handleAssignDeployToken = useCallback(
@@ -1254,12 +1568,27 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     }
     setDeploymentSubmitting(true);
     const { action } = deploymentCommitState;
+    if (activePrompt?.kind === "province.deployReinforcements" && deploymentDraft) {
+      const placements = Object.entries(deploymentDraft.unitAssignments).map(([id, environId]) =>
+        ({ unitIds: [id], destination: { kind: "environ", environId } }));
+      const instanceId = activePrompt.context["instanceId"] ?? activePrompt.context["occurrenceId"];
+      const draft = { role: activePrompt.role, ...(typeof instanceId === "string" && { instanceId }),
+        deploymentKind: activePrompt.context["deploymentKind"] ??
+          (activePrompt.context["occurrenceId"] ? "scheduled_reinforcement" :
+            observed?.phase.startsWith("setup") ? "staged_purchase" : deploymentSource), placements };
+      const built = activeLegal?.mode === "composed" ? activeLegal.builder.build(draft) : null;
+      if (!built) {
+        setDeploymentSubmitting(false);
+        notifyUserStatus("Review reinforcement destinations.", "warning");
+      } else void handleSubmitAction(built).finally(() => setDeploymentSubmitting(false));
+      return;
+    }
     void handleSubmitAction(reviewPossessions
       ? { ...action, payload: { ...action.payload, reviewPossessions: true } }
       : action).finally(() => {
       setDeploymentSubmitting(false);
     });
-  }, [deploymentCommitState, playback.inputUnlocked, deploymentSubmitting, handleSubmitAction]);
+  }, [deploymentCommitState, playback.inputUnlocked, deploymentSubmitting, handleSubmitAction, activePrompt, deploymentDraft, activeLegal, notifyUserStatus, deploymentSource, observed]);
 
   // Open the work area for the next mandatory decision once per prompt.
   // Closing it to consult the board never submits or resets the draft.
@@ -1308,6 +1637,41 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     }
   }
 
+  function togglePause() {
+    setPlayback(prev => pausePlayback(prev, !prev.paused));
+  }
+  function skipPlayback() {
+    setPlayback(prev => skipAllPlaybackBeats(pausePlayback(prev, false), catalogRef.current));
+  }
+  function stepForward() {
+    setPlayback(prev => {
+      if (retained && prev.historyCursor !== null)
+        return seekPlaybackHistory(prev, retained, prev.historyCursor + 1);
+      return pausePlayback(advancePlaybackBeat(pausePlayback(prev, false), catalogRef.current), true);
+    });
+  }
+  function replayLastBeat() {
+    if (!retained) return;
+    const seq = playback.applied.at(-1)?.seq;
+    const cursor = seq === undefined ? null : playbackCursorForBeat(retained, seq);
+    setPlayback(prev => seekPlaybackHistory(prev, retained, (cursor ?? retained.latestObsSeq) - 1));
+  }
+  function openPanel(tab: RightPanelTab) {
+    panelTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setRightTab(tab);
+    if (window.matchMedia("(max-width: 1279px)").matches) setRightPanelOpenMobile(true);
+    else requestAnimationFrame(() => document.getElementById("inspector-" + tab)?.focus());
+  }
+  function openOrder(target: "search" | "move") {
+    if (!activePrompt || !playback.inputUnlocked) return;
+    const available = activePrompt.context["availableKinds"];
+    const match = (kind: string) => target === "search" ? kind.startsWith("search.") || kind === "hq.sweep" :
+      kind.endsWith(".move") || kind === "ops.begin_movement" || kind === "landing.surfaceMove";
+    const kind = Array.isArray(available) && ALL_DECISION_KINDS.find(k => available.includes(k) && match(k));
+    if (kind) void onFocusHubTab(kind);
+    else if (!match(activePrompt.kind)) return notifyUserStatus("No matching orders are available.");
+    setDrawerOpen(true);
+  }
   const shortcutStateRef = useRef({
     shortcutsEnabled,
     shortcuts,
@@ -1319,7 +1683,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     undoAvailable: Boolean(observed?.undoStatus?.available),
     queueLength: playback.queue.length,
     reviewOrders,
-    handleUndo,
+    handleUndo, handleRewind, openOrder, rewindAvailable,
   });
   shortcutStateRef.current = {
     shortcutsEnabled,
@@ -1332,7 +1696,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     undoAvailable: Boolean(observed?.undoStatus?.available),
     queueLength: playback.queue.length,
     reviewOrders,
-    handleUndo,
+    handleUndo, handleRewind, openOrder, rewindAvailable,
   };
 
   useLayoutEffect(() => {
@@ -1361,29 +1725,32 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       if (e.ctrlKey || e.metaKey || e.altKey) {
         return;
       }
-      const key = e.key.toLowerCase();
-      if (key === st.shortcuts.toggleView) {
-        e.preventDefault();
-        setViewMode((prev) => (prev === "map" ? "list" : "map"));
-      } else if (key === st.shortcuts.openDecision && st.activePrompt !== null && st.inputUnlocked) {
-        e.preventDefault();
+      const matches = (action: keyof ShortcutMap) => matchesShortcut(e, st.shortcuts[action]);
+      if (matches("toggleView")) setViewMode(prev => prev === "map" ? "list" : "map");
+      else if (matches("openLog")) openPanel("log");
+      else if (matches("openInspect")) openPanel("inspect");
+      else if (matches("openRoster")) openPanel("roster");
+      else if (matches("openSearch")) st.openOrder("search");
+      else if (matches("openMove")) st.openOrder("move");
+      else if (matches("resetZoom")) {
+        document.querySelector<HTMLButtonElement>('[aria-label="Reset zoom"]')?.click();
+        document.querySelector<HTMLButtonElement>('[aria-label="Province map zoom controls"] button:nth-of-type(3)')?.click();
+      } else if (matches("togglePause")) togglePause();
+      else if (matches("openDecision") && st.activePrompt && st.inputUnlocked) {
         if (st.drawerOpen && st.canDock) setDrawerOpen(false);
         else st.reviewOrders();
-      } else if (key === st.shortcuts.undo && st.undoAvailable) {
-        e.preventDefault();
-        void st.handleUndo();
-      } else if (key === st.shortcuts.skipPlayback && st.queueLength > 0) {
-        e.preventDefault();
-        setPlayback((prev) => skipAllPlaybackBeats(prev, catalogRef.current));
-      } else if (e.key === st.shortcuts.openHelp || key === st.shortcuts.openHelp) {
-        e.preventDefault();
+      } else if (matches("undo") && st.undoAvailable && st.inputUnlocked) void st.handleUndo();
+      else if (matches("rewindPhase") && st.rewindAvailable) void st.handleRewind();
+      else if (matches("skipPlayback")) skipPlayback();
+      else if (matches("openHelp")) {
         if (BUNDLED_IS_PRODUCT_CAMPAIGN && !initial.showDevChrome) {
           setCodexInitialTab("rules");
           setCodexOpen(true);
         } else {
           setHelpOpen(true);
         }
-      }
+      } else return;
+      e.preventDefault();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -1409,8 +1776,56 @@ export function App({ clientFactory, staticMeta }: AppProps) {
     }
   }, [playback.inputUnlocked, activePrompt?.promptId, drawerOpen, helpOpen, rightPanelOpenMobile, screen]);
 
+  // FieldLog and drawer descendants do not all expose a verbosity prop
+  // through their parent. Scope the preference to secondary announcements.
+  useLayoutEffect(() => {
+    const root = shell.current;
+    if (!root || announcementVerbosity === "standard") return;
+    const attr = announcementVerbosity === "essential" ? "aria-live" : "aria-atomic";
+    const previous = new Map<Element, string | null>();
+    const update = () => {
+      for (const node of root.querySelectorAll(
+        ':is(.sp-drawer,.sp-right-panel,.sp-launch-modal) [aria-live="polite"], .sp-manual-count, .sp-manual-empty, .sp-drawer [role="status"]',
+      )) {
+        if (!previous.has(node)) previous.set(node, node.getAttribute(attr));
+        node.setAttribute(attr, announcementVerbosity === "essential" ? "off" : "true");
+      }
+      for (const node of previous.keys()) if (!root.contains(node)) previous.delete(node);
+    };
+    update();
+    const observer = new MutationObserver(update);
+    observer.observe(root, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      for (const [node, value] of previous) {
+        if (value === null) node.removeAttribute(attr);
+        else node.setAttribute(attr, value);
+      }
+    };
+  }, [announcementVerbosity, screen, !!observed, initError]);
+
   const sharedModals = (
     <>
+      <ConfirmDialog
+        open={screen === "home" && resumeMarker !== null}
+        title="Resume unfinished operation?"
+        message="A previous operation has an autosave on this device."
+        confirmLabel="Resume" cancelLabel="Dismiss"
+        onConfirm={() => {
+          setResumeMarker(null);
+          void changeSlot(async () => {
+            const current = await slots.revalidateResume();
+            if (!current || current.publicationId !== resumeMarker?.publicationId ||
+                current.slotId !== resumeMarker.slotId) throw new Error();
+            await handleLoadFromSlot(current.slotId);
+          });
+        }}
+        onCancel={() => {
+          setResumeMarker(null);
+          if (slots.getUnfinishedSessionMarker()?.publicationId === resumeMarker?.publicationId)
+            void changeSlot(() => slots.setUnfinishedSessionMarker(null));
+        }}
+      />
       <ScenarioSetupModal
         open={setupOpen}
         campaign={campaign}
@@ -1482,11 +1897,30 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
       <SaveSlotsModal
         open={savesOpen}
-        canSaveCurrent={screen === "game" && sessionMode === "live" && effectivePersistence !== null}
+        canSaveCurrent={hydrated && screen === "game" && sessionMode === "live" && effectivePersistence !== null}
         slots={saveSlots}
-        onSaveToSlot={(slotId, label) => void handleSaveToSlot(slotId, label)}
-        onLoadFromSlot={(slotId) => void handleLoadFromSlot(slotId)}
-        onDeleteSlot={handleDeleteSlot}
+        rows={rows}
+        captureHandle={id => slots.captureHandle(id)}
+        recovered={slots.listRecoveredSaves()}
+        onExportRecovered={id => void changeSlot(async () => downloadSave(slots.exportRecoveredSave(id), "recovered"))}
+        onExportSlot={id => void changeSlot(async () => downloadSave(await slots.exportSlot(id), id))}
+        onDiscardRecovered={(id, confirmed) => void changeSlot(() => slots.discardRecoveredSave(id, confirmed))}
+        onRetryRecovered={id => {
+          const empty = MANUAL_SLOT_IDS.find(key => !rows.some(r => r.slotId === key && !r.deleted));
+          if (!empty) return notifyUserStatus("Free a manual slot before retrying.", "warning");
+          void changeSlot(() => slots.retryRecoveredSave(id, empty, slots.captureHandle(empty)));
+        }}
+        onRestore={(id, handle) => handle && void changeSlot(() => slots.restoreCorruptLocalFromDesktop(id, handle))}
+        onResolve={(id, choice, handle) => {
+          if (!handle) return;
+          const migration = slots.listDeferred().find(d => d.id === id && !d.quick)?.fallbackMigrationId;
+          if (migration) void changeSlot(() => slots.resolveFallbackDeferred(id, migration,
+            choice === "keep_local" ? choice : "use_fallback"));
+          else void changeSlot(() => slots.resolveDeferred(id, choice, handle));
+        }}
+        onSaveToSlot={handleSaveToSlot}
+        onLoadFromSlot={handleLoadFromSlot}
+        onDeleteSlot={(id, handle) => handle && void changeSlot(() => slots.deleteSlot(id, handle))}
         onExportFile={() => void handleExportSave()}
         onTriggerImportFile={() => importFileInputRef.current?.click()}
         onClose={() => setSavesOpen(false)}
@@ -1494,6 +1928,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
       <SettingsModal
         open={settingsOpen}
+        reducedMotion={reducedMotion}
+        announcementVerbosity={announcementVerbosity}
+        onToggleReducedMotion={setReducedMotion}
+        onChangeAnnouncementVerbosity={setAnnouncementVerbosity}
         illustrated={illustrated}
         onChangeArtwork={setIllustrated}
         onChangeScore={score => setAudioPrefs(uiAudio.setScore(score))}
@@ -1572,12 +2010,12 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           onStartTutorial={handleStartTutorial}
           onContinueAutosave={() => {
             if (autosaveMetadata !== null) {
-              void handleLoadFromSlot(AUTOSAVE_SLOT_ID);
+              void handleLoadFromSlot(autosaveMetadata.slotId);
             }
           }}
           onNewOperation={() => { setSetupDraft(null); setSetupOpen(true); }}
           onLoadOperation={() => {
-            setSaveSlots(listSaveSlotMetadata(getSafeLocalStorage()));
+            refreshSlots();
             setSavesOpen(true);
           }}
           onOpenCodex={() => {
@@ -1587,21 +2025,13 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           onOpenSettings={() => setSettingsOpen(true)}
           {...(desktopBridge?.quit ? { onQuitDesktop: () => void desktopBridge.quit() } : {})}
         />
-        {statusToast !== null && (
-          <div
-            class={statusToast.tone === "error" ? "sp-toast sp-toast-error" : "sp-toast"}
-            role={statusToast.tone === "error" ? "alert" : "status"}
-            data-testid="status-toast"
-          >
-            {statusToast.message}
-          </div>
-        )}
+        {toast}
         {sharedModals}
       </Artwork.Provider>
     );
   }
 
-  if (observed === null || catalog === null) {
+  if (observed === null || catalog === null || initError !== null) {
     return (
       <main class="sp-shell" style="padding:24px;gap:12px;">
         <div
@@ -1611,7 +2041,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           aria-atomic="true"
           data-testid="aria-live-region"
         >
-          {initError ?? statusMessage}
+          {initError ? "" : statusMessage}
         </div>
         {initError !== null ? (
           <div class="sp-alert-banner" role="alert" data-testid="init-error-banner">
@@ -1639,19 +2069,19 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const activeTurnRole = observed.turnContext?.activeTurnRole ?? observed.viewerRole;
   const decidingRole = resolveDecidingRole(observed);
   const liveVictoryPreview =
-    session?.queries !== undefined ? session.queries.explainVictory(observed, catalog) : null;
+    session?.queries ? session.queries.explainVictory(observed, catalog) : explainVictory(observed, catalog);
   const vpInfo =
     liveVictoryPreview !== null && liveVictoryPreview.kind === "exact"
       ? {
           vp: liveVictoryPreview.value.insurgentVp,
           threshold: liveVictoryPreview.value.vpThreshold,
         }
-      : computeInsurgentVp(observed, catalog);
+      : null;
   const briefing = BUNDLED_SCENARIO_SUMMARIES.find((s) => s.id === catalog.scenarioId)?.briefing;
   const seatObjective = observed.viewerRole === "hegemony"
     ? briefing?.hegemonyObjective
     : briefing?.insurgentObjective;
-  const scoringRule = `At the turn limit, Insurgent wins with ${vpInfo.threshold} VP or more. Hegemony wins below that threshold. Instant victory can end play earlier.`;
+  const scoringRule = !vpInfo ? "Victory preview unavailable." : `At the turn limit, Insurgent wins with ${vpInfo.threshold} VP or more. Hegemony wins below that threshold. Instant victory can end play earlier.`;
   const beatAnnouncement =
     playback.currentBeat !== null
       ? resolveBeatDisplaySummary(
@@ -1695,7 +2125,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   const isInterruptWindow = activeTurnRole !== decidingRole;
   const currentChapter = tutorial.enabled ? TUTORIAL_CHAPTERS[tutorial.chapterIndex] : undefined;
   const terminalOutcome =
-    observed.phase === "game_over"
+    observed.phase === "game_over" && vpInfo
       ? resolveTerminalOutcome(observed, catalog, liveVictoryPreview, vpInfo)
       : null;
 
@@ -1745,6 +2175,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
   return (
     <Artwork.Provider value={cast}>
     <div
+      ref={shell}
       class="sp-shell"
       data-viewer-role={observed.viewerRole}
       data-session-mode={sessionMode}
@@ -1758,7 +2189,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         data-submit-seq={String(submitSeq)}
         data-last-submitted-kind={lastSubmittedKind}
       >
-        {statusMessage}
+        {statusToast && statusToast.tone !== "info" ? "" : statusMessage}
       </div>
 
       <div
@@ -1768,7 +2199,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         aria-atomic="true"
         data-testid="aria-beat-region"
       >
-        {beatAnnouncement}
+        {announcementVerbosity !== "essential" && !playbackPaused && beatAnnouncement}
       </div>
 
       {/* 48px Header */}
@@ -1796,7 +2227,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           <Tooltip
             content={{
               title: "Insurgent Victory Points",
-              badge: `${vpInfo.vp}/${vpInfo.threshold} VP`,
+              badge: vpInfo ? `${vpInfo.vp}/${vpInfo.threshold} VP` : "VP unavailable",
               body: scoringRule,
               ...(seatObjective ? { details: [seatObjective] } : {}),
             }}
@@ -1806,7 +2237,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               aria-expanded={objectivesOpen} aria-controls="sp-objectives"
               onClick={() => { setObjectivesOpen(prev => !prev); setMoreOpen(false); }}
               onKeyDown={e => { if (e.key === "Escape") setObjectivesOpen(false); }}>
-              {`Insurgent VP ${vpInfo.vp}/${vpInfo.threshold}`}
+              {vpInfo ? `Insurgent VP ${vpInfo.vp}/${vpInfo.threshold}` : "VP unavailable"}
               <span aria-hidden="true">{objectivesOpen ? "▴" : "▾"}</span>
             </button>
           </Tooltip>
@@ -1910,7 +2341,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
           <button
             type="button"
-            disabled={!(observed.undoStatus?.available ?? false)}
+            disabled={!playback.inputUnlocked || !observed.undoStatus?.available}
             data-undo-reason={observed.undoStatus?.blockedReason ?? ""}
             title={
               observed.undoStatus?.available
@@ -1921,6 +2352,11 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           >
             Undo
           </button>
+          <button type="button" ref={rewindButton} disabled={!rewindAvailable} title={rewindHint}
+            aria-describedby="rewind-hint" onClick={() => void handleRewind()}>
+            Rewind Phase{rewindAvailable && " · " + observed.undoStatus?.phaseRewindTargetPhase}
+          </button>
+          <span id="rewind-hint" class="sr-only">{rewindHint}</span>
 
           {BUNDLED_IS_PRODUCT_CAMPAIGN && !initial.showDevChrome ? (
             <>
@@ -1931,7 +2367,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               <button
                 type="button"
                 onClick={() => {
-                  setSaveSlots(listSaveSlotMetadata(getSafeLocalStorage()));
+                  refreshSlots();
                   setSavesOpen(true);
                 }}
               >
@@ -2069,11 +2505,12 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           </div>
         </div>
 
-        <TurnSequence observed={observed} prompt={activePrompt} tooltips={tooltipsEnabled} />
+        <TurnSequence tier={tier} catalog={catalog} hqMode={hqMode} turnSlot={province?.turnSlot === 2 ? 2 : 1}
+          allowStationaryOrbitalInterception={catalog.ruleset.allowStationaryOrbitalInterception} observed={observed} prompt={activePrompt} tooltips={tooltipsEnabled} />
       </nav>
 
-      {objectivesOpen && (
-        <Objectives observed={observed} catalog={catalog} score={vpInfo}
+      {objectivesOpen && vpInfo && (
+        <Objectives victoryExplanation={liveVictoryPreview?.kind === "exact" ? liveVictoryPreview.value : undefined} observed={observed} catalog={catalog} score={vpInfo}
           contributions={liveVictoryPreview?.kind === "exact" ? liveVictoryPreview.value.contributions : undefined}
           objective={seatObjective ?? scoringRule}
           onClose={() => { setObjectivesOpen(false); vpButton.current?.focus(); }} />
@@ -2200,7 +2637,23 @@ export function App({ clientFactory, staticMeta }: AppProps) {
               </div>
             )}
             {viewMode === "map" ? (
+              <>
+              {province && <ProvinceMap observed={province} catalog={catalog}
+                selectedSystemId={catalog.systems.find(s => s.planets.some(p => p.id === selectedPlanetId))?.id}
+                onSelectSystem={id => {
+                  const planet = catalog.systems.find(s => s.id === id)?.planets[0];
+                  if (planet) setSelectedPlanetId(planet.id);
+                }}
+                onSelectOrbit={id => { setSelectedPlanetId(id); setSelectedEnvironId(""); }}
+                waypointSystemIds={waypoints}
+                onToggleWaypoint={id => setWaypoints(prev => prev.includes(id) ? prev.filter(w => w !== id) : [...prev, id])}
+                onClearWaypoints={() => setWaypoints([])} />}
+              {province?.orbits?.[selectedPlanetId] && <OrbitBoxCard planetId={selectedPlanetId}
+                orbit={province.orbits[selectedPlanetId]} planet={province.planets.find(p => p.id === selectedPlanetId)}
+                catalog={catalog} onInspectStack={() => openPanel("inspect")} />}
               <StarSystemMap
+                selectedLocation={province && !selectedEnvironId ? { kind: "orbit", planetId: selectedPlanetId } : null}
+                onSelectLocation={location => { if (location.kind === "orbit") { setSelectedPlanetId(location.planetId); setSelectedEnvironId(""); } }}
                 observed={observed}
                 catalog={catalog}
                 selectedPlanetId={selectedPlanetId}
@@ -2213,6 +2666,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
                 deployment={rightTab === "deploy" ? mapDeploymentProps : null}
                 recentActivityEnvironIds={recentActivityEnvironIds}
               />
+              </>
             ) : (
               <ListViewTable
                 observed={observed}
@@ -2228,6 +2682,9 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           <div class="sp-panel-shade" aria-hidden="true" onClick={() => setRightPanelOpenMobile(false)} />
         )}
         <RightPanel
+          hqIntelSlot={province && hqMode !== "disabled" ? <HqIntelPanel observed={province} catalog={catalog}
+            archivedHqFacts={province.archivedHqFacts}
+            events={retained?.v2Deltas.filter(e => e.seq <= province.obsSeq) ?? []} /> : null}
           openMobile={rightPanelOpenMobile}
           onCloseMobile={() => setRightPanelOpenMobile(false)}
           returnFocusEl={panelTrigger.current}
@@ -2259,6 +2716,15 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             deploymentDraft !== null &&
             deploymentEval !== null &&
             deploymentCommitState !== null ? (
+              <>
+              {activePrompt?.kind === "province.deployReinforcements" && !observed.phase.startsWith("setup") &&
+                <label>Reinforcement source
+                  <select value={deploymentSource} onChange={e => setDeploymentSource(
+                    e.currentTarget.value === "scheduled_reinforcement" ? "scheduled_reinforcement" : "staged_purchase")}>
+                    <option value="staged_purchase">Purchased forces</option>
+                    <option value="scheduled_reinforcement">Scheduled reinforcements</option>
+                  </select>
+                </label>}
               <DeploymentPanel
                 observed={observed}
                 catalog={catalog}
@@ -2300,10 +2766,18 @@ export function App({ clientFactory, staticMeta }: AppProps) {
                 }}
                 onCommit={() => handleCommitDeployment()}
               />
+              </>
             ) : null
           }
         />
         <DecisionDrawer
+          sessionKey={sessionKey}
+          onFocusHubTab={onFocusHubTab}
+          provinceBoardRenderer={ctx => province && provinceBoardRenderer(ctx, province, selectedPlanetId,
+            selectedEnvironId, message => notifyUserStatus(message, "warning"), () => {
+              setDrawerOpen(false);
+              openPanel("deploy");
+            })}
           key={deploymentEpoch}
           docked={canDock}
           onMoveTargets={setMoveOptions}
@@ -2322,7 +2796,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           legal={activeLegal}
           queries={session?.queries ?? null}
           inputUnlocked={playback.inputUnlocked}
-          suppressedItemTriggers={suppressedItemTriggers}
+          suppressedItemTriggers={effectiveOptOuts}
           onToggleSuppressItemTrigger={handleToggleSuppress}
           onSubmitAction={handleSubmitAction}
           onClose={handleCloseDrawer}
@@ -2335,6 +2809,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           seededEvents={seededEvents}
         />
         <TutorialOverlay
+          announcementVerbosity={announcementVerbosity === "essential" ? "minimal" :
+            announcementVerbosity === "detailed" ? "verbose" : "standard"}
           state={tutorial}
           observed={observed}
           activePrompt={activePrompt}
@@ -2347,6 +2823,8 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         />
       </main>
 
+      {aiStatus.state === "running" && (aiStatus.message === "Save queued" || aiStatus.message === "Conceding...") &&
+        <div role="status" class="sp-alert-banner">{aiStatus.message}</div>}
       {aiStatus.state === "failed" && (
         <div
           class="sp-alert-banner"
@@ -2356,7 +2834,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         >
           <div style="display:flex;align-items:center;gap:8px;">
             <span class="sp-alert-icon" aria-hidden="true">!</span>
-            <span>{aiStatus.message ?? "Opponent AI failed to resolve its turn."}</span>
+            <span>{sessionMode === "live" ? "The opponent can't continue right now." : aiStatus.message}</span>
           </div>
           <div class="sp-chip-row">
             <button
@@ -2371,6 +2849,14 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             </button>
           </div>
         </div>
+      )}
+
+      {deferredQuick?.fallbackMigrationId && (
+        <section class="sp-alert-banner" aria-label="Resolve quick save">
+          <span>Two quick saves are available for this operation.</span>
+          <button type="button" onClick={() => resolveQuick("keep_local")}>Keep local</button>
+          <button type="button" onClick={() => resolveQuick("use_fallback")}>Use recovered save</button>
+        </section>
       )}
 
       {storageRecoveryMessage !== null && (
@@ -2390,25 +2876,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         </div>
       )}
 
-      {statusToast !== null && (
-        <div
-          class={`sp-toast sp-toast-${statusToast.tone}`}
-          role="region"
-          aria-label={statusToast.tone === "error" ? "Error notification" : "Status notification"}
-          data-testid="status-toast"
-          data-tone={statusToast.tone}
-        >
-          <span class="sp-toast-message">{statusToast.message}</span>
-          <button
-            type="button"
-            class="sp-toast-dismiss"
-            aria-label="Dismiss notification"
-            onClick={() => setStatusToast(null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+      {toast}
 
       {/* 64px Bottom Action Bar */}
       <footer
@@ -2447,33 +2915,14 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         </div>
 
         <div class="sp-action-controls">
-          {playback.queue.length > 0 && (
-            <>
-              <button
-                type="button"
-                onClick={() => setPlaybackPaused((p) => !p)}
-              >
-                {playbackPaused ? "Resume" : "Pause"}
-              </button>
-              {playbackPaused && (
-                <button
-                  type="button"
-                  onClick={() => setPlayback((prev) => advancePlaybackBeat(prev, catalogRef.current))}
-                >
-                  Step
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setPlaybackPaused(false);
-                  setPlayback((prev) => skipAllPlaybackBeats(prev, catalogRef.current));
-                }}
-              >
-                Skip Beats
-              </button>
-            </>
-          )}
+          {retained && retained.replayFloorObsSeq > 0 && <span>{formatRetainedHistory(retained)}</span>}
+          <button type="button" onClick={togglePause}>{playbackPaused ? "Resume" : "Pause"}</button>
+          {playbackPaused && <button type="button" onClick={stepForward}
+            disabled={playback.historyCursor === null ? !playback.queue.length :
+              playback.historyCursor === retained?.latestObsSeq}>Step Forward</button>}
+          {retained && <button type="button" onClick={replayLastBeat}
+            disabled={retained.latestObsSeq <= retained.replayFloorObsSeq}>Replay Last Beat</button>}
+          {playback.queue.length > 0 && <button type="button" onClick={skipPlayback}>Skip Beats</button>}
 
           {terminalOutcome !== null && (
             <button
@@ -2543,6 +2992,9 @@ export function App({ clientFactory, staticMeta }: AppProps) {
 
       {terminalOutcome !== null && (
         <PostMatchModal
+          disclosure={disclosure}
+          replayFloorObsSeq={retained?.replayFloorObsSeq ?? floor?.obsSeq ?? 0}
+          replayFloorTurn={retained?.replayFloorTurn ?? floor?.turn ?? observed.turn}
           open={terminalOutcome !== null && !debriefDismissed}
           outcome={terminalOutcome}
           tutorialActive={tutorial.enabled}
