@@ -214,13 +214,22 @@ const provinceKeys: Partial<Record<DecisionKind, readonly string[]>> = {
     "colonyQuotasByPopulation", "memberIds", "isCamp", "accumulatedLetters",
   ],
   "search.respond": ["declaredSearcherItemIds", "declaredSearcherSelections", "searcherBonusDelta"],
-  "space.allocateLosses": ["lossSource"],
+  "space.allocateLosses": ["lossSource", "source", "lossBudget"],
+  "space.recoverDrift": ["eligibleStackIds", "concealedNav2DeclaredThisSegment"],
+  "space.loadTransport": ["concealedNav2DeclaredThisSegment"],
+  "ops.move": ["eligibleUnitIds", "concealedNav2DeclaredThisSegment"],
+  "space.declareBattle": ["targetKind", "mandatory"],
+  "space.combatPosture": ["mode", "eligibleUnitIds"],
+  "base.detect": ["finalColumnKey"],
+  "landing.surfaceMove": ["seg4MovedUnitIds"],
+  "landing.blockadeSelect": ["targetEnvironId", "landingUnitIds", "publicEnemyBlockCandidateCount"],
+  "landing.determinedAssault": ["battleId", "domain"],
   "reaction.move": ["reactingRole", "consumedDestinationIds"],
   "space.move": ["concealedNav2DeclaredThisSegment"],
   "space.hyperjump": ["concealedNav2DeclaredThisSegment"],
   "space.interceptEntryExit": ["enteringStackId", "crossingId", "eligibleTargetStackIds"],
   "space.interceptStationary": ["targetStackId", "eligibleTargetStackIds"],
-  "space.rakeFire": ["crossingId", "targetStackId"],
+  "space.rakeFire": ["crossingId", "targetStackId", "pdbLevel"],
   "space.fleetDetachAttack": ["crossingId", "targetStackId"],
   "opcombat.engage": ["consecutiveNonProgressRounds"],
   "opcombat.posture": ["consecutiveNonProgressRounds"],
@@ -604,6 +613,29 @@ export function sanitizeColonyQuotasByPopulation(value: unknown) {
 }
 
 function provinceValue(kind: DecisionKind, key: string, value: unknown, raw: Readonly<Record<string, unknown>>) {
+  if (key === "eligibleStackIds" || key === "seg4MovedUnitIds" || key === "landingUnitIds" ||
+      key === "eligibleTargetStackIds" || (key === "eligibleUnitIds" && (kind === "ops.move" || kind === "space.combatPosture")))
+    return Array.isArray(value) && value.length <= 250 && value.every(id => isId(id) && id.length <= 64) &&
+      new Set(value).size === value.length ? value : undefined;
+  if (kind === "landing.blockadeSelect" && key === "targetEnvironId")
+    return isId(value) && value.length <= 48 ? value : undefined;
+  if (kind === "landing.determinedAssault" && key === "battleId")
+    return isId(value) && value.length <= 64 ? value : undefined;
+  if (key === "domain") return value === "space" || value === "ground" ? value : undefined;
+  if (key === "publicEnemyBlockCandidateCount") return bounded(value, 0, 250);
+  if (key === "pdbLevel") return bounded(value, 0, 2);
+  if (key === "lossBudget") return bounded(value, 0, Number.MAX_SAFE_INTEGER);
+  if (kind === "space.allocateLosses" && key === "source") {
+    const source = sanitizeLossSource(value);
+    return source?.kind === "raking_fire" ? source : undefined;
+  }
+  if (key === "finalColumnKey")
+    return isId(value) && ["0", "1", "2", "3", "4", "5-6", "7-8", "9+"].includes(value) ? value : undefined;
+  if (kind === "space.declareBattle" && key === "targetKind")
+    return value === "interception" || value === "open_fleet" || value === "pdb" ? value : undefined;
+  if (kind === "space.declareBattle" && key === "mandatory") return typeof value === "boolean" ? value : undefined;
+  if (kind === "space.combatPosture" && key === "mode")
+    return value === "fleet_aid_for_pdb" || value === "pdb_aid_for_fleet" ? value : undefined;
   if (key === "choicePathOrdinal") return bounded(value, 0, 63);
   if (key === "consecutiveNonProgressRounds") return bounded(value, 0, 100);
   if (key === "continuationStage") return isId(value) && stages.has(value) ? value : undefined;

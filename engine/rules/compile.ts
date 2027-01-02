@@ -408,7 +408,9 @@ export function provinceConfigDiagnostics(config: RulesetConfig) {
     add("UNSUPPORTED_VARIANT", "Unwired Province profile " + config.variantProfile);
   for (const [key, value] of Object.entries(config.variantFlags)) {
     if (
-      !["rebellionControlIgnoresPdb", "alternateControlConversion"].includes(key) &&
+      !["rebellionControlIgnoresPdb", "alternateControlConversion", "persistInspectedMobileVisibility",
+        "largeBattleCasualtyScaling", "unitDependentSquadGeneration", "alternateLandingBlockadeEligibility",
+        "shipOffenseInDefensiveEncounters", "unifiedOrbitalBattlesAndPdbParticipation"].includes(key) &&
       (value === true || value === "dice_table")
     )
       add("UNSUPPORTED_VARIANT", "Unwired Province variant " + key);
