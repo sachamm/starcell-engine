@@ -3497,7 +3497,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ...e, military: military(e.military, "surface_environ", surfaceIndex++),
       })) }));
       const transports = (entries: readonly { transportId: string; role: Role; damaged: boolean;
-        ownerOperativeId: string | null }[]) => entries.map(({ transportId: id, ...tr }) => ({
+        ownerOperativeId: string | null; currentMilitaryUnitId?: string | null }[]) => entries.map(({ transportId: id, ...tr }) => ({
         ...tr, id, pendingNonRepairableReturnAtCheckpoint: board.transports[id]?.pendingNonRepairableReturnAtCheckpoint ?? false,
       }));
       const orbits = Object.fromEntries(Object.entries(projected.orbits).map(([planetId, box], ordinal) => {

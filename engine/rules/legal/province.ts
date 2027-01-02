@@ -350,14 +350,23 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
       (ctx["queuedReinforcementCount"] === undefined || ctx["queuedReinforcementCount"] === placed.size);
   }
 
-  function partition(area: Location) {
+  function partition(
+    area: Location,
+    requestedOps: readonly string[] = [],
+    requestedTransports: readonly string[] = [],
+  ) {
     const originUnits = [...units.values()].filter(x => x.area === area && x.unit.role === role &&
       x.unit.status !== "loaded_cargo").map(x => x.unit);
     const attachments: PartitionAttachment[] = [];
     const links = (actor: object) => actor as Pick<PartitionAttachment, "startOfTurnMilitaryUnitIds"> &
       { currentMilitaryUnitId?: string | null };
     for (const op of area.stack.operatives) {
-      if (op.role !== role || (op.lane !== "military_stack" && (area.kind !== "environ" || op.lane !== "mission_stack"))) continue;
+      if (op.role !== role) continue;
+      if (
+        op.lane !== "military_stack" &&
+        !(area.kind === "environ" && op.lane === "mission_stack") &&
+        !(area.kind === "orbit" && op.lane === "mission_stack" && requestedOps.includes(op.id))
+      ) continue;
       attachments.push({ ...links(op), id: op.id, role, kind: "operative", lane: op.lane,
         currentMilitaryUnitId: links(op).currentMilitaryUnitId ?? null });
       if (area.kind === "environ" && op.transportId) attachments.push({ id: op.transportId, role,
@@ -365,9 +374,10 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
     }
     for (const tr of area.stack.transports ?? []) {
       const key = tr.id ?? tr.transportId;
-      if (key && tr.role === role && tr.currentMilitaryUnitId !== null)
+      const attachedHost = typeof tr.currentMilitaryUnitId === "string" ? tr.currentMilitaryUnitId : null;
+      if (key && tr.role === role && (attachedHost !== null || requestedTransports.includes(key)))
         attachments.push({ ...links(tr), id: key, role, kind: "transport", zone: "in_orbit",
-          currentMilitaryUnitId: tr.currentMilitaryUnitId ?? null });
+          currentMilitaryUnitId: attachedHost });
     }
     for (const s of sovereigns) if (area.kind === "orbit" ? s.planetId === area.id && s.host : s.environId === area.id)
       attachments.push({ id: s.id, role, kind: "sovereign", currentMilitaryUnitId: s.host });
@@ -384,7 +394,7 @@ export function legalForProvince(view: ObservedState, prompt: VisiblePrompt, cat
       return !u || u.area !== area || !ours(k) || !u.unit.mobile || u.unit.status === "loaded_cargo" ||
         ((!landing || area.kind === "orbit") && !u.unit.spaceCapable);
     })) return false;
-    const { originUnits, attachments } = partition(area);
+    const { originUnits, attachments } = partition(area, ops, transports);
     return validateAttachmentPartition({ originKind: area.kind, destinationKind: end,
       movementDomain: landing && area.kind === "environ" ? "surface" : "space", isReaction: false,
       originUnits, departingUnitIds: keys, allOriginAttachments: attachments,

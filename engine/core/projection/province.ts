@@ -188,6 +188,9 @@ export function projectProvinceSlice(
         return [{
           transportId: aliasFn?.(id, "transport") ?? id, role: t.role, damaged: t.damaged,
           ownerOperativeId: owner === null ? null : aliasFn?.(owner, "operative") ?? owner,
+          ...(t.role === viewerRole && t.currentMilitaryUnitId
+            ? { currentMilitaryUnitId: aliasFn?.(t.currentMilitaryUnitId, "unit") ?? t.currentMilitaryUnitId }
+            : {}),
         }];
       }),
     };
