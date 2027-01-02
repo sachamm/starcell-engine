@@ -14,7 +14,8 @@ import { addRevealGrant, allocateId, appendDomainEvent, findCharacterDef, findPl
 import { computeMilitaryHyperjumpProfile } from "../queries/tables/hyperjump.js";
 import type { StarSystemDef } from "../../core/campaign.js";
 import type { PlanetId, SystemId } from "../../core/ids.js";
-import type { DriftState, SpaceUnitState } from "./types.js";
+import type { DriftState, ProvinceBoard, SpaceUnitState } from "./types.js";
+import { recordProvinceEntryDeparture, returnToProvincePool } from "./economy.js";
 import { resolveHyperjumpRoll as roll } from "../queries/tables/hyperjump.js";
 import { jumpOutcomes, buildHyperjumpProfile, findShortestSpaceRoute, type HyperjumpProfile } from "../queries/province-queries.js";
 export { findShortestSpaceRoute, buildHyperjumpProfile, type HyperjumpProfile, type WeightedRouteResult, type HyperjumpCheckInput } from "../queries/province-queries.js";
@@ -203,7 +204,11 @@ interface Ledger {
 }
 type Province = ProvinceStateSlice & {
   concealedNav2DeclaredThisSegment?: boolean | null;
-  economy?: { unitPoolRemaining?: Readonly<Record<string, number>> };
+  economy?: {
+    unitPoolRemaining?: Readonly<Record<string, number>>;
+    poolRemainingByTemplate?: Readonly<Record<string, number>>;
+    scheduledReserveUnitIds?: readonly string[];
+  };
 };
 
 interface Flight {
@@ -506,9 +511,38 @@ function depart(state: GameState, frame: Parent, context: Context, kind: Flight[
   const nextProvince: Province = { ...province, orbits, driftStacks, cargoByCarrier: cargo, pendingOffMapEntryByRole: pending,
     driftRecoveryEligibleStackIds: (province.driftRecoveryEligibleStackIds ?? []).filter(id => id !== recovery?.id),
     ...(!ship && (difficulty > 0n || recovery) && { concealedNav2DeclaredThisSegment: concealed }) };
-  const alloc = allocateId({ ...state, board: { ...board, units, operatives, transports, province: nextProvince,
-    movedWithMilitaryThisOperationsPhaseIds: [...new Set([...(board.movedWithMilitaryThisOperationsPhaseIds ?? []),
-      ...(!ship ? operativeIds : [])])] } }, "frame", "province_move");
+  let departingBoard: StarSystemBoardState = {
+    ...board,
+    units,
+    operatives,
+    transports,
+    province: nextProvince,
+    movedWithMilitaryThisOperationsPhaseIds: [
+      ...new Set([
+        ...(board.movedWithMilitaryThisOperationsPhaseIds ?? []),
+        ...(!ship ? operativeIds : []),
+      ]),
+    ],
+  };
+  if (entry && nextProvince.economy?.scheduledReserveUnitIds?.length) {
+    const departingAllIds = [
+      ...unitIds,
+      ...(order.cargoAssignments ?? []).map((a) => a.groundUnitId),
+    ];
+    const eco = nextProvince.economy;
+    const normalizedBoard = {
+      ...departingBoard,
+      province: {
+        ...nextProvince,
+        economy: {
+          ...eco,
+          poolRemainingByTemplate: eco.poolRemainingByTemplate ?? eco.unitPoolRemaining ?? {},
+        },
+      },
+    } as ProvinceBoard;
+    departingBoard = recordProvinceEntryDeparture(normalizedBoard, departingAllIds, context.campaign);
+  }
+  const alloc = allocateId({ ...state, board: departingBoard }, "frame", "province_move");
   const flight: Flight = { transitId: alloc.id, moverRole: role, parentContinuationKind: kind, origin, destination,
     originSystemId: from, targetSystemId: to, path: route.path, difficulty: String(difficulty), concealed,
     unitIds, operativeIds, transportIds, declaredItemIds: mover.declaredItemIds ?? [], frozenEscortedPrisonerIds: prisoners,
@@ -591,20 +625,30 @@ function settle(state: GameState, frame: Parent, f: Flight, context: Context, se
   const wiped = destroyed || (!!f.unitIds.length && (ordinary.length ? !hosts.length : selected.length === f.unitIds.length));
   const survivors = wiped ? [] : f.unitIds.filter(id => !selected.includes(id));
   let next = state;
-  const pool = { ...(province.economy?.unitPoolRemaining ?? province.economy?.poolRemainingByTemplate) };
-  const counts = { insurgent: {}, hegemony: {}, ...board.publicEliminatedUnitCountsByTemplate };
   const lost = wiped ? f.unitIds : selected;
-  for (const id of lost.flatMap(id => [id, ...(cargo[id] ?? [])])) {
-    const u = units[id]!;
-    pool[u.templateId] = (pool[u.templateId] ?? 0) + 1;
-    counts[role] = { ...counts[role], [u.templateId]: (counts[role][u.templateId] ?? 0) + 1 };
+  const lostAll = lost.flatMap(id => [id, ...(cargo[id] ?? [])]);
+  let returnedBoard: ProvinceBoard = {
+    ...board,
+    units,
+    province: {
+      ...province,
+      economy: {
+        ...province.economy,
+        poolRemainingByTemplate: province.economy?.poolRemainingByTemplate ?? province.economy?.unitPoolRemaining ?? {},
+      },
+    },
+  } as ProvinceBoard;
+  for (const id of lostAll) {
+    const u = returnedBoard.units[id];
+    if (!u) continue;
     next = appendDomainEvent(next, "unit.eliminated", role, "public",
       { unitId: id, templateId: u.templateId, role, reason: "hyperjump" }).state;
-    delete units[id];
+    returnedBoard = returnToProvincePool(returnedBoard, id, context.campaign);
     delete cargo[id];
   }
+  const postUnits = { ...returnedBoard.units };
   const driftStacks = { ...province.driftStacks };
-  const orbits = { ...province.orbits } as Record<string, Orbits[string]>;
+  const orbits = { ...returnedBoard.province.orbits } as Record<string, Orbits[string]>;
   const surface = !severity && f.destination.kind === "environ" ? f.destination.environId : null;
   const orbit = !severity && !surface && !wiped ? f.destination.planetId : null;
   const location = { environId: wiped ? null : surface, planetId: orbit, driftSystemId: !wiped && severity ? f.targetSystemId : null,
@@ -621,7 +665,7 @@ function settle(state: GameState, frame: Parent, f: Flight, context: Context, se
     const sides = box.uninterceptedIdsByRole ?? { insurgent: [], hegemony: [] };
     orbits[orbit] = { ...box, uninterceptedIdsByRole: { ...sides, [role]: [...sides[role], ...survivors] } };
   }
-  for (const id of survivors) units[id] = { ...units[id]!, ...location,
+  for (const id of survivors) postUnits[id] = { ...postUnits[id]!, ...location,
     status: severity ? "in_drift" : orbit ? "in_orbit" : "on_map" };
   const reattach = (id?: string | null) => id && hosts.includes(id) ? id : hosts[0] ?? null;
   for (const id of [...f.operativeIds, ...f.frozenEscortedPrisonerIds]) {
@@ -642,10 +686,29 @@ function settle(state: GameState, frame: Parent, f: Flight, context: Context, se
     if (p.ownerOperativeId && operatives[p.ownerOperativeId]?.lane === "eliminated")
       possessions[p.id] = { ...p, zone: "removed", ownerOperativeId: null, declaredInContext: null };
   }
-  const economy = { ...province.economy, ...(province.economy?.unitPoolRemaining ?
-    { unitPoolRemaining: pool } : { poolRemainingByTemplate: pool }) };
-  next = { ...next, board: { ...next.board!, units, operatives, possessions, transports,
-    publicEliminatedUnitCountsByTemplate: counts, province: { ...province, economy, orbits, driftStacks, cargoByCarrier: cargo } } };
+  next = {
+    ...next,
+    board: {
+      ...next.board!,
+      units: postUnits,
+      operatives,
+      possessions,
+      transports,
+      ...(returnedBoard.publicEliminatedUnitCountsByTemplate !== undefined
+        ? { publicEliminatedUnitCountsByTemplate: returnedBoard.publicEliminatedUnitCountsByTemplate }
+        : {}),
+      ...(returnedBoard.publicEliminatedUnitCountsByAffinity !== undefined
+        ? { publicEliminatedUnitCountsByAffinity: returnedBoard.publicEliminatedUnitCountsByAffinity }
+        : {}),
+      province: {
+        ...province,
+        economy: returnedBoard.province.economy,
+        orbits,
+        driftStacks,
+        cargoByCarrier: cargo,
+      },
+    },
+  };
   return resume(expire(next, f, context), frame, context);
 }
 

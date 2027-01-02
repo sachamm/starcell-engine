@@ -44,7 +44,9 @@ import {
   sumUnitsStrength,
 } from "../politics/state-helpers.js";
 import { activatePossessionMode, canActivatePossessionMode } from "../possessions/activation.js";
+import { returnToProvincePool } from "../province/economy.js";
 import { computeHomeworldRoyaltyBonus } from "../province/sovereigns-and-repair.js";
+import type { ProvinceBoard, ProvinceEconomyState } from "../province/types.js";
 import { provinceLossMultiplier } from "../queries/province-queries.js";
 import {
   buildMilitaryCombatProfile,
@@ -1220,12 +1222,40 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
           const remPart = partitionGroundUnits(remUnits, campaign, true);
           if (!remPart.hasOrdinary && remPart.specialists.length > 0) {
             for (const sp of remPart.specialists) {
+              const preBoard = requireBoard(nextState);
+              const preUnit = preBoard.units[sp.id];
               nextState = eliminateUnitWithReveal(
                 nextState,
                 campaign,
                 sp.id,
                 "specialist_ambush_auto_elimination",
               );
+              const postBoard = requireBoard(nextState);
+              const economy = postBoard.province?.economy as Partial<ProvinceEconomyState> | undefined;
+              const rawPool = economy?.poolRemainingByTemplate ?? economy?.unitPoolRemaining;
+              if (
+                preUnit !== undefined &&
+                preUnit.status !== "eliminated" &&
+                postBoard.province !== undefined &&
+                economy !== undefined &&
+                rawPool !== undefined
+              ) {
+                const normalizedBoard = {
+                  ...postBoard,
+                  units: { ...postBoard.units, [sp.id]: preUnit },
+                  province: {
+                    ...postBoard.province,
+                    economy: {
+                      ...economy,
+                      poolRemainingByTemplate: rawPool,
+                    },
+                  },
+                } as ProvinceBoard;
+                nextState = {
+                  ...nextState,
+                  board: returnToProvincePool(normalizedBoard, sp.id, campaign),
+                };
+              }
             }
           }
         }

@@ -3,6 +3,7 @@ import type { CombatMode, MissionCode, OperativeId, PossessionId } from "../../c
 import type { GameState } from "../../core/state.js";
 import type { ModifierProvider, RuleContext } from "../contracts.js";
 import { findPossessionDef, requireBoard } from "../effects/helpers.js";
+import { isOperableOwnedPossession } from "../queries/possessions.js";
 
 function extractDeclaredIds(params: Readonly<Record<string, unknown>>): readonly PossessionId[] {
   const raw = params["declaredItemIds"];
@@ -16,13 +17,15 @@ function getOwnedDeclaredIds(
   eligibleOwnerIds?: ReadonlySet<string>,
 ): PossessionId[] {
   const board = requireBoard(state);
+  const isProvince = board.province !== undefined;
   const valid: PossessionId[] = [];
   const seen = new Set<PossessionId>();
   for (const id of declaredIds) {
     if (seen.has(id)) continue;
     seen.add(id);
     const pos = board.possessions[id];
-    if (pos === undefined || pos.zone !== "owned" || pos.ownerOperativeId === null) continue;
+    if (pos === undefined || pos.ownerOperativeId === null) continue;
+    if (isProvince ? !isOperableOwnedPossession(pos) : pos.zone !== "owned") continue;
     if (eligibleOwnerIds !== undefined && !eligibleOwnerIds.has(pos.ownerOperativeId)) continue;
     // Undeclared passive items have ZERO mechanical effect until explicitly declared
     valid.push(id);

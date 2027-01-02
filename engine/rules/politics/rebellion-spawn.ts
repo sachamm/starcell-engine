@@ -14,10 +14,12 @@ import type {
 import {
   resolveEffectiveUnitTemplate,
   templateSupportsEnvironType,
+  unitCanOccupySurface,
 } from "../../core/unit-resolve.js";
 import type { FrameHandler, RuleContext } from "../contracts.js";
 import { allocateCreationOrdinal } from "../effects/helpers.js";
 import { computeEnvironStackingUsage, type StackingUnit } from "../queries/stacking.js";
+import type { ProvinceEconomyState } from "../province/types.js";
 import {
   allocateEntityId,
   allocateFrameId,
@@ -268,7 +270,10 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
 
     const b = requireBoard(nextState);
     const isProvince = b.province !== undefined;
+    const effectivelyStarred =
+      envDef.resourceStarred === true || planet.popularSurgeEnvironId === currentEnvId;
     let spentFp = 0;
+    const requestedByTemplate = new Map<UnitTemplateId, number>();
     for (const tplId of purchases) {
       const tpl = findUnitTemplate(services.context.campaign, tplId);
       if (tpl === undefined || tpl.role !== "insurgent") {
@@ -276,10 +281,28 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
       }
       if (isProvince) {
         const effTpl = resolveEffectiveUnitTemplate(tpl, services.context.ruleset.config.tier);
+        if (effTpl.unitClass === "elite") {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        if (!unitCanOccupySurface(effTpl)) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        if (
+          effTpl.recruitmentSources !== undefined &&
+          effTpl.recruitmentSources.length > 0 &&
+          !effTpl.recruitmentSources.includes("local_rebellion")
+        ) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
         if (!templateSupportsEnvironType(effTpl, envDef.environType)) {
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
         }
+        const requiresStarred = effTpl.spaceCombat >= 2 || effTpl.environCombat >= 3;
+        if (requiresStarred && !effectivelyStarred) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
         spentFp += effTpl.forcePointCost;
+        requestedByTemplate.set(tplId, (requestedByTemplate.get(tplId) ?? 0) + 1);
       } else {
         if (tpl.environAffinity !== undefined && tpl.environAffinity !== envDef.environType) {
           return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
@@ -289,6 +312,17 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
     }
     if (spentFp > availableFp) {
       return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+    }
+
+    const economy = b.province?.economy as Partial<ProvinceEconomyState> | undefined;
+    const rawPool = economy?.poolRemainingByTemplate ?? economy?.unitPoolRemaining;
+    if (isProvince && rawPool !== undefined) {
+      for (const [tplId, count] of requestedByTemplate) {
+        const avail = Object.hasOwn(rawPool, tplId) ? rawPool[tplId] : 0;
+        if (typeof avail !== "number" || !Number.isSafeInteger(avail) || avail < count) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+      }
     }
 
     const newWithheld = [...currentFrame.withheldUnitIds];
@@ -347,12 +381,35 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
       }
     }
 
+    let nextProvince = b.province;
+    if (
+      isProvince &&
+      b.province !== undefined &&
+      economy !== undefined &&
+      rawPool !== undefined &&
+      requestedByTemplate.size > 0
+    ) {
+      const nextPool: Record<UnitTemplateId, number> = { ...rawPool };
+      for (const [tplId, count] of requestedByTemplate) {
+        nextPool[tplId] = (nextPool[tplId] ?? 0) - count;
+      }
+      nextProvince = {
+        ...b.province,
+        economy: {
+          ...economy,
+          poolRemainingByTemplate: nextPool,
+          unitPoolRemaining: nextPool,
+        } as NonNullable<NonNullable<StarSystemBoardState["province"]>["economy"]>,
+      };
+    }
+
     nextState = {
       ...nextState,
       board: {
         ...b,
         allocators,
         units: nextUnits,
+        ...(nextProvince !== undefined ? { province: nextProvince } : {}),
       },
     };
 

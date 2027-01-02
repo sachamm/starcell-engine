@@ -14,6 +14,8 @@ import {
   differentialToOperativeColumnIndex, lookupBreakOffThresholds, lookupOperativeCrtCell, OPERATIVE_CRT_COLUMNS,
 } from "../tables/operative-crt.js";
 import { buildRakingFireProfile, resolveRakingFireRoll } from "./space-combat.js";
+import { returnToProvincePool } from "./economy.js";
+import type { ProvinceBoard, ProvinceEconomyState } from "./types.js";
 import type { PdbLevel, PdbStatus } from "../../core/ids.js";
 import {
   orbitalDetectionModifiers,
@@ -241,6 +243,41 @@ function strengthOf(services: HandlerServices, templateId: string) {
   return effective.unitClass === "specialist_ambush" ? 0 : effective.spaceCombat ?? 0;
 }
 
+function eliminateRakingUnit(
+  state: GameState,
+  campaign: HandlerServices["context"]["campaign"],
+  unitId: UnitId,
+  reason: string,
+): GameState {
+  const preBoard = requireBoard(state);
+  const preUnit = preBoard.units[unitId];
+  if (preUnit === undefined || preUnit.status === "eliminated") {
+    return state;
+  }
+  const nextState = eliminateUnitWithReveal(state, campaign, unitId, reason);
+  const postBoard = requireBoard(nextState);
+  const economy = postBoard.province?.economy as Partial<ProvinceEconomyState> | undefined;
+  const rawPool = economy?.poolRemainingByTemplate ?? economy?.unitPoolRemaining;
+  if (postBoard.province === undefined || economy === undefined || rawPool === undefined) {
+    return nextState;
+  }
+  const normalizedBoard = {
+    ...postBoard,
+    units: { ...postBoard.units, [unitId]: preUnit },
+    province: {
+      ...postBoard.province,
+      economy: {
+        ...economy,
+        poolRemainingByTemplate: rawPool,
+      },
+    },
+  } as ProvinceBoard;
+  return {
+    ...nextState,
+    board: returnToProvincePool(normalizedBoard, unitId, campaign),
+  };
+}
+
 function raking(state: GameState, frame: ProvinceRakingFrame, services: HandlerServices,
   input: Parameters<Handler>[3]): ReturnType<Handler> {
   const board = requireBoard(state);
@@ -281,7 +318,27 @@ function raking(state: GameState, frame: ProvinceRakingFrame, services: HandlerS
       ids.some(id => !targets.has(id)) || ids.reduce((n, id) => n + targets.get(id)!, 0) !== maxFeasibleRemoval)
     return finish(state, frame, { reason: "invalid_losses" }, true);
   for (const id of eligibleUnitIds) {
-    if (ids.includes(id)) state = eliminateUnitWithReveal(state, services.context.campaign, id, "raking_fire");
+    if (!ids.includes(id)) continue;
+    const curBoard = requireBoard(state);
+    const loadedCargoIds = Object.values(curBoard.units)
+      .filter((u) => u.status === "loaded_cargo" && u.carrierUnitId === id)
+      .map((u) => u.id);
+    state = eliminateRakingUnit(state, services.context.campaign, id, "raking_fire");
+    for (const cargoId of loadedCargoIds) {
+      state = eliminateRakingUnit(state, services.context.campaign, cargoId, "raking_fire_cargo");
+    }
+    const postBoard = requireBoard(state);
+    if (postBoard.province?.cargoByCarrier && Object.hasOwn(postBoard.province.cargoByCarrier, id)) {
+      const nextCargo = { ...postBoard.province.cargoByCarrier };
+      delete nextCargo[id];
+      state = {
+        ...state,
+        board: {
+          ...postBoard,
+          province: { ...postBoard.province, cargoByCarrier: nextCargo },
+        },
+      };
+    }
   }
   return finish(state, frame, { lossCeiling, selectedUnitIds: ids, survivorsContinueMovement: true });
 }

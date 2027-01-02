@@ -20,6 +20,7 @@ import {
 } from "../legal/boarding.js";
 import {
   appendDomainEvent,
+  eliminateUnitWithReveal,
   findCharacterDef,
   findEnvironDef,
   findUnitTemplate,
@@ -41,7 +42,59 @@ import {
   buildRakingFireProfile,
   resolveRakingFireRoll,
 } from "./space-combat.js";
-import type { SpaceUnitState } from "./types.js";
+import { returnToProvincePool } from "./economy.js";
+import type { ProvinceBoard, ProvinceEconomyState, SpaceUnitState } from "./types.js";
+
+function eliminateLandingUnit(
+  state: GameState,
+  campaign: Parameters<typeof findUnitTemplate>[0],
+  unitId: UnitId,
+  reason: string,
+): GameState {
+  const preBoard = requireBoard(state);
+  const preUnit = preBoard.units[unitId];
+  if (preUnit === undefined || preUnit.status === "eliminated") {
+    return state;
+  }
+  const nextState = eliminateUnitWithReveal(state, campaign, unitId, reason);
+  const postBoard = requireBoard(nextState);
+  const economy = postBoard.province?.economy as Partial<ProvinceEconomyState> | undefined;
+  const rawPool = economy?.poolRemainingByTemplate ?? economy?.unitPoolRemaining;
+  if (postBoard.province === undefined || economy === undefined || rawPool === undefined) {
+    const u = postBoard.units[unitId];
+    if (u === undefined) return nextState;
+    return {
+      ...nextState,
+      board: {
+        ...postBoard,
+        units: {
+          ...postBoard.units,
+          [unitId]: {
+            ...u,
+            planetId: null,
+            orbitalStackKind: null,
+            carrierUnitId: null,
+          },
+        },
+      },
+    };
+  }
+  const normalizedBoard = {
+    ...postBoard,
+    units: { ...postBoard.units, [unitId]: preUnit },
+    province: {
+      ...postBoard.province,
+      economy: {
+        ...economy,
+        poolRemainingByTemplate: rawPool,
+      },
+    },
+  } as ProvinceBoard;
+  return {
+    ...nextState,
+    board: returnToProvincePool(normalizedBoard, unitId, campaign),
+  };
+}
 
 export function classifyOrbitalLanding(units: readonly {
   readonly id: UnitId;
@@ -1368,28 +1421,24 @@ export const handleProvinceLandingBlockadeFrame: FrameHandler<"province_landing_
 
     // If loss budget eliminates all landed units, resolve immediately without prompting
     if (rakingRes.targetLossBudget >= totalSpaceStrength) {
-      const nextUnits: Record<UnitId, UnitState> = { ...board.units };
       for (const su of landedSpaceUnits) {
-        nextUnits[su.unitId] = {
-          ...nextUnits[su.unitId]!,
-          status: "eliminated",
-          environId: null,
-          planetId: null,
-          orbitalStackKind: null,
-        };
+        nextState = eliminateLandingUnit(nextState, campaign, su.unitId, "landing_raking_fire");
         for (const cargoId of su.loadedGroundUnitIds) {
-          if (nextUnits[cargoId] !== undefined) {
-            nextUnits[cargoId] = {
-              ...nextUnits[cargoId]!,
-              status: "eliminated",
-              environId: null,
-              planetId: null,
-              carrierUnitId: null,
-            };
-          }
+          nextState = eliminateLandingUnit(nextState, campaign, cargoId, "landing_raking_fire_cargo");
+        }
+        const postBoard = requireBoard(nextState);
+        if (postBoard.province?.cargoByCarrier && Object.hasOwn(postBoard.province.cargoByCarrier, su.unitId)) {
+          const nextCargo = { ...postBoard.province.cargoByCarrier };
+          delete nextCargo[su.unitId];
+          nextState = {
+            ...nextState,
+            board: {
+              ...postBoard,
+              province: { ...postBoard.province, cargoByCarrier: nextCargo },
+            },
+          };
         }
       }
-      nextState = { ...nextState, board: { ...requireBoard(nextState), units: nextUnits } };
       return finalizeOrbitalLandingAfterRaking(nextState, frame, campaign, movingRole, [], blockedUnitIds);
     }
 
@@ -1439,24 +1488,23 @@ export const handleProvinceLandingBlockadeFrame: FrameHandler<"province_landing_
     }
 
     const eliminatedSet = new Set<UnitId>([...alloc.eliminatedUnitIds, ...alloc.destroyedCargoUnitIds]);
-    const nextUnits: Record<UnitId, UnitState> = { ...board.units };
+    let nextState: GameState = state;
     for (const uid of eliminatedSet) {
-      if (nextUnits[uid] !== undefined) {
-        nextUnits[uid] = {
-          ...nextUnits[uid]!,
-          status: "eliminated",
-          environId: null,
-          planetId: null,
-          orbitalStackKind: null,
-          carrierUnitId: null,
+      nextState = eliminateLandingUnit(nextState, campaign, uid, "landing_raking_fire");
+      const postBoard = requireBoard(nextState);
+      if (postBoard.province?.cargoByCarrier && Object.hasOwn(postBoard.province.cargoByCarrier, uid)) {
+        const nextCargo = { ...postBoard.province.cargoByCarrier };
+        delete nextCargo[uid];
+        nextState = {
+          ...nextState,
+          board: {
+            ...postBoard,
+            province: { ...postBoard.province, cargoByCarrier: nextCargo },
+          },
         };
       }
     }
     const survivingLandedIds = landedUnitIds.filter((id) => !eliminatedSet.has(id));
-    const nextState: GameState = {
-      ...state,
-      board: { ...board, units: nextUnits },
-    };
     return finalizeOrbitalLandingAfterRaking(nextState, frame, campaign, movingRole, survivingLandedIds, blockedUnitIds);
   }
 

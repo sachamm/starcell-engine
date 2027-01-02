@@ -4,6 +4,7 @@ import type { OperativeCombatFrame, SearchFrame } from "../../core/frames.js";
 import type { EntityId, EnvironId, GrantId, OperativeId, PossessionId, Role } from "../../core/ids.js";
 import { rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState } from "../../core/state.js";
+import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import type { FrameHandler, ProfileProviderFn, RuleContext } from "../contracts.js";
 import {
   addRevealGrant,
@@ -21,6 +22,7 @@ import {
 import { expireRevealGrants } from "../politics/state-helpers.js";
 import { activatePossessionMode } from "../possessions/activation.js";
 import { searchPossessionModifier } from "../possessions/modifiers.js";
+import { isOperableOwnedPossession } from "../queries/possessions.js";
 import { makeFraction, oppositeRole, type SearchTableCell } from "../queries/tables.js";
 import type { Fraction } from "../queries/types.js";
 import {
@@ -70,14 +72,22 @@ export function buildSearchProfile(
   let searchValue = 0;
   if (searchType === "military") {
     // ERR-09: Military Search MUST commit ALL friendly military units in the Environ
+    const isProvince = board.province !== undefined;
     const units = getUnitsInEnviron(board, environId, searchingRole);
-    const hasOrdinaryMilitary = units.some((u) => {
-      const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
-      return tmpl !== undefined && tmpl.unitClass !== "specialist_ambush" && tmpl.environCombat > 0;
-    });
+    const resolveUnit = (templateId: string) => {
+      const tmpl = findUnitTemplateDef(context.campaign, templateId);
+      if (tmpl === undefined) return undefined;
+      return isProvince ? resolveEffectiveUnitTemplate(tmpl, "province") : tmpl;
+    };
+    const hasOrdinaryMilitary =
+      isProvince &&
+      units.some((u) => {
+        const tmpl = resolveUnit(u.templateId);
+        return tmpl !== undefined && tmpl.unitClass !== "specialist_ambush" && tmpl.environCombat > 0;
+      });
     for (const u of units) {
-      const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
-      if (hasOrdinaryMilitary && tmpl?.unitClass === "specialist_ambush") {
+      const tmpl = resolveUnit(u.templateId);
+      if (isProvince && hasOrdinaryMilitary && tmpl?.unitClass === "specialist_ambush") {
         continue;
       }
       searchValue += tmpl?.environCombat ?? 0;
@@ -481,8 +491,8 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
       const pos = board.possessions[pid];
       if (
         pos === undefined ||
-        pos.zone !== "owned" ||
         pos.ownerOperativeId === null ||
+        (board.province !== undefined ? !isOperableOwnedPossession(pos) : pos.zone !== "owned") ||
         !hidingOpIds.has(pos.ownerOperativeId)
       ) {
         return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
@@ -596,7 +606,10 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
         weaponMode: searchType === "military" ? "firefight" : null,
         objective: null,
         posture: { passAllowed: true, involuntaryDefense: true },
-        modifiers: { declaredDefenderItemIds: declaredItemIds },
+        modifiers:
+          requireBoard(nextState).province !== undefined
+            ? {}
+            : { declaredDefenderItemIds: declaredItemIds },
         rolls: null,
         pendingWoundAllocations: {},
         combatCaptiveIds: [],

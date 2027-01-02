@@ -12,6 +12,43 @@ import {
   makePrompt,
   requireBoard,
 } from "../politics/state-helpers.js";
+import { returnToProvincePool } from "../province/economy.js";
+import type { ProvinceBoard, ProvinceEconomyState } from "../province/types.js";
+
+function eliminateUnitWithPoolReturn(
+  state: GameState,
+  campaign: Parameters<typeof getUnitEnvironStrength>[1],
+  unitId: UnitId,
+  reason: string,
+): GameState {
+  const preBoard = requireBoard(state);
+  const preUnit = preBoard.units[unitId];
+  if (preUnit === undefined || preUnit.status === "eliminated") {
+    return state;
+  }
+  const nextState = eliminateUnitWithReveal(state, campaign, unitId, reason);
+  const postBoard = requireBoard(nextState);
+  const economy = postBoard.province?.economy as Partial<ProvinceEconomyState> | undefined;
+  const rawPool = economy?.poolRemainingByTemplate ?? economy?.unitPoolRemaining;
+  if (postBoard.province === undefined || economy === undefined || rawPool === undefined) {
+    return nextState;
+  }
+  const normalizedBoard = {
+    ...postBoard,
+    units: { ...postBoard.units, [unitId]: preUnit },
+    province: {
+      ...postBoard.province,
+      economy: {
+        ...economy,
+        poolRemainingByTemplate: rawPool,
+      },
+    },
+  } as ProvinceBoard;
+  return {
+    ...nextState,
+    board: returnToProvincePool(normalizedBoard, unitId, campaign),
+  };
+}
 
 const CANONICAL_ROLES: readonly Role[] = ["insurgent", "hegemony"];
 
@@ -236,7 +273,7 @@ export const lossAllocationFrameHandler: FrameHandler<"loss_allocation"> = (
   for (const role of CANONICAL_ROLES) {
     const chosen = selections[role] ?? [];
     for (const unitId of chosen) {
-      nextState = eliminateUnitWithReveal(
+      nextState = eliminateUnitWithPoolReturn(
         nextState,
         services.context.campaign,
         unitId,
@@ -265,7 +302,7 @@ export const lossAllocationFrameHandler: FrameHandler<"loss_allocation"> = (
         if (remainingOrdinary.length === 0) {
           for (const rem of remainingOnMap) {
             if (isProvinceSpecialistAmbush(services.context.campaign, rem.templateId)) {
-              nextState = eliminateUnitWithReveal(
+              nextState = eliminateUnitWithPoolReturn(
                 nextState,
                 services.context.campaign,
                 rem.id,
