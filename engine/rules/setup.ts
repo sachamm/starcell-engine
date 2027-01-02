@@ -16,7 +16,8 @@ import type {
   TransportId,
   UnitId,
 } from "../core/ids.js";
-import { createRng, shuffle } from "../core/rng.js";
+import { createRng } from "../core/rng.js";
+import { shuffleRouted } from "../core/rng-adapter.js";
 import type {
   DeckZonesState,
   EnvironState,
@@ -403,7 +404,7 @@ export function createStarSystemGameState(
     .map((p) => p.id)
     .sort(compareOrdinal);
   const deckPossessionIds = allPossessionIds.filter((id) => !startingPossessionSet.has(id));
-  const shuffledPossessionDeck = shuffle(rng, deckPossessionIds, "deck");
+  const shuffledPossessionDeck = shuffleRouted(rng, deckPossessionIds, { legacyStream: "deck", v3Domain: "setup" });
   rng = shuffledPossessionDeck.next;
 
   const startingInsurgentOps = [...scenario.startingForces.insurgent.operativeIds].sort(
@@ -430,7 +431,7 @@ export function createStarSystemGameState(
   const sortedCardIds: CardId[] = [...campaign.events]
     .map((c) => c.id)
     .sort(compareOrdinal);
-  const shuffledCards = shuffle(rng, sortedCardIds, "deck");
+  const shuffledCards = shuffleRouted(rng, sortedCardIds, { legacyStream: "deck", v3Domain: "action_deck" });
   rng = shuffledCards.next;
 
   const actionDeck: DeckZonesState = {

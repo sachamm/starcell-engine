@@ -2,7 +2,7 @@ import { compareOrdinal } from "../../core/canonical.js";
 import type { DecisionPrompt } from "../../core/decisions.js";
 import type { OperativeCombatFrame, SearchFrame } from "../../core/frames.js";
 import type { EntityId, EnvironId, GrantId, OperativeId, PossessionId, Role } from "../../core/ids.js";
-import { rollDie } from "../../core/rng.js";
+import { rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState } from "../../core/state.js";
 import type { FrameHandler, ProfileProviderFn, RuleContext } from "../contracts.js";
 import {
@@ -556,7 +556,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
     if (profile.cell === "found") {
       found = true;
     } else if (typeof profile.cell === "number") {
-      const roll = rollDie(nextState.rng, 6, "dice");
+      const roll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "search" });
       rolledDie = roll.value;
       nextState = { ...nextState, rng: roll.next };
       found = roll.value <= profile.cell;

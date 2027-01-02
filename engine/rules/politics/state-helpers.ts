@@ -37,6 +37,7 @@ import type {
   StarSystemBoardState,
   UnitState,
 } from "../../core/state.js";
+import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import { clearDanglingPrisonerGuards } from "../effects/helpers.js";
 import { shouldKeepMobileRevealed } from "../policies/index.js";
 import {
@@ -416,7 +417,7 @@ export function expireRevealGrants(
   const existing = state.revealGrants ?? [];
   const keepMobileRevealed = shouldKeepMobileRevealed(config);
   const unitTemplatesById = new Map<UnitTemplateId, UnitTemplateDef>(
-    campaign.units.map((u) => [u.id, u]),
+    campaign.units.map((tpl) => [tpl.id, resolveEffectiveUnitTemplate(tpl, config.tier)]),
   );
   const remaining = expireCoreRevealGrants(existing, trigger, {
     keepMobileRevealed,
@@ -429,7 +430,7 @@ export function expireRevealGrants(
   let unitsChanged = false;
 
   for (const unit of Object.values(board.units)) {
-    if (unit.status !== "on_map" || !unit.revealed) {
+    if (!unit.revealed || unit.status === "eliminated" || unit.status === "pool" || unit.status === "withheld") {
       continue;
     }
     const tpl = unitTemplatesById.get(unit.templateId);

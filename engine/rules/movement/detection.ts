@@ -1,5 +1,5 @@
 import type { OperativeId, PossessionId } from "../../core/ids.js";
-import { rollDie } from "../../core/rng.js";
+import { rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState, OperativeState, PossessionState } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
 import { clearDanglingPrisonerGuards, pruneMissionGroupsToActiveMembers } from "../effects/helpers.js";
@@ -220,7 +220,7 @@ export const detectionFrameHandler: FrameHandler<"detection"> = (
   }
 
   // Roll 1d6 on "dice" stream
-  const roll = rollDie(state.rng, 6, "dice");
+  const roll = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "detection" });
   const resolution = resolveDetectionRoll(profile, roll.value, config.tableOverrides);
 
   let nextDamage = frame.accumulatedDamage;

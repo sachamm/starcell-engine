@@ -12,7 +12,7 @@ import type {
   Role,
   SpeciesId,
 } from "../../core/ids.js";
-import { nextInt, rollDie } from "../../core/rng.js";
+import { nextIntRouted, rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState } from "../../core/state.js";
 import type { FrameHandler, ProfileProviderFn, RuleContext } from "../contracts.js";
 import { evaluateCondition } from "../effects/conditions.js";
@@ -1184,7 +1184,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
 
     if (breakOffAllowed && breakOffAttempt !== "none") {
       const breakMod = creatureDef?.breakOffModifier ?? 0;
-      const roll = rollDie(nextState.rng, 6, "dice");
+      const roll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: roll.next };
       const inactiveSucceeded = roll.value <= preProfile.breakInactiveThreshold + breakMod;
       const activeSucceeded = roll.value <= preProfile.breakActiveThreshold + breakMod;
@@ -1246,7 +1246,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     let totalCaptures = 0;
     let lastAttRoll = 1;
     for (let d = 0; d < attackDiceCount; d += 1) {
-      const attRoll = rollDie(nextState.rng, 6, "dice");
+      const attRoll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: attRoll.next };
       lastAttRoll = attRoll.value;
       const cell = lookupOperativeCrtCell(
@@ -1265,7 +1265,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     let totalAttWounds = 0;
     let lastDefRoll: number | undefined;
     if (creatureDef?.defendersCanFightBack !== false) {
-      const defRoll = rollDie(nextState.rng, 6, "dice");
+      const defRoll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: defRoll.next };
       lastDefRoll = defRoll.value;
       const cell = lookupOperativeCrtCell(
@@ -1463,7 +1463,7 @@ function finalizeCombatRound(
     attackersEliminated = livingAttAfter.length === 0;
   } else if (frame.source === "creature" || frame.source === "security_drones") {
     if (creatureDef?.selfWoundColumn !== undefined) {
-      const selfRoll = rollDie(nextState.rng, 6, "dice");
+      const selfRoll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: selfRoll.next };
       totalAttWounds += lookupOperativeCrtCell(
         creatureDef.selfWoundColumn,
@@ -1525,7 +1525,7 @@ function finalizeCombatRound(
     const pool = [...survivingActive];
     const captor = frame.attackerRole ?? oppositeRole(frame.defenderRole);
     for (let c = 0; c < totalCaptures && pool.length > 0; c += 1) {
-      const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+      const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "combat" });
       nextState = { ...nextState, rng: draw.next };
       const [picked] = pool.splice(draw.value, 1);
       if (picked === undefined) break;

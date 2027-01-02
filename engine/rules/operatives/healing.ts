@@ -11,6 +11,7 @@ import {
 } from "../effects/helpers.js";
 import { executeEffects } from "../effects/interpreter.js";
 import { activatePossessionMode } from "../possessions/activation.js";
+import { activationPhaseOf } from "../queries/province-phases.js";
 
 /**
  * Natural Healing at End of Player Turn (SS-HEAL-01, ERR-21):
@@ -116,10 +117,13 @@ export function applyStartOfTurnActiveHealing(
     return { state, events: [] };
   }
 
+  const currentPhase = board.province === undefined ? "movement" : activationPhaseOf(state.phase);
+  if (currentPhase === "none") return { state, events: [] };
+
   const res = activatePossessionMode(state, healer.possessionId, healer.modeId, {
     trigger: "turn_start",
     activeTurnRole: phasingRole,
-    currentPhase: "movement",
+    currentPhase,
     evalContext: {
       ruleContext: context,
       actorRole: phasingRole,

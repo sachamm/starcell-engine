@@ -1,7 +1,7 @@
 import type { ActivationWindow, PossessionMode, TriggerTiming } from "../../core/campaign.js";
 import type { DomainEvent } from "../../core/events.js";
 import type { PossessionId, Role } from "../../core/ids.js";
-import { rollDie } from "../../core/rng.js";
+import { rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState } from "../../core/state.js";
 import type { RuleContext } from "../contracts.js";
 import { evaluateCondition } from "../effects/conditions.js";
@@ -208,7 +208,7 @@ export function activatePossessionMode(
     mode.durability.kind === "breakdown" &&
     mode.durability.rollCadence === "per_use"
   ) {
-    const roll = rollDie(nextState.rng, 6, "dice");
+    const roll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
     breakdownRoll = roll.value;
     nextState = { ...nextState, rng: roll.next };
     brokeDown = mode.durability.failOn.includes(roll.value);
@@ -272,7 +272,7 @@ export function rollPerCombatBreakdowns(
     }
 
     const owner = curBoard.operatives[pos.ownerOperativeId];
-    const roll = rollDie(nextState.rng, 6, "dice");
+    const roll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
     nextState = { ...nextState, rng: roll.next };
     const brokeDown = combatBreakdownMode.durability.failOn.includes(roll.value);
     const ev = appendDomainEvent(

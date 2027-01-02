@@ -1,6 +1,6 @@
 import type { LossAllocationFrame } from "../../core/frames.js";
 import type { OperativeId, TransportId, UnitId } from "../../core/ids.js";
-import { rollDie } from "../../core/rng.js";
+import { rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState, OperativeState, TransportState } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
 import {
@@ -95,7 +95,7 @@ export const defenseFireFrameHandler: FrameHandler<"defense_fire"> = (
       };
     }
 
-    const roll = rollDie(state.rng, 6, "dice");
+    const roll = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
     const res = resolveDefenseFireRoll(
       planet.pdbLevel,
       roll.value,

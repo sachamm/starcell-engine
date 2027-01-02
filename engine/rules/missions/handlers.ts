@@ -13,7 +13,7 @@ import type {
   SearchFrame,
 } from "../../core/frames.js";
 import type { ActualController, CreatureId, EntityId, EnvironId, LoyaltyLevel, MissionCode, OperativeId, PossessionId, Role, UnitId } from "../../core/ids.js";
-import { nextInt } from "../../core/rng.js";
+import { nextIntRouted } from "../../core/rng-adapter.js";
 import type { GameState, MissionGroupState } from "../../core/state.js";
 import type { FrameHandler, RuleContext } from "../contracts.js";
 import { evaluateCondition } from "../effects/conditions.js";
@@ -1509,7 +1509,7 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       let nextState = state;
       let targetGroup: MissionGroupState | undefined;
       if (eventDef.targetScope === "random_mission_group") {
-        const draw = nextInt(nextState.rng, 0, operativeGroups.length - 1, "dice");
+        const draw = nextIntRouted(nextState.rng, 0, operativeGroups.length - 1, { legacyStream: "dice", v3Domain: "combat" });
         nextState = { ...nextState, rng: draw.next };
         targetGroup = operativeGroups[draw.value];
       } else if (eventDef.targetScope === "matching_mission_groups" && eventDef.onlyIfMissionCodesActive !== undefined) {
@@ -1772,7 +1772,7 @@ function buildInterruptFrameFromSideEffects(
       if (hasEnemyMil) remainingSearchTypes.push("military");
       if (eff.allowTwoSearches && hasEnemyOps) remainingSearchTypes.push("operative");
       if (remainingSearchTypes.length === 0) continue;
-      const draw = nextInt(state.rng, 0, unsearched.length - 1, "dice");
+      const draw = nextIntRouted(state.rng, 0, unsearched.length - 1, { legacyStream: "dice", v3Domain: "search" });
       const picked = unsearched[draw.value]!;
       let nextState: GameState = {
         ...state,

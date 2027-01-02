@@ -4,7 +4,7 @@ import type {
   OperativeCombatFrame,
 } from "../../core/frames.js";
 import type { EntityId, EnvironId, GrantId, OperativeId, PossessionId, Role, UnitId } from "../../core/ids.js";
-import { rollDie } from "../../core/rng.js";
+import { rollDieRouted } from "../../core/rng-adapter.js";
 import type { GameState, MissionGroupState, OperativeState } from "../../core/state.js";
 import type { FrameHandler } from "../contracts.js";
 import { activatePossessionMode, canActivatePossessionMode } from "../possessions/activation.js";
@@ -560,7 +560,7 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
       extraShift,
     });
 
-    const roll = rollDie(nextState.rng, 6, "dice");
+    const roll = rollDieRouted(nextState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
     nextState = { ...nextState, rng: roll.next };
     const crtCell = lookupMilitaryCrtCell(
       profile.finalColumnIndex,

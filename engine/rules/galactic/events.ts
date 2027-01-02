@@ -20,7 +20,8 @@ import type {
   UnitTemplateId,
 } from "../../core/ids.js";
 import type { PresentationBeat } from "../../core/presentation.js";
-import { nextInt, rollDie, type SeededRngState } from "../../core/rng.js";
+import type { SeededRngState } from "../../core/rng.js";
+import { nextIntRouted, rollDieRouted } from "../../core/rng-adapter.js";
 import { clampLoyalty, resolveLevel2PdbUpkeepCost } from "../queries/galactic-queries.js";
 import { classifyMilitaryPresence, lookupPlanetControlCell } from "../tables/planet-control.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
@@ -268,7 +269,7 @@ function resolveConcealedSelectionIds(
   if (neededConcealed === 0) return { ids: named, rng };
   let nextRng = rng;
   for (let i = concealedPool.length - 1; i > 0; i -= 1) {
-    const draw = nextInt(nextRng, 0, i, "setup");
+    const draw = nextIntRouted(nextRng, 0, i, { legacyStream: "setup", v3Domain: "galactic_deck" });
     nextRng = draw.next;
     [concealedPool[i], concealedPool[draw.value]] = [
       concealedPool[draw.value]!,
@@ -2097,7 +2098,7 @@ function applySingleGalacticEffect(
         let nextState = state;
         let chosen = feasible[0]!;
         if (feasible.length > 1) {
-          const draw = nextInt(state.rng, 0, feasible.length - 1, "dice");
+          const draw = nextIntRouted(state.rng, 0, feasible.length - 1, { legacyStream: "dice", v3Domain: "galactic_deck" });
           nextState = { ...state, rng: draw.next };
           chosen = feasible[draw.value]!;
         }
@@ -2181,7 +2182,7 @@ function applySingleGalacticEffect(
     }
 
     case "roll_table": {
-      const drawn = rollDie(state.rng, 6, "dice");
+      const drawn = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "galactic_deck" });
       const nextState: GalacticState = { ...state, rng: drawn.next };
       const row = effect.rows.find((r) => drawn.value >= r.from && drawn.value <= r.to);
       if (row === undefined) {
@@ -2679,7 +2680,7 @@ function applySingleGalacticEffect(
       const pool = [...reserves];
       const updatedOps = { ...state.operatives };
       for (let i = 0; i < effect.count && pool.length > 0; i += 1) {
-        const draw = nextInt(nextRng, 0, pool.length - 1, "dice");
+        const draw = nextIntRouted(nextRng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "galactic_deck" });
         nextRng = draw.next;
         const [oid] = pool.splice(draw.value, 1);
         const op = updatedOps[oid!]!;
@@ -3016,7 +3017,7 @@ function applySingleGalacticEffect(
         const pool = [...candidates];
         chosenUnitIds = [];
         while (chosenUnitIds.length < requiredCount && pool.length > 0) {
-          const draw = nextInt(nextRng, 0, pool.length - 1, "dice");
+          const draw = nextIntRouted(nextRng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "galactic_deck" });
           nextRng = draw.next;
           const [uid] = pool.splice(draw.value, 1);
           chosenUnitIds.push(uid!);
@@ -3302,7 +3303,7 @@ function applySingleGalacticEffect(
       let targetId: OperativeId;
       if (effect.chooser === "random") {
         if (pool.length > 1) {
-          const draw = nextInt(nextRng, 0, pool.length - 1, "dice");
+          const draw = nextIntRouted(nextRng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "galactic_deck" });
           nextRng = draw.next;
           targetId = pool[draw.value]!;
         } else {
@@ -3433,7 +3434,7 @@ function applySingleGalacticEffect(
           const pool = [...candidateIds];
           chosenOperativeIds = [];
           while (chosenOperativeIds.length < requiredCount && pool.length > 0) {
-            const draw = nextInt(nextRng, 0, pool.length - 1, "dice");
+            const draw = nextIntRouted(nextRng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "galactic_deck" });
             nextRng = draw.next;
             const [oid] = pool.splice(draw.value, 1);
             chosenOperativeIds.push(oid!);
@@ -3977,7 +3978,7 @@ function applySingleGalacticEffect(
       const nextPossessions: Record<EntityId, GalacticPossessionState> = { ...state.possessions };
       const picks = Math.min(drawCount, pool.length);
       for (let i = 0; i < picks; i += 1) {
-        const draw = nextInt(nextRng, 0, pool.length - 1, "deck");
+        const draw = nextIntRouted(nextRng, 0, pool.length - 1, { legacyStream: "deck", v3Domain: "galactic_deck" });
         nextRng = draw.next;
         const [picked] = pool.splice(draw.value, 1);
         if (picked === undefined) {
@@ -4042,7 +4043,7 @@ function applySingleGalacticEffect(
         const pool = [...ownedIds];
         const picked: EntityId[] = [];
         while (picked.length < requiredCount && pool.length > 0) {
-          const draw = nextInt(nextRng, 0, pool.length - 1, "deck");
+          const draw = nextIntRouted(nextRng, 0, pool.length - 1, { legacyStream: "deck", v3Domain: "galactic_deck" });
           nextRng = draw.next;
           const [id] = pool.splice(draw.value, 1);
           picked.push(id!);

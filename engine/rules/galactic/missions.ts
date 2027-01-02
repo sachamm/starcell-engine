@@ -9,7 +9,7 @@
 
 import { compareOrdinal } from "../../core/canonical.js";
 import type { EntityId, EnvironId, MissionCode, OperativeId, PlanetId, Role, UnitId } from "../../core/ids.js";
-import { rollDie } from "../../core/rng.js";
+import { rollDieRouted } from "../../core/rng-adapter.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import { clampRoleResources } from "./economy.js";
 import {
@@ -1033,7 +1033,7 @@ export function resolveOrbitalStrikeWithRoll(
   if (forcedRoll !== undefined) {
     roll = forcedRoll;
   } else {
-    const drawn = rollDie(syncedState.rng, 6, "dice");
+    const drawn = rollDieRouted(syncedState.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
     roll = drawn.value;
     nextRng = drawn.next;
   }

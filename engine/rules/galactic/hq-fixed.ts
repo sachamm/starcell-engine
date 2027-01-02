@@ -18,7 +18,7 @@
  */
 
 import type { EnvironId, PlanetId } from "../../core/ids.js";
-import { nextInt } from "../../core/rng.js";
+import { nextIntRouted } from "../../core/rng-adapter.js";
 import { appendPresentationBeat, makePatch } from "./beats.js";
 import type {
   GalacticState,
@@ -218,7 +218,7 @@ export function applyHegemonyHqIntelGain(state: GalacticState): GalacticStepResu
 
   const sampleCount = Math.min(FIXED_BASELINE_EXCLUSIONS_PER_INTEL_GAIN, candidates.length);
   for (let i = 0; i < sampleCount; i += 1) {
-    const draw = nextInt(rng, 0, candidates.length - 1, "dice");
+    const draw = nextIntRouted(rng, 0, candidates.length - 1, { legacyStream: "dice", v3Domain: "secrets" });
     rng = draw.next;
     const picked = candidates.splice(draw.value, 1)[0]!;
     sampled.push(picked);

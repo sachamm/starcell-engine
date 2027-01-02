@@ -13,7 +13,7 @@ import type {
   TransportId,
   UnitId,
 } from "../../core/ids.js";
-import { nextInt, rollDie } from "../../core/rng.js";
+import { nextIntRouted, rollDieRouted } from "../../core/rng-adapter.js";
 import type { ActiveStatModifier, GameState, UnitState } from "../../core/state.js";
 import { canOperativeHoldPossession } from "../possessions/disposal.js";
 import { isLoyaltyLocked, oppositeRole, shiftLoyaltyValue } from "../queries/tables.js";
@@ -402,7 +402,7 @@ function executeSingleEffect(
       let nextState = state;
       if (selected === undefined) {
         if (effect.chooser === "random" && feasible.length > 1) {
-          const draw = nextInt(state.rng, 0, feasible.length - 1, "dice");
+          const draw = nextIntRouted(state.rng, 0, feasible.length - 1, { legacyStream: "dice", v3Domain: "combat" });
           nextState = { ...state, rng: draw.next };
           selected = feasible[draw.value]!;
         } else {
@@ -413,7 +413,7 @@ function executeSingleEffect(
     }
 
     case "roll_table": {
-      const roll = rollDie(state.rng, 6, "dice");
+      const roll = rollDieRouted(state.rng, 6, { legacyStream: "dice", v3Domain: "combat" });
       let nextState: GameState = { ...state, rng: roll.next };
       const ev = appendDomainEvent(nextState, "effect.roll_table", ctx.actorRole, "public", {
         die: roll.value,
@@ -739,7 +739,7 @@ function executeSingleEffect(
       } else if (effect.chooser === "random") {
         const pool = [...candidates];
         while (selectedIds.length < effect.maxUnits && pool.length > 0) {
-          const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+          const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "combat" });
           nextState = { ...nextState, rng: draw.next };
           const [picked] = pool.splice(draw.value, 1);
           if (picked !== undefined) selectedIds.push(picked.id);
@@ -1106,7 +1106,7 @@ function executeSingleEffect(
       const pool = [...reserves];
 
       for (let i = 0; i < effect.count && pool.length > 0; i += 1) {
-        const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+        const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "combat" });
         nextState = { ...nextState, rng: draw.next };
         const [picked] = pool.splice(draw.value, 1);
         if (picked === undefined) break;
@@ -1195,7 +1195,7 @@ function executeSingleEffect(
       const pool = [...deckItems];
 
       for (let i = 0; i < effect.count && pool.length > 0; i += 1) {
-        const draw = nextInt(nextState.rng, 0, pool.length - 1, "deck");
+        const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "deck", v3Domain: "action_deck" });
         nextState = { ...nextState, rng: draw.next };
         const [picked] = pool.splice(draw.value, 1);
         if (picked === undefined) break;
@@ -1284,7 +1284,7 @@ function executeSingleEffect(
       } else if (effect.chooser === "random") {
         const pool = [...owned];
         while (chosenIds.length < effect.count && pool.length > 0) {
-          const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+          const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "combat" });
           nextState = { ...nextState, rng: draw.next };
           const [picked] = pool.splice(draw.value, 1);
           if (picked !== undefined) chosenIds.push(picked.id);
@@ -1562,7 +1562,7 @@ function executeSingleEffect(
       } else if (effect.chooser === "random") {
         const pool = [...candidates].sort(compareOrdinal);
         while (toKill.length < effect.count && pool.length > 0) {
-          const draw = nextInt(nextState.rng, 0, pool.length - 1, "dice");
+          const draw = nextIntRouted(nextState.rng, 0, pool.length - 1, { legacyStream: "dice", v3Domain: "combat" });
           nextState = { ...nextState, rng: draw.next };
           const [picked] = pool.splice(draw.value, 1);
           if (picked !== undefined) toKill.push(picked);
@@ -1673,7 +1673,7 @@ function executeSingleEffect(
         targetId = ctx.choices.chosenOperativeIds[0];
         consumeChoiceKeys(choiceBox, ["chosenOperativeIds", "chosenUnitIds", "chosenSubvertOptionIndex"]);
       } else if (effect.chooser === "random" && candidates.length > 1) {
-        const draw = nextInt(nextState.rng, 0, candidates.length - 1, "dice");
+        const draw = nextIntRouted(nextState.rng, 0, candidates.length - 1, { legacyStream: "dice", v3Domain: "combat" });
         nextState = { ...nextState, rng: draw.next };
         targetId = candidates[draw.value]!;
       } else {
@@ -2080,6 +2080,9 @@ function executeSingleEffect(
       }
 
       const alloc = allocateId(state, "entity", "mod");
+      const missionCodeFilter = board.province !== undefined && effect.missionCodeFilter !== undefined
+        ? [...new Set(effect.missionCodeFilter)].sort(compareOrdinal)
+        : effect.missionCodeFilter;
       const modifier: ActiveStatModifier = {
         id: alloc.id,
         sourceId: ctx.sourceId ?? alloc.id,
@@ -2092,7 +2095,7 @@ function executeSingleEffect(
         ...(effect.combatSide !== undefined ? { combatSide: effect.combatSide } : {}),
         ...(effect.combatModeFilter !== undefined ? { combatModeFilter: effect.combatModeFilter } : {}),
         ...(effect.searcherKinds !== undefined ? { searcherKinds: effect.searcherKinds } : {}),
-        ...(effect.missionCodeFilter !== undefined ? { missionCodeFilter: effect.missionCodeFilter } : {}),
+        ...(missionCodeFilter !== undefined ? { missionCodeFilter } : {}),
         appliesTo: effect.appliesTo,
         ...(effect.stage !== undefined ? { stage: effect.stage } : {}),
         ...(effect.includeBoostableTraits !== undefined
