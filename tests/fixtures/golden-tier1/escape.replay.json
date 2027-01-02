@@ -1,0 +1,53 @@
+{
+  "header": {
+    "formatVersion": 1,
+    "stateSchemaVersion": 1,
+    "commandSchemaVersion": 1,
+    "rulesVersion": "0.1.0",
+    "rulesFingerprint": "02619a185b10e2959dc2e063b28d563a228a6da5f6101b2b82ee9cf743452ee0",
+    "campaignId": "minimal-sandbox",
+    "campaignVersion": "0.1.0",
+    "campaignFingerprint": "9c18bb3bb50ca1ed5f5d6c8b8b80c1bcd562d89618320678495433e6c195ba8a",
+    "scenarioId": "scn_spark",
+    "setup": {},
+    "rng": {
+      "algorithm": "xoshiro128ss-v1",
+      "initializationVersion": 1,
+      "seed": "e2812051342201009f074ab2801df6f1"
+    }
+  },
+  "actions": [
+    {
+      "revision": 1,
+      "turn": 1,
+      "phase": "search",
+      "role": "insurgent",
+      "promptId": "prm_opcombat_posture_1",
+      "gameAction": {
+        "kind": "opcombat.posture",
+        "payload": {
+          "activeDefenderIds": [
+            "op_ins_02",
+            "op_ins_03"
+          ],
+          "breakOff": "inactive_only"
+        }
+      },
+      "action": {
+        "type": "opcombat.posture",
+        "promptId": "prm_opcombat_posture_1",
+        "data": {
+          "activeDefenderIds": [
+            "op_ins_02",
+            "op_ins_03"
+          ],
+          "breakOff": "inactive_only"
+        }
+      }
+    }
+  ],
+  "stateHashesByRevision": {
+    "0": "40afbdd07b343a51bcc3cd7402f6a055f55700cc2635201e54e9267500e0c3fc",
+    "1": "ee599946c77cf53e851daaf761f91bda9de6ce94a425dfd1e9b25e6b44fb8276"
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "header": {
+    "formatVersion": 1,
+    "stateSchemaVersion": 1,
+    "commandSchemaVersion": 1,
+    "rulesVersion": "0.1.0",
+    "rulesFingerprint": "02619a185b10e2959dc2e063b28d563a228a6da5f6101b2b82ee9cf743452ee0",
+    "campaignId": "minimal-sandbox",
+    "campaignVersion": "0.1.0",
+    "campaignFingerprint": "1715543562a0b25d7bac4c2714979b350dad0cd3a1c2e87a49e815436165b06f",
+    "scenarioId": "scn_spark",
+    "setup": {},
+    "rng": {
+      "algorithm": "xoshiro128ss-v1",
+      "initializationVersion": 1,
+      "seed": "dd56de4137951d9c92681b03416ec15f"
+    }
+  },
+  "actions": [
+    {
+      "revision": 1,
+      "turn": 1,
+      "phase": "search",
+      "role": "hegemony",
+      "promptId": "prm_search_decl_1",
+      "gameAction": {
+        "kind": "search.declare",
+        "payload": {
+          "searchType": "military"
+        }
+      },
+      "action": {
+        "type": "search.declare",
+        "promptId": "prm_search_decl_1",
+        "data": {
+          "searchType": "military"
+        }
+      }
+    },
+    {
+      "revision": 2,
+      "turn": 1,
+      "phase": "search",
+      "role": "insurgent",
+      "promptId": "prm_search_resp_2",
+      "gameAction": {
+        "kind": "search.respond",
+        "payload": {
+          "declaredItemIds": [
+            "pos_chameleon_cloak"
+          ]
+        }
+      },
+      "action": {
+        "type": "search.respond",
+        "promptId": "prm_search_resp_2",
+        "data": {
+          "declaredItemIds": [
+            "pos_chameleon_cloak"
+          ]
+        }
+      }
+    }
+  ],
+  "stateHashesByRevision": {
+    "0": "8a2772919eef2cbb1902d2074ce6ba564e695c524c6d24a9ce3a84ad4f13f031",
+    "1": "2c039e7bcf5a9b2ec22019dfc133bf8c2323cc68f0efae84958b1b7b0a429a3d",
+    "2": "b9279f3abd497ecab976398179dd1d21f4fa0e3eb1aef4b78ea09fe1adf37643"
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "header": {
+    "formatVersion": 1,
+    "stateSchemaVersion": 1,
+    "commandSchemaVersion": 1,
+    "rulesVersion": "0.1.0",
+    "rulesFingerprint": "02619a185b10e2959dc2e063b28d563a228a6da5f6101b2b82ee9cf743452ee0",
+    "campaignId": "minimal-sandbox",
+    "campaignVersion": "0.1.0",
+    "campaignFingerprint": "bb9280593a42b42cf48a4ecb2bd160b3ae33a3daa80baac9f99ed6d2ba5ccc3b",
+    "scenarioId": "scn_spark",
+    "setup": {},
+    "rng": {
+      "algorithm": "xoshiro128ss-v1",
+      "initializationVersion": 1,
+      "seed": "dd56de4137951d9c92681b03416ec15f"
+    }
+  },
+  "actions": [
+    {
+      "revision": 1,
+      "turn": 1,
+      "phase": "search",
+      "role": "insurgent",
+      "promptId": "prm_search_decl_1",
+      "gameAction": {
+        "kind": "search.declare",
+        "payload": {
+          "searchType": "operative",
+          "searcherIds": [
+            "op_ins_03"
+          ],
+          "declaredItemIds": [
+            "pos_kestrel_hound"
+          ]
+        }
+      },
+      "action": {
+        "type": "search.declare",
+        "promptId": "prm_search_decl_1",
+        "data": {
+          "searchType": "operative",
+          "searcherIds": [
+            "op_ins_03"
+          ],
+          "declaredItemIds": [
+            "pos_kestrel_hound"
+          ]
+        }
+      }
+    },
+    {
+      "revision": 2,
+      "turn": 1,
+      "phase": "search",
+      "role": "hegemony",
+      "promptId": "prm_search_resp_2",
+      "gameAction": {
+        "kind": "search.respond",
+        "payload": {
+          "declaredItemIds": []
+        }
+      },
+      "action": {
+        "type": "search.respond",
+        "promptId": "prm_search_resp_2",
+        "data": {
+          "declaredItemIds": []
+        }
+      }
+    }
+  ],
+  "stateHashesByRevision": {
+    "0": "f40acaefdad8d01ec4ded32755638daf7c6bab49ea015df28d20b0a7f382f954",
+    "1": "894cfa8c0caf00cbb23526504a54b1855d870740fec465a4544fb98866ccf7c4",
+    "2": "ef3881de1b1161503960d7a060c4606306ca3d9c76db3f9c9eb5f61212d7f3a2"
+  }
+}
