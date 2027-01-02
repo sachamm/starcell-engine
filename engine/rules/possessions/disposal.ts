@@ -85,6 +85,56 @@ export function canOperativeHoldPossession(
   return currentSameKind < cls.maxPerOperative;
 }
 
+type ProvincePossessionState = PossessionState & { readonly inoperative?: boolean };
+
+/**
+ * Purges `revealGrants` and `lastKnownByRole` entries for a retired Province substitute,
+ * removes it from `board.operatives`, and increments `retiredSubstituteCountByRole[role]`.
+ * No-op on Tier 1 (`board.province === undefined`) or non-substitute operatives.
+ */
+export function retireProvinceSubstitute(
+  state: GameState,
+  operativeId: OperativeId,
+): GameState {
+  const board = requireBoard(state);
+  if (board.province === undefined) return state;
+  const op = board.operatives[operativeId];
+  if (op === undefined || op.isSubstitute !== true) return state;
+
+  const { [operativeId]: _removed, ...remainingOps } = board.operatives;
+  const prevCounts = board.retiredSubstituteCountByRole ?? { insurgent: 0, hegemony: 0 };
+  const nextRetiredCounts = {
+    insurgent: prevCounts.insurgent ?? 0,
+    hegemony: prevCounts.hegemony ?? 0,
+    [op.role]: (prevCounts[op.role] ?? 0) + 1,
+  };
+
+  const nextRevealGrants =
+    state.revealGrants !== undefined
+      ? state.revealGrants.filter((g) => g.targetEntityId !== operativeId)
+      : undefined;
+  const nextLastKnownByRole =
+    state.lastKnownByRole !== undefined
+      ? {
+          insurgent: state.lastKnownByRole.insurgent.filter((s) => s.entityId !== operativeId),
+          hegemony: state.lastKnownByRole.hegemony.filter((s) => s.entityId !== operativeId),
+        }
+      : undefined;
+
+  return clearDanglingPrisonerGuards(
+    pruneMissionGroupsToActiveMembers({
+      ...state,
+      ...(nextRevealGrants !== undefined ? { revealGrants: nextRevealGrants } : {}),
+      ...(nextLastKnownByRole !== undefined ? { lastKnownByRole: nextLastKnownByRole } : {}),
+      board: {
+        ...board,
+        operatives: remainingOps,
+        retiredSubstituteCountByRole: nextRetiredCounts,
+      },
+    }),
+  );
+}
+
 /**
  * Disposal Path #1 (Appendix B.1):
  * Single-use expended / breakdown failure / Dd transport at arrival / unstacked transport
@@ -96,14 +146,16 @@ export function disposeReturnToDeck(
   actorRole: Role | null,
 ): { readonly state: GameState; readonly events: readonly DomainEvent[] } {
   const board = requireBoard(state);
+  const isProvince = board.province !== undefined;
   if (entity.kind === "possession") {
     const pos = board.possessions[entity.id];
     if (pos === undefined) return { state, events: [] };
-    const nextPos: PossessionState = {
+    const nextPos: ProvincePossessionState = {
       ...pos,
       zone: "deck",
       ownerOperativeId: null,
       declaredInContext: null,
+      ...(isProvince ? { inoperative: false } : {}),
     };
     const nextState: GameState = {
       ...state,
@@ -133,6 +185,15 @@ export function disposeReturnToDeck(
     environId: null,
     ownerOperativeId: null,
     damaged: false,
+    ...(isProvince
+      ? {
+          planetId: null,
+          driftSystemId: null,
+          currentMilitaryUnitId: null,
+          orbitalStackKind: null,
+          pendingNonRepairableReturnAtCheckpoint: false,
+        }
+      : {}),
   };
   const nextState: GameState = {
     ...state,
@@ -175,9 +236,13 @@ export function disposeDetectionElimination(
   }
 
   const aboardSet = new Set(aboardOperativeIds);
+  const retiredSubstitutes: OperativeId[] = [];
   for (const opId of aboardSet) {
     const op = nextOps[opId];
     if (op === undefined) continue;
+    if (board.province !== undefined && op.isSubstitute === true) {
+      retiredSubstitutes.push(opId);
+    }
     nextOps[opId] = {
       ...op,
       lane: "eliminated",
@@ -199,7 +264,7 @@ export function disposeDetectionElimination(
     }
   }
 
-  const nextState: GameState = clearDanglingPrisonerGuards(
+  let nextState: GameState = clearDanglingPrisonerGuards(
     pruneMissionGroupsToActiveMembers({
       ...state,
       board: {
@@ -210,9 +275,13 @@ export function disposeDetectionElimination(
       },
     }),
   );
+  for (const subId of retiredSubstitutes) {
+    nextState = retireProvinceSubstitute(nextState, subId);
+  }
   const ev = appendDomainEvent(nextState, "transport.destroyed_in_detection", actorRole, "public", {
     transportId,
-    eliminatedOperativeIds: [...aboardSet].sort(compareOrdinal),
+    eliminatedOperativeIds:
+      board.province !== undefined ? [...aboardSet] : [...aboardSet].sort(compareOrdinal),
   });
   return { state: ev.state, events: [ev.event] };
 }
@@ -518,10 +587,15 @@ export function findEligibleEliteOfficerTransportRecipients(
   context: RuleContext,
 ): readonly OperativeState[] {
   const board = requireBoard(state);
+  const isProvince = board.province !== undefined;
   const scenario = context.campaign.scenarios.find((s) => s.id === state.scenarioId);
   const startingHegTransports = scenario?.startingForces.hegemony.transportIds.length ?? 0;
   const activeHegTransports = Object.values(board.transports).filter(
-    (t) => t.role === "hegemony" && (t.zone === "on_map" || t.zone === "in_transit"),
+    (t) =>
+      t.role === "hegemony" &&
+      (t.zone === "on_map" ||
+        t.zone === "in_transit" ||
+        (isProvince && (t.zone === "in_orbit" || t.zone === "in_drift"))),
   ).length;
   if (activeHegTransports >= startingHegTransports) {
     return [];
@@ -537,7 +611,7 @@ export function findEligibleEliteOfficerTransportRecipients(
     ) {
       continue;
     }
-    const charDef = findCharacterDef(context.campaign, op.id);
+    const charDef = findCharacterDef(context.campaign, op.characterDefId ?? op.id);
     if (charDef?.eliteOfficer !== true) continue;
     const env = board.environs[op.environId];
     if (env === undefined) continue;
@@ -545,7 +619,7 @@ export function findEligibleEliteOfficerTransportRecipients(
       eligible.push(op);
     }
   }
-  return eligible.sort((a, b) => compareOrdinal(a.id, b.id));
+  return isProvince ? eligible : eligible.sort((a, b) => compareOrdinal(a.id, b.id));
 }
 
 export function grantReplacementStandardTransport(
@@ -554,6 +628,7 @@ export function grantReplacementStandardTransport(
   context: RuleContext,
 ): { readonly state: GameState; readonly transportId: TransportId | null; readonly events: readonly DomainEvent[] } {
   const board = requireBoard(state);
+  const isProvince = board.province !== undefined;
   const op = board.operatives[operativeId];
   if (op === undefined || op.environId === null || op.transportId !== null) {
     return { state, transportId: null, events: [] };
@@ -582,6 +657,15 @@ export function grantReplacementStandardTransport(
           environId: op.environId,
           ownerOperativeId: operativeId,
           damaged: false,
+          ...(isProvince
+            ? {
+                planetId: null,
+                driftSystemId: null,
+                currentMilitaryUnitId: null,
+                orbitalStackKind: null,
+                pendingNonRepairableReturnAtCheckpoint: false,
+              }
+            : {}),
         },
       },
       operatives: {
