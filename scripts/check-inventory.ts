@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -87,6 +87,10 @@ export interface RequirementsInventory {
   readonly queries: readonly InventoryQueryEntry[];
   readonly variants: readonly InventoryVariantEntry[];
   readonly errata: readonly InventoryErrataEntry[];
+}
+
+export interface InventoryCheckOptions {
+  readonly verifyTestPaths?: boolean;
 }
 
 export interface InventoryCheckResult {
@@ -630,11 +634,72 @@ export function validateRequirementsInventory(data: unknown): InventoryCheckResu
   };
 }
 
-export function runInventoryCheck(rootDir: string): InventoryCheckResult {
+function verifyInventoryTestPaths(rootDir: string, data: unknown): string[] {
+  const errors: string[] = [];
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    return errors;
+  }
+  const resolvedRoot = path.resolve(rootDir);
+  const inv = data as Partial<RequirementsInventory>;
+  const sections: readonly [string, readonly { readonly requirementId?: unknown; readonly testIds?: unknown }[]][] = [
+    ["rules", Array.isArray(inv.rules) ? inv.rules : []],
+    ["decisionKinds", Array.isArray(inv.decisionKinds) ? inv.decisionKinds : []],
+    ["queries", Array.isArray(inv.queries) ? inv.queries : []],
+    ["variants", Array.isArray(inv.variants) ? inv.variants : []],
+    ["errata", Array.isArray(inv.errata) ? inv.errata : []],
+  ];
+
+  for (const [sectionName, entries] of sections) {
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!entry || !Array.isArray(entry.testIds)) {
+        continue;
+      }
+      const idLabel =
+        typeof entry.requirementId === "string" && entry.requirementId.trim().length > 0
+          ? `${sectionName}[${i}] (${entry.requirementId})`
+          : `${sectionName}[${i}]`;
+      for (const testId of entry.testIds) {
+        if (typeof testId !== "string") {
+          continue;
+        }
+        if (!testId.startsWith("tests/") || !testId.endsWith(".ts")) {
+          continue;
+        }
+        const resolvedPath = path.resolve(resolvedRoot, testId);
+        const rel = path.relative(resolvedRoot, resolvedPath);
+        if (rel.startsWith("..") || path.isAbsolute(rel)) {
+          errors.push(`${idLabel}: testId "${testId}" escapes repository root.`);
+          continue;
+        }
+        if (!existsSync(resolvedPath) || !statSync(resolvedPath).isFile()) {
+          errors.push(`${idLabel}: testId "${testId}" does not resolve to an existing file.`);
+        }
+      }
+    }
+  }
+
+  return errors;
+}
+
+export function runInventoryCheck(rootDir: string, options?: InventoryCheckOptions): InventoryCheckResult {
   const inventoryPath = path.resolve(rootDir, "docs", "REQUIREMENTS_INVENTORY.json");
   const raw = readFileSync(inventoryPath, "utf8");
   const parsed: unknown = JSON.parse(raw);
-  return validateRequirementsInventory(parsed);
+  const baseResult = validateRequirementsInventory(parsed);
+  if (!options?.verifyTestPaths) {
+    return baseResult;
+  }
+  const pathErrors = verifyInventoryTestPaths(rootDir, parsed);
+  if (pathErrors.length === 0) {
+    return baseResult;
+  }
+  const combinedErrors = [...baseResult.errors, ...pathErrors];
+  return {
+    ok: false,
+    errors: combinedErrors,
+    summary: baseResult.summary,
+  };
 }
 
 const isMain =
@@ -642,7 +707,16 @@ const isMain =
   path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
-  const result = runInventoryCheck(process.cwd());
+  let verifyTestPaths = false;
+  for (const arg of process.argv.slice(2)) {
+    if (arg === "--verify-test-paths") {
+      verifyTestPaths = true;
+    } else {
+      console.error(`Unknown argument: ${arg}`);
+      process.exit(1);
+    }
+  }
+  const result = runInventoryCheck(process.cwd(), { verifyTestPaths });
   if (!result.ok) {
     console.error("Requirements inventory check FAILED:");
     for (const err of result.errors) {
@@ -652,6 +726,6 @@ if (isMain) {
   }
   const s = result.summary;
   console.log(
-    `Requirements inventory OK (${s.totalRequirementIds} unique IDs: ${s.rules} rules, ${s.decisionKinds.total} decisionKinds [39+27+18], ${s.queries.total} queries [18+11+5], ${s.variants} variants, ${s.errata} errata).`,
+    `Requirements inventory OK (${s.totalRequirementIds} unique IDs: ${s.rules} rules, ${s.decisionKinds.total} decisionKinds [39+27+18], ${s.queries.total} queries [18+11+5], ${s.variants} variants, ${s.errata} errata${verifyTestPaths ? ", test paths verified" : ""}).`,
   );
 }
