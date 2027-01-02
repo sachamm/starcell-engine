@@ -17,6 +17,8 @@ type ObservedPlanet = NonNullable<ObservedState["planets"]>[number];
 type ObservedEnviron = ObservedPlanet["environs"][number];
 
 export interface ObservedMissionAssignmentCandidate {
+  readonly sovereignEligible?: boolean;
+  readonly friendlyPrisonerInOrbit?: boolean;
   readonly environId: EnvironId;
   readonly missionCode: MissionCode;
   readonly role: Role;
@@ -159,6 +161,8 @@ function evaluateObservedCondition(
       return true;
     }
 
+    case "sovereign_eligible": return candidate.sovereignEligible === true;
+    case "friendly_prisoner_in_orbit": return candidate.friendlyPrisonerInOrbit === true;
     case "friendly_prisoner_present": {
       const envsToCheck = cond.scope === "environ" ? [environ] : planet.environs;
       return envsToCheck.some((e) =>
@@ -287,6 +291,8 @@ function conditionLabel(cond: Condition, catalog: PublicCatalog): string {
     case "detected_enemy_operative_present": return "a detected enemy operative in this " + cond.scope;
     case "base_state": return (cond.owner === "actor" ? "a friendly" : "an enemy") + " defense base that is " +
       cond.status + (cond.minLevel === undefined ? "" : " at level " + cond.minLevel + " or higher");
+    case "sovereign_eligible": return "an eligible sovereign at home";
+    case "friendly_prisoner_in_orbit": return "a friendly prisoner in orbit";
     case "friendly_prisoner_present": return "a friendly prisoner in this " + cond.scope;
     case "enemy_prisoner_present": return "an enemy prisoner in this " + cond.scope;
     case "group_any_min_stat": return "a group member with " + cond.stat + " of at least " + cond.min;

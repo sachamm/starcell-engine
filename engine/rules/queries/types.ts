@@ -18,6 +18,8 @@ import type {
 } from "../../core/ids.js";
 
 export interface Fraction {
+  readonly exactNumerator?: string;
+  readonly exactDenominator?: string;
   readonly numerator: number;
   readonly denominator: number;
 }
@@ -142,6 +144,7 @@ export interface BreakOffPreview {
 }
 
 export interface MissionSummaryPreview {
+  readonly exactFraction?: Fraction;
   readonly missionCode: MissionCode;
   readonly bonusDraws: number;
   readonly breakdown: CheckBreakdown;
@@ -327,6 +330,9 @@ export interface RulesQuerySet {
     view: ObservedState,
     catalog: PublicCatalog,
     params: {
+      readonly expandedDiceRows?: readonly import("../../core/campaign.js").ExpandedDiceRowDef[];
+      readonly evasion?: number;
+      readonly transportOffense?: number;
       readonly environId: EnvironId;
       readonly missionCode: MissionCode;
       readonly memberIds: readonly OperativeId[];

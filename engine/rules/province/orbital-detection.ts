@@ -1,6 +1,8 @@
 import type { RuleTableMap } from "../../core/config.js";
 import type { PdbLevel, PdbStatus } from "../../core/ids.js";
 import {
+  orbitalDetectionModifiers,
+  type ScannerMode,
   computeTransportEvasion,
   DETECTION_COLUMNS,
   type DetectionCell,
@@ -8,9 +10,11 @@ import {
   type DetectionOutcomeCode,
   evasionToColumnIndex,
   lookupDetectionCell,
-} from "../tables/detection.js";
+} from "../queries/tables/detection.js";
 
 export interface OrbitalUnitContribution {
+  readonly unitClass?: string;
+  readonly status?: string;
   readonly unitId: string;
   readonly spaceCombat: number;
   readonly isIntercepting: boolean;
@@ -24,6 +28,7 @@ export interface OrbitalDetectionInput {
   readonly pdbStatus: PdbStatus | "absent";
   readonly alreadyDetected: boolean;
   /** Scanner `-1` PDB shift (e.g., `-1` when sensor scanner is active). */
+  readonly scannerMode?: ScannerMode;
   readonly scannerPdbShift?: number;
   readonly orbitalUnits: readonly OrbitalUnitContribution[];
   readonly extraColumnShift?: number;
@@ -71,7 +76,7 @@ export function computeEligibleOrbitalDetectionStrength(
   let eligibleStrength = 0;
   let excludedInterceptorStrength = 0;
   for (const unit of orbitalUnits) {
-    if (unit.spaceCombat <= 0) continue;
+    if (unit.spaceCombat <= 0 || unit.unitClass === "specialist_ambush" || unit.status === "loaded_cargo") continue;
     if (unit.isIntercepting) {
       excludedInterceptorStrength += unit.spaceCombat;
     } else {
@@ -112,123 +117,20 @@ export function buildOrbitalDetectionProfile(
   const { eligibleStrength, excludedInterceptorStrength } =
     computeEligibleOrbitalDetectionStrength(input.orbitalUnits);
 
-  const scannerShift = input.scannerPdbShift ?? 0;
-  const hasScannerPenalty = scannerShift < 0;
-
-  let posture: OrbitalDetectionPosture;
-  let effectivePdbLevel: PdbLevel | null = input.pdbLevel;
-
-  if (input.pdbStatus === "up" && input.pdbLevel !== null) {
-    const shiftedLevel = input.pdbLevel + scannerShift;
-    if (shiftedLevel >= 1) {
-      posture = "pdb_level_1_or_2_up";
-      effectivePdbLevel = Math.min(2, shiftedLevel) as PdbLevel;
-    } else if (shiftedLevel === 0) {
-      posture = "pdb_level_0_up";
-      effectivePdbLevel = 0;
-    } else {
-      // Level 0 `up` with scanner `-1` -> effectively `down` (5 needed)
-      posture = "pdb_down_or_absent";
-      effectivePdbLevel = 0;
-    }
-  } else {
-    // PDB is `down` or `absent`
-    // R-P2-13: Restrict `doubly_suppressed` strictly to Level 0 `down` or absent PDB (`pdbLevel === 0 || pdbLevel === null`)
-    if (hasScannerPenalty && (input.pdbLevel === 0 || input.pdbLevel === null)) {
-      posture = "doubly_suppressed";
-    } else {
-      posture = "pdb_down_or_absent";
-    }
-    effectivePdbLevel = 0;
-  }
-
-  const shifts: { readonly label: string; readonly delta: number }[] = [];
-  let totalShift = 0;
-  let orbitalShiftLeft = 0;
-  let level0Downgrade = false;
-
-  if (posture === "pdb_level_1_or_2_up") {
-    level0Downgrade = false;
-    if (effectivePdbLevel === 2) {
-      totalShift -= 2;
-      shifts.push({ label: "Operational Level 2 PDB", delta: -2 });
-    }
-    // Complete groups of 3 eligible orbital strength also shift leftward
-    orbitalShiftLeft = Math.floor(eligibleStrength / 3);
-    if (orbitalShiftLeft > 0) {
-      totalShift -= orbitalShiftLeft;
-      shifts.push({
-        label: `Orbital detection strength (${eligibleStrength})`,
-        delta: -orbitalShiftLeft,
-      });
-    }
-  } else if (posture === "pdb_level_0_up") {
-    level0Downgrade = true;
-    orbitalShiftLeft = Math.floor(eligibleStrength / 3);
-    if (orbitalShiftLeft > 0) {
-      totalShift -= orbitalShiftLeft;
-      shifts.push({
-        label: `Orbital detection strength (${eligibleStrength} vs L0 up)`,
-        delta: -orbitalShiftLeft,
-      });
-    }
-  } else if (posture === "pdb_down_or_absent") {
-    level0Downgrade = true;
-    if (eligibleStrength < 5) {
-      return Object.freeze({
-        posture,
-        skipped: true,
-        skipReason: `Insufficient orbital strength (${eligibleStrength} < 5 required when PDB is down/absent)`,
-        consumesRng: false,
-        eligibleOrbitalStrength: eligibleStrength,
-        excludedInterceptorStrength,
-        orbitalShiftLeft: 0,
-        level0Downgrade: true,
-        baseEvasion,
-        baseColumnIndex,
-        finalColumnIndex: baseColumnIndex,
-        finalColumnKey: DETECTION_COLUMNS[baseColumnIndex]!,
-        shifts: Object.freeze([]),
-      });
-    }
-    orbitalShiftLeft = Math.floor((eligibleStrength - 5) / 3);
-    if (orbitalShiftLeft > 0) {
-      totalShift -= orbitalShiftLeft;
-      shifts.push({
-        label: `Orbital detection strength (${eligibleStrength} vs down/absent threshold 5)`,
-        delta: -orbitalShiftLeft,
-      });
-    }
-  } else {
-    // doubly_suppressed: 10 required for L0 detection, +1 leftward shift per additional complete 3 (13, 16, ...)
-    level0Downgrade = true;
-    if (eligibleStrength < 10) {
-      return Object.freeze({
-        posture,
-        skipped: true,
-        skipReason: `Insufficient orbital strength (${eligibleStrength} < 10 required when doubly suppressed)`,
-        consumesRng: false,
-        eligibleOrbitalStrength: eligibleStrength,
-        excludedInterceptorStrength,
-        orbitalShiftLeft: 0,
-        level0Downgrade: true,
-        baseEvasion,
-        baseColumnIndex,
-        finalColumnIndex: baseColumnIndex,
-        finalColumnKey: DETECTION_COLUMNS[baseColumnIndex]!,
-        shifts: Object.freeze([]),
-      });
-    }
-    orbitalShiftLeft = Math.floor((eligibleStrength - 10) / 3);
-    if (orbitalShiftLeft > 0) {
-      totalShift -= orbitalShiftLeft;
-      shifts.push({
-        label: `Orbital detection strength (${eligibleStrength} vs doubly suppressed threshold 10)`,
-        delta: -orbitalShiftLeft,
-      });
-    }
-  }
-
+  const mods = orbitalDetectionModifiers(input.pdbLevel ?? 0, input.pdbStatus === "up" && input.pdbLevel !== null,
+    (input.scannerPdbShift ?? 0) < 0, input.scannerMode ?? "faq_down", eligibleStrength);
+  const posture: OrbitalDetectionPosture = mods.minimumStrength === 10 ? "doubly_suppressed" :
+    mods.minimumStrength === 5 ? "pdb_down_or_absent" : mods.effectiveLevel === 0 ? "pdb_level_0_up" : "pdb_level_1_or_2_up";
+  const level0Downgrade = mods.effectiveLevel === 0;
+  const orbitalShiftLeft = Math.floor(Math.max(0, eligibleStrength - mods.minimumStrength) / 3);
+  if (!mods.eligible) return {
+    posture, skipped: true, skipReason: "Insufficient orbital strength for threshold " + mods.minimumStrength,
+    consumesRng: false, eligibleOrbitalStrength: eligibleStrength, excludedInterceptorStrength, orbitalShiftLeft,
+    level0Downgrade, baseEvasion, baseColumnIndex, finalColumnIndex: baseColumnIndex,
+    finalColumnKey: DETECTION_COLUMNS[baseColumnIndex]!, shifts: [],
+  };
+  const shifts = [{ label: "Orbital strength and scanner posture", delta: mods.shift }];
+  let totalShift = mods.shift;
   if (input.alreadyDetected) {
     totalShift -= 1;
     shifts.push({ label: "Already detected", delta: -1 });

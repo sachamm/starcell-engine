@@ -45,6 +45,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
     assert.equal(selectSetupHq(base, makeSite({ isPopulationHomeworld: true })).ok, false);
     assert.equal(selectSetupHq(base, makeSite({ hasActiveSecret: true })).ok, false);
     assert.equal(selectSetupHq(base, makeSite({ isHqEligible: false })).ok, false);
+    assert.equal(selectSetupHq(base, makeSite({ occupiedByHegemonyMilitary: true })).ok, false);
 
     const ok = selectSetupHq(base, makeSite({ environId: "env_a1", planetId: "planet_a" }));
     assert.equal(ok.ok, true);
@@ -86,7 +87,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 1,
       currentPlayerTurnOrdinal: 1,
       isStartOfInsurgentCharacterMovement: false,
-      departureDetected: false,
+      departureOutcome: { kind: "undetected" },
     });
     assert.equal(wrongTiming.ok, false);
 
@@ -101,7 +102,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 1,
       currentPlayerTurnOrdinal: 1,
       isStartOfInsurgentCharacterMovement: true,
-      departureDetected: false,
+      departureOutcome: { kind: "undetected" },
     });
     assert.equal(occRes.ok, false);
 
@@ -116,7 +117,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 1,
       currentPlayerTurnOrdinal: 1,
       isStartOfInsurgentCharacterMovement: true,
-      departureDetected: false,
+      departureOutcome: { kind: "undetected" },
     });
     assert.equal(lowNav.ok, false);
 
@@ -131,7 +132,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 1,
       currentPlayerTurnOrdinal: 1,
       isStartOfInsurgentCharacterMovement: true,
-      departureDetected: false,
+      departureOutcome: { kind: "undetected" },
     });
     assert.equal(okT2.ok, true);
     if (okT2.ok) {
@@ -161,7 +162,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 2,
       currentPlayerTurnOrdinal: 5,
       isStartOfInsurgentCharacterMovement: true,
-      departureDetected: false,
+      departureOutcome: { kind: "undetected" },
     });
     assert.equal(okT3.ok, true);
     if (okT3.ok) {
@@ -238,7 +239,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
         currentTurn: 2,
         currentPlayerTurnOrdinal: 3,
         isStartOfInsurgentCharacterMovement: true,
-        departureDetected: c.dep,
+        departureOutcome: { kind: c.dep ? "detected_undamaged" : "undetected" },
       });
       assert.equal(init.ok, true);
       if (!init.ok) continue;
@@ -255,7 +256,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
         currentTurn: 2,
         currentPlayerTurnOrdinal: 4,
         destinationSite: dest,
-        rollArrivalDetected: () => c.arr,
+        rollArrivalOutcome: () => ({ kind: c.arr ? "detected_undamaged" : "undetected" }),
         evaluateVictory: (s) => {
           victoryObservedRevealed = s.hqRevealed;
           victoryObservedCooldown = s.cooldownRemainingPlayerTurns;
@@ -312,7 +313,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 1,
       currentPlayerTurnOrdinal: 1,
       isStartOfInsurgentCharacterMovement: true,
-      departureDetected: false,
+      departureOutcome: { kind: "undetected" },
     });
     assert.equal(init.ok, true);
     if (!init.ok) return;
@@ -328,9 +329,9 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 1,
       currentPlayerTurnOrdinal: 2,
       destinationSite: occupiedDest,
-      rollArrivalDetected: () => {
+      rollArrivalOutcome: () => {
         arrivalRollCalled = true;
-        return true;
+        return { kind: "detected_undamaged" };
       },
     });
 
@@ -360,7 +361,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 1,
       currentPlayerTurnOrdinal: 1,
       isStartOfInsurgentCharacterMovement: true,
-      departureDetected: false,
+      departureOutcome: { kind: "undetected" },
     });
     assert.equal(initT3.ok, true);
     if (!initT3.ok) return;
@@ -468,7 +469,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 1,
       currentPlayerTurnOrdinal: 1,
       isStartOfInsurgentCharacterMovement: true,
-      departureDetected: false,
+      departureOutcome: { kind: "undetected" },
     });
     assert.equal(init.ok, true);
     if (!init.ok) return;
@@ -494,6 +495,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
     // Tier 2 permanent destruction cancels transit and bars HQ-origin FP deployments
     const destroyed = destroyHqTier2(excl.state);
     assert.equal(destroyed.destroyed, true);
+    assert.equal(destroyed.hqRevealed, true);
     assert.equal(destroyed.inTransit, null);
     assert.equal(destroyed.hqOriginDeploymentsProhibited, true);
     assert.deepEqual(HQ_DECISION_KINDS, ["hq.setupSelect", "hq.initiateRelocation", "hq.sweep"]);
@@ -535,7 +537,7 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       placed.state,
       { destinationEnvironId: "env_far", transportId: "tr_01", pilotId: "op_01" },
       ctx,
-      false,
+      { kind: "undetected" },
     );
     assert.equal(rejectedHandler.ok, false);
     assert.equal(rejectedHandler.code, "DESTINATION_UNREACHABLE");
@@ -550,10 +552,36 @@ describe("Shared Hidden HQ Subsystem (relocatable_extension)", () => {
       currentTurn: 1,
       currentPlayerTurnOrdinal: 1,
       isStartOfInsurgentCharacterMovement: true,
-      departureDetected: false,
+      departureOutcome: { kind: "undetected" },
       destinationReachableByTransport: false,
     });
     assert.notEqual(directErr, null);
     assert.equal(directErr?.code, "DESTINATION_UNREACHABLE");
   });
+});
+
+it("keeps a revealed HQ at origin after departure destruction or a second damage hit", () => {
+  const state = { ...createInitialHqState({ mode: "relocatable_extension", tier: "province", startingPrivateBalance: 3 }),
+    locationEnvironId: "origin", locationPlanetId: "home", hqRevealed: true };
+  const destination = makeSite({ environId: "dest", planetId: "other" });
+  const input = { destination, transportId: "tr", pilotId: "pilot", pilotNavigation: 3, pilotOwnsTransport: true,
+    transportDamaged: false, currentTurn: 1, currentPlayerTurnOrdinal: 1, isStartOfInsurgentCharacterMovement: true };
+  const lost = initiateHqRelocation(state, { ...input, departureOutcome: { kind: "destroyed" } });
+  assert.ok(lost.ok);
+  assert.equal(lost.state.inTransit, null);
+  assert.equal(lost.state.insurgentPrivateBalance, 1);
+  assert.equal(lost.state.cooldownRemainingPlayerTurns, 2);
+  const damaged = initiateHqRelocation(state, { ...input, departureOutcome: { kind: "detected_damaged" } });
+  assert.ok(damaged.ok);
+  assert.equal(damaged.state.inTransit?.courierDamagedOnDeparture, true);
+  assert.equal(damaged.state.inTransit?.courierAlreadyDetected, true);
+  const checkpoint = resolveEndOfHegemonyTurnCheckpoint(damaged.state, {
+    currentTurn: 1, currentPlayerTurnOrdinal: 2, destinationSite: destination,
+    rollArrivalOutcome: () => ({ kind: "detected_damaged" }),
+  });
+  assert.equal(checkpoint.transitStatus, "destroyed_at_arrival");
+  assert.equal(checkpoint.state.locationEnvironId, "origin");
+  assert.equal(checkpoint.state.hqRevealed, true);
+  assert.deepEqual(checkpoint.emittedFacts.map(f => f.kind), ["detected_transport_arrival"]);
+  assert.equal(checkpoint.emittedFacts[0]?.environId, undefined);
 });

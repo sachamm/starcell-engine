@@ -130,6 +130,9 @@ export function evaluateGalacticInstantPredicate(
       }
       return neutralized >= predicate.count;
     }
+    case "multi_named_planets_plus_others_controlled":
+    case "active_military_unit_count":
+      return false;
     case "hq_revealed":
       return state.hq.mode !== "disabled" && state.hq.revealed === true;
     case "controlled_planet_count": {
@@ -235,6 +238,10 @@ function evaluateScoringScheduleEntry(
       raw = state.hq.revealed ? entry.weight : 0;
       break;
     }
+    case "planets_in_control_state":
+    case "planets_at_loyalty":
+      // These schedules are Province-only.
+      break;
     case "rebellions_active": {
       const planets = selectPlanetsForSubject(state, entry.subject);
       const count = planets.filter(
@@ -243,6 +250,8 @@ function evaluateScoringScheduleEntry(
       raw = count * entry.weight;
       break;
     }
+    default:
+      return assertNever(entry.metric);
   }
 
   if (entry.cap !== undefined) {
@@ -467,4 +476,8 @@ export function evaluateGalacticVictory(
   }
 
   return null;
+}
+
+function assertNever(metric: never): never {
+  throw new RangeError("Unknown scoring metric " + metric);
 }

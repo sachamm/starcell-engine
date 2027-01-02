@@ -150,12 +150,7 @@ export interface GalacticEnvironState {
 }
 
 export type UnitRecruitmentCategory = "urban" | "wild" | "space" | "any";
-export type UnitRecruitmentSource =
-  | "hq_only"
-  | "resource_track"
-  | "force_points"
-  | "uprising"
-  | "off_map_reinforcement";
+export type UnitRecruitmentSource = NonNullable<UnitTemplateDef["recruitmentSources"]>[number];
 
 export interface GalacticUnitTemplate {
   readonly id: UnitTemplateId;

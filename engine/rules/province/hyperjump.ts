@@ -1,247 +1,33 @@
-import type { SpaceRouteDef, StarSystemDef } from "../../core/campaign.js";
+import type { StarSystemDef } from "../../core/campaign.js";
 import type { PlanetId, SystemId } from "../../core/ids.js";
 import type { DriftState, SpaceUnitState } from "./types.js";
+import { resolveHyperjumpRoll as roll } from "../queries/tables/hyperjump.js";
+import { jumpOutcomes, buildHyperjumpProfile, findShortestSpaceRoute, type HyperjumpProfile } from "../queries/province-queries.js";
+export { findShortestSpaceRoute, buildHyperjumpProfile, type HyperjumpProfile, type WeightedRouteResult, type HyperjumpCheckInput } from "../queries/province-queries.js";
+export { computeMilitaryHyperjumpProfile } from "../queries/tables/hyperjump.js";
 
-export interface WeightedRouteResult {
-  readonly reachable: boolean;
-  readonly path: readonly SystemId[];
-  readonly totalJumpDistance: number;
-  readonly totalHazardModifier: number;
-  readonly totalDifficulty: number;
-  readonly hops: number;
+export function resolveHyperjumpRoll(profile: HyperjumpProfile, die?: number) {
+  const result = roll(profile.routeDifficulty, profile.navigation, die);
+  const outcome = jumpOutcomes[result.cell];
+  const resultingDriftState: DriftState = result.cell === "-" ? "none" :
+    result.cell.startsWith("1") ? "minor_drift" : "deep_drift";
+  return { ...result, profile, die, outcome, resultingDriftState,
+    driftSystemId: resultingDriftState === "none" ? null : profile.targetSystemId };
 }
+export type HyperjumpResolution = ReturnType<typeof resolveHyperjumpRoll>;
 
-/**
- * Computes the shortest weighted hyperjump route over `spaceRoutes`
- * minimizing `jumpDistance + (hazardModifier ?? 0)` (deterministic Dijkstra,
- * tie-breaking by system declaration order).
- */
-export function findShortestSpaceRoute(
-  systems: readonly StarSystemDef[],
-  fromSystemId: SystemId,
-  toSystemId: SystemId,
-): WeightedRouteResult {
-  const systemOrder = new Map<SystemId, number>();
-  const routesBySystem = new Map<SystemId, readonly SpaceRouteDef[]>();
-  systems.forEach((sys, idx) => {
-    systemOrder.set(sys.id, idx);
-    routesBySystem.set(sys.id, sys.spaceRoutes ?? []);
-  });
-
-  if (!systemOrder.has(fromSystemId) || !systemOrder.has(toSystemId)) {
-    return Object.freeze({
-      reachable: false,
-      path: Object.freeze([]),
-      totalJumpDistance: Infinity,
-      totalHazardModifier: 0,
-      totalDifficulty: Infinity,
-      hops: 0,
-    });
-  }
-
-  if (fromSystemId === toSystemId) {
-    return Object.freeze({
-      reachable: true,
-      path: Object.freeze([fromSystemId]),
-      totalJumpDistance: 0,
-      totalHazardModifier: 0,
-      totalDifficulty: 0,
-      hops: 0,
-    });
-  }
-
-  const dist = new Map<SystemId, number>();
-  const jumpDist = new Map<SystemId, number>();
-  const hazardDist = new Map<SystemId, number>();
-  const prev = new Map<SystemId, SystemId>();
-  const visited = new Set<SystemId>();
-
-  dist.set(fromSystemId, 0);
-  jumpDist.set(fromSystemId, 0);
-  hazardDist.set(fromSystemId, 0);
-
-  while (true) {
-    let bestNode: SystemId | null = null;
-    let bestCost = Infinity;
-    let bestOrder = Infinity;
-
-    for (const [sysId, cost] of dist.entries()) {
-      if (visited.has(sysId)) continue;
-      const ord = systemOrder.get(sysId) ?? Infinity;
-      if (cost < bestCost || (cost === bestCost && ord < bestOrder)) {
-        bestCost = cost;
-        bestNode = sysId;
-        bestOrder = ord;
-      }
-    }
-
-    if (bestNode === null || bestNode === toSystemId) {
-      break;
-    }
-
-    visited.add(bestNode);
-    const edges = routesBySystem.get(bestNode) ?? [];
-    for (const edge of edges) {
-      if (visited.has(edge.toSystemId)) continue;
-      const edgeHazard = edge.hazardModifier ?? 0;
-      const edgeWeight = Math.max(0, edge.jumpDistance + edgeHazard);
-      const candidateCost = bestCost + edgeWeight;
-      const currentCost = dist.get(edge.toSystemId) ?? Infinity;
-      if (candidateCost < currentCost) {
-        dist.set(edge.toSystemId, candidateCost);
-        jumpDist.set(edge.toSystemId, (jumpDist.get(bestNode) ?? 0) + edge.jumpDistance);
-        hazardDist.set(edge.toSystemId, (hazardDist.get(bestNode) ?? 0) + edgeHazard);
-        prev.set(edge.toSystemId, bestNode);
-      }
-    }
-  }
-
-  if (!dist.has(toSystemId)) {
-    return Object.freeze({
-      reachable: false,
-      path: Object.freeze([]),
-      totalJumpDistance: Infinity,
-      totalHazardModifier: 0,
-      totalDifficulty: Infinity,
-      hops: 0,
-    });
-  }
-
-  const path: SystemId[] = [];
-  let cursor: SystemId | undefined = toSystemId;
-  while (cursor !== undefined) {
-    path.push(cursor);
-    cursor = prev.get(cursor);
-  }
-  path.reverse();
-
-  return Object.freeze({
-    reachable: true,
-    path: Object.freeze(path),
-    totalJumpDistance: jumpDist.get(toSystemId) ?? 0,
-    totalHazardModifier: hazardDist.get(toSystemId) ?? 0,
-    totalDifficulty: dist.get(toSystemId) ?? 0,
-    hops: Math.max(0, path.length - 1),
-  });
-}
-
-export interface HyperjumpCheckInput {
-  readonly stackNavigationRatings: readonly number[];
-  readonly routeDifficulty: number;
-  readonly leaderNavigationBonus?: number;
-  readonly exceptionalMovementModifier?: number;
-  readonly isIndependentPersonalTransport?: boolean;
-}
-
-export interface HyperjumpProfile {
-  readonly minStackNavigation: number;
-  readonly stackSizePenalty: number;
-  readonly effectiveNavigation: number;
-  readonly routeDifficulty: number;
-  readonly margin: number;
-  /** Maximum d6 roll that succeeds cleanly (arrives at destination). */
-  readonly cleanArrivalMaxDie: number;
-  /** Maximum d6 roll that results in minor_drift (above this -> deep_drift). */
-  readonly minorDriftMaxDie: number;
-}
-
-/**
- * Evaluates hyperjump navigation profile:
- * - Uses minimum stack `navigationRating`
- * - Applies stack size penalty (`-1` per 4 extra units above 3 for fleets; `0` for independent personal transports)
- * - Adds leader bonus and optional exceptional movement modifier
- * - Compares `effectiveNavigation` against `routeDifficulty`:
- *   - Clean arrival on `die <= clamp(3 + margin, 1, 6)` (if margin >= 3 -> auto-clean on 1..6)
- *   - Minor drift on next 2 die values (`cleanArrivalMaxDie + 1 .. min(6, cleanArrivalMaxDie + 2)`)
- *   - Deep drift on higher rolls
- */
-export function buildHyperjumpProfile(input: HyperjumpCheckInput): HyperjumpProfile {
-  if (input.stackNavigationRatings.length === 0) {
-    throw new RangeError("Hyperjump requires at least one unit or transport in the stack.");
-  }
-  const minStackNavigation = Math.min(...input.stackNavigationRatings);
-  const stackSizePenalty = input.isIndependentPersonalTransport
-    ? 0
-    : Math.floor(Math.max(0, input.stackNavigationRatings.length - 3) / 4);
-  const effectiveNavigation =
-    minStackNavigation -
-    stackSizePenalty +
-    (input.leaderNavigationBonus ?? 0) +
-    (input.exceptionalMovementModifier ?? 0);
-  const margin = effectiveNavigation - input.routeDifficulty;
-
-  const cleanArrivalMaxDie = Math.max(0, Math.min(6, 3 + margin));
-  const minorDriftMaxDie = Math.max(cleanArrivalMaxDie, Math.min(6, cleanArrivalMaxDie + 2));
-
-  return Object.freeze({
-    minStackNavigation,
-    stackSizePenalty,
-    effectiveNavigation,
-    routeDifficulty: input.routeDifficulty,
-    margin,
-    cleanArrivalMaxDie,
-    minorDriftMaxDie,
-  });
-}
-
-export interface HyperjumpResolution {
-  readonly profile: HyperjumpProfile;
-  readonly die: number;
-  readonly outcome: "arrived" | "minor_drift" | "deep_drift";
-  readonly resultingDriftState: DriftState;
-}
-
-export function resolveHyperjumpRoll(
-  profile: HyperjumpProfile,
-  die: number,
-): HyperjumpResolution {
-  if (!Number.isInteger(die) || die < 1 || die > 6) {
-    throw new RangeError(`Hyperjump die must be an integer in [1, 6], got ${die}.`);
-  }
-  if (die <= profile.cleanArrivalMaxDie) {
-    return Object.freeze({
-      profile,
-      die,
-      outcome: "arrived",
-      resultingDriftState: "none",
-    });
-  }
-  if (die <= profile.minorDriftMaxDie) {
-    return Object.freeze({
-      profile,
-      die,
-      outcome: "minor_drift",
-      resultingDriftState: "minor_drift",
-    });
-  }
-  return Object.freeze({
-    profile,
-    die,
-    outcome: "deep_drift",
-    resultingDriftState: "deep_drift",
-  });
-}
-
-/**
- * Compulsory next-turn drift recovery (`space.recoverDrift`):
- * - `minor_drift`: may recover to origin system or any adjacent system (1 hop from origin).
- * - `deep_drift`: restricted strictly to origin system (or designated friendly staging/origin only).
- */
 export function getLegalDriftRecoverySystems(
   systems: readonly StarSystemDef[],
   driftState: DriftState,
-  originSystemId: SystemId,
+  driftSystemId: SystemId,
 ): readonly SystemId[] {
   if (driftState === "none") {
     return Object.freeze([]);
   }
   if (driftState === "deep_drift") {
-    return Object.freeze([originSystemId]);
+    return Object.freeze([driftSystemId]);
   }
-  const origin = systems.find((s) => s.id === originSystemId);
-  const neighbors = (origin?.spaceRoutes ?? []).map((r) => r.toSystemId);
-  const unique = Array.from(new Set<SystemId>([originSystemId, ...neighbors]));
-  return Object.freeze(unique);
+  return Object.freeze(systems.filter(s => findShortestSpaceRoute(systems, driftSystemId, s.id).reachable).map(s => s.id));
 }
 
 /**
@@ -296,7 +82,9 @@ export function applyDriftRecovery(
   targetSystemId: SystemId,
   targetPlanetId: PlanetId | null,
   systems: readonly StarSystemDef[],
-): { readonly ok: true; readonly unit: SpaceUnitState } | { readonly ok: false; readonly code: string; readonly message: string } {
+  playerTurnOrdinal?: number,
+  die?: number,
+): { readonly ok: true; readonly unit: SpaceUnitState; readonly jump?: HyperjumpResolution } | { readonly ok: false; readonly code: string; readonly message: string } {
   if (unit.driftState === "none") {
     return {
       ok: false,
@@ -304,20 +92,20 @@ export function applyDriftRecovery(
       message: `Unit ${unit.unitId} is not in drift.`,
     };
   }
-  if (unit.movedThisPhase) {
+  if (unit.movedThisPhase || (playerTurnOrdinal !== undefined && (unit.enteredPlayerTurnOrdinal ?? -1) >= playerTurnOrdinal)) {
     return {
       ok: false,
       code: "DRIFT_RECOVERY_NEXT_TURN_ONLY",
       message: `Unit ${unit.unitId} cannot recover from drift in the same movement phase it moved or entered drift.`,
     };
   }
-  const originSystemId = unit.driftedFromSystemId ?? unit.systemId;
-  const legalSystems = getLegalDriftRecoverySystems(systems, unit.driftState, originSystemId);
+  const driftSystemId = unit.driftSystemId ?? unit.systemId;
+  const legalSystems = getLegalDriftRecoverySystems(systems, unit.driftState, driftSystemId);
   if (!legalSystems.includes(targetSystemId)) {
     return {
       ok: false,
       code: "ILLEGAL_DRIFT_RECOVERY_DESTINATION",
-      message: `System ${targetSystemId} is not a legal recovery destination for ${unit.driftState} from ${originSystemId}.`,
+      message: `System ${targetSystemId} is not a legal recovery destination for ${unit.driftState} from ${driftSystemId}.`,
     };
   }
   if (targetPlanetId !== null) {
@@ -333,6 +121,19 @@ export function applyDriftRecovery(
       };
     }
   }
+  const mustJump = unit.driftState === "deep_drift" || targetSystemId !== driftSystemId;
+  if (mustJump) {
+    const difficulty = unit.driftState === "deep_drift" ? 2n :
+      findShortestSpaceRoute(systems, driftSystemId, targetSystemId).exactDifficulty;
+    const profile = buildHyperjumpProfile({ stackNavigationRatings: [unit.unitClass === "specialist_ambush"
+      ? unit.navigationRating : unit.spaceCombat], routeDifficulty: difficulty, targetSystemId });
+    if (profile.deficit >= 0n && die === undefined) return { ok: false, code: "ROLL_REQUIRED", message: "Recovery requires a jump roll." };
+    const jump = resolveHyperjumpRoll(profile, die);
+    if (jump.resultingDriftState !== "none") return { ok: true, jump, unit: {
+      ...unit, driftState: jump.resultingDriftState, driftSystemId: targetSystemId, planetId: null,
+      movedThisPhase: true, ...(playerTurnOrdinal !== undefined && { enteredPlayerTurnOrdinal: playerTurnOrdinal }),
+    } };
+  }
   return {
     ok: true,
     unit: Object.freeze({
@@ -340,7 +141,7 @@ export function applyDriftRecovery(
       systemId: targetSystemId,
       planetId: targetPlanetId,
       driftState: "none",
-      driftedFromSystemId: null,
+      driftSystemId: null,
       movedThisPhase: true,
     }),
   };

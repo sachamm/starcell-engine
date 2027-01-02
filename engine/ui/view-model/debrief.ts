@@ -43,6 +43,10 @@ function objectiveText(goal: Objective, catalog: PublicCatalog): string {
         (goal.otherCount ? ` and at least ${goal.otherCount} other planet${goal.otherCount === 1 ? "" : "s"}` : "");
     case "min_operatives_neutralized":
       return `${goal.count === "all" ? "all" : "at least " + goal.count} ${sideName(goal.targetRole)} operative${goal.count === 1 ? " is" : "s are"} captured or eliminated`;
+    case "multi_named_planets_plus_others_controlled":
+      return `the ${sideName(goal.role)} side controls ${goal.planetIds.map(id => planetName(catalog, id)).join(", ")} and at least ${goal.otherCount} other planets`;
+    case "active_military_unit_count":
+      return `the ${sideName(goal.role)} side has ${goal.op === "eq" ? "exactly" : goal.op === "gte" ? "at least" : "at most"} ${goal.count} active military units`;
     case "hq_revealed": return "headquarters is exposed";
     case "controlled_planet_count":
       return `the ${sideName(goal.role)} side controls ${goal.op === "eq" ? "exactly" : goal.op === "gte" ? "at least" : "at most"} ${goal.count} planet${goal.count === 1 ? "" : "s"}`;
@@ -92,6 +96,15 @@ export function finalPosition(view: ObservedState, catalog: PublicCatalog) {
 }
 
 const phaseNames: Readonly<Record<string, string>> = {
+  setup_purchase_deploy: "Deployment", setup_characters_possessions: "Character setup",
+  setup_hq_select: "HQ setup", reinforcements_and_fp: "Reinforcements", active_healing: "Healing",
+  interplanetary_movement: "Interplanetary movement", stationary_interception: "Interception",
+  space_combat: "Space combat", hq_transit_init: "HQ transit", character_movement: "Character movement",
+  surface_movement_and_landings: "Surface movement", enemy_reaction: "Reaction",
+  environ_military_combat: "Military combat", orbit_reorganization: "Orbit reorganization",
+  opposing_search: "Search", active_missions: "Missions", end_of_player_turn: "End of player turn",
+  control_checkpoint_recheck: "HQ recheck", control_checkpoint_cleanup: "Control conversion",
+  control_checkpoint_victory: "Victory check", control_checkpoint_cooldown: "Cooldown",
   setup: "Deployment", turn_start_heal: "Turn start", movement: "Movement",
   reaction: "Reaction", military_combat: "Military combat", search: "Search",
   mission: "Missions", turn_end_heal: "Recovery", interphase: "Interphase", game_over: "Outcome",

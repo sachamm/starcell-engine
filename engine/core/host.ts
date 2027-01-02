@@ -1,3 +1,4 @@
+import { resolveEffectiveUnitTemplate } from "./unit-resolve.js";
 import { detectionBaseDelta } from "./catalog.js";
 import type { RulesKernel } from "../rules/contracts.js";
 import type {
@@ -275,7 +276,7 @@ function buildPublicCatalogFromKernel(kernel: RulesKernel, scenarioId: string): 
       ...(scenario.reserveOperativeIds ?? []),
     ])].sort() }),
     characters: deepCloneJson(campaign.characters),
-    units: deepCloneJson(campaign.units),
+    units: deepCloneJson(campaign.units.map(unit => resolveEffectiveUnitTemplate(unit, ruleset.config.tier))),
     missions: deepCloneJson(campaign.missions),
     possessions: deepCloneJson(campaign.possessions.possessions),
     transports: deepCloneJson(campaign.possessions.transports),
@@ -514,7 +515,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
 
     const templateMap = new Map<UnitTemplateId, UnitTemplateDef>();
     for (const unit of this.#catalog.units) {
-      templateMap.set(unit.id, unit);
+      templateMap.set(unit.id, resolveEffectiveUnitTemplate(unit, this.#catalog.ruleset.tier));
     }
     this.#unitTemplatesById = templateMap;
 

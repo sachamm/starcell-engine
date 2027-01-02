@@ -68,6 +68,10 @@ export function evaluateInstantVictoryPredicate(
   const board = requireBoard(state);
   const config = context.ruleset.config;
   const planetIds = Object.keys(board.planets);
+  const province = (board as typeof board & { readonly province?: {
+    readonly hq: { readonly hqRevealed: boolean };
+    readonly economy: { readonly retiredSubstituteCountByRole?: Partial<Record<Role, number>> };
+  } }).province;
 
   switch (predicate.kind) {
     case "all_of":
@@ -99,14 +103,25 @@ export function evaluateInstantVictoryPredicate(
       const neutralized = targetOps.filter(
         (op) => op.lane === "eliminated" || op.lane === "prisoner",
       ).length;
-      if (predicate.count === "all") {
-        return targetOps.length > 0 && neutralized === targetOps.length;
-      }
-      return neutralized >= predicate.count;
+      const retired = province?.economy.retiredSubstituteCountByRole?.[predicate.targetRole] ?? 0;
+      if (predicate.count === "all") return neutralized + retired > 0 && neutralized === targetOps.length;
+      return neutralized + retired >= predicate.count;
+    }
+    case "multi_named_planets_plus_others_controlled": {
+      if (config.tier !== "province") return false;
+      const ids = getControlledPlanetIds(board, predicate.role, config);
+      return predicate.planetIds.every(id => ids.includes(id)) &&
+        ids.filter(id => !predicate.planetIds.includes(id)).length >= predicate.otherCount;
+    }
+    case "active_military_unit_count": {
+      if (config.tier !== "province") return false;
+      const n = Object.values(board.units).filter(u => u.role === predicate.role &&
+        u.status !== "pool" && u.status !== "eliminated" && (predicate.includeSpecialists !== false ||
+          context.campaign.units.find(t => t.id === u.templateId)?.unitClass !== "specialist_ambush")).length;
+      return predicate.op === "eq" ? n === predicate.count : predicate.op === "gte" ? n >= predicate.count : n <= predicate.count;
     }
     case "hq_revealed":
-      // Phase 1 Star System has no Hidden HQ state; Milestone 2A/2B wires board HQ disclosure here.
-      return false;
+      return config.hqMode !== "disabled" && province?.hq.hqRevealed === true;
     case "controlled_planet_count": {
       const count = getControlledPlanetIds(board, predicate.role, config).length;
       if (predicate.op === "eq") {

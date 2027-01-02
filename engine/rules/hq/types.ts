@@ -3,7 +3,24 @@ import type { EntityId, EnvironId, OperativeId, PlanetId, Role, SystemId, Transp
 
 export type { HqMode };
 
-export type HqTier = "province" | "galactic";
+import type { HqTier } from "../queries/hq-config.js";
+export type { HqTier };
+
+export type CourierEncounterOutcome =
+  | { readonly kind: "undetected" }
+  | { readonly kind: "detected_undamaged" }
+  | { readonly kind: "detected_damaged" }
+  | { readonly kind: "destroyed" };
+
+export interface CourierProfile {
+  readonly courierAlreadyDetected: boolean;
+  readonly courierEvasion: number;
+  readonly courierNav: number;
+  readonly courierTransportOffense: number;
+  readonly courierTransportShields: number;
+  readonly attemptBreakOffOnDeparture?: boolean;
+  readonly attemptBreakOffOnArrival?: boolean;
+}
 
 export type HqFactKind =
   | "hq_confirmed"
@@ -23,7 +40,10 @@ export interface HqImmutableFact {
   readonly text: string;
 }
 
-export interface HqTransitState {
+export interface HqTransitState extends CourierProfile {
+  readonly previouslyRevealed: boolean;
+  readonly courierDamagedOnDeparture: boolean;
+  readonly interruptedPendingCheckpoint?: boolean;
   readonly originEnvironId: EnvironId;
   readonly originPlanetId: PlanetId;
   readonly destinationEnvironId: EnvironId;
@@ -81,6 +101,8 @@ export interface HqState {
 
 export interface HqInsurgentObservedView {
   readonly role: "insurgent";
+  readonly immutableFacts: readonly HqImmutableFact[];
+  readonly nextFactSeq: number;
   readonly mode: HqMode;
   readonly tier: HqTier;
   readonly locationEnvironId: EnvironId | null;
@@ -97,6 +119,7 @@ export interface HqInsurgentObservedView {
 
 export interface HqHegemonyObservedView {
   readonly role: "hegemony";
+  readonly nextFactSeq: number;
   readonly mode: HqMode;
   readonly tier: HqTier;
   readonly hqExists: boolean;
@@ -118,7 +141,8 @@ export type HqRelocationDetectionCase =
   | "arrival_only"
   | "both";
 
-export interface HqRelocationInitInput {
+export interface HqRelocationInitInput extends Partial<CourierProfile> {
+  readonly interSystem?: boolean;
   readonly destination: HqSiteCandidate;
   readonly transportId: TransportId;
   readonly pilotId: OperativeId;
@@ -128,7 +152,7 @@ export interface HqRelocationInitInput {
   readonly currentTurn: number;
   readonly currentPlayerTurnOrdinal: number;
   readonly isStartOfInsurgentCharacterMovement: boolean;
-  readonly departureDetected: boolean;
+  readonly departureOutcome: CourierEncounterOutcome;
   readonly destinationReachableByTransport?: boolean;
 }
 
@@ -154,7 +178,8 @@ export interface HqCheckpointInput {
    * Lazy arrival detection roller — invoked STRICTLY AFTER destination recheck passes.
    * Never called if destination recheck fails or no transit is active.
    */
-  readonly rollArrivalDetected: () => boolean;
+  readonly rollArrivalOutcome: (transit: HqTransitState) => CourierEncounterOutcome;
+  readonly courierDamaged?: boolean;
   /**
    * Victory evaluation hook — invoked STRICTLY AFTER destination recheck & completion,
    * and STRICTLY BEFORE cooldown decrement.
@@ -168,7 +193,9 @@ export interface HqCheckpointResult {
   readonly transitStatus:
     | "none"
     | "completed"
-    | "failed_recheck";
+    | "failed_recheck"
+    | "destroyed_at_arrival";
+  readonly arrivalOutcome: CourierEncounterOutcome | null;
   readonly arrivalRollExecuted: boolean;
   readonly detectionCase: HqRelocationDetectionCase | null;
   readonly silentClearOccurred: boolean;
@@ -179,6 +206,7 @@ export interface HqCheckpointResult {
 export type HqSweepMode = "character" | "military";
 
 export interface HqSweepInput {
+  readonly defendingInsurgentMilitary?: number;
   readonly site: HqSiteCandidate;
   readonly mode: HqSweepMode;
   readonly searcherIds: readonly EntityId[];
@@ -213,6 +241,8 @@ export interface HqDecisionPayloadMap {
     readonly environId: EnvironId;
   };
   readonly "hq.initiateRelocation": {
+    readonly attemptBreakOffOnDeparture?: boolean;
+    readonly attemptBreakOffOnArrival?: boolean;
     readonly destinationEnvironId: EnvironId;
     readonly transportId: TransportId;
     readonly pilotId: OperativeId;

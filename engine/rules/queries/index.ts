@@ -1,3 +1,7 @@
+import { resolveCharacterDefById } from "./conditions.js";
+import { computeEnvironStackingUsage } from "./stacking.js";
+import { resolveProvincePossessionDurability } from "./possessions.js";
+import { hypergeometricAtLeastK, binomialAtLeastK } from "./province-queries.js";
 import { getBaseStat, getEffectiveOperativeStat } from "../../core/operative-stats.js";
 import type {
   CharacterDef,
@@ -124,7 +128,7 @@ function findEnvironDef(catalog: PublicCatalog, environId: EnvironId): EnvironDe
 }
 
 function findChar(catalog: PublicCatalog, id: OperativeId): CharacterDef | undefined {
-  return catalog.characters.find((c) => c.id === id);
+  return resolveCharacterDefById(catalog, id);
 }
 
 function findTransport(catalog: PublicCatalog, id: TransportId): TransportDef | undefined {
@@ -155,6 +159,7 @@ function findOperative(view: ObservedState, opId: OperativeId): ObservedOperativ
 
 function maxSubsetSumAtMost(weights: readonly number[], ceiling: number): number {
   if (ceiling <= 0 || weights.length === 0) return 0;
+  ceiling = Math.min(ceiling, weights.reduce((sum, w) => sum + Math.max(w, 0), 0));
   const dp = new Array<boolean>(ceiling + 1).fill(false);
   dp[0] = true;
   for (const w of weights) {
@@ -1242,32 +1247,41 @@ export function createRulesQuerySet(
         coupRating: envDef.coupRating,
         maxGroupStat,
         extraBonusDraws: itemBonus,
+        evasion: params.evasion ?? maxGroupStat("evasion"),
+        transportOffense: params.transportOffense ?? 0,
       });
 
-      const totalDraws = envDef.size + bonusDraws;
-      // Approximate per-card letter probability from 30-card Appendix C baseline (4/30 typical)
-      const pNum = 4;
-      const pDen = 30;
-      const atLeastOneNum = Math.round((1 - Math.pow(1 - pNum / pDen, totalDraws)) * 1000);
-      const probAtLeastOne = makeFraction(atLeastOneNum, 1000);
+      const rescue = missionDef.locationScope === "orbit_prisoner";
+      const totalDraws = (rescue ? 0 : envDef.size) + bonusDraws;
+      const dice = catalog.ruleset.variantFlags.actionResolutionMode === "dice_table" ||
+        catalog.ruleset.variantFlags.diceBasedMissionResolution === true;
+      const cards = catalog.actionCards ?? [];
+      const extra = params.expandedDiceRows ?? [];
+      const rows = dice ? [...cards, ...extra] : cards;
+      const knownDeck = dice ? rows.length === 36 : rows.length > 0;
+      const matches = rows.filter(row => rescue
+        ? [row.urban, row.special, row.wild].some(section => section.letters.includes(params.missionCode))
+        : row[envDef.actionSection].letters.includes(params.missionCode)).length;
+      const probability = (k: number) => dice ? binomialAtLeastK(totalDraws, matches, k)
+        : hypergeometricAtLeastK(rows.length, matches, Math.min(totalDraws, rows.length), k);
+      const exactFraction = knownDeck ? probability(missionDef.minLetters) : undefined;
+      if (!knownDeck) notes.push("Letter odds require the complete deck or dice table.");
 
       return {
         kind: "exact",
         value: {
           missionCode: params.missionCode,
           bonusDraws,
+          ...(exactFraction && { exactFraction }),
           breakdown: {
             title: `${missionDef.name} (${params.missionCode})`,
-            baseLabel: `${envDef.size} base draw(s) + ${bonusDraws} bonus draw(s)`,
+            baseLabel: `${rescue ? 0 : envDef.size} base draw(s) + ${bonusDraws} bonus draw(s)`,
             terms,
             finalColumnOrTarget: `${missionDef.minLetters}-${missionDef.maxLetters} ${params.missionCode}`,
-            probability: probAtLeastOne,
-            percentage: fractionToPercentage(probAtLeastOne),
+            ...(exactFraction && { probability: exactFraction, percentage: fractionToPercentage(exactFraction) }),
             notes,
           },
-          singleLetterProbabilities: [
-            { letters: 1, probability: probAtLeastOne },
-          ],
+          singleLetterProbabilities: knownDeck ? [{ letters: 1, probability: probability(1) }] : [],
         },
       };
     },
@@ -1431,7 +1445,9 @@ export function createRulesQuerySet(
         nextTransitionRequirements.push("Shift loyalty to Unrest (-2) and complete Start Rebellion (R).");
       } else if (planet.controlState === "rebellion") {
         nextTransitionRequirements.push(
-          "At Interphase: flip Defense Base Up (or ignore if variant enabled) with 0 Hegemony military to become Insurgent Controlled.",
+          (catalog.ruleset.variantFlags.alternateControlConversion ?? catalog.ruleset.variantFlags.rebellionControlIgnoresPdb)
+            ? "Only Insurgent military must be present. Defense base status is ignored."
+            : "The defense base must be up with no Hegemony military present.",
         );
         nextTransitionRequirements.push("Or Hegemony completes Stop Rebellion (2 R).");
       } else if (planet.controlState === "insurgent_controlled") {
@@ -1504,12 +1520,14 @@ export function createRulesQuerySet(
       if (loc === undefined || envDef === undefined) {
         return { kind: "unknown", reason: "not_applicable" };
       }
-      let militaryCount = 0;
-      for (const m of loc.environ.military) {
-        if (m.role === view.viewerRole) {
-          militaryCount += m.kind === "revealed_unit" ? 1 : m.count;
-        }
-      }
+      const own = loc.environ.military.filter(m => m.role === view.viewerRole);
+      const visible = own.flatMap(m => {
+        if (m.kind !== "revealed_unit") return [];
+        const unitClass = catalog.ruleset.tier === "province" ? findUnitTemplate(catalog, m.templateId)?.unitClass : undefined;
+        return [{ id: m.unitId, role: m.role, status: "on_map", environId: params.environId, ...(unitClass && { unitClass }) }];
+      });
+      const militaryCount = computeEnvironStackingUsage(visible, params.environId, view.viewerRole) +
+        own.reduce((sum, m) => sum + (m.kind === "concealed_stack" ? m.count : 0), 0);
       const stackingLimit = envDef.size;
       const overflowCount = Math.max(0, militaryCount - stackingLimit);
       const missionOps = params.missionStackOperativeIds
@@ -1591,11 +1609,12 @@ export function createRulesQuerySet(
         mode.durability.kind === "breakdown"
           ? makeFraction(mode.durability.failOn.length, 6)
           : null;
+      const inoperative = catalog.ruleset.tier === "province" && resolveProvincePossessionDurability(def, mode.durability, true).inoperative;
       const durabilityNote =
         mode.durability.kind === "single_use"
           ? "Single use (returns to deck)."
           : mode.durability.kind === "breakdown"
-            ? `Breaks down on ${mode.durability.failOn.join(",")} (${mode.durability.rollCadence}).`
+            ? `${inoperative ? "Becomes inoperative" : "Breaks down"} on ${mode.durability.failOn.join(",")} (${mode.durability.rollCadence}).`
             : "Permanent.";
 
       return {
@@ -1943,3 +1962,15 @@ export * from "./reference-tables.js";
 export * from "./types.js";
 export * from "./province-queries.js";
 export * from "./galactic-queries.js";
+export * from "./conditions.js";
+export * from "./province-phases.js";
+export * from "./economy.js";
+export * from "./stacking.js";
+export * from "./possessions.js";
+export * from "./hq-config.js";
+export * from "./hq-facts.js";
+export * from "./tables/pdb-space.js";
+export * from "./tables/hyperjump.js";
+export * from "./tables/military-crt.js";
+export * from "./tables/detection.js";
+export { lookupUnitSquadProfile, UNIT_SQUAD_CHART, SQUAD_TIERS, DEFAULT_SQUAD_CHART, strengthToSquadTier } from "./tables/squad.js";

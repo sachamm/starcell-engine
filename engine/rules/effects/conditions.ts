@@ -31,7 +31,7 @@ function resolvePlanetId(state: GameState, ctx: EffectEvalContext): PlanetId | u
 export function evaluateCondition(
   condition: Condition,
   state: GameState,
-  ctx: EffectEvalContext,
+  ctx: EffectEvalContext & { readonly sovereignEligible?: boolean; readonly friendlyPrisonerInOrbit?: boolean },
 ): boolean {
   const board = requireBoard(state);
   const { campaign } = ctx.ruleContext;
@@ -146,6 +146,10 @@ export function evaluateCondition(
       return true;
     }
 
+    case "sovereign_eligible":
+      return ctx.sovereignEligible === true;
+    case "friendly_prisoner_in_orbit":
+      return ctx.friendlyPrisonerInOrbit === true;
     case "friendly_prisoner_present": {
       if (condition.scope === "environ") {
         if (ctx.environId === undefined) return false;

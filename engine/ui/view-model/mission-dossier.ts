@@ -1,3 +1,4 @@
+import { computeTransportEvasion } from "../../rules/queries/tables/detection.js";
 import type {
   BonusDrawFormula,
   CharacterDef,
@@ -207,6 +208,8 @@ export function formatCondition(cond: Condition): string {
       const lvl = cond.minLevel ? ` L${cond.minLevel}+` : "";
       return `${side} defense base${lvl} ${cond.status.toUpperCase()}`;
     }
+    case "sovereign_eligible": return "An eligible sovereign at home";
+    case "friendly_prisoner_in_orbit": return "A friendly prisoner in orbit";
     case "friendly_prisoner_present":
       return `Friendly prisoner ${cond.scope === "planet" ? "on planet" : "here"}`;
     case "enemy_prisoner_present":
@@ -270,6 +273,9 @@ export function formatBonusFormula(formula: BonusDrawFormula): {
             ? `Highest ${STAT_FULL[term.stat]} (${STAT_SHORT[term.stat]})`
             : `${term.coefficient}× Highest ${STAT_SHORT[term.stat]}`,
         );
+        break;
+      case "evasion_plus_transport_offense":
+        parts.push("Evasion + transport offense");
         break;
       case "extra_operatives":
         parts.push(
@@ -509,6 +515,8 @@ function evaluateFormulaLocally(
   ops: readonly { readonly def: CharacterDef; readonly wounds: number }[],
   loyalty: LoyaltyLevel,
   coupRating: number | null,
+  evasion = 0,
+  transportOffense = 0,
 ): number {
   if (ops.length === 0) return 0;
   let total = 0;
@@ -542,6 +550,9 @@ function evaluateFormulaLocally(
         total += best * term.coefficient;
         break;
       }
+      case "evasion_plus_transport_offense":
+        total += evasion + transportOffense;
+        break;
       case "extra_operatives":
         total += Math.max(0, ops.length - 1) * term.coefficient;
         break;
@@ -627,6 +638,9 @@ function evalDestinationCondition(
         planet.pdbLevel >= (cond.minLevel ?? 0);
       return { ok, reason: ok ? null : formatCondition(cond) };
     }
+    case "sovereign_eligible":
+    case "friendly_prisoner_in_orbit":
+      return { ok: false, reason: formatCondition(cond) };
     case "friendly_prisoner_present": {
       const areas = cond.scope === "planet" ? planet.environs : [env];
       const ok = areas.some((a) => a.operatives.some((o) => o.role === role && o.lane === "prisoner"));
@@ -771,12 +785,17 @@ export function forecastDestinationMissions(
     }
 
     const deckMatches = cards.filter((c) => c[envDef.actionSection].letters.includes(mission.code)).length;
+    const pilot = crewOps.find(({ def }) => def.navigation >= 2 && obsById.get(def.id)?.transportId &&
+      !obsById.get(def.id)?.transportDamaged)?.def;
+    const transport = pilot && catalog.transports.find(t => t.id === obsById.get(pilot.id)?.transportId);
     const bonusDraws = evaluateFormulaLocally(
       mission.bonusDrawFormula,
       role,
       crewOps,
       loyalty,
       envDef.coupRating ?? null,
+      pilot && transport ? computeTransportEvasion(transport.maneuver, pilot.navigation, transport.ignorePilotNavCap) : 0,
+      transport?.offense ?? 0,
     );
     const totalDraws = baseDraws + bonusDraws;
     const hitChancePct = hypergeometricAtLeastK(deckTotal, deckMatches, totalDraws, mission.minLetters);

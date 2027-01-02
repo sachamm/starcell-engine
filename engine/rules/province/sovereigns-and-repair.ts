@@ -1,3 +1,5 @@
+import { clampLoyalty } from "../../core/loyalty.js";
+import { computeTransportEvasion } from "../queries/tables/detection.js";
 import type { EntityId, LoyaltyLevel, OperativeId, PlanetId, PossessionId, Role, TransportId } from "../../core/ids.js";
 import type { SovereignRuntimeState } from "./types.js";
 
@@ -8,7 +10,15 @@ export interface SummonSovereignInput {
   readonly role: Role;
   readonly regionalControlledOrRebelliousCount: number;
   readonly currentHomePlanetLoyalty: LoyaltyLevel;
-  readonly succeeded: boolean;
+  readonly succeeded?: boolean;
+  readonly letters?: number;
+  readonly aborted?: boolean;
+  readonly environId?: string;
+  readonly homeResourceRating?: number;
+  readonly homeControlState?: string;
+  readonly allowRebellion?: boolean;
+  readonly homePopulations?: readonly string[];
+  readonly controlledOrRebelliousByPopulation?: Readonly<Record<string, number>>;
 }
 
 export interface SummonSovereignResult {
@@ -19,7 +29,8 @@ export interface SummonSovereignResult {
   /** Sovereign summoning NEVER triggers rebellion or domino cascade (RULES_SPEC_T2 §6 / ERR-09). */
   readonly triggersRebellion: false;
   readonly triggersDomino: false;
-  readonly immobile: true;
+  readonly immobile: boolean;
+  readonly grantBudget: number;
 }
 
 export interface ProvinceSpecialError {
@@ -67,32 +78,30 @@ export function validateSummonSovereign(
 export function resolveSummonSovereign(
   input: SummonSovereignInput,
 ): SummonSovereignResult | ProvinceSpecialError {
+  const home = input.sovereign.homePopulationId ??
+    (input.homePopulations?.length === 1 ? input.homePopulations[0] : undefined);
+  if ((input.sovereign.homeEnvironId && input.environId !== input.sovereign.homeEnvironId) ||
+      ((input.homePopulations?.length ?? 0) >= 2 && !home) ||
+      (input.homeControlState === "rebellion" && !input.allowRebellion)) {
+    return { ok: false, code: "INELIGIBLE_HOME", message: "Invalid sovereign home or control state." };
+  }
   const err = validateSummonSovereign(
     input.sovereign,
     input.role,
-    input.regionalControlledOrRebelliousCount,
+    Math.max(input.regionalControlledOrRebelliousCount, home ? input.controlledOrRebelliousByPopulation?.[home] ?? 0 : 0),
   );
   if (!err.ok) return err;
 
-  if (!input.succeeded) {
-    return Object.freeze({
-      ok: true,
-      sovereign: input.sovereign,
-      beforeLoyalty: input.currentHomePlanetLoyalty,
-      afterLoyalty: input.currentHomePlanetLoyalty,
-      triggersRebellion: false,
-      triggersDomino: false,
-      immobile: true,
-    });
-  }
-
-  const sign = input.role === "insurgent" ? -1 : 1;
-  const rawLoyalty = input.currentHomePlanetLoyalty + sign;
-  const afterLoyalty = Math.max(-2, Math.min(2, rawLoyalty)) as LoyaltyLevel;
+  const threshold = input.sovereign.alignmentEligibility.length === 1 ? 1 : 2;
+  const succeeded = !input.aborted && (input.letters !== undefined ? input.letters >= threshold : !!input.succeeded);
+  const sign = (input.role === "insurgent") === succeeded ? -1 : 1;
+  const afterLoyalty = input.homeControlState === "insurgent_controlled" || input.homeControlState === "rebellion"
+    ? input.currentHomePlanetLoyalty : clampLoyalty(input.currentHomePlanetLoyalty + sign);
 
   return Object.freeze({
     ok: true,
-    sovereign: Object.freeze({
+    grantBudget: succeeded ? input.homeResourceRating ?? 0 : 0,
+    sovereign: !succeeded ? input.sovereign : Object.freeze({
       ...input.sovereign,
       activated: true,
       activeRole: input.role,
@@ -101,7 +110,7 @@ export function resolveSummonSovereign(
     afterLoyalty,
     triggersRebellion: false,
     triggersDomino: false,
-    immobile: true,
+    immobile: (input.sovereign.spaceLeadership ?? 0) <= 0,
   });
 }
 
@@ -122,42 +131,46 @@ export function removeSovereignOnCapture(sovereign: SovereignRuntimeState): Sove
 
 // --- 2. Homeworlds & Royalty Bonuses ---
 
+export function sovereignDiplomacyDrawDelta(sovereign: SovereignRuntimeState, role: Role, environId: string): number {
+  if (sovereign.activated || sovereign.assassinated || sovereign.capturedOrRemoved ||
+      sovereign.homeEnvironId !== environId || sovereign.alignmentEligibility.length !== 1) return 0;
+  return sovereign.alignmentEligibility.includes(role) ? 2 : -2;
+}
+
 export interface HomeworldRoyaltyBonusInput {
+  readonly missionCode?: import("../../core/ids.js").MissionCode;
+  readonly royalHomePlanetIds?: readonly PlanetId[];
+  readonly baseLeadership?: number;
   readonly planetId: PlanetId;
-  readonly planetSovereignId: EntityId | null;
+  readonly planetSovereignId?: EntityId | null;
   readonly homePlanetIds: readonly PlanetId[];
-  readonly royalAffiliationIds: readonly EntityId[];
+  readonly royalAffiliationIds?: readonly EntityId[];
 }
 
 export interface HomeworldRoyaltyBonusResult {
   readonly isHomeworld: boolean;
   readonly hasRoyalAffiliation: boolean;
-  readonly diplomacyBonus: number;
+  readonly missionDrawDelta: number;
   readonly leadershipBonus: number;
 }
 
-/**
- * Computes Homeworld & Royalty bonuses (RULES_SPEC_T2 §3.3):
- * - Supports multiple `homePlanetIds` per character and `royalAffiliationIds`.
- * - Homeworld grants `+1` diplomacy and `+1` leadership on that planet.
- * - Matching royal affiliation grants `+1` diplomacy and `+1` leadership; overlap caps
- *   combined bonus at `+2` diplomacy / `+1` leadership (non-stacking leadership overlap).
- */
+
 export function computeHomeworldRoyaltyBonus(
   input: HomeworldRoyaltyBonusInput,
 ): HomeworldRoyaltyBonusResult {
   const isHomeworld = input.homePlanetIds.includes(input.planetId);
-  const hasRoyalAffiliation =
-    input.planetSovereignId !== null &&
-    input.royalAffiliationIds.includes(input.planetSovereignId);
-
-  const diplomacyBonus = (isHomeworld ? 1 : 0) + (hasRoyalAffiliation ? 1 : 0);
-  const leadershipBonus = isHomeworld || hasRoyalAffiliation ? 1 : 0;
+  const hasRoyalAffiliation = input.royalHomePlanetIds?.includes(input.planetId) ??
+    (input.planetSovereignId != null && input.royalAffiliationIds?.includes(input.planetSovereignId) === true);
+  const code = input.missionCode ?? "E";
+  const missionDrawDelta = code === "E" ? Number(isHomeworld) + Number(hasRoyalAffiliation)
+    : ["A", "B", "F", "G", "P", "S", "H"].includes(code) ? Number(isHomeworld || hasRoyalAffiliation)
+    : ["C", "D", "I", "R", "T"].includes(code) ? Number(hasRoyalAffiliation) : 0;
+  const leadershipBonus = Number(hasRoyalAffiliation && (input.baseLeadership ?? 0) > 0);
 
   return Object.freeze({
     isHomeworld,
     hasRoyalAffiliation,
-    diplomacyBonus,
+    missionDrawDelta,
     leadershipBonus,
   });
 }
@@ -178,14 +191,17 @@ export interface RepairCheckInput {
   readonly repairerIntelligence: number;
   readonly repairerIsElite: boolean;
   readonly traitBonus?: number;
-  readonly die: number;
+  readonly autoRepairAllStacked?: boolean;
+  readonly repairerKind?: "operative" | "military";
+  readonly role?: Role;
+  readonly die?: number;
 }
 
 export interface RepairCheckResult {
   readonly ok: true;
   readonly checkStat: "navigation" | "intelligence";
   readonly targetNumber: number;
-  readonly die: number;
+  readonly die: number | null;
   readonly repaired: boolean;
 }
 
@@ -194,12 +210,16 @@ export interface RepairCheckResult {
  * - Executed strictly at start of Mission Phase.
  * - Uses `navigation` for transports/ships and `intelligence` for possessions/objects.
  * - Enforces per-item cap (1 attempt/phase) and per-repairer cap (default 1 attempt/phase;
- *   elite repairers gain +1 bonus to check).
+ *   automatic repairs ignore the repairer cap).
  * - Rejects non-repairable or undamaged items.
  */
 export function resolvePossessionRepair(
   input: RepairCheckInput,
 ): RepairCheckResult | ProvinceSpecialError {
+  if ((input.itemKind === "possession" && input.role === "hegemony") ||
+      (input.repairerKind === "military" && (!input.repairerIsElite || input.itemKind !== "transport"))) {
+    return { ok: false, code: "INELIGIBLE_REPAIRER", message: "Repairer cannot repair this item." };
+  }
   if (!input.isStartOfMissionPhase) {
     return {
       ok: false,
@@ -228,7 +248,11 @@ export function resolvePossessionRepair(
       message: `Item ${input.itemId} has already had a repair attempt this Mission Phase.`,
     };
   }
-  const maxPerRepairer = input.maxAttemptsPerRepairerPerPhase ?? 1;
+  if (input.autoRepairAllStacked) return {
+    ok: true, repaired: true, targetNumber: 6, die: null,
+    checkStat: input.itemKind === "transport" ? "navigation" : "intelligence",
+  };
+  const maxPerRepairer = Math.min(1, input.maxAttemptsPerRepairerPerPhase ?? 1);
   if (input.repairerAttemptsThisPhase >= maxPerRepairer) {
     return {
       ok: false,
@@ -236,7 +260,7 @@ export function resolvePossessionRepair(
       message: `Repairer ${input.repairerId} has reached their repair attempt cap for this phase.`,
     };
   }
-  if (!Number.isInteger(input.die) || input.die < 1 || input.die > 6) {
+  if (input.die === undefined || !Number.isInteger(input.die) || input.die < 1 || input.die > 6) {
     return {
       ok: false,
       code: "INVALID_DIE",
@@ -247,8 +271,7 @@ export function resolvePossessionRepair(
   const checkStat = input.itemKind === "transport" ? "navigation" : "intelligence";
   const baseStat =
     checkStat === "navigation" ? input.repairerNavigation : input.repairerIntelligence;
-  const eliteBonus = input.repairerIsElite ? 1 : 0;
-  const targetNumber = Math.max(0, Math.min(6, baseStat + eliteBonus + (input.traitBonus ?? 0)));
+  const targetNumber = Math.max(0, Math.min(6, baseStat + (input.traitBonus ?? 0)));
 
   return Object.freeze({
     ok: true,
@@ -271,7 +294,12 @@ export interface OrbitalRescueInput {
   readonly transportDamaged: boolean;
   readonly passengerCapacity: number;
   readonly passengerIds: readonly OperativeId[];
-  readonly prisonerPresentInOrbitOrPlanet: boolean;
+  readonly friendlyPrisonerInOrbit: boolean;
+  readonly maneuver: number;
+  readonly ignorePilotNavCap?: boolean;
+  readonly transportOffense: number;
+  readonly mishapDie?: number;
+  readonly enforceSingleOrbitalRescuePerOrbit?: boolean;
   readonly missionSucceeded: boolean;
 }
 
@@ -280,35 +308,20 @@ export interface OrbitalRescueResult {
   readonly drawMode: "bonus_only";
   readonly bonusDraws: number;
   readonly succeeded: boolean;
-  readonly failureChainTriggered: boolean;
-  readonly failureSteps: readonly ("detection" | "combat" | "retreat")[];
+  readonly mishap: "none" | "damaged" | "destroyed_captured" | "destroyed_killed";
 }
 
-/**
- * `province.orbitalRescue` (RULES_SPEC_T2 §6):
- * - Insurgent-only, `bonus_only` draw mode, pilot navigation bonus.
- * - Max **1 orbital rescue per planet/orbit per Mission Phase**.
- * - Requires 1 undamaged friendly personal transport + owner pilot (`navigation >= 1`) + passengers within capacity.
- * - Failure triggers `detection -> combat -> retreat` chain.
- */
 export function resolveOrbitalPrisonerRescue(
   input: OrbitalRescueInput,
 ): OrbitalRescueResult | ProvinceSpecialError {
-  if (input.role !== "insurgent") {
-    return {
-      ok: false,
-      code: "INSURGENT_ONLY_MISSION",
-      message: "Orbital Prisoner Rescue is only available to the Insurgent role.",
-    };
-  }
-  if (input.orbitalRescueAlreadyUsedOnPlanetThisPhase) {
+  if (input.enforceSingleOrbitalRescuePerOrbit !== false && input.orbitalRescueAlreadyUsedOnPlanetThisPhase) {
     return {
       ok: false,
       code: "ORBITAL_RESCUE_CAP_EXCEEDED",
       message: `Orbital Prisoner Rescue is limited to at most 1 attempt per planet (${input.planetId}) per Mission Phase.`,
     };
   }
-  if (!input.prisonerPresentInOrbitOrPlanet) {
+  if (!input.friendlyPrisonerInOrbit) {
     return {
       ok: false,
       code: "NO_PRISONER_PRESENT",
@@ -319,15 +332,15 @@ export function resolveOrbitalPrisonerRescue(
     !input.hasFriendlyPersonalTransport ||
     !input.pilotOwnsTransport ||
     input.transportDamaged ||
-    input.pilotNavigation < 1
+    input.pilotNavigation < 2
   ) {
     return {
       ok: false,
       code: "INELIGIBLE_RESCUE_TRANSPORT",
-      message: "Orbital Prisoner Rescue requires an undamaged friendly personal transport piloted by its owner with navigation >= 1.",
+      message: "Orbital Prisoner Rescue requires an undamaged friendly personal transport piloted by its owner with navigation >= 2.",
     };
   }
-  if (input.passengerIds.length > input.passengerCapacity) {
+  if (input.passengerIds.length + 2 > input.passengerCapacity) {
     return {
       ok: false,
       code: "TRANSPORT_CAPACITY_EXCEEDED",
@@ -335,14 +348,24 @@ export function resolveOrbitalPrisonerRescue(
     };
   }
 
-  return Object.freeze({
-    ok: true,
-    drawMode: "bonus_only",
-    bonusDraws: Math.max(1, input.pilotNavigation),
+  const die = input.missionSucceeded ? 1 : input.mishapDie;
+  if (die === undefined || !Number.isInteger(die) || die < 1 || die > 6) {
+    return { ok: false, code: "INVALID_DIE", message: "A failed rescue requires a mishap die." };
+  }
+  return {
+    ok: true, drawMode: "bonus_only",
+    bonusDraws: computeTransportEvasion(input.maneuver, input.pilotNavigation, input.ignorePilotNavCap ?? false) + input.transportOffense,
     succeeded: input.missionSucceeded,
-    failureChainTriggered: !input.missionSucceeded,
-    failureSteps: input.missionSucceeded
-      ? Object.freeze([])
-      : Object.freeze(["detection", "combat", "retreat"] as const),
-  });
+    mishap: die <= 3 ? "none" : die === 4 ? "damaged" : die === 5 ? "destroyed_captured" : "destroyed_killed",
+  };
+}
+
+export function canMoveSovereign(sovereign: SovereignRuntimeState,
+  from: { readonly planetId: PlanetId; readonly environId: string | null },
+  to: { readonly planetId: PlanetId; readonly environId: string | null }): boolean {
+  return sovereign.activated && !sovereign.capturedOrRemoved && !sovereign.assassinated &&
+    (sovereign.spaceLeadership ?? 0) > 0 && from.planetId === sovereign.homePlanetId &&
+    to.planetId === sovereign.homePlanetId &&
+    ((from.environId === null && to.environId === sovereign.homeEnvironId) ||
+     (to.environId === null && from.environId === sovereign.homeEnvironId));
 }

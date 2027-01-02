@@ -1,7 +1,12 @@
+import { provinceLossMultiplier } from "../queries/province-queries.js";
+import { PDB_RAKING_COLUMN, lookupPdbSpaceProfile } from "../queries/tables/pdb-space.js";
+export { lookupPdbSpaceProfile, resolvePdbSpaceDamage } from "../queries/tables/pdb-space.js";
+import { oppositeRole } from "../../core/loyalty.js";
+import type { Role, PdbLevel, PdbStatus } from "../../core/ids.js";
 import type { RuleTableMap } from "../../core/config.js";
 import type { EntityId, OperativeId, PlanetId, UnitId } from "../../core/ids.js";
 import {
-  computeUnshiftedMilitaryColumnIndex,
+  computeUnshiftedMilitaryColumnIndexBigInt, clampMilitaryColumnBigInt,
   lookupMilitaryCrtCell,
   MILITARY_CRT_COLUMNS,
   type MilitaryCrtColumnKey,
@@ -74,18 +79,18 @@ export function commitOrbitalInterception(params: {
       };
     }
     seen.add(uid);
-    const unit = params.allUnits[uid];
+    const unit = Object.hasOwn(params.allUnits, uid) ? params.allUnits[uid] : undefined;
     if (unit === undefined) {
       return { ok: false, code: "UNKNOWN_UNIT", message: `Unknown unit ${uid}.` };
     }
-    if (unit.planetId !== params.planetId) {
+    if (unit.planetId !== params.planetId || unit.driftState !== "none" || (unit.status && unit.status !== "in_orbit")) {
       return {
         ok: false,
         code: "UNIT_NOT_IN_ORBIT",
         message: `Unit ${uid} is not in orbit of ${params.planetId}.`,
       };
     }
-    if (!unit.canInterceptInOrbit) {
+    if (unit.status === "loaded_cargo" || (!unit.canInterceptInOrbit && unit.unitClass !== "specialist_ambush")) {
       return {
         ok: false,
         code: "UNIT_CANNOT_INTERCEPT",
@@ -109,6 +114,15 @@ export function commitOrbitalInterception(params: {
     );
   }
 
+  if (Object.values(params.allUnits).some(u => u.planetId === params.planetId && u.role === committed[0]!.role &&
+      u.driftState === "none" && !u.isIntercepting && !u.interceptionConsumedThisTurn &&
+      (!u.status || u.status === "in_orbit") && (u.canInterceptInOrbit || u.unitClass === "specialist_ambush") && !seen.has(u.unitId))) {
+    return { ok: false, code: "INCOMPLETE_STACK", message: "Commit the entire eligible interception stack." };
+  }
+  if (!committed.some(u => u.unitClass !== "specialist_ambush" && u.spaceCombat >= 1) ||
+      committed.some(u => u.role !== committed[0]!.role)) {
+    return { ok: false, code: "INVALID_INTERCEPTION", message: "A friendly ordinary interceptor is required." };
+  }
   return Object.freeze({
     ok: true,
     updatedUnits: Object.freeze(committed),
@@ -119,7 +133,46 @@ export function commitOrbitalInterception(params: {
 
 export type SpaceCombatPosture = "standard" | "press" | "evasive" | "withdraw";
 
+function ordinary(u: SpaceUnitState) {
+  return u.status !== "loaded_cargo" && u.unitClass !== "specialist_ambush" && u.spaceCombat >= 1;
+}
+
+/** Select one Orbit Box's participants before naming leaders or rolling. */
+export function selectOrbitalBattle(input: {
+  readonly units: readonly SpaceUnitState[];
+  readonly phasingRole: Role;
+  readonly unified: boolean;
+  readonly interceptionPending: boolean;
+  readonly fleetBattleFought: boolean;
+  readonly declaration?: Role | "pdb";
+  readonly pdb?: { readonly level: PdbLevel; readonly status: PdbStatus; readonly controller: Role | "neither" };
+}) {
+  const { phasingRole, unified, interceptionPending, declaration, pdb } = input;
+  if (input.fleetBattleFought || (!interceptionPending && !declaration)) return null;
+  const ships = input.units.filter(u => (u.status === undefined || u.status === "in_orbit") && u.driftState === "none");
+  const participants = ships.filter(u => unified || u.isIntercepting === interceptionPending);
+  const targetKind = interceptionPending ? "interception" : declaration === "pdb" ? "pdb" : "open_fleet";
+  if (targetKind === "pdb" && (!pdb || pdb.controller === phasingRole)) return null;
+  let attacker = interceptionPending
+    ? unified && ships.some(u => u.role === phasingRole && !u.isIntercepting) ? phasingRole : oppositeRole(phasingRole)
+    : declaration === "pdb" ? phasingRole : declaration!;
+  const offensive = (role: Role) => participants.some(u => u.role === role && ordinary(u));
+  if (!offensive(attacker)) {
+    if (!(unified && interceptionPending && offensive(oppositeRole(attacker)))) return null;
+    attacker = oppositeRole(attacker);
+  }
+  const attackerUnits = participants.filter(u => u.role === attacker);
+  const defenderUnits = participants.filter(u => u.role !== attacker);
+  if (targetKind !== "pdb" && !defenderUnits.length) return null;
+  const aidShift = pdb && (unified || !interceptionPending) && targetKind !== "pdb"
+    ? lookupPdbSpaceProfile(pdb.level, pdb.status, pdb.controller === oppositeRole(attacker)).aidShift : 0;
+  return { targetKind, attacker, attackerUnits, defenderUnits, aidShift,
+    barsPdbAttack: unified || !interceptionPending, mandatory: interceptionPending };
+}
+
 export interface SpaceCombatInput {
+  readonly determinedAssault?: boolean;
+  readonly largeBattleCasualtyScaling?: boolean;
   readonly attackerUnits: readonly SpaceUnitState[];
   readonly defenderUnits: readonly SpaceUnitState[];
   readonly attackerSpaceLeadership: number;
@@ -130,6 +183,7 @@ export interface SpaceCombatInput {
 }
 
 export interface SpaceCombatProfile {
+  readonly lossMultiplier: number;
   readonly attackerStrength: number;
   readonly defenderStrength: number;
   readonly baseColumnIndex: number;
@@ -141,21 +195,22 @@ export interface SpaceCombatProfile {
 }
 
 export function buildSpaceCombatProfile(input: SpaceCombatInput): SpaceCombatProfile {
-  // Loaded ground units are strictly excluded from space combat; only spaceCombat of ship units counts
-  const attackerStrength = input.attackerUnits.reduce((sum, u) => sum + Math.max(0, u.spaceCombat), 0);
-  const defenderStrength = input.defenderUnits.reduce((sum, u) => sum + Math.max(0, u.spaceCombat), 0);
-  if (attackerStrength <= 0 || defenderStrength <= 0) {
-    throw new RangeError("Space combat requires positive spaceCombat strength on both sides.");
-  }
-
-  const baseColumnIndex = computeUnshiftedMilitaryColumnIndex(attackerStrength, defenderStrength);
+  const attackers = input.attackerUnits.filter(ordinary);
+  const defenders = input.defenderUnits.filter(ordinary);
+  if (input.determinedAssault && attackers.some(u => u.spaceCombat < 3)) throw new RangeError("Weak assault unit.");
+  const sum = (units: readonly SpaceUnitState[]) => units.reduce((n, u) => n + BigInt(u.spaceCombat), 0n);
+  const attack = sum(attackers);
+  const defense = sum(defenders.length ? defenders : input.defenderUnits.filter(u =>
+    u.unitClass === "specialist_ambush" && u.status !== "loaded_cargo"));
+  const attackerStrength = Number(attack), defenderStrength = Number(defense);
+  const baseColumnIndex = computeUnshiftedMilitaryColumnIndexBigInt(attack, defense);
   const shifts: { readonly label: string; readonly delta: number }[] = [];
-  let totalShift = 0;
+  let totalShift = input.determinedAssault ? -2 : 0;
+  if (input.determinedAssault) shifts.push({ label: "Determined assault", delta: -2 });
 
-  const leaderShift = input.attackerSpaceLeadership - input.defenderSpaceLeadership;
-  if (leaderShift !== 0) {
-    totalShift += leaderShift;
-    shifts.push({ label: "Space leadership differential", delta: leaderShift });
+  const leaderShift = BigInt(input.attackerSpaceLeadership) - BigInt(input.defenderSpaceLeadership);
+  if (leaderShift !== 0n) {
+    shifts.push({ label: "Space leadership differential", delta: Number(leaderShift) });
   }
 
   if (input.attackerPosture === "press") {
@@ -176,19 +231,16 @@ export function buildSpaceCombatProfile(input: SpaceCombatInput): SpaceCombatPro
     shifts.push({ label: "Extra column shift", delta: input.extraColumnShift });
   }
 
-  const finalColumnIndex = Math.max(
-    0,
-    Math.min(MILITARY_CRT_COLUMNS.length - 1, baseColumnIndex + totalShift),
-  );
-
+  const finalColumnIndex = clampMilitaryColumnBigInt(BigInt(baseColumnIndex) + leaderShift + BigInt(totalShift));
   return Object.freeze({
+    lossMultiplier: provinceLossMultiplier(attack + defense, input.largeBattleCasualtyScaling, input.determinedAssault),
     attackerStrength,
     defenderStrength,
     baseColumnIndex,
     baseColumnKey: MILITARY_CRT_COLUMNS[baseColumnIndex]!,
     finalColumnIndex,
     finalColumnKey: MILITARY_CRT_COLUMNS[finalColumnIndex]!,
-    totalShift,
+    totalShift: Number(leaderShift + BigInt(totalShift)),
     shifts: Object.freeze(shifts),
   });
 }
@@ -207,14 +259,14 @@ export function resolveSpaceCombatRound(
   defenderDie: number,
   tableOverrides?: Partial<RuleTableMap>,
 ): SpaceCombatResolution {
-  const atkCell = lookupMilitaryCrtCell(profile.finalColumnIndex, attackerDie, tableOverrides);
-  const defCell = lookupMilitaryCrtCell(profile.finalColumnIndex, defenderDie, tableOverrides);
+  const atkCell = lookupMilitaryCrtCell(profile.finalColumnIndex, attackerDie, tableOverrides, "province_strict");
+  const defCell = lookupMilitaryCrtCell(profile.finalColumnIndex, defenderDie, tableOverrides, "province_strict");
   return Object.freeze({
     profile,
     attackerDie,
     defenderDie,
-    attackerLossBudget: defCell.attackerLoss,
-    defenderLossBudget: atkCell.defenderLoss,
+    attackerLossBudget: defCell.attackerLoss * profile.lossMultiplier,
+    defenderLossBudget: atkCell.defenderLoss * profile.lossMultiplier,
   });
 }
 
@@ -312,7 +364,9 @@ export function allocateSpaceLosses(params: {
       readonly spentStrength: number;
     }
   | SpaceActionError {
-  const byId = new Map<UnitId, SpaceUnitState>(params.availableUnits.map((u) => [u.unitId, u]));
+  const mixed = params.availableUnits.some(ordinary);
+  const available = params.availableUnits.filter(u => u.status !== "loaded_cargo" && (!mixed || ordinary(u)));
+  const byId = new Map<UnitId, SpaceUnitState>(available.map((u) => [u.unitId, u]));
   const selectedSet = new Set<UnitId>();
   let spentStrength = 0;
   const destroyedCargo: UnitId[] = [];
@@ -348,10 +402,13 @@ export function allocateSpaceLosses(params: {
     };
   }
 
+  if (mixed && available.every(u => selectedSet.has(u.unitId))) {
+    for (const u of params.availableUnits) if (u.unitClass === "specialist_ambush") selectedSet.add(u.unitId);
+  }
   const survivingUnits = params.availableUnits.filter((u) => !selectedSet.has(u.unitId));
   return Object.freeze({
     ok: true,
-    eliminatedUnitIds: Object.freeze([...params.selectedUnitIds]),
+    eliminatedUnitIds: Object.freeze([...selectedSet]),
     destroyedCargoUnitIds: Object.freeze(destroyedCargo),
     survivingUnits: Object.freeze(survivingUnits),
     spentStrength,
@@ -371,14 +428,15 @@ export interface RakingFireProfile {
 }
 
 export function buildRakingFireProfile(
-  firerStrength: number,
+  level: 1 | 2,
   targetStrength: number,
   extraShift = 0,
 ): RakingFireProfile {
-  if (firerStrength <= 0 || targetStrength <= 0) {
+  const firerStrength = level === 1 ? 2 : 4;
+  if (targetStrength <= 0) {
     throw new RangeError("Raking fire requires positive strength on firer and target.");
   }
-  const baseCol = computeUnshiftedMilitaryColumnIndex(firerStrength, targetStrength);
+  const baseCol = PDB_RAKING_COLUMN[level];
   const columnIndex = Math.max(0, Math.min(MILITARY_CRT_COLUMNS.length - 1, baseCol + extraShift));
   return Object.freeze({
     firerStrength,
@@ -399,7 +457,7 @@ export function resolveRakingFireRoll(
   readonly firerLossBudget: 0;
   readonly survivorsContinueMovement: true;
 } {
-  const cell = lookupMilitaryCrtCell(profile.columnIndex, die, tableOverrides);
+  const cell = lookupMilitaryCrtCell(profile.columnIndex, die, tableOverrides, "province_strict");
   return Object.freeze({
     profile,
     die,
@@ -417,6 +475,9 @@ export interface FleetDetachAttackInput {
   readonly detachmentStrength: number;
   readonly transportShields: number;
   readonly transportOffense?: number;
+  readonly shipOffenseInDefensiveEncounters?: boolean;
+  readonly transportDamaged?: boolean;
+  readonly pilotNavigation?: number;
   readonly withdrawRequested: boolean;
   readonly die: number;
 }
@@ -434,7 +495,9 @@ export function resolveFleetDetachAttack(
   if (!Number.isInteger(input.die) || input.die < 1 || input.die > 6) {
     throw new RangeError(`Fleet-detachment attack die must be in [1, 6], got ${input.die}.`);
   }
-  const shieldDifferential = input.detachmentStrength - input.transportShields;
+  const offense = input.shipOffenseInDefensiveEncounters && !input.transportDamaged && (input.pilotNavigation ?? 0) >= 1
+    ? input.transportOffense ?? 0 : 0;
+  const shieldDifferential = input.detachmentStrength - input.transportShields - offense;
   const effectiveRoll = input.die + shieldDifferential - (input.withdrawRequested ? 1 : 0);
 
   let outcome: "evaded" | "damaged" | "destroyed";

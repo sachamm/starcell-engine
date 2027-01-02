@@ -37,17 +37,8 @@ export interface DeckZonesState {
   readonly reservedBonusBatches: Readonly<Record<string, readonly CardId[]>>;
 }
 
-export type StarSystemPhase =
-  | "setup"
-  | "turn_start_heal"
-  | "movement"
-  | "reaction"
-  | "military_combat"
-  | "search"
-  | "mission"
-  | "turn_end_heal"
-  | "interphase"
-  | "game_over";
+import type { StarSystemPhase } from "./phases.js";
+export type { StarSystemPhase, ProvincePhase, GalacticPhase } from "./phases.js";
 
 export interface PlanetState {
   readonly id: PlanetId;

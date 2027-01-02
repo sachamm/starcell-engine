@@ -1,3 +1,5 @@
+import { unitCanDescendFromOrbitToSurface } from "../../core/unit-resolve.js";
+import type { UnitTemplateDef } from "../../core/campaign.js";
 import type { RuleTableMap } from "../../core/config.js";
 import type { EnvironId, PlanetId, Role, UnitId } from "../../core/ids.js";
 import {
@@ -7,17 +9,29 @@ import {
   type MilitaryCombatProfileInput,
 } from "../tables/military-crt.js";
 
+export function classifyOrbitalLanding(units: readonly {
+  readonly id: UnitId;
+  readonly role: Role;
+  readonly status: string;
+  readonly orbitalStackKind: string;
+  readonly template: Pick<UnitTemplateDef, "mobile" | "environCombat" | "unitClass">;
+}[], movingRole: Role, alternateBlockade = false) {
+  const movers = units.filter(u => u.role === movingRole && unitCanDescendFromOrbitToSurface(u, u.template));
+  const candidates = units.filter(u => u.role !== movingRole && u.status === "in_orbit" &&
+    (alternateBlockade || u.orbitalStackKind === "unintercepted"));
+  return {
+    eligibleMovingOrbitalUnits: movers.map(u => u.id), publicEnemyBlockCandidateCount: candidates.length,
+    requiresPriorityOrder: movers.length > 1 && candidates.length > 0,
+    availableBlockers: candidates.filter(u => u.template.unitClass !== "specialist_ambush").length,
+  };
+}
+
 export interface LandingBlockadeInput {
   readonly planetId: PlanetId;
   readonly targetEnvironId: EnvironId;
   readonly landingUnitIds: readonly UnitId[];
   readonly opposingOrbitalBlockerCount: number;
-  /**
-   * 1-for-1 mover-selected blockade (`landing.blockadeSelect`):
-   * The MOVER selects which `min(landingUnitIds.length, opposingOrbitalBlockerCount)` units
-   * are blocked in orbit; remaining units land on the surface.
-   */
-  readonly moverSelectedBlockedUnitIds: readonly UnitId[];
+  readonly landingPriorityOrder: readonly UnitId[];
 }
 
 export interface LandingBlockadeResult {
@@ -56,38 +70,15 @@ export function resolveOrbitalLandingBlockade(
     Math.max(0, input.opposingOrbitalBlockerCount),
   );
 
-  const uniqueBlocked = new Set<UnitId>();
-  for (const uid of input.moverSelectedBlockedUnitIds) {
-    if (!landingSet.has(uid)) {
-      return {
-        ok: false,
-        code: "BLOCKED_UNIT_NOT_LANDING",
-        message: `Selected blocked unit ${uid} is not in the landing force.`,
-      };
-    }
-    if (uniqueBlocked.has(uid)) {
-      return {
-        ok: false,
-        code: "DUPLICATE_BLOCKED_UNIT",
-        message: `Unit ${uid} selected twice for blockade.`,
-      };
-    }
-    uniqueBlocked.add(uid);
+  const order = input.landingPriorityOrder;
+  if (order.length !== landingSet.size || new Set(order).size !== order.length || order.some(id => !landingSet.has(id))) {
+    return { ok: false, code: "INVALID_LANDING_ORDER", message: "Rank every landing unit exactly once." };
   }
-
-  if (uniqueBlocked.size !== blockedCountRequired) {
-    return {
-      ok: false,
-      code: "INVALID_BLOCKADE_COUNT",
-      message: `1-for-1 orbital blockade requires mover to select exactly ${blockedCountRequired} blocked unit(s), got ${uniqueBlocked.size}.`,
-    };
-  }
-
-  const landedUnitIds = input.landingUnitIds.filter((uid) => !uniqueBlocked.has(uid));
+  const landedUnitIds = order.slice(0, order.length - blockedCountRequired);
   return Object.freeze({
     ok: true,
     blockedCountRequired,
-    blockedUnitIds: Object.freeze([...input.moverSelectedBlockedUnitIds]),
+    blockedUnitIds: Object.freeze(order.slice(landedUnitIds.length)),
     landedUnitIds: Object.freeze(landedUnitIds),
   });
 }
@@ -95,6 +86,8 @@ export function resolveOrbitalLandingBlockade(
 export interface DeterminedAssaultUnit {
   readonly unitId: UnitId;
   readonly environCombat: number;
+  readonly unitClass?: string;
+  readonly status?: string;
 }
 
 export interface DeterminedAssaultValidationInput {
@@ -105,7 +98,7 @@ export interface DeterminedAssaultValidationInput {
 }
 
 export const DETERMINED_ASSAULT_MIN_UNIT_STRENGTH = 3;
-export const DETERMINED_ASSAULT_COLUMN_SHIFT = 2;
+export const DETERMINED_ASSAULT_COLUMN_SHIFT = -2;
 export const DETERMINED_ASSAULT_LOSS_MULTIPLIER = 2;
 
 /**
@@ -131,14 +124,15 @@ export function validateDeterminedAssault(
       message: "Determined Assault cannot be declared against a Planetary Defense Base target.",
     };
   }
-  if (input.attackingUnits.length === 0) {
+  const ordinary = input.attackingUnits.filter(u => u.unitClass !== "specialist_ambush" && u.status !== "loaded_cargo");
+  if (ordinary.length === 0) {
     return {
       ok: false,
       code: "NO_ATTACKING_UNITS",
       message: "Determined Assault requires at least one participating attacking unit.",
     };
   }
-  const weakUnit = input.attackingUnits.find(
+  const weakUnit = ordinary.find(
     (u) => u.environCombat < DETERMINED_ASSAULT_MIN_UNIT_STRENGTH,
   );
   if (weakUnit !== undefined) {
@@ -162,7 +156,7 @@ export interface DeterminedAssaultResolution {
 }
 
 /**
- * Builds Military CRT profile with Determined Assault's `+2` favorable column shift.
+ * Builds Military CRT profile with Determined Assault's `-2` defender-favorable column shift.
  */
 export function buildDeterminedAssaultProfile(
   baseInput: Omit<MilitaryCombatProfileInput, "extraShift"> & { readonly extraShift?: number },
@@ -175,7 +169,7 @@ export function buildDeterminedAssaultProfile(
 
 /**
  * Resolves Determined Assault combat rolls:
- * - Applies `+2` column favorable odds shift (via profile)
+ * - Applies `-2` column defender-favorable odds shift (via profile)
  * - **Doubles losses for BOTH sides**
  */
 export function resolveDeterminedAssaultRoll(
@@ -184,8 +178,8 @@ export function resolveDeterminedAssaultRoll(
   defenderDie: number,
   tableOverrides?: Partial<RuleTableMap>,
 ): DeterminedAssaultResolution {
-  const atkCell = lookupMilitaryCrtCell(profile.finalColumnIndex, attackerDie, tableOverrides);
-  const defCell = lookupMilitaryCrtCell(profile.finalColumnIndex, defenderDie, tableOverrides);
+  const atkCell = lookupMilitaryCrtCell(profile.finalColumnIndex, attackerDie, tableOverrides, "province_strict");
+  const defCell = lookupMilitaryCrtCell(profile.finalColumnIndex, defenderDie, tableOverrides, "province_strict");
   const rawAttackerLoss = defCell.attackerLoss;
   const rawDefenderLoss = atkCell.defenderLoss;
   return Object.freeze({

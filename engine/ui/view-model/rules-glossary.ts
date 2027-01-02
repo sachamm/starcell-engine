@@ -70,6 +70,8 @@ export function formatBonusDrawFormulaText(formula: BonusDrawFormula): string {
         return `${t.value >= 0 ? "+" : ""}${t.value}`;
       case "max_group_stat":
         return `${t.coefficient}× highest ${t.stat}`;
+      case "evasion_plus_transport_offense":
+        return "Evasion + transport offense";
       case "extra_operatives":
         return `${t.coefficient}× extra operative(s)`;
       case "actor_relative_loyalty":

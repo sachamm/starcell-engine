@@ -1,3 +1,5 @@
+import { createHqFact, resolveHqSweepResult, isCourierTransitIrreversiblyInterrupted, type CourierEvent } from "../queries/hq-facts.js";
+export * from "../queries/hq-facts.js";
 import type { RulesetConfig } from "../../core/config.js";
 import type { PlanetId, Role } from "../../core/ids.js";
 import { lookupSearchCell, resolveSearchCheck } from "../tables/search.js";
@@ -29,12 +31,12 @@ import type {
 
 function appendFact(
   state: HqState,
-  factWithoutId: Omit<HqImmutableFact, "id">,
+  factWithoutId: import("../queries/hq-facts.js").HqFactInput,
 ): { readonly state: HqState; readonly fact: HqImmutableFact } {
-  const fact: HqImmutableFact = Object.freeze({
-    ...factWithoutId,
-    id: `hq_fact_${state.nextFactSeq}`,
-  });
+  return appendPublicFact(state, createHqFact(state.nextFactSeq, factWithoutId));
+}
+
+function appendPublicFact(state: HqState, fact: HqImmutableFact) {
   return {
     fact,
     state: Object.freeze({
@@ -252,6 +254,7 @@ export function initiateHqRelocation(
   const debited = debitInsurgentPrivateBalance(state, cost);
   if (!debited.ok) return debited;
 
+  const departureDetected = input.departureOutcome.kind !== "undetected";
   let nextState: HqState = Object.freeze({
     ...debited.state,
     inTransit: Object.freeze({
@@ -263,7 +266,16 @@ export function initiateHqRelocation(
       pilotId: input.pilotId,
       initiationTurn: input.currentTurn,
       initiationPlayerTurnOrdinal: input.currentPlayerTurnOrdinal,
-      departureDetected: input.departureDetected,
+      departureDetected,
+      previouslyRevealed: state.hqRevealed,
+      courierAlreadyDetected: !input.interSystem && (departureDetected || !!input.courierAlreadyDetected),
+      courierDamagedOnDeparture: input.departureOutcome.kind === "detected_damaged",
+      courierNav: input.courierNav ?? input.pilotNavigation,
+      courierEvasion: input.courierEvasion ?? 0,
+      courierTransportOffense: input.courierTransportOffense ?? 0,
+      courierTransportShields: input.courierTransportShields ?? 0,
+      attemptBreakOffOnDeparture: input.attemptBreakOffOnDeparture ?? false,
+      attemptBreakOffOnArrival: input.attemptBreakOffOnArrival ?? false,
     }),
     cooldownRemainingPlayerTurns: state.relocationCooldownPlayerTurns,
     nextEligiblePlayerTurnOrdinal:
@@ -271,13 +283,12 @@ export function initiateHqRelocation(
   });
 
   let emittedFact: HqImmutableFact | null = null;
-  if (input.departureDetected) {
+  if (departureDetected) {
     const appended = appendFact(nextState, {
       kind: "detected_transport_departure",
       turn: input.currentTurn,
       playerTurnOrdinal: input.currentPlayerTurnOrdinal,
       planetId: state.locationPlanetId!,
-      text: `Detected transport departure at ${state.locationPlanetId!}, T${input.currentTurn}`,
     });
     nextState = appended.state;
     emittedFact = appended.fact;
@@ -285,9 +296,10 @@ export function initiateHqRelocation(
 
   return Object.freeze({
     ok: true,
-    state: nextState,
+    state: input.departureOutcome.kind === "destroyed"
+      ? interruptHqRelocation(nextState, input.currentPlayerTurnOrdinal) : nextState,
     costDebited: cost,
-    departureDetected: input.departureDetected,
+    departureDetected,
     emittedFact,
   });
 }
@@ -355,7 +367,8 @@ export function resolveEndOfHegemonyTurnCheckpoint(
 ): HqCheckpointResult {
   const emittedFacts: HqImmutableFact[] = [];
   let working = state;
-  let transitStatus: "none" | "completed" | "failed_recheck" = "none";
+  let arrivalOutcome: HqCheckpointResult["arrivalOutcome"] = null;
+  let transitStatus: HqCheckpointResult["transitStatus"] = "none";
   let arrivalRollExecuted = false;
   let detectionCase: HqRelocationDetectionCase | null = null;
   let silentClearOccurred = false;
@@ -366,9 +379,10 @@ export function resolveEndOfHegemonyTurnCheckpoint(
     const destEligible =
       input.destinationSite !== null &&
       input.destinationSite.environId === transit.destinationEnvironId &&
+      input.destinationSite.planetId === transit.destinationPlanetId &&
       isEnvironHqEligibleForRelocation(input.destinationSite);
 
-    if (!destEligible) {
+    if (!destEligible || transit.interruptedPendingCheckpoint) {
       // Failed destination recheck:
       // - HQ stays at origin
       // - Interruption cooldown applies
@@ -379,9 +393,13 @@ export function resolveEndOfHegemonyTurnCheckpoint(
     } else {
       transitStatus = "completed";
       arrivalRollExecuted = true;
-      const arrivalDetected = input.rollArrivalDetected();
+      arrivalOutcome = input.rollArrivalOutcome(transit);
+      if (arrivalOutcome.kind === "detected_damaged" && (input.courierDamaged ?? transit.courierDamagedOnDeparture)) {
+        arrivalOutcome = { kind: "destroyed" };
+      }
+      const arrivalDetected = arrivalOutcome.kind !== "undetected";
       detectionCase = classifyRelocationDetection(transit.departureDetected, arrivalDetected);
-      const wasRevealed = working.hqRevealed;
+      const wasRevealed = transit.previouslyRevealed;
 
       // Record generic planet-level arrival sighting whenever arrival is detected
       if (arrivalDetected) {
@@ -390,14 +408,16 @@ export function resolveEndOfHegemonyTurnCheckpoint(
           turn: input.currentTurn,
           playerTurnOrdinal: input.currentPlayerTurnOrdinal,
           planetId: transit.destinationPlanetId,
-          text: `Detected transport arrival at ${transit.destinationPlanetId}, T${input.currentTurn}`,
         });
         working = arrivalAppended.state;
         emittedFacts.push(arrivalAppended.fact);
       }
 
       // Apply exact 2×4 detected relocation matrix
-      if (!wasRevealed) {
+      if (arrivalOutcome.kind === "destroyed") {
+        transitStatus = "destroyed_at_arrival";
+        working = interruptHqRelocation(working, input.currentPlayerTurnOrdinal);
+      } else if (!wasRevealed) {
         // Row 1: Previously Unrevealed -> hqRevealed remains false in all 4 cells
         working = Object.freeze({
           ...working,
@@ -433,7 +453,6 @@ export function resolveEndOfHegemonyTurnCheckpoint(
           playerTurnOrdinal: input.currentPlayerTurnOrdinal,
           planetId: transit.destinationPlanetId,
           environId: transit.destinationEnvironId,
-          text: `HQ confirmed at ${transit.destinationEnvironId}, T${input.currentTurn}`,
         });
         working = confirmedAppended.state;
         emittedFacts.push(confirmedAppended.fact);
@@ -452,6 +471,7 @@ export function resolveEndOfHegemonyTurnCheckpoint(
     stepOrder: Object.freeze(["recheck", "victory", "decrement"] as const),
     transitStatus,
     arrivalRollExecuted,
+    arrivalOutcome,
     detectionCase,
     silentClearOccurred,
     emittedFacts: Object.freeze(emittedFacts),
@@ -537,52 +557,27 @@ export function resolveHqSweep(
   const hqPresentAtEnviron =
     !state.destroyed && state.locationEnvironId === input.site.environId;
 
-  if (check.found && hqPresentAtEnviron) {
-    const updatedBase: HqState = Object.freeze({
-      ...state,
-      hqRevealed: true,
-    });
-    const appended = appendFact(updatedBase, {
-      kind: "hq_confirmed",
-      turn: input.currentTurn,
-      playerTurnOrdinal: input.currentPlayerTurnOrdinal,
-      planetId: input.site.planetId,
-      environId: input.site.environId,
-      publicSearchStrength: effectiveSearchValue,
-      text: `HQ confirmed at ${input.site.environId}, T${input.currentTurn}`,
-    });
-    return Object.freeze({
-      ok: true,
-      state: appended.state,
-      effectiveHiding,
-      effectiveSearchValue,
-      found: true,
-      revealedHq: true,
-      consumesRng: check.consumesRng,
-      autoDetectedSearcherIds,
-      revealedMilitaryIds,
-      emittedFact: appended.fact,
-    });
-  }
-
-  // Miss OR HQ absent -> uniform `negative_hq_search(environ, publicSearchStrength)`
-  const appended = appendFact(state, {
-    kind: "negative_hq_search",
-    turn: input.currentTurn,
-    playerTurnOrdinal: input.currentPlayerTurnOrdinal,
-    planetId: input.site.planetId,
-    environId: input.site.environId,
+  const result = resolveHqSweepResult(state.nextFactSeq, {
+    found: check.found, hqPresent: hqPresentAtEnviron,
+    turn: input.currentTurn, playerTurnOrdinal: input.currentPlayerTurnOrdinal,
+    planetId: input.site.planetId, environId: input.site.environId,
     publicSearchStrength: effectiveSearchValue,
-    text: `Negative HQ search at ${input.site.environId} (strength ${effectiveSearchValue}), T${input.currentTurn}`,
   });
-
+  let next = state;
+  if (result.found) {
+    next = interruptHqRelocation({ ...state, hqRevealed: true }, input.currentPlayerTurnOrdinal);
+    if (state.tier === "province" && input.mode === "military" && input.defendingInsurgentMilitary === 0) {
+      next = destroyHqTier2(next);
+    }
+  }
+  const appended = appendPublicFact(next, result.emittedFact);
   return Object.freeze({
     ok: true,
     state: appended.state,
     effectiveHiding,
     effectiveSearchValue,
-    found: false,
-    revealedHq: false,
+    found: result.found,
+    revealedHq: result.revealedHq,
     consumesRng: check.consumesRng,
     autoDetectedSearcherIds,
     revealedMilitaryIds,
@@ -601,6 +596,7 @@ export function destroyHqTier2(state: HqState): HqState {
   return Object.freeze({
     ...state,
     destroyed: true,
+    hqRevealed: true,
     inTransit: null,
     hqOriginDeploymentsProhibited: true,
   });
@@ -649,7 +645,6 @@ export function sampleAutomaticHostExclusions(
       turn: params.currentTurn,
       playerTurnOrdinal: params.currentPlayerTurnOrdinal,
       planetId: pid,
-      text: `Excluded ${pid} as of T${params.currentTurn}`,
     });
     working = appended.state;
   }
@@ -670,6 +665,8 @@ export function projectHqStateForRole(state: HqState, role: Role): HqObservedVie
   if (role === "insurgent") {
     return Object.freeze({
       role: "insurgent",
+      immutableFacts: state.hegemonyImmutableFacts,
+      nextFactSeq: state.nextFactSeq,
       mode: state.mode,
       tier: state.tier,
       locationEnvironId: state.locationEnvironId,
@@ -687,6 +684,7 @@ export function projectHqStateForRole(state: HqState, role: Role): HqObservedVie
 
   return Object.freeze({
     role: "hegemony",
+    nextFactSeq: state.nextFactSeq,
     mode: state.mode,
     tier: state.tier,
     hqExists: state.mode !== "disabled" && state.locationEnvironId !== null,
@@ -695,4 +693,25 @@ export function projectHqStateForRole(state: HqState, role: Role): HqObservedVie
     excludedPlanetIds: state.excludedPlanetIds,
     immutableFacts: state.hegemonyImmutableFacts,
   });
+}
+
+export function recordCourierEvent(state: HqState, event: CourierEvent): HqState {
+  const transit = state.inTransit;
+  if (!transit || transit.interruptedPendingCheckpoint || !isCourierTransitIrreversiblyInterrupted(event, transit)) return state;
+  return { ...state, inTransit: { ...transit, interruptedPendingCheckpoint: true } };
+}
+
+export function resolveHqOriginEncounter(state: HqState, input: {
+  readonly environId: string;
+  readonly directCombat: boolean;
+  readonly endOfSegmentSix: boolean;
+  readonly hegemonyMilitary: number;
+  readonly insurgentMilitary: number;
+  readonly playerTurnOrdinal: number;
+}): HqState {
+  if (state.destroyed || state.mode === "disabled" || state.locationEnvironId !== input.environId ||
+      (!input.directCombat && (!state.hqRevealed || input.hegemonyMilitary === 0))) return state;
+  const revealed = interruptHqRelocation({ ...state, hqRevealed: true }, input.playerTurnOrdinal);
+  return state.tier === "province" && input.endOfSegmentSix && input.hegemonyMilitary > 0 && input.insurgentMilitary === 0
+    ? destroyHqTier2(revealed) : revealed;
 }

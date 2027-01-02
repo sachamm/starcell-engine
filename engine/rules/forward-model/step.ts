@@ -346,8 +346,10 @@ function evaluateForwardInstantPredicate(
       const seen = new Set<string>();
       let activeCount = 0;
       let neutralized = state.eliminatedOperativesByRole?.[predicate.targetRole] ?? 0;
-      for (const env of Object.values(state.environs)) {
-        for (const op of env.operatives) {
+      const groups = Object.values(state.environs).map(env => env.operatives);
+      if (state.tier === "province" && state.transit) groups.push(state.transit.passengers);
+      for (const group of groups) {
+        for (const op of group) {
           if (op.role !== predicate.targetRole || op.lane === "reserve" || seen.has(op.id)) continue;
           seen.add(op.id);
           if (op.lane === "prisoner") {
@@ -362,8 +364,24 @@ function evaluateForwardInstantPredicate(
       }
       return neutralized >= predicate.count;
     }
+    case "multi_named_planets_plus_others_controlled": {
+      if (state.tier !== "province") return false;
+      const ids = controlledBy(predicate.role);
+      return predicate.planetIds.every(id => ids.includes(id)) &&
+        ids.filter(id => !predicate.planetIds.includes(id)).length >= predicate.otherCount;
+    }
+    case "active_military_unit_count": {
+      if (state.tier !== "province") return false;
+      const units = new Map(Object.values(state.units).map(unit => [unit.id, unit]));
+      for (const unit of state.transit?.units ?? []) units.set(unit.id, unit);
+      const count = [...units.values()].filter(u => u.role === predicate.role &&
+        (predicate.includeSpecialists !== false ||
+          state.unitTemplates?.find(t => t.id === u.templateId)?.unitClass !== "specialist_ambush")).length;
+      return predicate.op === "eq" ? count === predicate.count :
+        predicate.op === "gte" ? count >= predicate.count : count <= predicate.count;
+    }
     case "hq_revealed":
-      return state.hq.hqRevealed;
+      return state.hq.mode !== "disabled" && state.hq.hqRevealed;
     case "controlled_planet_count": {
       const count = controlledBy(predicate.role).length;
       if (predicate.op === "eq") return count === predicate.count;

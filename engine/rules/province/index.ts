@@ -8,3 +8,4 @@ export * from "./economy.js";
 export * from "./domino.js";
 export * from "./sovereigns-and-repair.js";
 export * from "./decisions.js";
+export * from "./victory.js";

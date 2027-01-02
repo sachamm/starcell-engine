@@ -22,30 +22,8 @@ export { TIER2_DECISION_KINDS, type Tier2DecisionKind };
 
 export type ProvinceTurnSlot = 1 | 2;
 
-export type ProvincePhase =
-  | "setup_purchase_deploy"
-  | "setup_pdb_init"
-  | "setup_characters_possessions"
-  | "setup_hq_select"
-  | "reinforcements_and_fp"
-  | "active_healing"
-  | "interplanetary_movement"
-  | "stationary_interception"
-  | "space_combat"
-  | "hq_transit_init"
-  | "character_movement"
-  | "surface_movement_and_landings"
-  | "enemy_reaction"
-  | "environ_military_combat"
-  | "orbit_reorganization"
-  | "opposing_search"
-  | "active_missions"
-  | "end_of_player_turn"
-  | "control_checkpoint_recheck"
-  | "control_checkpoint_cleanup"
-  | "control_checkpoint_victory"
-  | "control_checkpoint_cooldown"
-  | "game_over";
+import type { ProvincePhase } from "../../core/phases.js";
+export type { ProvincePhase } from "../../core/phases.js";
 
 export interface ProvinceClock {
   readonly gameTurn: number;
@@ -77,7 +55,10 @@ export interface SpaceUnitState {
   readonly interceptionConsumedThisTurn: boolean;
   readonly interceptionGroupId: EntityId | null;
   readonly driftState: DriftState;
-  readonly driftedFromSystemId: SystemId | null;
+  readonly driftSystemId?: SystemId | null;
+  readonly enteredPlayerTurnOrdinal?: number;
+  readonly unitClass?: string;
+  readonly status?: string;
   readonly movedThisPhase: boolean;
   readonly attackedPdbThisTurn: boolean;
   readonly damaged: boolean;
@@ -114,6 +95,8 @@ export interface ProvincePlanetState {
 }
 
 export interface ProvinceEconomyState {
+  readonly purchasedCaps?: Partial<Record<Role, Partial<Record<import("../../core/campaign.js").SpecialPurchaseTag, number>>>>;
+  readonly pdbUpgradesThisTurn?: Readonly<Record<PlanetId, number>>;
   readonly forcePointsByRole: Readonly<Record<Role, number>>;
   readonly poolRemainingByTemplate: Readonly<Record<UnitTemplateId, number>>;
   readonly pendingOffMapReinforcements: readonly {
@@ -127,6 +110,9 @@ export interface ProvinceEconomyState {
 }
 
 export interface SovereignRuntimeState {
+  readonly homeEnvironId?: EnvironId;
+  readonly homePopulationId?: EntityId;
+  readonly spaceLeadership?: number;
   readonly sovereignId: EntityId;
   readonly provinceId: EntityId;
   readonly homePlanetId: PlanetId;

@@ -469,7 +469,7 @@ export function runProvinceSingleSeed(
             destinationEligible: destSite.isHqEligible,
             hasEligibleOwnerTransport: true,
           });
-          const res = handleHqInitiateRelocation(hqState, chosen, relocCtx, depDetected);
+          const res = handleHqInitiateRelocation(hqState, chosen, relocCtx, { kind: depDetected ? "detected_undamaged" : "undetected" });
           if (!res.ok) {
             invariantViolations.push(`hq.initiateRelocation failed: ${res.message}`);
             break;
@@ -548,13 +548,15 @@ export function runProvinceSingleSeed(
         destId !== undefined
           ? effectiveSites.find((s) => s.environId === destId) ?? null
           : null;
-      const arrDie = rollDie(rng, 6, "dice");
-      rng = arrDie.next;
       const cp = resolveEndOfHegemonyTurnCheckpoint(hqState, {
         currentTurn: clock.gameTurn,
         currentPlayerTurnOrdinal: clock.playerTurnOrdinal,
         destinationSite: destSite,
-        rollArrivalDetected: () => arrDie.value === 1,
+        rollArrivalOutcome: () => {
+          const arrDie = rollDie(rng, 6, "dice");
+          rng = arrDie.next;
+          return { kind: arrDie.value === 1 ? "detected_undamaged" : "undetected" };
+        },
         evaluateVictory: () =>
           clock.gameTurn >= turnLimit
             ? { winner: "hegemony", reason: "turn_limit_reached" }
@@ -781,8 +783,7 @@ export function buildInitialGalacticStateFromCampaign(
       role: u.role,
       category: u.category,
       recruitmentCategory: recCat,
-      recruitmentSources:
-        u.recruitmentSources !== undefined ? [...u.recruitmentSources] : ["resource_track"],
+      recruitmentSources: u.recruitmentSources ?? ["resource_track"],
       resourceCost: u.resourceCost ?? Math.max(1, u.forcePointCost),
       upkeepCost: u.upkeepCost ?? 0,
       unpaidUpkeepBehavior:

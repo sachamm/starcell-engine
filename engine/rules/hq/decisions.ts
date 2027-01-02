@@ -34,8 +34,9 @@ export interface HqSetupLegalContext {
 }
 
 export interface HqRelocationLegalContext {
+  readonly availableBalance?: number;
   readonly sites: readonly HqSiteCandidate[];
-  readonly transports: readonly {
+  readonly transports: readonly (Partial<import("./types.js").CourierProfile> & {
     readonly transportId: TransportId;
     readonly pilotId: OperativeId;
     readonly pilotNavigation: number;
@@ -43,7 +44,8 @@ export interface HqRelocationLegalContext {
     readonly transportDamaged: boolean;
     readonly reachableEnvironIds?: readonly EnvironId[];
     readonly reachableSystemIds?: readonly SystemId[];
-  }[];
+  })[];
+  readonly originSystemId?: string;
   readonly currentTurn: number;
   readonly currentPlayerTurnOrdinal: number;
   readonly isStartOfInsurgentCharacterMovement: boolean;
@@ -69,6 +71,7 @@ function isDestinationReachableByTransport(
 }
 
 export interface HqSweepLegalContext {
+  readonly defendingInsurgentMilitaryByEnviron?: Readonly<Record<EnvironId, number>>;
   readonly sites: readonly HqSiteCandidate[];
   readonly isHegemonyOpposingSearchPhase: boolean;
   readonly searchGroupsByEnviron: Readonly<
@@ -116,7 +119,7 @@ export function buildLegalHqRelocations(
     !ctx.isStartOfInsurgentCharacterMovement ||
     state.cooldownRemainingPlayerTurns > 0 ||
     ctx.currentPlayerTurnOrdinal < state.nextEligiblePlayerTurnOrdinal ||
-    state.insurgentPrivateBalance < getHqRelocationCost(state.tier)
+    (ctx.availableBalance ?? state.insurgentPrivateBalance) < getHqRelocationCost(state.tier)
   ) {
     return Object.freeze([]);
   }
@@ -193,7 +196,7 @@ export function handleHqInitiateRelocation(
   state: HqState,
   payload: HqDecisionPayloadMap["hq.initiateRelocation"],
   ctx: HqRelocationLegalContext,
-  departureDetected: boolean,
+  departureOutcome: HqRelocationInitInput["departureOutcome"],
 ): HqDecisionHandlerResult {
   const site = ctx.sites.find((s) => s.environId === payload.destinationEnvironId);
   if (site === undefined) {
@@ -214,6 +217,10 @@ export function handleHqInitiateRelocation(
     };
   }
   const initInput: HqRelocationInitInput = {
+    ...transport,
+    attemptBreakOffOnDeparture: payload.attemptBreakOffOnDeparture ?? false,
+    attemptBreakOffOnArrival: payload.attemptBreakOffOnArrival ?? false,
+    interSystem: ctx.originSystemId !== undefined && ctx.originSystemId !== site.systemId,
     destination: site,
     transportId: transport.transportId,
     pilotId: transport.pilotId,
@@ -223,12 +230,13 @@ export function handleHqInitiateRelocation(
     currentTurn: ctx.currentTurn,
     currentPlayerTurnOrdinal: ctx.currentPlayerTurnOrdinal,
     isStartOfInsurgentCharacterMovement: ctx.isStartOfInsurgentCharacterMovement,
-    departureDetected,
+    departureOutcome,
     destinationReachableByTransport: isDestinationReachableByTransport(transport, site),
   };
-  const err = validateHqRelocationInit(state, initInput);
+  const funded = ctx.availableBalance === undefined ? state : { ...state, insurgentPrivateBalance: ctx.availableBalance };
+  const err = validateHqRelocationInit(funded, initInput);
   if (err !== null) return err;
-  const res = initiateHqRelocation(state, initInput);
+  const res = initiateHqRelocation(funded, initInput);
   if (!res.ok) return res;
   return { ok: true, state: res.state, detail: res };
 }
@@ -253,7 +261,9 @@ export function handleHqSweep(
   if (group === undefined) {
     return { ok: false, code: "INVALID_SEARCH_GROUP", message: "Search group not found in environ." };
   }
+  const defenders = ctx.defendingInsurgentMilitaryByEnviron?.[site.environId];
   const sweepInput = {
+    ...(defenders === undefined ? {} : { defendingInsurgentMilitary: defenders }),
     site,
     mode: group.mode,
     searcherIds: group.searcherIds,

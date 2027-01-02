@@ -1645,7 +1645,7 @@ test("R-P2-13, R-P2-15 & R-P2-16: Orbital detection doubly_suppressed restrictio
     currentTurn: 1,
     currentPlayerTurnOrdinal: 1,
     isStartOfInsurgentCharacterMovement: true,
-    departureDetected: false,
+    departureOutcome: { kind: "undetected" },
   });
   assert.equal(relocFail.ok, false);
 

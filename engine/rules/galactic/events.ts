@@ -1510,6 +1510,11 @@ export function evaluateGalacticCondition(
           getEffectiveGalacticOperativeStat(op, "leadership") > 0,
       );
     }
+    case "sovereign_eligible":
+      return false;
+    case "friendly_prisoner_in_orbit":
+      return scopedPlanetId !== undefined && Object.values(state.operatives).some(op =>
+        op.role === actorRole && op.lane === "prisoner" && op.planetId === scopedPlanetId && op.environId === null);
     case "friendly_prisoner_present":
       if (condition.scope === "environ" && scope?.environId === undefined) {
         return false;

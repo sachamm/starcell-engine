@@ -121,15 +121,11 @@ export interface BonusDrawFormula {
   readonly terms: readonly BonusTerm[];
 }
 
-// Separate until the legacy exhaustive consumers migrate together.
-export type ProvinceCondition =
-  | Exclude<Condition, { kind: "not" | "all_of" | "any_of" }>
-  | { readonly kind: "sovereign_eligible" }
-  | { readonly kind: "friendly_prisoner_in_orbit" }
-  | { readonly kind: "not"; readonly condition: ProvinceCondition }
-  | { readonly kind: "all_of" | "any_of"; readonly conditions: readonly ProvinceCondition[] };
+export type ProvinceCondition = Condition;
 
 export type Condition =
+  | { readonly kind: "sovereign_eligible" }
+  | { readonly kind: "friendly_prisoner_in_orbit" }
   | { readonly kind: "actor_role"; readonly role: Role }
   | { readonly kind: "actor_kind"; readonly is: "operative_group" | "camp" }
   | { readonly kind: "planet_control_state"; readonly states: readonly PlanetControlState[] }
@@ -617,6 +613,7 @@ export interface UnitTemplateDef {
   readonly spaceCapable?: boolean;
   readonly provinceOverrides?: ProvinceUnitOverrides;
   readonly recruitmentSources?: readonly (
+    | "setup" | "turn_fp" | "local_rebellion" | "sovereign_local"
     | "hq_only"
     | "resource_track"
     | "force_points"
@@ -628,12 +625,8 @@ export interface UnitTemplateDef {
   };
 }
 
-export type ProvinceRecruitmentSource = NonNullable<UnitTemplateDef["recruitmentSources"]>[number]
-  | "setup" | "turn_fp" | "local_rebellion" | "sovereign_local";
-
-export type ProvinceUnitTemplateDef = Omit<UnitTemplateDef, "recruitmentSources"> & {
-  readonly recruitmentSources?: readonly ProvinceRecruitmentSource[];
-};
+export type ProvinceRecruitmentSource = NonNullable<UnitTemplateDef["recruitmentSources"]>[number];
+export type ProvinceUnitTemplateDef = UnitTemplateDef;
 
 export type ProvinceUnitOverrides = Partial<Pick<UnitTemplateDef,
   | "unitClass" | "environCombat" | "spaceCombat" | "forcePointCost" | "navigationRating"
@@ -799,6 +792,19 @@ export interface ReinforcementDef {
 }
 
 export type InstantVictoryPredicate =
+  | {
+      readonly kind: "multi_named_planets_plus_others_controlled";
+      readonly role: Role;
+      readonly planetIds: readonly PlanetId[];
+      readonly otherCount: number;
+    }
+  | {
+      readonly kind: "active_military_unit_count";
+      readonly role: Role;
+      readonly op: "eq" | "gte" | "lte";
+      readonly count: number;
+      readonly includeSpecialists?: boolean;
+    }
   | { readonly kind: "all_of"; readonly predicates: readonly InstantVictoryPredicate[] }
   | { readonly kind: "any_of"; readonly predicates: readonly InstantVictoryPredicate[] }
   | { readonly kind: "any_planet_controlled"; readonly role: Role }
@@ -1028,19 +1034,4 @@ export interface CampaignPack {
   readonly scenarios: readonly ScenarioDef[];
 }
 
-export type ProvinceInstantVictoryPredicate =
-  | Exclude<InstantVictoryPredicate, { kind: "all_of" | "any_of" }>
-  | { readonly kind: "all_of" | "any_of"; readonly predicates: readonly ProvinceInstantVictoryPredicate[] }
-  | {
-      readonly kind: "multi_named_planets_plus_others_controlled";
-      readonly role: Role;
-      readonly planetIds: readonly PlanetId[];
-      readonly otherCount: number;
-    }
-  | {
-      readonly kind: "active_military_unit_count";
-      readonly role: Role;
-      readonly op: "eq" | "gte" | "lte";
-      readonly count: number;
-      readonly includeSpecialists?: boolean;
-    };
+export type ProvinceInstantVictoryPredicate = InstantVictoryPredicate;
