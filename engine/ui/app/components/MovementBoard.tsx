@@ -1,6 +1,8 @@
+import { resolveCharacterDefById } from "../../../core/character-resolve.js";
 import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/client.js";
 import type { ObservedOperative } from "../../../core/projection/types.js";
 import type { CharacterDef, TransportDef } from "../../../core/campaign.js";
+import { computeEvasionRating } from "../../../rules/queries/tables.js";
 import {
   forecastDestinationMissions,
   type DestinationMissionForecast,
@@ -27,8 +29,8 @@ export function computeEffectiveEvasion(
   pilot: CharacterDef | undefined,
   damaged = false,
 ): number {
-  const nav = pilot?.navigation ?? 1;
-  const base = ship.ignorePilotNavCap ? ship.maneuver : Math.min(ship.maneuver, nav);
+  const nav = Math.max(1, pilot?.navigation ?? 1);
+  const base = computeEvasionRating(ship.maneuver, nav, ship.ignorePilotNavCap === true);
   return Math.max(1, base - (damaged ? 1 : 0));
 }
 
@@ -48,7 +50,7 @@ export function moverForRoute(
     case "transport": {
       const ship = catalog.transports.find(t => t.id === data["transportId"]);
       const pilotId = typeof data["pilotId"] === "string" ? data["pilotId"] : undefined;
-      const pilot = pilotId ? catalog.characters.find(c => c.id === pilotId) : undefined;
+      const pilot = pilotId ? resolveCharacterDefById(catalog, pilotId) : undefined;
       const obsOp = pilotId ? obsEnv?.operatives.find(o => o.id === pilotId) : undefined;
       if (ship) {
         return {
@@ -67,7 +69,7 @@ export function moverForRoute(
     case "foot": {
       const walkers = data["passengerIds"];
       const opId = Array.isArray(walkers) && typeof walkers[0] === "string" ? walkers[0] : undefined;
-      const op = opId ? catalog.characters.find(c => c.id === opId) : undefined;
+      const op = opId ? resolveCharacterDefById(catalog, opId) : undefined;
       const obsOp = opId ? obsEnv?.operatives.find(o => o.id === opId) : undefined;
       if (op) {
         return {
@@ -195,11 +197,11 @@ export function moveDestinationDetail(
   const movingOps = extractMovingOperativeIds(data, prompt);
   if (movingOps.length > 0 || mode !== "military_escort") {
     const forecast = forecastDestinationMissions(observed, catalog, destId, movingOps);
-    if (forecast && forecast.eligible.length > 0) {
-      const top = forecast.eligible
-        .slice(0, 4)
-        .map(m => `${m.code} ${m.hitChancePct}%`)
-        .join(" · ");
+    if (forecast && (forecast.eligible.length > 0 || forecast.unknown.length > 0)) {
+      const top = [
+        ...forecast.eligible.slice(0, 4).map(m => `${m.code} ${m.hitChancePct}%`),
+        ...forecast.unknown.slice(0, 2).map(m => `${m.code} Unknown`),
+      ].join(" · ");
       parts.push(`Missions: ${top}`);
     }
   }
@@ -242,6 +244,7 @@ export function DestinationMissionForecastCard({
           {forecast.eligible.map((item) => {
             const tone =
               item.hitChancePct >= 65 ? "high" : item.hitChancePct >= 40 ? "mid" : "low";
+            const unitLabel = item.drawMode === "dice_table" ? "dice outcomes" : "cards";
             return (
               <li key={item.code} class="sp-move-forecast-item">
                 <div class="sp-move-forecast-row">
@@ -252,7 +255,7 @@ export function DestinationMissionForecastCard({
                       {item.baseDraws} base
                       {item.bonusDraws > 0 ? ` + ${item.bonusDraws} bonus` : ""}
                       {" · "}
-                      {item.deckMatches}/{item.deckTotal} cards
+                      {item.deckMatches}/{item.deckTotal} {unitLabel}
                       {item.note ? ` · ${item.note}` : ""}
                     </small>
                   </span>
@@ -267,36 +270,58 @@ export function DestinationMissionForecastCard({
             );
           })}
         </ul>
-      ) : (
+      ) : forecast.unknown.length === 0 ? (
         <p class="sp-muted">No missions eligible with this group at this location.</p>
+      ) : null}
+
+      {forecast.unknown.length > 0 && (
+        <ul class="sp-move-forecast-list sp-move-unknown-list" data-testid="move-forecast-unknown">
+          {forecast.unknown.map((item) => (
+            <li key={item.code} class="sp-move-forecast-item">
+              <div class="sp-move-forecast-row">
+                <b class="sp-mission-code-badge">{item.code}</b>
+                <span class="sp-move-forecast-name">
+                  <strong>{item.name}</strong>
+                  <small>{item.drawMode === "dice_table" ? "36-row dice table" : "Action deck"}</small>
+                </span>
+                <span class="sp-move-forecast-pct" data-tone="low">
+                  {item.reason}
+                </span>
+              </div>
+            </li>
+          ))}
+        </ul>
       )}
 
       {forecast.blocked.length > 0 && (
         <details class="sp-move-forecast-blocked">
           <summary>Unavailable here ({forecast.blocked.length})</summary>
           <ul class="sp-move-forecast-list sp-move-blocked-list">
-            {forecast.blocked.map((item) => (
-              <li key={item.code} class="sp-move-forecast-item sp-move-blocked-item">
-                <div class="sp-move-forecast-row">
-                  <b class="sp-mission-code-badge">{item.code}</b>
-                  <span class="sp-move-forecast-name">
-                    <strong>{item.name}</strong>
-                    <small>
-                      {item.baseDraws} base
-                      {item.bonusDraws > 0 ? ` + ${item.bonusDraws} bonus` : ""}
-                      {" · "}
-                      {item.deckMatches}/{item.deckTotal} cards
-                    </small>
-                    <small class="sp-move-blocked-reason">
-                      {item.blockedReason ?? "Unavailable"}
-                    </small>
-                  </span>
-                  <span class="sp-move-forecast-pct" data-tone="low">
-                    ~{item.hitChancePct}%
-                  </span>
-                </div>
-              </li>
-            ))}
+            {forecast.blocked.map((item) => {
+              const unitLabel = item.drawMode === "dice_table" ? "dice outcomes" : "cards";
+              return (
+                <li key={item.code} class="sp-move-forecast-item sp-move-blocked-item">
+                  <div class="sp-move-forecast-row">
+                    <b class="sp-mission-code-badge">{item.code}</b>
+                    <span class="sp-move-forecast-name">
+                      <strong>{item.name}</strong>
+                      <small>
+                        {item.baseDraws} base
+                        {item.bonusDraws > 0 ? ` + ${item.bonusDraws} bonus` : ""}
+                        {" · "}
+                        {item.deckMatches}/{item.deckTotal} {unitLabel}
+                      </small>
+                      <small class="sp-move-blocked-reason">
+                        {item.blockedReason ?? "Unavailable"}
+                      </small>
+                    </span>
+                    <span class="sp-move-forecast-pct" data-tone="low">
+                      ~{item.hitChancePct}%
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         </details>
       )}
@@ -357,7 +382,14 @@ export function ShipPilotSummary({
             <strong>{ship.name}</strong>
             <span class="sp-ship-specs">
               <span class="sp-spec-chip">MAN <b>{ship.maneuver}</b></span>
-              <span class="sp-spec-chip sp-spec-eva" title={ship.ignorePilotNavCap ? "Ignores pilot Navigation cap" : "min(Ship Maneuver, Pilot Navigation)"}>
+              <span
+                class="sp-spec-chip sp-spec-eva"
+                title={
+                  ship.ignorePilotNavCap
+                    ? "Evasion = Ship Maneuver + Pilot Navigation"
+                    : "Evasion = min(Maneuver, Navigation + 1) + min(Navigation, Maneuver + 1)"
+                }
+              >
                 EVA <b>{evasion}</b>
               </span>
               <span class="sp-spec-chip">{seatsText ?? `${ship.passengers} seats`}</span>
@@ -391,7 +423,7 @@ export function LandingManifest({
   const ctx = prompt.context;
   const leadShip = catalog.transports.find(t => t.id === ctx["transportId"]);
   const leadPilotId = typeof ctx["pilotId"] === "string" ? ctx["pilotId"] : null;
-  const leadPilot = leadPilotId ? catalog.characters.find(c => c.id === leadPilotId) : undefined;
+  const leadPilot = leadPilotId ? resolveCharacterDefById(catalog, leadPilotId) : undefined;
   const memberIds = Array.isArray(ctx["memberIds"])
     ? (ctx["memberIds"] as unknown[]).filter((id): id is string => typeof id === "string")
     : [];
@@ -432,7 +464,7 @@ export function LandingManifest({
           <small class="sp-crew-kicker">Passengers aboard {leadShip?.name ?? "lead ship"}</small>
           <div class="sp-crew-chips">
             {passengerIds.map(id => {
-              const op = catalog.characters.find(c => c.id === id);
+              const op = resolveCharacterDefById(catalog, id);
               if (!op) return null;
               const portrait = op.assetRefs?.portrait ? assetMap[op.assetRefs.portrait] : undefined;
               return (
@@ -451,7 +483,7 @@ export function LandingManifest({
           <small class="sp-crew-kicker">Additional arriving flights (separate detection checks)</small>
           <div class="sp-crew-chips">
             {arrivals.map((rec, idx) => {
-              const op = rec.operativeId ? catalog.characters.find(c => c.id === rec.operativeId) : undefined;
+              const op = rec.operativeId ? resolveCharacterDefById(catalog, rec.operativeId) : undefined;
               const ship = rec.transportId && !grounded.includes(rec.transportId)
                 ? catalog.transports.find(t => t.id === rec.transportId)
                 : undefined;

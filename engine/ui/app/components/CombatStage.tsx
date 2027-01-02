@@ -1,4 +1,5 @@
 import { useMemo } from "preact/hooks";
+import { resolveCharacterDef } from "../../../core/character-resolve.js";
 import type {
   EventLogEntry,
   ObservedState,
@@ -112,7 +113,7 @@ function OperativeFighterRow({
   readonly catalog: PublicCatalog;
   readonly assetMap: Readonly<Record<string, string>>;
 }) {
-  const def = catalog.characters.find(c => c.id === op.id);
+  const def = resolveCharacterDef(catalog, op);
   const portrait = def?.assetRefs?.portrait ? assetMap[def.assetRefs.portrait] : undefined;
   const end = def?.endurance ?? 3;
   const cmb = def?.combat ?? 2;
@@ -205,7 +206,7 @@ function MilitarySideColumn({
       {leaders.length > 0 && (
         <div class="sp-combat-leaders">
           {leaders.map(leader => {
-            const def = catalog.characters.find(c => c.id === leader.id);
+            const def = resolveCharacterDef(catalog, leader);
             const portrait = def?.assetRefs?.portrait ? assetMap[def.assetRefs.portrait] : undefined;
             return (
               <span key={leader.id} class="sp-leader-badge">

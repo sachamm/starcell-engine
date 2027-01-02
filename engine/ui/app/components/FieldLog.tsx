@@ -2,9 +2,20 @@ import { useMemo, useState } from "preact/hooks";
 import { buildFieldLog, eventTopics, type HistoryEntry } from "../../view-model/field-log.js";
 import type { RightPanelProps } from "./RightPanel.js";
 
-type Props = Pick<RightPanelProps, "catalog" | "observed" | "playbackLog" | "seededEvents" | "onLocate">;
+export type AnnouncementVerbosity = "minimal" | "standard" | "verbose";
 
-export function FieldLog({ catalog, observed, playbackLog, seededEvents, onLocate }: Props) {
+type Props = Pick<RightPanelProps, "catalog" | "observed" | "playbackLog" | "seededEvents" | "onLocate"> & {
+  readonly announcementVerbosity?: AnnouncementVerbosity;
+};
+
+export function FieldLog({
+  catalog,
+  observed,
+  playbackLog,
+  seededEvents,
+  onLocate,
+  announcementVerbosity = "standard",
+}: Props) {
   const entries = useMemo(() => buildFieldLog(observed, catalog, seededEvents, playbackLog),
     [catalog, observed, seededEvents, playbackLog]);
   const [query, setQuery] = useState("");
@@ -36,7 +47,15 @@ export function FieldLog({ catalog, observed, playbackLog, seededEvents, onLocat
   return (
     <section class="sp-section sp-history" aria-label="Causal Event Log">
       <header class="sp-record-tools">
-        <h2>Event log <small aria-live="polite">{count === entries.length ? count : `${count} of ${entries.length}`}</small></h2>
+        <h2>
+          Event log{" "}
+          <small
+            aria-live={announcementVerbosity === "minimal" ? "off" : "polite"}
+            aria-atomic={announcementVerbosity === "verbose" ? "true" : undefined}
+          >
+            {count === entries.length ? count : `${count} of ${entries.length}`}
+          </small>
+        </h2>
         {entries.length > 0 && (
           <>
             <input type="search" aria-label="Search event log" placeholder="Find an event, place or name"

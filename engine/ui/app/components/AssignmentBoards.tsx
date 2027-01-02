@@ -1,5 +1,6 @@
 import { Portrait } from "./Artwork.js";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { resolveCharacterDefById } from "../../../core/character-resolve.js";
 import type { StatKey } from "../../../core/campaign.js";
 import type { ObservedState, PublicCatalog, VisiblePrompt } from "../../../core/client.js";
 import type { ActionBuilder, DecisionOptions } from "../../../rules/legal/types.js";
@@ -23,7 +24,7 @@ interface Common {
 }
 
 function names(catalog: PublicCatalog, ids: readonly string[]) {
-  return ids.map(id => catalog.characters.find(c => c.id === id)?.name ?? "Operative").join(", ");
+  return ids.map(id => resolveCharacterDefById(catalog, id)?.name ?? "Operative").join(", ");
 }
 
 function place(catalog: PublicCatalog, id: unknown) {
@@ -42,7 +43,7 @@ function Operative({
   assetMap,
   highlightStats,
 }: Pick<Common, "catalog" | "assetMap"> & { id: string; highlightStats?: readonly StatKey[] | undefined }) {
-  const op = catalog.characters.find(c => c.id === id);
+  const op = resolveCharacterDefById(catalog, id);
   if (!op) return <>Operative</>;
   const portrait = op.assetRefs?.portrait && assetMap[op.assetRefs.portrait];
   const stats: readonly (readonly [StatKey, string, number])[] = [
@@ -162,7 +163,7 @@ export function BoardingParty(props: Common & { observed: ObservedState; prompt:
   const ship = catalog.transports.find(t => t.id === draft["transportId"]);
   const pilot = draft["pilotId"];
   if (!ship || typeof pilot !== "string") return null;
-  const pilotDef = catalog.characters.find(c => c.id === pilot);
+  const pilotDef = resolveCharacterDefById(catalog, pilot);
   const originEnv = typeof draft["originEnvironId"] === "string"
     ? observed.planets?.flatMap(p => p.environs).find(e => e.id === draft["originEnvironId"])
     : undefined;
@@ -231,7 +232,12 @@ export function MissionTeam(props: Common & {
         move={(id, add) => setTeam(add ? [...team, id] : team.filter(m => m !== id))}
         lead={id => setTeam([id, ...team.filter(m => m !== id)])} />
       <div role="status">
-        {team.length > 0 && !ready && <p class="sp-assignment-warning">{result.commitDisabledReason}</p>}
+        {team.length > 0 && !ready && (
+          <p class="sp-assignment-warning">
+            <span class="sp-alert-icon" aria-hidden="true">!</span>{" "}
+            <span>{result.commitDisabledReason ?? "Select an eligible mission team before continuing."}</span>
+          </p>
+        )}
       </div>
       <button type="button" class="sp-add-team" disabled={props.locked || !ready}
         onClick={() => choose("custom_team", names(catalog, team),
