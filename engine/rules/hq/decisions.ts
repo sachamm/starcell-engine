@@ -21,6 +21,7 @@ import type {
   HqSiteCandidate,
   HqState,
   HqSweepMode,
+  HqSweepInput,
 } from "./types.js";
 
 export const HQ_DECISION_KINDS: readonly HqDecisionKind[] = Object.freeze([
@@ -71,6 +72,7 @@ function isDestinationReachableByTransport(
 }
 
 export interface HqSweepLegalContext {
+  readonly tableOverrides?: HqSweepInput["tableOverrides"];
   readonly defendingInsurgentMilitaryByEnviron?: Readonly<Record<EnvironId, number>>;
   readonly sites: readonly HqSiteCandidate[];
   readonly isHegemonyOpposingSearchPhase: boolean;
@@ -80,6 +82,7 @@ export interface HqSweepLegalContext {
       readonly {
         readonly mode: HqSweepMode;
         readonly searcherIds: readonly EntityId[];
+        readonly declaredItemIds?: readonly EntityId[];
         readonly rawSearchStrength: number;
         readonly alreadySearched: boolean;
       }[]
@@ -143,7 +146,13 @@ export function buildLegalHqRelocations(
       if (!isDestinationReachableByTransport(transport, site)) continue;
       actions.push(
         Object.freeze({
+          relocate: true,
+          destinationPlanetId: site.planetId,
           destinationEnvironId: site.environId,
+          ...(transport.attemptBreakOffOnDeparture !== undefined &&
+            { attemptBreakOffOnDeparture: transport.attemptBreakOffOnDeparture }),
+          ...(transport.attemptBreakOffOnArrival !== undefined &&
+            { attemptBreakOffOnArrival: transport.attemptBreakOffOnArrival }),
           transportId: transport.transportId,
           pilotId: transport.pilotId,
         }),
@@ -170,7 +179,8 @@ export function buildLegalHqSweeps(
         Object.freeze({
           environId: site.environId,
           mode: group.mode,
-          searcherIds: Object.freeze([...group.searcherIds]),
+          ...(group.mode === "character" && { operativeIds: Object.freeze([...group.searcherIds]),
+            ...(group.declaredItemIds && { declaredItemIds: group.declaredItemIds }) }),
         }),
       );
     }
@@ -205,6 +215,9 @@ export function handleHqInitiateRelocation(
       code: "UNKNOWN_ENVIRON",
       message: `Unknown destination environ ${payload.destinationEnvironId}.`,
     };
+  }
+  if (payload.destinationPlanetId !== undefined && payload.destinationPlanetId !== site.planetId) {
+    return { ok: false, code: "INVALID_DESTINATION", message: "Destination planet and environ do not match." };
   }
   const transport = ctx.transports.find(
     (t) => t.transportId === payload.transportId && t.pilotId === payload.pilotId,
@@ -243,7 +256,7 @@ export function handleHqInitiateRelocation(
 
 export function handleHqSweep(
   state: HqState,
-  payload: HqDecisionPayloadMap["hq.sweep"],
+  payload: HqDecisionPayloadMap["hq.sweep"] & { readonly searcherIds?: readonly EntityId[] },
   ctx: HqSweepLegalContext,
   die?: number,
 ): HqDecisionHandlerResult {
@@ -251,18 +264,30 @@ export function handleHqSweep(
   if (site === undefined) {
     return { ok: false, code: "UNKNOWN_ENVIRON", message: `Unknown environ ${payload.environId}.` };
   }
+  if (payload.mode === "military" && (payload.operativeIds !== undefined || payload.declaredItemIds?.length ||
+      payload.searcherIds !== undefined)) {
+    return { ok: false, code: "INVALID_SEARCH_GROUP", message: "Military sweeps commit only surface units." };
+  }
+  const ids = payload.operativeIds ?? payload.searcherIds ?? [];
+  const items = payload.declaredItemIds ?? [];
+  if (new Set(ids).size !== ids.length || new Set(items).size !== items.length) {
+    return { ok: false, code: "INVALID_SEARCH_GROUP", message: "Duplicate participant or declaration." };
+  }
   const groups = ctx.searchGroupsByEnviron[payload.environId] ?? [];
   const group = groups.find(
     (g) =>
       g.mode === payload.mode &&
-      g.searcherIds.length === payload.searcherIds.length &&
-      g.searcherIds.every((id, idx) => id === payload.searcherIds[idx]),
+      (g.mode === "military" || (g.searcherIds.length === ids.length &&
+        g.searcherIds.every(id => ids.includes(id)) && items.length === (g.declaredItemIds?.length ?? 0) &&
+        g.declaredItemIds?.every(id => items.includes(id)) !== false)),
   );
   if (group === undefined) {
     return { ok: false, code: "INVALID_SEARCH_GROUP", message: "Search group not found in environ." };
   }
   const defenders = ctx.defendingInsurgentMilitaryByEnviron?.[site.environId];
   const sweepInput = {
+    ...(ctx.tableOverrides && { tableOverrides: ctx.tableOverrides }),
+    declaredItemIds: items,
     ...(defenders === undefined ? {} : { defendingInsurgentMilitary: defenders }),
     site,
     mode: group.mode,

@@ -93,6 +93,8 @@ export interface HqState {
   readonly interruptionCooldownPlayerTurns: number;
   readonly excludedPlanetIds: readonly PlanetId[];
   readonly intelGainCount: number;
+  readonly archivedHqFacts?: readonly HqImmutableFact[];
+  readonly hqFactDigest?: ReturnType<typeof import("../queries/hq-facts.js").hqFactDigest>;
   readonly hegemonyImmutableFacts: readonly HqImmutableFact[];
   readonly insurgentPrivateBalance: number;
   readonly hqOriginDeploymentsProhibited: boolean;
@@ -206,6 +208,8 @@ export interface HqCheckpointResult {
 export type HqSweepMode = "character" | "military";
 
 export interface HqSweepInput {
+  readonly tableOverrides?: Partial<import("../../core/config.js").RuleTableMap>;
+  readonly declaredItemIds?: readonly EntityId[];
   readonly defendingInsurgentMilitary?: number;
   readonly site: HqSiteCandidate;
   readonly mode: HqSweepMode;
@@ -241,6 +245,8 @@ export interface HqDecisionPayloadMap {
     readonly environId: EnvironId;
   };
   readonly "hq.initiateRelocation": {
+    readonly relocate?: true;
+    readonly destinationPlanetId?: PlanetId;
     readonly attemptBreakOffOnDeparture?: boolean;
     readonly attemptBreakOffOnArrival?: boolean;
     readonly destinationEnvironId: EnvironId;
@@ -250,7 +256,8 @@ export interface HqDecisionPayloadMap {
   readonly "hq.sweep": {
     readonly environId: EnvironId;
     readonly mode: HqSweepMode;
-    readonly searcherIds: readonly EntityId[];
+    readonly operativeIds?: readonly OperativeId[];
+    readonly declaredItemIds?: readonly EntityId[];
   };
 }
 
