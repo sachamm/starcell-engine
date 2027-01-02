@@ -57,7 +57,7 @@ type EconomyView = NonNullable<ObservedStateV2["economy"]> & {
 };
 type ProvinceView = ObservedStateV2 & Pick<RulesProvinceState,
   "currentTurnAccrualByRole" | "hqSearchGroupsUsedThisPhase" | "searchersConsumedThisPhase" |
-  "concealedNav2DeclaredThisSegment"> & { readonly economy?: EconomyView };
+  "closedHqSweepEnvironIds" | "concealedNav2DeclaredThisSegment"> & { readonly economy?: EconomyView };
 
 function computeMaxFeasibleLossRemoval(strengths: readonly number[], ceiling: number): number {
   const reachable = new Uint8Array(ceiling + 1);
@@ -274,6 +274,9 @@ function provinceState(obs: ProvinceView, rules: PublicRules, unitPoolRemaining:
     hqSearchGroupsUsedThisPhase: obs.hqSearchGroupsUsedThisPhase ?? (obs.resolvedSearchKeys ?? [])
       .filter(k => k.includes("::hq_sweep::")).map(k => k.replace("::hq_sweep::", "::")),
     searchersConsumedThisPhase: obs.searchersConsumedThisPhase ?? obs.consumedSearcherIds ?? [],
+    ...(obs.closedHqSweepEnvironIds !== undefined
+      ? { closedHqSweepEnvironIds: [...obs.closedHqSweepEnvironIds] }
+      : {}),
     ...(combat && pick(combat, ["consecutiveNonProgressRounds", "frozenParticipantBonuses"])),
     ...(roster && { pendingOffMapRoster: deepCloneJson({ insurgent: roster.insurgent ?? empty, hegemony: roster.hegemony ?? empty }) }),
     ...(obs.pendingOffMapEntryByRole && { pendingOffMapEntryByRole:
@@ -451,7 +454,7 @@ function projectProvince(state: RulesState, role: Role, counts: boolean): Partia
   if (original) {
     Object.assign(out, pick(p, ["ownerUnplacedOrOffMapFixedCounts", "ownerUnplacedFixedAffinities", "replayFloorObsSeq"]));
     for (const k of ["concealedNav2DeclaredThisSegment", "hqSearchGroupsUsedThisPhase", "searchersConsumedThisPhase",
-      "currentTurnAccrualByRole"] as const) if (has(k)) Object.assign(out, pick(p, [k]));
+      "closedHqSweepEnvironIds", "currentTurnAccrualByRole"] as const) if (has(k)) Object.assign(out, pick(p, [k]));
   }
   if (p.inoperativePossessionIds) Object.assign(out, { inoperativePossessionIds: original ? p.inoperativePossessionIds.slice() : [] });
   if (p.itemRespondOptOutsByRole) Object.assign(out, { itemRespondOptOutsByRole: select(p.itemRespondOptOutsByRole) });

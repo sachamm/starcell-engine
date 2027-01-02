@@ -1708,7 +1708,7 @@ export function step<S extends RulesState>(state: S, action: ActionPayload, chan
       repairedPossessionIdsThisTurn: [], openFleetBattleFoughtPlanetIds: [] }),
     ...(next.turn !== state.turn && { pdbUpgradesThisTurn: {} }),
     ...(state.phase === "control_checkpoint_cleanup" && { currentTurnAccrualByRole: {} }),
-    hqSearchGroupsUsedThisPhase: [], searchersConsumedThisPhase: [],
+    hqSearchGroupsUsedThisPhase: [], searchersConsumedThisPhase: [], closedHqSweepEnvironIds: [],
     ...(phase !== "active_missions" && { missionSelectionContinuation: null }) } };
   if (phase === "reinforcements_and_fp") {
     const role = next.activeTurnRole;

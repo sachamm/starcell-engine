@@ -125,6 +125,7 @@ export interface RulesProvinceState {
   readonly concealedNav2DeclaredThisSegment?: boolean | null;
   readonly hqSearchGroupsUsedThisPhase?: readonly string[];
   readonly searchersConsumedThisPhase?: readonly OperativeId[];
+  readonly closedHqSweepEnvironIds?: readonly EnvironId[];
   readonly retiredSubstituteCountByRole?: Readonly<Record<Role, number>>;
   readonly currentTurnAccrualByRole?: Partial<Record<Role, number>>;
   readonly pdbUpgradesThisTurn?: Readonly<Record<PlanetId, number>>;

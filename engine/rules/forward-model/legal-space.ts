@@ -1196,7 +1196,10 @@ function provincePrompt(obs: ObservedStateV2, rules: PublicRules, prompt: Active
   const view = { ...obs, turnContext: { activeTurnRole: obs.activeTurnRole },
     searchersConsumedThisPhase: [...consumed], eliminatedOperativeCountsByRole: obs.eliminatedOperativesByRole,
     hqSearchGroupsUsedThisPhase: [...strings((obs as unknown as Draft)["hqSearchGroupsUsedThisPhase"]),
-      ...obs.resolvedSearchKeys?.filter(k => k.includes("::hq_sweep::")).map(k => k.replace("::hq_sweep::", "::")) ?? []] } as unknown as ObservedState;
+      ...obs.resolvedSearchKeys?.filter(k => k.includes("::hq_sweep::")).map(k => k.replace("::hq_sweep::", "::")) ?? []],
+    ...(obs.closedHqSweepEnvironIds !== undefined
+      ? { closedHqSweepEnvironIds: [...obs.closedHqSweepEnvironIds] }
+      : {}) } as unknown as ObservedState;
   const legal = createIntentKernel().legalFor(view, { kind, role, promptId: "", context: ctx }, catalog);
   if (legal.mode === "enumerated") return wrapLegacyLegalActionSet(legal);
   const builder = legal.builder;
