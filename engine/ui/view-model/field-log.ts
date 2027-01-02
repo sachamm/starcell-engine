@@ -1,9 +1,10 @@
 import type { EventLogEntry, ObservedState, PublicCatalog, Role } from "../../core/client.js";
+import { resolveCharacterDefById } from "../../core/character-resolve.js";
 import { DECISION_COPY } from "./decision-presentation.js";
 import { resolveBeatDisplaySummary, type PlaybackLogEntry } from "./playback.js";
 
 export const eventTopics = ["Movement", "Combat", "Missions", "Politics", "Personnel", "Other"] as const;
-type EventTopic = typeof eventTopics[number];
+export type EventTopic = typeof eventTopics[number];
 
 export interface HistoryEntry {
   readonly seq: number;
@@ -18,12 +19,42 @@ export interface HistoryEntry {
   readonly location: { planetId: string; environId: string; name: string; planetName: string } | null;
 }
 
-function topicFor(kind: string): EventTopic {
-  if (/combat|search|fire|loss_allocation|unit\.eliminated/.test(kind)) return "Combat";
-  if (/mission|camp|item\.|possession|roll_table/.test(kind)) return "Missions";
-  if (/planet|control|rebellion|pdb|intel_objective|game\./.test(kind)) return "Politics";
-  if (/move|detect|reaction|reinforcement|transport|setup/.test(kind)) return "Movement";
-  if (/operative|heal|prisoner|custody/.test(kind)) return "Personnel";
+export function topicFor(kind: string): EventTopic {
+  if (
+    /combat|search|fire|loss_allocation|losses\.|loss\.|unit\.eliminated|units\.eliminated|stack\.overflow|space\.battle|space\.raking_fire|space\.rakeFire|space\.fleet_detach|space\.fleetDetach|space\.allocateLosses|space\.combatPosture|space\.nameLeader|space\.declareBattle|landing\.blockade|landing\.determinedAssault|hq\.swept|hq\.sweep|military\.hq_sweep|military\.revealed|galactic\.orbital_strike|galactic\.atrocity/.test(
+      kind,
+    )
+  ) {
+    return "Combat";
+  }
+  if (
+    /mission|camp|item\.|possession|roll_table|reward\.|event\.|province\.repairPossession|province\.summonSovereign|province\.sovereign|province\.orbitalRescue|galactic\.special_quest|galactic\.secret|galactic\.archive|galactic\.intel|galactic\.resource_theft/.test(
+      kind,
+    )
+  ) {
+    return "Missions";
+  }
+  if (
+    /planet|control|rebellion|pdb|intel_objective|game\.|session\.concede|turn\.advanced|phase\.|action\.|resolution\.|province\.purchaseUnits|province\.upgradePdb|province\.pdb|province\.units_purchased|province\.domino|province\.fp|hq\.setup|hq\.disclosed|hq\.mandatory_disclosure|hq\.automatic_exclusions|hq\.destroyed|environ\.camp|units\.subverted|galactic\.taxation|galactic\.upkeep|galactic\.victory|galactic\.assignment|galactic\.stage|galactic\.subphase|galactic\.player_turn|galactic\.event|galactic\.pdb|galactic\.units_purchased|galactic\.withheld|galactic\.local_uprising|galactic\..*_checkpoint/.test(
+      kind,
+    )
+  ) {
+    return "Politics";
+  }
+  if (
+    /move|detect|reaction|reinforcement|transport|setup|ops\.reorganize|base\.detect|base\.fire|space\.|landing\.|province\.deployReinforcements|hq\.relocation|hq\.initiateRelocation|hq\.courier|galactic\.emergency/.test(
+      kind,
+    )
+  ) {
+    return "Movement";
+  }
+  if (
+    /operative|heal|prisoner|custody|ops\.prisoners|turn\.active_healing|turn\.natural_healing|turn\.heal|turn\.replaceTransport|turn\.elite_officer|galactic\.question_prisoner|sovereign\./.test(
+      kind,
+    )
+  ) {
+    return "Personnel";
+  }
   return "Other";
 }
 
@@ -48,7 +79,8 @@ export function buildFieldLog(
   const locations = new Map(planets.flatMap((planet) => planet.environs.map((env) =>
     [env.id, { planetId: planet.id, environId: env.id, name: env.name, planetName: planet.name }] as const)));
   const visible = new Set((observed.planets ?? []).flatMap((p) => p.environs.map((env) => env.id)));
-  const characters = new Map(catalog.characters.map((op) => [op.id, op.name]));
+  const resolveCharName = (opId: string): string | undefined =>
+    opId.length > 0 ? resolveCharacterDefById(catalog, opId)?.name : undefined;
   const ships = new Map(catalog.transports.map((ship) => [ship.id, ship.name]));
   const gear = new Map(catalog.possessions.map((item) => [item.id, item.name]));
   const summaries = new Map<number, string>();
@@ -64,7 +96,7 @@ export function buildFieldLog(
     const destination = locations.get(id("destinationEnvironId") || id("environId") || id("targetEnvironId"));
     const location = destination && visible.has(destination.environId) ? destination : null;
     const ship = ships.get(id("transportId"));
-    const owner = characters.get(id("ownerOperativeId"));
+    const owner = resolveCharName(id("ownerOperativeId"));
     const item = gear.get(id("possessionId"));
     const notes: string[] = [];
     let summary = resolveBeatDisplaySummary(kind, event.summary, data, catalog);
@@ -96,7 +128,7 @@ export function buildFieldLog(
       const party = data[kind === "movement.transport_landed" ? "survivorIds" : "operativeIds"];
       if (Array.isArray(party)) {
         for (const member of party) {
-          const name = typeof member === "string" && characters.get(member);
+          const name = typeof member === "string" ? resolveCharName(member) : undefined;
           if (name) notes.push(name);
         }
       }

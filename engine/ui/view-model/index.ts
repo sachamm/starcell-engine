@@ -38,6 +38,7 @@ export * from "./list-view.js";
 export * from "./live-decision.js";
 export * from "./odds-card.js";
 export * from "./playback.js";
+export * from "./public-belief-overlay.js";
 export * from "./rules-glossary.js";
 export * from "./save-slots.js";
 export * from "./solo-controller.js";

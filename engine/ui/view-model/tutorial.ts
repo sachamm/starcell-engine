@@ -5,6 +5,11 @@ import type {
   Role,
   VisiblePrompt,
 } from "../../core/client.js";
+import type { RulesTier } from "../../core/config.js";
+import {
+  ALTERNATE_CONTROL_CONVERSION_COPY,
+  isAlternateControlConversionEnabled,
+} from "./rules-glossary.js";
 
 /**
  * Pure, fog-of-war-safe 10-chapter Star System Guided Tutorial coach.
@@ -251,13 +256,46 @@ export interface TutorialState {
   readonly recapOffered: boolean;
 }
 
-export function createInitialTutorialState(enabled: boolean): TutorialState {
+export function isTutorialSupportedForTier(tier: RulesTier | undefined): boolean {
+  return tier === undefined || tier === "star_system";
+}
+
+export function getTutorialChapters(
+  catalog?: PublicCatalog | null,
+): readonly TutorialChapter[] {
+  const altConversion = isAlternateControlConversionEnabled(catalog?.ruleset);
+  if (!altConversion) {
+    return TUTORIAL_CHAPTERS;
+  }
+  return TUTORIAL_CHAPTERS.map((chapter) => {
+    if (chapter.id !== "lifecycle_victory") {
+      return chapter;
+    }
+    return {
+      ...chapter,
+      keyRule: `${ALTERNATE_CONTROL_CONVERSION_COPY}.`,
+      tipByRole: {
+        insurgent:
+          chapter.tipByRole?.insurgent ??
+          "Keep a close eye on the VP target in the top header — instant victories resolve before end-of-turn scoring!",
+        hegemony:
+          "Under VAR-OB-02, Defense Base status is ignored for control conversion — keep military units present to contest every uprising!",
+      },
+    };
+  });
+}
+
+export function createInitialTutorialState(
+  enabled: boolean,
+  tier?: RulesTier,
+): TutorialState {
+  const effectiveEnabled = enabled && isTutorialSupportedForTier(tier);
   return {
-    enabled,
+    enabled: effectiveEnabled,
     minimized: false,
     autoFollow: true,
     chapterIndex: 0,
-    visitedChapterIds: enabled ? [TUTORIAL_CHAPTERS[0]!.id] : [],
+    visitedChapterIds: effectiveEnabled ? [TUTORIAL_CHAPTERS[0]!.id] : [],
     completed: false,
     lessons: [],
     recapOffered: false,
@@ -349,6 +387,9 @@ export function buildLiveTutorialActionHint(
 ): string {
   if (observed === null || catalog === null) {
     return "Select an operation to begin your guided walkthrough.";
+  }
+  if (!isTutorialSupportedForTier(catalog.ruleset.tier)) {
+    return "Guided tutorial is available for Star System scenarios. Use the Rules Codex and Odds Card for Province and Galactic guidance.";
   }
   if (observed.phase === "game_over") {
     return "Match complete! Review the post-match debrief and step through your role-filtered Replay Scrubber.";
