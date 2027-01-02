@@ -16,10 +16,14 @@ import type {
 import { nextIntRouted, rollDieRouted } from "../../core/rng-adapter.js";
 import type { ActiveStatModifier, GameState, UnitState } from "../../core/state.js";
 import { canOperativeHoldPossession } from "../possessions/disposal.js";
+import { returnToProvincePool, withEconomy } from "../province/economy.js";
+import type { ProvinceBoard } from "../province/types.js";
+import { computeEnvironStackingUsage } from "../queries/stacking.js";
 import { isLoyaltyLocked, oppositeRole, shiftLoyaltyValue } from "../queries/tables.js";
 import { evaluateCondition } from "./conditions.js";
 import {
   addRevealGrant,
+  allocateCreationOrdinal,
   allocateId,
   appendDomainEvent,
   applyEnvironDetectionContagion,
@@ -752,26 +756,38 @@ function executeSingleEffect(
         }
       }
 
-      const nextUnits = { ...requireBoard(nextState).units };
+      const currentBoard = requireBoard(nextState);
       const events: DomainEvent[] = [];
-      for (const id of selectedIds) {
-        const u = nextUnits[id];
-        if (u === undefined) continue;
-        // RUL-19: Eliminated concealed units are revealed in the elimination event
-        nextUnits[id] = {
-          ...u,
-          status: "eliminated",
-          environId: null,
-          revealed: true,
-        };
+      if (currentBoard.province !== undefined) {
+        let nextProvinceBoard = currentBoard as ProvinceBoard;
+        for (const id of selectedIds) {
+          nextProvinceBoard = returnToProvincePool(nextProvinceBoard, id, campaign);
+        }
+        nextState = clearDanglingPrisonerGuards({
+          ...nextState,
+          board: nextProvinceBoard,
+        });
+      } else {
+        const nextUnits = { ...currentBoard.units };
+        for (const id of selectedIds) {
+          const u = nextUnits[id];
+          if (u === undefined) continue;
+          // RUL-19: Eliminated concealed units are revealed in the elimination event
+          nextUnits[id] = {
+            ...u,
+            status: "eliminated",
+            environId: null,
+            revealed: true,
+          };
+        }
+        nextState = clearDanglingPrisonerGuards({
+          ...nextState,
+          board: {
+            ...currentBoard,
+            units: nextUnits,
+          },
+        });
       }
-      nextState = clearDanglingPrisonerGuards({
-        ...nextState,
-        board: {
-          ...requireBoard(nextState),
-          units: nextUnits,
-        },
-      });
       for (const id of selectedIds) {
         const u = board.units[id]!;
         const ev = appendDomainEvent(nextState, "unit.eliminated", ctx.actorRole, "public", {
@@ -895,12 +911,7 @@ function executeSingleEffect(
       }
 
       let nextState = state;
-      const nextUnits = { ...board.units };
       const events: DomainEvent[] = [];
-
-      for (const u of chosenUnits) {
-        nextUnits[u.id] = { ...u, status: "eliminated", environId: null, revealed: true };
-      }
 
       // Find a matching insurgent unit template for spawn
       const spawnTemplate = campaign.units.find(
@@ -913,49 +924,133 @@ function executeSingleEffect(
       let spawnedUnitId: UnitId | null = null;
       let spawnedStatus: "on_map" | "withheld" = "on_map";
 
-      if (spawnTemplate !== undefined) {
-        const currentFriendlyCount = getUnitsInEnviron(board, ctx.environId, ctx.actorRole).length;
-        // onOverStack: "withhold"
-        spawnedStatus = currentFriendlyCount >= envDef.size ? "withheld" : "on_map";
-
-        // Reuse a pool unit if available, else allocate a new unit respecting pool limit
-        const poolUnit = Object.values(nextUnits).find(
-          (u) => u.status === "pool" && u.templateId === spawnTemplate.id && u.role === ctx.actorRole,
-        );
-        if (poolUnit !== undefined) {
-          spawnedUnitId = poolUnit.id;
-          nextUnits[poolUnit.id] = {
-            ...poolUnit,
-            status: spawnedStatus,
-            environId: spawnedStatus === "on_map" ? ctx.environId : null,
-            originEnvironId: ctx.environId,
-            revealed: true,
-          };
-        } else {
-          const alloc = allocateId(nextState, "entity", "u_subvert");
-          nextState = alloc.state;
-          spawnedUnitId = alloc.id;
-          nextUnits[alloc.id] = {
-            id: alloc.id,
-            templateId: spawnTemplate.id,
-            role: ctx.actorRole,
-            environId: spawnedStatus === "on_map" ? ctx.environId : null,
-            status: spawnedStatus,
-            originEnvironId: ctx.environId,
-            movedThisSegment: false,
-            reactedThisSegment: false,
-            revealed: true,
-          };
+      if (board.province !== undefined) {
+        const creationOrdinal = allocateCreationOrdinal(board);
+        let provinceBoard = board as ProvinceBoard;
+        for (const u of chosenUnits) {
+          provinceBoard = returnToProvincePool(provinceBoard, u.id, campaign);
         }
-      }
+        nextState = { ...nextState, board: provinceBoard };
 
-      nextState = clearDanglingPrisonerGuards({
-        ...nextState,
-        board: {
-          ...requireBoard(nextState),
-          units: nextUnits,
-        },
-      });
+        if (spawnTemplate !== undefined) {
+          const economy = provinceBoard.province.economy;
+          const availablePool =
+            economy.poolRemainingByTemplate[spawnTemplate.id] ??
+            economy.unitPoolRemaining?.[spawnTemplate.id] ??
+            0;
+          if (availablePool <= 0) {
+            spawnedStatus = "withheld";
+            const withheldEv = appendDomainEvent(
+              nextState,
+              "economy.subversionReplacementWithheld",
+              ctx.actorRole,
+              "public",
+              {
+                environId: ctx.environId,
+                unitTemplateId: spawnTemplate.id,
+                reason: "pool_exhausted",
+              },
+            );
+            nextState = withheldEv.state;
+            events.push(withheldEv.event);
+          } else {
+            const stackingUnits = Object.values(provinceBoard.units).map((u) => {
+              const unitClass = findUnitTemplateDef(campaign, u.templateId)?.unitClass;
+              return unitClass !== undefined ? { ...u, unitClass } : u;
+            });
+            const currentFriendlyUsage = computeEnvironStackingUsage(
+              stackingUnits,
+              ctx.environId,
+              ctx.actorRole,
+            );
+            // onOverStack: "withhold"
+            spawnedStatus = currentFriendlyUsage >= envDef.size ? "withheld" : "on_map";
+
+            const alloc = allocateId(nextState, "entity", "u_subvert");
+            nextState = alloc.state;
+            spawnedUnitId = alloc.id;
+            const allocBoard = requireBoard(nextState) as ProvinceBoard;
+            const nextUnits = {
+              ...allocBoard.units,
+              [alloc.id]: {
+                id: alloc.id,
+                templateId: spawnTemplate.id,
+                role: ctx.actorRole,
+                environId: spawnedStatus === "on_map" ? ctx.environId : null,
+                status: spawnedStatus,
+                originEnvironId: ctx.environId,
+                environAffinity: envDef.environType,
+                creationOrdinal,
+                movedThisSegment: false,
+                reactedThisSegment: false,
+                revealed: true,
+              },
+            };
+            const updatedBoard = withEconomy(
+              { ...allocBoard, units: nextUnits },
+              {
+                poolRemainingByTemplate: {
+                  ...allocBoard.province.economy.poolRemainingByTemplate,
+                  [spawnTemplate.id]: availablePool - 1,
+                },
+              },
+            );
+            nextState = { ...nextState, board: updatedBoard };
+          }
+        }
+
+        nextState = clearDanglingPrisonerGuards(nextState);
+      } else {
+        const nextUnits = { ...board.units };
+
+        for (const u of chosenUnits) {
+          nextUnits[u.id] = { ...u, status: "eliminated", environId: null, revealed: true };
+        }
+
+        if (spawnTemplate !== undefined) {
+          const currentFriendlyCount = getUnitsInEnviron(board, ctx.environId, ctx.actorRole).length;
+          // onOverStack: "withhold"
+          spawnedStatus = currentFriendlyCount >= envDef.size ? "withheld" : "on_map";
+
+          // Reuse a pool unit if available, else allocate a new unit respecting pool limit
+          const poolUnit = Object.values(nextUnits).find(
+            (u) => u.status === "pool" && u.templateId === spawnTemplate.id && u.role === ctx.actorRole,
+          );
+          if (poolUnit !== undefined) {
+            spawnedUnitId = poolUnit.id;
+            nextUnits[poolUnit.id] = {
+              ...poolUnit,
+              status: spawnedStatus,
+              environId: spawnedStatus === "on_map" ? ctx.environId : null,
+              originEnvironId: ctx.environId,
+              revealed: true,
+            };
+          } else {
+            const alloc = allocateId(nextState, "entity", "u_subvert");
+            nextState = alloc.state;
+            spawnedUnitId = alloc.id;
+            nextUnits[alloc.id] = {
+              id: alloc.id,
+              templateId: spawnTemplate.id,
+              role: ctx.actorRole,
+              environId: spawnedStatus === "on_map" ? ctx.environId : null,
+              status: spawnedStatus,
+              originEnvironId: ctx.environId,
+              movedThisSegment: false,
+              reactedThisSegment: false,
+              revealed: true,
+            };
+          }
+        }
+
+        nextState = clearDanglingPrisonerGuards({
+          ...nextState,
+          board: {
+            ...requireBoard(nextState),
+            units: nextUnits,
+          },
+        });
+      }
 
       const ev = appendDomainEvent(nextState, "units.subverted", ctx.actorRole, "public", {
         environId: ctx.environId,

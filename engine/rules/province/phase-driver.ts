@@ -283,7 +283,11 @@ function conversions(state: GameState, context: RuleContext): GameState {
     if (controlState !== p.controlState) state = appendDomainEvent(state, { kind: "planet.control_transition",
       actorRole: null, visibility: "public", payload: { planetId: id, controlState } });
   }
-  return sync(state, { ...board, allocators: state.board!.allocators, planets, province: { ...board.province, planets: records } });
+  const units = { ...board.units };
+  for (const [id, unit] of Object.entries(units)) {
+    if (unit.status === "eliminated") delete units[id];
+  }
+  return sync(state, { ...board, allocators: state.board!.allocators, units, planets, province: { ...board.province, planets: records } });
 }
 
 function victory(state: GameState, context: RuleContext): Result | undefined {
