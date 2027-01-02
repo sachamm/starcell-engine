@@ -12,29 +12,104 @@ import { getTotalDraws } from "../rng.js";
 import type { GameState } from "../state.js";
 import type { SchedulerRunResult, TransactionUndoFlags } from "./types.js";
 
-const CARD_ACCESS_FRAME_KINDS: ReadonlySet<ResolutionFrameKind> = new Set([
-  "mission_card",
-  "bonus_draw_batch",
-  "mission_cleanup",
-]);
+const CARD_ACCESS_FRAME_KINDS: Readonly<Record<ResolutionFrameKind, boolean>> = {
+  movement: false,
+  detection: false,
+  defense_fire: false,
+  reaction: false,
+  military_combat: false,
+  loss_allocation: false,
+  search: false,
+  operative_combat: false,
+  mission_environ: false,
+  mission_card: true,
+  mission_group_resolution: false,
+  bonus_draw_batch: true,
+  rebellion_spawn: false,
+  rebellion_combat_sequence: false,
+  mission_cleanup: true,
+  stabilization: false,
+  province_setup_stage: false,
+  province_turn_economy: false,
+  province_drift_recovery: false,
+  province_offmap_entry: false,
+  province_interplanetary_move: false,
+  province_orbital_intercept: false,
+  province_transit_interrupt: false,
+  province_space_combat: false,
+  province_landing_blockade: false,
+  province_repair_window: false,
+  province_sovereign_grant: false,
+  province_domino_cascade: false,
+  province_hq_transit: false,
+  province_control_checkpoint: false,
+};
 
-const HIDDEN_INSPECTION_FRAME_KINDS: ReadonlySet<ResolutionFrameKind> = new Set([
-  "search",
-  "detection",
-]);
+const HIDDEN_INSPECTION_FRAME_KINDS: Readonly<Record<ResolutionFrameKind, boolean>> = {
+  movement: false,
+  detection: true,
+  defense_fire: false,
+  reaction: false,
+  military_combat: false,
+  loss_allocation: false,
+  search: true,
+  operative_combat: false,
+  mission_environ: false,
+  mission_card: false,
+  mission_group_resolution: false,
+  bonus_draw_batch: false,
+  rebellion_spawn: false,
+  rebellion_combat_sequence: false,
+  mission_cleanup: false,
+  stabilization: false,
+  province_setup_stage: true,
+  province_turn_economy: false,
+  province_drift_recovery: true,
+  province_offmap_entry: true,
+  province_interplanetary_move: false,
+  province_orbital_intercept: true,
+  province_transit_interrupt: true,
+  province_space_combat: true,
+  province_landing_blockade: true,
+  province_repair_window: false,
+  province_sovereign_grant: false,
+  province_domino_cascade: false,
+  province_hq_transit: true,
+  province_control_checkpoint: false,
+};
 
-const IRREVERSIBLE_FRAME_KINDS: ReadonlySet<ResolutionFrameKind> = new Set([
-  "detection",
-  "defense_fire",
-  "military_combat",
-  "loss_allocation",
-  "search",
-  "operative_combat",
-  "mission_card",
-  "bonus_draw_batch",
-  "rebellion_spawn",
-  "rebellion_combat_sequence",
-]);
+const IRREVERSIBLE_FRAME_KINDS: Readonly<Record<ResolutionFrameKind, boolean>> = {
+  movement: false,
+  detection: true,
+  defense_fire: true,
+  reaction: false,
+  military_combat: true,
+  loss_allocation: true,
+  search: true,
+  operative_combat: true,
+  mission_environ: false,
+  mission_card: true,
+  mission_group_resolution: false,
+  bonus_draw_batch: true,
+  rebellion_spawn: true,
+  rebellion_combat_sequence: true,
+  mission_cleanup: false,
+  stabilization: false,
+  province_setup_stage: true,
+  province_turn_economy: true,
+  province_drift_recovery: true,
+  province_offmap_entry: true,
+  province_interplanetary_move: false,
+  province_orbital_intercept: true,
+  province_transit_interrupt: true,
+  province_space_combat: true,
+  province_landing_blockade: true,
+  province_repair_window: true,
+  province_sovereign_grant: true,
+  province_domino_cascade: true,
+  province_hq_transit: true,
+  province_control_checkpoint: true,
+};
 
 function detectStepUndoFlags(
   prevState: GameState,
@@ -62,8 +137,8 @@ function detectStepUndoFlags(
   const cardAccessed =
     deckChanged ||
     cardEvent ||
-    (activeFrameKind !== undefined && CARD_ACCESS_FRAME_KINDS.has(activeFrameKind)) ||
-    (pushedOrContinuedKind !== undefined && CARD_ACCESS_FRAME_KINDS.has(pushedOrContinuedKind));
+    (activeFrameKind !== undefined && CARD_ACCESS_FRAME_KINDS[activeFrameKind]) ||
+    (pushedOrContinuedKind !== undefined && CARD_ACCESS_FRAME_KINDS[pushedOrContinuedKind]);
 
   const grantsChanged =
     canonicalStringify(prevState.revealGrants ?? []) !==
@@ -86,15 +161,15 @@ function detectStepUndoFlags(
     lastKnownChanged ||
     secretBaseNewlyRevealed ||
     unitNewlyRevealed ||
-    (activeFrameKind !== undefined && HIDDEN_INSPECTION_FRAME_KINDS.has(activeFrameKind)) ||
-    (pushedOrContinuedKind !== undefined && HIDDEN_INSPECTION_FRAME_KINDS.has(pushedOrContinuedKind));
+    (activeFrameKind !== undefined && HIDDEN_INSPECTION_FRAME_KINDS[activeFrameKind]) ||
+    (pushedOrContinuedKind !== undefined && HIDDEN_INSPECTION_FRAME_KINDS[pushedOrContinuedKind]);
 
   const rngConsumed = getTotalDraws(nextState.rng) > getTotalDraws(prevState.rng);
   const irreversibleEffect =
     rngConsumed ||
     step.kind === "terminal" ||
-    (activeFrameKind !== undefined && IRREVERSIBLE_FRAME_KINDS.has(activeFrameKind)) ||
-    (pushedOrContinuedKind !== undefined && IRREVERSIBLE_FRAME_KINDS.has(pushedOrContinuedKind));
+    (activeFrameKind !== undefined && IRREVERSIBLE_FRAME_KINDS[activeFrameKind]) ||
+    (pushedOrContinuedKind !== undefined && IRREVERSIBLE_FRAME_KINDS[pushedOrContinuedKind]);
 
   return { cardAccessed, hiddenInspected, irreversibleEffect };
 }

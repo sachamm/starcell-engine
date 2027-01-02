@@ -50,6 +50,7 @@ export const UNDO_BARRIER_TOOLTIPS: Readonly<Record<UndoBarrierReason, string>> 
   simultaneous_commitment: "Undo unavailable: simultaneous choice already committed.",
   terminal_outcome: "Undo unavailable: match has already ended.",
   irreversible_effect: "Undo unavailable: irreversible rule effect already applied.",
+  phase_boundary_barrier: "Rewind unavailable: cannot cross a turn, checkpoint, or HQ transit boundary.",
   remote_session: "Undo is only available in Solo matches.",
 };
 

@@ -1,5 +1,5 @@
 import { compareOrdinal } from "../core/canonical.js";
-import { ALL_FRAME_KINDS, type ResolutionFrameKind } from "../core/frames.js";
+import { ALL_FRAME_KINDS, TIER1_FRAME_KINDS, type ResolutionFrameKind } from "../core/frames.js";
 import type {
   DomainModule,
   HandlerMap,
@@ -12,6 +12,7 @@ import type {
   PhaseDriver,
   ProfileProviders,
   RuleContext,
+  RulesCompositionOptions,
   RulesKernel,
 } from "./contracts.js";
 
@@ -24,7 +25,7 @@ export class RulesCompositionError extends Error {
 
 /**
  * Composition root combining independent DomainModules (e.g., WS-3A and WS-3B),
- * validating exhaustive registration of every ResolutionFrame["kind"], rejecting
+ * validating exhaustive registration of every frame required by the selected tier, rejecting
  * duplicate handlers/profiles/modifiers, sorting modifier providers deterministically,
  * and returning an immutable RulesKernel.
  */
@@ -32,6 +33,7 @@ export function composeRulesKernel(
   modules: readonly DomainModule[],
   context: RuleContext,
   baseIntents: IntentKernel,
+  { tier = "star_system" }: RulesCompositionOptions = {},
 ): RulesKernel {
   const handlers: Partial<Record<ResolutionFrameKind, HandlerMap[ResolutionFrameKind]>> = {};
   const handlerOwners = new Map<ResolutionFrameKind, string>();
@@ -113,7 +115,8 @@ export function composeRulesKernel(
   }
 
   const missingKinds: ResolutionFrameKind[] = [];
-  for (const kind of ALL_FRAME_KINDS) {
+  const requiredKinds = tier === "province" ? ALL_FRAME_KINDS : TIER1_FRAME_KINDS;
+  for (const kind of requiredKinds) {
     if (handlers[kind] === undefined) {
       missingKinds.push(kind);
     }

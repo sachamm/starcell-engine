@@ -1,9 +1,9 @@
 import type { GameAction } from "../core/actions.js";
 import type { CampaignPack } from "../core/campaign.js";
 import type { ObservedState, PublicCatalog } from "../core/client.js";
-import type { ResolvedRuleset } from "../core/config.js";
+import type { ResolvedRuleset, RulesTier } from "../core/config.js";
 import type { DecisionKind, VisiblePrompt } from "../core/decisions.js";
-import type { FrameResult, ResolutionFrame, ResolutionFrameKind, StepResult } from "../core/frames.js";
+import type { FrameResult, ResolutionFrame, ResolutionFrameKind, StepResult, Tier1FrameKind, Tier2FrameKind } from "../core/frames.js";
 import type { Role } from "../core/ids.js";
 import type { GameState } from "../core/state.js";
 import type { IntentKernel, IntentValidation, LegalActionSet } from "./legal/types.js";
@@ -39,7 +39,11 @@ export type HandlerMap = {
   readonly [K in ResolutionFrameKind]: FrameHandler<K>;
 };
 
-export type HandlerRegistry = Readonly<HandlerMap>;
+export interface RulesCompositionOptions {
+  readonly tier?: RulesTier;
+}
+
+export type HandlerRegistry = Pick<HandlerMap, Tier1FrameKind> & Partial<Pick<HandlerMap, Tier2FrameKind>>;
 
 export type ProfileProviderFn = (
   state: GameState,

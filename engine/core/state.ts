@@ -1,14 +1,18 @@
+import type { PrivateEntitySubKind } from "./allocators.js";
 import type { RecordedAction } from "./actions.js";
 import type { StatKey } from "./campaign.js";
 import type { DecisionWindow, PendingDecision } from "./decisions.js";
 import type { DomainEvent, LastKnownSnapshot, RevealGrant } from "./events.js";
-import type { GameOutcome, ResolutionFrame } from "./frames.js";
+import type { GameOutcome, MissionLocation, ResolutionFrame } from "./frames.js";
 import type {
   CardId,
   CombatMode,
   CreatureId,
   EntityId,
   EnvironId,
+  EnvironType,
+  MissionId,
+  SystemId,
   LoyaltyLevel,
   MissionCode,
   OperativeId,
@@ -37,7 +41,7 @@ export interface DeckZonesState {
   readonly reservedBonusBatches: Readonly<Record<string, readonly CardId[]>>;
 }
 
-import type { StarSystemPhase } from "./phases.js";
+import type { ProvincePhase, StarSystemPhase } from "./phases.js";
 export type { StarSystemPhase, ProvincePhase, GalacticPhase } from "./phases.js";
 
 export interface PlanetState {
@@ -71,11 +75,19 @@ export interface EnvironState {
 }
 
 export interface UnitState {
+  readonly creationOrdinal?: number;
+  readonly planetId?: PlanetId | null;
+  readonly driftSystemId?: SystemId | null;
+  readonly orbitalStackKind?: "unintercepted" | "interception" | null;
+  readonly environAffinity?: EnvironType;
+  readonly carrierUnitId?: UnitId | null;
   readonly id: UnitId;
   readonly templateId: UnitTemplateId;
   readonly role: Role;
   readonly environId: EnvironId | null;
-  readonly status: "on_map" | "withheld" | "in_transit" | "eliminated" | "pool";
+  readonly status:
+    | "on_map" | "withheld" | "in_transit" | "eliminated" | "pool"
+    | "in_orbit" | "in_drift" | "loaded_cargo" | "off_map_reserve";
   readonly originEnvironId: EnvironId | null;
   readonly movedThisSegment: boolean;
   readonly reactedThisSegment: boolean;
@@ -100,6 +112,13 @@ export interface ActiveStatModifier {
 }
 
 export interface OperativeState {
+  readonly characterDefId?: EntityId;
+  readonly isSubstitute?: boolean;
+  readonly currentMilitaryUnitId?: UnitId | null;
+  readonly creationOrdinal?: number;
+  readonly planetId?: PlanetId | null;
+  readonly driftSystemId?: SystemId | null;
+  readonly orbitalStackKind?: "unintercepted" | "interception" | null;
   readonly id: OperativeId;
   readonly role: Role;
   readonly environId: EnvironId | null;
@@ -124,9 +143,16 @@ export interface PossessionState {
 }
 
 export interface TransportState {
+  readonly currentMilitaryUnitId?: UnitId | null;
+  readonly pendingNonRepairableReturnAtCheckpoint?: boolean;
+  readonly nonRepairable?: boolean;
+  readonly creationOrdinal?: number;
+  readonly planetId?: PlanetId | null;
+  readonly driftSystemId?: SystemId | null;
+  readonly orbitalStackKind?: "unintercepted" | "interception" | null;
   readonly id: TransportId;
   readonly role: Role;
-  readonly zone: "deck" | "on_map" | "in_transit" | "removed";
+  readonly zone: "deck" | "on_map" | "in_transit" | "removed" | "in_orbit" | "in_drift";
   readonly environId: EnvironId | null;
   readonly ownerOperativeId: OperativeId | null;
   readonly damaged: boolean;
@@ -134,6 +160,9 @@ export interface TransportState {
 }
 
 export interface MissionGroupState {
+  readonly creationOrdinal?: number;
+  readonly missionDefId?: MissionId;
+  readonly location?: MissionLocation;
   readonly id: EntityId;
   readonly role: Role;
   readonly environId: EnvironId;
@@ -160,6 +189,8 @@ export interface QueuedReinforcement {
 }
 
 export interface SequenceAllocators {
+  readonly nextPrivateEntitySeqByRole?: Readonly<Record<Role, Readonly<Record<PrivateEntitySubKind, number>>>>;
+  readonly nextPrivateFrameSeqByRole?: Readonly<Record<Role, number>>;
   readonly nextPromptSeq: number;
   readonly nextEventSeq: number;
   readonly nextFrameSeq: number;
@@ -167,8 +198,48 @@ export interface SequenceAllocators {
   readonly nextEntitySeq: number;
 }
 
+/** Structural clock shared with the Province rules without importing a rules module. */
+export interface ProvinceStateSlice {
+  readonly clock: {
+    readonly gameTurn: number;
+    readonly strategicStage: "setup" | "reinforcements" | "player_turn" | "control_checkpoint" | "game_over";
+    readonly playerTurnOrdinal: number;
+    readonly turnSlot: 1 | 2;
+    readonly activeRole: Role;
+    readonly phase: ProvincePhase;
+    readonly segment: string;
+    readonly interruptStack: readonly string[];
+  };
+}
+
+type UnitCountsByRole<T> = Readonly<Record<Role, Readonly<Record<UnitTemplateId, T>>>>;
+type AffinityCounts = Readonly<Partial<Record<EnvironType, number>>>;
+
 export interface StarSystemBoardState {
-  readonly activeTurnPhase: StarSystemPhase;
+  readonly activeTurnPhase: StarSystemPhase | ProvincePhase;
+  readonly province?: ProvinceStateSlice;
+  readonly hqSearchGroupsUsedThisPhase?: readonly string[];
+  readonly searchersConsumedThisPhase?: readonly OperativeId[];
+  readonly closedOrdinarySearchEnvironIds?: readonly EnvironId[];
+  readonly closedHqSweepEnvironIds?: readonly EnvironId[];
+  readonly startOfTurnMilitaryUnitIdsByActor?: Readonly<Record<EntityId, readonly UnitId[]>>;
+  readonly movedWithMilitaryThisOperationsPhaseIds?: readonly EntityId[];
+  readonly pendingOffMapRoster?: Readonly<Record<Role, {
+    readonly operativeIds: readonly OperativeId[];
+    readonly transportIds: readonly TransportId[];
+  }>>;
+  readonly publicEliminatedUnitCountsByTemplate?: UnitCountsByRole<number>;
+  readonly publicScheduledReinforcementsDeliveredByTemplate?: UnitCountsByRole<number>;
+  readonly publicEliminatedUnitCountsByAffinity?: UnitCountsByRole<AffinityCounts>;
+  readonly publicScheduledReinforcementsDeliveredByAffinity?: UnitCountsByRole<AffinityCounts>;
+  readonly retiredSubstituteCountByRole?: Readonly<Record<Role, number>>;
+  readonly disclosedPossessionsByRole?: Readonly<Record<Role, readonly {
+    readonly possessionId: PossessionId;
+    readonly disposition: "held" | "removed" | "confiscated";
+    readonly lastKnownOwnerOrCaptorId: OperativeId | null;
+    readonly inoperative: boolean;
+    readonly captorRole?: Role;
+  }[]>>;
   /** Retain the entry order through each flight's separate detection window. */
   readonly sharedLandingEnvironId?: EnvironId;
   readonly turnLimit: number;

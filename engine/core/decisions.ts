@@ -135,6 +135,7 @@ export interface DecisionPrompt {
  * Seat-visible prompt projected into ObservedState.
  */
 export interface VisiblePrompt {
+  readonly draftResumeKey?: string;
   readonly promptId: PromptId;
   readonly role: Role;
   readonly kind: DecisionKind;
