@@ -1,3 +1,7 @@
+import { actorRelativeLoyalty } from "../../core/loyalty.js";
+import { DEFAULT_DETECTION_TABLE, type DetectionOutcomeCode as DetectionOutcome } from "./tables/detection.js";
+import { DEFAULT_MILITARY_CRT, computeUnshiftedMilitaryColumnIndexBigInt } from "./tables/military-crt.js";
+import { lookupSquadProfile as squadProfile } from "./tables/squad.js";
 import type { BonusDrawFormula, StatKey } from "../../core/campaign.js";
 import type { RulesetConfig, RuleTableMap } from "../../core/config.js";
 import type {
@@ -48,51 +52,7 @@ export function fractionToPercentage(f: Fraction): number {
 
 // --- Loyalty & Planet Control Matrix (SS-TBL-CTL) ---
 
-export function clampLoyalty(value: number): LoyaltyLevel {
-  if (value <= -2) return -2;
-  if (value >= 2) return 2;
-  return Math.trunc(value) as LoyaltyLevel;
-}
-
-export function isLoyaltyLocked(controlState: PlanetControlState): boolean {
-  return controlState === "rebellion" || controlState === "insurgent_controlled";
-}
-
-export function oppositeRole(role: Role): Role {
-  return role === "insurgent" ? "hegemony" : "insurgent";
-}
-
-/**
- * Hegemony-signed loyalty relative to actor:
- * Hegemony: +signedLoyalty; Insurgent: -signedLoyalty.
- */
-export function actorRelativeLoyalty(loyalty: LoyaltyLevel, role: Role): number {
-  return role === "hegemony" ? loyalty : -loyalty;
-}
-
-export function shiftLoyaltyValue(
-  current: LoyaltyLevel,
-  delta: number,
-  direction: "toward_actor" | "toward_opponent" | "toward_insurgent" | "toward_hegemony",
-  actorRole: Role,
-): LoyaltyLevel {
-  let sign: number;
-  switch (direction) {
-    case "toward_hegemony":
-      sign = 1;
-      break;
-    case "toward_insurgent":
-      sign = -1;
-      break;
-    case "toward_actor":
-      sign = actorRole === "hegemony" ? 1 : -1;
-      break;
-    case "toward_opponent":
-      sign = actorRole === "hegemony" ? -1 : 1;
-      break;
-  }
-  return clampLoyalty(current + sign * delta);
-}
+export * from "../../core/loyalty.js";
 
 /**
  * Official 32-state Planet Control Matrix (SS-TBL-CTL), delegating to the single shared evaluator.
@@ -122,10 +82,20 @@ export interface BonusDrawEvalContext {
   readonly loyalty: LoyaltyLevel;
   readonly coupRating: number | null;
   readonly maxGroupStat: (stat: StatKey) => number;
+  readonly evasion?: number;
+  readonly transportOffense?: number;
   readonly extraBonusDraws?: number;
 }
 
-export function evaluateBonusDrawFormula(
+function assertNever(value: never): never {
+  throw new RangeError("Unsupported bonus draw term: " + JSON.stringify(value));
+}
+
+export function evaluateBonusDrawFormula(formula: BonusDrawFormula, ctx: BonusDrawEvalContext): number {
+  return Math.max(0, evaluateBonusDrawFormulaRaw(formula, ctx));
+}
+
+export function evaluateBonusDrawFormulaRaw(
   formula: BonusDrawFormula,
   ctx: BonusDrawEvalContext,
 ): number {
@@ -150,151 +120,20 @@ export function evaluateBonusDrawFormula(
       case "environ_coup_rating":
         total += (ctx.coupRating ?? 0) * term.coefficient;
         break;
+      case "evasion_plus_transport_offense":
+        total += (ctx.evasion ?? ctx.maxGroupStat("evasion")) + (ctx.transportOffense ?? 0);
+        break;
+      default:
+        assertNever(term);
     }
   }
   total += ctx.extraBonusDraws ?? 0;
-  return Math.max(0, total);
+  return total;
 }
 
 // --- Search Table (SS-TBL-SRC, 40 cells) ---
 
-export type SearchTableCell = null | 1 | 2 | 3 | 4 | 5 | 6 | "found";
-
-export const SEARCH_VALUE_LABELS = [
-  "1",
-  "2-3",
-  "4-6",
-  "7-9",
-  "10-13",
-  "14-17",
-  "18-22",
-  "23+",
-] as const;
-
-export const HIDING_VALUE_LABELS = ["<=1", "2-3", "4-5", "6-7", ">=8"] as const;
-
-export const SEARCH_TABLE: readonly (readonly SearchTableCell[])[] = [
-  // Hiding <= 1
-  [1, 2, 3, 4, 4, 5, "found", "found"],
-  // Hiding 2-3
-  [1, 1, 2, 3, 4, 4, 5, "found"],
-  // Hiding 4-5
-  [null, 1, 1, 2, 3, 4, 4, 5],
-  // Hiding 6-7
-  [null, null, 1, 1, 2, 2, 3, 4],
-  // Hiding >= 8
-  [null, null, null, 1, 1, 1, 2, 3],
-];
-
-export function searchValueColumnIndex(searchValue: number): number {
-  if (searchValue <= 0) return -1;
-  if (searchValue <= 1) return 0;
-  if (searchValue <= 3) return 1;
-  if (searchValue <= 6) return 2;
-  if (searchValue <= 9) return 3;
-  if (searchValue <= 13) return 4;
-  if (searchValue <= 17) return 5;
-  if (searchValue <= 22) return 6;
-  return 7;
-}
-
-export function hidingValueRowIndex(hidingValue: number): number {
-  if (hidingValue <= 1) return 0;
-  if (hidingValue <= 3) return 1;
-  if (hidingValue <= 5) return 2;
-  if (hidingValue <= 7) return 3;
-  return 4;
-}
-
-export interface SearchLookupResult {
-  readonly cell: SearchTableCell;
-  readonly searchColumnLabel: string;
-  readonly hidingRowLabel: string;
-  readonly foundProbability: Fraction;
-  readonly consumesRng: boolean;
-}
-
-function parseOverrideSearchCell(token: string | number): SearchTableCell | undefined {
-  if (token === "-") return null;
-  if (token === "Found" || token === "found") return "found";
-  const num = typeof token === "number" ? token : Number(token);
-  if (Number.isInteger(num) && num >= 1 && num <= 6) {
-    return num as 1 | 2 | 3 | 4 | 5 | 6;
-  }
-  return undefined;
-}
-
-/**
- * Resolves the Search Table cell and exact probability.
- * Search value <= 0 is impossible and consumes 0 RNG draws (RUL-04).
- */
-export function lookupSearchTable(
-  searchValue: number,
-  hidingValue: number,
-  tableOverrides?: Partial<RuleTableMap>,
-): SearchLookupResult {
-  const rowIdx = hidingValueRowIndex(hidingValue);
-  const hidingRowLabel = HIDING_VALUE_LABELS[rowIdx] ?? ">=8";
-
-  if (searchValue <= 0) {
-    return {
-      cell: null,
-      searchColumnLabel: "0",
-      hidingRowLabel,
-      foundProbability: { numerator: 0, denominator: 1 },
-      consumesRng: false,
-    };
-  }
-
-  const colIdx = searchValueColumnIndex(searchValue);
-  const searchColumnLabel = SEARCH_VALUE_LABELS[colIdx] ?? "23+";
-  const row = SEARCH_TABLE[rowIdx]!;
-  let cell: SearchTableCell = row[colIdx] ?? null;
-
-  const overrides = tableOverrides?.["search"];
-  if (overrides !== undefined) {
-    const rawFlat = overrides[`${hidingRowLabel}:${searchColumnLabel}`];
-    if (typeof rawFlat === "string" || typeof rawFlat === "number") {
-      const parsed = parseOverrideSearchCell(rawFlat);
-      if (parsed !== undefined) cell = parsed;
-    } else {
-      const rowObj = overrides[hidingRowLabel];
-      if (rowObj !== null && typeof rowObj === "object") {
-        const rawNested = (rowObj as Record<string, unknown>)[searchColumnLabel];
-        if (typeof rawNested === "string" || typeof rawNested === "number") {
-          const parsed = parseOverrideSearchCell(rawNested);
-          if (parsed !== undefined) cell = parsed;
-        }
-      }
-    }
-  }
-
-  if (cell === null) {
-    return {
-      cell: null,
-      searchColumnLabel,
-      hidingRowLabel,
-      foundProbability: { numerator: 0, denominator: 1 },
-      consumesRng: false,
-    };
-  }
-  if (cell === "found") {
-    return {
-      cell: "found",
-      searchColumnLabel,
-      hidingRowLabel,
-      foundProbability: { numerator: 1, denominator: 1 },
-      consumesRng: false,
-    };
-  }
-  return {
-    cell,
-    searchColumnLabel,
-    hidingRowLabel,
-    foundProbability: makeFraction(cell, 6),
-    consumesRng: true,
-  };
-}
+export * from "./tables/search.js";
 
 // --- Operative Combat Results Table (SS-TBL-OPC, 60 cells + 20 break-off) ---
 
@@ -564,92 +403,20 @@ export function lookupSquadProfile(
   militaryStrength: number,
   hasLeaderStacked: boolean,
   tableOverrides?: Partial<RuleTableMap>,
+  hegemonyHasElite = false,
 ): SquadProfile {
-  let tierKey: "1" | "2" | "3-4" | "5-7" | "8-11" | "12+";
-  let combat: number;
-  let endurance: number;
-  if (militaryStrength <= 1) {
-    tierKey = "1";
-    combat = 4;
-    endurance = 4;
-  } else if (militaryStrength === 2) {
-    tierKey = "2";
-    combat = 6;
-    endurance = 4;
-  } else if (militaryStrength <= 4) {
-    tierKey = "3-4";
-    combat = 8;
-    endurance = 6;
-  } else if (militaryStrength <= 7) {
-    tierKey = "5-7";
-    combat = 10;
-    endurance = 6;
-  } else if (militaryStrength <= 11) {
-    tierKey = "8-11";
-    combat = 12;
-    endurance = 8;
-  } else {
-    tierKey = "12+";
-    combat = 14;
-    endurance = 8;
-  }
-  const overrides = tableOverrides?.["squad"];
-  if (overrides !== undefined) {
-    const raw = overrides[tierKey];
-    if (typeof raw === "string") {
-      const parts = raw.split("/");
-      if (parts.length === 2) {
-        const c = Number(parts[0]);
-        const e = Number(parts[1]);
-        if (Number.isInteger(c) && Number.isInteger(e)) {
-          combat = c;
-          endurance = e;
-        }
-      }
-    } else if (raw !== null && typeof raw === "object") {
-      const rec = raw as Record<string, unknown>;
-      if (typeof rec["combat"] === "number" && Number.isInteger(rec["combat"])) combat = rec["combat"];
-      if (typeof rec["endurance"] === "number" && Number.isInteger(rec["endurance"])) endurance = rec["endurance"];
-    }
-  }
-  if (hasLeaderStacked) {
-    endurance += 2;
-  }
+  const { combat, endurance } = squadProfile(Math.max(1, militaryStrength), hasLeaderStacked, tableOverrides, hegemonyHasElite);
   return { combat, endurance };
 }
 
-// --- Fallback Detection & Military CRT Tables (used by queries when WS-3A profiles are absent) ---
+export {
+  DETECTION_COLUMNS as DETECTION_COLUMN_LABELS,
+  computeTransportEvasion as computeEvasionRating,
+  evasionToColumnIndex as evasionBaseColumn,
+  type DetectionOutcomeCode as DetectionOutcome,
+} from "./tables/detection.js";
 
-export type DetectionOutcome = "U" | "D" | "Dd" | "E";
-
-export const DETECTION_COLUMN_LABELS = ["0", "1", "2", "3", "4", "5-6", "7-8", "9+"] as const;
-
-export const DETECTION_TABLE: readonly (readonly DetectionOutcome[])[] = [
-  ["Dd", "D", "U", "U", "U", "U", "U", "U"],
-  ["Dd", "D", "D", "D", "U", "U", "U", "U"],
-  ["Dd", "Dd", "D", "D", "D", "U", "U", "U"],
-  ["E", "Dd", "Dd", "D", "D", "D", "U", "U"],
-  ["E", "Dd", "Dd", "Dd", "D", "D", "D", "U"],
-  ["E", "E", "E", "Dd", "Dd", "D", "D", "D"],
-];
-
-export function computeEvasionRating(maneuver: number, pilotNav: number, ignorePilotNavCap: boolean): number {
-  if (ignorePilotNavCap) {
-    return 6 + pilotNav;
-  }
-  return Math.min(maneuver, pilotNav + 1) + Math.min(pilotNav, maneuver + 1);
-}
-
-export function evasionBaseColumn(evasion: number): number {
-  if (evasion <= 0) return 0;
-  if (evasion === 1) return 1;
-  if (evasion === 2) return 2;
-  if (evasion === 3) return 3;
-  if (evasion === 4) return 4;
-  if (evasion <= 6) return 5;
-  if (evasion <= 8) return 6;
-  return 7;
-}
+export const DETECTION_TABLE: readonly (readonly DetectionOutcome[])[] = DEFAULT_DETECTION_TABLE.map(row => row.map(cell => cell.outcome));
 
 export function lookupDetectionOutcome(
   colIndex: number,
@@ -665,45 +432,14 @@ export function lookupDetectionOutcome(
   return raw;
 }
 
-export const MILITARY_COLUMN_LABELS = [
-  "1-6*",
-  "1-5",
-  "1-4",
-  "1-3",
-  "1-2",
-  "1-1",
-  "2-1",
-  "3-1",
-  "4-1",
-  "5-1",
-  "6-1*",
-] as const;
+export { MILITARY_CRT_COLUMNS as MILITARY_COLUMN_LABELS } from "./tables/military-crt.js";
+export const MILITARY_CRT: readonly (readonly (readonly [number, number])[])[] = DEFAULT_MILITARY_CRT.map(row =>
+  row.map(cell => [cell.attackerLoss, cell.defenderLoss] as const));
 
-export const MILITARY_CRT: readonly (readonly (readonly [number, number])[])[] = [
-  [[8, 0], [7, 0], [6, 0], [5, 0], [5, 0], [4, 0], [3, 1], [3, 2], [2, 2], [2, 3], [1, 4]],
-  [[7, 0], [6, 0], [5, 0], [5, 0], [4, 0], [3, 1], [2, 2], [2, 3], [1, 3], [1, 4], [1, 5]],
-  [[7, 0], [5, 0], [5, 0], [4, 0], [3, 1], [2, 1], [2, 2], [2, 3], [1, 4], [1, 4], [1, 5]],
-  [[6, 0], [5, 0], [4, 1], [3, 1], [3, 1], [2, 2], [1, 3], [1, 3], [1, 4], [0, 5], [0, 6]],
-  [[5, 1], [4, 1], [4, 1], [3, 1], [2, 2], [1, 2], [1, 3], [0, 4], [0, 5], [0, 6], [0, 7]],
-  [[4, 1], [4, 1], [3, 1], [3, 2], [1, 2], [0, 3], [0, 4], [0, 5], [0, 6], [0, 7], [0, 8]],
-];
-
-export function militaryOddsBaseColumn(attackerStrength: number, defenderStrength: number): number {
-  if (defenderStrength <= 0) return 9; // 5-1 unshifted max
-  if (attackerStrength <= 0) return 1; // 1-5 unshifted min
-  if (attackerStrength >= defenderStrength) {
-    const ratio = Math.floor(attackerStrength / defenderStrength);
-    if (ratio >= 5) return 9;
-    if (ratio === 4) return 8;
-    if (ratio === 3) return 7;
-    if (ratio === 2) return 6;
-    return 5; // 1-1
-  }
-  const ratio = Math.ceil(defenderStrength / attackerStrength);
-  if (ratio >= 5) return 1;
-  if (ratio === 4) return 2;
-  if (ratio === 3) return 3;
-  return 4; // 1-2
+export function militaryOddsBaseColumn(attackerStrength: number | bigint, defenderStrength: number | bigint): number {
+  if (defenderStrength <= 0) return 9;
+  if (attackerStrength <= 0) return 1;
+  return computeUnshiftedMilitaryColumnIndexBigInt(BigInt(attackerStrength), BigInt(defenderStrength));
 }
 
 export function clampMilitaryColumn(col: number): number {

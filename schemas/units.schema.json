@@ -89,7 +89,10 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "enum": ["hq_only", "resource_track", "force_points", "uprising", "off_map_reinforcement"]
+            "enum": [
+              "hq_only", "resource_track", "force_points", "uprising", "off_map_reinforcement",
+              "setup", "turn_fp", "local_rebellion", "sovereign_local"
+            ]
           }
         },
         "assetRefs": {
@@ -97,6 +100,29 @@
           "additionalProperties": false,
           "properties": {
             "counterIcon": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
+          }
+        },
+        "spaceCapable": { "type": "boolean" },
+        "provinceOverrides": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "unitClass": { "$ref": "#/$defs/UnitTemplate/properties/unitClass" },
+            "environCombat": { "$ref": "#/$defs/UnitTemplate/properties/environCombat" },
+            "spaceCombat": { "$ref": "#/$defs/UnitTemplate/properties/spaceCombat" },
+            "forcePointCost": { "$ref": "#/$defs/UnitTemplate/properties/forcePointCost" },
+            "navigationRating": { "$ref": "#/$defs/UnitTemplate/properties/navigationRating" },
+            "hiddenStrength": { "$ref": "#/$defs/UnitTemplate/properties/hiddenStrength" },
+            "transportCapacity": { "$ref": "#/$defs/UnitTemplate/properties/transportCapacity" },
+            "canInterceptInOrbit": { "$ref": "#/$defs/UnitTemplate/properties/canInterceptInOrbit" },
+            "recruitmentSources": { "$ref": "#/$defs/UnitTemplate/properties/recruitmentSources" },
+            "spaceCapable": { "type": "boolean" },
+            "purchasableEnvironTypes": {
+              "type": "array",
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EnvironType" },
+              "minItems": 1,
+              "uniqueItems": true
+            }
           }
         }
       }

@@ -102,6 +102,10 @@
             "vertical": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
             "hero": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
           }
+        },
+        "uiAssets": {
+          "type": "object",
+          "additionalProperties": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
         }
       }
     }

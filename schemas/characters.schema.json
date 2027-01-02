@@ -15,6 +15,44 @@
     "sovereigns": {
       "type": "array",
       "items": { "$ref": "#/$defs/Sovereign" }
+    },
+    "substituteTemplates": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Character" }
+    },
+    "substituteCapsByRole": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hegemony",
+        "insurgent"
+      ],
+      "properties": {
+        "hegemony": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "maxTotalOperatives",
+            "maxConcurrentSubstitutes"
+          ],
+          "properties": {
+            "maxTotalOperatives": { "type": "integer", "minimum": 0 },
+            "maxConcurrentSubstitutes": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "insurgent": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "maxTotalOperatives",
+            "maxConcurrentSubstitutes"
+          ],
+          "properties": {
+            "maxTotalOperatives": { "type": "integer", "minimum": 0 },
+            "maxConcurrentSubstitutes": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
     }
   },
   "$defs": {
@@ -104,12 +142,18 @@
             "portrait": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
             "token": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
           }
-        }
+        },
+        "royalHomePlanetIds": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+          "uniqueItems": true
+        },
+        "autoRepairAllStacked": { "type": "boolean" }
       }
     },
     "SovereignConfig": {
       "type": "object",
-      "required": ["activationThreshold", "alignmentEligibility", "immobile"],
+      "required": ["activationThreshold", "alignmentEligibility"],
       "additionalProperties": false,
       "properties": {
         "activationThreshold": { "type": "integer", "minimum": 0 },
@@ -120,7 +164,7 @@
           "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" }
         },
         "localRecruitmentBonus": { "type": "integer", "minimum": 0 },
-        "immobile": { "type": "boolean" },
+        "immobile": { "type": "boolean", "deprecated": true },
         "provinceId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
         "homePlanetId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" }
       }
@@ -148,7 +192,11 @@
             "portrait": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
             "token": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
           }
-        }
+        },
+        "homeEnvironId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "homePopulationId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+        "groundLeadership": { "type": "integer", "minimum": 0 },
+        "spaceLeadership": { "type": "integer", "minimum": 0 }
       }
     }
   }

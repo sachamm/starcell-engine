@@ -57,6 +57,35 @@
             "sameCardLoyaltyAndRebellion": {
               "type": "string",
               "enum": ["strictly_subsequent_draw", "same_card_allowed"]
+            },
+            "clarificationProfile": {
+              "type": "string",
+              "enum": [
+                "standard",
+                "strict_baseline"
+              ]
+            },
+            "enforceSingleOrbitalRescuePerOrbit": { "type": "boolean" },
+            "damagedShipCanDescendOrbitToEnviron": { "type": "boolean" },
+            "driftAllowsMaintenanceActions": { "type": "boolean" },
+            "orbitalLandingBlocking": { "type": "boolean" },
+            "orbitalReactionBlockingAndRaking": { "type": "boolean" },
+            "pdbSuppressionMode": {
+              "type": "string",
+              "enum": [
+                "temporary_suppress",
+                "immediate_down"
+              ]
+            },
+            "uncontrolledPdbAttackAllowed": { "type": "boolean" },
+            "allowDirectDescentFromInterplanetary": { "type": "boolean" },
+            "capitalLossLocksPdbPosture": { "type": "boolean" },
+            "cargoCapacityPolicy": {
+              "type": "string",
+              "enum": [
+                "one_non_mobile_per_mobile",
+                "template_capacity"
+              ]
             }
           }
         },
@@ -273,7 +302,8 @@
       "additionalProperties": false,
       "properties": {
         "unitTemplateId": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
-        "count": { "type": "integer", "minimum": 1, "maximum": 1000 }
+        "count": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "environType": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EnvironType" }
       }
     },
     "PlanetOverride": {
@@ -325,7 +355,8 @@
         "count": { "type": "integer", "minimum": 1, "maximum": 1000 },
         "alternateIfPdbRepairedUnitTemplateId": {
           "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId"
-        }
+        },
+        "environType": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EnvironType" }
       }
     },
     "VictorySchedule": {
@@ -447,6 +478,51 @@
             "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
             "op": { "type": "string", "enum": ["eq", "gte", "lte"] },
             "count": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "role",
+            "planetIds",
+            "otherCount"
+          ],
+          "properties": {
+            "kind": { "const": "multi_named_planets_plus_others_controlled" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+            "planetIds": {
+              "type": "array",
+              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+              "uniqueItems": true,
+              "minItems": 1
+            },
+            "otherCount": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "role",
+            "op",
+            "count"
+          ],
+          "properties": {
+            "kind": { "const": "active_military_unit_count" },
+            "role": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/Role" },
+            "op": {
+              "type": "string",
+              "enum": [
+                "eq",
+                "gte",
+                "lte"
+              ]
+            },
+            "count": { "type": "integer", "minimum": 0 },
+            "includeSpecialists": { "type": "boolean" }
           }
         }
       ]
@@ -618,6 +694,184 @@
             "scenarioMap": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" },
             "briefingArt": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/RelativeAssetPath" }
           }
+        },
+        "specialPurchaseCapsByRole": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "hegemony",
+            "insurgent"
+          ],
+          "properties": {
+            "hegemony": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "elite": {
+                  "anyOf": [
+                    { "type": "integer", "minimum": 0 },
+                    { "type": "null" }
+                  ]
+                },
+                "specialist_ambush": {
+                  "anyOf": [
+                    { "type": "integer", "minimum": 0 },
+                    { "type": "null" }
+                  ]
+                },
+                "atrocity": {
+                  "anyOf": [
+                    { "type": "integer", "minimum": 0 },
+                    { "type": "null" }
+                  ]
+                }
+              }
+            },
+            "insurgent": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "elite": {
+                  "anyOf": [
+                    { "type": "integer", "minimum": 0 },
+                    { "type": "null" }
+                  ]
+                },
+                "specialist_ambush": {
+                  "anyOf": [
+                    { "type": "integer", "minimum": 0 },
+                    { "type": "null" }
+                  ]
+                },
+                "atrocity": {
+                  "anyOf": [
+                    { "type": "integer", "minimum": 0 },
+                    { "type": "null" }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "startingInsurgentDeploymentPlanetIds": {
+          "type": "array",
+          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+          "uniqueItems": true
+        },
+        "provinceSetup": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "recurringFpSchedule",
+            "insurgentZeroControlledStartPolicy"
+          ],
+          "properties": {
+            "recurringFpSchedule": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "mode",
+                    "hegemony",
+                    "insurgent"
+                  ],
+                  "properties": {
+                    "mode": { "const": "scenario_schedule" },
+                    "hegemony": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "turn1",
+                        "perTurnAfterTurn1"
+                      ],
+                      "properties": {
+                        "turn1": { "type": "integer", "minimum": 0 },
+                        "perTurnAfterTurn1": { "type": "integer", "minimum": 0 },
+                        "overridesByTurn": {
+                          "type": "object",
+                          "propertyNames": {
+                            "pattern": "^[1-9][0-9]*$"
+                          },
+                          "additionalProperties": { "type": "integer", "minimum": 0 }
+                        }
+                      }
+                    },
+                    "insurgent": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "turn1",
+                        "allowedEntrySystemIds"
+                      ],
+                      "properties": {
+                        "turn1": { "type": "integer", "minimum": 0 },
+                        "preBurstPerTurn": { "type": "integer", "minimum": 0 },
+                        "burstTurn": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "turn",
+                            "fp",
+                            "entryGroupCount",
+                            "minFpPerGroup",
+                            "requireDistinctRoutes",
+                            "allowedEntrySystemIds"
+                          ],
+                          "properties": {
+                            "turn": { "type": "integer", "minimum": 1 },
+                            "fp": { "type": "integer", "minimum": 0 },
+                            "entryGroupCount": { "type": "integer", "minimum": 1 },
+                            "minFpPerGroup": { "type": "integer", "minimum": 0 },
+                            "requireDistinctRoutes": { "type": "boolean" },
+                            "allowedEntrySystemIds": {
+                              "type": "array",
+                              "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+                              "uniqueItems": true
+                            }
+                          }
+                        },
+                        "perTurnAfterTurn1": { "type": "integer", "minimum": 0 },
+                        "perTurnAfterBurst": { "type": "integer", "minimum": 0 },
+                        "allowedEntrySystemIds": {
+                          "type": "array",
+                          "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/EntityId" },
+                          "uniqueItems": true
+                        },
+                        "overridesByTurn": {
+                          "type": "object",
+                          "propertyNames": {
+                            "pattern": "^[1-9][0-9]*$"
+                          },
+                          "additionalProperties": { "type": "integer", "minimum": 0 }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "mode"
+                  ],
+                  "properties": {
+                    "mode": { "const": "controlled_planet_fp_sum" },
+                    "cap": { "type": "integer", "minimum": 0 },
+                    "turn1Zero": { "type": "boolean" }
+                  }
+                }
+              ]
+            },
+            "insurgentZeroControlledStartPolicy": {
+              "type": "string",
+              "enum": [
+                "off_map_entry_turn1",
+                "designated_planets",
+                "reject"
+              ]
+            }
+          }
         }
       }
     },
@@ -643,7 +897,9 @@
         "intel_mission_vp_capped",
         "named_planet_subset_controlled",
         "hq_revealed_status",
-        "rebellions_active"
+        "rebellions_active",
+        "planets_in_control_state",
+        "planets_at_loyalty"
       ]
     },
     "SubjectSelector": {
@@ -758,7 +1014,18 @@
                   "subject": { "$ref": "#/$defs/SubjectSelector" },
                   "weight": { "type": "integer" },
                   "planetClassWeights": { "$ref": "#/$defs/PlanetClassWeights" },
-                  "cap": { "type": "integer", "minimum": 0 }
+                  "cap": { "type": "integer", "minimum": 0 },
+                  "controlStates": {
+                    "type": "array",
+                    "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PlanetControlState" },
+                    "uniqueItems": true
+                  },
+                  "loyalty": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/LoyaltyLevel" },
+                  "excludeControlStates": {
+                    "type": "array",
+                    "items": { "$ref": "https://github.com/sachamm/starcell-engine/schemas/common.schema.json#/$defs/PlanetControlState" },
+                    "uniqueItems": true
+                  }
                 }
               }
             }

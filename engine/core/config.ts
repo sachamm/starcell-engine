@@ -24,6 +24,17 @@ export interface RulesetConfig {
   readonly tier: RulesTier;
   readonly baseline: "official_2e";
   readonly corrections: {
+    readonly clarificationProfile?: "standard" | "strict_baseline";
+    readonly enforceSingleOrbitalRescuePerOrbit?: boolean;
+    readonly damagedShipCanDescendOrbitToEnviron?: boolean;
+    readonly driftAllowsMaintenanceActions?: boolean;
+    readonly orbitalLandingBlocking?: boolean;
+    readonly orbitalReactionBlockingAndRaking?: boolean;
+    readonly pdbSuppressionMode?: "temporary_suppress" | "immediate_down";
+    readonly uncontrolledPdbAttackAllowed?: boolean;
+    readonly allowDirectDescentFromInterplanetary?: boolean;
+    readonly capitalLossLocksPdbPosture?: boolean;
+    readonly cargoCapacityPolicy?: "one_non_mobile_per_mobile" | "template_capacity";
     readonly officialErrata: boolean;
     readonly officialFaq: boolean;
     readonly scannerVsLevel0Mode: "faq_down" | "shift_right_2";

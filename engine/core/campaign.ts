@@ -49,6 +49,7 @@ export interface CampaignManifest {
   readonly paths: CampaignManifestPaths;
   readonly assetRefs?: {
     readonly titleKeyArt?: string;
+    readonly uiAssets?: Readonly<Record<string, string>>;
     readonly steamCapsules?: {
       readonly main?: string;
       readonly header?: string;
@@ -109,6 +110,7 @@ export type StatKey =
   | "wound_reduction";
 
 export type BonusTerm =
+  | { readonly kind: "evasion_plus_transport_offense" }
   | { readonly kind: "constant"; readonly value: number }
   | { readonly kind: "max_group_stat"; readonly stat: StatKey; readonly coefficient: number }
   | { readonly kind: "extra_operatives"; readonly coefficient: number }
@@ -118,6 +120,14 @@ export type BonusTerm =
 export interface BonusDrawFormula {
   readonly terms: readonly BonusTerm[];
 }
+
+// Separate until the legacy exhaustive consumers migrate together.
+export type ProvinceCondition =
+  | Exclude<Condition, { kind: "not" | "all_of" | "any_of" }>
+  | { readonly kind: "sovereign_eligible" }
+  | { readonly kind: "friendly_prisoner_in_orbit" }
+  | { readonly kind: "not"; readonly condition: ProvinceCondition }
+  | { readonly kind: "all_of" | "any_of"; readonly conditions: readonly ProvinceCondition[] };
 
 export type Condition =
   | { readonly kind: "actor_role"; readonly role: Role }
@@ -378,6 +388,8 @@ export interface EnvironDef {
   readonly environType: EnvironType;
   readonly actionSection: ActionDeckSection;
   readonly size: number;
+  readonly resourceStarred?: boolean;
+  readonly starFaringPopulationId?: EntityId;
   readonly resourceRating: number;
   readonly coupRating: number | null;
   readonly speciesTags: readonly SpeciesId[];
@@ -414,6 +426,15 @@ export interface PlanetDef {
   readonly environs: readonly EnvironDef[];
 }
 
+export interface OffMapEntryRouteDef {
+  readonly routeId: EntityId;
+  readonly externalSystemId: SystemId;
+  readonly entrySystemId: SystemId;
+  readonly entryJumpDistance: number;
+  readonly entryHazardModifier?: number;
+  readonly role?: Role;
+}
+
 export interface StarSystemDef {
   readonly id: SystemId;
   readonly name: string;
@@ -421,6 +442,7 @@ export interface StarSystemDef {
   readonly tacticalHint?: string;
   readonly provinceId?: EntityId;
   readonly coordinates?: Point2D;
+  readonly offMapEntryRoutes?: readonly OffMapEntryRouteDef[];
   readonly spaceRoutes?: readonly SpaceRouteDef[];
   readonly hqForbidden?: boolean;
   readonly assetRefs?: {
@@ -457,6 +479,7 @@ export interface FactionDef {
   readonly description?: string;
   readonly playstyleSummary?: string;
   readonly pdbRepairParity: "odd" | "even";
+  readonly provinceUnitPoolLimits?: Readonly<Record<UnitTemplateId, number>>;
   readonly unitPoolLimits: Readonly<Record<UnitTemplateId, number>>;
   readonly loyaltyLabels?: Readonly<Record<string, string>>;
   readonly rebellionSpawnCostTables?: Readonly<Record<string, unknown>>;
@@ -491,7 +514,8 @@ export interface SovereignConfigDef {
   readonly activationThreshold: number;
   readonly alignmentEligibility: readonly Role[];
   readonly localRecruitmentBonus?: number;
-  readonly immobile: boolean;
+  /** @deprecated Movement depends on spaceLeadership. */
+  readonly immobile?: boolean;
   readonly provinceId?: EntityId;
   readonly homePlanetId?: PlanetId;
 }
@@ -504,6 +528,10 @@ export interface SovereignDef {
   readonly tacticalHint?: string;
   readonly provinceId: EntityId;
   readonly homePlanetId: PlanetId;
+  readonly homeEnvironId?: EnvironId;
+  readonly homePopulationId?: EntityId;
+  readonly groundLeadership?: number;
+  readonly spaceLeadership?: number;
   readonly combat?: number;
   readonly endurance?: number;
   readonly diplomacy?: number;
@@ -536,6 +564,8 @@ export interface CharacterDef {
   readonly spaceLeadership?: number;
   readonly evasion?: number;
   readonly homePlanetIds?: readonly PlanetId[];
+  readonly royalHomePlanetIds?: readonly PlanetId[];
+  readonly autoRepairAllStacked?: boolean;
   readonly royalAffiliationIds?: readonly EntityId[];
   readonly startsInReserve?: boolean;
   readonly startingPossessionIds?: readonly PossessionId[];
@@ -584,6 +614,8 @@ export interface UnitTemplateDef {
   readonly canOrbitalAssault?: boolean;
   readonly ambushOnCharacterSearch?: boolean;
   readonly atrocityCapabilities?: readonly ("devastate_environ" | "destroy_planet")[];
+  readonly spaceCapable?: boolean;
+  readonly provinceOverrides?: ProvinceUnitOverrides;
   readonly recruitmentSources?: readonly (
     | "hq_only"
     | "resource_track"
@@ -596,6 +628,21 @@ export interface UnitTemplateDef {
   };
 }
 
+export type ProvinceRecruitmentSource = NonNullable<UnitTemplateDef["recruitmentSources"]>[number]
+  | "setup" | "turn_fp" | "local_rebellion" | "sovereign_local";
+
+export type ProvinceUnitTemplateDef = Omit<UnitTemplateDef, "recruitmentSources"> & {
+  readonly recruitmentSources?: readonly ProvinceRecruitmentSource[];
+};
+
+export type ProvinceUnitOverrides = Partial<Pick<UnitTemplateDef,
+  | "unitClass" | "environCombat" | "spaceCombat" | "forcePointCost" | "navigationRating"
+  | "hiddenStrength" | "spaceCapable" | "transportCapacity" | "canInterceptInOrbit"
+>> & {
+  readonly recruitmentSources?: readonly ProvinceRecruitmentSource[];
+  readonly purchasableEnvironTypes?: readonly EnvironType[];
+};
+
 export interface MissionDef {
   readonly id: EntityId;
   readonly code: MissionCode;
@@ -603,6 +650,7 @@ export interface MissionDef {
   readonly name: string;
   readonly description?: string;
   readonly tacticalHint?: string;
+  readonly locationScope?: "environ" | "orbit_prisoner" | "orbit_atrocity";
   readonly allowedForCamp: boolean;
   readonly minLetters: number;
   readonly maxLetters: number;
@@ -713,6 +761,7 @@ export interface TransportDef {
   readonly description?: string;
   readonly tacticalHint?: string;
   readonly role: Role;
+  readonly hyperjumpNavBonus?: number;
   readonly maneuver: number;
   readonly passengers: number;
   readonly ignorePilotNavCap?: boolean;
@@ -745,6 +794,7 @@ export interface ReinforcementDef {
   readonly trigger: ReinforcementTrigger;
   readonly unitTemplateId: UnitTemplateId;
   readonly count: number;
+  readonly environType?: EnvironType;
   readonly alternateIfPdbRepairedUnitTemplateId?: UnitTemplateId;
 }
 
@@ -777,6 +827,8 @@ export interface PlanetClassWeightsDef {
 }
 
 export type ScoringMetric =
+  | "planets_in_control_state"
+  | "planets_at_loyalty"
   | "controlled_planets_weighted"
   | "political_loyalty_delta"
   | "operatives_eliminated"
@@ -820,6 +872,9 @@ export interface VictoryConditionAstDef {
       readonly metric: ScoringMetric;
       readonly subject: SubjectSelector;
       readonly weight: number;
+      readonly controlStates?: readonly PlanetControlState[];
+      readonly loyalty?: LoyaltyLevel;
+      readonly excludeControlStates?: readonly PlanetControlState[];
       readonly planetClassWeights?: PlanetClassWeightsDef;
       readonly cap?: number;
     }[];
@@ -848,6 +903,41 @@ export interface ScenarioBriefingDef {
   readonly historicalNote?: string;
 }
 
+export type SpecialPurchaseTag = "elite" | "specialist_ambush" | "atrocity";
+export type SpecialPurchaseCaps = Readonly<Partial<Record<SpecialPurchaseTag, number | null>>>;
+
+export type RecurringFpSchedule =
+  | { readonly mode: "controlled_planet_fp_sum"; readonly cap?: number; readonly turn1Zero?: boolean }
+  | {
+      readonly mode: "scenario_schedule";
+      readonly hegemony: {
+        readonly turn1: number;
+        readonly perTurnAfterTurn1: number;
+        readonly overridesByTurn?: Readonly<Record<string, number>>;
+      };
+      readonly insurgent: {
+        readonly turn1: number;
+        readonly preBurstPerTurn?: number;
+        readonly burstTurn?: {
+          readonly turn: number;
+          readonly fp: number;
+          readonly entryGroupCount: number;
+          readonly minFpPerGroup: number;
+          readonly requireDistinctRoutes: boolean;
+          readonly allowedEntrySystemIds: readonly SystemId[];
+        };
+        readonly perTurnAfterTurn1?: number;
+        readonly perTurnAfterBurst?: number;
+        readonly allowedEntrySystemIds: readonly SystemId[];
+        readonly overridesByTurn?: Readonly<Record<string, number>>;
+      };
+    };
+
+export interface ProvinceSetupDef {
+  readonly recurringFpSchedule: RecurringFpSchedule;
+  readonly insurgentZeroControlledStartPolicy: "off_map_entry_turn1" | "designated_planets" | "reject";
+}
+
 export interface ScenarioDef {
   readonly id: ScenarioId;
   readonly name: string;
@@ -872,14 +962,17 @@ export interface ScenarioDef {
     >
   >;
   readonly reserveOperativeIds?: readonly OperativeId[];
+  readonly provinceSetup?: ProvinceSetupDef;
+  readonly specialPurchaseCapsByRole?: Readonly<Record<Role, SpecialPurchaseCaps>>;
+  readonly startingInsurgentDeploymentPlanetIds?: readonly PlanetId[];
   readonly startingForces: {
     readonly hegemony: {
-      readonly units: readonly { readonly unitTemplateId: UnitTemplateId; readonly count: number }[];
+      readonly units: readonly { readonly unitTemplateId: UnitTemplateId; readonly count: number; readonly environType?: EnvironType }[];
       readonly operativeIds: readonly OperativeId[];
       readonly transportIds: readonly TransportId[];
     };
     readonly insurgent: {
-      readonly units: readonly { readonly unitTemplateId: UnitTemplateId; readonly count: number }[];
+      readonly units: readonly { readonly unitTemplateId: UnitTemplateId; readonly count: number; readonly environType?: EnvironType }[];
       readonly operativeIds: readonly OperativeId[];
       readonly transportIds: readonly TransportId[];
       readonly possessionIds: readonly PossessionId[];
@@ -911,10 +1004,18 @@ export interface ScenarioDef {
   };
 }
 
+export type ExpandedDiceRowDef = Omit<ActionCardDef, "id">;
+
 export interface CampaignPack {
   readonly manifest: CampaignManifest;
   readonly galaxy: GalaxyDef;
   readonly factions: FactionsDef;
+  readonly expandedDiceRows?: readonly ExpandedDiceRowDef[];
+  readonly substituteTemplates?: readonly CharacterDef[];
+  readonly substituteCapsByRole?: Readonly<Record<Role, {
+    readonly maxTotalOperatives: number;
+    readonly maxConcurrentSubstitutes: number;
+  }>>;
   readonly characters: readonly CharacterDef[];
   readonly sovereigns?: readonly SovereignDef[];
   readonly units: readonly UnitTemplateDef[];
@@ -926,3 +1027,20 @@ export interface CampaignPack {
   readonly possessions: PossessionsCatalogDef;
   readonly scenarios: readonly ScenarioDef[];
 }
+
+export type ProvinceInstantVictoryPredicate =
+  | Exclude<InstantVictoryPredicate, { kind: "all_of" | "any_of" }>
+  | { readonly kind: "all_of" | "any_of"; readonly predicates: readonly ProvinceInstantVictoryPredicate[] }
+  | {
+      readonly kind: "multi_named_planets_plus_others_controlled";
+      readonly role: Role;
+      readonly planetIds: readonly PlanetId[];
+      readonly otherCount: number;
+    }
+  | {
+      readonly kind: "active_military_unit_count";
+      readonly role: Role;
+      readonly op: "eq" | "gte" | "lte";
+      readonly count: number;
+      readonly includeSpecialists?: boolean;
+    };
