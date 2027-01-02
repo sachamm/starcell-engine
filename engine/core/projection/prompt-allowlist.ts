@@ -208,6 +208,7 @@ const baseKeys: Readonly<Record<DecisionKind, ReadonlySet<string>>> = {
 
 const provinceKeys: Partial<Record<DecisionKind, readonly string[]>> = {
   "rebellion.purchase": ["fpByEnviron"],
+  "province.deployReinforcements": ["deploymentKind", "instanceId"],
   "province.repairPossession": ["canPass"],
   "province.summonSovereign": ["sovereignId", "canPass"],
   "event.chooseOption": ["choicePathOrdinal", "continuationStage"],
@@ -578,7 +579,7 @@ export interface PromptContextOptions {
 
 const stages = new Set(["event", "ordinary_outcome", "bank_outcome", "bonus_outcome",
   "cleanup_outcome", "failure", "abort", "mission_domino", "control_checkpoint_domino"]);
-const privateKeys = new Set(["groupId", "missionCode", "memberIds", "accumulatedLetters",
+const NON_PHASING_CHOOSER_PRIVATE_KEYS = new Set(["groupId", "missionCode", "memberIds", "accumulatedLetters",
   "isCamp", "remainingGroupIds", "choicePathOrdinal", "cardId", "eventId"]);
 const dominoKeys = new Set(["triggerId", "family", "systemTargetsRemaining",
   "homeworldSubstitutionEligiblePopIds", "colonyQuotasByPopulation", "sourcePlanetId"]);
@@ -714,14 +715,16 @@ export function projectPromptContext(
   const allowedKeys = (isProvince ? PROMPT_CONTEXT_ALLOWLIST : baseKeys)[kind];
   const phasing = options.phasingRole ?? options.activeTurnRole;
   const redact = isProvince && options.viewerRole !== undefined &&
-    options.viewerRole !== options.promptRole && options.viewerRole !== phasing &&
-    (kind === "missions.chooseTarget" || kind === "event.chooseOption");
+    phasing !== undefined && options.viewerRole !== phasing &&
+    (kind === "missions.chooseTarget" || kind === "event.chooseOption" || kind === "event.chooseForce");
+  const squad = isProvince && kind === "opcombat.engage" && rawContext["source"] === "squad";
   const projected: Record<string, unknown> = {};
   if (allowedKeys === undefined) {
     return projected;
   }
   for (const [key, value] of Object.entries(rawContext)) {
-    if ((redact && privateKeys.has(key)) || !allowedKeys.has(key) || value === undefined) {
+    if (!allowedKeys.has(key) || value === undefined || (squad && key === "attackerIds") ||
+        (redact && NON_PHASING_CHOOSER_PRIVATE_KEYS.has(key))) {
       continue;
     }
     if (key === "initialAssignments") {

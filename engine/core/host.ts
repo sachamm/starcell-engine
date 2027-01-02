@@ -41,6 +41,7 @@ import {
   type ManifestOrderMaps,
   type ObservationBatch,
   type ObservationEvent,
+  type ObservedCargoGroupV2,
   type ObservedConfiscatedOwnerMetadataV2,
   type ObservedDisclosedPossessionV2,
   type ObservedMissionSelectionContinuationV2,
@@ -653,6 +654,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     insurgent: [],
     hegemony: [],
   };
+  // Seat history follows the public playback floor, independently of private checkpoints.
+  #retainedSeatEventsByRole: Record<Role, EventLogEntry[]> = { insurgent: [], hegemony: [] };
   #projectedBeatsByRole: Record<Role, PresentationBeat[]> = {
     insurgent: [],
     hegemony: [],
@@ -1758,6 +1761,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     };
   }
 
+  #cargoGroups(role: Role, stackOrdinal: number,
+    groups: readonly ObservedCargoGroupV2[]) {
+    return groups.map(({ cargoUnitIds }, carrierOrdinal) => ({
+      carrierHandle: this.#runtimeHandles[role].toAlias("concealedCargoCarrier",
+        formatCargoCarrierRawKey(stackOrdinal, carrierOrdinal)),
+      cargoUnitIds,
+    }));
+  }
+
   #projectFor(
     state: GameState,
     role: Role,
@@ -1785,8 +1797,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ),
     );
     if (!state.board?.province) return observed;
+    // Reserve slot zero for transit. Only cargo-bearing stacks consume slots,
+    // each requiring at least two of the 250 active units.
+    let cargoSlot = 0;
+    const planets = observed.planets?.map(planet => ({ ...planet, environs: planet.environs.map(env => ({
+      ...env, military: env.military.map(entry => entry.kind === "concealed_stack" && entry.cargoGroups?.length
+        ? { ...entry, cargoGroups: this.#cargoGroups(role, ++cargoSlot, entry.cargoGroups) } : entry),
+    })) }));
     return this.#alias(role, {
-      ...observed, eventCursor: this.#visibleCursor(role, state),
+      ...observed, ...(planets && { planets }), eventCursor: this.#visibleCursor(role, state),
       ...(this.#eventPrefixDigest.visibleCountByRole[role] > 0 && {
         lastKnown: projectLastKnownForRole(state.lastKnownByRole?.[role], role, this.#visibleCursor(role, state),
           state.turn, state.board, role === "hegemony" && state.board.province.hq?.mode === "relocatable_extension"
@@ -1823,9 +1842,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
   }
 
   getEventsForRole(role: Role, afterSeq: number): readonly EventLogEntry[] {
-    return deepCloneJson(
-      this.#projectedEventsByRole[role].filter((entry) => entry.seq > afterSeq),
-    );
+    const events = this.#state.board?.province ? this.#retainedSeatEventsByRole : this.#projectedEventsByRole;
+    return deepCloneJson(events[role].filter(entry => entry.seq > afterSeq));
   }
 
   getAgentContinuation(): Readonly<Record<string, unknown>> | undefined {
@@ -4057,6 +4075,15 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         visibleForcePointsByRole,
       })!;
       const table = this.#runtimeHandles[role];
+      // V2 sorts surface locations and rebuilds contacts. Preserve the legacy
+      // cargo groups by location, then allocate orbital and drift slots after them.
+      const surfaceCargo = new Map<string, readonly ObservedCargoGroupV2[]>();
+      for (const planet of legacy.planets ?? []) for (const env of planet.environs) {
+        for (const entry of env.military) {
+          if (entry.kind === "concealed_stack" && entry.cargoGroups?.length) surfaceCargo.set(env.id, entry.cargoGroups);
+        }
+      }
+      let cargoSlot = surfaceCargo.size;
       const contacts = new Set<string>();
       const military = (entries: readonly import("./projection/types.js").ObservedMilitaryEntry[],
         locationKind: ConcealedStackLocationKind, locationOrdinal: number) => entries.map(entry => {
@@ -4065,11 +4092,8 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         const key = formatConcealedStackRawKey(location);
         contacts.add(key);
         const handle = table.getAlias("concealedStack", key) ?? table.rotateConcealedStackHandle(location, obsSeq);
-        const stackOrd = table.fromAlias(handle)?.aliasOrdinal ?? 1;
-        const cargoGroups = entry.cargoGroups?.map((group, carrierOrd) => ({
-          carrierHandle: table.toAlias("concealedCargoCarrier", formatCargoCarrierRawKey(stackOrd, carrierOrd)),
-          cargoUnitIds: group.cargoUnitIds,
-        }));
+        const cargoGroups = locationKind === "surface_environ" ? surfaceCargo.get(entry.environId)
+          : entry.cargoGroups?.length ? this.#cargoGroups(role, ++cargoSlot, entry.cargoGroups) : undefined;
         return { ...entry, handle, firstObservedSeq: table.fromAlias(handle)!.firstObservedSeq ?? obsSeq,
           ...(cargoGroups !== undefined && cargoGroups.length > 0 ? { cargoGroups } : {}) };
       });
@@ -4138,14 +4162,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ownPendingEntry !== undefined ? { [role]: deepCloneJson(ownPendingEntry) } : undefined;
 
       // Viewer-visible-only disclosedPossessionsByRole (<= 64 entries, event-only, never from hidden GameState).
-      const disclosedForViewer = reduceDisclosedPossessionsFromEvents(
-        this.#projectedEventsByRole[role],
-        {
-          nonRepairableById: this.#possessionNonRepairableById,
-          catalogOrdinalById: this.#possessionCatalogOrdinalById,
-        },
-        this.#disclosedPossessionsBaseByRole[role],
-      );
+      const disclosedForViewer = this.#disclosedPossessions(role);
       const disclosedPossessionsByRole = {
         insurgent: role === "insurgent" ? disclosedForViewer : [],
         hegemony: role === "hegemony" ? disclosedForViewer : [],
@@ -4242,6 +4259,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       const alreadyForwarded = this.#v2ForwardedEventCountByRole[role] - offset;
       for (let i = alreadyForwarded; i < projectedDomainEvents.length; i += 1) {
         const entry = projectedDomainEvents[i]!;
+        if (this.#state.board?.province) this.#retainedSeatEventsByRole[role].push(entry);
         const domainV2Seq = this.#nextObsSeq(role);
         this.#v2DomainSeqToV2SeqByRole[role].set(entry.seq, domainV2Seq);
         const mappedCauseSeq =
@@ -4314,6 +4332,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
           this.#publicHistoryBytes[role] = encodeUtf8(canonicalStringify(base)).length;
           this.#replayFloorObsSeqByRole[role] = base.obsSeq;
           this.#streamBaseSeqByRole[role] = base.obsSeq + 1;
+          this.#retainedSeatEventsByRole[role] = [];
           this.#v2EventsByRole[role] = [];
           this.#v2DomainSeqToV2SeqByRole[role].clear();
         }
@@ -4385,6 +4404,17 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     };
   }
 
+  #disclosedPossessions(role: Role) {
+    return reduceDisclosedPossessionsFromEvents(
+      this.#projectedEventsByRole[role],
+      {
+        nonRepairableById: this.#possessionNonRepairableById,
+        catalogOrdinalById: this.#possessionCatalogOrdinalById,
+      },
+      this.#disclosedPossessionsBaseByRole[role],
+    );
+  }
+
   #captureCheckpoint(): void {
     const state = this.#state;
     if (!state.board?.province) return;
@@ -4413,6 +4443,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#projectedEventCount = 0;
     this.#eventVisibilityBySeq = {};
     for (const role of CANONICAL_ROLE_ORDER) {
+      this.#disclosedPossessionsBaseByRole[role] = this.#disclosedPossessions(role);
       this.#projectedEventsByRole[role] = [];
       this.#projectedBeatsByRole[role] = [];
       this.#v2ForwardedEventCountByRole[role] = digest.visibleCountByRole[role];
@@ -4492,6 +4523,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     this.#agentContinuation = (agent ?? undefined) as Readonly<Record<string, unknown>> | undefined;
     this.#checkpoint = sandbox.#checkpoint!;
     this.#commitProjectedHistory(sandbox.#cloneProjectedHistory());
+    this.#retainedSeatEventsByRole = sandbox.#retainedSeatEventsByRole;
     this.#archivedActions = sandbox.#archivedActions;
     this.#publicHistoryBytes = sandbox.#publicHistoryBytes;
     this.#state = sandbox.#state;
@@ -4581,7 +4613,7 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     for (const action of decoded.recentActionSuffix) saveCheck(sandbox.replayRecordedAction(action).ok);
     saveCheck(sandbox.getStateHash() === decoded.terminalAuthoritativeStateHash &&
       computeCanonicalHash(sandbox.#undoState) === decoded.terminalUndoStateHash);
-    const inflated = inflateRawExact(decoded.publicPayload);
+    const inflated = inflateRawExact(decoded.publicPayload, 4 * 1024 * 1024);
     saveCheck(inflated.bytesRead === decoded.publicPayload.length);
     const playback = JSON.parse(decodeText(inflated.data)) as RetainedPlaybackWindow;
     const viewer = playback.baseObservation.viewerRole;
@@ -4597,6 +4629,16 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
     sandbox.#streamBaseSeqByRole[viewer] = playback.replayFloorObsSeq + 1;
     sandbox.#v2EventsByRole[viewer] = [...playback.v2Deltas];
     sandbox.#v2DomainSeqToV2SeqByRole[viewer] = new Map(playback.timelineCursorMap.map(m => [m.domainEventSeq, m.obsSeq]));
+    // The playback window can reach further back than the replayed private suffix.
+    const domainSeqByObs = new Map(playback.timelineCursorMap.map(m => [m.obsSeq, m.domainEventSeq]));
+    sandbox.#retainedSeatEventsByRole[viewer] = playback.timelineCursorMap.map(({ domainEventSeq, obsSeq }) => {
+      const event = playback.v2Deltas[obsSeq - playback.replayFloorObsSeq - 1];
+      saveCheck(event && event.seq === obsSeq && Number.isSafeInteger(domainEventSeq) && domainEventSeq > 0);
+      const { actorRole, summary, ...data } = event.body;
+      saveCheck(typeof summary === "string" && (actorRole === null || actorRole === "insurgent" || actorRole === "hegemony"));
+      return { seq: domainEventSeq, turn: event.turn, phase: event.phase, kind: event.kind, actorRole, summary, data,
+        causalParentSeq: event.causeSeq === undefined ? null : domainSeqByObs.get(event.causeSeq) ?? null };
+    });
     sandbox.#importedViewerObsSeqByRole[viewer] = playback.latestObsSeq;
     this.#adoptSandbox(sandbox, decoded.agentContinuation);
   }

@@ -306,7 +306,7 @@ export function projectMilitaryEntries(
           .map((u) => options.aliasFn?.(u.id, "unit") ?? u.id);
         if (visibleCargo.length > 0) {
           const list = concealedCargoGroups.get(unit.role) ?? [];
-          list.push({ carrierHandle: unit.id, cargoUnitIds: visibleCargo });
+          list.push({ carrierHandle: String(list.length), cargoUnitIds: visibleCargo });
           concealedCargoGroups.set(unit.role, list);
         }
       }

@@ -218,20 +218,22 @@ class BitReader {
     return [tree(all.slice(0, nl), "literal"), tree(all.slice(nl), "distance")] as const;
   }
 }
-export function inflateRawExact(input: Uint8Array): {
+export function inflateRawExact(input: Uint8Array, maxOutputBytes = Number.MAX_SAFE_INTEGER): {
   readonly data: Uint8Array;
   readonly bytesRead: number;
 } {
   const bits = new BitReader(input);
-  let out = new Uint8Array(1024),
-    size = 0;
-  function push(b: number) {
-    if (size === out.length) {
-      const next = new Uint8Array(size * 2);
+  range(maxOutputBytes, Number.MAX_SAFE_INTEGER);
+  let out = new Uint8Array(Math.min(1024, maxOutputBytes));
+  let size = 0;
+  function reserve(added: number) {
+    const needed = size + added;
+    check(needed <= maxOutputBytes, "decoded size");
+    if (needed > out.length) {
+      const next = new Uint8Array(Math.min(maxOutputBytes, Math.max(needed, out.length * 2)));
       next.set(out);
       out = next;
     }
-    out[size++] = b;
   }
   let last;
   do {
@@ -242,14 +244,16 @@ export function inflateRawExact(input: Uint8Array): {
       bits.pos = Math.ceil(bits.pos / 8) * 8;
       const len = bits.read(16);
       check((len ^ bits.read(16)) === 65535, "stored length");
-      for (let i = 0; i < len; i++) push(bits.read(8));
+      reserve(len);
+      for (let i = 0; i < len; i++) out[size++] = bits.read(8);
       continue;
     }
     const [lit, dist] = type === 1 ? [fixed, fixedDist] : bits.dynamic();
     for (;;) {
       const sym = bits.symbol(lit);
       if (sym < 256) {
-        push(sym);
+        reserve(1);
+        out[size++] = sym;
         continue;
       }
       if (sym === 256) break;
@@ -260,7 +264,8 @@ export function inflateRawExact(input: Uint8Array): {
       check(di < 30, "distance");
       const back = distances[di]! + bits.read(distanceBits(di));
       check(back <= size, "back reference");
-      for (let j = 0; j < length; j++) push(out[size - back]!);
+      reserve(length);
+      for (let j = 0; j < length; j++, size++) out[size] = out[size - back]!;
     }
   } while (!last);
   return { data: out.slice(0, size), bytesRead: Math.ceil(bits.pos / 8) };
@@ -347,7 +352,7 @@ export function unpackPrivateBlock(block: Uint8Array) {
     prefix.subarray(4 + n).every((v) => v === 0),
     "padding",
   );
-  const result = inflateRawExact(prefix.subarray(4, 4 + n));
+  const result = inflateRawExact(prefix.subarray(4, 4 + n), PROVINCE_CHECKPOINT_RAW_MAX_BYTES);
   check(result.bytesRead === n, "compressed span");
   return result.data;
 }

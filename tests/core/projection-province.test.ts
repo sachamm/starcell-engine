@@ -175,7 +175,11 @@ test("Province prompt bounds, continuation stages and chooser authorization", ()
     const options = { ...province, viewerRole: "hegemony", phasingRole: "insurgent" } as const;
     assert.deepEqual(projectPromptContext("event.chooseOption", raw, { ...options, promptRole: "insurgent" }),
       { continuationStage: stage });
-    assert.deepEqual(projectPromptContext("event.chooseOption", raw, { ...options, promptRole: "hegemony" }), raw);
+    assert.deepEqual(projectPromptContext("event.chooseOption", raw, { ...options, promptRole: "hegemony" }),
+      { continuationStage: stage });
+    assert.deepEqual(projectPromptContext("event.chooseOption", raw, {
+      ...options, viewerRole: "insurgent", promptRole: "insurgent",
+    }), raw);
     assert.deepEqual(projectPromptContext("reward.assign", raw), {});
   }
   assert.deepEqual(projectPromptContext("event.chooseOption", { continuationStage: "other" }, province), {});
