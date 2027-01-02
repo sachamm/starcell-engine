@@ -70,10 +70,15 @@ export type SeatResult<R extends Role = Role> =
       readonly message: string;
     };
 
+export type SeatSubmitResult<R extends Role = Role> =
+  | SeatResult<R>
+  | { readonly ok: true; readonly awaitingPeer: true };
+
 export interface SeatClient<R extends Role> {
   readonly role: R;
   getView(): Promise<RoleView<R>>;
-  submit(cmd: DecisionSubmission<R>): Promise<SeatResult<R>>;
+  submit(cmd: DecisionSubmission<R>): Promise<SeatSubmitResult<R>>;
+  focusHubTab?(kind: DecisionKind): Promise<boolean> | boolean;
   getEvents(afterSeq: number): Promise<readonly EventLogEntry[]>;
   getUndoStatus(): Promise<UndoStatus>;
   undo(expected: ViewVersion<R>): Promise<SeatResult<R>>;

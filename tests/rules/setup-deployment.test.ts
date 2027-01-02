@@ -319,6 +319,7 @@ test("setup.placeForces splits operatives via operativePlacements and co-locates
   assert.equal(res.ok, true);
   if (!res.ok) return;
 
+  assert.ok(!("awaitingPeer" in res));
   const placedByOp = new Map<string, string>();
   for (const p of res.observed.planets ?? []) {
     for (const e of p.environs) {

@@ -745,6 +745,7 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
         });
         if (res.ok) {
           resetRetryBudget();
+          if ("awaitingPeer" in res) return;
           onActionCommitted?.({ promptId: prompt.promptId, action });
           continue;
         }
@@ -767,6 +768,7 @@ export function createSoloAiDriver(options: SoloAiDriverOptions): SoloAiDriver {
           });
           if (fallbackRes.ok) {
             resetRetryBudget();
+            if ("awaitingPeer" in fallbackRes) return;
             onActionCommitted?.({ promptId: prompt.promptId, action: fallbackPass });
             continue;
           }

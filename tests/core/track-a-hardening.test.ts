@@ -965,6 +965,7 @@ test("C-P2-2: return result is snapshotted before listener callbacks and reentra
   // Outer command MUST return its own pre-listener snapshotted revision (1), NOT post-reentrant (2)!
   assert.equal(outer.ok, true);
   if (outer.ok) {
+    assert.ok(!("awaitingPeer" in outer));
     assert.equal(outer.view.revision, 1);
     assert.equal(outer.observed.knownSecretBaseLocationId, "env_step_1");
   }
@@ -3787,6 +3788,7 @@ test("Pre-review b3519b8 fixes: nested attribution, initial entity visibility, r
   assert.equal(replacedSubmit.ok, true);
   assert.equal(hostToReplace.getStateSnapshot().revision, 1);
   if (replacedSubmit.ok) {
+    assert.ok(!("awaitingPeer" in replacedSubmit));
     assert.equal(replacedSubmit.observed.lastKnown?.[0]?.observedEnviron, "env_02");
   }
 

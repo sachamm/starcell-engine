@@ -850,6 +850,7 @@ export function App({ clientFactory, staticMeta }: AppProps) {
           setStatusMessage(`Submitted ${action.kind}.`);
         }
         setStatusToast((prev) => (prev?.tone === "error" ? null : prev));
+        if ("awaitingPeer" in result) return true;
         void performAutosave(result.observed);
         return true;
       } finally {

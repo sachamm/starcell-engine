@@ -413,6 +413,7 @@ async function driveHostSteps(
         onFault(`${seedTag}: submit failed kind=${prompt.kind}: ${res.code}: ${res.message}`);
         return { ok: false, stepsExecuted };
       }
+      if ("awaitingPeer" in res) throw new Error("Expected a resolved local submission.");
       seenDecisionKinds.add(prompt.kind);
       stepsExecuted += 1;
     }
@@ -1431,6 +1432,7 @@ export async function runLiveSoak(
             break;
           }
 
+          if ("awaitingPeer" in res) throw new Error("Expected a resolved local submission.");
           if (activeCreatureFrame !== null) {
             const postEvents = session.host.getStateSnapshot().events ?? [];
             for (let ei = prevEventCount; ei < postEvents.length; ei += 1) {

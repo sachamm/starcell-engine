@@ -218,6 +218,7 @@ async function playHeadlessMatch(
           failureDetail: `submit failed role=${role} kind=${prompt.kind}: ${res.code}: ${res.message}`,
         };
       }
+      if ("awaitingPeer" in res) throw new Error("Expected a resolved local submission.");
       decisions += 1;
     }
   }

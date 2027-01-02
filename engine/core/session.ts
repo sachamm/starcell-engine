@@ -56,6 +56,10 @@ export type SessionResult =
       readonly message: string;
     };
 
+export type SessionSubmitResult =
+  | SessionResult
+  | { readonly ok: true; readonly awaitingPeer: true };
+
 export type ConcedeResult =
   | {
       readonly ok: true;
@@ -93,7 +97,7 @@ export interface PlayerSession<R extends Role = Role> {
   getSnapshot(): Promise<ObservedStateV2>;
   getObservationBatch(fromSeq?: number): Promise<ObservationBatch>;
   getActiveDecision(): Promise<WireDecisionRequest | null>;
-  submitDecision(submission: SessionDecisionSubmission): Promise<SessionResult>;
+  submitDecision(submission: SessionDecisionSubmission): Promise<SessionSubmitResult>;
   concede(): Promise<ConcedeResult>;
   getPostMatchDisclosure(): Promise<PostMatchDisclosurePayload | null>;
   subscribe(listener: (batch: ObservationBatch) => void): () => void;

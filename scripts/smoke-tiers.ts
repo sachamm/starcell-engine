@@ -219,6 +219,7 @@ async function runStarSystemSingleSeed(
       if (!res.ok) {
         throw new Error(`Star system submit failed (${res.code}): ${res.message}`);
       }
+      if ("awaitingPeer" in res) throw new Error("Expected a resolved local submission.");
       actionTrace.push(JSON.stringify({ role, kind: action.kind, payload: action.payload }));
       steps += 1;
       submittedThisIter = true;
@@ -451,6 +452,7 @@ export async function runProvinceSingleSeed(
         decisionToken: prompt.decisionToken, action: { kind: selected, payload },
       });
       if (!result.ok) throw new Error(`Revision ${state.revision} ${selected}: ${result.code} ${result.message}`);
+      if ("awaitingPeer" in result) throw new Error("Expected a resolved local submission.");
       if (selected === "hq.sweep") seat.lastSweepTurn = observed.turn;
       const target = selected === "hq.sweep" && !payload["pass"] && typeof payload["environId"] === "string"
         ? ":" + payload["environId"] : "";

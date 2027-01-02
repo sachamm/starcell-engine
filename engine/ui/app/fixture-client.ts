@@ -803,6 +803,21 @@ export class FixtureSeatClient<R extends Role>
     };
   }
 
+  async focusHubTab(kind: DecisionKind): Promise<boolean> {
+    const prompts = this.#observed.visiblePrompts ?? [];
+    const prompt = prompts.find((p) => p.role === this.role);
+    const available = prompt?.context["availableKinds"];
+    if (!prompt || !Array.isArray(available) || !available.includes(kind)) return false;
+    this.#observed = {
+      ...this.#observed,
+      visiblePrompts: prompts.map((p) => p === prompt ? { ...p, kind } : p),
+      pendingDecisions: this.#observed.pendingDecisions.map((p) =>
+        p.role === this.role && p.promptId === prompt.promptId ? { ...p, kind } : p,
+      ),
+    };
+    return true;
+  }
+
   async submit(cmd: DecisionSubmission<R>): Promise<SeatResult<R>> {
     if (cmd.expectedView.role !== this.role) {
       return { ok: false, code: "UNEXPECTED_ROLE", message: "No pending decision for role." };

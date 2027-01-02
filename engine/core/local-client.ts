@@ -1,4 +1,5 @@
 import type {
+  DecisionKind,
   DecisionSubmission,
   EventLogEntry,
   OpaqueSaveBlob,
@@ -46,6 +47,10 @@ export class LocalSeatClient<R extends Role> implements SeatClient<R> {
 
   async submit(cmd: DecisionSubmission<R>): Promise<SeatResult<R>> {
     return this.#host.submitDecision(this.#role, cmd);
+  }
+
+  async focusHubTab(kind: DecisionKind): Promise<boolean> {
+    return this.#host.focusHubTab(this.#role, kind);
   }
 
   async getEvents(afterSeq: number): Promise<readonly EventLogEntry[]> {
