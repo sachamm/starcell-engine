@@ -18,7 +18,7 @@ jobs:
   checks:
     name: Build, typecheck, test, boundary & clean-room checks
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -28,16 +28,53 @@ jobs:
           node-version: 24.22.3
           cache: npm
       - run: npm ci
-      - run: npm run check
+      - name: Run full engine checks (typechecks, tests, boundaries, clean-room, ledger, licenses, inventory, W6 oracles)
+        run: npm run check
+      - name: Verify W6 oracle wave gate (950/950)
+        run: node dist/scripts/check-oracle-manifest.js --wave W6
+      - name: Verify inventory test file paths
+        run: node dist/scripts/check-inventory.js --verify-test-paths
+      - name: Validate strict Province launch campaign
+        run: node dist/scripts/validate-campaign.js --strict-province-launch examples/galactic-stress-sandbox
+      - name: Check Province deck balance
+        run: npm run check:deck-balance -- --target examples/galactic-stress-sandbox
       - name: Build production UI bundle
         run: npx vite build
       - name: Run 100-game live soak smoke
         run: node dist/scripts/soak-star-system.js --live-mode --games 100 --shard 0 --shards 1 --seed 1
 
   test-e2e:
-    name: Playwright E2E checks
+    name: Playwright E2E 3-Browser Matrix (${{ matrix.campaign }})
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        campaign:
+          - examples/minimal-sandbox
+          - examples/galactic-stress-sandbox
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci
+      - name: Install Playwright browsers (Chromium, Firefox, WebKit)
+        run: npx playwright install --with-deps chromium firefox webkit
+      - name: Run 3-browser Playwright E2E suite
+        env:
+          PLAYWRIGHT_ALL_BROWSERS: "1"
+          STARCELL_CAMPAIGN_DIR: ${{ matrix.campaign }}
+        run: npm run test:e2e
+
+  desktop-release-csp:
+    name: Desktop Release & Electron CSP Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: checks
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -48,11 +85,13 @@ jobs:
           node-version: 24.22.3
           cache: npm
       - run: npm ci
-      - name: Run Playwright E2E suite (or verify config when no specs exist yet)
+      - name: Install desktop shell dependencies
+        run: npm --prefix desktop ci
+      - name: Configure Linux Electron SUID sandbox
         run: |
-          if compgen -G "e2e/**/*.spec.ts" > /dev/null 2>&1 || compgen -G "e2e/*.spec.ts" > /dev/null 2>&1; then
-            npx playwright install --with-deps chromium
-            npm run test:e2e
-          else
-            npx playwright test --pass-with-no-tests
-          fi
+          sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
+      - name: Build packaged desktop release
+        run: xvfb-run --auto-servernum npm run build:release -- --campaign "$PWD/examples/galactic-stress-sandbox" --out "$PWD/release-out"
+      - name: Run sandboxed Electron CSP & Province worker smoke
+        run: xvfb-run --auto-servernum npm --prefix desktop run smoke:csp -- --app "$PWD/release-out/desktop"

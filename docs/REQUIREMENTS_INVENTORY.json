@@ -676,9 +676,11 @@
         "tests/rules/province/w2-setup-economy.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-economy-control.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts",
+        "e2e/province-persistence-and-journeys.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-02",
@@ -690,9 +692,11 @@
         "tests/rules/province/w2-setup-economy.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-economy-control.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts",
+        "e2e/province-persistence-and-journeys.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-03",
@@ -704,9 +708,11 @@
         "tests/rules/province/w2-setup-economy.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-economy-control.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts",
+        "e2e/province-persistence-and-journeys.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-04",
@@ -718,9 +724,10 @@
         "tests/rules/province/w2-hyperjump-drift.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-movement-cargo.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-05",
@@ -732,9 +739,10 @@
         "tests/rules/province/w2-hyperjump-drift.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-navigation-oracle.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-06",
@@ -746,9 +754,10 @@
         "tests/rules/province/w2-hyperjump-drift.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-navigation-oracle.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-07",
@@ -760,9 +769,11 @@
         "tests/rules/province/w2-space-combat.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-movement-cargo.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts",
+        "e2e/province-browser-ni-mutants.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-08",
@@ -774,9 +785,11 @@
         "tests/rules/province/w2-space-combat.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-space-sequence.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts",
+        "e2e/province-browser-ni-mutants.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-09",
@@ -788,9 +801,10 @@
         "tests/rules/province/w2-kernel-driver.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-space-sequence.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-10",
@@ -801,9 +815,10 @@
       "testIds": [
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-space-sequence.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-11",
@@ -814,9 +829,10 @@
       "testIds": [
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-space-sequence.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-12",
@@ -828,9 +844,10 @@
         "tests/rules/province/w2-space-combat.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-space-sequence.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-13",
@@ -842,9 +859,11 @@
         "tests/rules/province/w2-orbital-detection.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-detection-oracle.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts",
+        "e2e/province-browser-ni-mutants.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-14",
@@ -856,9 +875,10 @@
         "tests/rules/province/w2-orbital-detection.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-space-sequence.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-15",
@@ -870,9 +890,10 @@
         "tests/rules/province/w2-space-combat.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-movement-cargo.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-16",
@@ -884,9 +905,10 @@
         "tests/rules/province/w2-landings-reaction.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-movement-cargo.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-17",
@@ -898,9 +920,10 @@
         "tests/rules/province/w2-landings-reaction.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-movement-cargo.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-18",
@@ -912,9 +935,10 @@
         "tests/rules/province/w2-hyperjump-drift.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-movement-cargo.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-19",
@@ -926,9 +950,10 @@
         "tests/rules/province/w2-landings-reaction.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-movement-cargo.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-20",
@@ -940,9 +965,10 @@
         "tests/rules/province/w2-landings-reaction.test.ts",
         "tests/rules/province/w2-legal-intents.test.ts",
         "tests/compliance/oracles/province-movement-cargo.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-21",
@@ -954,9 +980,10 @@
         "tests/rules/province/w2-space-combat.test.ts",
         "tests/rules/province/w2-seg6-military-combat.test.ts",
         "tests/compliance/oracles/province-space-sequence.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-22",
@@ -968,9 +995,10 @@
         "tests/rules/province/w3-sovereigns-repair-domino.test.ts",
         "tests/rules/province/w3-legal-and-phases.test.ts",
         "tests/compliance/oracles/province-mission-oracle.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-23",
@@ -982,9 +1010,10 @@
         "tests/rules/province/w3-sovereigns-repair-domino.test.ts",
         "tests/rules/province/w3-legal-and-phases.test.ts",
         "tests/compliance/oracles/province-mission-oracle.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-24",
@@ -996,9 +1025,10 @@
         "tests/rules/province/w3-legal-and-phases.test.ts",
         "tests/rules/province/province-systems-and-queries.test.ts",
         "tests/compliance/oracles/province-mission-oracle.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-25",
@@ -1010,9 +1040,12 @@
         "tests/rules/hq/relocatable-hq.test.ts",
         "tests/rules/province/w2-setup-economy.test.ts",
         "tests/compliance/oracles/province-hq-transactions.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts",
+        "e2e/province-browser-ni-mutants.spec.ts",
+        "e2e/province-persistence-and-journeys.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-26",
@@ -1024,9 +1057,12 @@
         "tests/rules/hq/relocatable-hq.test.ts",
         "tests/rules/province/w3-legal-and-phases.test.ts",
         "tests/compliance/oracles/province-hq-transactions.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts",
+        "e2e/province-browser-ni-mutants.spec.ts",
+        "e2e/province-persistence-and-journeys.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T2-27",
@@ -1038,9 +1074,11 @@
         "tests/rules/hq/relocatable-hq.test.ts",
         "tests/rules/province/w3-legal-and-phases.test.ts",
         "tests/compliance/oracles/province-hq-transactions.test.ts",
-        "tests/compliance/w5-directed-rare-fixtures.test.ts"
+        "tests/compliance/w5-directed-rare-fixtures.test.ts",
+        "e2e/province-decisions-27.spec.ts",
+        "e2e/province-browser-ni-mutants.spec.ts"
       ],
-      "verificationStatus": "in_progress"
+      "verificationStatus": "verified"
     },
     {
       "requirementId": "REQ-DK-T3-01",
