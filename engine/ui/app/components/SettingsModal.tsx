@@ -1,10 +1,16 @@
-import { useRef } from "preact/hooks";
+import { readPreferences, writePreferences, type AnnouncementVerbosity } from "../preferences.js";
+import { ShortcutRows, type UpdateShortcut } from "./ShortcutRow.js";
+import { useRef, useState, useEffect } from "preact/hooks";
 import { PLAYBACK_SPEEDS, type PlaybackSpeed } from "../../view-model/playback.js";
 import { scores, type AudioPrefs } from "../audio.js";
 import type { ShortcutMap } from "./HelpDialog.js";
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
 
 export interface SettingsModalProps {
+  readonly reducedMotion?: boolean;
+  readonly announcementVerbosity?: AnnouncementVerbosity;
+  readonly onToggleReducedMotion?: (enabled: boolean) => void;
+  readonly onChangeAnnouncementVerbosity?: (value: AnnouncementVerbosity) => void;
   readonly open: boolean;
   readonly audioPrefs: AudioPrefs;
   readonly playbackSpeed: PlaybackSpeed;
@@ -20,12 +26,12 @@ export interface SettingsModalProps {
   readonly onChangePlaybackSpeed: (speed: PlaybackSpeed) => void;
   readonly onToggleTooltips: (enabled: boolean) => void;
   readonly onToggleShortcutsEnabled: (enabled: boolean) => void;
-  readonly onUpdateShortcut: (key: keyof ShortcutMap, val: string) => void;
+  readonly onUpdateShortcut: UpdateShortcut;
   readonly onClose: () => void;
 }
 
 export function SettingsModal({
-  open,
+  open, reducedMotion, announcementVerbosity, onToggleReducedMotion, onChangeAnnouncementVerbosity,
   audioPrefs,
   playbackSpeed,
   tooltipsEnabled,
@@ -43,6 +49,11 @@ export function SettingsModal({
   onUpdateShortcut,
   onClose,
 }: SettingsModalProps) {
+  const [local, setLocal] = useState(readPreferences);
+  const motion = reducedMotion ?? local.reducedMotion;
+  useEffect(() => {
+    document.documentElement.dataset["reducedMotion"] = String(motion);
+  }, [motion]);
   const modalRef = useRef<HTMLDivElement | null>(null);
   useModalFocusTrap(open, modalRef, onClose, null, null);
 
@@ -147,6 +158,33 @@ export function SettingsModal({
         </section>
 
         <section class="sp-section">
+          <h4>Accessibility</h4>
+          <label>
+            <input type="checkbox" checked={motion} onChange={e => {
+              const enabled = e.currentTarget.checked;
+              const next = { ...readPreferences(), reducedMotion: enabled };
+              setLocal(next);
+              writePreferences(next);
+              onToggleReducedMotion?.(enabled);
+            }} />
+            Reduce motion
+          </label>
+          <label>Announcement verbosity
+            <select value={announcementVerbosity ?? local.announcementVerbosity} onChange={e => {
+              const value = e.currentTarget.value as AnnouncementVerbosity;
+              const next = { ...readPreferences(), announcementVerbosity: value };
+              setLocal(next);
+              writePreferences(next);
+              onChangeAnnouncementVerbosity?.(value);
+            }}>
+              <option value="detailed">Detailed</option>
+              <option value="standard">Standard</option>
+              <option value="essential">Essential</option>
+            </select>
+          </label>
+        </section>
+
+        <section class="sp-section">
           <h4>Keyboard Shortcuts</h4>
           <p class="sp-muted">Select a key and type its replacement. Reusing a key swaps the two commands.</p>
           <label style="display:flex;align-items:center;gap:8px;min-height:36px;cursor:pointer;">
@@ -157,36 +195,7 @@ export function SettingsModal({
             />
             <span>Enable single-key shortcuts</span>
           </label>
-          {(
-            [
-              ["toggleView", "Toggle Map / List View"],
-              ["openDecision", "Open Decision Drawer"],
-              ["undo", "Undo Last Reversible Step"],
-              ["skipPlayback", "Skip Remaining Playback Beats"],
-              ["openHelp", "Open Help & Codex"],
-            ] as const
-          ).map(([id, label]) => (
-            <label
-              key={id}
-              style="display:flex;justify-content:space-between;align-items:center;gap:8px;"
-            >
-              <span>{label}</span>
-              <input
-                type="text"
-                onFocus={e => e.currentTarget.select()}
-                maxLength={1}
-                style="width:52px;text-align:center;"
-                aria-label={`${label} shortcut`}
-                value={shortcuts[id]}
-                onInput={(e) => {
-                  const val = (e.currentTarget as HTMLInputElement).value.trim().slice(0, 1);
-                  if (val.length === 1) {
-                    onUpdateShortcut(id, val.toLowerCase());
-                  }
-                }}
-              />
-            </label>
-          ))}
+          <ShortcutRows shortcuts={shortcuts} update={onUpdateShortcut} />
         </section>
       </div>
     </div>

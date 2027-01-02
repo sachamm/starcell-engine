@@ -4,7 +4,8 @@
   max-width: 100%;
   background: var(--sp-panel);
   border-left: 1px solid var(--sp-brass);
-  box-shadow: -18px 0 60px #0007;
+  --sp-shadow-state: -18px 0 60px #0007;
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
   padding: 0;
   gap: 0;
   overflow: hidden;
@@ -55,7 +56,7 @@
 .sp-orders summary { cursor: pointer; color: var(--sp-gold); padding: 8px 0; }
 .sp-orders-tip { color: var(--sp-text-muted); }
 .sp-orders button, .sp-orders input[type="search"] { min-height: 42px; border-radius: 3px; }
-.sp-orders :focus-visible { outline: 2px solid var(--sp-focus); outline-offset: 2px; }
+.sp-orders :focus-visible { outline: 2px solid transparent; outline-offset: 2px; }
 .sp-orders-review:focus-visible { outline-offset: -4px; }
 
 .sp-orders-filter {
@@ -70,7 +71,7 @@
 .sp-orders-filter input {
   background: var(--sp-canvas);
   color: var(--sp-text);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   padding: 8px 12px;
   flex: 1;
   min-width: 0;
@@ -88,7 +89,7 @@
   gap: 2px;
   padding: 11px 36px 11px 14px;
   background: var(--sp-surface);
-  border: 1px solid var(--sp-border);
+  border: 1px solid var(--sp-border-control);
   color: var(--sp-text);
   font-size: 1.04rem;
   font-weight: 600;
@@ -111,7 +112,8 @@
 .sp-orders-options button[aria-pressed="true"] {
   color: var(--sp-gold);
   border-color: var(--sp-gold);
-  box-shadow: inset 3px 0 var(--sp-gold);
+  --sp-shadow-state: inset 3px 0 var(--sp-gold);
+  box-shadow: var(--sp-shadow-focus), var(--sp-shadow-state);
 }
 
 .sp-orders-options button[aria-pressed="true"]::after {
@@ -155,7 +157,7 @@
 .sp-orders .sp-knowledge-row { flex-wrap: wrap; color: var(--sp-text-muted); }
 .sp-orders-odds { margin: 8px 0 0; font-variant-numeric: tabular-nums; }
 .sp-orders-odds div { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
-.sp-orders-odds div[data-zero="true"] { opacity: 0.58; }
+.sp-orders-odds div[data-zero="true"] i { opacity: 0.58; }
 .sp-orders-odds dd { margin: 0; }
 .sp-orders-odds i { display: inline-block; width: 9px; height: 9px; margin-right: 8px; border-radius: 2px; }
 .sp-odds-bar-seg-ready { background: #3fd1a8; }
@@ -182,12 +184,12 @@
 .sp-orders-commit button.sp-btn-primary:disabled {
   opacity: 1;
   background: var(--sp-surface);
-  border-color: var(--sp-border);
+  border-color: var(--sp-border-control);
   color: var(--sp-text-muted);
 }
 
 .sp-orders-commit p { padding-bottom: 10px; }
-@media (max-width: 710px), (max-height: 430px) {
+@media (max-width: 710px), (max-height: 480px) {
   .sp-drawer.sp-orders { overflow-y: auto; }
   .sp-orders-head { padding: 12px 16px; flex-wrap: wrap; }
   .sp-orders-head h2 { font-size: 1.25rem; }
@@ -198,7 +200,7 @@
   .sp-orders button { min-height: 44px; }
 }
 .sp-orders-jump { margin-top: 8px; }
-@media (min-width: 711px) and (min-height: 431px) {
+@media (min-width: 711px) and (min-height: 481px) {
   .sp-orders-jump { display: none; }
 }
 
@@ -209,7 +211,7 @@
   max-height: 100%;
   width: min(460px, 100%);
   overflow-y: auto;
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   border-top: 2px solid var(--sp-gold);
 }
 .sp-space-entry .sp-orders-body { display: block; flex: none; }
@@ -219,3 +221,32 @@
   background: var(--sp-hegemony);
   border-color: var(--sp-hegemony);
 }
+
+.sp-orders-commit {
+  flex-shrink: 0;
+  padding: 12px 24px;
+  border-top: 1px solid var(--sp-border-strong);
+  background: var(--sp-canvas);
+}
+.sp-docked .sp-orders[data-outer-scroll="true"] { display: block; overflow-y: auto; }
+.sp-docked .sp-orders[data-outer-scroll="true"] .sp-orders-body,
+.sp-space-entry .sp-orders-body { overflow: visible; flex: none; min-height: 120px; }
+.sp-docked .sp-orders-review-host > .sp-orders-review { height: auto; }
+@media (max-height: 480px) {
+  .sp-docked .sp-orders { display: block; overflow-y: auto; }
+  .sp-docked .sp-orders-body { overflow: visible; flex: none; min-height: 120px; }
+}
+
+/* Province boards share the drawer's available width, including inside a dock. */
+:is(.sp-force-store-board, .sp-orbit-box-card, .sp-space-movement-board, .sp-space-combat-stage,
+    .sp-transit-interrupt-stage, .sp-carrier-manifest-board, .sp-landing-blockade-board,
+    .sp-repair-board, .sp-hq-intel-panel, .sp-hq-sweep-board) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px;
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-border-control);
+  overflow-wrap: anywhere;
+}
+.sp-province-map { min-width: 0; min-height: 0; overflow: auto; isolation: isolate; }

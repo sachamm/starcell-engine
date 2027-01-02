@@ -1,6 +1,7 @@
 import { ScenarioArt } from "./Artwork.js";
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { CampaignPack } from "../../../core/campaign.js";
+import type { CampaignManifest, FactionsDef } from "../../../core/campaign.js";
+import type { HqMode, RulesetConfig, VariantProfile } from "../../../core/config.js";
 import type { PublicScenarioSummary } from "../../../core/catalog.js";
 import type { Role } from "../../../core/client.js";
 import type {
@@ -11,6 +12,14 @@ import type {
 } from "../client-factory.js";
 import { useModalFocusTrap } from "./useModalFocusTrap.js";
 
+export interface SetupOverrides extends StarSystemRulesetOverrides {
+  readonly variantProfile?: VariantProfile;
+  readonly clarificationProfile?: RulesetConfig["corrections"]["clarificationProfile"];
+  readonly hqMode?: HqMode;
+  readonly allowStationaryOrbitalInterception?: boolean;
+  readonly variantFlags?: Partial<RulesetConfig["variantFlags"]>;
+}
+
 export interface ScenarioSetupConfig {
   readonly scenarioId: string;
   readonly role: Role;
@@ -18,12 +27,13 @@ export interface ScenarioSetupConfig {
   readonly aiPersonality: UiAiPersonality;
   readonly seed: string;
   readonly tutorialEnabled: boolean;
-  readonly rulesetOverrides: StarSystemRulesetOverrides;
+  readonly rulesetOverrides: SetupOverrides;
 }
 
 export interface ScenarioSetupModalProps {
   readonly open: boolean;
-  readonly campaign: CampaignPack;
+  readonly campaign: { readonly manifest: CampaignManifest; readonly factions: FactionsDef };
+  readonly hasPopulationHomeworlds?: boolean;
   readonly scenarios: readonly PublicScenarioSummary[];
   readonly assetMap: Readonly<Record<string, string>>;
   readonly variantCatalog: readonly UiVariantMeta[];
@@ -59,6 +69,7 @@ const PERSONALITY_LABELS: Readonly<Record<UiAiPersonality, string>> = {
 export function ScenarioSetupModal({
   open,
   campaign,
+  hasPopulationHomeworlds = true,
   scenarios,
   assetMap,
   variantCatalog,
@@ -68,20 +79,22 @@ export function ScenarioSetupModal({
   onClose,
 }: ScenarioSetupModalProps) {
   const modalRef = useRef<HTMLDivElement | null>(null);
-  const [tierTab, setTierTab] = useState<"star_system" | "province" | "galactic">("star_system");
+  const initialTier = scenarios.find(s => s.id === initialConfig.scenarioId && s.playable)?.tier
+    ?? scenarios.find(s => s.playable)?.tier ?? "star_system";
+  const [tierTab, setTierTab] = useState<"star_system" | "province" | "galactic">(initialTier);
   const [scenarioId, setScenarioId] = useState<string>(initialConfig.scenarioId);
   const [role, setRole] = useState<Role>(initialConfig.role);
   const [aiDifficulty, setAiDifficulty] = useState<UiAiDifficulty>(initialConfig.aiDifficulty);
   const [aiPersonality, setAiPersonality] = useState<UiAiPersonality>(initialConfig.aiPersonality);
   const [seed, setSeed] = useState<string>(initialConfig.seed);
   const [tutorialEnabled, setTutorialEnabled] = useState<boolean>(initialConfig.tutorialEnabled);
-  const [overrides, setOverrides] = useState<StarSystemRulesetOverrides>(initialConfig.rulesetOverrides);
+  const [overrides, setOverrides] = useState<SetupOverrides>(initialConfig.rulesetOverrides);
 
   const wasOpenRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
-      setTierTab("star_system");
+      setTierTab(initialTier);
       setScenarioId(initialConfig.scenarioId);
       setRole(initialConfig.role);
       setAiDifficulty(initialConfig.aiDifficulty);
@@ -91,7 +104,7 @@ export function ScenarioSetupModal({
       setOverrides(initialConfig.rulesetOverrides);
     }
     wasOpenRef.current = open;
-  }, [open, initialConfig]);
+  }, [open, initialConfig, initialTier]);
 
   useModalFocusTrap(open, modalRef, onClose, null, null);
 
@@ -111,18 +124,42 @@ export function ScenarioSetupModal({
   );
 
   const tierScenarios = scenarios.filter((s) => s.tier === tierTab);
-  const playableStarSystemScenarios = scenarios.filter((s) => s.playable);
-  const selectedScenario =
-    playableStarSystemScenarios.find((s) => s.id === scenarioId) ?? playableStarSystemScenarios[0];
-
-  const config = selectedScenario && {
+  const selectedScenario = tierScenarios.find(s => s.playable && s.id === scenarioId)
+    ?? tierScenarios.find(s => s.playable);
+  const province = tierTab === "province";
+  const variants = variantCatalog.filter(v => v.applicableTiers.includes("province") && v.id !== "VAR-EO-12");
+  const { variantFlags, variantProfile: profile = "standard", clarificationProfile,
+    hqMode = selectedScenario?.hqMode ?? "disabled", allowStationaryOrbitalInterception, ...base } = overrides;
+  const enabled = (v: UiVariantMeta) => {
+    const explicit = variantFlags?.[v.flag as keyof RulesetConfig["variantFlags"]];
+    if (typeof explicit === "boolean") return explicit;
+    if (v.flag === "alternateControlConversion" && overrides.rebellionControlIgnoresPdb) return true;
+    if (v.flag === "persistInspectedMobileVisibility" && overrides.keepMobileRevealed) return true;
+    return profile !== "standard" && v.profiles.includes(profile);
+  };
+  const active = variants.filter(enabled);
+  const selected = (id: string) => active.some(v => v.id === id || v.flag === id);
+  const errors = province ? active.flatMap(v => [
+    ...v.dependencies.filter(d => d === "population_homeworlds" ? !hasPopulationHomeworlds
+      : d === "hq_enabled" ? hqMode === "disabled" : d !== "province_domino" && !selected(d))
+      .map(d => v.id + " requires " + d.replaceAll("_", " ")),
+    ...[...v.conflicts, ...v.supersededBy].filter(selected).map(id => v.id + " conflicts with " + id),
+  ]) : [];
+  const config = selectedScenario && errors.length === 0 && {
     scenarioId: selectedScenario.id, role, aiDifficulty, aiPersonality,
-    seed: seed.trim(), tutorialEnabled, rulesetOverrides: overrides,
+    seed: seed.trim(), tutorialEnabled: !province && tutorialEnabled,
+    rulesetOverrides: province ? {
+      ...base, keepMobileRevealed: false, rebellionControlIgnoresPdb: false,
+      variantProfile: profile, clarificationProfile: clarificationProfile ?? "standard",
+      hqMode, allowStationaryOrbitalInterception: allowStationaryOrbitalInterception ?? false,
+      variantFlags: Object.fromEntries(variants.filter(v => variantFlags?.[v.flag as keyof RulesetConfig["variantFlags"]] !== undefined
+        || (v.flag === "alternateControlConversion" && base.rebellionControlIgnoresPdb)
+        || (v.flag === "persistInspectedMobileVisibility" && base.keepMobileRevealed))
+        .map(v => [v.flag, enabled(v)])),
+    } : base,
   };
 
-  const provMapPath =
-    scenarios.find((s) => s.tier === "province")?.assetRefs?.scenarioMap ??
-    campaign.galaxy.provinces?.[0]?.assetRefs?.provinceMap;
+  const provMapPath = scenarios.find(s => s.tier === "province")?.assetRefs?.scenarioMap;
   const galMapPath = scenarios.find((s) => s.tier === "galactic")?.assetRefs?.scenarioMap;
   const provMapUrl = provMapPath ? assetMap[provMapPath] : undefined;
   const galMapUrl = galMapPath ? assetMap[galMapPath] : undefined;
@@ -173,14 +210,14 @@ export function ScenarioSetupModal({
                 setTierTab(TIERS[next]!.id);
               }}
             >
-              <span>Tier {index + 1}</span> {label} {id !== "star_system" && <small>Preview</small>}
+              <span>Tier {index + 1}</span> {label} {!scenarios.some(s => s.tier === id && s.playable) && <small>Preview</small>}
             </button>
           ))}
         </div>
 
         <div class="sp-launch-grid" data-tier={tierTab}>
           <section class="sp-scenario-grid" id="sp-tier-scenarios" role="tabpanel" aria-labelledby={`sp-tier-${tierTab}`}>
-            {tierTab === "province" && provMapUrl !== undefined && (
+            {province && !selectedScenario && provMapUrl !== undefined && (
               <div class="sp-roadmap-banner">
                 <img src={provMapUrl} alt="Province tier map preview" class="sp-roadmap-map" />
                 <div>
@@ -252,7 +289,7 @@ export function ScenarioSetupModal({
             )}
           </section>
 
-          {tierTab === "star_system" && (
+          {selectedScenario && (
             <div class="sp-launch-controls">
               <section aria-label="Choose Faction">
                 <h3>Your faction</h3>
@@ -343,7 +380,7 @@ export function ScenarioSetupModal({
                 <label>
                   <input
                     type="checkbox"
-                    checked={tutorialEnabled}
+                    disabled={province} checked={!province && tutorialEnabled}
                     onChange={(e) => setTutorialEnabled((e.currentTarget as HTMLInputElement).checked)}
                   />
                   <span>Enable Guided Tutorial Coach</span>
@@ -363,6 +400,45 @@ export function ScenarioSetupModal({
               <details>
                 <summary>Rules &amp; variants</summary>
                 <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+                  {province ? <>
+                    <label>Variant profile
+                      <select value={profile} onChange={e => setOverrides({ ...overrides,
+                        variantProfile: e.currentTarget.value as VariantProfile, variantFlags: {},
+                        rebellionControlIgnoresPdb: false, keepMobileRevealed: false })}>
+                        <option value="standard">Standard</option>
+                        <option value="optional_balance">Optional balance</option>
+                        <option value="extended_overhaul">Extended overhaul</option>
+                      </select>
+                    </label>
+                    <label>Clarification profile
+                      <select value={clarificationProfile ?? "standard"} onChange={e => setOverrides({
+                        ...overrides, clarificationProfile: e.currentTarget.value === "standard" ? "standard" : "strict_baseline" })}>
+                        <option value="standard">Standard</option>
+                        <option value="strict_baseline">Strict baseline</option>
+                      </select>
+                    </label>
+                    <label>HQ mode
+                      <select value={hqMode} onChange={e => setOverrides({ ...overrides, hqMode: e.currentTarget.value as HqMode })}>
+                        <option value="disabled">Disabled</option>
+                        <option value="fixed_baseline">Fixed</option>
+                        <option value="relocatable_extension">Relocatable</option>
+                      </select>
+                    </label>
+                    <label><input type="checkbox" checked={allowStationaryOrbitalInterception ?? false}
+                      onChange={e => setOverrides({ ...overrides, allowStationaryOrbitalInterception: e.currentTarget.checked })} />
+                      Allow stationary orbital interception
+                    </label>
+                    {variants.map(v => <label key={v.id}>
+                      <input type="checkbox" checked={enabled(v)} onChange={e => setOverrides({ ...overrides,
+                        variantFlags: { ...variantFlags, [v.flag]: e.currentTarget.checked } })} />
+                      {v.id} · {v.flag === "alternateControlConversion"
+                        ? "Rebelling planets convert only when Insurgent military alone is present (defense base status ignored)"
+                        : v.summary}
+                    </label>)}
+                    {active.some(v => v.conflicts.includes("standard_bonus_draws")) &&
+                      <p>Dice resolution replaces standard bonus draws.</p>}
+                    {errors.map(error => <p key={error} role="alert">{error}</p>)}
+                  </> : <>
                   <label>
                     <input
                       type="checkbox"
@@ -387,8 +463,9 @@ export function ScenarioSetupModal({
                         }))
                       }
                     />
-                    <span>Rebellion control flips even while defense base is active</span>
+                    <span>Rebelling planets convert only when Insurgent military alone is present (defense base status ignored)</span>
                   </label>
+                  </>}
                   <label>
                     <input
                       type="checkbox"
@@ -417,11 +494,6 @@ export function ScenarioSetupModal({
                       <option value="optional_decline_clears_on_departure">Allow defender to decline</option>
                     </select>
                   </label>
-                  {variantCatalog.length > 0 && (
-                    <div class="sp-muted" style="font-size:11px;margin-top:6px;">
-                      {`Full ${variantCatalog.length}-variant expansion roadmap catalog is viewable in Field Manual → Future Roadmap.`}
-                    </div>
-                  )}
                 </div>
               </details>
             </div>
@@ -429,7 +501,7 @@ export function ScenarioSetupModal({
         </div>
 
         <footer class="sp-launch-footer">
-          {tierTab === "star_system" ? (
+          {selectedScenario ? (
             <>
               <strong aria-live="polite">{selectedScenario?.name}</strong>
               <button type="button" onClick={onClose}>Cancel</button>

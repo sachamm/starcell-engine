@@ -57,7 +57,7 @@
 }
 
 .sp-right-panel :focus-visible {
-  outline: 2px solid var(--sp-focus);
+  outline: 2px solid transparent;
   outline-offset: -2px;
 }
 
@@ -233,7 +233,7 @@
   align-items: center;
   gap: 6px;
 }
-.sp-right-panel [data-reaction="available"] { color: var(--sp-ready); }
+.sp-right-panel [data-reaction="available"] { color: var(--sp-text); }
 .sp-right-panel [data-side="insurgent"] { color: var(--sp-insurgent); }
 .sp-right-panel [data-side="hegemony"] { color: var(--sp-hegemony); }
 .sp-mission-line {
@@ -257,7 +257,7 @@
   min-width: 0;
   width: 100%;
   background: var(--sp-canvas);
-  border: 1px solid var(--sp-border-strong);
+  border: 1px solid var(--sp-border-control);
   color: var(--sp-text);
   border-radius: 4px;
   font: 13px var(--sp-font-sans);
@@ -284,11 +284,11 @@
   color: var(--sp-gold);
   border-color: var(--sp-brass);
 }
-.sp-roster .sp-pill[data-exposed="true"] { color: var(--sp-alert); border-color: currentColor; }
+.sp-roster .sp-pill[data-exposed="true"] { color: var(--sp-text); border-color: currentColor; }
 .sp-right-panel .sp-roster-locate {
   padding: 5px 8px;
   font-size: 13px;
-  border-color: var(--sp-border);
+  border-color: var(--sp-border-control);
   justify-content: space-between;
 }
 .sp-right-panel .sp-record-empty {
