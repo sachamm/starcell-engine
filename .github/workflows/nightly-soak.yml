@@ -91,3 +91,62 @@ jobs:
           name: soak-aggregate-summary
           path: soak-aggregate.json
           if-no-files-found: error
+
+  province-soak:
+    name: Province Multi-Profile Real-Replay Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Run Province 50-seed multi-profile real-replay soak
+        run: |
+          set -o pipefail
+          mkdir -p province-soak-reports
+          node dist/scripts/smoke-tiers.js --campaign examples/galactic-stress-sandbox --scenario scn_stress_province --seeds 50 --multi-profile | tee province-soak-reports/province-soak.json
+      - name: Upload Province soak report artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: province-soak-report
+          path: province-soak-reports/province-soak.json
+          if-no-files-found: error
+
+  province-arena-competence:
+    name: Sharded Province AI Competence Arena (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Run Province AI competence arena shard
+        env:
+          ARENA_SEED: ${{ inputs.seed || 'nightly-soak-v1' }}
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          node dist/scripts/run-arena.js --campaign examples/galactic-stress-sandbox --scenario scn_stress_province --mode competence --paired-seeds 10 --suite-seed "${ARENA_SEED}-competence-shard-${SHARD_INDEX}" --out "arena-reports/competence-shard-${SHARD_INDEX}.json"
+      - name: Upload AI competence shard artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: province-arena-competence-shard-${{ matrix.shard }}
+          path: arena-reports/competence-shard-${{ matrix.shard }}.json
+          if-no-files-found: error
