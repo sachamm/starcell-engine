@@ -10,7 +10,7 @@ import {
   unitCanOccupySurface,
 } from "../../core/unit-resolve.js";
 import type { FrameHandler } from "../contracts.js";
-import { clearDanglingPrisonerGuards } from "../effects/helpers.js";
+import { clearDanglingPrisonerGuards, pruneDanglingRevealGrants } from "../effects/helpers.js";
 import {
   resolveCauseReassignmentHost,
   resolvePostBlockadeAttachmentDisposition,
@@ -92,10 +92,10 @@ function eliminateLandingUnit(
       },
     },
   } as ProvinceBoard;
-  return {
+  return pruneDanglingRevealGrants({
     ...nextState,
     board: returnToProvincePool(normalizedBoard, unitId, campaign),
-  };
+  });
 }
 
 export function classifyOrbitalLanding(units: readonly {

@@ -16,6 +16,7 @@ import {
   differentialToOperativeColumnIndex, lookupBreakOffThresholds, lookupOperativeCrtCell, OPERATIVE_CRT_COLUMNS,
 } from "../tables/operative-crt.js";
 import { buildRakingFireProfile, resolveLostHosts, resolveRakingFireRoll } from "./space-combat.js";
+import { pruneDanglingRevealGrants } from "../effects/helpers.js";
 import { returnToProvincePool } from "./economy.js";
 import type { ProvinceBoard, ProvinceEconomyState } from "./types.js";
 import { computeTransportEvasion, evasionToColumnIndex, type DetectionOutcomeCode } from "../queries/tables/detection.js";
@@ -95,10 +96,10 @@ function eliminateRakingUnit(
       },
     },
   } as ProvinceBoard;
-  return {
+  return pruneDanglingRevealGrants({
     ...nextState,
     board: returnToProvincePool(normalizedBoard, unitId, campaign),
-  };
+  });
 }
 
 function raking(state: GameState, frame: ProvinceRakingFrame, services: HandlerServices,

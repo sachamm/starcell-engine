@@ -31,6 +31,7 @@ import {
   byCreation,
   dispatchProvinceAbort,
   hasSurvivingMissionGroupMember,
+  pruneDanglingRevealGrants,
 } from "../effects/helpers.js";
 import { executeEffects } from "../effects/interpreter.js";
 import type { EffectChoices, EffectExecutionResult } from "../effects/types.js";
@@ -1614,10 +1615,10 @@ export const militaryCombatFrameHandler: FrameHandler<"military_combat"> = (
                     },
                   },
                 } as ProvinceBoard;
-                nextState = {
+                nextState = pruneDanglingRevealGrants({
                   ...nextState,
                   board: returnToProvincePool(normalizedBoard, sp.id, campaign),
-                };
+                });
               }
             }
           }

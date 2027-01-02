@@ -20,6 +20,7 @@ import {
   getEffectiveOperativeStat,
   getOperativesInEnviron,
   getUnitsInEnviron,
+  pruneDanglingRevealGrants,
   pruneMissionGroupsToActiveMembers,
   requireBoard,
 } from "../effects/helpers.js";
@@ -1083,7 +1084,7 @@ export const handleSearchFrame: FrameHandler<"search"> = (state, frame, services
           for (const sp of specialistUnits) {
             provBoard = returnToProvincePool(provBoard, sp.id, services.context.campaign);
           }
-          nextState = { ...nextState, board: provBoard };
+          nextState = pruneDanglingRevealGrants({ ...nextState, board: provBoard });
         } else {
           const nextUnits = { ...boardBeforeAmbush.units };
           for (const sp of specialistUnits) {
