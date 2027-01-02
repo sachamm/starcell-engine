@@ -34,9 +34,9 @@ export interface RngRoute {
   readonly hqSubStream?: HqSubStream;
 }
 
-interface RoutedDraw<T> {
+export interface RoutedDraw<T, R extends GameRngState = GameRngState> {
   readonly value: T;
-  readonly next: GameRngState;
+  readonly next: R;
 }
 
 export function isRngV2State(rng: GameRngState): rng is SeededRngV2State {
@@ -62,39 +62,48 @@ export function getTotalDrawsAny(rng: GameRngState): number {
   return isRngV2State(rng) ? getTotalDrawsV2(rng) : getTotalDraws(rng);
 }
 
-export function nextUint32Routed(rng: GameRngState, route: RngRoute): RoutedDraw<number> {
-  if (!isRngV2State(rng)) return nextUint32(rng, route.legacyStream);
-  return route.v3Domain === "hq" && route.hqSubStream !== undefined
+export function nextUint32Routed<R extends GameRngState>(
+  rng: R,
+  route: RngRoute,
+): RoutedDraw<number, R> {
+  if (!isRngV2State(rng)) return nextUint32(rng, route.legacyStream) as RoutedDraw<number, R>;
+  return (route.v3Domain === "hq" && route.hqSubStream !== undefined
     ? drawHqSubstreamUint32(rng, route.hqSubStream)
-    : nextUint32V2(rng, route.v3Domain);
+    : nextUint32V2(rng, route.v3Domain)) as RoutedDraw<number, R>;
 }
 
-export function nextIntRouted(
-  rng: GameRngState,
+export function nextIntRouted<R extends GameRngState>(
+  rng: R,
   minInclusive: number,
   maxInclusive: number,
   route: RngRoute,
-): RoutedDraw<number> {
-  if (!isRngV2State(rng)) return nextInt(rng, minInclusive, maxInclusive, route.legacyStream);
-  return route.v3Domain === "hq" && route.hqSubStream !== undefined
+): RoutedDraw<number, R> {
+  if (!isRngV2State(rng)) {
+    return nextInt(rng, minInclusive, maxInclusive, route.legacyStream) as RoutedDraw<number, R>;
+  }
+  return (route.v3Domain === "hq" && route.hqSubStream !== undefined
     ? nextHqSubstreamInt(rng, minInclusive, maxInclusive, route.hqSubStream)
-    : nextIntV2(rng, minInclusive, maxInclusive, route.v3Domain);
+    : nextIntV2(rng, minInclusive, maxInclusive, route.v3Domain)) as RoutedDraw<number, R>;
 }
 
-export function rollDieRouted(rng: GameRngState, sides: number, route: RngRoute): RoutedDraw<number> {
-  if (!isRngV2State(rng)) return rollDie(rng, sides, route.legacyStream);
-  return route.v3Domain === "hq" && route.hqSubStream !== undefined
+export function rollDieRouted<R extends GameRngState>(
+  rng: R,
+  sides: number,
+  route: RngRoute,
+): RoutedDraw<number, R> {
+  if (!isRngV2State(rng)) return rollDie(rng, sides, route.legacyStream) as RoutedDraw<number, R>;
+  return (route.v3Domain === "hq" && route.hqSubStream !== undefined
     ? rollHqSubstreamDie(rng, sides, route.hqSubStream)
-    : rollDieV2(rng, sides, route.v3Domain);
+    : rollDieV2(rng, sides, route.v3Domain)) as RoutedDraw<number, R>;
 }
 
-export function shuffleRouted<T>(
-  rng: GameRngState,
+export function shuffleRouted<T, R extends GameRngState>(
+  rng: R,
   items: readonly T[],
   route: RngRoute,
-): RoutedDraw<T[]> {
+): RoutedDraw<T[], R> {
   const value = [...items];
-  let next = rng;
+  let next: R = rng;
   for (let i = value.length - 1; i > 0; i -= 1) {
     const draw = nextIntRouted(next, 0, i, route);
     next = draw.next;
