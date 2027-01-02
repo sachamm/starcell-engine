@@ -2347,7 +2347,9 @@ function provinceAction<S extends RulesState>(state: S, action: ActionPayload, c
       const members = [pilot.id, ...idsOf(d["passengerIds"])];
       events.push({ kind: "mission.orbital_rescue", data: { planetId, matched, mishapDie: mishap || null } });
       const next = updateOperators(state, op => {
-        if (op === prisoner && matched) return { ...op, lane: "mission_stack", guardedById: null, transportId: ship.id };
+        if (op === prisoner && matched) return { ...op, lane: "mission_stack", guardedById: null,
+          transportId: state.tier === "province" ? null : ship.id,
+          ...(state.tier === "province" && { environId: null, planetId }) };
         if (!members.includes(op.id)) return op;
         return { ...op, actedThisTurn: true, ...(op === pilot && mishap === 4 && { transportDamaged: true }),
           ...(mishap >= 5 && { transportId: null, lane: mishap === 5 ? "prisoner" : "eliminated",

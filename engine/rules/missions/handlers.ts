@@ -135,6 +135,11 @@ function expireTemporaryTargetReveal(
   context: RuleContext,
 ): GameState {
   if (scopeId === undefined) return state;
+  // A choice grants temporary visibility even when mobile combat reveals normally persist.
+  if (state.board?.province && state.revealGrants) {
+    state = { ...state, revealGrants: state.revealGrants.filter(g =>
+      g.expiry.kind !== "end_of_combat" || g.expiry.combatId !== scopeId) };
+  }
   return expireRevealGrants(state, context.campaign, context.ruleset.config, {
     kind: "end_of_combat",
     combatId: scopeId,
@@ -486,6 +491,13 @@ export const handleMissionEnvironFrame: FrameHandler<"mission_environ"> = (
         child: cardFrame,
       },
     };
+  }
+
+  // A dedicated orbital rescue assigns exactly one group, so there is no ordering choice.
+  if (orbit && ext.directOrbitalRescue && input.kind === "enter" && frame.remainingGroupIds.length === 1) {
+    input = { kind: "action", role: frame.phasingRole, action: {
+      kind: "missions.bonusOrder", payload: { groupIds: frame.remainingGroupIds },
+    } };
   }
 
   // Handle `missions.bonusOrder` response
@@ -3729,6 +3741,7 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
 
 type DiceCursor = ExtendedMissionCardFrame & { readonly diceCard: ActionCardDef; readonly bonusTargetId?: EntityId };
 type ProvinceMissionFrame = MissionEnvironFrame & {
+  readonly directOrbitalRescue?: boolean;
   readonly remainingBonusGroupIds?: readonly EntityId[];
   readonly diceCursor?: DiceCursor;
 };
@@ -3817,7 +3830,8 @@ function resolveOrbitalBatch(state: GameState, frame: BonusDrawBatchFrame, conte
   let mishapDie: number | null = null;
   if (!group.aborted && !group.completed && prisoner && transport) {
     if (matched) {
-      operatives[prisoner.id] = { ...prisoner, lane: "mission_stack", guardedById: null, transportId: transport.id };
+      operatives[prisoner.id] = { ...prisoner, lane: "mission_stack", guardedById: null,
+        transportId: null, environId: null, planetId: location.planetId };
     } else {
       const die = nextIntRouted(state.rng, 1, 6, { legacyStream: "dice", v3Domain: "combat" });
       state = { ...state, rng: die.next };

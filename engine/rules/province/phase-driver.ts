@@ -9,6 +9,7 @@ import { allocateId } from "../effects/helpers.js";
 import { createDominoTrigger, enqueueDominoTrigger } from "./domino.js";
 import { provinceRepairOptions, type MaintenanceBoard } from "./sovereigns-and-repair.js";
 import { decrementHqCooldown, latchProvinceCourierInterruption, resolveProvinceHqOrigin, resolveProvinceHqRecheck } from "../hq/relocatable.js";
+import { buildMissionProfile } from "../missions/profiles.js";
 import { isInsurgentCampUsable } from "../missions/camp-sweep.js";
 import { applyPrisonerReassignment, placeWithheldRebellionUnits } from "../movement/begin-movement.js";
 import { computeEligibleReactionDestinations } from "../movement/reaction.js";
@@ -86,7 +87,7 @@ function launch(state: GameState, frame: FrameSpec): Result {
     step: { kind: "continue", frame: { ...frame, frameId } as ResolutionFrame } };
 }
 
-function ask(state: GameState, kind: "turn.heal" | "ops.prisoners", context: Record<string, unknown>): Result {
+function ask(state: GameState, kind: "turn.heal" | "ops.prisoners" | "province.orbitalRescue", context: Record<string, unknown>): Result {
   const { frameId, allocators } = allocateFrameId(state.board!, "phase_prompt");
   const next = makePrompt({ ...state, board: { ...state.board!, allocators } }, state.activeTurnRole!, kind, context);
   return { state: next.state, step: { kind: "await", decision: { mode: "single", prompt: next.prompt },
@@ -234,6 +235,14 @@ function clearOperations(board: ProvinceBoard): ProvinceBoard {
       preMoveLedger: { loadedPairKeys: [], unloadedPairKeysAtBoundary: [], visitedTransferTargetsByOperative: {} } } };
 }
 
+function pruneDanglingRevealGrants(state: GameState): GameState {
+  const b = state.board;
+  if (!b?.province || !state.revealGrants) return state;
+  const records = [b.units, b.operatives, b.transports, b.possessions, b.missionGroups, b.planets, b.environs];
+  return { ...state, revealGrants: state.revealGrants.filter(g =>
+    records.some(table => Object.hasOwn(table, g.targetEntityId))) };
+}
+
 function endTurn(state: GameState, context: RuleContext): GameState {
   state = clearPhase(state, context);
   const board = state.board as ProvinceBoard;
@@ -259,7 +268,7 @@ function endTurn(state: GameState, context: RuleContext): GameState {
     itemRespondOptOutsByRole: { insurgent: [], hegemony: [] }, closedOrdinarySearchEnvironIds: [],
     closedHqSweepEnvironIds: [], searchersConsumedThisPhase: [], hqSearchGroupsUsedThisPhase: [],
     province: { ...(province.clock.turnSlot === 1 ? resolveEndOfInsurgentPlayerTurn(rest) : rest), sovereigns } };
-  return expireRevealGrants({ ...state, board: next }, context.campaign, context.ruleset.config,
+  return expireRevealGrants(pruneDanglingRevealGrants({ ...state, board: next }), context.campaign, context.ruleset.config,
     { kind: "end_of_turn", turn: state.turn });
 }
 
@@ -287,7 +296,8 @@ function conversions(state: GameState, context: RuleContext, interactive = true)
   for (const [id, unit] of Object.entries(units)) {
     if (unit.status === "eliminated") delete units[id];
   }
-  return sync(state, { ...board, allocators: state.board!.allocators, units, planets, province: { ...board.province, planets: records } });
+  return pruneDanglingRevealGrants(sync(state, { ...board, allocators: state.board!.allocators, units, planets,
+    province: { ...board.province, planets: records } }));
 }
 
 function victory(state: GameState, context: RuleContext): Result | undefined {
@@ -345,6 +355,7 @@ export const handleProvinceControlCheckpointFrame: FrameHandler<"province_contro
   };
 
 type MissionBoard = ProvinceBoard & {
+  declinedRescuePlanetIds?: readonly string[];
   completedMissionEnvironIds?: readonly string[];
   selectedMissionEnvironId?: string | null;
   rejectedMissionCodesByEnviron?: unknown;
@@ -364,20 +375,59 @@ function missions(state: GameState, services: HandlerServices, input?: FrameStep
   const groups = Object.values(board.missionGroups).filter(g => g.role === role && !g.completed && !g.aborted)
     .sort((a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0));
   const active = groups[0];
+  const stabilize = input?.kind === "child_complete" && input.result.kind === "mission_environ";
+  const rescue = action?.kind === "province.orbitalRescue";
+  if (!stabilize && !active && !board.selectedMissionEnvironId && (!action || rescue)) {
+    const { campaign, ruleset } = services.context;
+    const ops = Object.values(board.operatives);
+    const assigned = new Set(Object.values(board.missionGroups).flatMap(g => g.memberIds));
+    for (const { id: planetId } of campaign.galaxy.systems.flatMap(s => s.planets)) {
+      if (board.declinedRescuePlanetIds?.includes(planetId) ||
+          (ruleset.config.corrections.enforceSingleOrbitalRescuePerOrbit !== false &&
+            board.province.planets?.[planetId]?.orbitalRescueUsedThisPhase) ||
+          !ops.some(o => o.role === role && o.lane === "prisoner" && !o.environId && o.planetId === planetId)) continue;
+      const location = { kind: "orbit", planetId };
+      const crew = ops.filter(o => o.role === role && !o.environId && o.planetId === planetId &&
+        o.lane === "mission_stack" && !o.disabledThisPhase && !assigned.has(o.id) && o.orbitalStackKind !== "interception");
+      const eligibleOperativeIds = crew.map(o => o.id);
+      const eligibleGroup = (memberIds: string[]) =>
+        buildMissionProfile(state, { role, missionCode: "J", location, memberIds }, services.context).eligible;
+      const pilots = crew.filter(o => o.transportId && board.transports[o.transportId]?.orbitalStackKind !== "interception" &&
+        eligibleGroup([o.id]));
+      if (!pilots.length) continue;
+      if (!rescue) return ask(state, "province.orbitalRescue", { planetId, eligibleOperativeIds, canPass: true });
+      const d = action.payload;
+      if (d["pass"] === true) {
+        const declined: MissionBoard = { ...board, declinedRescuePlanetIds: [...board.declinedRescuePlanetIds ?? [], planetId] };
+        return missions({ ...state, board: declined }, services);
+      }
+      const pilot = pilots.find(o => o.id === d["pilotId"] && o.transportId === d["transportId"]);
+      const passengers = d["passengerIds"];
+      if (!pilot || planetId !== d["planetId"] || !Array.isArray(passengers) ||
+          passengers.some(id => !eligibleOperativeIds.includes(id) || id === pilot.id) ||
+          new Set(passengers).size !== passengers.length || !eligibleGroup([pilot.id, ...passengers]))
+        return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+      input = { kind: "action", role, action: { kind: "missions.assign", payload: { assignments: [
+        { missionCode: "J", location, memberIds: [pilot.id, ...passengers] },
+      ] } } };
+      break;
+    }
+  }
+  if (rescue && (input?.kind !== "action" || input.action.kind !== "missions.assign"))
+    return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
   const eligible = services.context.campaign.missions.some(m => m.role === role && m.availableTiers.includes("province")) &&
     Object.keys(board.environs).some(id => !done.has(id) &&
     (getOperativesInEnviron(board, id, role, "mission_stack").some(o => !o.disabledThisPhase) ||
       (role === "insurgent" && isInsurgentCampUsable(state, id))));
-  const { completedMissionEnvironIds, selectedMissionEnvironId, rejectedMissionCodesByEnviron,
+  const { declinedRescuePlanetIds, completedMissionEnvironIds, selectedMissionEnvironId, rejectedMissionCodesByEnviron,
     missionAssignRetryCount, ...clean } = board;
   const finished = { ...state, board: { ...clean, province: { ...board.province, resolvingMissionEnvironId: null } } };
-  const stabilize = input?.kind === "child_complete" && input.result.kind === "mission_environ";
-  if (!stabilize && ((!active && !eligible) || (action?.kind === "missions.chooseEnviron" && action.payload["pass"])))
+  if (!stabilize && ((!active && !eligible && !rescue) || (action?.kind === "missions.chooseEnviron" && action.payload["pass"])))
     return finished;
   if (active && !input) {
     const { environId } = active;
     return launch(sync(state, { ...board, province: { ...board.province, resolvingMissionEnvironId: environId } }),
-      { kind: "mission_environ", phasingRole: role, environId,
+      { kind: "mission_environ", phasingRole: role, environId, ...(active.location && { location: active.location }),
         remainingGroupIds: groups.filter(g => g.environId === environId).map(g => g.id),
         drawLimit: findEnvironDef(services.context.campaign, environId)?.size ?? 1, drawCount: 0,
         stopReason: null, bonusEligible: true, seenEventIds: [], resolvedConflictGroups: [] });
@@ -391,7 +441,9 @@ function missions(state: GameState, services: HandlerServices, input?: FrameStep
   const resolving = next.step.kind === "continue" && next.step.frame.kind === "mission_environ"
     ? next.step.frame.environId : next.step.kind === "continue" && next.step.frame.kind === "stabilization"
       ? board.province.resolvingMissionEnvironId ?? null : null;
-  const step = next.step.kind === "continue" && next.step.frame.kind === "stabilization"
+  const step = rescue && next.step.kind === "continue" && next.step.frame.kind === "mission_environ"
+    ? { ...next.step, frame: { ...next.step.frame, directOrbitalRescue: true } }
+    : next.step.kind === "continue" && next.step.frame.kind === "stabilization"
     ? { ...next.step, frame: { ...next.step.frame, instantVictoryCheckPending: false } } : next.step;
   return { step, state: sync(next.state, { ...b, province: { ...b.province, resolvingMissionEnvironId: resolving } }) };
 }

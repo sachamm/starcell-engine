@@ -747,6 +747,8 @@ function executeSingleEffect(
               }).state;
             }
           }
+          // Province target choices disclose through the scoped grants alone.
+          if (board.province) nextState = { ...nextState, board: { ...requireBoard(nextState), units: board.units } };
         }
         return {
           state: nextState,
@@ -903,6 +905,8 @@ function executeSingleEffect(
               }).state;
             }
           }
+          // Province target choices disclose through the scoped grants alone.
+          if (board.province) nextState = { ...nextState, board: { ...requireBoard(nextState), units: board.units } };
         }
         return {
           state: nextState,
@@ -2268,6 +2272,9 @@ function executeSingleEffect(
       const missionCodeFilter = board.province !== undefined && effect.missionCodeFilter !== undefined
         ? [...new Set(effect.missionCodeFilter)].sort(compareOrdinal)
         : effect.missionCodeFilter;
+      const searcherKinds = board.province !== undefined && effect.searcherKinds !== undefined
+        ? (["military", "operative"] as const).filter(k => effect.searcherKinds!.includes(k))
+        : effect.searcherKinds;
       const modifier: ActiveStatModifier = {
         id: alloc.id,
         sourceId: ctx.sourceId ?? alloc.id,
@@ -2279,7 +2286,7 @@ function executeSingleEffect(
           : {}),
         ...(effect.combatSide !== undefined ? { combatSide: effect.combatSide } : {}),
         ...(effect.combatModeFilter !== undefined ? { combatModeFilter: effect.combatModeFilter } : {}),
-        ...(effect.searcherKinds !== undefined ? { searcherKinds: effect.searcherKinds } : {}),
+        ...(searcherKinds !== undefined ? { searcherKinds } : {}),
         ...(missionCodeFilter !== undefined ? { missionCodeFilter } : {}),
         appliesTo: effect.appliesTo,
         ...(effect.stage !== undefined ? { stage: effect.stage } : {}),

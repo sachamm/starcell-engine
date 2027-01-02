@@ -676,6 +676,11 @@ export interface InterceptCursor extends ProvinceOrbitalInterceptFrame {
   planetId?: PlanetId;
   enteringStackId?: EntityId;
   enteringUnitIds?: readonly UnitId[];
+  transitId?: string;
+  unitIds?: readonly UnitId[];
+  operativeIds?: readonly string[];
+  transportIds?: readonly string[];
+  frozenEscortedPrisonerIds?: readonly string[];
   remainingPlanetIds?: readonly PlanetId[];
 }
 type Stage = "interception" | "phasing" | "opposing" | "pdb" | "posture" | "attackerLeader" |
@@ -718,12 +723,13 @@ function variant(context: RuleContext, key: "unifiedOrbitalBattlesAndPdbParticip
 function boxAt(slice: OrbitSlice, id: PlanetId): OrbitBox {
   return (slice.orbits?.[id] as OrbitBox | undefined) ?? {};
 }
-function shipsAt(board: StarSystemBoardState, context: RuleContext, planetId: PlanetId): SpaceUnitState[] {
+function shipsAt(board: StarSystemBoardState, context: RuleContext, planetId: PlanetId, entering?: readonly UnitId[]): SpaceUnitState[] {
   const slice: OrbitSlice = board.province!;
   const stack = boxAt(slice, planetId).interceptionStack;
   const systemId = context.campaign.galaxy.systems.find(s => s.planets.some(p => p.id === planetId))!.id;
   const units = Object.values(board.units);
-  return units.filter(u => u.status === "in_orbit" && u.planetId === planetId)
+  return units.filter(u => (u.status === "in_orbit" && u.planetId === planetId) ||
+    (u.status === "in_transit" && entering?.includes(u.id)))
     .sort((a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0)).map(u => {
       const t = resolveEffectiveUnitTemplate(context.campaign.units.find(t => t.id === u.templateId)!, "province");
       return {
@@ -746,9 +752,32 @@ function subset(values: unknown, eligible: readonly string[]): values is string[
 
 // Rebuild both indexes together and keep cargo and attached actors with their host.
 function writeOrbit(board: StarSystemBoardState, planetId: PlanetId, committed: Set<UnitId>, resolved: boolean,
-  suppressed: boolean): StarSystemBoardState {
+  suppressed: boolean, flight?: InterceptCursor, fallbackHost?: UnitId): StarSystemBoardState {
   const slice = board.province!;
   const units = { ...board.units };
+  const operatives = { ...board.operatives }, transports = { ...board.transports };
+  if (flight) {
+    const location = { planetId, environId: null, driftSystemId: null, orbitalStackKind: "interception" as const };
+    const arriving = new Set((flight.enteringUnitIds ?? flight.unitIds ?? []).filter(id => committed.has(id)));
+    for (const id of arriving) {
+      const u = units[id];
+      if (u?.status === "in_transit") units[id] = { ...u, ...location, status: "in_orbit" };
+    }
+    const host = (id?: string | null) => id && arriving.has(id) ? id : fallbackHost ?? null;
+    for (const op of Object.values(operatives)) {
+      const prisoner = flight.frozenEscortedPrisonerIds?.includes(op.id);
+      if (op.lane === "in_transit" && (prisoner || flight.operativeIds?.includes(op.id) ||
+          (op.currentMilitaryUnitId && arriving.has(op.currentMilitaryUnitId)))) {
+        operatives[op.id] = { ...op, ...location, currentMilitaryUnitId: host(op.currentMilitaryUnitId),
+          lane: prisoner ? "prisoner" : "military_stack" };
+      }
+    }
+    for (const tr of Object.values(transports)) {
+      if (tr.zone === "in_transit" && (flight.transportIds?.includes(tr.id) ||
+          (tr.currentMilitaryUnitId && arriving.has(tr.currentMilitaryUnitId))))
+        transports[tr.id] = { ...tr, ...location, zone: "in_orbit", currentMilitaryUnitId: host(tr.currentMilitaryUnitId) };
+    }
+  }
   const open: Record<Role, string[]> = { insurgent: [], hegemony: [] };
   const locked: Record<Role, string[]> = { insurgent: [], hegemony: [] };
   const kind = (id: string) => committed.has(id) ? "interception" as const : "unintercepted" as const;
@@ -757,7 +786,8 @@ function writeOrbit(board: StarSystemBoardState, planetId: PlanetId, committed: 
       (committed.has(u.id) ? locked : open)[u.role].push(u.id);
       units[u.id] = { ...u, orbitalStackKind: kind(u.id) };
     } else if (u.status === "loaded_cargo" && u.carrierUnitId && units[u.carrierUnitId]?.planetId === planetId) {
-      units[u.id] = { ...u, orbitalStackKind: kind(u.carrierUnitId) };
+      units[u.id] = { ...u, orbitalStackKind: kind(u.carrierUnitId),
+        ...(flight && committed.has(u.carrierUnitId) && { planetId }) };
     }
   }
   function sync<T extends { currentMilitaryUnitId?: string | null }>(records: Readonly<Record<string, T>>) {
@@ -771,14 +801,16 @@ function writeOrbit(board: StarSystemBoardState, planetId: PlanetId, committed: 
     interceptionStack: committed.size ? { attackerRole: oppositeRole(slice.clock.activeRole),
       committedByRole: locked, battleResolved: resolved } : null,
   };
-  return { ...board, units, operatives: sync(board.operatives), transports: sync(board.transports),
+  return { ...board, units, operatives: sync(operatives), transports: sync(transports),
     province: { ...slice, ...(slice.sovereigns && { sovereigns: sync(slice.sovereigns) }),
       orbits: { ...slice.orbits, [planetId]: box } } };
 }
 
 export const handleProvinceOrbitalInterceptFrame: FrameHandler<"province_orbital_intercept"> =
 (state, raw, { context }, input) => {
-  const frame: InterceptCursor = raw;
+  const flight: InterceptCursor = raw;
+  const frame: InterceptCursor = flight.transitId && flight.unitIds
+    ? { ...flight, enteringStackId: flight.transitId, enteringUnitIds: flight.unitIds } : flight;
   const board = requireBoard(state);
   const slice: OrbitSlice = board.province!;
   const active = slice.clock.activeRole, role = oppositeRole(active);
@@ -789,7 +821,7 @@ export const handleProvinceOrbitalInterceptFrame: FrameHandler<"province_orbital
   const decision = stationary ? "space.interceptStationary" : "space.interceptEntryExit";
   for (const [index, planetId] of queue.entries()) {
     if (!board.planets[planetId]) continue;
-    const ships = shipsAt(board, context, planetId);
+    const ships = shipsAt(board, context, planetId, stationary ? undefined : frame.enteringUnitIds);
     const candidates = ships.filter(u => !u.isIntercepting && !u.interceptionConsumedThisTurn &&
       u.role === role && (u.canInterceptInOrbit || u.unitClass === "specialist_ambush"));
     const targets = ships.filter(u => u.role === active && !u.isIntercepting &&
@@ -812,7 +844,9 @@ export const handleProvinceOrbitalInterceptFrame: FrameHandler<"province_orbital
       const province: OrbitSlice = { ...slice, interceptionConsumedUnitIdsThisTurn:
         [...slice.interceptionConsumedUnitIdsThisTurn ?? [], ...eligibleUnitIds] };
       next = { ...state, board: writeOrbit({ ...board, province }, planetId, committed, false,
-        !!boxAt(slice, planetId).pdbTemporarilySuppressed) };
+        !!boxAt(slice, planetId).pdbTemporarilySuppressed, stationary ? undefined : frame,
+        // id-sort-ok: shipsAt sorts by creationOrdinal and targets preserves that order.
+        targets.find(u => u.unitClass !== "specialist_ambush")?.unitId) };
     }
     if (!stationary) return complete(next, frame, { intercepted: !p["pass"] });
     const cursor: InterceptCursor = { ...frame, remainingPlanetIds: queue.slice(index + 1) };

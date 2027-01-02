@@ -2762,7 +2762,8 @@ export function checkStateInvariants(
           entityIds: [mg.id],
         });
       }
-      if (!environIdsSet.has(mg.environId)) {
+      if (board.province !== undefined && mg.location?.kind === "orbit"
+        ? !planetIdsSet.has(mg.location.planetId) : !environIdsSet.has(mg.environId)) {
         violations.push({
           code: "MISSION_GROUP_INVALID_ENVIRON",
           message: `MissionGroup "${mg.id}" references missing environ "${mg.environId}".`,

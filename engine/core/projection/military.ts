@@ -216,9 +216,11 @@ export function projectEnvironMilitary(
       unitsInEnviron.push(unit);
     }
   }
-  return projectMilitaryEntries(unitsInEnviron, environId, viewerRole, {
-    ...options, isProvince: options.isProvince ?? board.province !== undefined,
-  });
+  const isProvince = options.isProvince ?? board.province !== undefined;
+  const carriers = new Set(unitsInEnviron.map(u => u.id));
+  const cargo = isProvince && carriers.size ? Object.values(board.units).filter(u =>
+    u.status === "loaded_cargo" && u.carrierUnitId && carriers.has(u.carrierUnitId)) : [];
+  return projectMilitaryEntries(unitsInEnviron, environId, viewerRole, { ...options, isProvince }, cargo);
 }
 
 export function resolveTemporaryRevealScopes(
@@ -253,6 +255,7 @@ export function resolveTemporaryRevealScopes(
 
 export function projectMilitaryEntries(
   units: UnitState[], environId: EnvironId, viewerRole: Role, options: MilitaryProjectionOptions,
+  cargoOnly: readonly UnitState[] = [],
 ): ObservedMilitaryEntry[] {
   const revealed: ObservedRevealedUnit[] = [];
   const concealedCounts = new Map<Role, number>();
@@ -263,12 +266,15 @@ export function projectMilitaryEntries(
   const ordered = [...units].sort(options.isProvince
     ? (a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0)
     : (a, b) => compareOrdinal(a.id, b.id));
+  const cargoSource = cargoOnly.length
+    ? [...cargoOnly].sort((a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0))
+    : ordered;
   for (const unit of ordered) {
     const template = options.unitTemplatesById?.get(unit.templateId);
     if (isUnitVisibleToViewer(unit, viewerRole, template, options)) {
       const status = unit.status;
       const cargo = options.isProvince
-        ? ordered.filter(u => u.carrierUnitId === unit.id && isUnitVisibleToViewer(u, viewerRole,
+        ? cargoSource.filter(u => u.carrierUnitId === unit.id && isUnitVisibleToViewer(u, viewerRole,
             options.unitTemplatesById?.get(u.templateId), options)).map(u => options.aliasFn?.(u.id, "unit") ?? u.id)
         : [];
       revealed.push({
@@ -290,7 +296,7 @@ export function projectMilitaryEntries(
     } else {
       concealedCounts.set(unit.role, (concealedCounts.get(unit.role) ?? 0) + 1);
       if (options.isProvince) {
-        const visibleCargo = ordered
+        const visibleCargo = cargoSource
           .filter(
             (u) =>
               u.status === "loaded_cargo" &&

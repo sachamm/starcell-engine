@@ -2259,6 +2259,10 @@ export function createIntentKernel(): IntentKernel {
               return `Invalid targetLane "${String(targetLane)}".`;
             }
 
+            const passengers = draft["passengerIds"] === undefined ? [] : draft["passengerIds"];
+            const provinceReaction = catalog.ruleset.tier === "province";
+            if (provinceReaction && (!Array.isArray(passengers) || (unitId !== null && passengers.length)))
+              return "Passengers require an orbital transport.";
             if (unitId !== null) {
               if (usedMoverIds.has(unitId)) return `Unit "${unitId}" already reacted.`;
               if (destUnitCount >= destSize) return `Destination "${destId}" is at stacking limit.`;
@@ -2299,6 +2303,35 @@ export function createIntentKernel(): IntentKernel {
             if (operativeId !== null) {
               if (usedMoverIds.has(operativeId)) return `Operative "${operativeId}" already reacted.`;
               const opFound = findObservedOperative(view, operativeId);
+              if (provinceReaction && Array.isArray(passengers)) {
+                if (opFound && passengers.length) return "Surface reactions cannot carry passengers.";
+                if (!opFound) {
+                  const planetId = destFound.planet.id;
+                  const orbit = provinceStacks(view).find(a => a.kind === "orbit" && !a.intercepted && a.id === planetId)?.stack;
+                  const party = [operativeId, ...passengers];
+                  const ship = catalog.transports.find(t => t.id === transportId);
+                  const transport = orbit?.transports?.find(t => (t.id ?? t.transportId) === transportId);
+                  if (!orbit || !ship || !transport || transport.ownerOperativeId !== operativeId ||
+                      transport.role !== prompt.role || (transport.damaged && !catalog.ruleset.corrections.damagedShipCanDescendOrbitToEnviron) ||
+                      new Set(party).size !== party.length) return "Invalid orbital transport or party.";
+                  let seats = 0;
+                  for (const id of party) {
+                    const op = orbit.operatives.find(o => o.id === id);
+                    if (!op || op.role !== prompt.role || op.disabledThisPhase || usedMoverIds.has(id) ||
+                        (op.lane !== "mission_stack" && op.lane !== "military_stack") ||
+                        op.transportId !== (id === operativeId ? transportId : null) ||
+                        (id === operativeId && !catalog.characters.some(c =>
+                          c.id === (op.characterDefId ?? op.id) && c.navigation >= 1))) return "Invalid orbital crew.";
+                    seats += 1 + (op.ownedPossessionIds ?? []).filter(k => catalog.possessions.find(p => p.id === k)
+                      ?.classificationByProfile?.[catalog.ruleset.corrections.possessionClassification]?.countsAsPassenger).length;
+                  }
+                  if (seats > ship.passengers) return "Transport capacity exceeded.";
+                  if (draft["declaredItemIds"] === undefined) return null;
+                  const items = listEligibleViewerItems(view, catalog, prompt.role, ["on_detection_check", "passive"],
+                    { planetId, ownerOperativeIds: new Set(party) });
+                  return validateDeclaredItemIds(draft["declaredItemIds"], new Set(items.map(i => i.possessionId)));
+                }
+              }
               if (
                 opFound === null ||
                 opFound.op.role !== prompt.role ||

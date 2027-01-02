@@ -1518,6 +1518,8 @@ function applyWoundsToOperatives(
   return { state: nextState, killedIds };
 }
 
+const MAX_ENCOUNTER_ROUNDS = 200;
+
 /**
  * Resumable `OperativeCombatFrame` handler (SS-TBL-OPC, SS-TBL-SQD, ERR-03, ERR-17, RUL-02, RUL-06, RUL-16, RUL-17).
  */
@@ -1575,14 +1577,21 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     };
   };
 
+  if (isProvince && frame.round > MAX_ENCOUNTER_ROUNDS) return finishCombat(state, { round: frame.round });
+
+  const responseResolved = isProvince ? frame.itemResponseResolvedThisRound :
+    frame.modifiers[`itemRespondDoneRound_${frame.round}`];
+  const markResponseResolved = (): OperativeCombatFrame => isProvince
+    ? { ...frame, itemResponseResolvedThisRound: true }
+    : { ...frame, modifiers: { ...frame.modifiers, [`itemRespondDoneRound_${frame.round}`]: true } };
+
   // Stage 1: Engage (mode & objective lock, creature attackWhen/non_combat/onEncounter)
   if (frame.returnStage === "engage") {
     // R2-P1-6: Public-predicate item.respond trigger family #1: Insurgent-attacked combat round > 1
-    const roundRespondKey = `itemRespondDoneRound_${frame.round}`;
     if (
       frame.round > 1 &&
       frame.defenderRole === "insurgent" &&
-      frame.modifiers[roundRespondKey] !== true
+      responseResolved !== true
     ) {
       const triggerKey = "combat:round_gt_1";
       if (input.kind === "action" && input.action.kind === "item.respond") {
@@ -1656,10 +1665,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           state: nextState,
           step: {
             kind: "continue",
-            frame: {
-              ...frame,
-              modifiers: { ...frame.modifiers, [roundRespondKey]: true },
-            },
+            frame: markResponseResolved(),
           },
         };
       }
@@ -1979,11 +1985,10 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
     }
 
     // R2-P1-6: Public-predicate item.respond trigger family #1: Insurgent-attacked combat round > 1
-    const roundRespondKey = `itemRespondDoneRound_${frame.round}`;
     if (
       frame.round > 1 &&
       frame.defenderRole === "insurgent" &&
-      frame.modifiers[roundRespondKey] !== true
+      responseResolved !== true
     ) {
       const triggerKey = "combat:round_gt_1";
       if (input.kind === "action" && input.action.kind === "item.respond") {
@@ -2057,10 +2062,7 @@ export const handleOperativeCombatFrame: FrameHandler<"operative_combat"> = (
           state: nextState,
           step: {
             kind: "continue",
-            frame: {
-              ...frame,
-              modifiers: { ...frame.modifiers, [roundRespondKey]: true },
-            },
+            frame: markResponseResolved(),
           },
         };
       }
@@ -3004,7 +3006,8 @@ function finalizeCombatRound(
     const o = requireBoard(nextState).operatives[id];
     return o !== undefined && o.lane !== "eliminated" && o.lane !== "prisoner";
   });
-  const hitMaxRounds = creatureDef?.maxRounds !== undefined && frame.round >= creatureDef.maxRounds;
+  const hitMaxRounds = (creatureDef?.maxRounds !== undefined && frame.round >= creatureDef.maxRounds) ||
+    (isProvince && frame.round >= MAX_ENCOUNTER_ROUNDS);
 
   if (attackersEliminated || stillStandingDefenders.length === 0 || hitMaxRounds) {
     return finishCombat(nextState, {
@@ -3024,6 +3027,7 @@ function finalizeCombatRound(
     activeDefenderIds: stillStandingDefenders,
     inactiveDefenderIds: [],
     round: frame.round + 1,
+    ...(isProvince && { itemResponseResolvedThisRound: false }),
     modifiers: {
       ...restModifiers,
       ...(isProvince ? { combatItemSnapshots: survivingSnapshots } : {}),

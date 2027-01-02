@@ -27,6 +27,7 @@ import { DEFAULT_STAR_SYSTEM_RULESET_CONFIG, type RulesetConfig } from "../../en
 import type { DecisionKind } from "../../engine/core/decisions.js";
 import { LocalGameHost } from "../../engine/core/host.js";
 import type { Role } from "../../engine/core/ids.js";
+import { addRevealGrant } from "../../engine/rules/politics/state-helpers.js";
 import { checkStateInvariants } from "../../engine/core/invariants.js";
 import {
   computeStateHashV3,
@@ -48,7 +49,6 @@ import { executeEffects } from "../../engine/rules/effects/interpreter.js";
 import { step } from "../../engine/rules/forward-model/step.js";
 import type { AgentRng, PublicRules, RulesState } from "../../engine/rules/forward-model/types.js";
 import { createIntentKernel } from "../../engine/rules/legal/index.js";
-import { applySpaceUnloadTransport } from "../../engine/rules/province/landings.js";
 import {
   applySovereignGrant,
   eligibleProvinceSovereign,
@@ -1140,6 +1140,13 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
       }
     }
 
+    assert.ok(coveredKinds.has("space.interceptEntryExit"));
+    const intercepted = host.getStateSnapshot().board!;
+    assert.equal(intercepted.units["unit_ins_carrier"]?.status, "in_orbit");
+    assert.equal(intercepted.units["unit_ins_carrier"]?.orbitalStackKind, "interception");
+    assert.equal(intercepted.units["unit_ins_ground"]?.orbitalStackKind, "interception");
+    assert.equal(intercepted.operatives["op_ins_lead"]?.planetId, "pln_capital");
+
     // 7b. space.move departing enemy-controlled pln_capital surface (up PDB) -> triggers space.rakeFire!
     submitLive(
       host,
@@ -1271,75 +1278,6 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
       coveredKinds,
     );
 
-    // 10. space.interceptEntryExit:
-    // Production finding (engine/rules/province/hyperjump.ts:440 vs engine/rules/province/space-combat.ts:726):
-    // During flight, `depart()` sets moving units to `status: "in_transit", planetId: null` before pushing
-    // `province_orbital_intercept`, while `shipsAt()` only queries `status === "in_orbit" && planetId === planetId`,
-    // so live flight interrupts skip `space.interceptEntryExit`. We exercise `space.interceptEntryExit` directly
-    // on live `LocalGameHost` with an active `province_orbital_intercept` frame where the entering unit is in orbit.
-    const { host: intHost, campaign: intCamp, ruleset: intRules } = createLiveProvinceHost(203, undefined, (s) => {
-      const base = makeDirectPhaseState(s, "interplanetary_movement", "insurgent", (b) => ({
-        ...b,
-        units: {
-          unit_ins_entering: {
-            id: "unit_ins_entering",
-            role: "insurgent",
-            templateId: "tpl_ins_corvette",
-            environId: null,
-            planetId: "pln_capital",
-            orbitalStackKind: "unintercepted",
-            status: "in_orbit",
-            creationOrdinal: 1,
-            originEnvironId: null,
-            movedThisSegment: true,
-            reactedThisSegment: false,
-            revealed: true,
-          },
-          unit_heg_interceptor: {
-            id: "unit_heg_interceptor",
-            role: "hegemony",
-            templateId: "tpl_heg_frigate",
-            environId: null,
-            planetId: "pln_capital",
-            orbitalStackKind: "unintercepted",
-            status: "in_orbit",
-            creationOrdinal: 2,
-            originEnvironId: null,
-            movedThisSegment: false,
-            reactedThisSegment: false,
-            revealed: true,
-          },
-        },
-      }));
-      return {
-        ...base,
-        frameStack: [
-          {
-            kind: "province_orbital_intercept",
-            frameId: "int_entry_1",
-            planetId: "pln_capital",
-            enteringStackId: "stack_entry_1",
-            enteringUnitIds: ["unit_ins_entering"],
-          } as unknown as GameState["frameStack"] extends readonly (infer T)[] | undefined ? T : never,
-        ],
-      };
-    });
-    const intReq = intHost.getWireDecisionRequest("hegemony");
-    assert.equal(intReq?.kind, "space.interceptEntryExit");
-    const intEligible = intReq!.context["eligibleUnitIds"] as readonly string[];
-    submitLive(
-      intHost,
-      "hegemony",
-      "space.interceptEntryExit",
-      {
-        planetId: "pln_capital",
-        interceptorUnitIds: [...intEligible],
-        enteringStackId: intReq!.context["enteringStackId"],
-      },
-      intCamp,
-      intRules,
-      coveredKinds,
-    );
   });
 
   test("1.3 Character Movement: ops.move (widened) & space.fleetDetachAttack", () => {
@@ -1838,29 +1776,19 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
           },
         })),
     );
-    // Verify space.unloadTransport:
-    // Production finding (engine/core/projection/military.ts:214): `projectEnvironMilitary` only collects
-    // `unit.status === "on_map"`, omitting `loaded_cargo` units (which invariants require to have `environId === null`),
-    // so `entry.loadedGroundUnitIds` is empty on ObservedState and `legalForProvince` rejects `space.unloadTransport`
-    // on live LocalGameHost with INVALID_ACTION. We verify BOTH that `space.unloadTransport` is exposed in
-    // `availableKinds` on the live landing hub AND that `applySpaceUnloadTransport` executes cleanly on the live snapshot!
     const landReq = landHost.getWireDecisionRequest("insurgent");
     assert.equal(landReq?.kind, "landing.surfaceMove");
     const landAvailable = landReq!.context["availableKinds"] as readonly string[];
     assert.ok(landAvailable.includes("space.unloadTransport"), "landing hub must advertise space.unloadTransport");
-    const unloadDirect = applySpaceUnloadTransport(
-      landHost.getStateSnapshot(),
-      "insurgent",
-      "unit_ins_surface_carrier",
-      "unit_ins_loaded_ground",
-    );
-    assert.equal(unloadDirect.ok, true, `applySpaceUnloadTransport failed: ${JSON.stringify(unloadDirect)}`);
-    if (unloadDirect.ok) {
-      assert.equal(checkStateInvariants(unloadDirect.state).ok, true);
-      assert.equal(unloadDirect.state.board!.units["unit_ins_loaded_ground"]?.status, "on_map");
-      assert.equal(unloadDirect.state.board!.units["unit_ins_loaded_ground"]?.environId, "env_home_u");
-    }
-    coveredKinds.add("space.unloadTransport");
+    const surface = landHost.getRoleView("insurgent").observed.planets?.flatMap(p => p.environs)
+      .find(e => e.id === "env_home_u")!.military;
+    assert.equal(surface?.length, 1, "cargo does not occupy a separate stacking slot");
+    submitLive(landHost, "insurgent", "space.unloadTransport", {
+      carrierUnitId: "unit_ins_surface_carrier", groundUnitId: "unit_ins_loaded_ground",
+    }, landCamp, landRules, coveredKinds);
+    const unloaded = landHost.getStateSnapshot().board!.units["unit_ins_loaded_ground"];
+    assert.equal(unloaded?.status, "on_map");
+    assert.equal(unloaded?.environId, "env_home_u");
 
     // Then landing.surfaceMove with 2 orbital units against 1 opposing orbital blocker -> triggers landing.blockadeSelect!
     submitLive(
@@ -1965,25 +1893,6 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
     );
     const reactReq = reactHost.getWireDecisionRequest("hegemony");
     assert.equal(reactReq?.kind, "reaction.move");
-    // Production finding (engine/rules/legal/index.ts:2301): `reaction.move` calls `findObservedOperative(view, operativeId)`
-    // which only searches surface `view.planets[].environs[]`, omitting `provinceStacks(view)` orbits. As a result,
-    // live `LocalGameHost` rejects orbit-origin `reaction.move` with `INVALID_ACTION`, whereas `forward-model/legal-space.ts`
-    // explicitly enumerates orbit-origin `reaction.move` with passengers. Verify both!
-    const orbitReactRes = reactHost.submitSessionDecision("hegemony", {
-      decisionToken: reactReq!.decisionToken,
-      action: {
-        kind: "reaction.move",
-        payload: {
-          operativeId: "op_heg_lead",
-          transportId: "trp_heg_cutter",
-          destinationEnvironId: "env_capital_u",
-          passengerIds: ["op_heg_agent"],
-          targetLane: "mission_stack",
-        },
-      },
-    });
-    assert.equal(orbitReactRes.ok, false);
-    assert.equal(orbitReactRes.code, "INVALID_ACTION");
     // Verify forward-model legal-space enumerates orbit-origin reaction.move with passengers
     const reactRoleView = reactHost.getRoleView("hegemony");
     const reactObsV2 = reactHost.getObservedStateV2("hegemony");
@@ -2003,7 +1912,14 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
       "forward-model legal-space must enumerate orbit-origin reaction.move with passengers",
     );
 
-    // Also execute surface-origin reaction.move with passengers live on LocalGameHost
+    submitLive(reactHost, "hegemony", "reaction.move", {
+      operativeId: "op_heg_lead", transportId: "trp_heg_cutter", destinationEnvironId: "env_capital_u",
+      passengerIds: ["op_heg_agent"], targetLane: "mission_stack",
+    }, reactCamp, reactRules, coveredKinds);
+    for (const id of ["op_heg_lead", "op_heg_agent"])
+      assert.equal(reactHost.getStateSnapshot().board!.operatives[id]?.environId, "env_capital_u");
+
+    // Surface reactions travel alone.
     const { host: surfReactHost, campaign: srCamp, ruleset: srRules } = createLiveProvinceHost(504, undefined, (s) =>
       makeDirectPhaseState(s, "enemy_reaction", "insurgent", (b) => ({
         ...b,
@@ -2053,6 +1969,15 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
         },
       })),
     );
+    const invalid = surfReactHost.submitSessionDecision("hegemony", {
+      decisionToken: surfReactHost.getWireDecisionRequest("hegemony")!.decisionToken,
+      action: { kind: "reaction.move", payload: {
+        operativeId: "op_heg_lead", transportId: "trp_heg_cutter", destinationEnvironId: "env_capital_u",
+        passengerIds: ["op_heg_agent"], targetLane: "mission_stack",
+      } },
+    });
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.code, "INVALID_ACTION");
     submitLive(
       surfReactHost,
       "hegemony",
@@ -2284,15 +2209,12 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
       coveredKinds,
     );
 
-    // 5. province.orbitalRescue:
-    // Note: Live Province kernel dispatches orbital rescue via `missions.assign` with `location: { kind: "orbit", planetId }`
-    // and `missionCode: "J"` (engine/rules/phases.ts:2434, engine/rules/missions/handlers.ts:3791), while
-    // `province.orbitalRescue` is validated by `legalForProvince` (engine/rules/legal/province.ts:771) and stepped
-    // by `forward-model/step.ts:2330`. We verify BOTH the live orbital rescue execution AND the `province.orbitalRescue`
-    // legality/forward-model contract here!
-    const { host: orbHost, campaign: orbCamp, ruleset: orbRules } = createLiveProvinceHost(
-      605,
-      undefined,
+    const rescueHost = (matched: boolean, seed = 605) => createLiveProvinceHost(
+      seed,
+      { events: BASE_PACK.events.map(card => ({
+        ...card, urban: { ...card.urban, letters: matched ? ["J"] : [] },
+        special: { ...card.special, letters: [] }, wild: { ...card.wild, letters: [] },
+      })) },
       (s) =>
         makeDirectPhaseState(s, "active_missions", "insurgent", (b) => ({
           ...b,
@@ -2347,7 +2269,8 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
           },
         })),
     );
-    // Verify legalForProvince accepts province.orbitalRescue on the live host's observed state
+    const { host: orbHost } = rescueHost(true);
+    assert.equal(orbHost.getWireDecisionRequest("insurgent")?.kind, "province.orbitalRescue");
     const orbRoleView = orbHost.getRoleView("insurgent");
     const orbObsV2 = orbHost.getObservedStateV2("insurgent");
     const intentKernel = createIntentKernel();
@@ -2399,34 +2322,33 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
     );
     assert.ok(orbStep.state !== undefined);
 
-    // Production finding (engine/rules/phases.ts:2424 + engine/rules/missions/handlers.ts:3824):
-    // No live Province frame emits `province.orbitalRescue`; live orbital rescue is routed via `missions.assign`
-    // with `location: { kind: "orbit", planetId }` and `missionCode: "J"`, which sets `environId: orbit.planetId`
-    // on the created MissionGroupState (failing `invariants.ts` environId check with `ENGINE_FAULT`).
-    const ch = orbHost.getWireDecisionRequest("insurgent");
-    if (ch?.kind === "missions.chooseEnviron") {
-      submitLive(orbHost, "insurgent", "missions.chooseEnviron", { environId: "env_capital_u" }, orbCamp, orbRules);
+    // Cover success, damage, a harmless miss, elimination and capture.
+    for (const [seed, mishap] of [[605, null], [1, 4], [2, 2], [3, 6], [4, 5]] as const) {
+      const matched = mishap === null;
+      const { host, campaign, ruleset } = rescueHost(matched, seed);
+      submitLive(host, "insurgent", "province.orbitalRescue", {
+        planetId: "pln_capital", pilotId: "op_ins_pilot", transportId: "trp_ins_courier", passengerIds: [],
+      }, campaign, ruleset, coveredKinds);
+      const resolved = host.getStateSnapshot();
+      const event = resolved.events?.find(e => e.kind === "mission.orbital_rescue");
+      assert.equal(event?.payload["matched"], matched);
+      assert.equal(event?.payload["mishapDie"], mishap);
+      const scout = resolved.board!.operatives["op_ins_scout"]!;
+      assert.equal(scout.lane, matched ? "mission_stack" : "prisoner");
+      assert.equal(scout.transportId, null);
+      assert.equal(scout.planetId, "pln_capital");
     }
-    const assignReq = orbHost.getWireDecisionRequest("insurgent");
-    assert.equal(assignReq?.kind, "missions.assign");
-    const orbAssignRes = orbHost.submitSessionDecision("insurgent", {
-      decisionToken: assignReq!.decisionToken,
-      action: {
-        kind: "missions.assign",
-        payload: {
-          assignments: [
-            {
-              missionCode: "J",
-              location: { kind: "orbit", planetId: "pln_capital" },
-              memberIds: ["op_ins_pilot"],
-            },
-          ],
-        },
-      },
-    });
-    assert.equal(orbAssignRes.ok, false);
-    assert.equal(orbAssignRes.code, "ENGINE_FAULT");
-    coveredKinds.add("province.orbitalRescue");
+    const declined = rescueHost(false);
+    submitLive(declined.host, "insurgent", "province.orbitalRescue", { pass: true }, declined.campaign, declined.ruleset);
+    const next = declined.host.getWireDecisionRequest("insurgent");
+    assert.notEqual(next?.kind, "province.orbitalRescue");
+    if (next?.kind === "missions.chooseEnviron")
+      submitLive(declined.host, "insurgent", next.kind, { environId: "env_capital_u" }, declined.campaign, declined.ruleset);
+    submitLive(declined.host, "insurgent", "missions.assign", { assignments: [{
+      missionCode: "J", location: { kind: "orbit", planetId: "pln_capital" }, memberIds: ["op_ins_pilot"],
+    }] }, declined.campaign, declined.ruleset);
+    assert.ok(Object.values(declined.host.getStateSnapshot().board!.missionGroups)
+      .some(g => g.location?.kind === "orbit" && g.location.planetId === "pln_capital"));
   });
 
   test("1.7 Coverage closure: all 27/27 Tier 2 DecisionKinds + 3 widened Province kinds exercised", () => {
@@ -2443,6 +2365,23 @@ describe("W5-4.1: All 27/27 Tier 2 DecisionKinds + 3 Widened Province Kinds on L
 // ============================================================================
 
 describe("W5-4.2: All 13 Province-Applicable Variants Behavioral Delta + VAR-EO-12 Rejection", () => {
+  test("checkpoint removes grants for deleted units and preserves surviving targets", () => {
+    const { host } = createLiveProvinceHost(700, undefined, s => {
+      const state = makeDirectPhaseState(s, "control_checkpoint_cleanup", "hegemony", b => ({
+        ...b, units: { ...b.units, unit_lost: {
+          id: "unit_lost", templateId: "tpl_ins_corvette", role: "insurgent", status: "eliminated",
+          environId: null, originEnvironId: null, movedThisSegment: false, reactedThisSegment: false,
+          revealed: false, creationOrdinal: 100,
+        } },
+      }));
+      const lost = addRevealGrant(state, "unit_lost", "hegemony", { kind: "permanent" });
+      return addRevealGrant(lost.state, "pln_home", "hegemony", { kind: "permanent" }).state;
+    });
+    const state = host.getStateSnapshot();
+    assert.equal(checkStateInvariants(state).ok, true);
+    assert.deepEqual(state.revealGrants?.map(g => g.targetEntityId), ["pln_home"]);
+  });
+
   test("2.1 VAR-OB-01 (persistInspectedMobileVisibility): end_of_turn retains vs clears mobile reveal grant", () => {
     const runEndOfTurn = (enabled: boolean) => {
       const { host } = createLiveProvinceHost(
