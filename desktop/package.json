@@ -7,6 +7,7 @@
   "private": true,
   "main": "main.cjs",
   "scripts": {
+    "smoke:csp": "node ../dist/scripts/smoke-desktop-csp.js",
     "start": "electron .",
     "dist:win": "electron-builder --win nsis portable",
     "dist:linux": "electron-builder --linux AppImage tar.gz",
