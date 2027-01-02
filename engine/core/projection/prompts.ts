@@ -57,7 +57,7 @@ export function projectPrompts(
         : barrierCommittedRolesOrOptions;
   const isProvince = state.board?.province !== undefined;
   const phasingRole = isProvince
-    ? (state.board?.province?.clock.activeRole ?? state.activeTurnRole)
+    ? (state.board?.province?.clock?.activeRole ?? state.activeTurnRole)
     : state.activeTurnRole;
   function visibleFields(prompt: VisiblePrompt, context = prompt.context) {
     let projected = projectPromptContext(prompt.kind, context, {

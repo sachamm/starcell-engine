@@ -137,10 +137,14 @@ test("config-only gates and strict lookup profiles", () => {
   }
   for (const capabilities of [{ provincialEvents: true }, { galacticAtrocity: true }])
     assert.throws(() => compileRuleset({ ...config, capabilities }), /province/);
+  assert.ok(
+    compileRuleset({ ...config, variantFlags: { ...config.variantFlags, diceBasedMissionResolution: true } })
+      .variants.activeIds.includes("VAR-EO-04"),
+  );
   assert.throws(
     () =>
-      compileRuleset({ ...config, variantFlags: { ...config.variantFlags, diceBasedMissionResolution: true } }),
-    /Unwired/,
+      compileRuleset({ ...config, variantFlags: { ...config.variantFlags, distributedMilitiaRecruitment: true } }),
+    /TIER_INAPPLICABLE|INVALID_VARIANT_CONFIGURATION/,
   );
   for (const bad of ["-1/7", "/7", "3/", "21/0", { attackerLoss: 0, defenderLoss: 21 }]) {
     for (const militaryCrt of [{ "1-1:1": bad }, { "1-1": { "1": bad } }])
