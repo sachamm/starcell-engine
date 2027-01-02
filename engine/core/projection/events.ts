@@ -22,6 +22,7 @@ export const ALLOWED_PROCEDURE_ROOTS: ReadonlySet<string> = new Set([
   ...ALL_DECISION_KINDS,
   ...ALL_FRAME_KINDS,
   "system.undo",
+  "system.phaseRewind",
   "session.undo",
   "setup",
   "interphase",

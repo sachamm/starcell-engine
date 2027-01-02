@@ -4,6 +4,7 @@ import type { LastKnownSnapshot } from "../events.js";
 import type {
   ActualController,
   EntityId,
+  EnvironType,
   EnvironId,
   LoyaltyLevel,
   MissionCode,
@@ -23,6 +24,14 @@ import type { UndoStatus } from "../undo.js";
 
 export interface ObservedRevealedUnit {
   readonly kind: "revealed_unit";
+  readonly revealedThroughHyperjumpTransitId?: EntityId;
+  readonly revealedThroughSearchScopeId?: EntityId;
+  readonly revealedThroughCombatScopeId?: EntityId;
+  readonly environAffinity?: EnvironType;
+  readonly spaceCombat?: number;
+  readonly status?: "on_map" | "in_orbit" | "in_drift" | "loaded_cargo";
+  readonly loadedGroundUnitIds?: readonly UnitId[];
+  readonly creationRank?: number;
   readonly revealedThroughTurn?: number;
   readonly unitId: UnitId;
   readonly templateId: UnitTemplateId;
@@ -41,6 +50,10 @@ export interface ObservedConcealedStack {
 export type ObservedMilitaryEntry = ObservedRevealedUnit | ObservedConcealedStack;
 
 export interface ObservedOperative {
+  readonly characterDefId?: EntityId;
+  readonly isSubstitute?: boolean;
+  readonly transportPendingNonRepairableReturnAtCheckpoint?: boolean;
+  readonly possessionModeUsesThisPhase?: Readonly<Record<PossessionId, Readonly<Record<string, number>>>>;
   readonly id: OperativeId;
   readonly role: Role;
   readonly environId: EnvironId | null;
@@ -56,6 +69,10 @@ export interface ObservedOperative {
     /** Lifetime of a temporary modifier. Omitted or `passive` modifiers never expire. */
     readonly duration?: "passive" | "combat_round" | "combat" | "phase" | "until_next_same_segment";
     readonly expiresAtTurn?: number;
+    readonly missionCodeFilter?: readonly MissionCode[];
+    readonly searcherKinds?: readonly ("military" | "operative")[];
+    readonly includeBoostableTraits?: boolean;
+    readonly appliesTo?: "owner" | "owner_force";
     readonly expiresAtPhase?: string;
   })[];
   readonly ownedPossessionIds: readonly PossessionId[] | null;
@@ -66,6 +83,9 @@ export interface ObservedOperative {
 }
 
 export interface ObservedMissionGroup {
+  readonly missionDefId?: EntityId;
+  readonly sovereignIds?: readonly EntityId[];
+  readonly creationRank?: number;
   readonly searchedThisPhase?: boolean;
   readonly targetOperativeId?: OperativeId;
   readonly id: EntityId;
@@ -119,6 +139,18 @@ export interface ObservedTurnContext {
 }
 
 export interface ObservedTerminalOutcome {
+  readonly winningPredicateId?: EntityId;
+  readonly endedAtPhase?: import("../phases.js").ProvincePhase;
+  readonly endedAtTurn?: number;
+  readonly endedAtTurnSlot?: 1 | 2;
+  readonly endedAtActiveTurnRole?: Role;
+  readonly terminalCapturedCountsByRole?: Readonly<Record<Role, number>>;
+  readonly terminalScoreContributions?: {
+    readonly worlds: number;
+    readonly captives: number;
+    readonly losses: number;
+    readonly intelligence: number;
+  };
   readonly winner: Role | null;
   readonly reason: string;
   readonly finalVp: Readonly<Record<Role, number>>;
