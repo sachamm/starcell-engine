@@ -8,7 +8,7 @@
  */
 
 export const RNG_V2_ALGORITHM = "xoshiro256ss-v2" as const;
-export const RNG_V2_INITIALIZATION_VERSION = 2 as const;
+export const RNG_V2_INITIALIZATION_VERSION = 3 as const;
 export const CHACHA20_DRBG_ALGORITHM = "chacha20-drbg-v1" as const;
 
 export const RNG_V2_DOMAINS = [
@@ -20,9 +20,15 @@ export const RNG_V2_DOMAINS = [
   "detection",
   "search",
   "movement",
+  "hq",
 ] as const;
 
 export type RngV2Domain = (typeof RNG_V2_DOMAINS)[number];
+export const HQ_SUBSTREAMS = ["courier", "sweep", "exclusions"] as const;
+export type HqSubStream = (typeof HQ_SUBSTREAMS)[number];
+export const HQ_SUBSTREAM_TAG = Object.freeze({ courier: 1, sweep: 2, exclusions: 3 } as const);
+const HQ_DOMAIN_INDEX = 8;
+const ZERO_COUNTERS = Object.freeze({ courier: 0, sweep: 0, exclusions: 0 });
 
 export interface RngV2StreamState {
   /** Four 64-bit state words encoded as 16-char lowercase hexadecimal strings for JSON safety. */
@@ -35,6 +41,7 @@ export interface SeededRngV2State {
   readonly initializationVersion: typeof RNG_V2_INITIALIZATION_VERSION;
   readonly seed: string;
   readonly streams: Readonly<Record<RngV2Domain, RngV2StreamState>>;
+  readonly hqSubCounters?: Readonly<Record<HqSubStream, number>>;
 }
 
 export interface RngV2Draw<T> {
@@ -116,18 +123,20 @@ export function parseCanonicalSeed256(seed: string | number): string {
   );
 }
 
-function deriveDomainStream256(seedHex64: string, domainIndex: number): RngV2StreamState {
+function mixDomainSeed(seedHex64: string, domainIndex: number, salt = 0n): bigint {
   const k0 = BigInt(`0x${seedHex64.slice(0, 16)}`);
   const k1 = BigInt(`0x${seedHex64.slice(16, 32)}`);
   const k2 = BigInt(`0x${seedHex64.slice(32, 48)}`);
   const k3 = BigInt(`0x${seedHex64.slice(48, 64)}`);
 
   const domainSalt = (BigInt(domainIndex + 1) * 0xbf58476d1ce4e5b9n) & MASK_64;
-  let sm = (k0 ^ ((k1 * 0x9e3779b97f4a7c15n) & MASK_64) ^ domainSalt) & MASK_64;
+  let sm = (k0 ^ ((k1 * 0x9e3779b97f4a7c15n) & MASK_64) ^ domainSalt ^ salt) & MASK_64;
   sm = splitMix64Next((sm ^ k2) & MASK_64).value;
-  sm = splitMix64Next((sm ^ k3) & MASK_64).value;
+  return splitMix64Next((sm ^ k3) & MASK_64).value;
+}
 
-  const w0 = splitMix64Next(sm);
+function deriveDomainStream256(seedHex64: string, domainIndex: number): RngV2StreamState {
+  const w0 = splitMix64Next(mixDomainSeed(seedHex64, domainIndex));
   const w1 = splitMix64Next(w0.next);
   const w2 = splitMix64Next(w1.next);
   const w3 = splitMix64Next(w2.next);
@@ -159,6 +168,7 @@ export function createRngV2(seed: string | number): SeededRngV2State {
     initializationVersion: RNG_V2_INITIALIZATION_VERSION,
     seed: canonicalSeed,
     streams,
+    hqSubCounters: ZERO_COUNTERS,
   };
 }
 
@@ -209,7 +219,23 @@ export function snapshotRngV2(rng: SeededRngV2State): SeededRngV2State {
     initializationVersion: rng.initializationVersion,
     seed: rng.seed,
     streams,
+    hqSubCounters: { ...(rng.hqSubCounters ?? ZERO_COUNTERS) },
   };
+}
+
+function restoreHqCounters(raw: unknown): Record<HqSubStream, number> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new TypeError("Invalid RNG snapshot: missing HQ counters.");
+  }
+  const counters: Record<HqSubStream, number> = { ...ZERO_COUNTERS };
+  for (const name of HQ_SUBSTREAMS) {
+    const value = (raw as Record<string, unknown>)[name];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(`Invalid HQ counter for ${name}.`);
+    }
+    counters[name] = value;
+  }
+  return counters;
 }
 
 export function restoreRngV2(snapshot: unknown): SeededRngV2State {
@@ -220,7 +246,8 @@ export function restoreRngV2(snapshot: unknown): SeededRngV2State {
   if (obj["algorithm"] !== RNG_V2_ALGORITHM) {
     throw new RangeError(`Unsupported RNG v2 algorithm: ${String(obj["algorithm"])}.`);
   }
-  if (obj["initializationVersion"] !== RNG_V2_INITIALIZATION_VERSION) {
+  const legacy = obj["initializationVersion"] === 2;
+  if (!legacy && obj["initializationVersion"] !== RNG_V2_INITIALIZATION_VERSION) {
     throw new RangeError(
       `Unsupported RNG v2 initializationVersion: ${String(obj["initializationVersion"])}.`,
     );
@@ -234,15 +261,21 @@ export function restoreRngV2(snapshot: unknown): SeededRngV2State {
     throw new TypeError("Invalid RNG v2 snapshot: missing streams object.");
   }
   const record = streamsRaw as Record<string, unknown>;
+  if (legacy && ("hq" in record || "hqSubCounters" in obj)) {
+    throw new RangeError("Legacy RNG snapshots cannot contain HQ state.");
+  }
   const streams = {} as Record<RngV2Domain, RngV2StreamState>;
   for (const domain of RNG_V2_DOMAINS) {
-    streams[domain] = validateStreamV2(record[domain], domain);
+    streams[domain] = legacy && domain === "hq"
+      ? deriveDomainStream256(canonicalSeed, HQ_DOMAIN_INDEX)
+      : validateStreamV2(record[domain], domain);
   }
   return {
     algorithm: RNG_V2_ALGORITHM,
     initializationVersion: RNG_V2_INITIALIZATION_VERSION,
     seed: canonicalSeed,
     streams,
+    hqSubCounters: legacy ? ZERO_COUNTERS : restoreHqCounters(obj["hqSubCounters"]),
   };
 }
 
@@ -309,14 +342,48 @@ export function nextFloatV2(rng: SeededRngV2State, domain: RngV2Domain): RngV2Dr
   };
 }
 
-/**
- * Unbiased rejection-sampled integer in `[minInclusive, maxInclusive]`.
- */
+/** HQ draws advance only the selected counter, including rejected words. */
+export function drawHqSubstreamUint32(
+  rng: SeededRngV2State,
+  subStream: HqSubStream,
+): RngV2Draw<number> {
+  const counters = rng.hqSubCounters ?? ZERO_COUNTERS;
+  const counter = counters[subStream];
+  if (!Number.isSafeInteger(counter + 1)) {
+    throw new RangeError("HQ substream counter exhausted.");
+  }
+  const tagSalt = (BigInt(HQ_SUBSTREAM_TAG[subStream]) * 0x94d049bb133111ebn) & MASK_64;
+  const sm2 = mixDomainSeed(rng.seed, HQ_DOMAIN_INDEX, tagSalt ^ BigInt(counter));
+  const word64 = splitMix64Next(sm2).value;
+  return {
+    value: Number((word64 >> 32n) & 0xffffffffn),
+    next: { ...rng, hqSubCounters: { ...counters, [subStream]: counter + 1 } },
+  };
+}
+
 export function nextIntV2(
   rng: SeededRngV2State,
   minInclusive: number,
   maxInclusive: number,
   domain: RngV2Domain,
+): RngV2Draw<number> {
+  return boundedInt(rng, minInclusive, maxInclusive, (state) => nextUint32V2(state, domain));
+}
+
+export function nextHqSubstreamInt(
+  rng: SeededRngV2State,
+  minInclusive: number,
+  maxInclusive: number,
+  subStream: HqSubStream,
+): RngV2Draw<number> {
+  return boundedInt(rng, minInclusive, maxInclusive, (state) => drawHqSubstreamUint32(state, subStream));
+}
+
+function boundedInt(
+  rng: SeededRngV2State,
+  minInclusive: number,
+  maxInclusive: number,
+  drawUint32: (state: SeededRngV2State) => RngV2Draw<number>,
 ): RngV2Draw<number> {
   if (!Number.isInteger(minInclusive) || !Number.isInteger(maxInclusive)) {
     throw new RangeError("minInclusive and maxInclusive must be integers.");
@@ -331,14 +398,10 @@ export function nextIntV2(
   if (span > 0x100000000) {
     throw new RangeError("Range span must not exceed 2^32 for uniform 32-bit draws.");
   }
-  if (span === 0x100000000) {
-    const { value, next } = nextUint32V2(rng, domain);
-    return { value: minInclusive + value, next };
-  }
   const limit = Math.floor(0x100000000 / span) * span;
   let current = rng;
   while (true) {
-    const draw = nextUint32V2(current, domain);
+    const draw = drawUint32(current);
     current = draw.next;
     if (draw.value < limit) {
       return {
@@ -347,6 +410,17 @@ export function nextIntV2(
       };
     }
   }
+}
+
+export function rollHqSubstreamDie(
+  rng: SeededRngV2State,
+  sides: number,
+  subStream: HqSubStream,
+): RngV2Draw<number> {
+  if (!Number.isInteger(sides) || sides < 2) {
+    throw new RangeError("sides must be an integer >= 2.");
+  }
+  return nextHqSubstreamInt(rng, 1, sides, subStream);
 }
 
 export function rollDieV2(
@@ -385,6 +459,9 @@ export function getTotalDrawsV2(rng: SeededRngV2State): number {
   let total = 0;
   for (const domain of RNG_V2_DOMAINS) {
     total += rng.streams[domain].draws;
+  }
+  for (const name of HQ_SUBSTREAMS) {
+    total += rng.hqSubCounters?.[name] ?? 0;
   }
   return total;
 }

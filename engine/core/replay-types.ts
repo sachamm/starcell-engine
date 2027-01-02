@@ -2,12 +2,21 @@ import type { RecordedAction } from "./actions.js";
 import type { OpaqueSaveBlob } from "./client.js";
 import type { Role, ScenarioId, SemVer } from "./ids.js";
 import type { RNG_ALGORITHM, RNG_INITIALIZATION_VERSION, SeededRngState } from "./rng.js";
+import type { RNG_V2_ALGORITHM, RNG_V2_INITIALIZATION_VERSION } from "./rng-v2.js";
 
 export type { OpaqueSaveBlob };
 
-export interface ReplayRngHeader {
+export type ReplayRngHeader = ReplayRngHeaderV1 | ReplayRngHeaderV2;
+
+export interface ReplayRngHeaderV1 {
   readonly algorithm: typeof RNG_ALGORITHM;
   readonly initializationVersion: typeof RNG_INITIALIZATION_VERSION;
+  readonly seed: string;
+}
+
+export interface ReplayRngHeaderV2 {
+  readonly algorithm: typeof RNG_V2_ALGORITHM;
+  readonly initializationVersion: 2 | typeof RNG_V2_INITIALIZATION_VERSION;
   readonly seed: string;
 }
 

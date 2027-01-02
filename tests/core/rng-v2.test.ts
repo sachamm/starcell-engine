@@ -1,13 +1,27 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { createRng, nextInt, nextUint32, rollDie, shuffle } from "../../engine/core/rng.js";
+import {
+  createRngForTier,
+  getTotalDrawsAny,
+  isRngV2State,
+  nextIntRouted,
+  nextUint32Routed,
+  restoreAnyRng,
+  rollDieRouted,
+  shuffleRouted,
+} from "../../engine/core/rng-adapter.js";
 import {
   CHACHA20_DRBG_ALGORITHM,
   chacha20Block,
   createChaCha20DrbgProvider,
   createRngV2,
   createXoshiro256EntropyProvider,
+  drawHqSubstreamUint32,
   getTotalDrawsV2,
+  HQ_SUBSTREAMS,
   nextFloatV2,
+  nextHqSubstreamInt,
   nextIntV2,
   nextUint32V2,
   nextUint64V2,
@@ -16,6 +30,7 @@ import {
   RNG_V2_ALGORITHM,
   RNG_V2_DOMAINS,
   rollDieV2,
+  rollHqSubstreamDie,
   shuffleV2,
   snapshotRngV2,
 } from "../../engine/core/rng-v2.js";
@@ -30,10 +45,14 @@ describe("Host 256-bit Xoshiro256** Domain-Split PRNG & ChaCha20 DRBG", () => {
     assert.throws(() => parseCanonicalSeed256(-1), RangeError);
   });
 
-  it("produces deterministic streams across all 8 named domains with strict domain independence", () => {
-    assert.equal(RNG_V2_DOMAINS.length, 8);
+  it("produces deterministic streams across all 9 named domains with strict domain independence", () => {
+    assert.deepEqual(RNG_V2_DOMAINS, [
+      "setup", "action_deck", "galactic_deck", "secrets", "combat", "detection", "search", "movement", "hq",
+    ]);
     let a = createRngV2(12345);
-    let b = createRngV2(12345);
+    const b = createRngV2(12345);
+    assert.equal(a.initializationVersion, 3);
+    assert.deepEqual(a.hqSubCounters, { courier: 0, sweep: 0, exclusions: 0 });
 
     // Advance `combat` 50 times in `a`, verify `action_deck` and `secrets` are untouched vs `b`.
     for (let i = 0; i < 50; i += 1) {
@@ -48,6 +67,69 @@ describe("Host 256-bit Xoshiro256** Domain-Split PRNG & ChaCha20 DRBG", () => {
     }
 
     assert.equal(getTotalDrawsV2(a), 50);
+  });
+
+  it("upgrades an eight-domain fixture and preserves each independently advanced stream", () => {
+    const seed = "0123456789abcdef".repeat(4);
+    const initial = createRngV2(seed);
+    let rng = initial;
+    const domains = RNG_V2_DOMAINS.slice(0, 8);
+    // Next words recorded before the initialization version changed.
+    const expected = [
+      0x5e8b7220, 0x44c4aa50, 0xe559f96b, 0x86d39db5,
+      0x84c0ee43, 0x2577cef3, 0xe9c8a084, 0xef514e4b,
+    ];
+    for (const [i, domain] of domains.entries()) {
+      for (let n = 0; n <= i; n += 1) rng = nextUint32V2(rng, domain).next;
+    }
+    const streams = Object.fromEntries(domains.map((domain) => [domain, rng.streams[domain]]));
+    const fixture = { algorithm: RNG_V2_ALGORITHM, initializationVersion: 2, seed, streams };
+    const restored = restoreRngV2(fixture);
+    assert.deepEqual(restored, rng);
+    assert.deepEqual(restoreAnyRng(fixture), restored);
+    for (const [i, domain] of domains.entries()) {
+      assert.equal(nextUint32V2(restored, domain).value, expected[i]);
+    }
+    assert.throws(() => restoreRngV2({ ...fixture, streams: { ...streams, movement: null } }));
+    assert.throws(() => restoreRngV2({ ...rng, initializationVersion: 2 }));
+  });
+
+  it("reproduces interleaved HQ words and dice across a saved turn", () => {
+    const vectors = {
+      courier: [[0x218cc0f3, 6], [0xf92ae9a7, 2]],
+      sweep: [[0x8c5d4f48, 1], [0x67d5d5c4, 3]],
+      exclusions: [[0xbe7ce1c5, 2], [0x0daea6cf, 6]],
+    } as const;
+    let rng = createRngV2("0".repeat(64));
+    for (const counter of [0, 1] as const) {
+      for (const name of HQ_SUBSTREAMS) {
+        const [word, die] = vectors[name][counter];
+        const raw = drawHqSubstreamUint32(rng, name);
+        assert.equal(raw.value, word);
+        assert.deepEqual(rollHqSubstreamDie(rng, 6, name), { value: die, next: raw.next });
+        assert.deepEqual(raw.next.streams, rng.streams);
+        assert.deepEqual(raw.next.hqSubCounters, { ...rng.hqSubCounters, [name]: counter + 1 });
+        rng = raw.next;
+      }
+      rng = restoreRngV2(JSON.parse(JSON.stringify(snapshotRngV2(rng))));
+    }
+    for (const domain of RNG_V2_DOMAINS) rng = nextUint32V2(rng, domain).next;
+    assert.equal(getTotalDrawsV2(rng), 15);
+  });
+
+  it("counts rejected HQ words without advancing siblings or the shared cursor", () => {
+    const rng = createRngV2(0);
+    const draw = nextHqSubstreamInt(rng, 0, 0x80000000, "sweep");
+    assert.equal(draw.value, 0x67d5d5c4);
+    assert.deepEqual(draw.next.hqSubCounters, { courier: 0, sweep: 2, exclusions: 0 });
+    assert.deepEqual(draw.next.streams, rng.streams);
+    assert.equal(getTotalDrawsV2(draw.next), 2);
+    assert.equal(nextHqSubstreamInt(draw.next, 5, 5, "sweep").next, draw.next);
+    assert.throws(() => rollHqSubstreamDie(rng, 1, "sweep"), RangeError);
+    assert.throws(() => restoreRngV2({ ...rng, hqSubCounters: undefined }));
+    for (const sweep of [-1, 1.5, 2 ** 53, undefined]) {
+      assert.throws(() => restoreRngV2({ ...rng, hqSubCounters: { ...rng.hqSubCounters, sweep } }));
+    }
   });
 
   it("supports JSON snapshot/restore and rejects corrupted or all-zero states", () => {
@@ -134,5 +216,46 @@ describe("Host 256-bit Xoshiro256** Domain-Split PRNG & ChaCha20 DRBG", () => {
       rng = n.next;
       assert.ok(n.value >= -3 && n.value <= 7);
     }
+  });
+});
+
+describe("Tier RNG routing", () => {
+  const hq = { legacyStream: "dice", v3Domain: "hq", hqSubStream: "courier" } as const;
+  const deck = { legacyStream: "deck", v3Domain: "action_deck" } as const;
+  const items = [1, 2, 3, 4] as const;
+
+  for (const tier of ["star_system", "galactic"] as const) {
+    it(`preserves legacy dice and deck draws for ${tier}`, () => {
+      const rng = createRngForTier(tier, 123);
+      const legacy = createRng(123);
+      assert.equal(isRngV2State(rng), false);
+      assert.equal(rng.seed.length, 32);
+      assert.deepEqual(nextUint32Routed(rng, hq), nextUint32(legacy, "dice"));
+      assert.deepEqual(nextIntRouted(rng, 2, 11, hq), nextInt(legacy, 2, 11, "dice"));
+      assert.deepEqual(rollDieRouted(rng, 6, hq), rollDie(legacy, 6, "dice"));
+      const shuffled = shuffleRouted(rng, items, deck);
+      assert.deepEqual(shuffled, shuffle(legacy, items, "deck"));
+      assert.deepEqual(restoreAnyRng(shuffled.next), shuffled.next);
+      assert.equal(getTotalDrawsAny(shuffled.next), 3);
+    });
+  }
+
+  it("routes province draws and shuffles to ordinary domains and HQ counters", () => {
+    const rng = createRngForTier("province", 0);
+    assert.ok(isRngV2State(rng));
+    assert.equal(rng.seed.length, 64);
+    assert.equal(rng.initializationVersion, 3);
+    assert.deepEqual(nextUint32Routed(rng, deck), nextUint32V2(rng, "action_deck"));
+    assert.deepEqual(nextIntRouted(rng, 2, 11, deck), nextIntV2(rng, 2, 11, "action_deck"));
+    assert.deepEqual(rollDieRouted(rng, 6, deck), rollDieV2(rng, 6, "action_deck"));
+    assert.deepEqual(shuffleRouted(rng, items, deck), shuffleV2(rng, items, "action_deck"));
+    assert.deepEqual(nextUint32Routed(rng, hq), drawHqSubstreamUint32(rng, "courier"));
+    assert.deepEqual(nextIntRouted(rng, 2, 11, hq), nextHqSubstreamInt(rng, 2, 11, "courier"));
+    assert.deepEqual(rollDieRouted(rng, 6, hq), rollHqSubstreamDie(rng, 6, "courier"));
+    const shuffled = shuffleRouted(rng, items, hq);
+    assert.deepEqual(shuffled, shuffleRouted(restoreAnyRng(rng), items, hq));
+    assert.deepEqual(shuffled.next, { ...rng, hqSubCounters: { courier: 3, sweep: 0, exclusions: 0 } });
+    assert.equal(getTotalDrawsAny(shuffled.next), 3);
+    assert.throws(() => restoreAnyRng({ algorithm: "unknown" }), RangeError);
   });
 });
