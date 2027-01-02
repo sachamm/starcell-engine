@@ -804,5 +804,13 @@ if (isMain) {
     }
     process.exit(1);
   }
-  console.log("Boundary check OK (engine import isolation verified).");
+  const rawCharViolations = checkRawCatalogCharacterLookups(rootDir);
+  if (rawCharViolations.length > 0) {
+    console.error("Raw catalog.characters lookup check FAILED:");
+    for (const v of rawCharViolations) {
+      console.error(`  - ${v.file}:${v.line} [${v.pattern}] ${v.reason} (${v.snippet})`);
+    }
+    process.exit(1);
+  }
+  console.log("Boundary check OK (engine import isolation and character lookup rules verified).");
 }
