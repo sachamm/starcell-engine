@@ -1,5 +1,15 @@
 import { provinceLossMultiplier } from "../queries/province-queries.js";
-import { PDB_RAKING_COLUMN, lookupPdbSpaceProfile } from "../queries/tables/pdb-space.js";
+import { PDB_RAKING_COLUMN, lookupPdbSpaceProfile, resolvePdbSpaceDamage } from "../queries/tables/pdb-space.js";
+import { formatStationaryInterceptScopeRawId } from "../../core/ephemeral-handles.js";
+import { computeActualController } from "../../core/projection/board.js";
+import { rollDieRouted } from "../../core/rng-adapter.js";
+import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
+import type { GameState, StarSystemBoardState, ProvinceStateSlice } from "../../core/state.js";
+import type { ProvinceOrbitalInterceptFrame, ProvinceSpaceCombatFrame, StepResult } from "../../core/frames.js";
+import type { DecisionKind } from "../../core/decisions.js";
+import type { FrameHandler, RuleContext } from "../contracts.js";
+import { addRevealGrant, allocateId } from "../effects/helpers.js";
+import { makePrompt, requireBoard } from "../politics/state-helpers.js";
 export { lookupPdbSpaceProfile, resolvePdbSpaceDamage } from "../queries/tables/pdb-space.js";
 import { oppositeRole } from "../../core/loyalty.js";
 import type { Role, PdbLevel, PdbStatus } from "../../core/ids.js";
@@ -151,7 +161,8 @@ export function selectOrbitalBattle(input: {
   if (input.fleetBattleFought || (!interceptionPending && !declaration)) return null;
   const ships = input.units.filter(u => (u.status === undefined || u.status === "in_orbit") && u.driftState === "none");
   const participants = ships.filter(u => unified || u.isIntercepting === interceptionPending);
-  const targetKind = interceptionPending ? "interception" : declaration === "pdb" ? "pdb" : "open_fleet";
+  const targetKind: "interception" | "pdb" | "open_fleet" =
+    interceptionPending ? "interception" : declaration === "pdb" ? "pdb" : "open_fleet";
   if (targetKind === "pdb" && (!pdb || pdb.controller === phasingRole)) return null;
   let attacker = interceptionPending
     ? unified && ships.some(u => u.role === phasingRole && !u.isIntercepting) ? phasingRole : oppositeRole(phasingRole)
@@ -162,8 +173,10 @@ export function selectOrbitalBattle(input: {
     attacker = oppositeRole(attacker);
   }
   const attackerUnits = participants.filter(u => u.role === attacker);
+  if (!interceptionPending && attackerUnits.some(u => u.attackedPdbThisTurn)) return null;
   const defenderUnits = participants.filter(u => u.role !== attacker);
-  if (targetKind !== "pdb" && !defenderUnits.length) return null;
+  if (targetKind !== "pdb" && !defenderUnits.some(u => ordinary(u) ||
+      (u.unitClass === "specialist_ambush" && u.spaceCombat > 0))) return null;
   const aidShift = pdb && (unified || !interceptionPending) && targetKind !== "pdb"
     ? lookupPdbSpaceProfile(pdb.level, pdb.status, pdb.controller === oppositeRole(attacker)).aidShift : 0;
   return { targetKind, attacker, attackerUnits, defenderUnits, aidShift,
@@ -175,8 +188,9 @@ export interface SpaceCombatInput {
   readonly largeBattleCasualtyScaling?: boolean;
   readonly attackerUnits: readonly SpaceUnitState[];
   readonly defenderUnits: readonly SpaceUnitState[];
-  readonly attackerSpaceLeadership: number;
-  readonly defenderSpaceLeadership: number;
+  readonly attackerSpaceLeadership: number | bigint;
+  readonly defenderSpaceLeadership: number | bigint;
+  readonly pdbDefense?: number;
   readonly attackerPosture?: SpaceCombatPosture;
   readonly defenderPosture?: SpaceCombatPosture;
   readonly extraColumnShift?: number;
@@ -200,8 +214,10 @@ export function buildSpaceCombatProfile(input: SpaceCombatInput): SpaceCombatPro
   if (input.determinedAssault && attackers.some(u => u.spaceCombat < 3)) throw new RangeError("Weak assault unit.");
   const sum = (units: readonly SpaceUnitState[]) => units.reduce((n, u) => n + BigInt(u.spaceCombat), 0n);
   const attack = sum(attackers);
-  const defense = sum(defenders.length ? defenders : input.defenderUnits.filter(u =>
-    u.unitClass === "specialist_ambush" && u.status !== "loaded_cargo"));
+  if (input.pdbDefense !== undefined && input.determinedAssault) throw new RangeError("Cannot assault a PDB.");
+  const defenseUnits = defenders.length || input.pdbDefense ? defenders : input.defenderUnits.filter(u =>
+    u.unitClass === "specialist_ambush" && u.status !== "loaded_cargo");
+  const defense = BigInt(input.pdbDefense ?? 0) + sum(defenseUnits);
   const attackerStrength = Number(attack), defenderStrength = Number(defense);
   const baseColumnIndex = computeUnshiftedMilitaryColumnIndexBigInt(attack, defense);
   const shifts: { readonly label: string; readonly delta: number }[] = [];
@@ -640,3 +656,431 @@ export function reorganizeOrbitUnits(
     ),
   );
 }
+
+// Live frames store only serializable choices. Rebuild profiles from the board on resume.
+type Groups = Record<Role, readonly UnitId[]>;
+interface OrbitBox {
+  uninterceptedIdsByRole?: Groups;
+  interceptionStack?: { attackerRole: Role; committedByRole: Groups; battleResolved?: boolean } | null;
+  pdbTemporarilySuppressed?: boolean;
+}
+interface OrbitSlice extends ProvinceStateSlice {
+  interceptionConsumedUnitIdsThisTurn?: readonly UnitId[];
+  attackedPdbUnitIdsThisTurn?: readonly UnitId[];
+}
+export interface InterceptCursor extends ProvinceOrbitalInterceptFrame {
+  planetId?: PlanetId;
+  enteringStackId?: EntityId;
+  enteringUnitIds?: readonly UnitId[];
+  remainingPlanetIds?: readonly PlanetId[];
+}
+type Stage = "interception" | "phasing" | "opposing" | "pdb" | "posture" | "attackerLeader" |
+  "defenderLeader" | "assault" | "roll" | "losses" | "reorganize";
+interface BattleCursor extends ProvinceSpaceCombatFrame {
+  planetId?: PlanetId;
+  remainingPlanetIds?: readonly PlanetId[];
+  stage?: Stage;
+  battleId?: EntityId;
+  targetKind?: "interception" | "open_fleet" | "pdb";
+  attacker?: Role;
+  usePdbAid?: boolean;
+  aidingUnitIds?: readonly UnitId[];
+  attackerLeader?: EntityId | null;
+  defenderLeader?: EntityId | null;
+  determinedAssault?: boolean;
+  resolution?: SpaceCombatResolution;
+}
+type Cursor = BattleCursor | InterceptCursor;
+type Output = { state: GameState; step: StepResult };
+function invalid(state: GameState): Output {
+  return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+}
+function complete(state: GameState, { kind, frameId }: Cursor, payload = {}): Output {
+  return { state, step: { kind: "complete", result: { kind, frameId, status: "completed", payload } } };
+}
+function ask(state: GameState, frame: Cursor, role: Role, kind: DecisionKind, context: Record<string, unknown>): Output {
+  const result = makePrompt(state, role, kind, context);
+  return { state: result.state, step: { kind: "await", frame, decision: { mode: "single", prompt: result.prompt } } };
+}
+function planets(context: RuleContext) {
+  return context.campaign.galaxy.systems.flatMap(s => s.planets.map(p => p.id));
+}
+function variant(context: RuleContext, key: "unifiedOrbitalBattlesAndPdbParticipation" |
+  "largeBattleCasualtyScaling" | "persistInspectedMobileVisibility") {
+  const { config, variants } = context.ruleset;
+  return variants?.flags[key] ?? config.variantFlags[key] ??
+    (key === "persistInspectedMobileVisibility" && config.variantFlags.keepMobileRevealed);
+}
+function boxAt(slice: OrbitSlice, id: PlanetId): OrbitBox {
+  return (slice.orbits?.[id] as OrbitBox | undefined) ?? {};
+}
+function shipsAt(board: StarSystemBoardState, context: RuleContext, planetId: PlanetId): SpaceUnitState[] {
+  const slice: OrbitSlice = board.province!;
+  const stack = boxAt(slice, planetId).interceptionStack;
+  const systemId = context.campaign.galaxy.systems.find(s => s.planets.some(p => p.id === planetId))!.id;
+  const units = Object.values(board.units);
+  return units.filter(u => u.status === "in_orbit" && u.planetId === planetId)
+    .sort((a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0)).map(u => {
+      const t = resolveEffectiveUnitTemplate(context.campaign.units.find(t => t.id === u.templateId)!, "province");
+      return {
+        unitId: u.id, templateId: t.id, role: u.role, planetId, systemId, status: u.status,
+        unitClass: t.unitClass ?? "space", spaceCombat: t.spaceCombat, environCombat: t.environCombat,
+        canInterceptInOrbit: t.mobile && t.canInterceptInOrbit === true, canRakeFire: !!t.canRakeFire,
+        transportCapacity: t.transportCapacity ?? 0, navigationRating: t.navigationRating ?? 0,
+        loadedGroundUnitIds: units.filter(c => c.status === "loaded_cargo" && c.carrierUnitId === u.id).map(c => c.id),
+        isIntercepting: stack?.committedByRole[u.role].includes(u.id) ?? (u.orbitalStackKind === "interception"),
+        interceptionConsumedThisTurn: !!slice.interceptionConsumedUnitIdsThisTurn?.includes(u.id),
+        interceptionGroupId: null, driftState: "none", movedThisPhase: u.movedThisSegment,
+        attackedPdbThisTurn: !!slice.attackedPdbUnitIdsThisTurn?.includes(u.id), damaged: false,
+      };
+    });
+}
+function ids(ships: readonly SpaceUnitState[]) { return ships.map(s => s.unitId); }
+function subset(values: unknown, eligible: readonly string[]): values is string[] {
+  return Array.isArray(values) && new Set(values).size === values.length && values.every(id => eligible.includes(id));
+}
+
+// Rebuild both indexes together and keep cargo and attached actors with their host.
+function writeOrbit(board: StarSystemBoardState, planetId: PlanetId, committed: Set<UnitId>, resolved: boolean,
+  suppressed: boolean): StarSystemBoardState {
+  const slice = board.province!;
+  const units = { ...board.units };
+  const open: Record<Role, string[]> = { insurgent: [], hegemony: [] };
+  const locked: Record<Role, string[]> = { insurgent: [], hegemony: [] };
+  const kind = (id: string) => committed.has(id) ? "interception" as const : "unintercepted" as const;
+  for (const u of Object.values(units).sort((a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0))) {
+    if (u.planetId === planetId && u.status === "in_orbit") {
+      (committed.has(u.id) ? locked : open)[u.role].push(u.id);
+      units[u.id] = { ...u, orbitalStackKind: kind(u.id) };
+    } else if (u.status === "loaded_cargo" && u.carrierUnitId && units[u.carrierUnitId]?.planetId === planetId) {
+      units[u.id] = { ...u, orbitalStackKind: kind(u.carrierUnitId) };
+    }
+  }
+  function sync<T extends { currentMilitaryUnitId?: string | null }>(records: Readonly<Record<string, T>>) {
+    return Object.fromEntries(Object.entries(records).map(([id, actor]) => {
+      const host = actor.currentMilitaryUnitId;
+      return [id, host && units[host]?.planetId === planetId ? { ...actor, orbitalStackKind: kind(host) } : actor];
+    })) as Record<string, T>;
+  }
+  const box: OrbitBox = {
+    uninterceptedIdsByRole: open, pdbTemporarilySuppressed: suppressed,
+    interceptionStack: committed.size ? { attackerRole: oppositeRole(slice.clock.activeRole),
+      committedByRole: locked, battleResolved: resolved } : null,
+  };
+  return { ...board, units, operatives: sync(board.operatives), transports: sync(board.transports),
+    province: { ...slice, ...(slice.sovereigns && { sovereigns: sync(slice.sovereigns) }),
+      orbits: { ...slice.orbits, [planetId]: box } } };
+}
+
+export const handleProvinceOrbitalInterceptFrame: FrameHandler<"province_orbital_intercept"> =
+(state, raw, { context }, input) => {
+  const frame: InterceptCursor = raw;
+  const board = requireBoard(state);
+  const slice: OrbitSlice = board.province!;
+  const active = slice.clock.activeRole, role = oppositeRole(active);
+  const stationary = !frame.enteringStackId;
+  if (stationary && !context.ruleset.config.allowStationaryOrbitalInterception) return complete(state, frame);
+  const catalog = planets(context);
+  const queue = frame.remainingPlanetIds ?? (frame.planetId ? [frame.planetId] : catalog);
+  const decision = stationary ? "space.interceptStationary" : "space.interceptEntryExit";
+  for (const [index, planetId] of queue.entries()) {
+    if (!board.planets[planetId]) continue;
+    const ships = shipsAt(board, context, planetId);
+    const candidates = ships.filter(u => !u.isIntercepting && !u.interceptionConsumedThisTurn &&
+      u.role === role && (u.canInterceptInOrbit || u.unitClass === "specialist_ambush"));
+    const targets = ships.filter(u => u.role === active && !u.isIntercepting &&
+      (stationary || !frame.enteringUnitIds || frame.enteringUnitIds.includes(u.unitId)));
+    if (!targets.length || !candidates.some(ordinary)) continue;
+    // Host projection maps this key to vh_t_<k> and authenticates it before dispatch.
+    const scope = frame.enteringStackId ?? formatStationaryInterceptScopeRawId(
+      catalog.indexOf(planetId), active === "insurgent" ? 0 : 1, 0);
+    const eligibleUnitIds = ids(candidates);
+    if (input.kind === "enter") return ask(state, { ...frame, remainingPlanetIds: queue.slice(index) }, role,
+      decision, { planetId, eligibleUnitIds, eligibleTargetStackIds: [scope],
+        ...(stationary ? { targetStackId: scope } : { enteringStackId: scope }) });
+    if (input.kind !== "action" || input.role !== role || input.action.kind !== decision) return invalid(state);
+    const p = input.action.payload;
+    let next = state;
+    if (!p["pass"]) {
+      if (p["planetId"] !== planetId || (stationary ? p["targetStackId"] : p["enteringStackId"]) !== scope ||
+          !subset(p["interceptorUnitIds"], eligibleUnitIds) || p["interceptorUnitIds"].length !== candidates.length) return invalid(state);
+      const committed = new Set([...ids(ships.filter(u => u.isIntercepting)), ...eligibleUnitIds, ...ids(targets)]);
+      const province: OrbitSlice = { ...slice, interceptionConsumedUnitIdsThisTurn:
+        [...slice.interceptionConsumedUnitIdsThisTurn ?? [], ...eligibleUnitIds] };
+      next = { ...state, board: writeOrbit({ ...board, province }, planetId, committed, false,
+        !!boxAt(slice, planetId).pdbTemporarilySuppressed) };
+    }
+    if (!stationary) return complete(next, frame, { intercepted: !p["pass"] });
+    const cursor: InterceptCursor = { ...frame, remainingPlanetIds: queue.slice(index + 1) };
+    return { state: next, step: { kind: "continue", frame: cursor } };
+  }
+  return complete(state, frame, { intercepted: false });
+};
+
+function leaders(board: StarSystemBoardState, context: RuleContext, hosts: readonly UnitId[], planetId: PlanetId,
+  side: "attacker" | "defender") {
+  const choices = new Map<string, bigint>();
+  for (const op of Object.values(board.operatives)) {
+    if (!op.currentMilitaryUnitId || !hosts.includes(op.currentMilitaryUnitId) || op.disabledThisPhase ||
+        op.lane !== "military_stack") continue;
+    const def = context.campaign.characters.find(c => c.id === op.id);
+    const base = def?.spaceLeadership ?? def?.leadership ?? 0;
+    if (base <= 0) continue;
+    let score = BigInt(base) + (def?.royalHomePlanetIds?.includes(planetId) ? 1n : 0n);
+    for (const m of op.activeModifiers) {
+      if (m.stat === "leadership" && (!m.combatSide || m.combatSide === "any" || m.combatSide === side))
+        score += BigInt(m.delta);
+    }
+    choices.set(op.id, score);
+  }
+  for (const def of context.campaign.sovereigns ?? []) {
+    const actor = board.province?.sovereigns?.[def.id] as { status?: string; currentMilitaryUnitId?: string } | undefined;
+    if (actor?.status === "summoned" && hosts.includes(actor.currentMilitaryUnitId ?? "") && def.spaceLeadership)
+      choices.set(def.id, BigInt(def.spaceLeadership));
+  }
+  return choices;
+}
+
+function markLeader(board: StarSystemBoardState, id: string): StarSystemBoardState {
+  const op = board.operatives[id];
+  if (op) return { ...board, operatives: { ...board.operatives, [id]: { ...op, actedThisTurn: true } } };
+  const slice = board.province!;
+  const actor = { ...slice.sovereigns![id], performedActiveActionThisTurn: true };
+  return { ...board, province: { ...slice, sovereigns: { ...slice.sovereigns, [id]: actor } } };
+}
+
+function applyCasualties(board: StarSystemBoardState, participants: readonly SpaceUnitState[], dead: Set<string>) {
+  const units = { ...board.units }, transports = { ...board.transports }, operatives = { ...board.operatives };
+  const slice = board.province!;
+  const sovereigns = { ...slice.sovereigns }, cargoByCarrier = { ...slice.cargoByCarrier };
+  const pool = { ...slice.economy?.poolRemainingByTemplate };
+  for (const id of dead) {
+    const u = units[id]!;
+    units[id] = { ...u, status: "eliminated", planetId: null, carrierUnitId: null, orbitalStackKind: null };
+    const count = pool[u.templateId];
+    if (count !== undefined) pool[u.templateId] = count + 1;
+    delete cargoByCarrier[id];
+  }
+  // Participants are in creation order. A reserve ship cannot rescue a defeated stack.
+  function replacement(host: string) {
+    return participants.find(s => s.role === units[host]!.role && !dead.has(s.unitId) && ordinary(s))?.unitId ?? null;
+  }
+  for (const t of Object.values(transports)) {
+    if (!t.currentMilitaryUnitId || !dead.has(t.currentMilitaryUnitId)) continue;
+    const host = replacement(t.currentMilitaryUnitId);
+    transports[t.id] = { ...t, currentMilitaryUnitId: host, ...(!host && {
+      zone: "removed" as const, planetId: null, orbitalStackKind: null, ownerOperativeId: null }) };
+  }
+  for (const op of Object.values(operatives)) {
+    const old = op.currentMilitaryUnitId;
+    if (!old || !dead.has(old)) continue;
+    const host = replacement(old);
+    operatives[op.id] = { ...op, currentMilitaryUnitId: host, ...(!host && {
+      lane: "eliminated" as const, planetId: null, orbitalStackKind: null, transportId: null }) };
+  }
+  for (const [id, actor] of Object.entries(sovereigns)) {
+    if (!actor.currentMilitaryUnitId || !dead.has(actor.currentMilitaryUnitId)) continue;
+    const host = replacement(actor.currentMilitaryUnitId);
+    sovereigns[id] = { ...actor, currentMilitaryUnitId: host, ...(!host && { status: "removed", orbitalStackKind: null }) };
+  }
+  return { ...board, units, operatives, transports, province: { ...slice, cargoByCarrier, sovereigns,
+    ...(slice.economy?.poolRemainingByTemplate && { economy: { ...slice.economy, poolRemainingByTemplate: pool } }) } };
+}
+
+function endBattle(state: GameState, context: RuleContext, frame: BattleCursor, ships: readonly SpaceUnitState[],
+  participants: readonly SpaceUnitState[], dead: Set<string>, unified: boolean): GameState {
+  let board: StarSystemBoardState = applyCasualties(requireBoard(state), participants, dead);
+  const planetId = frame.planetId!, planet = board.planets[planetId]!;
+  let suppressed = !!boxAt(board.province!, planetId).pdbTemporarilySuppressed;
+  if (frame.targetKind === "pdb") {
+    const damage = resolvePdbSpaceDamage(planet.pdbLevel, planet.pdbStatus, frame.resolution!.defenderLossBudget,
+      context.ruleset.config.corrections.pdbSuppressionMode);
+    suppressed = damage.suppressed;
+    board = { ...board, planets: { ...board.planets, [planetId]: { ...planet,
+      pdbStatus: suppressed ? "down" : damage.nextStatus, pdbLevel: damage.nextLevel } } };
+  }
+  const locked = ships.filter(s => s.isIntercepting && !dead.has(s.unitId));
+  const release = unified || new Set(locked.map(s => s.role)).size < 2;
+  board = writeOrbit(board, planetId, new Set(release ? [] : ids(locked)), true, suppressed);
+  const persist = variant(context, "persistInspectedMobileVisibility");
+  const grants = (state.revealGrants ?? []).flatMap(g => {
+    if (g.expiry.kind !== "end_of_combat" || g.expiry.combatId !== frame.battleId) return [g];
+    const u = board.units[g.targetEntityId];
+    if (persist && u && !dead.has(u.id) && !state.revealGrants?.some(other =>
+      other.viewerRole === g.viewerRole && other.targetEntityId === u.id && other.expiry.kind === "permanent")) {
+      const template = context.campaign.units.find(t => t.id === u.templateId);
+      if (template && resolveEffectiveUnitTemplate(template, "province").mobile)
+        return [{ ...g, expiry: { kind: "permanent" as const } }];
+    }
+    return [];
+  });
+  return { ...state, board, revealGrants: grants };
+}
+
+function remaining(frame: BattleCursor, more: readonly PlanetId[], state: GameState): Output {
+  const cursor: BattleCursor = { kind: frame.kind, frameId: frame.frameId, remainingPlanetIds: more };
+  return { state, step: { kind: "continue", frame: cursor } };
+}
+
+export const handleProvinceSpaceCombatFrame: FrameHandler<"province_space_combat"> =
+(state, raw, { context }, input) => {
+  const frame: BattleCursor = raw;
+  const board = requireBoard(state), slice: OrbitSlice = board.province!;
+  const config = context.ruleset.config, active = slice.clock.activeRole;
+  const unified = variant(context, "unifiedOrbitalBattlesAndPdbParticipation");
+  const reorg = slice.clock.phase === "orbit_reorganization" || frame.stage === "reorganize";
+  const queue = frame.remainingPlanetIds ?? (frame.planetId ? [frame.planetId] : planets(context));
+  const planetId = queue[0];
+  if (!planetId) return complete(reorg ? state : { ...state, board: { ...board,
+    province: { ...slice, openFleetBattleFoughtPlanetIds: [] } } }, frame);
+  const next = (s: GameState) => remaining(frame, queue.slice(1), s);
+  const planet = board.planets[planetId];
+  if (!planet) return next(state);
+  const box = boxAt(slice, planetId);
+  const resume = { ...frame, planetId, remainingPlanetIds: queue };
+  const action = input.kind === "action" ? input.action : null;
+  const accepts = (role: Role, kind: DecisionKind) => input.kind === "action" && input.role === role &&
+    input.action.kind === kind;
+  const p = action?.payload ?? {};
+  if (reorg) {
+    if (!box.interceptionStack && !box.pdbTemporarilySuppressed) return next(state);
+    if (!action) return ask(state, { ...resume, stage: "reorganize" }, active, "space.reorganizeOrbit", { planetId });
+    if (!accepts(active, "space.reorganizeOrbit") || (!p["pass"] && p["planetId"] !== planetId)) return invalid(state);
+    const surface = Object.values(board.units).some(u => u.status === "on_map" && u.role === active &&
+      u.environId && planet.environIds.includes(u.environId));
+    const pdbStatus = box.pdbTemporarilySuppressed ? (surface ? "down" : "up") : planet.pdbStatus;
+    return next({ ...state, board: writeOrbit({ ...board, planets: { ...board.planets,
+      [planetId]: { ...planet, pdbStatus } } }, planetId, new Set(), false, false) });
+  }
+
+  const ships = shipsAt(board, context, planetId);
+  const controller = computeActualController(planet, board.units, config);
+  const pdb = { controller, status: planet.pdbStatus, level: planet.pdbLevel };
+  const fought = slice.openFleetBattleFoughtPlanetIds ?? [];
+  const advance = (stage: Stage, s = state, changes: Partial<BattleCursor> = {}): Output => {
+    const cursor: BattleCursor = { ...resume, stage, ...changes };
+    return { state: s, step: { kind: "continue", frame: cursor } };
+  };
+  const stage = frame.stage ?? "interception";
+  if (stage === "interception" || stage === "phasing" || stage === "opposing" || stage === "pdb") {
+    if (fought.includes(planetId)) return next(state);
+    const mandatory = stage === "interception";
+    const skip = () => stage === "pdb" ? next(state) : advance(
+      stage === "interception" ? "phasing" : stage === "phasing" ? "opposing" : "pdb");
+    if (mandatory && (!box.interceptionStack || box.interceptionStack.battleResolved)) return skip();
+    const battle = selectOrbitalBattle({ units: ships, phasingRole: active, unified, interceptionPending: mandatory,
+      fleetBattleFought: false, declaration: stage === "pdb" ? "pdb" : stage === "opposing" ? oppositeRole(active) : active, pdb });
+    if (!battle) {
+      if (mandatory && unified) return next({ ...state, board: writeOrbit(board, planetId, new Set(), true,
+        !!box.pdbTemporarilySuppressed) });
+      return skip();
+    }
+    const { attacker, targetKind } = battle;
+    if (!action) return ask(state, { ...resume, stage }, attacker, "space.declareBattle",
+      { planetId, targetKind, mandatory, eligibleUnitIds: ids(battle.attackerUnits) });
+    if (!accepts(attacker, "space.declareBattle")) return invalid(state);
+    if (p["pass"]) return mandatory ? invalid(state) : skip();
+    if (p["planetId"] !== planetId || p["targetKind"] !== targetKind) return invalid(state);
+    const province: OrbitSlice = { ...slice,
+      ...(targetKind === "open_fleet" && { openFleetBattleFoughtPlanetIds: [...fought, planetId] }),
+      ...(targetKind === "pdb" && { attackedPdbUnitIdsThisTurn:
+        [...slice.attackedPdbUnitIdsThisTurn ?? [], ...ids(battle.attackerUnits)] }) };
+    const allocated = allocateId({ ...state, board: { ...board, province } }, "entity", "battle");
+    const posture = targetKind === "pdb" ? battle.defenderUnits.some(ordinary) : battle.aidShift !== 0;
+    return advance(posture ? "posture" : "attackerLeader", allocated.state,
+      { battleId: allocated.id, attacker, targetKind });
+  }
+
+  const { battleId, attacker, targetKind } = frame;
+  if (!battleId || !attacker || !targetKind) return invalid(state);
+  const defender = oppositeRole(attacker), base = targetKind === "pdb";
+  const fighting = ships.filter(s => unified || s.isIntercepting === (targetKind === "interception"));
+  const attackers = fighting.filter(s => s.role === attacker);
+  const enemy = fighting.filter(s => s.role === defender);
+  const defenders = base ? enemy.filter(s => frame.aidingUnitIds?.includes(s.unitId)) : enemy;
+  const participants = [...attackers, ...defenders];
+  if (action && !p["pass"] && p["battleId"] !== battleId) return invalid(state);
+  if (stage === "posture") {
+    const mode = base ? "fleet_aid_for_pdb" : "pdb_aid_for_fleet";
+    const eligibleUnitIds = ids(enemy.filter(ordinary));
+    if (!action) return ask(state, resume, defender, "space.combatPosture", { planetId, battleId, mode, eligibleUnitIds });
+    if (!accepts(defender, "space.combatPosture")) return invalid(state);
+    if (p["pass"]) return advance("attackerLeader");
+    if (p["mode"] !== mode) return invalid(state);
+    const aiding = p["aidingUnitIds"] ?? [];
+    if (base && !subset(aiding, eligibleUnitIds)) return invalid(state);
+    return advance("attackerLeader", state, base ? { aidingUnitIds: aiding as string[] } : { usePdbAid: p["usePdbAid"] === true });
+  }
+  const attackLeaders = leaders(board, context, ids(attackers), planetId, "attacker");
+  const defenseLeaders = leaders(board, context, ids(defenders), planetId, "defender");
+  if (stage === "attackerLeader" || stage === "defenderLeader") {
+    const first = stage === "attackerLeader", role = first ? attacker : defender;
+    const options = first ? attackLeaders : defenseLeaders;
+    const after = first ? "defenderLeader" : !base && attackers.filter(ordinary).every(u => u.spaceCombat >= 3)
+      ? "assault" : "roll";
+    if (!options.size) return advance(after);
+    if (!action) return ask(state, resume, role, "space.nameLeader", { planetId, battleId, eligibleOperativeIds: [...options.keys()] });
+    const id = p["pass"] ? null : p["leaderId"];
+    if (!accepts(role, "space.nameLeader") || (id !== null && (typeof id !== "string" || !options.has(id))))
+      return invalid(state);
+    return advance(after, id && role === active ? { ...state, board: markLeader(board, id) } : state,
+      first ? { attackerLeader: id } : { defenderLeader: id });
+  }
+  if (stage === "assault") {
+    if (!action) return ask(state, resume, attacker, "landing.determinedAssault",
+      { planetId, battleId, domain: "space", eligibleUnitIds: ids(attackers.filter(ordinary)) });
+    if (base || !accepts(attacker, "landing.determinedAssault")) return invalid(state);
+    return advance("roll", state, { determinedAssault: !p["pass"] && p["declare"] === true });
+  }
+  if (stage === "roll") {
+    const defense = lookupPdbSpaceProfile(planet.pdbLevel, planet.pdbStatus, controller === defender);
+    const profile = buildSpaceCombatProfile({
+      attackerUnits: attackers, defenderUnits: defenders,
+      attackerSpaceLeadership: attackLeaders.get(frame.attackerLeader ?? "") ?? 0n,
+      defenderSpaceLeadership: defenseLeaders.get(frame.defenderLeader ?? "") ?? 0n,
+      extraColumnShift: base ? defense.defenseShift : frame.usePdbAid ? defense.aidShift : 0,
+      ...(base && { pdbDefense: defense.defense }),
+      determinedAssault: !!frame.determinedAssault,
+      largeBattleCasualtyScaling: variant(context, "largeBattleCasualtyScaling"),
+    });
+    const route = { legacyStream: "dice", v3Domain: "combat" } as const;
+    const a = rollDieRouted(state.rng, 6, route), d = rollDieRouted(a.next, 6, route);
+    const resolution = resolveSpaceCombatRound(profile, a.value, d.value, config.tableOverrides);
+    let updated: GameState = { ...state, rng: d.next };
+    for (const s of participants) updated = addRevealGrant(updated, s.unitId, oppositeRole(s.role),
+      { kind: "end_of_combat", combatId: battleId }).state;
+    const prompts = [];
+    for (const role of [attacker, defender]) {
+      const group = role === attacker ? attackers : base ? [] : defenders;
+      const eligible = group.some(ordinary) ? group.filter(ordinary) : group;
+      const lossCeiling = role === attacker ? resolution.attackerLossBudget : base ? 0 : resolution.defenderLossBudget;
+      const prompt = makePrompt(updated, role, "space.allocateLosses", { planetId, battleId,
+        lossSource: { kind: "space_battle", battleId }, lossCeiling, eligibleUnitIds: ids(eligible),
+        maxFeasibleRemoval: computeMaxFeasibleSpaceLoss(eligible, lossCeiling) });
+      updated = prompt.state;
+      prompts.push(prompt.prompt);
+    }
+    const cursor: BattleCursor = { ...resume, stage: "losses", resolution };
+    return { state: updated, step: { kind: "await", frame: cursor,
+      decision: { mode: "simultaneous", barrierId: battleId, prompts } } };
+  }
+  if (stage !== "losses" || input.kind !== "simultaneous" || !frame.resolution) return invalid(state);
+  const dead = new Set<string>();
+  for (const role of [attacker, defender]) {
+    const submission = input.actions[role], payload = submission.payload;
+    const source = payload["source"] as { kind: string; battleId: string } | undefined;
+    const selected = payload["selectedUnitIds"];
+    if (submission.kind !== "space.allocateLosses" || !Array.isArray(selected) ||
+        (source ? source.kind !== "space_battle" || source.battleId !== battleId : payload["battleId"] !== battleId))
+      return invalid(state);
+    const allocation = allocateSpaceLosses({ availableUnits: role === attacker ? attackers : base ? [] : defenders,
+      selectedUnitIds: selected, lossBudget: role === attacker ? frame.resolution.attackerLossBudget :
+        base ? 0 : frame.resolution.defenderLossBudget });
+    if (!allocation.ok) return invalid(state);
+    for (const id of [...allocation.eliminatedUnitIds, ...allocation.destroyedCargoUnitIds]) dead.add(id);
+  }
+  const updated = endBattle(state, context, frame, ships, participants, dead, unified);
+  if (targetKind !== "interception" || unified) return next(updated);
+  const cursor: BattleCursor = { kind: frame.kind, frameId: frame.frameId, remainingPlanetIds: queue, stage: "phasing" };
+  return { state: updated, step: { kind: "continue", frame: cursor } };
+};
