@@ -45,12 +45,14 @@ import {
 import {
   assignTokenToEnviron,
   autoDeployForces,
+  autoPersonalOffMapManifest,
   buildDeploymentCommitState,
   clearDeploymentDraft,
   createInitialDeploymentDraft,
   evaluateDeploymentEnvirons,
   extractDeploymentRoster,
   isInteractiveDeploymentPrompt,
+  personalOffMapRoster,
   resetDeploymentDraft,
   unassignToken,
   undoDeploymentStep,
@@ -1605,14 +1607,6 @@ export function App({ clientFactory, staticMeta }: AppProps) {
       const setup = observed?.phase.startsWith("setup") ?? false;
       const ctx = activePrompt.context;
       const instanceId = ctx["instanceId"] ?? ctx["occurrenceId"];
-      const deploymentKind = ctx["deploymentKind"] ??
-        (ctx["occurrenceId"] ? "scheduled_reinforcement" :
-          setup ? "staged_purchase" : deploymentSource);
-      const baseDraft = {
-        role,
-        ...(typeof instanceId === "string" && { instanceId }),
-        deploymentKind,
-      };
       const tryBuild = (draft: Record<string, unknown>) =>
         activeLegal?.mode === "composed" ? activeLegal.builder.build(draft) : null;
 
@@ -1634,17 +1628,18 @@ export function App({ clientFactory, staticMeta }: AppProps) {
         const templates = new Map(catalog.units.map((t) => [t.id, resolveEffectiveUnitTemplate(t, "province")]));
         const allPlanets = catalog.systems.flatMap((s) => s.planets);
         const obsPlanetById = new Map((observed.planets ?? []).map((p) => [p.id, p]));
-        const insurgentHasControlled = (observed.planets ?? []).some(
-          (p) => p.controlState === "insurgent_controlled" || p.controlState === "rebellion",
-        );
-        const isOffMap = role === "insurgent" && (
-          deploymentRoster?.entersFromSpace ||
-          (setup && catalog.provinceSetup?.insurgentStartsOffMap !== false && !insurgentHasControlled)
-        );
-        const roster = province?.pendingOffMapRoster?.[role];
+        const roster = personalOffMapRoster(observed);
+        const deploymentKind = ctx["deploymentKind"] ??
+          ((ctx["queuedReinforcementCount"] === 0 || units.length === 0) && roster
+            ? "personal_off_map_manifest" : ctx["occurrenceId"] ? "scheduled_reinforcement" :
+              setup ? "staged_purchase" : deploymentSource);
+        const baseDraft = { role, ...(typeof instanceId === "string" && { instanceId }), deploymentKind };
+        const hasControlledOrDesignatedPlanet = Boolean(deploymentRoster?.controlledPlanetIds.length);
+        const isOffMap = role === "insurgent" && (!setup || !hasControlledOrDesignatedPlanet);
 
-        if (units.length === 0 && deploymentKind === "personal_off_map_manifest") {
-          built = tryBuild({ ...baseDraft, placements: [], personalEntryOrders: [] });
+        if (deploymentKind === "personal_off_map_manifest") {
+          const manifest = autoPersonalOffMapManifest(observed, catalog);
+          if (manifest) built = tryBuild({ ...baseDraft, ...manifest });
         } else if (isOffMap && units.length > 0) {
           const routes = catalog.systems
             .flatMap((s) => s.offMapEntryRoutes ?? [])
@@ -1768,15 +1763,10 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             }
           }
           const eligiblePlanets = allPlanets.filter((p) => {
+            if (setup && role === "insurgent") return deploymentRoster?.controlledPlanetIds.includes(p.id);
             const obs = obsPlanetById.get(p.id);
             if (!obs) return true;
-            if (setup) {
-              return obs.controlState === `${role}_controlled` ||
-                (role === "insurgent" && obs.controlState === "rebellion") ||
-                (role === "insurgent" && !insurgentHasControlled &&
-                  catalog.provinceSetup?.insurgentZeroControlledStartPolicy === "designated_planets" &&
-                  (catalog.provinceSetup.startingInsurgentDeploymentPlanetIds?.includes(p.id) ?? false));
-            }
+            if (setup) return obs.controlState === "hegemony_controlled";
             return obs.actualController === role && Boolean(
               p.isProvincialCapital || p.isCentralGovernmentSeat ||
               catalog.provinces?.some((a) => a.capitalPlanetId === p.id),
@@ -1849,14 +1839,14 @@ export function App({ clientFactory, staticMeta }: AppProps) {
             });
             built = attemptPlacement(constrained, false);
           }
+          if (!built) {
+            built = tryBuild({
+              ...baseDraft,
+              placements: Object.entries(deploymentDraft.unitAssignments).map(([id, environId]) =>
+                ({ unitIds: [id], destination: { kind: "environ", environId } })),
+            });
+          }
         }
-      }
-      if (!built) {
-        built = tryBuild({
-          ...baseDraft,
-          placements: Object.entries(deploymentDraft.unitAssignments).map(([id, environId]) =>
-            ({ unitIds: [id], destination: { kind: "environ", environId } })),
-        });
       }
       if (!built) {
         setDeploymentSubmitting(false);
