@@ -330,6 +330,47 @@ function readFixedHash32(source: Uint8Array, offset: number): string {
   return bytesToHex(source.subarray(offset, offset + 32));
 }
 
+interface RouteLocation {
+  readonly environId?: string;
+  readonly planetId?: string;
+  readonly destination?: RouteLocation;
+}
+
+function routePlanet(obs: ObservedStateV2, location?: RouteLocation): ObservedPlanetV2 | null {
+  const end = location?.destination ?? location;
+  if (end?.environId) return findObservedEnvironV2(obs, end.environId)?.planet ?? null;
+  return end?.planetId ? findObservedPlanetV2(obs, end.planetId) : null;
+}
+
+function missionFit(
+  role: Role, code: MissionCode, planet: ObservedPlanetV2, env: ObservedEnvironV2,
+  hasIntel: boolean, needsPossession: boolean,
+): number {
+  const loyalty = planet.loyalty ?? 0;
+  const rebellion = planet.controlState === "rebellion";
+  const hostile = env.military.some(m => m.role !== role);
+  if (code === "I") return hasIntel ? -50 : 18;
+  if (code === "E") return 18;
+  if (role === "insurgent") {
+    switch (code) {
+      case "C": return rebellion ? -100 : loyalty <= -2 ? 75 : -12;
+      case "D": return loyalty <= -2 ? -100 : loyalty === -1 ? 44 : loyalty === 0 || loyalty === 2 ? 32 : 22;
+      case "S":
+      case "T": return hostile ? (rebellion ? 70 : 34) : 0;
+      case "B": return !env.military.length && !env.hasInsurgentCamp ? 24 : -12;
+      case "P": return needsPossession ? 20 : -6;
+    }
+  } else {
+    switch (code) {
+      case "D": return rebellion ? 64 : loyalty <= -2 ? 54 : loyalty < 0 ? 38 : loyalty >= 2 ? -70 : 8;
+      case "S":
+      case "A": return hostile || env.operatives.some(o => o.role !== role) ? 42 : 0;
+      case "F": return env.hasInsurgentCamp ? 48 : 0;
+    }
+  }
+  return 0;
+}
+
 function asString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
@@ -1404,6 +1445,17 @@ export class ProvinceHeuristicAgentV2 implements PlayerAgentV2 {
       asString(d["targetPlanetId"]) ??
       asString(request.context["planetId"]);
 
+    const strategic = (planet: ObservedPlanetV2) =>
+      this.#scorePlanetStrategicUtility(planet, obs, catalog, weights, hqPosteriorByEnviron);
+    const opportunity = (planet: ObservedPlanetV2, env?: ObservedEnvironV2) => {
+      const unrest = (planet.loyalty ?? 0) <= -2;
+      const rebellion = planet.controlState === "rebellion";
+      const occupied = env && (env.military.some(m => m.role === oppRole) ||
+        env.operatives.some(o => o.role === oppRole));
+      const hq = env ? (hqPosteriorByEnviron.get(env.id) ?? 0) * weights.hqHuntWeight : 0;
+      return strategic(planet) * 0.5 + (rebellion ? 44 : unrest ? 30 : 0) +
+        (occupied ? 16 : 0) + hq;
+    };
     switch (action.type) {
       // -----------------------------------------------------------------------
       // Tier 2 HQ Decisions
@@ -1520,41 +1572,20 @@ export class ProvinceHeuristicAgentV2 implements PlayerAgentV2 {
       }
 
       case "province.deployReinforcements": {
-        if (isPassActionPayload(action)) {
-          return -5;
+        if (isPassActionPayload(action)) return -5;
+        const placements = d["placements"] as readonly { unitIds?: string[]; destination?: RouteLocation }[] | undefined;
+        let total = 0;
+        for (const placement of placements ?? []) {
+          const end = placement.destination?.destination ?? placement.destination;
+          const planet = routePlanet(obs, end);
+          if (!planet) continue;
+          const env = planet.environs.find(e => e.id === end?.environId);
+          const garrison = planet.environs.reduce((sum, e) =>
+            sum + this.#estimateEnvironStrengthV2(obs, e.id, oppRole), 0);
+          const contest = this.role === "insurgent" ? 20 / (1 + garrison) : 0;
+          total += (placement.unitIds?.length ?? 1) * (10 + opportunity(planet, env) + contest);
         }
-        if (environId !== null) {
-          const found = findObservedEnvironV2(obs, environId);
-          if (found !== null) {
-            const hqBoost =
-              this.role === "hegemony"
-                ? (hqPosteriorByEnviron.get(environId) ?? 0) * weights.hqHuntWeight
-                : 0;
-            return (
-              this.#scorePlanetStrategicUtility(
-                found.planet,
-                obs,
-                catalog,
-                weights,
-                hqPosteriorByEnviron,
-              ) *
-                0.5 +
-              hqBoost +
-              12
-            );
-          }
-        }
-        if (planetId !== null) {
-          const pl = findObservedPlanetV2(obs, planetId);
-          if (pl !== null) {
-            return (
-              this.#scorePlanetStrategicUtility(pl, obs, catalog, weights, hqPosteriorByEnviron) *
-                0.5 +
-              10
-            );
-          }
-        }
-        return 10;
+        return total;
       }
 
       case "province.repairPossession": {
@@ -1576,26 +1607,30 @@ export class ProvinceHeuristicAgentV2 implements PlayerAgentV2 {
         return isPassActionPayload(action) ? 0 : weights.spaceWeight * 1.4;
       }
 
+      case "ops.move":
       case "space.move":
       case "space.hyperjump": {
-        if (isPassActionPayload(action)) {
-          return 4;
+        if (isPassActionPayload(action)) return 0;
+        const destination = d["destination"] as RouteLocation | undefined;
+        const target = asString(d["destinationEnvironId"]) ?? destination?.environId;
+        const site = target && findObservedEnvironV2(obs, target);
+        const to = site ? site.planet : routePlanet(obs, destination) ??
+          (planetId && findObservedPlanetV2(obs, planetId));
+        if (!to) return 1;
+        const mover = d["mover"] as { pilotId?: string; unitIds?: string[] } | undefined;
+        const origin = asString(d["originEnvironId"]);
+        const from = routePlanet(obs, origin ? { environId: origin } : d["origin"] as RouteLocation | undefined)
+          ?? obs.planets.find(p => [...p.environs, obs.orbits?.[p.id]].some(stack =>
+            stack?.operatives.some(o => o.id === mover?.pilotId) ||
+            stack?.military.some(m => m.kind === "revealed_unit" && mover?.unitIds?.includes(m.unitId))));
+        const value = opportunity(to, site ? site.environ : undefined);
+        const current = from ? opportunity(from) : 0;
+        if (action.type === "ops.move" || mover?.pilotId) {
+          const covered = to.environs.some(e => e.operatives.some(o => o.role === this.role && o.lane !== "prisoner"));
+          const spread = this.role === "insurgent" && !covered && from?.id !== to.id ? 36 : 0;
+          return value + spread - current * 0.7 - (site ? 0 : 12);
         }
-        const destPlanetId = asString(d["destinationPlanetId"]) ?? planetId;
-        if (destPlanetId !== null) {
-          const pl = findObservedPlanetV2(obs, destPlanetId);
-          if (pl !== null) {
-            const util = this.#scorePlanetStrategicUtility(
-              pl,
-              obs,
-              catalog,
-              weights,
-              hqPosteriorByEnviron,
-            );
-            return util * 0.55 + weights.spaceWeight * 0.4;
-          }
-        }
-        return 6;
+        return value - current + 1;
       }
 
       case "space.interceptEntryExit":
@@ -1689,6 +1724,15 @@ export class ProvinceHeuristicAgentV2 implements PlayerAgentV2 {
                   hqPosteriorByEnviron,
                 ) * 0.35
               : 0;
+          if (action.type === "landing.surfaceMove") {
+            const ids = asStringArray(d["landingUnitIds"]);
+            const incoming = [...obs.planets.flatMap(p => p.environs), ...Object.values(obs.orbits ?? {})]
+              .reduce((sum, stack) => sum + stack.military.reduce((n, m) =>
+                n + (m.kind === "revealed_unit" && m.role === this.role && ids.includes(m.unitId)
+                  ? m.environCombat : 0), 0), 0);
+            const ratio = (ownStr + incoming + 1) / (oppStr + 1);
+            return planetBonus + weights.militaryWeight * (Math.min(3, ratio) - 1);
+          }
           if (action.type === "landing.determinedAssault") {
             return (ownStr - oppStr) * (weights.militaryWeight * 0.6) + planetBonus;
           }
@@ -1741,37 +1785,76 @@ export class ProvinceHeuristicAgentV2 implements PlayerAgentV2 {
         return d["choice"] === "capture" ? weights.captureWeight : weights.captureWeight * 0.65;
       }
 
-      case "missions.assign":
-      case "missions.chooseEnviron": {
-        if (isPassActionPayload(action)) {
-          return 0;
+      case "missions.assign": {
+        const assignments = d["assignments"] as readonly {
+          environId?: string; location?: RouteLocation; missionCode?: MissionCode; memberIds?: readonly string[];
+        }[] | undefined;
+        let total = 0;
+        for (const group of assignments ?? []) {
+          const code = group.missionCode;
+          if (!code) continue;
+          const id = group.environId ?? group.location?.environId ?? environId;
+          const site = id && findObservedEnvironV2(obs, id);
+          const planet = site ? site.planet : routePlanet(obs, group.location);
+          const stack = site ? site.environ : planet && obs.orbits?.[planet.id];
+          const mission = catalog?.missions.find(m => m.role === this.role && m.code === code &&
+            m.availableTiers.includes("province"));
+          const skill = mission?.checkAttribute ?? (code === "D" || code === "E" ? "diplomacy" :
+            code === "C" || code === "B" ? "leadership" : code === "A" ? "combat" : "intelligence");
+          let team = 0, needsPossession = false;
+          for (const member of group.memberIds ?? []) {
+            const op = stack?.operatives.find(o => o.id === member);
+            const def = catalog?.characters.find(c => c.id === (op?.characterDefId ?? member));
+            team += 1 + (def?.[skill] ?? 0);
+            if ((op?.possessionCount ?? op?.ownedPossessionIds?.length) === 0) needsPossession = true;
+          }
+          const fit = site ? missionFit(this.role, code, site.planet, site.environ,
+            obs.intelObjective[this.role], needsPossession) : 0;
+          total += (weights.missionBase[code] ?? 8) + fit + team + (planet ? strategic(planet) * 0.15 : 0);
         }
-        const code = asString(d["missionCode"]) as MissionCode | null;
-        let score = code !== null ? (weights.missionBase[code] ?? 8) : 6;
-        if (environId !== null) {
-          const found = findObservedEnvironV2(obs, environId);
-          if (found !== null) {
-            score +=
-              this.#scorePlanetStrategicUtility(
-                found.planet,
-                obs,
-                catalog,
-                weights,
-                hqPosteriorByEnviron,
-              ) * 0.4;
+        return total;
+      }
+
+      case "missions.chooseEnviron": {
+        const site = environId && findObservedEnvironV2(obs, environId);
+        return site ? opportunity(site.planet, site.environ) : 0;
+      }
+
+      case "missions.chooseTarget": {
+        const target = asString(d["targetId"]);
+        const ids = target ? [target] : asStringArray(d["operativeIds"]);
+        let threat = 0;
+        for (const stack of [...obs.planets.flatMap(p => p.environs), ...Object.values(obs.orbits ?? {})]) {
+          for (const m of stack.military) {
+            if (m.role === oppRole && m.kind === "revealed_unit" && ids.includes(m.unitId))
+              threat += m.environCombat + (m.spaceCombat ?? 0);
+          }
+          for (const op of stack.operatives) {
+            if (op.role !== oppRole || !ids.includes(op.id)) continue;
+            const def = catalog?.characters.find(c => c.id === (op.characterDefId ?? op.id));
+            threat += def ? def.combat + def.leadership + def.intelligence + def.diplomacy : 1;
           }
         }
-        return score;
+        return threat;
       }
 
-      case "missions.bankOrContinue": {
-        const choice = asString(d["decision"]) ?? asString(d["choice"]) ?? asString(d["action"]);
-        const isBank = choice === "bank" || d["bank"] === true;
-        return isBank ? weights.preservationWeight * 0.7 : weights.rebellionWeight * 0.35;
-      }
-
+      case "missions.bankOrContinue":
       case "missions.drawOrStop": {
-        return isPassActionPayload(action) ? 0 : 12;
+        const draw = obs.missionDraw;
+        const groups = obs.planets.flatMap(p => p.environs).flatMap(e => e.missionGroups)
+          .filter(g => !g.aborted && g.role === this.role && (!draw || g.environId === draw.environId));
+        const groupId = request.context["groupId"] ?? d["groupId"];
+        const group = groups.find(g => g.id === groupId);
+        const highRisk = draw && draw.drawCount + 1 >= draw.drawLimit;
+        const minimum = (code: unknown) => catalog?.missions.find(m => m.role === this.role &&
+          m.code === code && m.availableTiers.includes("province"))?.minLetters ?? 1;
+        if (action.type === "missions.bankOrContinue") {
+          const letters = asNumber(request.context["accumulatedLetters"]) ?? group?.accumulatedLetters;
+          const secure = letters === undefined || letters >= minimum(request.context["missionCode"] ?? group?.missionCode);
+          return d["decision"] === "bank" ? (secure || highRisk ? 32 : 0) : 12;
+        }
+        const needed = !groups.length || groups.some(g => g.accumulatedLetters < minimum(g.missionCode));
+        return d["decision"] === "draw" ? (needed ? 28 : 4) : highRisk ? 18 : 8;
       }
 
       case "camp.sweep": {

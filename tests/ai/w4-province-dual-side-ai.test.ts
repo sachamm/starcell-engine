@@ -22,6 +22,7 @@ import {
   type AiDifficulty,
   type AiPersonality,
   type DecisionRecord,
+  type DecisionRequest,
   type ProvinceHqPosteriorEntry,
 } from "../../engine/ai/index.js";
 import type { ActionPayload } from "../../engine/core/actions.js";
@@ -337,6 +338,79 @@ function makeObservedV2(
 // ---------------------------------------------------------------------------
 // 1. Dual-side roles across all 4 difficulties and personalities
 // ---------------------------------------------------------------------------
+
+async function checkProvinceChoice(
+  role: Role, kind: DecisionRequest["kind"], rejected: NonNullable<ActionPayload["data"]>,
+  preferred: NonNullable<ActionPayload["data"]>,
+) {
+  const catalog = makeSyntheticProvinceCatalog();
+  const profile = resolveProvinceAiProfileConfig("expert", "balanced");
+  const seed = "payload_choice";
+  const candidates = [rejected, preferred].map(data => ({ type: kind, data }));
+  const choose = async (observed: ObservedStateV2) => {
+    const agent = createProvinceAiAgent({ role, difficulty: "expert", personality: "balanced", agentSeed: seed });
+    agent.init(makePublicRules(catalog), {
+      role, campaignId: catalog.manifest.id, scenarioId: catalog.scenarioId, initialObserved: observed,
+    }, profile);
+    const result = await agent.decide({
+      promptOrdinal: 0, kind, context: {}, deadlinePhase: observed.phase, observed,
+      legalActions: createCandidateLegalActionSpace(candidates),
+    }, createDecisionContext(seed, observed.obsSeq, 0, profile.budget));
+    assert.deepEqual(result.action.data, preferred);
+    const continuation = agent.serializeContinuation();
+    assert.ok(continuation.length <= 4096);
+    return { result, continuation };
+  };
+  assert.deepEqual(await choose(makeObservedV2(catalog, role)), await choose(makeObservedV2(catalog, role)));
+}
+
+test("Province assignments switch from diplomacy to coup at unrest and avoid repeat coups", async () => {
+  const mission = (missionCode: string, environId: string) => ({
+    assignments: [{ missionCode, environId, memberIds: ["op_1"] }],
+  });
+  for (const [id, preferred, rejected] of [
+    ["env_0_0", "C", "D"], ["env_1_0", "D", "C"], ["env_2_0", "D", "C"],
+  ] as const) {
+    await checkProvinceChoice("insurgent", "missions.assign", mission(rejected, id), mission(preferred, id));
+  }
+  await checkProvinceChoice("hegemony", "missions.assign", mission("I", "env_1_0"), mission("D", "env_1_0"));
+});
+
+test("Province mission teams favor the stronger diplomat and bank secured letters", async () => {
+  const team = (id: string) => ({
+    assignments: [{ missionCode: "D", environId: "env_0_0", memberIds: [id] }],
+  });
+  await checkProvinceChoice("hegemony", "missions.assign", team("chr_heg_captain"), team("chr_heg_admiral"));
+  await checkProvinceChoice("insurgent", "missions.bankOrContinue", { decision: "continue" }, { decision: "bank" });
+  await checkProvinceChoice("hegemony", "missions.drawOrStop", { decision: "stop" }, { decision: "draw" });
+});
+
+test("Province space routes compare the destination to the origin before passing", async () => {
+  const orbit = (planetId: string) => ({ kind: "orbit", planetId });
+  const route = (from: string, to: string) => ({ origin: orbit(from), destination: orbit(to) });
+  await checkProvinceChoice("hegemony", "space.move", { pass: true }, route("planet_2", "planet_1"));
+  await checkProvinceChoice("insurgent", "space.move", route("planet_0", "planet_2"), { pass: true });
+});
+
+test("Province operative flights prefer an uncovered unrest world across equivalent observations", async () => {
+  const flight = (planetId: string, environId: string) => ({
+    origin: { kind: "environ", environId: "env_3_0" },
+    mover: { kind: "personal_transport", pilotId: "op_1", transportId: "tr_1", passengerIds: [] },
+    destination: { kind: "environ", planetId, environId },
+  });
+  await checkProvinceChoice("insurgent", "ops.move", flight("planet_2", "env_2_0"), flight("planet_0", "env_0_0"));
+});
+
+test("Province deployment values each placement including orbit and surface destinations", async () => {
+  const deploy = (destination: object) => ({ placements: [
+    { unitIds: ["unit_1"], destination: { kind: "orbit", planetId: "planet_3" } },
+    { unitIds: ["unit_2"], destination },
+  ] });
+  for (const role of ["insurgent", "hegemony"] as const) {
+    await checkProvinceChoice(role, "province.deployReinforcements",
+      deploy({ kind: "orbit", planetId: "planet_2" }), deploy({ kind: "environ", environId: "env_0_0" }));
+  }
+});
 
 test("ProvinceHeuristicAgentV2 supports both insurgent and hegemony across all 4 difficulties & personalities", async () => {
   const catalog = makeSyntheticProvinceCatalog(3, 2);

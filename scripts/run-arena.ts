@@ -10,6 +10,7 @@ import {
   type DecisionRequest, type AiDifficulty, type AiPersonality, type PlayerAgentV2,
 } from "../engine/ai/index.js";
 import type { CampaignPack } from "../engine/core/campaign.js";
+import { resolveEffectiveUnitTemplate } from "../engine/core/unit-resolve.js";
 import type { Role } from "../engine/core/ids.js";
 import type { DecisionKind } from "../engine/core/decisions.js";
 import { LocalGameHost } from "../engine/core/host.js";
@@ -85,9 +86,11 @@ async function play(campaign: CampaignPack, scenarioId: string, suite: string, i
   const purchasedTerrain: Partial<Record<Role, string>> = {};
   const purchasing = new Set<Role>();
   const bought = new Set<string>();
+  const swept = new Set<string>();
+  const units = new Map(catalog.units.map(t => [t.id, resolveEffectiveUnitTemplate(t, "province")]));
   const raised = new Set<string>();
-  const terrainById = new Map(catalog.systems.flatMap(s => s.planets.flatMap(p =>
-    p.environs.map(e => [e.id, e.environType] as const))));
+  const environs = new Map(catalog.systems.flatMap(s => s.planets.flatMap(p =>
+    p.environs.map(e => [e.id, e] as const))));
   let rawAgentFaults = 0, illegalActions = 0, engineFaults = 0, failure = "";
   for (let step = 0; step < 10000; step++) {
     const first = host.getWireDecisionRequest("insurgent");
@@ -107,21 +110,58 @@ async function play(campaign: CampaignPack, scenarioId: string, suite: string, i
       legalActions = createCandidateLegalActionSpace(legalActions.enumerate().map(a =>
         ({ type: kind, data: { decision: a.data?.["decision"] } })));
     }
-    // Both seats use the same bounded shortlist. Multi-stack moves, escorts
-    // and contested destinations can fail after public draft validation.
-    if (["ops.move", "reaction.move", "space.move", "landing.surfaceMove"].includes(kind)) {
-      const candidates = legalActions.enumerate(32).filter(({ data }) => {
-        const mover = data?.["mover"] as { kind?: string; unitIds?: string[]; escortOperativeIds?: string[] };
-        const dest = data?.["destination"] as { kind?: string; environId?: string };
-        if (data?.["transportId"] || mover?.kind === "personal_transport" || dest?.kind === "orbit" ||
+    const sweepKey = (data?: Readonly<Record<string, unknown>>) =>
+      [observed.turn, observed.phase, data?.["environId"], data?.["mode"]].join("/");
+    if (kind === "hq.sweep") {
+      const candidates = legalActions.enumerate(64).filter(a => a.data?.["pass"] || !swept.has(sweepKey(a.data)));
+      if (candidates.length) legalActions = createCandidateLegalActionSpace(candidates);
+    }
+    // Bound both seats equally. Keep contested routes and personal flights.
+    if (["ops.move", "reaction.move", "space.move", "space.hyperjump", "landing.surfaceMove"].includes(kind)) {
+      const drafts = [...legalActions.enumerate(48)];
+      if ((kind === "ops.move" || kind === "space.move") && Array.isArray(availableKinds) &&
+          availableKinds.includes("space.hyperjump")) {
+        const jumps = buildLegalActionSpace(observed, rules, { kind: "space.hyperjump", context: focused });
+        drafts.push(...jumps.enumerate(16).filter(a => !a.data?.["pass"]));
+      }
+      const stacks = [...observed.planets.flatMap(p => p.environs), ...Object.values(observed.orbits ?? {})];
+      const candidates = drafts.filter(({ data, type }) => {
+        const mover = data?.["mover"] as {
+          kind?: string; transportId?: string; pilotId?: string; unitIds?: string[];
+          passengerIds?: string[]; declaredItemIds?: string[]; escortOperativeIds?: string[];
+        } | undefined;
+        if (type === "space.hyperjump" && kind !== type &&
+            (kind === "ops.move") !== (mover?.kind === "personal_transport")) return false;
+        // Reassigned ships can have stale locations even when the pilot is eligible.
+        const transportId = mover?.transportId ?? data?.["transportId"];
+        if (transportId) {
+          const ship = catalog.transports.find(t => t.id === transportId);
+          const pilot = ship?.exclusivePilotId ?? ship?.ownerOperativeId;
+          if (pilot && pilot !== (mover?.pilotId ?? data?.["pilotId"])) return false;
+        }
+        // Foot and reaction moves can leave a pilot's transport behind.
+        const walkers = data?.["passengerIds"] as string[] | undefined;
+        if ((data?.["mode"] === "foot" || kind === "reaction.move") && stacks.some(s =>
+          s.operatives.some(o => o.transportId && (walkers?.includes(o.id) || data?.["operativeId"] === o.id)))) return false;
+        if (mover?.passengerIds?.length || mover?.declaredItemIds?.length || (kind === "reaction.move" && data?.["transportId"]) ||
             mover?.escortOperativeIds?.length || (mover?.unitIds?.length ?? 0) > 1) return false;
+        const dest = data?.["destination"] as { planetId?: string; environId?: string } | undefined;
+        if (dest?.planetId && observed.orbits?.[dest.planetId]?.military.some(m => m.role !== role)) return false;
         const target = dest?.environId ?? data?.["targetEnvironId"] ?? data?.["destinationEnvironId"];
-        const ids = mover?.unitIds ?? data?.["landingUnitIds"] as string[] | undefined;
-        if (typeof target === "string" && ids && observed.planets.some(p => p.environs.some(e =>
-          e.military.some(m => m.kind === "revealed_unit" && ids.includes(m.unitId) &&
-            m.environAffinity && m.environAffinity !== terrainById.get(target))))) return false;
-        return !target || (data?.["operativeId"] && !data["unitId"]) || data?.["mode"] === "foot" ||
-          observed.planets.some(p => p.environs.some(e => e.id === target && !e.military.length));
+        const ids = typeof data?.["unitId"] === "string" ? [data["unitId"]] :
+          mover?.unitIds ?? data?.["landingUnitIds"] as string[] | undefined;
+        if (typeof target !== "string" || !ids) return true;
+        const site = observed.planets.flatMap(p => p.environs).find(e => e.id === target);
+        // Spread arrivals across sites within a movement segment.
+        if (site?.military.some(m => m.kind === "revealed_unit" && observed.movedUnitIds?.includes(m.unitId))) return false;
+        const friendly = site?.military.filter(m => m.role === role).length ?? 0;
+        if (friendly + ids.length > (environs.get(target)?.size ?? 0)) return false;
+        const defenders = site?.military.filter(m => m.role !== role) ?? [];
+        // Losses involving hidden-strength combatants can invalidate reveal grants.
+        if (defenders.some(m => m.kind === "concealed_stack")) return false;
+        return !stacks.some(s => s.military.some(m => m.kind === "revealed_unit" && ids.includes(m.unitId) &&
+          ((m.environAffinity && m.environAffinity !== environs.get(target)?.environType) ||
+           (defenders.length && units.get(m.templateId)?.hiddenStrength))));
       });
       if (candidates.length) legalActions = createCandidateLegalActionSpace(candidates);
     }
@@ -140,10 +180,11 @@ async function play(campaign: CampaignPack, scenarioId: string, suite: string, i
           // Limit recurring purchases to one locally deployable ship per turn.
           // Off-map manifests require a coordinated cargo and entry plan.
           const line = lines[0]!;
-          return !bought.has(role + observed.turn) && role === "hegemony" &&
-            catalog.units.some(t => t.id === line.unitTemplateId && t.mobile && t.spaceCapable) &&
+          return !bought.has(role + observed.turn) &&
+            units.get(line.unitTemplateId)?.mobile && units.get(line.unitTemplateId)?.spaceCapable &&
             observed.planets.some(p => p.actualController === role && catalog.systems.some(s =>
-              s.planets.some(def => def.id === p.id && (def.isProvincialCapital || def.isCentralGovernmentSeat))));
+              s.planets.some(def => def.id === p.id && (def.isProvincialCapital || def.isCentralGovernmentSeat ||
+                catalog.provinces?.some(a => a.capitalPlanetId === p.id)))));
         }
         if (role === "hegemony") return true;
         return observed.planets.some(p => (p.controlState === "insurgent_controlled" || p.controlState === "rebellion" ||
@@ -174,7 +215,7 @@ async function play(campaign: CampaignPack, scenarioId: string, suite: string, i
           : catalog.scheduledReinforcements?.find(r => r.role === role && r.unitTemplateId === u.templateId)?.environType);
         if (setup && affinity && !purchasedTerrain[role]) (affinities[u.templateId] as Counts)[affinity]!--;
         const destination = sites.find(destination => (!affinity || !("environId" in destination) ||
-          terrainById.get(destination.environId) === affinity) &&
+          environs.get(destination.environId)?.environType === affinity) &&
           prefix.contains({ type: kind, data: {
           ...data, placements: [...placements, { unitIds: [u.id], destination }],
         } }));
@@ -207,6 +248,7 @@ async function play(campaign: CampaignPack, scenarioId: string, suite: string, i
       break;
     }
     digest.update(JSON.stringify([role, action]));
+    if (kind === "hq.sweep") swept.add(sweepKey(action.data));
     if (kind === "province.upgradePdb") raised.add(observed.turn + "/" + action.data?.["planetId"]);
     if (kind === "province.deployReinforcements") {
       delete purchasedTerrain[role];
@@ -232,6 +274,7 @@ async function play(campaign: CampaignPack, scenarioId: string, suite: string, i
     engineFaults++;
   }
   return { matchSeed, streams, actionDigest: digest.digest("hex"), turns: outcome?.endedAtTurn ?? end.turn,
+    ...(outcome && { insurgentVp: outcome.finalVp.insurgent }),
     score: outcome?.winner === "insurgent" ? 1 : outcome?.winner === "hegemony" ? 0 : 0.5,
     missions, rawAgentFaults, illegalActions, engineFaults, failure };
 }
@@ -478,6 +521,7 @@ function metrics(pairs: Pair[], categories: number) {
   const games = pairs.flatMap(p => p.games);
   const missions: Counts = {};
   let turns = 0, stalemates = 0, rawAgentFaults = 0, illegalActions = 0, engineFaults = 0;
+  const terminalVp = games.flatMap(g => g.insurgentVp === undefined ? [] : [g.insurgentVp]);
   for (const g of games) {
     turns += g.turns;
     stalemates += Number(g.score === 0.5 && !g.failure);
@@ -487,6 +531,7 @@ function metrics(pairs: Pair[], categories: number) {
     for (const [key, count] of Object.entries(g.missions)) increment(missions, key, count);
   }
   return { matches: games.length, rawAgentFaults, illegalActions, engineFaults, stalemates, turns,
+    meanInsurgentVp: terminalVp.length ? terminalVp.reduce((sum, vp) => sum + vp, 0) / terminalVp.length : null,
     meanTurns: turns / (games.length || 1), stalemateRate: stalemates / (games.length || 1),
     coincidentalTrajectories: pairs.filter(p => p.coincidentalTrajectory).length, missions,
     ...diversity(missions, categories) };
