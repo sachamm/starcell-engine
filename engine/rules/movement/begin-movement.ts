@@ -100,6 +100,9 @@ export function canRepairDefenseBase(
   role: Role,
   planetId: PlanetId,
 ): boolean {
+  if (context.ruleset.config.tier !== "star_system") {
+    return false;
+  }
   const board = requireBoard(state);
   const planet = board.planets[planetId];
   if (planet === undefined || planet.pdbStatus !== "down") {

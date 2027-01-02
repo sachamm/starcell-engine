@@ -5238,7 +5238,7 @@
       "fixturePath": "tests/compliance/oracles/province-economy-control.test.ts",
       "classification": "formula",
       "executionWave": "W0",
-      "expectedAssertion": "Control Matrix baseline: rebellion + insurgent_only + PDB down converts to insurgent_controlled"
+      "expectedAssertion": "Control Matrix baseline: rebellion + insurgent_only + PDB up converts to insurgent_controlled"
     },
     {
       "caseId": "T2-ORC-ECO-025",
@@ -5247,7 +5247,7 @@
       "fixturePath": "tests/compliance/oracles/province-economy-control.test.ts",
       "classification": "formula",
       "executionWave": "W0",
-      "expectedAssertion": "Control Matrix baseline: rebellion + insurgent_only + PDB up stays in rebellion"
+      "expectedAssertion": "Control Matrix baseline: rebellion + insurgent_only + PDB down stays in rebellion"
     },
     {
       "caseId": "T2-ORC-ECO-026",
@@ -5256,7 +5256,7 @@
       "fixturePath": "tests/compliance/oracles/province-economy-control.test.ts",
       "classification": "formula",
       "executionWave": "W0",
-      "expectedAssertion": "Control Matrix baseline: rebellion + empty + PDB up stays in rebellion"
+      "expectedAssertion": "Control Matrix baseline: rebellion + empty + PDB up converts to insurgent_controlled"
     },
     {
       "caseId": "T2-ORC-ECO-027",

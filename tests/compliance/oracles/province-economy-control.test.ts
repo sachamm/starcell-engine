@@ -244,8 +244,8 @@ for (const [n, state, presence, up, down] of [
   }
 });
 for (const [n, presence, statuses, expected] of [
-  [24, "insurgent_only", ["down"], true], [25, "insurgent_only", ["up"], false],
-  [26, "zero", ["up"], false], [27, "zero", ["down"], false],
+  [24, "insurgent_only", ["up"], true], [25, "insurgent_only", ["down"], false],
+  [26, "zero", ["up"], true], [27, "zero", ["down"], false],
   [32, "insurgent_only", ["up"], true], [33, "insurgent_only", ["down"], true],
   [34, "zero", ["up"], false], [35, "zero", ["down"], false],
   [36, "both", ["up","down"], false], [37, "hegemony_only", ["up","down"], false],

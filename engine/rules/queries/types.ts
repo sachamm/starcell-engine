@@ -133,6 +133,7 @@ export interface OperativeCombatRoundPreview {
   readonly attackerWoundRange: readonly [number, number];
   readonly defenderWoundRange: readonly [number, number];
   readonly captureProbability: Fraction;
+  readonly captureMarkProbability?: Fraction;
 }
 
 export interface BreakOffPreview {
@@ -304,6 +305,10 @@ export interface RulesQuerySet {
       readonly declaredItemIds?: readonly PossessionId[];
       readonly attackerIds?: readonly OperativeId[];
       readonly source?: "operatives" | "squad" | "creature" | "hostile_residents" | "security_drones";
+      readonly breakOffAttempt?: "none" | "inactive_only" | "all";
+      readonly round?: number;
+      readonly creatureId?: CreatureId;
+      readonly creatureWounds?: number;
     },
   ): Preview<OperativeCombatRoundPreview>;
 

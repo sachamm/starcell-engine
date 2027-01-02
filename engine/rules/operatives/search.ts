@@ -71,8 +71,15 @@ export function buildSearchProfile(
   if (searchType === "military") {
     // ERR-09: Military Search MUST commit ALL friendly military units in the Environ
     const units = getUnitsInEnviron(board, environId, searchingRole);
+    const hasOrdinaryMilitary = units.some((u) => {
+      const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
+      return tmpl !== undefined && tmpl.unitClass !== "specialist_ambush" && tmpl.environCombat > 0;
+    });
     for (const u of units) {
       const tmpl = findUnitTemplateDef(context.campaign, u.templateId);
+      if (hasOrdinaryMilitary && tmpl?.unitClass === "specialist_ambush") {
+        continue;
+      }
       searchValue += tmpl?.environCombat ?? 0;
     }
     if (leaderId !== null) {

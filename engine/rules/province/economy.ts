@@ -434,9 +434,7 @@ export function upgradeProvincePdb(
     return { ok: false, code: "PDB_SETUP", message: "Bases cannot be upgraded during setup." };
   }
   const upgrades = state.economy.pdbUpgradesThisTurn ?? {};
-  if (Object.hasOwn(upgrades, input.planetId)) {
-    return { ok: false, code: "PDB_ALREADY_CHANGED", message: "Base already changed this turn." };
-  }
+  const prevSpent = Object.hasOwn(upgrades, input.planetId) ? upgrades[input.planetId]! : 0;
   // R-P2-15: Enforce planet control by the upgrading role
   const requiredControlState =
     input.role === "hegemony" ? "hegemony_controlled" : "insurgent_controlled";
@@ -465,15 +463,33 @@ export function upgradeProvincePdb(
       message: `PDB upgrade FP cost must be a positive safe integer, got ${String(input.fpCost)}.`,
     };
   }
+  // T2-ORC-ECO-004: Enforce 1-raise / 4-FP per-planet per-turn cap (allowing place_up 1 FP + raise_level 3 FP = 4 FP).
+  if (
+    (action === "raise_level" && (prevSpent >= 3 || (input.operation === undefined && prevSpent > 0) || prevSpent + cost > 4)) ||
+    (action === "place_up" && prevSpent + cost > 4)
+  ) {
+    return { ok: false, code: "PDB_ALREADY_CHANGED", message: "Base already changed this turn." };
+  }
 
   const debited = debitProvinceForcePoints(state, input.role, cost);
   if (!debited.ok) {
     return debited;
   }
 
+  const nextPdbUpgradesThisTurn =
+    action === "reduce_level"
+      ? upgrades
+      : {
+          ...upgrades,
+          [input.planetId]:
+            action === "raise_level" && input.operation === undefined
+              ? Math.max(3, prevSpent + cost)
+              : prevSpent + cost,
+        };
+
   const nextState: ProvinceState = Object.freeze({
     ...debited.state,
-    economy: { ...debited.state.economy, pdbUpgradesThisTurn: { ...upgrades, [input.planetId]: 1 } },
+    economy: { ...debited.state.economy, pdbUpgradesThisTurn: nextPdbUpgradesThisTurn },
     hq: action === "raise_level" && input.role === "insurgent" && state.hqMode === "fixed_baseline" &&
       state.hq.locationPlanetId === input.planetId ? { ...debited.state.hq, hqRevealed: true } : debited.state.hq,
     planets: Object.freeze({

@@ -417,9 +417,18 @@ export function createRulesQuerySet(
 
       let leaderBonus = 0;
       if (params.searchType === "military") {
+        const hasOrdinaryRevealedMilitary = environ.military.some((entry) => {
+          if (entry.role !== searchingRole || entry.kind !== "revealed_unit") return false;
+          const tmpl = findUnitTemplate(catalog, entry.templateId);
+          return tmpl?.unitClass !== "specialist_ambush" && entry.environCombat > 0;
+        });
         for (const entry of environ.military) {
           if (entry.role !== searchingRole) continue;
           if (entry.kind === "revealed_unit") {
+            const tmpl = findUnitTemplate(catalog, entry.templateId);
+            if (hasOrdinaryRevealedMilitary && tmpl?.unitClass === "specialist_ambush") {
+              continue;
+            }
             searchValue += entry.environCombat;
           } else {
             hasConcealedMilitary = true;
@@ -536,9 +545,22 @@ export function createRulesQuerySet(
       if (hasConcealedMilitary) {
         // Compute upper bound assuming max 3 combat per concealed unit (+ military leader bonus)
         let maxSearchVal = leaderBonus;
+        const hasOrdinaryRevealedMilitary = environ.military.some((entry) => {
+          if (entry.role !== searchingRole || entry.kind !== "revealed_unit") return false;
+          const tmpl = findUnitTemplate(catalog, entry.templateId);
+          return tmpl?.unitClass !== "specialist_ambush" && entry.environCombat > 0;
+        });
         for (const entry of environ.military) {
           if (entry.role !== searchingRole) continue;
-          maxSearchVal += entry.kind === "revealed_unit" ? entry.environCombat : entry.count * 3;
+          if (entry.kind === "revealed_unit") {
+            const tmpl = findUnitTemplate(catalog, entry.templateId);
+            if (hasOrdinaryRevealedMilitary && tmpl?.unitClass === "specialist_ambush") {
+              continue;
+            }
+            maxSearchVal += entry.environCombat;
+          } else {
+            maxSearchVal += entry.count * 3;
+          }
         }
         const upperLookup = lookupSearchTable(maxSearchVal, hidingValue, catalog.ruleset.tableOverrides);
         return {
@@ -644,6 +666,10 @@ export function createRulesQuerySet(
         }
       }
 
+      if (attMax <= 0 || defMax <= 0) {
+        return { kind: "unknown", reason: "not_applicable" };
+      }
+
       const attLeader =
         params.attackerLeaderId !== undefined && params.attackerLeaderId !== null
           ? (findChar(catalog, params.attackerLeaderId)?.leadership ?? 0)
@@ -728,17 +754,26 @@ export function createRulesQuerySet(
 
       const terms: Term[] = [];
       const notes: string[] = [];
-      let defenderCombat = 0;
+      let defenderCombatBig = 0n;
+      let totalDefenderEndurance: number | null = 0;
       for (const id of params.activeDefenderIds) {
         const op = findOperative(view, id);
         const c = findChar(catalog, id);
         if (c !== undefined) {
-          defenderCombat += Math.max(0, c.combat - (op?.wounds ?? 0));
+          defenderCombatBig += BigInt(Math.max(0, c.combat - (op?.wounds ?? 0)));
+          if (totalDefenderEndurance !== null && typeof c.endurance === "number") {
+            totalDefenderEndurance += Math.max(0, c.endurance - (op?.wounds ?? 0));
+          } else {
+            totalDefenderEndurance = null;
+          }
         }
+      }
+      if (params.activeDefenderIds.length === 0) {
+        totalDefenderEndurance = null;
       }
 
       let shieldReduction = 0;
-      let itemCombatBonus = 0;
+      let itemCombatBonusBig = 0n;
       for (const itemId of params.declaredItemIds ?? []) {
         const def = findPossession(catalog, itemId);
         if (def === undefined) continue;
@@ -748,7 +783,7 @@ export function createRulesQuerySet(
           for (const eff of mode.effects) {
             if (eff.kind === "modify_stat") {
               if (eff.stat === "combat") {
-                itemCombatBonus += eff.delta;
+                itemCombatBonusBig += BigInt(eff.delta);
                 terms.push({
                   label: def.name,
                   delta: eff.delta,
@@ -776,7 +811,8 @@ export function createRulesQuerySet(
           ? (findOperative(view, params.activeDefenderIds[0])?.role ?? view.viewerRole)
           : view.viewerRole;
       const attackerRole = oppositeRole(defenderRole);
-      let attackerCombat = 0;
+      let attackerCombatBig = 0n;
+      let totalAttackerEndurance: number | null = null;
       if (
         params.source === "creature" ||
         params.source === "hostile_residents" ||
@@ -801,12 +837,16 @@ export function createRulesQuerySet(
           const c = findChar(catalog, op.id);
           return c !== undefined && c.leadership >= 1;
         });
-        attackerCombat = lookupSquadProfile(milStr, hasLeader, catalog.ruleset.tableOverrides).combat;
+        attackerCombatBig = BigInt(
+          lookupSquadProfile(milStr, hasLeader, catalog.ruleset.tableOverrides).combat,
+        );
       } else if (params.attackerIds !== undefined) {
         if (params.attackerIds.length === 0) {
           return { kind: "unknown", reason: "incomplete_draft" };
         }
         const attackerIdSet = new Set(params.attackerIds);
+        let attEnduranceSum: number | null = 0;
+        let matchedAnyAttacker = false;
         for (const op of loc.environ.operatives) {
           if (
             !attackerIdSet.has(op.id) ||
@@ -817,9 +857,20 @@ export function createRulesQuerySet(
             continue;
           }
           const c = findChar(catalog, op.id);
-          if (c !== undefined) attackerCombat += Math.max(0, c.combat - op.wounds);
+          if (c !== undefined) {
+            matchedAnyAttacker = true;
+            attackerCombatBig += BigInt(Math.max(0, c.combat - op.wounds));
+            if (attEnduranceSum !== null && typeof c.endurance === "number") {
+              attEnduranceSum += Math.max(0, c.endurance - op.wounds);
+            } else {
+              attEnduranceSum = null;
+            }
+          }
         }
+        totalAttackerEndurance = matchedAnyAttacker ? attEnduranceSum : null;
       } else {
+        let attEnduranceSum: number | null = 0;
+        let matchedAnyAttacker = false;
         for (const op of loc.environ.operatives) {
           if (
             op.role === attackerRole &&
@@ -827,38 +878,119 @@ export function createRulesQuerySet(
             (op.lane === "mission_stack" || op.lane === "military_stack")
           ) {
             const c = findChar(catalog, op.id);
-            if (c !== undefined) attackerCombat += Math.max(0, c.combat - op.wounds);
+            if (c !== undefined) {
+              matchedAnyAttacker = true;
+              attackerCombatBig += BigInt(Math.max(0, c.combat - op.wounds));
+              if (attEnduranceSum !== null && typeof c.endurance === "number") {
+                attEnduranceSum += Math.max(0, c.endurance - op.wounds);
+              } else {
+                attEnduranceSum = null;
+              }
+            }
           }
         }
+        totalAttackerEndurance = matchedAnyAttacker ? attEnduranceSum : null;
       }
 
-      const totalDef = defenderCombat + itemCombatBonus;
-      const diff = attackerCombat - totalDef;
+      const diffBig = attackerCombatBig - (defenderCombatBig + itemCombatBonusBig);
+      const diff =
+        diffBig > BigInt(Number.MAX_SAFE_INTEGER)
+          ? Number.MAX_SAFE_INTEGER
+          : diffBig < BigInt(Number.MIN_SAFE_INTEGER)
+            ? Number.MIN_SAFE_INTEGER
+            : Number(diffBig);
       const baseCol = operativeDiffBaseColumn(diff);
       let shift = 0;
       if (params.objective === "capture") {
         shift -= 2;
         terms.push({ label: "Capture Objective", delta: -2 });
       }
-      const finalCol = clampOpcColumn(baseCol + shift);
+      const preBreakCol = clampOpcColumn(baseCol + shift);
 
-      let attMin = Number.POSITIVE_INFINITY;
-      let attMax = 0;
-      let defMin = Number.POSITIVE_INFINITY;
-      let defMax = 0;
-      let captureFaces = 0;
-
-      for (let d = 1; d <= 6; d += 1) {
-        const c = lookupOperativeCrt(finalCol, d, catalog.ruleset.tableOverrides);
-        const aw = applyShieldAndMode(c.leftWounds, 0, params.mode).finalWounds;
-        const dw = applyShieldAndMode(c.rightWounds, shieldReduction, params.mode).finalWounds;
-        if (aw < attMin) attMin = aw;
-        if (aw > attMax) attMax = aw;
-        if (dw < defMin) defMin = dw;
-        if (dw > defMax) defMax = dw;
-        if (params.objective === "capture" && (c.leftCapture || c.rightCapture)) {
-          captureFaces += 1;
+      const evaluateColumnCapture36 = (col: number) => {
+        let marks = 0;
+        let captures = 0;
+        let attMin = Number.POSITIVE_INFINITY;
+        let attMax = 0;
+        let defMin = Number.POSITIVE_INFINITY;
+        let defMax = 0;
+        for (let a = 1; a <= 6; a += 1) {
+          const attack = lookupOperativeCrt(col, a, catalog.ruleset.tableOverrides);
+          const defWounds = applyShieldAndMode(attack.rightWounds, shieldReduction, params.mode).finalWounds;
+          if (defWounds < defMin) defMin = defWounds;
+          if (defWounds > defMax) defMax = defWounds;
+          for (let b = 1; b <= 6; b += 1) {
+            const reply = lookupOperativeCrt(col, b, catalog.ruleset.tableOverrides);
+            const attWounds = applyShieldAndMode(reply.leftWounds, 0, params.mode).finalWounds;
+            if (attWounds < attMin) attMin = attWounds;
+            if (attWounds > attMax) attMax = attWounds;
+            if (params.objective === "capture" && (attack.rightCapture || reply.leftCapture)) {
+              marks += 1;
+              const defenderSurvives =
+                totalDefenderEndurance === null || defWounds < totalDefenderEndurance;
+              const attackerSurvives =
+                totalAttackerEndurance === null || attWounds < totalAttackerEndurance;
+              if (defenderSurvives && attackerSurvives) {
+                captures += 1;
+              }
+            }
+          }
         }
+        return {
+          marks,
+          captures,
+          attMin: attMin === Number.POSITIVE_INFINITY ? 0 : attMin,
+          attMax,
+          defMin: defMin === Number.POSITIVE_INFINITY ? 0 : defMin,
+          defMax,
+        };
+      };
+
+      let attMin = 0;
+      let attMax = 0;
+      let defMin = 0;
+      let defMax = 0;
+      let captureMarkProbability: Fraction;
+      let captureProbability: Fraction;
+
+      if (params.breakOffAttempt === "all") {
+        const activeThreshold = Math.max(
+          0,
+          Math.min(
+            6,
+            lookupBreakOffThresholdsBrowser(preBreakCol, catalog.ruleset.tableOverrides).active,
+          ),
+        );
+        const failFaces = 6 - activeThreshold;
+        const successFaces = activeThreshold;
+        const shiftedCol = clampOpcColumn(preBreakCol + 1);
+        const shifted = evaluateColumnCapture36(shiftedCol);
+        attMin = successFaces > 0 ? 0 : shifted.attMin;
+        attMax = failFaces > 0 ? shifted.attMax : 0;
+        defMin = successFaces > 0 ? 0 : shifted.defMin;
+        defMax = failFaces > 0 ? shifted.defMax : 0;
+        captureMarkProbability =
+          params.objective === "capture"
+            ? makeFraction(failFaces * shifted.marks, 216)
+            : makeFraction(0, 1);
+        captureProbability =
+          params.objective === "capture"
+            ? makeFraction(failFaces * shifted.captures, 216)
+            : makeFraction(0, 1);
+      } else {
+        const baseEval = evaluateColumnCapture36(preBreakCol);
+        attMin = baseEval.attMin;
+        attMax = baseEval.attMax;
+        defMin = baseEval.defMin;
+        defMax = baseEval.defMax;
+        captureMarkProbability =
+          params.objective === "capture"
+            ? makeFraction(baseEval.marks, 36)
+            : makeFraction(0, 1);
+        captureProbability =
+          params.objective === "capture"
+            ? makeFraction(baseEval.captures, 36)
+            : makeFraction(0, 1);
       }
 
       const orderedShieldMath =
@@ -875,13 +1007,14 @@ export function createRulesQuerySet(
             title: "Operative Combat Round",
             baseLabel: `Diff ${diff >= 0 ? `+${diff}` : diff} (${OPC_COLUMN_LABELS[baseCol] ?? "0"})`,
             terms,
-            finalColumnOrTarget: OPC_COLUMN_LABELS[finalCol] ?? "0",
+            finalColumnOrTarget: OPC_COLUMN_LABELS[preBreakCol] ?? "0",
             notes,
           },
           orderedShieldMath,
-          attackerWoundRange: [attMin === Number.POSITIVE_INFINITY ? 0 : attMin, attMax],
-          defenderWoundRange: [defMin === Number.POSITIVE_INFINITY ? 0 : defMin, defMax],
-          captureProbability: makeFraction(captureFaces, 6),
+          attackerWoundRange: [attMin, attMax],
+          defenderWoundRange: [defMin, defMax],
+          captureProbability,
+          captureMarkProbability,
         },
       };
     },
@@ -893,16 +1026,88 @@ export function createRulesQuerySet(
         return { kind: "unknown", reason: "not_applicable" };
       }
 
+      const evaluateBreakOffEligibility = (
+        policy: "normal" | "never" | "not_first_round" | undefined,
+        round: number | undefined,
+      ): { readonly allowed: true } | { readonly allowed: false; readonly reason: "not_applicable" | "incomplete_draft" } => {
+        if (policy === "never") {
+          return { allowed: false, reason: "not_applicable" };
+        }
+        if (policy === "not_first_round") {
+          if (round === undefined) {
+            return { allowed: false, reason: "incomplete_draft" };
+          }
+          if (round <= 1) {
+            return { allowed: false, reason: "not_applicable" };
+          }
+        }
+        return { allowed: true };
+      };
+
+      const activeCombatPrompt = (view.visiblePrompts ?? []).find(
+        (p) =>
+          (p.kind === "opcombat.posture" || p.kind === "opcombat.engage") &&
+          p.context["environId"] === params.environId,
+      );
+      const promptCtx = activeCombatPrompt?.context;
+      const envDefForCreature = findEnvironDef(catalog, params.environId);
+      const preResolvedSource =
+        params.source ??
+        (typeof promptCtx?.["source"] === "string"
+          ? (promptCtx["source"] as
+              | "operatives"
+              | "squad"
+              | "creature"
+              | "hostile_residents"
+              | "security_drones")
+          : params.attackerIds !== undefined
+            ? "operatives"
+            : undefined);
+      const preResolvedCreatureId =
+        params.creatureId ??
+        (typeof promptCtx?.["creatureId"] === "string"
+          ? (promptCtx["creatureId"] as CreatureId)
+          : envDefForCreature?.creatureId !== null && envDefForCreature?.creatureId !== undefined
+            ? envDefForCreature.creatureId
+            : undefined);
+      const preResolvedCreature =
+        preResolvedSource === "creature" ||
+        preResolvedSource === "security_drones" ||
+        params.creatureId !== undefined
+          ? preResolvedCreatureId !== undefined
+            ? catalog.creatures.find((cr) => cr.id === preResolvedCreatureId)
+            : undefined
+          : undefined;
+      const promptBreakOffPolicy = promptCtx?.["breakOffPolicy"];
+      const breakOffPolicy: "normal" | "never" | "not_first_round" | undefined =
+        preResolvedCreature?.breakOff ??
+        (promptBreakOffPolicy === "normal" ||
+        promptBreakOffPolicy === "never" ||
+        promptBreakOffPolicy === "not_first_round"
+          ? promptBreakOffPolicy
+          : undefined);
+      const promptRound =
+        typeof promptCtx?.["round"] === "number" && Number.isFinite(promptCtx["round"])
+          ? promptCtx["round"]
+          : undefined;
+      const eligibilityRound =
+        params.round ??
+        (preResolvedCreature === undefined ||
+        (typeof promptCtx?.["creatureId"] === "string" &&
+          promptCtx["creatureId"] === preResolvedCreature.id)
+          ? promptRound
+          : undefined);
+      if (params.attempt !== "none") {
+        const elig = evaluateBreakOffEligibility(breakOffPolicy, eligibilityRound);
+        if (!elig.allowed) {
+          return { kind: "unknown", reason: elig.reason };
+        }
+      }
+
       let finalCol: number | null = null;
       if (typeof params.column === "number" && Number.isFinite(params.column)) {
         finalCol = clampOpcColumn(params.column);
       } else {
-        const activeCombatPrompt = (view.visiblePrompts ?? []).find(
-          (p) =>
-            (p.kind === "opcombat.posture" || p.kind === "opcombat.engage") &&
-            p.context["environId"] === params.environId,
-        );
-        const promptCtx = activeCombatPrompt?.context;
         const hasExplicitInputs =
           params.activeDefenderIds !== undefined ||
           params.attackerIds !== undefined ||
@@ -930,18 +1135,7 @@ export function createRulesQuerySet(
           (promptCtx?.["objective"] === "capture" || promptCtx?.["objective"] === "kill"
             ? promptCtx["objective"]
             : "kill");
-        const source =
-          params.source ??
-          (typeof promptCtx?.["source"] === "string"
-            ? (promptCtx["source"] as
-                | "operatives"
-                | "squad"
-                | "creature"
-                | "hostile_residents"
-                | "security_drones")
-            : params.attackerIds !== undefined
-              ? "operatives"
-              : undefined);
+        const source = preResolvedSource;
         if (source === undefined) {
           return { kind: "unknown", reason: "incomplete_draft" };
         }
@@ -953,18 +1147,7 @@ export function createRulesQuerySet(
         let resolvedCreature = undefined;
 
         if (source === "creature" || source === "security_drones") {
-          const envDef = findEnvironDef(catalog, params.environId);
-          const resolvedCreatureId =
-            params.creatureId ??
-            (typeof promptCtx?.["creatureId"] === "string"
-              ? (promptCtx["creatureId"] as CreatureId)
-              : envDef?.creatureId !== null && envDef?.creatureId !== undefined
-                ? envDef.creatureId
-                : undefined);
-          resolvedCreature =
-            resolvedCreatureId !== undefined
-              ? catalog.creatures.find((cr) => cr.id === resolvedCreatureId)
-              : undefined;
+          resolvedCreature = preResolvedCreature;
           if (resolvedCreature === undefined) {
             return { kind: "unknown", reason: "incomplete_draft" };
           }
@@ -1163,8 +1346,10 @@ export function createRulesQuerySet(
       }
 
       const thresholds = lookupBreakOffThresholdsBrowser(finalCol, catalog.ruleset.tableOverrides);
-      const activeThreshold = params.attempt === "all" ? thresholds.active : null;
-      const inactiveThreshold = params.attempt === "none" ? null : thresholds.inactive;
+      const breakMod = preResolvedCreature?.breakOffModifier ?? 0;
+      const clampFaces = (val: number): number => Math.max(0, Math.min(6, val));
+      const activeThreshold = params.attempt === "all" ? clampFaces(thresholds.active + breakMod) : null;
+      const inactiveThreshold = params.attempt === "none" ? null : clampFaces(thresholds.inactive + breakMod);
       return {
         kind: "exact",
         value: {

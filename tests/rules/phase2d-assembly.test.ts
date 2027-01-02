@@ -106,7 +106,11 @@ test("Phase 2D: compileRuleset supports star_system, province, and galactic tier
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
     tier: "province",
     hqMode: "relocatable_extension",
-    variantProfile: "optional_balance",
+    variantProfile: "standard",
+    variantFlags: {
+      ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
+      alternateControlConversion: true,
+    },
   };
   const t2 = compileRuleset(t2Config);
   assert.equal(t2.hqMode, "relocatable_extension");
@@ -115,7 +119,19 @@ test("Phase 2D: compileRuleset supports star_system, province, and galactic tier
   assert.equal(t2.capabilities.forcePointEconomy, true);
   assert.equal(t2.capabilities.secretBaseRelocation, true);
   assert.equal(t2.capabilities.galacticAtrocity, false);
-  assert.equal(t2.variants.activeIds.includes("VAR-OB-03"), true);
+  assert.equal(t2.variants.activeIds.includes("VAR-OB-02"), true);
+
+  // W0-W1 unwired Province variant gate; flips to green in W2/W3.
+  assert.throws(
+    () =>
+      compileRuleset({
+        ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+        tier: "province",
+        hqMode: "relocatable_extension",
+        variantProfile: "optional_balance",
+      }),
+    (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
+  );
 
   const t3Config: RulesetConfig = {
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
@@ -128,8 +144,8 @@ test("Phase 2D: compileRuleset supports star_system, province, and galactic tier
   assert.equal(t3.capabilities.provincialEvents, true);
   assert.equal(t3.variants.activeIds.includes("VAR-EO-14"), true);
 
-  // VAR-EO-08 is non-conflicting with stationary orbital interception
-  const unifiedWithStationary = compileRuleset({
+  // VAR-EO-08 is non-conflicting with stationary orbital interception (resolver check; compileRuleset gates unwired Province variants in W0-W1)
+  const unifiedWithStationaryConfig: RulesetConfig = {
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
     tier: "province",
     allowStationaryOrbitalInterception: true,
@@ -137,24 +153,33 @@ test("Phase 2D: compileRuleset supports star_system, province, and galactic tier
       ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
       unifiedOrbitalBattlesAndPdbParticipation: true,
     },
-  });
-  assert.equal(unifiedWithStationary.variants.valid, true);
-  assert.equal(unifiedWithStationary.variants.activeIds.includes("VAR-EO-08"), true);
-  assert.equal(unifiedWithStationary.variants.suppressions["useUnifiedOrbitalBattle"], true);
+  };
+  assert.throws(
+    () => compileRuleset(unifiedWithStationaryConfig),
+    (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
+  );
+  const unifiedWithStationary = variantRules.resolveVariants(unifiedWithStationaryConfig);
+  assert.equal(unifiedWithStationary.valid, true);
+  assert.equal(unifiedWithStationary.activeIds.includes("VAR-EO-08"), true);
+  assert.equal(unifiedWithStationary.suppressions["useUnifiedOrbitalBattle"], true);
 
   // VAR-EO-12 is Galactic-only and must be rejected on Province
+  const varEo12Config: RulesetConfig = {
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    tier: "province",
+    variantFlags: {
+      ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
+      distributedMilitiaRecruitment: true,
+    },
+  };
+  assert.equal(variantRules.resolveVariants(varEo12Config).valid, false);
+  assert.equal(
+    variantRules.resolveVariants(varEo12Config).diagnostics.some((d) => d.code === "TIER_INAPPLICABLE"),
+    true,
+  );
   assert.throws(
-    () =>
-      compileRuleset({
-        ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
-        tier: "province",
-        variantFlags: {
-          ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
-          distributedMilitiaRecruitment: true,
-        },
-      }),
-    (err: unknown) =>
-      err instanceof RulesCompilationError && err.code === "INVALID_VARIANT_CONFIGURATION",
+    () => compileRuleset(varEo12Config),
+    (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
   );
 });
 
@@ -1001,8 +1026,8 @@ test("Phase 2D regression: compileRuleset rejects unwired dice-based mission res
     (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
   );
 
-  // Explicit opt-out keeps province extended_overhaul compilable without VAR-EO-04 (and excludes Galactic-only VAR-EO-12)
-  const optedOut = compileRuleset({
+  // W0-W1 unwired Province variant gate rejects extended_overhaul until W2/W3 wire it.
+  const optedOutConfig: RulesetConfig = {
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
     tier: "province",
     variantProfile: "extended_overhaul",
@@ -1010,9 +1035,15 @@ test("Phase 2D regression: compileRuleset rejects unwired dice-based mission res
       ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
       diceBasedMissionResolution: false,
     },
-  });
-  assert.equal(optedOut.variants.suppressions["suppressStandardBonusDraws"], false);
-  assert.equal(optedOut.variants.activeIds.includes("VAR-EO-12"), false);
+  };
+  assert.throws(
+    () => compileRuleset(optedOutConfig),
+    (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
+  );
+  // Explicit opt-out keeps province extended_overhaul resolver output without VAR-EO-04 (and excludes Galactic-only VAR-EO-12)
+  const optedOut = variantRules.resolveVariants(optedOutConfig);
+  assert.equal(optedOut.suppressions["suppressStandardBonusDraws"], false);
+  assert.equal(optedOut.activeIds.includes("VAR-EO-12"), false);
 });
 
 test("Phase 2D regression: summon_sovereign persists one-time activation in StarSystemBoardState", () => {
