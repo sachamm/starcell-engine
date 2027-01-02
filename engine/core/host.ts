@@ -3309,6 +3309,14 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
       ? this.#state.frameStack?.at(-1) : undefined;
     const spawn = this.#state.frameStack?.find(f => f.kind === "rebellion_spawn");
     const sequence = this.#state.frameStack?.find(f => f.kind === "rebellion_combat_sequence");
+    // Purchases stay in the pool until deployment commits their entry orders.
+    const staged = wireReq?.kind === "province.deployReinforcements"
+      ? board?.province?.economy?.pendingPurchases?.find(batch =>
+        batch && typeof batch === "object" && "role" in batch && batch.role === role &&
+        !("committedEntryOrders" in batch && batch.committedEntryOrders))
+      : undefined;
+    const stagedIds = staged && typeof staged === "object" && "unitIds" in staged && Array.isArray(staged.unitIds)
+      ? new Set(staged.unitIds) : undefined;
     const baseV2 = toObservedStateV2(legacy, {
       rebellion: wireReq && sequence?.kind === "rebellion_combat_sequence" ? {
         planetId: sequence.planetId, placements: [],
@@ -3325,8 +3333,11 @@ export class LocalGameHost implements GameHost, ReplayHostDriver {
         ...wireReq.context,
         ...(searchFrame?.kind === "search" && { targetGroupId: searchFrame.targetGroupId }),
       } : null,
-      setupPool: wireReq?.kind === "setup.placeForces" && board ? Object.values(board.units)
-        .filter(u => u.role === role && u.status === "pool").map(({ id, templateId }) => ({ id, templateId })) : [],
+      setupPool: board && (wireReq?.kind === "setup.placeForces" ||
+        (board.province && wireReq?.kind === "province.deployReinforcements")) ? Object.values(board.units)
+        .filter(u => u.role === role && (wireReq.kind === "setup.placeForces" ? u.status === "pool" :
+          stagedIds?.has(u.id) ?? u.status === "off_map_reserve"))
+        .map(({ id, templateId }) => ({ id, templateId })) : [],
       consumedSearcherIds: wireReq?.kind === "search.declare" && Array.isArray(wireReq.context["consumedSearcherIds"])
         ? wireReq.context["consumedSearcherIds"] : [],
       resolvedSearchKeys: searchFrame?.kind === "search"

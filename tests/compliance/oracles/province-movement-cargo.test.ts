@@ -1393,10 +1393,12 @@ oracle(46, "live surface-origin and orbital reaction.move declared-item acceptan
 // T2-ORC-MOV-047: Live PendingPurchaseBatch.committedEntryOrders survives active_healing and save/import
 oracle(47, "live PendingPurchaseBatch.committedEntryOrders survives active_healing and save/import", () => {
   const f = w2EconomyFixture({ medicOnMap: true, insurgentFp: 10 });
+  assert.equal(f.step(), "complete");
   // Wound the medic so active_healing pauses for a live turn.heal decision
   const initBoard = f.board();
   const initialWithWound: GameState = {
     ...f.getState(),
+    frameStack: [],
     board: {
       ...initBoard,
       operatives: {
@@ -1422,10 +1424,20 @@ oracle(47, "live PendingPurchaseBatch.committedEntryOrders survives active_heali
     purchases: [{ unitTemplateId: "u_cap1", count: 1, environType: "urban" }],
   }), "province.purchaseUnits");
   const stagedIds = pendingBatch(host.getStateSnapshot().board as ProvinceBoard)!.unitIds;
-  assert.equal(submit(host, "insurgent", {
+  const handles = host.getObservedStateV2("insurgent").setupPool!.map(u => u.id);
+  assert.equal(handles.length, 1);
+  assert.match(handles[0]!, /^vh_u_/);
+  assert.ok(!stagedIds.includes(handles[0]!));
+  assert.deepEqual(host.getObservedStateV2("hegemony").setupPool, []);
+  const deployment = (unitIds: readonly string[]) => ({
     role: "insurgent", deploymentKind: "staged_purchase",
-    placements: [{ unitIds: stagedIds, destination: f.entryDest() }],
-  }), "province.deployReinforcements");
+    placements: [{ unitIds, destination: f.entryDest() }],
+  });
+  const request = host.getWireDecisionRequest("insurgent")!;
+  assert.equal(host.submitSessionDecision("insurgent", {
+    decisionToken: request.decisionToken, action: { kind: request.kind, payload: deployment(stagedIds) },
+  }).ok, false);
+  assert.equal(submit(host, "insurgent", deployment(handles)), "province.deployReinforcements");
   assert.equal(submit(host, "insurgent", { role: "insurgent", pass: true }), "province.purchaseUnits");
   assert.equal(submit(host, "insurgent", { role: "insurgent", pass: true }), "province.upgradePdb");
 
@@ -1776,6 +1788,9 @@ oracle(54, "live zero-capacity K_max=0 holds unshipped operatives cleanly for Tu
   f.setTurn("insurgent", 2);
   assert.equal(f.step(), "province.purchaseUnits");
   assert.equal(f.step("province.purchaseUnits", { pass: true }), "province.deployReinforcements");
+  assert.deepEqual(f.board().province.pendingOffMapEntryByRole?.insurgent, {
+    operativeIds: ["op_1"], transportIds: [],
+  });
 });
 
 // T2-ORC-MOV-055: Live all-specialist deployment holds surplus unusable ship vs mixed stack accepting escortTransportIds
@@ -2326,6 +2341,12 @@ oracle(66, "live partial-capacity Turn 1 hold -> save/import -> Turn 2 automatic
       { id: "trp_2", ownerOperativeId: "op_2", passengers: 2, damaged: true },
     ],
   });
+  // Setup creates the transport instances, so apply damage after roster placement.
+  assert.equal(f.step(), "complete");
+  const board = f.board();
+  f.setState({ ...f.getState(), frameStack: [], board: { ...board, transports: {
+    ...board.transports, trp_2: { ...board.transports["trp_2"]!, damaged: true },
+  } } });
   const liveKernel = { ...f.kernel, intents: createMockIntentKernel() };
   const host = new LocalGameHost(f.getState(), { kernel: liveKernel });
   assert.deepEqual(host.bootstrap(), { ok: true });
@@ -2372,6 +2393,8 @@ oracle(66, "live partial-capacity Turn 1 hold -> save/import -> Turn 2 automatic
   // Turn 2 MUST automatically requeue held op_2 + trp_2 with province.deployReinforcements!
   const t2Next = restored.getWireDecisionRequest("insurgent")!;
   assert.equal(t2Next.kind, "province.deployReinforcements");
+  const requeued = (restored.getStateSnapshot().board as ProvinceBoard).province.pendingOffMapEntryByRole?.insurgent;
+  assert.deepEqual(requeued, { operativeIds: ["op_2"], transportIds: ["trp_2"] });
 });
 
 // T2-ORC-MOV-067: Live rebellion.purchase two-identical-unit bounded-multiset regression

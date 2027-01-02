@@ -1436,6 +1436,8 @@ export function checkStateInvariants(
             seen.add(rawId);
             if (boardUnitsUsable) {
               if (!Object.hasOwn(state.board!.units, rawId)) {
+                // Province elimination prunes units while retaining historical visibility.
+                if (state.board!.province !== undefined) continue;
                 violations.push({
                   code: "EVENT_VISIBILITY_INVALID",
                   message: `eventVisibilityBySeq[${seqKey}].${role} references unknown unit "${rawId}".`,
@@ -2276,6 +2278,24 @@ export function checkStateInvariants(
       (state.turn === 1 &&
         (board.activeTurnPhase === "turn_start_heal" || board.activeTurnPhase === "movement"));
 
+    const pendingOperatives = new Set<string>();
+    const pendingTransports = new Set<string>();
+    if (isProvince) {
+      for (const role of ["insurgent", "hegemony"] as const) {
+        const roster = board.province?.pendingOffMapEntryByRole?.[role];
+        if (!isPlainRecord(roster)) continue;
+        for (const [ids, pending] of [
+          [roster["operativeIds"], pendingOperatives],
+          [roster["heldOperativeIds"], pendingOperatives],
+          [roster["transportIds"], pendingTransports],
+          [roster["heldTransportIds"], pendingTransports],
+        ] as const) {
+          if (!Array.isArray(ids)) continue;
+          for (const id of ids) if (typeof id === "string") pending.add(id);
+        }
+      }
+    }
+
     // Units placement & enum checks
     const validUnitStatuses = isProvince ? VALID_PROVINCE_UNIT_STATUSES : VALID_UNIT_STATUSES;
     for (const [unitKey, unit] of Object.entries(board.units)) {
@@ -2452,7 +2472,7 @@ export function checkStateInvariants(
             entityIds: [op.id],
           });
         }
-      } else if (op.lane === "in_transit" && !allowInTransitForOperativesAndTransports) {
+      } else if (op.lane === "in_transit" && !allowInTransitForOperativesAndTransports && !pendingOperatives.has(op.id)) {
         violations.push({
           code: "STRANDED_IN_TRANSIT",
           message: `Operative "${op.id}" is in_transit without an active transit/stabilization frame.`,
@@ -2682,7 +2702,7 @@ export function checkStateInvariants(
             entityIds: [tr.id],
           });
         }
-      } else if (tr.zone === "in_transit" && !allowInTransitForOperativesAndTransports) {
+      } else if (tr.zone === "in_transit" && !allowInTransitForOperativesAndTransports && !pendingTransports.has(tr.id)) {
         violations.push({
           code: "STRANDED_IN_TRANSIT",
           message: `Transport "${tr.id}" is in_transit without an active transit/stabilization frame.`,

@@ -945,7 +945,18 @@ function accrue(board: ProvinceBoard, ctx: EconomyContext): ProvinceBoard {
   const planets = ctx.campaign.galaxy.systems.flatMap(s => s.planets).filter(p => board.planets[p.id] &&
     computeActualController(board.planets[p.id]!, board.units, ctx.config) === role);
   const amount = recurringProvinceFp(ctx.scenario.provinceSetup!.recurringFpSchedule, role, turn, planets);
-  const province = creditProvinceForcePoints(board.province, role, amount, Number.MAX_SAFE_INTEGER);
+  let province = creditProvinceForcePoints(board.province, role, amount, Number.MAX_SAFE_INTEGER);
+  const roster = province.pendingOffMapEntryByRole?.[role];
+  if (roster?.committedPersonalEntryOrders !== undefined) {
+    // Held IDs may still be present in the unentered portion of the roster.
+    const operativeIds = [...new Set([...roster.operativeIds, ...(roster.heldOperativeIds ?? [])])];
+    const transportIds = [...new Set([...roster.transportIds, ...(roster.heldTransportIds ?? [])])];
+    if (operativeIds.length || transportIds.length) {
+      province = { ...province, pendingOffMapEntryByRole: {
+        ...province.pendingOffMapEntryByRole, [role]: { operativeIds, transportIds },
+      } };
+    }
+  }
   const schedule = ctx.scenario.reinforcements;
   const due: DueReinforcementEntry[] = [];
   const deferred: DeferredReinforcementRef[] = [];
@@ -1234,7 +1245,8 @@ export const handleProvinceTurnEconomyFrame: FrameHandler<"province_turn_economy
   const { activeRole: role, gameTurn: turn } = board.province.clock;
   const needsRoster = () => {
     const roster = board.province.pendingOffMapEntryByRole?.[role];
-    return roster && !roster.committedPersonalEntryOrders && (roster.operativeIds.length || roster.transportIds.length);
+    return roster && roster.committedPersonalEntryOrders === undefined &&
+      (roster.operativeIds.length > 0 || roster.transportIds.length > 0);
   };
   if (input.kind === "action") {
     const { action } = input;
