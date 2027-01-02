@@ -72,7 +72,7 @@ export function buildSearchProfile(
   let searchValue = 0;
   if (searchType === "military") {
     // ERR-09: Military Search MUST commit ALL friendly military units in the Environ
-    const isProvince = board.province !== undefined;
+    const isProvince = board.province !== undefined || context.ruleset.config.tier === "province";
     const units = getUnitsInEnviron(board, environId, searchingRole);
     const resolveUnit = (templateId: string) => {
       const tmpl = findUnitTemplateDef(context.campaign, templateId);
