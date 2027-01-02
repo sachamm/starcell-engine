@@ -1,10 +1,18 @@
 /**
- * Pure, browser-safe contract/spec evaluators for Tier 2 & Tier 3 Campaign Errata
- * rulings (`ERR-04`, `ERR-05`, `ERR-06`, `ERR-16`, `ERR-18`, `ERR-19`, `ERR-22`)
- * and typed errata identifier registry (`ERR-01` .. `ERR-22`).
+ * Pure, browser-safe contract/spec evaluators for Tier 1, Tier 2 & Tier 3 Campaign
+ * Errata rulings (`ERR-04`, `ERR-05`, `ERR-06`, `ERR-07`, `ERR-08`, `ERR-09`,
+ * `ERR-13`, `ERR-16`, `ERR-18`, `ERR-19`, `ERR-21`, `ERR-22`) and typed errata
+ * identifier registry (`ERR-01` .. `ERR-22`).
  */
 
-import type { EntityId, PdbLevel, PdbStatus, Role } from "../../core/ids.js";
+import type {
+  EntityId,
+  LoyaltyLevel,
+  PdbLevel,
+  PdbStatus,
+  PlanetControlState,
+  Role,
+} from "../../core/ids.js";
 
 export type ErrataId =
   | "ERR-01"
@@ -401,6 +409,143 @@ export function evaluateUncontestedDepartureDetection(
   return Object.freeze({
     detectedAfterDeparture: input.wasDetectedBeforeDeparture,
     clearedToUndetected: false,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ERR-08 — specialist_ambush mutual wipeout on military OR character search
+// ---------------------------------------------------------------------------
+
+export type SpecialistAmbushContext =
+  | "military_search"
+  | "character_search"
+  | "random_event_squad"
+  | "hq_sweep";
+
+export interface SpecialistAmbushTriggerInput {
+  readonly context: SpecialistAmbushContext;
+  readonly searchSucceeded: boolean;
+  readonly foundOpposingOperatives: boolean;
+  readonly hasSpecialistAmbushInEnviron: boolean;
+}
+
+export interface SpecialistAmbushTriggerResult {
+  readonly triggersMutualWipeout: boolean;
+  readonly reason:
+    | "mutual_wipeout_on_search"
+    | "excluded_context"
+    | "no_specialist_or_no_found_operatives";
+}
+
+/**
+ * `ERR-08`: All-in military search reveals and commits all friendly military units
+ * in the environ; `specialist_ambush` detachments trigger immediate mutual wipeout
+ * with all found opposing operatives on **any successful military or character
+ * search** finding opposing operatives in the specialist's environ (NOT restricted
+ * to character search alone; explicitly excluding random-event squad generation
+ * and HQ-only sweeps).
+ */
+export function evaluateSpecialistAmbushTrigger(
+  input: SpecialistAmbushTriggerInput,
+): SpecialistAmbushTriggerResult {
+  if (input.context !== "military_search" && input.context !== "character_search") {
+    return Object.freeze({
+      triggersMutualWipeout: false,
+      reason: "excluded_context",
+    });
+  }
+  if (
+    !input.searchSucceeded ||
+    !input.foundOpposingOperatives ||
+    !input.hasSpecialistAmbushInEnviron
+  ) {
+    return Object.freeze({
+      triggersMutualWipeout: false,
+      reason: "no_specialist_or_no_found_operatives",
+    });
+  }
+  return Object.freeze({
+    triggersMutualWipeout: true,
+    reason: "mutual_wipeout_on_search",
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ERR-09 — Aborted Diplomacy/Coup & Sovereign Summoning rebellion guard
+// ---------------------------------------------------------------------------
+
+export type RebellionGuardMissionKind = "diplomacy" | "coup" | "sovereign_summon";
+export type RebellionGuardOutcome = "succeeded" | "aborted" | "failed";
+
+export interface MissionRebellionGuardInput {
+  readonly missionKind: RebellionGuardMissionKind;
+  readonly outcome: RebellionGuardOutcome;
+  readonly summoningRole?: Role;
+  readonly planetLoyalty?: LoyaltyLevel;
+  readonly planetControlState?: PlanetControlState;
+  readonly varEo10Active: boolean;
+}
+
+export interface MissionRebellionGuardResult {
+  readonly canTriggerRebellion: boolean;
+  readonly reason:
+    | "aborted_or_failed_protected"
+    | "standard_sovereign_summon_protected"
+    | "var_eo_10_successful_unrest_summon"
+    | "var_eo_10_not_insurgent_unrest"
+    | "successful_diplomacy_or_coup_unrestricted";
+}
+
+/**
+ * `ERR-09`: Aborted Diplomacy/Coup missions and standard or aborted/failed
+ * Sovereign Summoning missions NEVER trigger rebellion. Under `VAR-EO-10`, a
+ * **successful** Insurgent Sovereign Summoning on an Unrest (`-2`) planet in an
+ * active loyalty state (`hegemony_controlled` or `rebellion_stopped`) is the
+ * sole sovereign-summon exception that triggers Rebellion, while aborted and
+ * failed summons remain strictly protected.
+ */
+export function evaluateMissionRebellionGuard(
+  input: MissionRebellionGuardInput,
+): MissionRebellionGuardResult {
+  if (input.outcome !== "succeeded") {
+    return Object.freeze({
+      canTriggerRebellion: false,
+      reason: "aborted_or_failed_protected",
+    });
+  }
+
+  if (input.missionKind === "diplomacy" || input.missionKind === "coup") {
+    return Object.freeze({
+      canTriggerRebellion: true,
+      reason: "successful_diplomacy_or_coup_unrestricted",
+    });
+  }
+
+  // missionKind === "sovereign_summon" && outcome === "succeeded"
+  if (!input.varEo10Active) {
+    return Object.freeze({
+      canTriggerRebellion: false,
+      reason: "standard_sovereign_summon_protected",
+    });
+  }
+
+  const activeLoyaltyTrack =
+    input.planetControlState === "hegemony_controlled" ||
+    input.planetControlState === "rebellion_stopped";
+  if (
+    input.summoningRole === "insurgent" &&
+    input.planetLoyalty === -2 &&
+    activeLoyaltyTrack
+  ) {
+    return Object.freeze({
+      canTriggerRebellion: true,
+      reason: "var_eo_10_successful_unrest_summon",
+    });
+  }
+
+  return Object.freeze({
+    canTriggerRebellion: false,
+    reason: "var_eo_10_not_insurgent_unrest",
   });
 }
 

@@ -128,16 +128,29 @@ test("Phase 2D: compileRuleset supports star_system, province, and galactic tier
   assert.equal(t3.capabilities.provincialEvents, true);
   assert.equal(t3.variants.activeIds.includes("VAR-EO-14"), true);
 
-  // Conflicting variant configuration (VAR-EO-08 + allowStationaryOrbitalInterception) must throw
+  // VAR-EO-08 is non-conflicting with stationary orbital interception
+  const unifiedWithStationary = compileRuleset({
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    tier: "province",
+    allowStationaryOrbitalInterception: true,
+    variantFlags: {
+      ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
+      unifiedOrbitalBattlesAndPdbParticipation: true,
+    },
+  });
+  assert.equal(unifiedWithStationary.variants.valid, true);
+  assert.equal(unifiedWithStationary.variants.activeIds.includes("VAR-EO-08"), true);
+  assert.equal(unifiedWithStationary.variants.suppressions["useUnifiedOrbitalBattle"], true);
+
+  // VAR-EO-12 is Galactic-only and must be rejected on Province
   assert.throws(
     () =>
       compileRuleset({
         ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
         tier: "province",
-        allowStationaryOrbitalInterception: true,
         variantFlags: {
           ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
-          unifiedOrbitalBattlesAndPdbParticipation: true,
+          distributedMilitiaRecruitment: true,
         },
       }),
     (err: unknown) =>
@@ -988,7 +1001,7 @@ test("Phase 2D regression: compileRuleset rejects unwired dice-based mission res
     (err: unknown) => err instanceof RulesCompilationError && err.code === "UNSUPPORTED_VARIANT",
   );
 
-  // Explicit opt-out keeps province extended_overhaul compilable without VAR-EO-04
+  // Explicit opt-out keeps province extended_overhaul compilable without VAR-EO-04 (and excludes Galactic-only VAR-EO-12)
   const optedOut = compileRuleset({
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
     tier: "province",
@@ -999,6 +1012,7 @@ test("Phase 2D regression: compileRuleset rejects unwired dice-based mission res
     },
   });
   assert.equal(optedOut.variants.suppressions["suppressStandardBonusDraws"], false);
+  assert.equal(optedOut.variants.activeIds.includes("VAR-EO-12"), false);
 });
 
 test("Phase 2D regression: summon_sovereign persists one-time activation in StarSystemBoardState", () => {

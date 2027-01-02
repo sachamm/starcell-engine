@@ -53,6 +53,7 @@ export type VariantFlagName =
 
 export type LegacyVariantFlagAlias =
   | "keepMobileRevealed"
+  | "rebellionControlIgnoresPdb"
   | "actionResolutionMode";
 
 export type VariantDependency =
@@ -61,9 +62,7 @@ export type VariantDependency =
   | "hq_enabled"
   | "population_homeworlds";
 
-export type VariantConflict =
-  | "separate_interception_stacks"
-  | "standard_bonus_draws";
+export type VariantConflict = "standard_bonus_draws";
 
 export type VariantPresetProfile = Exclude<VariantProfile, "standard">;
 
@@ -139,11 +138,12 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Inspected mobile military units retain revealed visibility across movement until an explicit reset rule fires.",
+      "Inspected mobile military units retain revealed visibility across Environ, Orbit, and hyperjumps (suppressing end_of_hyperjump reconcealment) until an explicit reset rule fires.",
   }),
   "VAR-OB-02": defineVariant({
     id: "VAR-OB-02",
     flag: "alternateControlConversion",
+    legacyAlias: "rebellionControlIgnoresPdb",
     defaultEnabled: false,
     applicableTiers: ALL_TIERS,
     profiles: PROF_BOTH,
@@ -152,7 +152,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Requires insurgent_only military occupation for end-of-Hegemony-Player-Turn conversion and removes the PDB up prerequisite.",
+      "Converts rebelling planets at the end-of-Hegemony-Player-Turn checkpoint strictly when military presence is insurgent_only across all tiers (PDB up/down ignored; empty planets do not convert).",
   }),
   "VAR-OB-03": defineVariant({
     id: "VAR-OB-03",
@@ -165,7 +165,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Expands rebellion propagation eligibility to qualifying secondary star-faring worlds during domino resolution.",
+      "Allows Family 2 Start Rebellion Domino to place Unrest (-2) planets into Rebellion (Stop Rebellion remains barred).",
   }),
   "VAR-OB-04": defineVariant({
     id: "VAR-OB-04",
@@ -204,7 +204,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Eliminated operatives are permanently removed and replaced only up to a capped substitute roster count.",
+      "Eliminated operatives die permanently and unlock role-capped substitute templates in the recruitable reserve pool (entering play via successful G mission or gain_ally event).",
   }),
   "VAR-EO-02": defineVariant({
     id: "VAR-EO-02",
@@ -217,7 +217,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Applies scaled casualty table tiers when total participating military combat strength exceeds the large-battle threshold.",
+      "Applies 2× casualty scaling at total participating military strength >= 20 and 3× at >= 40 in both Environ and space combat (multiplicative with Determined Assault).",
   }),
   "VAR-EO-03": defineVariant({
     id: "VAR-EO-03",
@@ -230,7 +230,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Generates post-elimination squad attack profiles dynamically from the destroyed source military unit class.",
+      "Replaces the standard squad chart and +2 elite bonus with the profile-keyed (E-S) generating-unit squad table across search, random events, and best surviving opposing unit on post-elimination squad attacks.",
   }),
   "VAR-EO-04": defineVariant({
     id: "VAR-EO-04",
@@ -244,7 +244,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Replaces standard Action Deck C3 bonus draws with direct dice-table mission resolution using each mission's checkAttribute.",
+      "Replaces Action Deck bonus draws with a data-driven 36-row ordered-2d6 table (30 base action cards plus 6 campaign expandedDiceRows) rolling bonus dice in place of bonus draws.",
   }),
   "VAR-EO-05": defineVariant({
     id: "VAR-EO-05",
@@ -257,7 +257,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Enables expanded mission event branches and an abort-shield mechanic protecting qualifying mission groups from first abort triggers.",
+      "Enables 3 neutral expanded mission events (gain_ally, find_possession, no_abort_mission) where no_abort_mission grants a per-group mission-duration random-event abort shield absorbing all subsequent random-event aborts.",
   }),
   "VAR-EO-06": defineVariant({
     id: "VAR-EO-06",
@@ -270,7 +270,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Modifies which orbital ship classes qualify to impose 1-for-1 orbital landing blockades.",
+      "Widens 1-for-1 orbital landing blockers to include intercepted ordinary mobile orbital units of the opposing role while still excluding specialist_ambush and loaded_cargo.",
   }),
   "VAR-EO-07": defineVariant({
     id: "VAR-EO-07",
@@ -283,7 +283,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Allows personal transport offensive ratings to contribute during defensive orbital/detection encounters.",
+      "Adds personal transport offense to shields (effectiveShields = shields + offense) when piloted (navigation >= 1) and undamaged in Fleet Detachment defense and orbital personal-ship defensive encounters.",
   }),
   "VAR-EO-08": defineVariant({
     id: "VAR-EO-08",
@@ -292,11 +292,11 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     applicableTiers: T2_T3_TIERS,
     profiles: PROF_EO,
     dependencies: NO_DEPS,
-    conflicts: Object.freeze<readonly VariantConflict[]>(["separate_interception_stacks"]),
+    conflicts: NO_CONFLICTS,
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Supersedes separate orbital interception stacks with a single unified orbital battle per orbit including operational PDB participation.",
+      "Two-branch unified orbital battle override (max one combat per Orbit Box per segment: mandatory unified fleet battle when intercepted, else optional unified open-fleet battle with defending controlled up PDB aid or optional PDB attack).",
   }),
   "VAR-EO-09": defineVariant({
     id: "VAR-EO-09",
@@ -309,7 +309,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Modifies star-faring domino propagation edges originating from or targeting population homeworlds.",
+      "Allows substituting a population's homeworld whenever Domino grants shifting two distinct planets of that population.",
   }),
   "VAR-EO-10": defineVariant({
     id: "VAR-EO-10",
@@ -322,7 +322,7 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Expands Sovereign activation control-state eligibility, immediate political loyalty shifts, and pre-activation assassination visibility.",
+      "Allows summoning sovereigns in any control state (triggering Rebellion on Unrest or rebellion_stopped with F2 Stop Rebellion Domino on rebellion/insurgent_controlled), grants ±2 Diplomacy for all summoned sovereigns, and exposes lone summoned sovereigns to post-elimination squad attacks.",
   }),
   "VAR-EO-11": defineVariant({
     id: "VAR-EO-11",
@@ -341,14 +341,14 @@ export const VARIANT_CATALOG: Readonly<Record<VariantId, VariantMetadata>> = Obj
     id: "VAR-EO-12",
     flag: "distributedMilitiaRecruitment",
     defaultEnabled: false,
-    applicableTiers: T2_T3_TIERS,
+    applicableTiers: T3_ONLY,
     profiles: PROF_EO,
     dependencies: NO_DEPS,
     conflicts: NO_CONFLICTS,
     supersedes: NO_VARIANTS,
     supersededBy: NO_VARIANTS,
     summary:
-      "Enables distributed militia deployment across eligible friendly environs for Province FP and Galactic Resource purchases.",
+      "Enables distributed militia deployment across eligible friendly environs for Galactic Resource purchases (Galactic-only scope; excluded from Province).",
   }),
   "VAR-EO-13": defineVariant({
     id: "VAR-EO-13",

@@ -19,6 +19,7 @@ import type { ResolvedVariants } from "./resolver.js";
 export type VisibilityResetTrigger =
   | "none"
   | "move"
+  | "end_of_hyperjump"
   | "reorganize"
   | "turn_end"
   | "combat_resolution"
@@ -77,7 +78,7 @@ export function evaluateMobileVisibilityAfterMove(
       reason: "no_reset_trigger",
     });
   }
-  if (input.trigger === "move") {
+  if (input.trigger === "move" || input.trigger === "end_of_hyperjump") {
     if (resolved.active["VAR-OB-01"] && input.inspectedByOpponent) {
       return Object.freeze({
         remainsRevealed: true,
@@ -179,44 +180,51 @@ export function evaluateControlConversion(
 // VAR-OB-03 — rebellionPropagationEligibility
 // ---------------------------------------------------------------------------
 
+export type Family2DominoKind = "start_rebellion" | "stop_rebellion";
+
 export interface RebellionPropagationCandidate {
   readonly planetId: PlanetId;
   readonly starFaringPopulations: readonly EntityId[];
-  readonly isPrimaryNeighbor: boolean;
-  readonly isSecondaryStarFaringWorld: boolean;
   readonly loyalty: LoyaltyLevel;
   readonly controlState: PlanetControlState;
   readonly isProvincialCapital: boolean;
+  readonly isCentralSeat?: boolean;
 }
 
 export interface RebellionPropagationInput {
+  readonly dominoKind: Family2DominoKind;
   readonly sourcePlanetId: PlanetId;
   readonly sharedPopulationId: EntityId;
   readonly candidates: readonly RebellionPropagationCandidate[];
 }
 
 export interface RebellionPropagationResult {
-  readonly eligiblePlanetIds: readonly PlanetId[];
-  readonly expandedSecondaryPlanetIds: readonly PlanetId[];
+  readonly dominoKind: Family2DominoKind;
+  readonly loyaltyShiftEligiblePlanetIds: readonly PlanetId[];
+  readonly rebellionEligiblePlanetIds: readonly PlanetId[];
   readonly excludedPlanetIds: readonly PlanetId[];
 }
 
 /**
  * `VAR-OB-03` (`rebellionPropagationEligibility`):
- * Evaluates which star-faring worlds qualify for rebellion propagation during
- * Province domino resolution.
- * - Standard: only primary qualifying worlds (sharing the population, not already in
- *   rebellion/insurgent_controlled, not capital-protected, loyalty <= 0).
- * - `VAR-OB-03`: additionally includes qualifying secondary star-faring worlds
- *   (sharing the population, loyalty <= 0, non-capital, not already in rebellion/insurgent_controlled).
+ * Evaluates Family 2 Domino propagation eligibility across star-faring worlds
+ * sharing `sharedPopulationId`.
+ * - Standard: Family 2 Start/Stop Rebellion Domino shifts active loyalty on
+ *   non-capital/non-central-seat worlds (`hegemony_controlled` or `rebellion_stopped`),
+ *   but NEVER places an Unrest (`-2`) planet directly into Rebellion.
+ * - `VAR-OB-03`: Family 2 **Start Rebellion** Domino may place Unrest (`-2`)
+ *   planets directly into Rebellion (`rebellionEligiblePlanetIds`). Family 2
+ *   **Stop Rebellion** Domino remains strictly barred from entering or exiting
+ *   Rebellion.
  */
 export function evaluateRebellionPropagationEligibility(
   input: RebellionPropagationInput,
   resolved: ResolvedVariants,
 ): RebellionPropagationResult {
-  const expandSecondary = resolved.active["VAR-OB-03"];
-  const eligibleSet = new Set<PlanetId>();
-  const expandedSecondary: PlanetId[] = [];
+  const allowUnrestToRebellion =
+    resolved.active["VAR-OB-03"] && input.dominoKind === "start_rebellion";
+  const loyaltyShiftEligible: PlanetId[] = [];
+  const rebellionEligible: PlanetId[] = [];
   const excluded: PlanetId[] = [];
 
   for (const candidate of input.candidates) {
@@ -224,33 +232,41 @@ export function evaluateRebellionPropagationEligibility(
       continue;
     }
     const sharesPop = candidate.starFaringPopulations.includes(input.sharedPopulationId);
-    const validState =
+    const activeLoyaltyTrack =
       candidate.controlState === "hegemony_controlled" ||
       candidate.controlState === "rebellion_stopped";
-    const loyaltyEligible = candidate.loyalty <= 0;
-    const capitalProtected = candidate.isProvincialCapital;
+    const immune = candidate.isProvincialCapital || candidate.isCentralSeat === true;
 
-    if (!sharesPop || !validState || !loyaltyEligible || capitalProtected) {
+    if (!sharesPop || !activeLoyaltyTrack || immune) {
       excluded.push(candidate.planetId);
       continue;
     }
 
-    if (candidate.isPrimaryNeighbor) {
-      eligibleSet.add(candidate.planetId);
-    } else if (expandSecondary && candidate.isSecondaryStarFaringWorld) {
-      if (!eligibleSet.has(candidate.planetId)) {
-        eligibleSet.add(candidate.planetId);
-        expandedSecondary.push(candidate.planetId);
+    if (input.dominoKind === "start_rebellion") {
+      if (candidate.loyalty === -2) {
+        if (allowUnrestToRebellion) {
+          rebellionEligible.push(candidate.planetId);
+        } else {
+          excluded.push(candidate.planetId);
+        }
+      } else {
+        loyaltyShiftEligible.push(candidate.planetId);
       }
     } else {
-      excluded.push(candidate.planetId);
+      // Family 2 Stop Rebellion Domino: shifts loyalty toward +2; never enters/exits rebellion
+      if (candidate.loyalty < 2) {
+        loyaltyShiftEligible.push(candidate.planetId);
+      } else {
+        excluded.push(candidate.planetId);
+      }
     }
   }
 
   return Object.freeze({
-    eligiblePlanetIds: Object.freeze([...eligibleSet].sort()),
-    expandedSecondaryPlanetIds: Object.freeze([...expandedSecondary].sort()),
-    excludedPlanetIds: Object.freeze([...new Set(excluded)].sort()),
+    dominoKind: input.dominoKind,
+    loyaltyShiftEligiblePlanetIds: Object.freeze(loyaltyShiftEligible),
+    rebellionEligiblePlanetIds: Object.freeze(rebellionEligible),
+    excludedPlanetIds: Object.freeze(excluded),
   });
 }
 

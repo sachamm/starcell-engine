@@ -1505,12 +1505,24 @@ test("R-P2-12: compileRuleset rejects unwired variant flags, profiles, and HQ mo
     );
   }
 
-  // rebellionControlIgnoresPdb does NOT falsely alias to VAR-OB-02 (alternateControlConversion)
+  // VAR-OB-02 unifies legacy rebellionControlIgnoresPdb: true across all tiers;
+  // mandatory legacy false means unset, while legacy true + canonical false is invalid.
   const resolved = resolveVariants({
     ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
     variantFlags: { ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags, rebellionControlIgnoresPdb: true },
   });
-  assert.equal(resolved.active["VAR-OB-02"], false);
+  assert.equal(resolved.valid, true);
+  assert.equal(resolved.active["VAR-OB-02"], true);
+
+  const conflicting = resolveVariants({
+    ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG,
+    variantFlags: {
+      ...DEFAULT_STAR_SYSTEM_RULESET_CONFIG.variantFlags,
+      rebellionControlIgnoresPdb: true,
+      alternateControlConversion: false,
+    },
+  });
+  assert.equal(conflicting.valid, false);
 });
 
 test("R-P2-13, R-P2-15 & R-P2-16: Orbital detection doubly_suppressed restriction, authoritative Province economy/PDB upgrade guards, and unified Insurgent FP balance", () => {
