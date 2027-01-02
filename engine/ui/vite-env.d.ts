@@ -20,7 +20,7 @@ declare module "virtual:starcell-campaign-public" {
 }
 
 declare module "virtual:starcell-campaign-host" {
-  import type { CampaignPack } from "../core/campaign.js";
+  type CampaignPack = import("../core/campaign.js").CampaignPack;
   export const BUNDLED_CAMPAIGN_PACK: CampaignPack;
   export const BUNDLED_THEME_TOKENS: Readonly<Record<string, string>> | null;
   export const BUNDLED_ASSET_MAP: Readonly<Record<string, string>>;
@@ -28,111 +28,75 @@ declare module "virtual:starcell-campaign-host" {
 }
 
 declare module "virtual:starcell-campaign" {
-  import type { CampaignPack } from "../core/campaign.js";
+  type CampaignPack = import("../core/campaign.js").CampaignPack;
   export const BUNDLED_CAMPAIGN_PACK: CampaignPack;
   export const BUNDLED_THEME_TOKENS: Readonly<Record<string, string>> | null;
   export const BUNDLED_ASSET_MAP: Readonly<Record<string, string>>;
   export const IS_PRODUCT_CAMPAIGN: boolean;
 }
 
-type DesktopSlotToken =
-  | { readonly kind: "absent" }
-  | {
-      readonly kind: "slot";
-      readonly slotId: string;
-      readonly generation: number;
-      readonly publicationId: string;
-      readonly publicPayloadDigest: string | null;
-      readonly publicMetaFingerprint: string;
-    }
-  | {
-      readonly kind: "tombstone";
-      readonly slotId: string;
-      readonly deletedThroughGen: number;
-    }
-  | {
-      readonly kind: "legacy";
-      readonly slotId: string;
-      readonly legacyRawSha256: string;
-    }
-  | {
-      readonly kind: "corrupt";
-      readonly slotId: string;
-      readonly corruptRawSha256: string;
-    };
-
-type DesktopSlotReadResult =
-  | DesktopSlotToken
-  | {
-      readonly kind: "read_error";
-      readonly slotId: string;
-      readonly code: string;
-    };
-
-interface DesktopSlotEnvelopeV2 {
+type DesktopSlotToken = import("./view-model/save-slots.js").DesktopSlotToken;
+type DesktopReadResult =
+  DesktopSlotToken | { readonly kind: "read_error"; readonly slotId: string; readonly code: string };
+type DesktopSlotReadResult = DesktopReadResult;
+interface DesktopSlotEnvelope {
   readonly schemaVersion: 2;
   readonly kind: "slot";
   readonly slotId: string;
   readonly generation: number;
   readonly publicationId: string;
-  readonly metadata: Readonly<Record<string, unknown>>;
+  readonly metadata: import("./view-model/save-slots.js").SaveSlotMetadata;
   readonly payload: string;
 }
-
-interface DesktopTombstoneEnvelopeV2 {
+interface DesktopTombstoneEnvelope {
   readonly schemaVersion: 2;
   readonly kind: "tombstone";
   readonly slotId: string;
   readonly deletedThroughGen: number;
   readonly deletedAtIso: string;
 }
-
+type DesktopSlotEnvelopeV2 = DesktopSlotEnvelope;
+type DesktopTombstoneEnvelopeV2 = DesktopTombstoneEnvelope;
 interface DesktopSlotMutationOptions {
   readonly expectedLegacyMetaFingerprint?: string;
   readonly backupExistingBeforeOverwrite?: boolean;
   readonly expectedVerifiedPayloadSha256?: string;
 }
-
 interface DesktopSlotReadResponse {
-  readonly slotId: string;
-  readonly token: DesktopSlotReadResult;
-  readonly envelope?: DesktopSlotEnvelopeV2 | DesktopTombstoneEnvelopeV2 | null;
-  readonly legacyPayload?: string | null;
+  readonly token: DesktopReadResult;
+  readonly metadata: import("./view-model/save-slots.js").LegacySlotMetadata | null;
+  readonly payload: string | null;
+  readonly tombstone: Omit<DesktopTombstoneEnvelope, "schemaVersion" | "kind"> | null;
 }
-
 interface DesktopSlotMutationResult {
   readonly ok: boolean;
   readonly code?: string;
-  readonly currentToken?: DesktopSlotReadResult;
+  readonly token?: DesktopSlotToken;
+  readonly currentSlot?: DesktopSlotReadResponse;
+  readonly semanticRecheckRequired?: boolean;
 }
-
 interface StarcellDesktopBridge {
   readonly platform: string;
   isFullscreen(): Promise<boolean>;
   toggleFullscreen(): Promise<boolean>;
   quit(): Promise<void>;
   listSaveSlots(): Promise<readonly string[]>;
-  // Typed desktop slot IPCs (W6A/W6B)
-  readDesktopSlot?(slotId: string): Promise<DesktopSlotReadResponse>;
-  readDesktopSlots?(): Promise<readonly DesktopSlotReadResponse[]>;
-  writeDesktopSlot?(
+  readDesktopSlot(slotId: string): Promise<DesktopSlotReadResponse>;
+  readDesktopSlots(): Promise<Readonly<Record<string, DesktopSlotReadResponse>>>;
+  writeDesktopSlot(
     slotId: string,
-    origin: string,
+    origin: "manual" | "autosave",
     envelope: DesktopSlotEnvelopeV2,
     expectedToken: DesktopSlotToken,
     options?: DesktopSlotMutationOptions,
   ): Promise<DesktopSlotMutationResult>;
-  deleteDesktopSlot?(
+  deleteDesktopSlot(
     slotId: string,
     deletedThroughGen: number,
     deletedAtIso: string,
     expectedToken: DesktopSlotToken,
     options?: DesktopSlotMutationOptions,
   ): Promise<DesktopSlotMutationResult>;
-  // Legacy IPCs kept coexisting during W6A before W6B-1 removes them
-  readSaveSlot(slotId: string): Promise<string | null>;
-  writeSaveSlot(slotId: string, payload: string): Promise<boolean>;
-  deleteSaveSlot(slotId: string): Promise<boolean>;
 }
 
 interface Window {

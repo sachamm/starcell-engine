@@ -70,7 +70,7 @@ export function publicScenarioSummary(scenario: ScenarioDef): PublicScenarioSumm
     ...(scenario.assetRefs !== undefined ? { assetRefs: { ...scenario.assetRefs } } : {}),
     activeSystemCount: scenario.activeSystemIds.length,
     activeProvinceCount: scenario.activeProvinceIds?.length ?? 0,
-    playable: scenario.ruleset.tier === "star_system",
+    playable: scenario.ruleset.tier === "star_system" || scenario.ruleset.tier === "province",
   };
 }
 
