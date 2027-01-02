@@ -1,5 +1,9 @@
 import { getEffectiveOperativeStat } from "../../core/operative-stats.js";
-import { checkedIncrementSafeInt } from "../../core/allocators.js";
+import {
+  checkedIncrementSafeInt,
+  MAX_PUBLIC_ENTITY_SEQ,
+  type PrivateEntitySubKind,
+} from "../../core/allocators.js";
 import type {
   CampaignPack,
   CharacterDef,
@@ -231,6 +235,11 @@ export function allocateId(
       break;
     case "entity":
       seq = alloc.nextEntitySeq;
+      if (board.province !== undefined && seq > MAX_PUBLIC_ENTITY_SEQ) {
+        throw new RangeError(
+          `Public entity sequence overflow for Province: ${String(seq)} exceeds MAX_PUBLIC_ENTITY_SEQ (${MAX_PUBLIC_ENTITY_SEQ}).`,
+        );
+      }
       nextAlloc = { ...alloc, nextEntitySeq: checkedIncrementSafeInt(seq, "nextEntitySeq") };
       break;
   }
@@ -256,6 +265,128 @@ export function allocateId(
       },
     },
   };
+}
+
+/**
+ * Allocates a role-and-subkind-isolated Province private entity ID (`prv_${role}_${subKind}_${seq}`).
+ * Throws `RangeError` if `board.province === undefined`, private allocators are uninitialized,
+ * or the sequence exceeds `MAX_PUBLIC_ENTITY_SEQ`.
+ */
+export function allocatePrivateEntityId(
+  state: GameState,
+  role: Role,
+  subKind: PrivateEntitySubKind,
+): { readonly id: EntityId; readonly state: GameState } {
+  const board = requireBoard(state);
+  if (board.province === undefined) {
+    throw new RangeError("allocatePrivateEntityId requires an initialized Province board.");
+  }
+  const privateMap = board.allocators.nextPrivateEntitySeqByRole;
+  const roleMap = privateMap?.[role];
+  const seq = roleMap?.[subKind];
+  if (
+    privateMap === undefined ||
+    roleMap === undefined ||
+    typeof seq !== "number" ||
+    !Number.isSafeInteger(seq) ||
+    seq < 0 ||
+    seq > MAX_PUBLIC_ENTITY_SEQ
+  ) {
+    throw new RangeError(
+      `Invalid or out-of-range private entity allocator for (${role}, ${subKind}): ${String(seq)}.`,
+    );
+  }
+  const nextSeq = checkedIncrementSafeInt(seq, `nextPrivateEntitySeqByRole.${role}.${subKind}`);
+  const nextPrivateEntitySeqByRole = {
+    ...privateMap,
+    [role]: {
+      ...roleMap,
+      [subKind]: nextSeq,
+    },
+  };
+  return {
+    id: `prv_${role}_${subKind}_${seq}` as EntityId,
+    state: {
+      ...state,
+      board: {
+        ...board,
+        allocators: {
+          ...board.allocators,
+          nextPrivateEntitySeqByRole,
+        },
+      },
+    },
+  };
+}
+
+/**
+ * Allocates a role-isolated Province private frame ID (`prv_frame_${role}_${seq}`).
+ * Throws `RangeError` if `board.province === undefined`, private frame allocators are uninitialized,
+ * or the sequence exceeds `MAX_PUBLIC_ENTITY_SEQ`.
+ */
+export function allocatePrivateFrameId(
+  state: GameState,
+  role: Role,
+): { readonly id: string; readonly state: GameState } {
+  const board = requireBoard(state);
+  if (board.province === undefined) {
+    throw new RangeError("allocatePrivateFrameId requires an initialized Province board.");
+  }
+  const frameMap = board.allocators.nextPrivateFrameSeqByRole;
+  const seq = frameMap?.[role];
+  if (
+    frameMap === undefined ||
+    typeof seq !== "number" ||
+    !Number.isSafeInteger(seq) ||
+    seq < 0 ||
+    seq > MAX_PUBLIC_ENTITY_SEQ
+  ) {
+    throw new RangeError(
+      `Invalid or out-of-range private frame allocator for (${role}): ${String(seq)}.`,
+    );
+  }
+  const nextSeq = checkedIncrementSafeInt(seq, `nextPrivateFrameSeqByRole.${role}`);
+  const nextPrivateFrameSeqByRole = {
+    ...frameMap,
+    [role]: nextSeq,
+  };
+  return {
+    id: `prv_frame_${role}_${seq}`,
+    state: {
+      ...state,
+      board: {
+        ...board,
+        allocators: {
+          ...board.allocators,
+          nextPrivateFrameSeqByRole,
+        },
+      },
+    },
+  };
+}
+
+/**
+ * Computes `1 + max(existing creationOrdinal)` across units, operatives, transports, and missionGroups
+ * on `board` (returning `1` when no entity carries a `creationOrdinal` yet).
+ */
+export function allocateCreationOrdinal(board: StarSystemBoardState): number {
+  let maxOrdinal = 0;
+  const scan = (collection: Readonly<Record<string, { readonly creationOrdinal?: number }>>): void => {
+    for (const item of Object.values(collection)) {
+      if (
+        typeof item.creationOrdinal === "number" &&
+        Number.isSafeInteger(item.creationOrdinal) &&
+        item.creationOrdinal > maxOrdinal
+      ) {
+        maxOrdinal = item.creationOrdinal;
+      }
+    }
+  };
+  scan(board.units);
+  scan(board.operatives);
+  scan(board.transports);
+  scan(board.missionGroups);
+  return checkedIncrementSafeInt(maxOrdinal, "creationOrdinal");
 }
 
 export function appendDomainEvent(

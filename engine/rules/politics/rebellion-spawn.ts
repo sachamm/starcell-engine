@@ -1,3 +1,4 @@
+import type { CampaignPack } from "../../core/campaign.js";
 import type {
   RebellionCombatSequenceFrame,
   RebellionSpawnFrame,
@@ -7,20 +8,69 @@ import type {
   EnvironState,
   GameState,
   QueuedReinforcement,
+  StarSystemBoardState,
   UnitState,
 } from "../../core/state.js";
+import {
+  resolveEffectiveUnitTemplate,
+  templateSupportsEnvironType,
+} from "../../core/unit-resolve.js";
 import type { FrameHandler, RuleContext } from "../contracts.js";
+import { allocateCreationOrdinal } from "../effects/helpers.js";
+import { computeEnvironStackingUsage, type StackingUnit } from "../queries/stacking.js";
 import {
   allocateEntityId,
   allocateFrameId,
   appendDomainEvent,
   findEnvironDef,
+  findPlanetDef,
   findScenarioDef,
   findUnitTemplate,
   getOnMapUnitsInEnviron,
   makePrompt,
   requireBoard,
 } from "./state-helpers.js";
+
+function orderEnvironsByManifest(
+  campaign: CampaignPack,
+  planetId: PlanetId,
+  environIds: readonly EnvironId[],
+): readonly EnvironId[] {
+  const planetDef = findPlanetDef(campaign, planetId);
+  if (planetDef === undefined) {
+    return environIds;
+  }
+  const manifestIndex = new Map<EnvironId, number>();
+  planetDef.environs.forEach((env, idx) => {
+    manifestIndex.set(env.id, idx);
+  });
+  return [...environIds].sort((a, b) => {
+    const idxA = manifestIndex.get(a) ?? Number.MAX_SAFE_INTEGER;
+    const idxB = manifestIndex.get(b) ?? Number.MAX_SAFE_INTEGER;
+    return idxA - idxB;
+  });
+}
+
+function buildProvinceStackingUnits(
+  board: StarSystemBoardState,
+  context: RuleContext,
+): readonly StackingUnit[] {
+  return Object.values(board.units).map((u) => {
+    const rawTpl = findUnitTemplate(context.campaign, u.templateId);
+    const effective =
+      rawTpl !== undefined
+        ? resolveEffectiveUnitTemplate(rawTpl, context.ruleset.config.tier)
+        : undefined;
+    return {
+      id: u.id,
+      role: u.role,
+      status: u.status,
+      environId: u.environId,
+      ...(effective?.unitClass !== undefined ? { unitClass: effective.unitClass } : {}),
+      ...(u.carrierUnitId !== undefined ? { carrierUnitId: u.carrierUnitId } : {}),
+    };
+  });
+}
 
 /**
  * Computes rebellion spawn Force Points per Environ on `planetId`, honoring `popular_surge`:
@@ -155,10 +205,14 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
       },
     });
 
-    // Filter to Environs with > 0 FP
-    const nonZeroEnvirons = frame.remainingPlacementEnvironIds.filter(
+    // Filter to Environs with > 0 FP (preserve campaign manifest order on Province)
+    const filteredEnvirons = frame.remainingPlacementEnvironIds.filter(
       (envId) => (fpByEnviron[envId] ?? 0) > 0,
     );
+    const nonZeroEnvirons =
+      board.province !== undefined
+        ? orderEnvironsByManifest(services.context.campaign, frame.planetId, filteredEnvirons)
+        : filteredEnvirons;
 
     if (nonZeroEnvirons.length === 0) {
       const doneFrame: RebellionSpawnFrame = {
@@ -212,17 +266,26 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
     const purchases =
       (input.action.payload["unitTemplateIds"] as readonly UnitTemplateId[] | undefined) ?? [];
 
+    const b = requireBoard(nextState);
+    const isProvince = b.province !== undefined;
     let spentFp = 0;
     for (const tplId of purchases) {
       const tpl = findUnitTemplate(services.context.campaign, tplId);
-      if (
-        tpl === undefined ||
-        tpl.role !== "insurgent" ||
-        (tpl.environAffinity !== undefined && tpl.environAffinity !== envDef.environType)
-      ) {
+      if (tpl === undefined || tpl.role !== "insurgent") {
         return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
       }
-      spentFp += tpl.forcePointCost;
+      if (isProvince) {
+        const effTpl = resolveEffectiveUnitTemplate(tpl, services.context.ruleset.config.tier);
+        if (!templateSupportsEnvironType(effTpl, envDef.environType)) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        spentFp += effTpl.forcePointCost;
+      } else {
+        if (tpl.environAffinity !== undefined && tpl.environAffinity !== envDef.environType) {
+          return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
+        }
+        spentFp += tpl.forcePointCost;
+      }
     }
     if (spentFp > availableFp) {
       return { state, step: { kind: "fault", code: "INVARIANT_VIOLATION" } };
@@ -230,16 +293,27 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
 
     const newWithheld = [...currentFrame.withheldUnitIds];
     let placedCount = 0;
-    let b = requireBoard(nextState);
-    let currentOnMap = getOnMapUnitsInEnviron(b, currentEnvId, "insurgent").length;
+    let currentOnMap = isProvince
+      ? computeEnvironStackingUsage(buildProvinceStackingUnits(b, services.context), currentEnvId, "insurgent")
+      : getOnMapUnitsInEnviron(b, currentEnvId, "insurgent").length;
     const nextUnits: Record<UnitId, UnitState> = { ...b.units };
     let allocators = b.allocators;
+    let nextCreationOrdinal = isProvince ? allocateCreationOrdinal(b) : 0;
 
     for (const tplId of purchases) {
       const allocated = allocateEntityId({ ...b, allocators }, "unit_insurgent");
       allocators = allocated.allocators;
       const unitId = allocated.entityId as UnitId;
       const overStack = currentOnMap >= envDef.size;
+      const provinceFields = isProvince
+        ? {
+            creationOrdinal: nextCreationOrdinal,
+            environAffinity: envDef.environType,
+          }
+        : undefined;
+      if (isProvince) {
+        nextCreationOrdinal += 1;
+      }
 
       if (overStack) {
         nextUnits[unitId] = {
@@ -252,6 +326,7 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
           movedThisSegment: false,
           reactedThisSegment: false,
           revealed: true,
+          ...provinceFields,
         };
         newWithheld.push(unitId);
       } else {
@@ -265,6 +340,7 @@ export const rebellionSpawnFrameHandler: FrameHandler<"rebellion_spawn"> = (
           movedThisSegment: false,
           reactedThisSegment: false,
           revealed: true,
+          ...provinceFields,
         };
         currentOnMap += 1;
         placedCount += 1;

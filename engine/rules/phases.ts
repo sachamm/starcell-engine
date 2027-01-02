@@ -1,5 +1,5 @@
 import { planOrbitalArrival } from "../core/arrival.js";
-import { checkedIncrementSafeInt } from "../core/allocators.js";
+import { checkedIncrementSafeInt, MAX_PUBLIC_ENTITY_SEQ } from "../core/allocators.js";
 import { compareOrdinal } from "../core/canonical.js";
 import type {
   MilitaryCombatFrame,
@@ -17,6 +17,7 @@ import type {
   PlanetId,
   PossessionId,
   Role,
+  SystemId,
   TransportId,
   UnitId,
 } from "../core/ids.js";
@@ -30,8 +31,13 @@ import type {
   TransportState,
   UnitState,
 } from "../core/state.js";
+import { resolveEffectiveUnitTemplate } from "../core/unit-resolve.js";
 import type { FrameStepInput, PhaseDriver, RuleContext } from "./contracts.js";
-import { classifyReorganizePayload, pruneMissionGroupsToActiveMembers } from "./effects/helpers.js";
+import {
+  allocateCreationOrdinal,
+  classifyReorganizePayload,
+  pruneMissionGroupsToActiveMembers,
+} from "./effects/helpers.js";
 import { expireModifiersForPhase } from "./effects/interpreter.js";
 import { runInterphase } from "./interphase.js";
 import { isInsurgentCampUsable, resolveCampSweep } from "./missions/camp-sweep.js";
@@ -81,7 +87,144 @@ import {
   grantReplacementStandardTransport,
   rearrangePossessionsAndTransports,
 } from "./possessions/disposal.js";
+import { activationPhaseOf } from "./queries/province-phases.js";
 import { evaluateInstantVictory } from "./victory.js";
+
+function isPendingOffMapOperative(
+  board: StarSystemBoardState,
+  operativeId: OperativeId,
+): boolean {
+  if (board.province === undefined || board.pendingOffMapRoster === undefined) {
+    return false;
+  }
+  const insOps = board.pendingOffMapRoster.insurgent?.operativeIds;
+  if (insOps !== undefined && insOps.includes(operativeId)) return true;
+  const hegOps = board.pendingOffMapRoster.hegemony?.operativeIds;
+  return hegOps !== undefined && hegOps.includes(operativeId);
+}
+
+function isPendingOffMapTransport(
+  board: StarSystemBoardState,
+  transportId: TransportId,
+): boolean {
+  if (board.province === undefined || board.pendingOffMapRoster === undefined) {
+    return false;
+  }
+  const insTr = board.pendingOffMapRoster.insurgent?.transportIds;
+  if (insTr !== undefined && insTr.includes(transportId)) return true;
+  const hegTr = board.pendingOffMapRoster.hegemony?.transportIds;
+  return hegTr !== undefined && hegTr.includes(transportId);
+}
+
+function hasProvinceGuardableLocation(op: OperativeState): boolean {
+  return (
+    op.environId !== null ||
+    (op.planetId !== null && op.planetId !== undefined) ||
+    (op.driftSystemId !== null && op.driftSystemId !== undefined)
+  );
+}
+
+function isProvinceGuardAtPrisonerLocation(
+  prisoner: OperativeState,
+  guard: {
+    readonly environId: EnvironId | null;
+    readonly planetId?: PlanetId | null;
+    readonly driftSystemId?: SystemId | null;
+  },
+): boolean {
+  if (prisoner.driftSystemId !== null && prisoner.driftSystemId !== undefined) {
+    return guard.driftSystemId === prisoner.driftSystemId;
+  }
+  if (prisoner.environId !== null) {
+    return guard.environId === prisoner.environId;
+  }
+  if (prisoner.planetId !== null && prisoner.planetId !== undefined) {
+    return (
+      guard.environId === null &&
+      guard.planetId === prisoner.planetId &&
+      (guard.driftSystemId === null || guard.driftSystemId === undefined)
+    );
+  }
+  return false;
+}
+
+function countProvinceEligibleGuards(
+  board: StarSystemBoardState,
+  prisoner: OperativeState,
+  captorRole: Role,
+): number {
+  let count = 0;
+  for (const gOp of Object.values(board.operatives)) {
+    if (
+      gOp.role === captorRole &&
+      !isPendingOffMapOperative(board, gOp.id) &&
+      (gOp.lane === "mission_stack" || gOp.lane === "military_stack") &&
+      isProvinceGuardAtPrisonerLocation(prisoner, gOp)
+    ) {
+      count += 1;
+    }
+  }
+  for (const gUnit of Object.values(board.units)) {
+    if (gUnit.role !== captorRole) continue;
+    const validStatus =
+      prisoner.driftSystemId !== null && prisoner.driftSystemId !== undefined
+        ? gUnit.status === "in_drift"
+        : prisoner.environId !== null
+          ? gUnit.status === "on_map"
+          : gUnit.status === "in_orbit";
+    if (validStatus && isProvinceGuardAtPrisonerLocation(prisoner, gUnit)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function hasValidProvinceGuard(
+  board: StarSystemBoardState,
+  prisoner: OperativeState,
+  captorRole: Role,
+): boolean {
+  const guardId = prisoner.guardedById;
+  if (guardId === null) return false;
+  const gOp = board.operatives[guardId];
+  if (gOp !== undefined) {
+    return (
+      gOp.role === captorRole &&
+      !isPendingOffMapOperative(board, gOp.id) &&
+      (gOp.lane === "mission_stack" || gOp.lane === "military_stack") &&
+      isProvinceGuardAtPrisonerLocation(prisoner, gOp)
+    );
+  }
+  const gUnit = board.units[guardId];
+  if (gUnit !== undefined) {
+    const validStatus =
+      prisoner.driftSystemId !== null && prisoner.driftSystemId !== undefined
+        ? gUnit.status === "in_drift"
+        : prisoner.environId !== null
+          ? gUnit.status === "on_map"
+          : gUnit.status === "in_orbit";
+    return (
+      gUnit.role === captorRole &&
+      validStatus &&
+      isProvinceGuardAtPrisonerLocation(prisoner, gUnit)
+    );
+  }
+  return false;
+}
+
+function buildManifestEnvironIndex(context: RuleContext): ReadonlyMap<EnvironId, number> {
+  const index = new Map<EnvironId, number>();
+  let ordinal = 0;
+  for (const sys of context.campaign.galaxy.systems) {
+    for (const planet of sys.planets) {
+      for (const env of planet.environs) {
+        index.set(env.id, ordinal);
+        ordinal += 1;
+      }
+    }
+  }
+  return index;
+}
 
 function findContestedMilitaryEnvirons(state: GameState): readonly EnvironId[] {
   const board = requireBoard(state);
@@ -114,10 +257,22 @@ function findOverflowEnvirons(state: GameState, context: RuleContext): readonly 
  */
 export function applyNaturalHealing(state: GameState, role: Role): GameState {
   const board = requireBoard(state);
+  if (
+    board.province !== undefined &&
+    board.activeTurnPhase !== "end_of_player_turn" &&
+    board.activeTurnPhase !== "turn_end_heal" &&
+    activationPhaseOf(board.activeTurnPhase) !== "none" &&
+    activationPhaseOf(board.activeTurnPhase) !== "mission"
+  ) {
+    return state;
+  }
   const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
   const healedIds: OperativeId[] = [];
 
   for (const op of Object.values(board.operatives)) {
+    if (isPendingOffMapOperative(board, op.id)) {
+      continue;
+    }
     if (
       op.role === role &&
       op.wounds > 0 &&
@@ -457,18 +612,40 @@ function buildSetupPlaceForcesContext(
     .filter((env) => controlledSet.has(env.planetId))
     .map((env) => env.id)
     .sort(compareOrdinal);
-  const stagingUnits = Object.values(board.units)
-    .filter((u) => u.role === activeRole && u.status === "pool")
-    .sort((a, b) => compareOrdinal(a.id, b.id))
-    .map((u) => ({
-      unitId: u.id,
-      templateId: u.templateId,
-      concealed: !u.revealed,
-    }));
+  const rawStagingUnits = Object.values(board.units).filter(
+    (u) => u.role === activeRole && u.status === "pool",
+  );
+  const stagingUnits =
+    board.province !== undefined
+      ? [...rawStagingUnits]
+          .sort((a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0))
+          .map((u) => {
+            const rawTpl = findUnitTemplate(context.campaign, u.templateId);
+            const effTpl =
+              rawTpl !== undefined
+                ? resolveEffectiveUnitTemplate(rawTpl, context.ruleset.config.tier)
+                : undefined;
+            const environAffinity = u.environAffinity ?? effTpl?.environAffinity;
+            return {
+              unitId: u.id,
+              templateId: u.templateId,
+              concealed: !u.revealed,
+              ...(environAffinity !== undefined ? { environAffinity } : {}),
+              ...(effTpl !== undefined ? { spaceCombat: effTpl.spaceCombat } : {}),
+            };
+          })
+      : [...rawStagingUnits]
+          .sort((a, b) => compareOrdinal(a.id, b.id))
+          .map((u) => ({
+            unitId: u.id,
+            templateId: u.templateId,
+            concealed: !u.revealed,
+          }));
   const stagingOperatives = Object.values(board.operatives)
     .filter(
       (o) =>
         o.role === activeRole &&
+        !isPendingOffMapOperative(board, o.id) &&
         (o.lane === "mission_stack" || o.lane === "in_transit"),
     )
     .sort((a, b) => compareOrdinal(a.id, b.id))
@@ -997,19 +1174,32 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               );
               // R2-P1-9: Wire ops.prisoners when activeRole guards enemy prisoners with >=2 guard options
               const bAfter = requireBoard(nextState);
-              const guardedPrisoners = Object.values(bAfter.operatives)
-                .filter((o) => {
-                  if (o.lane !== "prisoner" || o.role === activeRole || o.environId === null) {
-                    return false;
-                  }
-                  const friendlyGuardCount =
-                    getOperativesInEnviron(bAfter, o.environId, activeRole).filter(
-                      (g) => g.lane === "mission_stack" || g.lane === "military_stack",
-                    ).length + getOnMapUnitsInEnviron(bAfter, o.environId, activeRole).length;
-                  return friendlyGuardCount >= 2;
-                })
-                .map((o) => o.id)
-                .sort(compareOrdinal);
+              const allowPrisonerReassign =
+                bAfter.province === undefined || activationPhaseOf(bAfter.activeTurnPhase) === "movement";
+              const guardedPrisoners = allowPrisonerReassign
+                ? Object.values(bAfter.operatives)
+                    .filter((o) => {
+                      if (o.lane !== "prisoner" || o.role === activeRole) {
+                        return false;
+                      }
+                      if (bAfter.province !== undefined) {
+                        if (isPendingOffMapOperative(bAfter, o.id) || !hasProvinceGuardableLocation(o)) {
+                          return false;
+                        }
+                        return countProvinceEligibleGuards(bAfter, o, activeRole) >= 2;
+                      }
+                      if (o.environId === null) {
+                        return false;
+                      }
+                      const friendlyGuardCount =
+                        getOperativesInEnviron(bAfter, o.environId, activeRole).filter(
+                          (g) => g.lane === "mission_stack" || g.lane === "military_stack",
+                        ).length + getOnMapUnitsInEnviron(bAfter, o.environId, activeRole).length;
+                      return friendlyGuardCount >= 2;
+                    })
+                    .map((o) => o.id)
+                    .sort(compareOrdinal)
+                : [];
               if (guardedPrisoners.length > 0) {
                 const prompted = makePrompt(nextState, activeRole, "ops.prisoners", {
                   role: activeRole,
@@ -2117,6 +2307,8 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
             let workingState = state;
             const nextGroups: Record<EntityId, MissionGroupState> = { ...board.missionGroups };
             let nextEntitySeq = board.allocators.nextEntitySeq;
+            let nextGroupCreationOrdinal =
+              board.province !== undefined ? allocateCreationOrdinal(board) : 0;
 
             const validMissionCodes = new Set(
               services.context.campaign.missions
@@ -2281,18 +2473,41 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
               // F9: Canonically sort approved assignments by (environId, missionCode, isCamp)
               // before allocating generated mission-group IDs so submission order cannot alter RNG.
               if (rejectedCount === 0) {
-                approved.sort(
-                  (a, b) =>
-                    compareOrdinal(a.environId, b.environId) ||
-                    compareOrdinal(a.missionCode, b.missionCode) ||
-                    Number(a.isCamp) - Number(b.isCamp),
-                );
+                if (board.province !== undefined) {
+                  const envManifestIndex = buildManifestEnvironIndex(services.context);
+                  approved.sort(
+                    (a, b) =>
+                      (envManifestIndex.get(a.environId) ?? Number.MAX_SAFE_INTEGER) -
+                        (envManifestIndex.get(b.environId) ?? Number.MAX_SAFE_INTEGER) ||
+                      compareOrdinal(a.missionCode, b.missionCode) ||
+                      Number(a.isCamp) - Number(b.isCamp),
+                  );
+                } else {
+                  approved.sort(
+                    (a, b) =>
+                      compareOrdinal(a.environId, b.environId) ||
+                      compareOrdinal(a.missionCode, b.missionCode) ||
+                      Number(a.isCamp) - Number(b.isCamp),
+                  );
+                }
                 for (const item of approved) {
+                  if (board.province !== undefined && nextEntitySeq > MAX_PUBLIC_ENTITY_SEQ) {
+                    throw new RangeError(
+                      `Public entity sequence overflow for Province: ${String(nextEntitySeq)} exceeds MAX_PUBLIC_ENTITY_SEQ (${MAX_PUBLIC_ENTITY_SEQ}).`,
+                    );
+                  }
                   const gid = `grp_${activeRole}_${nextEntitySeq}`;
                   if (Object.hasOwn(nextGroups, gid)) {
                     throw new Error(`Mission group ID collision detected for "${gid}".`);
                   }
                   nextEntitySeq = checkedIncrementSafeInt(nextEntitySeq, "nextEntitySeq");
+                  const provinceGroupFields =
+                    board.province !== undefined
+                      ? { creationOrdinal: nextGroupCreationOrdinal }
+                      : undefined;
+                  if (board.province !== undefined) {
+                    nextGroupCreationOrdinal += 1;
+                  }
                   nextGroups[gid] = {
                     id: gid,
                     role: activeRole,
@@ -2307,6 +2522,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                     aborted: false,
                     completed: false,
                     searchedThisPhase: false,
+                    ...provinceGroupFields,
                   };
                   createdCount += 1;
                   createdEnvIds.add(item.environId);
@@ -2398,11 +2614,23 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                       services.context,
                     );
                     if (profile.eligible) {
+                      if (board.province !== undefined && nextEntitySeq > MAX_PUBLIC_ENTITY_SEQ) {
+                        throw new RangeError(
+                          `Public entity sequence overflow for Province: ${String(nextEntitySeq)} exceeds MAX_PUBLIC_ENTITY_SEQ (${MAX_PUBLIC_ENTITY_SEQ}).`,
+                        );
+                      }
                       const gid = `grp_${activeRole}_${nextEntitySeq}`;
                       if (Object.hasOwn(nextGroups, gid)) {
                         throw new Error(`Mission group ID collision detected for "${gid}".`);
                       }
                       nextEntitySeq = checkedIncrementSafeInt(nextEntitySeq, "nextEntitySeq");
+                      const provinceGroupFields =
+                        board.province !== undefined
+                          ? { creationOrdinal: nextGroupCreationOrdinal }
+                          : undefined;
+                      if (board.province !== undefined) {
+                        nextGroupCreationOrdinal += 1;
+                      }
                       nextGroups[gid] = {
                         id: gid,
                         role: activeRole,
@@ -2417,6 +2645,7 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
                         aborted: false,
                         completed: false,
                         searchedThisPhase: false,
+                        ...provinceGroupFields,
                       };
                       createdCount += 1;
                       createdEnvIds.add(targetEnvId);
@@ -2520,7 +2749,10 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
         }
 
         // --- TURN END HEAL (R2-P1-9: wire turn.replaceTransport for Hegemony elite officers) ---
-        if (board.activeTurnPhase === "turn_end_heal") {
+        if (
+          board.activeTurnPhase === "turn_end_heal" ||
+          (board.province !== undefined && board.activeTurnPhase === "end_of_player_turn")
+        ) {
           let nextState = state;
           if (input?.kind === "action" && input.action.kind === "turn.replaceTransport") {
             const chosenOpId = (input.action.payload["operativeId"] as OperativeId | null | undefined) ?? null;
@@ -2530,8 +2762,12 @@ export function createStarSystemPhaseDriver(): PhaseDriver {
           } else {
             nextState = applyNaturalHealing(state, activeRole);
             if (activeRole === "hegemony") {
-              const eligibleOfficers = findEligibleEliteOfficerTransportRecipients(nextState, services.context);
-              const hasReusableDeckShip = Object.values(requireBoard(nextState).transports).some((t) => {
+              const bHealed = requireBoard(nextState);
+              const eligibleOfficers = findEligibleEliteOfficerTransportRecipients(
+                nextState,
+                services.context,
+              ).filter((o) => !isPendingOffMapOperative(bHealed, o.id));
+              const hasReusableDeckShip = Object.values(bHealed.transports).some((t) => {
                 if (t.role !== "hegemony" || t.zone !== "deck") return false;
                 return findTransportDef(services.context.campaign, t.id)?.reusableReplacementPool === true;
               });
@@ -2644,8 +2880,25 @@ function buildLiveStabilizationFrame(
   const { frameId, allocators } = allocateFrameId(board, "stab");
 
   const pendingCustodyIds: OperativeId[] = [];
+  const checkProvinceCustody =
+    board.province !== undefined &&
+    (activationPhaseOf(board.activeTurnPhase) !== "none" ||
+      board.activeTurnPhase === "end_of_player_turn" ||
+      board.activeTurnPhase === "control_checkpoint_recheck" ||
+      board.activeTurnPhase === "control_checkpoint_cleanup");
   for (const op of Object.values(board.operatives).sort((a, b) => compareOrdinal(a.id, b.id))) {
-    if (op.lane !== "prisoner" || op.environId === null) continue;
+    if (op.lane !== "prisoner") continue;
+    if (board.province !== undefined) {
+      if (!checkProvinceCustody || isPendingOffMapOperative(board, op.id) || !hasProvinceGuardableLocation(op)) {
+        continue;
+      }
+      const captorRole = opponentOf(op.role);
+      if (!hasValidProvinceGuard(board, op, captorRole)) {
+        pendingCustodyIds.push(op.id);
+      }
+      continue;
+    }
+    if (op.environId === null) continue;
     const captorRole = opponentOf(op.role);
     const guardId = op.guardedById;
     let guardValid = false;
@@ -2670,6 +2923,7 @@ function buildLiveStabilizationFrame(
   const pendingTransportReassignments: TransportId[] = [];
   for (const tr of Object.values(board.transports).sort((a, b) => compareOrdinal(a.id, b.id))) {
     if (tr.zone !== "on_map" || tr.environId === null) continue;
+    if (isPendingOffMapTransport(board, tr.id)) continue;
     const tDef = findTransportDef(context.campaign, tr.id);
     if (tDef?.exclusivePilotId !== undefined) {
       const pilot = board.operatives[tDef.exclusivePilotId];

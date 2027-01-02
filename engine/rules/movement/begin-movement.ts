@@ -13,8 +13,10 @@ import type {
   OperativeState,
   PlanetState,
   QueuedReinforcement,
+  StarSystemBoardState,
   UnitState,
 } from "../../core/state.js";
+import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import type { RuleContext } from "../contracts.js";
 import {
   allocateEntityId,
@@ -28,6 +30,28 @@ import {
   opponentOf,
   requireBoard,
 } from "../politics/state-helpers.js";
+import { computeEnvironStackingUsage, type StackingUnit } from "../queries/stacking.js";
+
+function buildProvinceStackingUnits(
+  board: StarSystemBoardState,
+  context: RuleContext,
+): readonly StackingUnit[] {
+  return Object.values(board.units).map((u) => {
+    const rawTpl = findUnitTemplate(context.campaign, u.templateId);
+    const effective =
+      rawTpl !== undefined
+        ? resolveEffectiveUnitTemplate(rawTpl, context.ruleset.config.tier)
+        : undefined;
+    return {
+      id: u.id,
+      role: u.role,
+      status: u.status,
+      environId: u.environId,
+      ...(effective?.unitClass !== undefined ? { unitClass: effective.unitClass } : {}),
+      ...(u.carrierUnitId !== undefined ? { carrierUnitId: u.carrierUnitId } : {}),
+    };
+  });
+}
 
 /**
  * Places previously withheld Insurgent rebellion units strictly back into their
@@ -40,9 +64,13 @@ export function placeWithheldRebellionUnits(
   role: Role,
 ): GameState {
   const board = requireBoard(state);
-  const withheldUnits = Object.values(board.units)
-    .filter((u) => u.role === role && u.status === "withheld" && u.originEnvironId !== null)
-    .sort((a, b) => compareOrdinal(a.id, b.id));
+  const rawWithheld = Object.values(board.units).filter(
+    (u) => u.role === role && u.status === "withheld" && u.originEnvironId !== null,
+  );
+  const withheldUnits =
+    board.province !== undefined
+      ? [...rawWithheld].sort((a, b) => (a.creationOrdinal ?? 0) - (b.creationOrdinal ?? 0))
+      : [...rawWithheld].sort((a, b) => compareOrdinal(a.id, b.id));
 
   if (withheldUnits.length === 0) {
     return state;
@@ -56,7 +84,10 @@ export function placeWithheldRebellionUnits(
     if (envDef === undefined) {
       continue;
     }
-    const existingCount = getOnMapUnitsInEnviron(currentBoard, originId, role).length;
+    const existingCount =
+      currentBoard.province !== undefined
+        ? computeEnvironStackingUsage(buildProvinceStackingUnits(currentBoard, context), originId, role)
+        : getOnMapUnitsInEnviron(currentBoard, originId, role).length;
     if (existingCount >= envDef.size) {
       continue;
     }
