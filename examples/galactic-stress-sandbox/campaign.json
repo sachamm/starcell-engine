@@ -2,7 +2,7 @@
   "schemaVersion": "0.2.0",
   "id": "galactic-stress-sandbox",
   "name": "Galactic Stress Sandbox",
-  "subtitle": "Synthetic 4-province, 44-planet Tier 2/3 stress-test campaign fixture",
+  "subtitle": "Synthetic 4-province, 47-planet Tier 2/3 stress-test campaign fixture",
   "version": "0.2.0",
   "engineVersion": "^0.2.0",
   "license": "MIT",

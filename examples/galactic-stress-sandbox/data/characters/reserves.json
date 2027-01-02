@@ -1,0 +1,118 @@
+{
+  "substituteTemplates": [
+    {
+      "id": "reserve_insurgent_1",
+      "role": "insurgent",
+      "name": "insurgent relief agent 1",
+      "combat": 3,
+      "endurance": 3,
+      "intelligence": 2,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 2,
+      "tags": []
+    },
+    {
+      "id": "reserve_insurgent_2",
+      "role": "insurgent",
+      "name": "insurgent relief agent 2",
+      "combat": 2,
+      "endurance": 3,
+      "intelligence": 2,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 2,
+      "tags": []
+    },
+    {
+      "id": "reserve_insurgent_3",
+      "role": "insurgent",
+      "name": "insurgent relief agent 3",
+      "combat": 3,
+      "endurance": 3,
+      "intelligence": 2,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 2,
+      "tags": []
+    },
+    {
+      "id": "reserve_insurgent_4",
+      "role": "insurgent",
+      "name": "insurgent relief agent 4",
+      "combat": 2,
+      "endurance": 3,
+      "intelligence": 2,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 2,
+      "tags": []
+    },
+    {
+      "id": "reserve_insurgent_5",
+      "role": "insurgent",
+      "name": "insurgent relief agent 5",
+      "combat": 3,
+      "endurance": 3,
+      "intelligence": 2,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 2,
+      "tags": []
+    },
+    {
+      "id": "reserve_hegemony_1",
+      "role": "hegemony",
+      "name": "hegemony relief agent 1",
+      "combat": 3,
+      "endurance": 3,
+      "intelligence": 2,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 2,
+      "tags": []
+    },
+    {
+      "id": "reserve_hegemony_2",
+      "role": "hegemony",
+      "name": "hegemony relief agent 2",
+      "combat": 2,
+      "endurance": 3,
+      "intelligence": 2,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 2,
+      "tags": []
+    },
+    {
+      "id": "reserve_hegemony_3",
+      "role": "hegemony",
+      "name": "hegemony relief agent 3",
+      "combat": 3,
+      "endurance": 3,
+      "intelligence": 2,
+      "leadership": 1,
+      "diplomacy": 1,
+      "navigation": 2,
+      "evasion": 2,
+      "tags": []
+    }
+  ],
+  "substituteCapsByRole": {
+    "insurgent": {
+      "maxTotalOperatives": 14,
+      "maxConcurrentSubstitutes": 5
+    },
+    "hegemony": {
+      "maxTotalOperatives": 12,
+      "maxConcurrentSubstitutes": 3
+    }
+  }
+}

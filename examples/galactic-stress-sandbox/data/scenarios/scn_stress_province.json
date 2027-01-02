@@ -31,14 +31,15 @@
           "spaceCombat": true,
           "forcePointEconomy": true,
           "secretBaseRelocation": true,
-          "provincialEvents": true,
+          "provincialEvents": false,
           "galacticAtrocity": false
         },
         "variantProfile": "standard",
         "hqMode": "relocatable_extension",
         "hqConcealmentModifier": 2,
         "hqRelocationCooldownPlayerTurns": 4,
-        "hqRelocationInterruptionCooldownPlayerTurns": 2
+        "hqRelocationInterruptionCooldownPlayerTurns": 2,
+        "allowStationaryOrbitalInterception": true
       },
       "turnLimit": 10,
       "expectedTurnBand": [
@@ -57,17 +58,6 @@
       ],
       "activeSovereignIds": [
         "sov_01"
-      ],
-      "activeSecretIds": [
-        "sec_01",
-        "sec_02",
-        "sec_03",
-        "sec_04"
-      ],
-      "activeStrategicAssignmentIds": [
-        "sa_01",
-        "sa_05",
-        "sa_08"
       ],
       "reserveOperativeIds": [
         "chr_ins_08",
@@ -88,15 +78,18 @@
           "units": [
             {
               "unitTemplateId": "unit_heg_militia",
-              "count": 8
+              "count": 8,
+              "environType": "urban"
             },
             {
               "unitTemplateId": "unit_heg_patrol",
-              "count": 4
+              "count": 4,
+              "environType": "urban"
             },
             {
               "unitTemplateId": "unit_heg_line",
-              "count": 3
+              "count": 3,
+              "environType": "urban"
             },
             {
               "unitTemplateId": "unit_heg_corvette",
@@ -122,11 +115,13 @@
           "units": [
             {
               "unitTemplateId": "unit_ins_garrison_wild",
-              "count": 2
+              "count": 2,
+              "environType": "wild"
             },
             {
               "unitTemplateId": "unit_ins_mobile_wild",
-              "count": 1
+              "count": 1,
+              "environType": "wild"
             },
             {
               "unitTemplateId": "unit_ins_raider",
@@ -157,11 +152,15 @@
           "id": "reinf_prov_heg_rebellion",
           "role": "hegemony",
           "trigger": {
-            "kind": "on_planet_enters_rebellion",
-            "countPerOccurrence": 1
+            "kind": "on_turns",
+            "turns": [
+              3,
+              7
+            ]
           },
           "unitTemplateId": "unit_heg_patrol",
-          "count": 1
+          "count": 1,
+          "environType": "urban"
         },
         {
           "id": "reinf_prov_heg_t5",
@@ -173,7 +172,8 @@
             ]
           },
           "unitTemplateId": "unit_heg_line",
-          "count": 1
+          "count": 1,
+          "environType": "urban"
         }
       ],
       "victorySchedule": {
@@ -182,10 +182,10 @@
         "rebellionPlanet": 3,
         "unrestNonRebellionPlanet": 1,
         "patrioticPlanet": -1,
-        "killedEnemyOperative": 1,
-        "killedFriendlyOperative": -1,
-        "capturedEnemyOperative": 2,
-        "capturedFriendlyOperative": -2,
+        "killedEnemyOperative": 0,
+        "killedFriendlyOperative": 0,
+        "capturedEnemyOperative": 1,
+        "capturedFriendlyOperative": -1,
         "insurgentIntelObjective": 1,
         "hegemonyIntelObjective": -1
       },
@@ -195,9 +195,28 @@
           "role": "insurgent"
         },
         "hegemony": {
-          "kind": "min_operatives_neutralized",
-          "targetRole": "insurgent",
-          "count": "all"
+          "kind": "any_of",
+          "predicates": [
+            {
+              "kind": "min_operatives_neutralized",
+              "targetRole": "insurgent",
+              "count": "all"
+            },
+            {
+              "kind": "all_of",
+              "predicates": [
+                {
+                  "kind": "hq_revealed"
+                },
+                {
+                  "kind": "controlled_planet_count",
+                  "role": "insurgent",
+                  "op": "eq",
+                  "count": 0
+                }
+              ]
+            }
+          ]
         }
       },
       "victoryConditionAst": {
@@ -230,85 +249,145 @@
                 }
               ]
             }
+          },
+          {
+            "id": "instant_insurgent_all_planets",
+            "winner": "insurgent",
+            "evaluationWindow": "immediate",
+            "condition": {
+              "kind": "all_planets_controlled",
+              "role": "insurgent"
+            }
           }
         ],
-        "runningTerritorialSchedule": {
-          "id": "insurgent_territorial_threshold",
-          "role": "insurgent",
-          "evaluationWindow": "end_of_hegemony_player_turn",
-          "threshold": 14,
-          "weights": {
-            "centralSeat": 5,
-            "firstProvinceCapital": 5,
-            "otherCapital": 4,
-            "starFaringHomeworld": 3,
-            "standardPlanet": 1
-          }
-        },
         "endOfGameScoring": {
           "id": "turn_deadline_scoring",
           "turnDeadline": 10,
           "evaluationWindow": "end_of_game_turn",
           "deadlineScoreThreshold": {
             "role": "insurgent",
-            "minScore": 14
+            "minScore": 18
           },
           "tieBreaker": "hegemony",
           "schedules": [
             {
               "scoringRole": "insurgent",
-              "metric": "controlled_planets_weighted",
+              "metric": "planets_in_control_state",
+              "weight": 5,
               "subject": {
                 "kind": "all_planets"
               },
+              "controlStates": [
+                "insurgent_controlled"
+              ]
+            },
+            {
+              "scoringRole": "insurgent",
+              "metric": "planets_in_control_state",
+              "weight": 3,
+              "subject": {
+                "kind": "all_planets"
+              },
+              "controlStates": [
+                "rebellion"
+              ]
+            },
+            {
+              "scoringRole": "insurgent",
+              "metric": "planets_at_loyalty",
               "weight": 1,
-              "planetClassWeights": {
-                "centralSeat": 5,
-                "firstProvinceCapital": 5,
-                "otherCapital": 4,
-                "starFaringHomeworld": 3,
-                "standardPlanet": 1
+              "subject": {
+                "kind": "all_planets"
+              },
+              "loyalty": -2,
+              "excludeControlStates": [
+                "insurgent_controlled",
+                "rebellion"
+              ]
+            },
+            {
+              "scoringRole": "insurgent",
+              "metric": "planets_at_loyalty",
+              "weight": -1,
+              "subject": {
+                "kind": "all_planets"
+              },
+              "loyalty": 2,
+              "excludeControlStates": [
+                "insurgent_controlled",
+                "rebellion"
+              ]
+            },
+            {
+              "scoringRole": "insurgent",
+              "metric": "operatives_captured",
+              "weight": 1,
+              "subject": {
+                "kind": "all_role_operatives",
+                "role": "hegemony"
               }
             },
             {
               "scoringRole": "insurgent",
-              "metric": "named_planet_subset_controlled",
-              "subject": {
-                "kind": "named_planet_ids",
-                "planetIds": [
-                  "pln_01",
-                  "pln_04"
-                ]
-              },
-              "weight": 2
-            },
-            {
-              "scoringRole": "hegemony",
-              "metric": "operatives_eliminated",
+              "metric": "operatives_captured",
+              "weight": -1,
               "subject": {
                 "kind": "all_role_operatives",
                 "role": "insurgent"
-              },
-              "weight": 1
+              }
             },
             {
-              "scoringRole": "hegemony",
-              "metric": "hq_revealed_status",
+              "scoringRole": "insurgent",
+              "metric": "intel_mission_vp_capped",
+              "weight": 1,
               "subject": {
                 "kind": "role",
                 "role": "insurgent"
               },
-              "weight": 3
+              "cap": 3
+            },
+            {
+              "scoringRole": "insurgent",
+              "metric": "intel_mission_vp_capped",
+              "weight": -1,
+              "subject": {
+                "kind": "role",
+                "role": "hegemony"
+              },
+              "cap": 3
             }
           ]
         },
         "terminalPrecedence": [
           "instant_all_insurgent_neutralized",
           "instant_exposed_hq_zero_planets",
-          "insurgent_territorial_threshold",
+          "instant_insurgent_all_planets",
           "turn_deadline_scoring"
         ]
-      }
+      },
+      "specialPurchaseCapsByRole": {
+        "hegemony": {
+          "elite": 3,
+          "specialist_ambush": 1,
+          "atrocity": 0
+        },
+        "insurgent": {
+          "elite": null,
+          "specialist_ambush": 0,
+          "atrocity": 0
+        }
+      },
+      "provinceSetup": {
+        "recurringFpSchedule": {
+          "mode": "controlled_planet_fp_sum"
+        },
+        "insurgentZeroControlledStartPolicy": "designated_planets"
+      },
+      "startingInsurgentDeploymentPlanetIds": [
+        "pln_01",
+        "pln_04",
+        "pln_05"
+      ]
     }
   ]
 }

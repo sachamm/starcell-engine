@@ -123,6 +123,18 @@
     "polity_artificers": [
       "pln_26",
       "pln_37"
+    ],
+    "pop_sov_01": [
+      "pln_01"
+    ],
+    "pop_sov_02": [
+      "pln_12"
+    ],
+    "pop_sov_03": [
+      "pln_23"
+    ],
+    "pop_sov_04": [
+      "pln_34"
     ]
   },
   "systems": [
@@ -175,7 +187,8 @@
               "creatureId": null,
               "hidingCapacity": 2,
               "searchModifier": 1,
-              "isHqEligible": false
+              "isHqEligible": false,
+              "starFaringPopulationId": "pop_sov_01"
             },
             {
               "id": "env_02",
@@ -209,6 +222,9 @@
               "searchModifier": -1,
               "isHqEligible": false
             }
+          ],
+          "starFaringPopulations": [
+            "pop_sov_01"
           ]
         },
         {
@@ -531,6 +547,50 @@
               "isHqEligible": true
             }
           ]
+        },
+        {
+          "id": "pln_45",
+          "name": "World 45",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_north_00",
+              "name": "District 45-1",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_north_01",
+              "name": "District 45-2",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
         }
       ]
     },
@@ -638,6 +698,50 @@
                 "sp_deep"
               ],
               "creatureId": "cr_hazard",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
+        },
+        {
+          "id": "pln_46",
+          "name": "World 46",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_north_10",
+              "name": "District 46-1",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_north_11",
+              "name": "District 46-2",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
               "hidingCapacity": 3,
               "searchModifier": -1,
               "isHqEligible": true
@@ -760,6 +864,50 @@
               "isHqEligible": true
             }
           ]
+        },
+        {
+          "id": "pln_47",
+          "name": "World 47",
+          "earlyStart": 0,
+          "lateStart": -1,
+          "defaultPdbLevel": 2,
+          "taxValue": 3,
+          "forcePointValue": 1,
+          "secretEligible": true,
+          "environs": [
+            {
+              "id": "env_north_20",
+              "name": "District 47-1",
+              "environType": "urban",
+              "actionSection": "urban",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": 1,
+              "speciesTags": [
+                "sp_urban"
+              ],
+              "creatureId": null,
+              "hidingCapacity": 2,
+              "searchModifier": 1,
+              "isHqEligible": false
+            },
+            {
+              "id": "env_north_21",
+              "name": "District 47-2",
+              "environType": "subterranean",
+              "actionSection": "special",
+              "size": 3,
+              "resourceRating": 2,
+              "coupRating": null,
+              "speciesTags": [
+                "sp_deep"
+              ],
+              "creatureId": "cr_anomaly",
+              "hidingCapacity": 3,
+              "searchModifier": -1,
+              "isHqEligible": true
+            }
+          ]
         }
       ]
     },
@@ -811,7 +959,8 @@
               "creatureId": null,
               "hidingCapacity": 2,
               "searchModifier": 1,
-              "isHqEligible": false
+              "isHqEligible": false,
+              "starFaringPopulationId": "pop_sov_02"
             },
             {
               "id": "env_25",
@@ -845,6 +994,9 @@
               "searchModifier": -1,
               "isHqEligible": true
             }
+          ],
+          "starFaringPopulations": [
+            "pop_sov_02"
           ]
         },
         {
@@ -1448,7 +1600,8 @@
               "creatureId": null,
               "hidingCapacity": 2,
               "searchModifier": 1,
-              "isHqEligible": false
+              "isHqEligible": false,
+              "starFaringPopulationId": "pop_sov_03"
             },
             {
               "id": "env_48",
@@ -1482,6 +1635,9 @@
               "searchModifier": -1,
               "isHqEligible": true
             }
+          ],
+          "starFaringPopulations": [
+            "pop_sov_03"
           ]
         },
         {
@@ -2084,7 +2240,8 @@
               "creatureId": null,
               "hidingCapacity": 2,
               "searchModifier": 1,
-              "isHqEligible": false
+              "isHqEligible": false,
+              "starFaringPopulationId": "pop_sov_04"
             },
             {
               "id": "env_71",
@@ -2118,6 +2275,9 @@
               "searchModifier": -1,
               "isHqEligible": true
             }
+          ],
+          "starFaringPopulations": [
+            "pop_sov_04"
           ]
         },
         {

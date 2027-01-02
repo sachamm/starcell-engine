@@ -13,9 +13,7 @@ import { loadManifestFromDirNode } from "../engine/loader/node.js";
  * - Galactic Event Deck (when present): unique IDs, `visibility === "public"`, valid `duration`
  */
 
-const VALID_MISSION_CODES = new Set([
-  "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "P", "Q", "R", "S", "T",
-]);
+const VALID_MISSION_CODES = new Set(["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "P", "Q", "R", "S", "T"]);
 
 const CORE_TIER1_CODES = ["A", "B", "C", "D", "F", "G", "I", "P", "R", "S", "T"] as const;
 const SECTIONS = ["urban", "special", "wild"] as const;
@@ -45,6 +43,7 @@ interface RawGalacticEvent {
 export function validateDeckBalanceData(
   actionCards: readonly unknown[],
   galacticEvents: readonly unknown[] = [],
+  expandedDiceRows?: readonly unknown[],
 ): DeckBalanceResult {
   const errors: string[] = [];
   const distributions: Record<"urban" | "special" | "wild", Record<string, number>> = {
@@ -57,55 +56,62 @@ export function validateDeckBalanceData(
     errors.push(`Action Deck must contain at least 30 cards (found ${actionCards.length}).`);
   }
 
+  if (expandedDiceRows && expandedDiceRows.length !== 6) errors.push("Expected six expandedDiceRows.");
   const seenCardIds = new Set<string>();
-  for (let i = 0; i < actionCards.length; i += 1) {
-    const card = actionCards[i] as RawActionCard | null | undefined;
-    if (card === null || typeof card !== "object") {
-      errors.push(`actionCards[${i}]: card must be an object.`);
-      continue;
-    }
-    if (typeof card.id !== "string" || card.id.length === 0) {
-      errors.push(`actionCards[${i}]: missing or invalid card id.`);
-    } else if (seenCardIds.has(card.id)) {
-      errors.push(`actionCards[${i}]: duplicate action card id "${card.id}".`);
-    } else {
-      seenCardIds.add(card.id);
-    }
-
-    for (const sec of SECTIONS) {
-      const section = card[sec];
-      if (section === undefined || section === null || typeof section !== "object") {
-        errors.push(`actionCards[${i}].${sec}: missing section object.`);
+  for (const [key, rows] of [
+    ["actionCards", actionCards],
+    ["expandedDiceRows", expandedDiceRows ?? []],
+  ] as const) {
+    for (let i = 0; i < rows.length; i += 1) {
+      const card = rows[i] as RawActionCard | null | undefined;
+      if (card === null || typeof card !== "object") {
+        errors.push(`${key}[${i}]: card must be an object.`);
         continue;
       }
-      if (!Array.isArray(section.letters)) {
-        errors.push(`actionCards[${i}].${sec}.letters: must be an array.`);
-      } else {
-        const seenInSection = new Set<string>();
-        for (const letter of section.letters) {
-          if (typeof letter !== "string" || !VALID_MISSION_CODES.has(letter)) {
-            errors.push(`actionCards[${i}].${sec}.letters: invalid mission code "${String(letter)}".`);
-            continue;
-          }
-          if (seenInSection.has(letter)) {
-            errors.push(`actionCards[${i}].${sec}.letters: duplicate letter "${letter}" on same card section.`);
-          }
-          seenInSection.add(letter);
-          distributions[sec][letter] = (distributions[sec][letter] ?? 0) + 1;
+      if (key === "actionCards") {
+        if (typeof card.id !== "string" || card.id.length === 0) {
+          errors.push(`${key}[${i}]: missing or invalid card id.`);
+        } else if (seenCardIds.has(card.id)) {
+          errors.push(`${key}[${i}]: duplicate action card id "${card.id}".`);
+        } else {
+          seenCardIds.add(card.id);
         }
       }
-      if (
-        section.event === undefined ||
-        section.event === null ||
-        typeof section.event !== "object" ||
-        typeof section.event.id !== "string" ||
-        section.event.id.length === 0
-      ) {
-        errors.push(`actionCards[${i}].${sec}.event: missing or invalid event object/id.`);
+
+      for (const sec of SECTIONS) {
+        const section = card[sec];
+        if (section === undefined || section === null || typeof section !== "object") {
+          errors.push(`${key}[${i}].${sec}: missing section object.`);
+          continue;
+        }
+        if (!Array.isArray(section.letters)) {
+          errors.push(`${key}[${i}].${sec}.letters: must be an array.`);
+        } else {
+          const seenInSection = new Set<string>();
+          for (const letter of section.letters) {
+            if (typeof letter !== "string" || !VALID_MISSION_CODES.has(letter)) {
+              errors.push(`${key}[${i}].${sec}.letters: invalid mission code "${String(letter)}".`);
+              continue;
+            }
+            if (seenInSection.has(letter)) {
+              errors.push(`${key}[${i}].${sec}.letters: duplicate letter "${letter}" on same card section.`);
+            }
+            seenInSection.add(letter);
+            if (key === "actionCards") distributions[sec][letter] = (distributions[sec][letter] ?? 0) + 1;
+          }
+        }
+        if (
+          section.event === undefined ||
+          section.event === null ||
+          typeof section.event !== "object" ||
+          typeof section.event.id !== "string" ||
+          section.event.id.length === 0
+        ) {
+          errors.push(`${key}[${i}].${sec}.event: missing or invalid event object/id.`);
+        }
       }
     }
   }
-
   // Verify every core Tier 1 mission code appears at least once in every section
   for (const sec of SECTIONS) {
     for (const code of CORE_TIER1_CODES) {
@@ -176,6 +182,7 @@ export function runDeckBalanceCheck(targetDir: string): DeckBalanceResult {
   }
 
   const actionCards: unknown[] = [];
+  let expanded: unknown[] | undefined;
   const galacticEvents: unknown[] = [];
   const fileErrors: string[] = [];
   for (const abs of discovered.files) {
@@ -192,6 +199,11 @@ export function runDeckBalanceCheck(targetDir: string): DeckBalanceResult {
       continue;
     }
     const rec = parsed as Record<string, unknown>;
+    if (Object.hasOwn(rec, "expandedDiceRows")) {
+      if (!Array.isArray(rec["expandedDiceRows"]))
+        fileErrors.push(relFile + ": expandedDiceRows must be an array.");
+      else (expanded ??= []).push(...rec["expandedDiceRows"]);
+    }
     if (Object.prototype.hasOwnProperty.call(rec, "actionCards")) {
       if (!Array.isArray(rec["actionCards"])) {
         fileErrors.push(`${relFile}: "actionCards" must be an array.`);
@@ -208,7 +220,7 @@ export function runDeckBalanceCheck(targetDir: string): DeckBalanceResult {
     }
   }
 
-  const res = validateDeckBalanceData(actionCards, galacticEvents);
+  const res = validateDeckBalanceData(actionCards, galacticEvents, expanded);
   if (fileErrors.length > 0) {
     return {
       ...res,
@@ -238,8 +250,7 @@ function parseTargetArg(argv: readonly string[]): string {
 }
 
 const isMain =
-  process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isMain) {
   const target = parseTargetArg(process.argv.slice(2));

@@ -471,7 +471,11 @@
         "immobile": true,
         "provinceId": "prov_north",
         "homePlanetId": "pln_01"
-      }
+      },
+      "groundLeadership": 2,
+      "spaceLeadership": 1,
+      "homePopulationId": "pop_sov_01",
+      "homeEnvironId": "env_01"
     },
     {
       "id": "sov_02",
@@ -491,7 +495,11 @@
         "immobile": true,
         "provinceId": "prov_east",
         "homePlanetId": "pln_12"
-      }
+      },
+      "groundLeadership": 2,
+      "spaceLeadership": 1,
+      "homePopulationId": "pop_sov_02",
+      "homeEnvironId": "env_24"
     },
     {
       "id": "sov_03",
@@ -511,7 +519,11 @@
         "immobile": true,
         "provinceId": "prov_south",
         "homePlanetId": "pln_23"
-      }
+      },
+      "groundLeadership": 2,
+      "spaceLeadership": 1,
+      "homePopulationId": "pop_sov_03",
+      "homeEnvironId": "env_47"
     },
     {
       "id": "sov_04",
@@ -531,7 +543,11 @@
         "immobile": true,
         "provinceId": "prov_west",
         "homePlanetId": "pln_34"
-      }
+      },
+      "groundLeadership": 2,
+      "spaceLeadership": 1,
+      "homePopulationId": "pop_sov_04",
+      "homeEnvironId": "env_70"
     }
   ]
 }

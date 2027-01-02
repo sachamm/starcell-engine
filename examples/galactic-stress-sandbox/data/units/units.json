@@ -24,7 +24,20 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 1,
+        "spaceCombat": 0,
+        "navigationRating": 0,
+        "forcePointCost": 1,
+        "spaceCapable": false,
+        "canInterceptInOrbit": false,
+        "transportCapacity": 0,
+        "recruitmentSources": [
+          "setup",
+          "turn_fp"
+        ]
+      }
     },
     {
       "id": "unit_heg_patrol",
@@ -52,7 +65,20 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 1,
+        "spaceCombat": 2,
+        "navigationRating": 2,
+        "forcePointCost": 3,
+        "spaceCapable": true,
+        "canInterceptInOrbit": true,
+        "transportCapacity": 1,
+        "recruitmentSources": [
+          "setup",
+          "turn_fp"
+        ]
+      }
     },
     {
       "id": "unit_heg_line",
@@ -79,7 +105,20 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 3,
+        "spaceCombat": 2,
+        "navigationRating": 2,
+        "forcePointCost": 5,
+        "spaceCapable": true,
+        "canInterceptInOrbit": true,
+        "transportCapacity": 1,
+        "recruitmentSources": [
+          "setup",
+          "turn_fp"
+        ]
+      }
     },
     {
       "id": "unit_heg_elite",
@@ -105,7 +144,20 @@
       "availableTiers": [
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 5,
+        "spaceCombat": 4,
+        "navigationRating": 4,
+        "forcePointCost": 9,
+        "spaceCapable": true,
+        "canInterceptInOrbit": true,
+        "transportCapacity": 1,
+        "recruitmentSources": [
+          "setup",
+          "turn_fp"
+        ]
+      }
     },
     {
       "id": "unit_heg_ambush",
@@ -113,11 +165,11 @@
       "role": "hegemony",
       "category": "patrol",
       "unitClass": "specialist_ambush",
-      "environCombat": 2,
-      "spaceCombat": 0,
+      "environCombat": 1,
+      "spaceCombat": 1,
       "mobile": true,
       "hiddenStrength": true,
-      "forcePointCost": 2,
+      "forcePointCost": 10,
       "resourceCost": 3,
       "upkeepCost": 1,
       "unpaidUpkeepBehavior": "remove",
@@ -131,7 +183,21 @@
       "availableTiers": [
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 1,
+        "spaceCombat": 1,
+        "navigationRating": 5,
+        "forcePointCost": 10,
+        "spaceCapable": true,
+        "canInterceptInOrbit": false,
+        "transportCapacity": 0,
+        "recruitmentSources": [
+          "setup",
+          "turn_fp"
+        ]
+      },
+      "navigationRating": 5
     },
     {
       "id": "unit_heg_corvette",
@@ -158,7 +224,20 @@
       "availableTiers": [
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 0,
+        "spaceCombat": 3,
+        "navigationRating": 3,
+        "forcePointCost": 3,
+        "spaceCapable": true,
+        "canInterceptInOrbit": true,
+        "transportCapacity": 1,
+        "recruitmentSources": [
+          "setup",
+          "turn_fp"
+        ]
+      }
     },
     {
       "id": "unit_heg_cruiser",
@@ -191,7 +270,20 @@
       "availableTiers": [
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 0,
+        "spaceCombat": 5,
+        "navigationRating": 5,
+        "forcePointCost": 5,
+        "spaceCapable": true,
+        "canInterceptInOrbit": true,
+        "transportCapacity": 1,
+        "recruitmentSources": [
+          "setup",
+          "turn_fp"
+        ]
+      }
     },
     {
       "id": "unit_heg_dreadnought",
@@ -252,7 +344,21 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 1,
+        "spaceCombat": 0,
+        "navigationRating": 0,
+        "forcePointCost": 1,
+        "spaceCapable": false,
+        "canInterceptInOrbit": false,
+        "transportCapacity": 0,
+        "recruitmentSources": [
+          "setup",
+          "local_rebellion",
+          "sovereign_local"
+        ]
+      }
     },
     {
       "id": "unit_ins_garrison_wild",
@@ -280,7 +386,21 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 1,
+        "spaceCombat": 0,
+        "navigationRating": 0,
+        "forcePointCost": 1,
+        "spaceCapable": false,
+        "canInterceptInOrbit": false,
+        "transportCapacity": 0,
+        "recruitmentSources": [
+          "setup",
+          "local_rebellion",
+          "sovereign_local"
+        ]
+      }
     },
     {
       "id": "unit_ins_garrison_liquid",
@@ -308,7 +428,21 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 1,
+        "spaceCombat": 0,
+        "navigationRating": 0,
+        "forcePointCost": 1,
+        "spaceCapable": false,
+        "canInterceptInOrbit": false,
+        "transportCapacity": 0,
+        "recruitmentSources": [
+          "setup",
+          "local_rebellion",
+          "sovereign_local"
+        ]
+      }
     },
     {
       "id": "unit_ins_garrison_subterranean",
@@ -336,7 +470,21 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 1,
+        "spaceCombat": 0,
+        "navigationRating": 0,
+        "forcePointCost": 1,
+        "spaceCapable": false,
+        "canInterceptInOrbit": false,
+        "transportCapacity": 0,
+        "recruitmentSources": [
+          "setup",
+          "local_rebellion",
+          "sovereign_local"
+        ]
+      }
     },
     {
       "id": "unit_ins_garrison_fire",
@@ -364,7 +512,21 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 1,
+        "spaceCombat": 0,
+        "navigationRating": 0,
+        "forcePointCost": 1,
+        "spaceCapable": false,
+        "canInterceptInOrbit": false,
+        "transportCapacity": 0,
+        "recruitmentSources": [
+          "setup",
+          "local_rebellion",
+          "sovereign_local"
+        ]
+      }
     },
     {
       "id": "unit_ins_garrison_air",
@@ -392,7 +554,21 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 1,
+        "spaceCombat": 0,
+        "navigationRating": 0,
+        "forcePointCost": 1,
+        "spaceCapable": false,
+        "canInterceptInOrbit": false,
+        "transportCapacity": 0,
+        "recruitmentSources": [
+          "setup",
+          "local_rebellion",
+          "sovereign_local"
+        ]
+      }
     },
     {
       "id": "unit_ins_mobile_urban",
@@ -421,7 +597,26 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 2,
+        "spaceCombat": 1,
+        "navigationRating": 1,
+        "forcePointCost": 3,
+        "spaceCapable": true,
+        "canInterceptInOrbit": true,
+        "transportCapacity": 1,
+        "recruitmentSources": [
+          "setup",
+          "local_rebellion",
+          "sovereign_local"
+        ],
+        "unitClass": "detachment",
+        "purchasableEnvironTypes": [
+          "urban",
+          "subterranean"
+        ]
+      }
     },
     {
       "id": "unit_ins_mobile_wild",
@@ -450,7 +645,27 @@
         "star_system",
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 2,
+        "spaceCombat": 1,
+        "navigationRating": 1,
+        "forcePointCost": 3,
+        "spaceCapable": true,
+        "canInterceptInOrbit": true,
+        "transportCapacity": 1,
+        "recruitmentSources": [
+          "setup",
+          "local_rebellion",
+          "sovereign_local"
+        ],
+        "unitClass": "detachment",
+        "purchasableEnvironTypes": [
+          "wild",
+          "liquid",
+          "air"
+        ]
+      }
     },
     {
       "id": "unit_ins_raider",
@@ -478,7 +693,20 @@
       "availableTiers": [
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 0,
+        "spaceCombat": 3,
+        "navigationRating": 3,
+        "forcePointCost": 3,
+        "spaceCapable": true,
+        "canInterceptInOrbit": true,
+        "transportCapacity": 1,
+        "recruitmentSources": [
+          "setup",
+          "off_map_reinforcement"
+        ]
+      }
     },
     {
       "id": "unit_ins_vanguard",
@@ -504,7 +732,20 @@
       "availableTiers": [
         "province",
         "galactic"
-      ]
+      ],
+      "provinceOverrides": {
+        "environCombat": 4,
+        "spaceCombat": 4,
+        "navigationRating": 4,
+        "forcePointCost": 8,
+        "spaceCapable": true,
+        "canInterceptInOrbit": true,
+        "transportCapacity": 1,
+        "recruitmentSources": [
+          "setup",
+          "off_map_reinforcement"
+        ]
+      }
     }
   ]
 }

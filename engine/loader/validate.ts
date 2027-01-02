@@ -182,11 +182,11 @@ export function validateCampaignPack(input: RawCampaignPackInput): ValidationRes
     return { ok: false, errors: errors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) };
   }
 
-  const charactersCatalog = input.characters as {
+  const charactersCatalog = input.characters as Pick<CampaignPack, "substituteTemplates" | "substituteCapsByRole"> & {
     readonly characters: readonly CharacterDef[];
     readonly sovereigns?: readonly SovereignDef[];
   };
-  const eventsCatalog = input.events as {
+  const eventsCatalog = input.events as Pick<CampaignPack, "expandedDiceRows"> & {
     readonly actionCards: readonly ActionCardDef[];
     readonly galacticEvents?: readonly GalacticEventDef[];
     readonly planetarySecrets?: readonly PlanetarySecretDef[];
@@ -198,6 +198,9 @@ export function validateCampaignPack(input: RawCampaignPackInput): ValidationRes
     galaxy: input.galaxy as GalaxyDef,
     factions: input.factions as FactionsDef,
     characters: charactersCatalog.characters,
+    ...(charactersCatalog.substituteTemplates && { substituteTemplates: charactersCatalog.substituteTemplates }),
+    ...(charactersCatalog.substituteCapsByRole && { substituteCapsByRole: charactersCatalog.substituteCapsByRole }),
+    ...(eventsCatalog.expandedDiceRows && { expandedDiceRows: eventsCatalog.expandedDiceRows }),
     ...(charactersCatalog.sovereigns !== undefined ? { sovereigns: charactersCatalog.sovereigns } : {}),
     units: (input.units as { readonly units: readonly UnitTemplateDef[] }).units,
     missions: (input.missions as { readonly missions: readonly MissionDef[] }).missions,
@@ -218,3 +221,5 @@ export function validateCampaignPack(input: RawCampaignPackInput): ValidationRes
 
   return { ok: true, value: pack };
 }
+
+export { validateScenarioForCampaignLaunch } from "./validate-integrity.js";
