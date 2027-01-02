@@ -1,3 +1,7 @@
+import { TIER2_DECISION_KINDS } from "../../core/decisions.js";
+import { resolveEffectiveProvincePoolLimit, resolveEffectiveUnitTemplate, templateSupportsEnvironType } from "../../core/unit-resolve.js";
+import { activationPhaseOf } from "../queries/province-phases.js";
+import { legalForProvince, onlyKeys, provinceObservation, provinceSovereigns, provinceStacks } from "./province.js";
 import { listBoardingCandidates } from "./boarding.js";
 import type {
   DecisionKind,
@@ -260,23 +264,31 @@ export function buildRebellionPurchaseOptions(
   const envDef = envId !== null ? getEnvironDef(catalog, envId) : undefined;
   const envType = envDef?.environType ?? null;
 
-  const legalTpls = catalog.units
+  const province = catalog.ruleset.tier === "province";
+  const starred = envDef?.resourceStarred || ctx["resourceStarred"] === true;
+  const legalTpls = (province ? catalog.units.map(t => resolveEffectiveUnitTemplate(t, "province")) : catalog.units)
     .filter(
       (u) =>
         u.role === "insurgent" &&
         u.availableTiers.includes(catalog.ruleset.tier) &&
-        (u.environAffinity === undefined || envType === null || u.environAffinity === envType) &&
+        (province ? envType !== null && templateSupportsEnvironType(u, envType) && u.unitClass !== "elite" &&
+          (!u.recruitmentSources?.length || u.recruitmentSources.includes("local_rebellion")) &&
+          ((u.environCombat === 1 && u.spaceCombat === 0) || (u.environCombat === 2 && u.spaceCombat === 1) ||
+            (starred && u.spaceCombat === 3 && (u.environCombat === 2 || u.environCombat === 4))) :
+          u.environAffinity === undefined || envType === null || u.environAffinity === envType) &&
         u.forcePointCost > 0 &&
         u.forcePointCost <= availableFp,
     )
     .sort((a, b) => b.environCombat - a.environCombat || a.forcePointCost - b.forcePointCost);
 
+  const limit = (key: string) => province ? Math.min(250, resolveEffectiveProvincePoolLimit(catalog, "insurgent", key) ?? 0) : Infinity;
   const options: DecisionOptionEntry[] = [];
   if (envId !== null && availableFp > 0 && legalTpls.length > 0) {
     let rem = availableFp;
     const strongIds: string[] = [];
     for (const tpl of legalTpls) {
-      while (rem >= tpl.forcePointCost) {
+      let left = limit(tpl.id);
+      while (rem >= tpl.forcePointCost && left-- > 0 && (!province || strongIds.length < 250)) {
         strongIds.push(tpl.id);
         rem -= tpl.forcePointCost;
       }
@@ -290,7 +302,7 @@ export function buildRebellionPurchaseOptions(
       });
     }
     const cheapest = [...legalTpls].sort((a, b) => a.forcePointCost - b.forcePointCost)[0]!;
-    const cheapCount = Math.floor(availableFp / cheapest.forcePointCost);
+    const cheapCount = Math.min(limit(cheapest.id), Math.floor(availableFp / cheapest.forcePointCost));
     const cheapIds = Array.from({ length: cheapCount }, () => cheapest.id);
     if (cheapIds.length > 0 && cheapIds.join(",") !== strongIds.join(",")) {
       options.push({
@@ -520,27 +532,26 @@ export function listEligibleViewerItems(
   }[] = [];
 
   const activeTurnRole = view.turnContext?.activeTurnRole ?? role;
-  const resolvedPhase: "movement" | "search" | "mission" =
-    scope.currentPhase ??
-    (view.phase === "mission"
-      ? "mission"
-      : view.phase === "search"
-        ? "search"
-        : "movement");
+  const province = catalog.ruleset.tier === "province";
+  const resolvedPhase = scope.currentPhase ?? (province ? activationPhaseOf(view.phase) :
+    view.phase === "mission" || view.phase === "search" ? view.phase : "movement");
+  const orbital = province ? provinceStacks(view).filter(a => a.kind === "orbit") : [];
+  const inactive = new Set(province ? provinceObservation(view).inoperativePossessionIds : []);
   const allowedLanes = scope.allowedLanes ?? ["mission_stack", "military_stack"];
 
   for (const p of view.planets ?? []) {
     if (scope.planetId !== undefined && scope.planetId !== null && p.id !== scope.planetId) {
       continue;
     }
-    const hasDetectedEnemyOnPlanet = p.environs.some((env) =>
+    const areas = [...p.environs, ...orbital.filter(a => a.id === p.id).map(a => ({ id: null, ...a.stack }))];
+    const hasDetectedEnemyOnPlanet = areas.some((env) =>
       env.operatives.some(
         (o) =>
           o.role !== role &&
           (o.lane === "military_stack" || (o.lane === "mission_stack" && o.detected)),
       ),
     );
-    for (const e of p.environs) {
+    for (const e of areas) {
       if (scope.environId !== undefined && scope.environId !== null && e.id !== scope.environId) {
         continue;
       }
@@ -557,6 +568,7 @@ export function listEligibleViewerItems(
           continue;
         }
         for (const posId of op.ownedPossessionIds) {
+          if (inactive.has(posId)) continue;
           const def = catalog.possessions.find((d) => d.id === posId);
           if (def === undefined) continue;
           for (const mode of def.modes) {
@@ -646,6 +658,9 @@ export function createIntentKernel(): IntentKernel {
     legalFor(view: ObservedState, prompt: VisiblePrompt, catalog: PublicCatalog): LegalActionSet {
       const ctx = prompt.context;
 
+      const province = catalog.ruleset.tier === "province";
+      if (province && (TIER2_DECISION_KINDS.some(k => k === prompt.kind) || prompt.kind === "ops.move"))
+        return legalForProvince(view, prompt, catalog);
       switch (prompt.kind) {
         // --- Enumerated compact choices ---
         case "base.detect": {
@@ -694,6 +709,8 @@ export function createIntentKernel(): IntentKernel {
           };
 
         case "combat.declare": {
+          if (province && ctx["stage"] === "determined_assault")
+            return legalForProvince(view, prompt, catalog);
           const envId = typeof ctx["environId"] === "string" ? ctx["environId"] : null;
           const eligibleItems = listEligibleViewerItems(
             view,
@@ -711,6 +728,13 @@ export function createIntentKernel(): IntentKernel {
               { id: "pass", label: "Do Not Attack", enabled: true, data: { attack: false } },
             ],
             (draft) => {
+              if (province && !onlyKeys(draft, "attack", "declaredItemIds")) return "Invalid combat declaration.";
+              if (province && draft["attack"] === true && envId) {
+                const own = findObservedEnviron(view, envId)?.environ.military.filter(m => m.role === prompt.role);
+                if (own?.length && !own.some(m => m.kind === "revealed_unit" && m.status !== "loaded_cargo" &&
+                    catalog.units.some(t => t.id === m.templateId && resolveEffectiveUnitTemplate(t, "province").unitClass !== "specialist_ambush")))
+                  return "An ordinary unit is required to attack.";
+              }
               if (typeof draft["attack"] !== "boolean") {
                 return "Specify attack: true or false.";
               }
@@ -751,7 +775,7 @@ export function createIntentKernel(): IntentKernel {
                   !op.disabledThisPhase
                 ) {
                   const c = catalog.characters.find((x) => x.id === op.id);
-                  if (c !== undefined && c.leadership >= 1) {
+                  if (c !== undefined && (province ? c.groundLeadership ?? c.leadership : c.leadership) >= 1) {
                     eligibleLeaderIds.add(op.id);
                     options.push({
                       id: op.id,
@@ -764,6 +788,12 @@ export function createIntentKernel(): IntentKernel {
               }
             }
           }
+          if (province && envId) for (const s of provinceSovereigns(view, prompt.role)) {
+            const def = catalog.sovereigns?.find(t => t.id === s.id);
+            if (s.environId !== envId || !def || (def.groundLeadership ?? 0) < 1) continue;
+            eligibleLeaderIds.add(s.id);
+            options.push({ id: s.id, label: def.name, enabled: true, data: { leaderId: s.id } });
+          }
           const eligibleItems = listEligibleViewerItems(
             view,
             catalog,
@@ -773,6 +803,8 @@ export function createIntentKernel(): IntentKernel {
           );
           const validItemIds = new Set(eligibleItems.map((i) => i.possessionId));
           return makeSimpleBuilder("combat.nameLeader", "name_combat_leader", options, (draft) => {
+            if (province && (!onlyKeys(draft, "leaderId", "declaredItemIds") || draft["leaderId"] === undefined))
+              return "Choose a leader or explicitly decline.";
             const lid = draft["leaderId"];
             if (lid !== null && lid !== undefined) {
               if (typeof lid !== "string" || !eligibleLeaderIds.has(lid)) {
@@ -1150,8 +1182,10 @@ export function createIntentKernel(): IntentKernel {
           ];
           const validMedicIds = new Set<string>();
           const validMedikitIds = new Set<string>();
-          for (const p of view.planets ?? []) {
-            for (const e of p.environs) {
+          const healingAreas = [...(view.planets ?? []).flatMap(p => p.environs),
+            ...(province ? provinceStacks(view).filter(a => a.kind === "orbit" ||
+              catalog.ruleset.corrections.driftAllowsMaintenanceActions === true).map(a => a.stack) : [])];
+          for (const e of healingAreas) {
               for (const op of e.operatives) {
                 if (op.role !== prompt.role || (op.lane !== "mission_stack" && op.lane !== "military_stack")) {
                   continue;
@@ -1175,6 +1209,7 @@ export function createIntentKernel(): IntentKernel {
                   });
                 }
                 for (const posId of op.ownedPossessionIds ?? []) {
+                  if (province && provinceObservation(view).inoperativePossessionIds?.includes(posId)) continue;
                   const pDef = catalog.possessions.find((d) => d.id === posId);
                   const healMode = pDef?.modes.find(
                     (m) => m.trigger === "turn_start" && m.effects.some((ef) => ef.kind === "heal_operatives"),
@@ -1190,9 +1225,10 @@ export function createIntentKernel(): IntentKernel {
                   }
                 }
               }
-            }
           }
           return makeSimpleBuilder("turn.heal", "select_healer", options, (draft) => {
+            if (province && !options.some(o => canonicalJson(o.data) === canonicalJson(draft)))
+              return "Select one eligible healer or pass.";
             if (draft["pass"] === true) return null;
             if (Object.keys(draft).length === 0) return null;
             if (typeof draft["medicOperativeId"] === "string") {
@@ -1291,6 +1327,8 @@ export function createIntentKernel(): IntentKernel {
               }
             }
           }
+
+          if (province) eligibleRepairPlanetIds.clear();
 
           const validateBeginMovement = (draft: Readonly<Record<string, unknown>>): string | null => {
             const repairBaseId = draft["repairBaseId"];
@@ -1474,16 +1512,22 @@ export function createIntentKernel(): IntentKernel {
         }
 
         case "ops.prisoners": {
+          const locations = [
+            ...(view.planets ?? []).flatMap(p => p.environs.map(environ => ({
+              environ, label: resolveEnvironLabel(catalog, p.id, environ.id),
+            }))),
+            ...(province ? provinceStacks(view).map(a => ({ environ: a.stack, label: a.id })) : []),
+          ];
+          const locate = (key: string) => locations.find(a => a.environ.operatives.some(o =>
+            o.id === key && o.lane === "prisoner" && o.role !== prompt.role));
           const prisonerIds = Array.isArray(ctx["prisonerIds"])
             ? (ctx["prisonerIds"] as readonly string[])
-            : (view.planets ?? []).flatMap((p) =>
-                p.environs.flatMap((e) =>
-                  e.operatives
-                    .filter((o) => o.lane === "prisoner" && o.role !== prompt.role)
-                    .map((o) => o.id),
-                ),
-              );
+            : locations.flatMap(a => a.environ.operatives.filter(o =>
+                o.lane === "prisoner" && o.role !== prompt.role).map(o => o.id));
           const validatePrisoners = (draft: Readonly<Record<string, unknown>>): string | null => {
+            if (province && (!onlyKeys(draft, "assignments", "_done") || draft["assignments"] === undefined))
+              return "Provide a list of guard assignments.";
+            const seen = new Set<string>();
             const assignments = draft["assignments"];
             if (assignments === undefined) return null;
             if (!Array.isArray(assignments)) return "assignments must be an array.";
@@ -1492,8 +1536,11 @@ export function createIntentKernel(): IntentKernel {
               const prisonerId = typeof rec?.["prisonerId"] === "string" ? rec["prisonerId"] : null;
               const guardId = typeof rec?.["guardId"] === "string" ? rec["guardId"] : null;
               if (prisonerId === null || guardId === null) return "Invalid prisoner assignment.";
-              const found = findObservedOperative(view, prisonerId);
-              if (found === null || found.op.lane !== "prisoner" || found.op.role === prompt.role) {
+              if (province && (!onlyKeys(rec, "prisonerId", "guardId") || seen.has(prisonerId) ||
+                  !prisonerIds.includes(prisonerId))) return "Select each offered prisoner at most once.";
+              seen.add(prisonerId);
+              const found = locate(prisonerId);
+              if (!found) {
                 return `Invalid prisoner "${prisonerId}".`;
               }
               const validOpGuard = found.environ.operatives.some(
@@ -1519,7 +1566,7 @@ export function createIntentKernel(): IntentKernel {
               const existing = Array.isArray(draft["assignments"])
                 ? (draft["assignments"] as readonly { readonly prisonerId: string; readonly guardId: string }[])
                 : [];
-              const assignedPrisoners = new Set(existing.map((a) => a.prisonerId));
+              const assignedPrisoners = new Set(existing.map((a) => a?.prisonerId));
               const options: DecisionOptionEntry[] = [];
               if (draft["_done"] !== true) {
                 options.push({
@@ -1533,10 +1580,10 @@ export function createIntentKernel(): IntentKernel {
                 });
                 for (const pid of prisonerIds) {
                   if (assignedPrisoners.has(pid)) continue;
-                  const found = findObservedOperative(view, pid);
-                  if (found === null) continue;
+                  const found = locate(pid);
+                  if (!found) continue;
                   const pName = resolveOperativeName(catalog, pid);
-                  const envLabel = resolveEnvironLabel(catalog, found.planet.id, found.environ.id);
+                  const envLabel = found.label;
                   for (const op of found.environ.operatives) {
                     if (
                       op.role === prompt.role &&
@@ -3728,8 +3775,29 @@ export function createIntentKernel(): IntentKernel {
 
         // R2-P1-2: Composed builder for rebellion.purchase that strictly validates unitTemplateIds & rejects inflated availableFp!
         case "rebellion.purchase": {
-          const { envId, envType, availableFp, options } = buildRebellionPurchaseOptions(catalog, ctx);
+          const surge = province && view.planets?.some(p => p.popularSurgeEnvironId === ctx["environId"]);
+          const { envId, envType, availableFp, options, legalTpls } = buildRebellionPurchaseOptions(catalog,
+            surge ? { ...ctx, resourceStarred: true } : ctx);
           return makeSimpleBuilder("rebellion.purchase", "purchase_rebellion_units", options, (draft) => {
+            if (province) {
+              const keys = draft["unitTemplateIds"];
+              if (!onlyKeys(draft, "environId", "unitTemplateIds") || draft["environId"] !== envId ||
+                  !Array.isArray(keys) || keys.length > 250) return "Invalid local purchase.";
+              const economy = provinceObservation(view).economy;
+              const pool = economy?.unitPoolRemaining ?? economy?.poolRemainingByTemplate;
+              const counts = new Map<string, number>();
+              let remaining = availableFp;
+              for (const key of keys) {
+                const t = legalTpls.find(u => u.id === key);
+                if (!t) return "Unit is unavailable for local recruitment.";
+                const count = (counts.get(key) ?? 0) + 1;
+                const available = pool ? pool[key] ?? 0 : resolveEffectiveProvincePoolLimit(catalog, "insurgent", key) ?? 0;
+                if (count > available || t.forcePointCost > remaining) return "Local purchase exceeds available resources.";
+                counts.set(key, count);
+                remaining -= t.forcePointCost;
+              }
+              return null;
+            }
             if (typeof draft["availableFp"] === "number" && draft["availableFp"] > availableFp) {
               return `Supplied availableFp (${draft["availableFp"]}) exceeds authorized ${availableFp}.`;
             }
@@ -3784,6 +3852,13 @@ export function createIntentKernel(): IntentKernel {
     ): IntentValidation {
       if (prompt.role !== view.viewerRole) {
         return { valid: false, reason: "Prompt does not belong to the viewing role." };
+      }
+      if (catalog.ruleset.tier === "province") {
+        if (!onlyKeys(action, "kind", "payload") || !action.payload || typeof action.payload !== "object" ||
+            Array.isArray(action.payload) || Object.keys(action.payload).some(k => k.startsWith("_")))
+          return { valid: false, reason: "Invalid action fields." };
+        if (action.kind !== prompt.kind && Array.isArray(prompt.context["availableKinds"]) &&
+            prompt.context["availableKinds"].includes(action.kind)) prompt = { ...prompt, kind: action.kind };
       }
       if (action.kind !== prompt.kind) {
         return {
