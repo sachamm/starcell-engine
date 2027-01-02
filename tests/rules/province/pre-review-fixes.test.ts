@@ -1019,3 +1019,108 @@ test("P1-8b: checkImmediateProvinceVictory drains stranded mission actionDeck ca
   });
   assert.equal(inv.ok, true, `Expected clean invariants after immediate victory, got: ${JSON.stringify(inv.ok ? [] : inv.violations)}`);
 });
+
+test("P2-1: unpooled templates do not create synthetic pool entries on elimination or immediate victory cleanup", () => {
+  const ast: VictoryConditionAstDef = {
+    instantPredicates: [
+      {
+        id: "heg_zero_ins_units",
+        winner: "hegemony",
+        evaluationWindow: "immediate",
+        condition: { kind: "active_military_unit_count", role: "insurgent", op: "eq", count: 0 },
+      },
+    ],
+    terminalPrecedence: ["heg_zero_ins_units"],
+  };
+  const { campaign, scenario, ruleset } = buildCombatCampaign(ast);
+  const compiled = compileRuleset(ruleset);
+  const baseState = createProvinceInitialState({ campaign, scenarioId: scenario.id, seed: 23 });
+  const baseBoard = baseState.board as ProvinceBoard;
+  const planetId = Object.keys(baseBoard.planets)[0]!;
+  const envId = Object.keys(baseBoard.environs)[0]!;
+  const unpooledTemplateId = "tpl_unpooled_fixed_test";
+
+  const existingPool = baseBoard.province.economy.poolRemainingByTemplate;
+  assert.equal(Object.hasOwn(existingPool, unpooledTemplateId), false);
+
+  const unpooledUnit = {
+    id: "unit_heg_unpooled_1",
+    role: "hegemony" as const,
+    templateId: unpooledTemplateId,
+    creationOrdinal: 901,
+    status: "in_orbit" as const,
+    planetId,
+    environId: null,
+    originEnvironId: null,
+    movedThisSegment: false,
+    reactedThisSegment: false,
+    revealed: true,
+  };
+  const boardWithUnpooled: ProvinceBoard = {
+    ...baseBoard,
+    units: {
+      ...baseBoard.units,
+      [unpooledUnit.id]: unpooledUnit,
+    },
+  };
+
+  const afterElim = recordProvinceUnitElimination(boardWithUnpooled, unpooledUnit, campaign);
+  assert.equal(afterElim.units[unpooledUnit.id]?.status, "eliminated");
+  assert.equal(afterElim.publicEliminatedUnitCountsByTemplate?.hegemony[unpooledTemplateId], 1);
+  assert.equal(Object.hasOwn(afterElim.province.economy.poolRemainingByTemplate, unpooledTemplateId), false);
+  assert.ok(afterElim.province.economy.unitPoolRemaining !== undefined);
+  assert.equal(Object.hasOwn(afterElim.province.economy.unitPoolRemaining, unpooledTemplateId), false);
+
+  const unpooledTransitUnit = {
+    id: "unit_heg_unpooled_transit",
+    role: "hegemony" as const,
+    templateId: unpooledTemplateId,
+    creationOrdinal: 902,
+    status: "in_transit" as const,
+    planetId: null,
+    environId: envId,
+    originEnvironId: envId,
+    movedThisSegment: true,
+    reactedThisSegment: false,
+    revealed: true,
+  };
+  const stateWithTransit: GameState = {
+    ...baseState,
+    turn: 2,
+    activeTurnRole: "hegemony",
+    phase: "active_missions",
+    frameStack: [],
+    board: {
+      ...baseBoard,
+      activeTurnPhase: "active_missions",
+      units: {
+        ...Object.fromEntries(
+          Object.entries(baseBoard.units).filter(([, u]) => u.role !== "insurgent"),
+        ),
+        [unpooledTransitUnit.id]: unpooledTransitUnit,
+      },
+      province: {
+        ...baseBoard.province,
+        clock: {
+          ...baseBoard.province.clock,
+          gameTurn: 2,
+          strategicStage: "player_turn",
+          turnSlot: 2,
+          activeRole: "hegemony",
+          phase: "active_missions",
+          segment: "hegemony_turn",
+          interruptStack: [],
+        },
+      },
+    },
+  };
+
+  const victoryRes = checkImmediateProvinceVictory(stateWithTransit, { campaign, ruleset: compiled });
+  assert.ok(victoryRes !== null, "Expected immediate victory to trigger");
+  assert.equal(victoryRes.step.kind, "terminal");
+  const vBoard = victoryRes.state.board as ProvinceBoard;
+  assert.equal(vBoard.units[unpooledTransitUnit.id]?.status, "pool");
+  assert.equal(Object.hasOwn(vBoard.province.economy.poolRemainingByTemplate, unpooledTemplateId), false);
+  assert.ok(vBoard.province.economy.unitPoolRemaining !== undefined);
+  assert.equal(Object.hasOwn(vBoard.province.economy.unitPoolRemaining, unpooledTemplateId), false);
+});

@@ -382,8 +382,8 @@ export function checkImmediateProvinceVictory(state: GameState, context: RuleCon
       orbitalStackKind: null,
       carrierUnitId: null,
     };
-    if (nextPool !== undefined) {
-      nextPool[u.templateId] = (nextPool[u.templateId] ?? 0) + 1;
+    if (nextPool !== undefined && Object.hasOwn(nextPool, u.templateId)) {
+      nextPool[u.templateId] = nextPool[u.templateId]! + 1;
     }
   }
   const nextOperatives = { ...provinceBoard.operatives };

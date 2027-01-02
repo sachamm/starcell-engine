@@ -945,9 +945,9 @@ export function recordProvinceUnitElimination<B extends StarSystemBoardState>(
   };
   const counted = incrementPublicCount({ ...board, units } as unknown as ProvinceBoard, unit, campaign, false);
   const pool = counted.province.economy?.poolRemainingByTemplate;
-  if (!pool) return counted as unknown as B;
+  if (!pool || !Object.hasOwn(pool, unit.templateId)) return counted as unknown as B;
   return withEconomy(counted, {
-    poolRemainingByTemplate: { ...pool, [unit.templateId]: (pool[unit.templateId] ?? 0) + 1 },
+    poolRemainingByTemplate: { ...pool, [unit.templateId]: pool[unit.templateId]! + 1 },
   }) as unknown as B;
 }
 
