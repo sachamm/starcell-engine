@@ -296,6 +296,7 @@ export function createLiveSoloSeatSession(options: LiveSoloSessionOptions): Seat
     reset,
     dispose: reset,
     async fallback() {
+      console.warn("[starcell] Province AI worker fallback invoked");
       const { candidateActions, ...input } = candidates();
       if (!candidateActions.length) throw new Error("No legal opponent action");
       const seed = activeAgentSeed!;

@@ -91,6 +91,8 @@ jobs:
         run: |
           sudo chown root:root desktop/node_modules/electron/dist/chrome-sandbox
           sudo chmod 4755 desktop/node_modules/electron/dist/chrome-sandbox
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
       - name: Build packaged desktop release
         run: xvfb-run --auto-servernum npm run build:release -- --campaign "$PWD/examples/galactic-stress-sandbox" --out "$PWD/release-out"
       - name: Run sandboxed Electron CSP & Province worker smoke

@@ -13,12 +13,57 @@ export function validateDesktopHtml(html: string): void {
     !/<script\b/i.test(html.slice(0, offset)), "Expected strict desktop CSP before scripts");
 }
 
-interface Probe {
+interface WorkerProbe {
+  errors: string[];
+  decision?: { campaignId: string; scenarioId: string };
+  snapshotConfirmed: boolean;
+}
+
+interface Probe extends WorkerProbe {
   blocked: boolean;
   probing: boolean;
   violations: string[];
-  errors: string[];
-  decision?: { campaignId: string; scenarioId: string };
+}
+
+// Self-contained for injection into the renderer. Each worker tracks its own request IDs.
+export function createWorkerProbeTracker(state: WorkerProbe) {
+  const pending = new Map<string, NonNullable<WorkerProbe["decision"]>>();
+  let initialized = false;
+  let awaitingSnapshot = false;
+  let snapshotId: string | undefined;
+  return {
+    sent(message: unknown) {
+      const request = message as { type: string; requestId: string; observed?: { tier: string; campaignId: string; scenarioId: string } };
+      if (request?.type === "decide" && request.observed?.tier === "province") {
+        const { campaignId, scenarioId } = request.observed;
+        pending.set(request.requestId, { campaignId, scenarioId });
+      }
+      if (awaitingSnapshot && request?.type === "snapshot") snapshotId = request.requestId;
+    },
+    received(data: { type: string; op?: string; requestId?: string; fallback?: boolean;
+      result?: { fallback?: boolean; action?: { type: string } } }) {
+      if (data?.type === "ok" && data.op === "init") initialized = true;
+      if (data?.type === "error" || data?.type === "fallback" || data?.fallback || data?.result?.fallback)
+        state.errors.push("Worker failed or fell back");
+      if (data?.type === "decision" && initialized && data.requestId && data.result?.action?.type) {
+        const identity = pending.get(data.requestId);
+        if (!identity) return;
+        pending.delete(data.requestId);
+        state.decision = identity;
+        state.snapshotConfirmed = false;
+        awaitingSnapshot = true;
+        snapshotId = undefined;
+      }
+      if (data?.type === "snapshot" && awaitingSnapshot && snapshotId && data.requestId === snapshotId) {
+        state.snapshotConfirmed = true;
+        awaitingSnapshot = false;
+      }
+    },
+  };
+}
+
+export function isWorkerProbeReady(state: WorkerProbe): boolean {
+  return !!state.decision && state.snapshotConfirmed && !state.errors.length;
 }
 
 declare global {
@@ -26,8 +71,8 @@ declare global {
 }
 
 // Record only public identifiers and response status. Keep the real worker and message channel.
-function installProbe(): void {
-  const state: Probe = window.desktopProbe = { blocked: false, probing: false, violations: [], errors: [] };
+function installProbe(createTracker: typeof createWorkerProbeTracker): void {
+  const state: Probe = window.desktopProbe = { blocked: false, probing: false, violations: [], errors: [], snapshotConfirmed: false };
   document.addEventListener("securitypolicyviolation", event => {
     if (state.probing && event.effectiveDirective === "script-src" && event.blockedURI === "eval" &&
         event.disposition === "enforce") {
@@ -36,29 +81,16 @@ function installProbe(): void {
     } else state.violations.push(event.effectiveDirective + " " + event.blockedURI);
   });
   window.Worker = class extends Worker {
-    private readonly pending = new Map<string, { campaignId: string; scenarioId: string }>();
-    private initialized = false;
+    private readonly tracker = createTracker(state);
 
     constructor(url: string | URL, options?: WorkerOptions) {
       super(url, options);
       this.addEventListener("error", () => state.errors.push("Worker startup or execution failed"));
-      this.addEventListener("message", ({ data }) => {
-        if (data?.type === "ok" && data.op === "init") this.initialized = true;
-        if (data?.type === "error" || data?.fallback || data?.result?.fallback) state.errors.push("Worker failed or fell back");
-        const identity = this.pending.get(data?.requestId);
-        if (identity && this.initialized && data.type === "decision" && data.result?.action?.type) {
-          state.decision = identity;
-          this.pending.delete(data.requestId);
-        }
-      });
+      this.addEventListener("message", ({ data }) => this.tracker.received(data));
     }
 
     override postMessage(message: unknown, options?: Transferable[] | StructuredSerializeOptions): void {
-      const request = message as { type: string; requestId: string; observed?: { tier: string; campaignId: string; scenarioId: string } };
-      if (request?.type === "decide" && request.observed?.tier === "province") {
-        const { campaignId, scenarioId } = request.observed;
-        this.pending.set(request.requestId, { campaignId, scenarioId });
-      }
+      this.tracker.sent(message);
       if (Array.isArray(options)) super.postMessage(message, options);
       else super.postMessage(message, options);
     }
@@ -83,7 +115,7 @@ async function smoke(app: string): Promise<void> {
       page.on("console", message => {
         if (/fallback|fell back/i.test(message.text())) errors.push(message.text());
       });
-      await page.addInitScript(installProbe);
+      await page.addInitScript({ content: `(${installProbe})(${createWorkerProbeTracker})` });
       const home = pathToFileURL(path.join(app, "web/index.html"));
       home.searchParams.set("screen", "home");
       await page.goto(home.href);
@@ -104,12 +136,16 @@ async function smoke(app: string): Promise<void> {
       assert.deepEqual([...enforcement.violations, ...enforcement.errors], []);
       assert(enforcement.blocked);
       await page.getByRole("button", { name: /New Operation/i }).click();
-      await page.evaluate(() => { delete window.desktopProbe.decision; });
+      await page.evaluate(() => {
+        delete window.desktopProbe.decision;
+        window.desktopProbe.snapshotConfirmed = false;
+      });
       await launchProvince(page, true);
-      await page.waitForFunction(() => window.desktopProbe.decision || window.desktopProbe.errors.length);
+      await page.waitForFunction(() => window.desktopProbe.snapshotConfirmed || window.desktopProbe.errors.length);
       const probe = await page.evaluate(() => window.desktopProbe);
       assert.deepEqual([...errors, ...probe.violations, ...probe.errors], []);
       assert(probe.blocked);
+      assert(isWorkerProbeReady(probe));
       assert(probe.decision && probe.decision.campaignId === campaign.id && campaign.provinceScenarioIds.includes(probe.decision.scenarioId));
       assert.equal(await page.getByTestId("ai-failure-banner").isVisible(), false);
       console.log("Sandboxed desktop CSP and Province worker passed", probe.decision);
