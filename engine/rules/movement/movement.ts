@@ -449,6 +449,13 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
         },
       };
 
+      if (board.province && frame.frozenEscortedPrisonerIds === undefined) {
+        const guards = new Set([...frame.escortUnitIds, ...frame.passengerIds]);
+        const prisoners = Object.values(board.operatives).filter(op => op.lane === "prisoner" &&
+          op.guardedById !== null && guards.has(op.guardedById)).map(op => op.id);
+        if (prisoners.length) frame = { ...frame, frozenEscortedPrisonerIds: prisoners };
+      }
+
       // Departure defense base fire (if inter-planet and origin has enemy-controlled Level 1/2 up base)
       if (!isIntraPlanet && originPlanetId !== null) {
         const originPlanet = requireBoard(nextState).planets[originPlanetId]!;
@@ -495,6 +502,22 @@ export const movementFrameHandler: FrameHandler<"movement"> = (
       const escortDestroyed = input.result.payload["escortDestroyed"] === true;
       const survivingUnitIds =
         (input.result.payload["survivingUnitIds"] as readonly UnitId[] | undefined) ?? [];
+      if (board.province && frame.frozenEscortedPrisonerIds?.length) {
+        const operatives = { ...board.operatives };
+        const host = escortDestroyed ? undefined : [...survivingUnitIds].sort((a, b) =>
+          (board.units[a]?.creationOrdinal ?? Infinity) - (board.units[b]?.creationOrdinal ?? Infinity))[0];
+        for (const id of frame.frozenEscortedPrisonerIds) {
+          const op = operatives[id];
+          if (op?.lane !== "prisoner") continue;
+          if (!host) {
+            operatives[id] = { ...op, lane: "mission_stack", guardedById: null, currentMilitaryUnitId: null,
+              environId: frame.destinationEnvironId };
+          } else if (!op.guardedById || (frame.escortUnitIds.includes(op.guardedById) && !survivingUnitIds.includes(op.guardedById))) {
+            operatives[id] = { ...op, guardedById: host };
+          }
+        }
+        state = { ...state, board: { ...board, operatives } };
+      }
       if (escortDestroyed || survivingUnitIds.length === 0) {
         return {
           state,
@@ -721,6 +744,12 @@ function finishEscortLanding(
     }
   }
   const nextOps: Record<OperativeId, OperativeState> = { ...board.operatives };
+  if (board.province) {
+    for (const id of frame.frozenEscortedPrisonerIds ?? []) {
+      const op = nextOps[id];
+      if (op?.lane === "prisoner") nextOps[id] = { ...op, environId: frame.destinationEnvironId };
+    }
+  }
   for (const opId of frame.passengerIds) {
     const op = nextOps[opId];
     if (op !== undefined && op.lane === "in_transit") {

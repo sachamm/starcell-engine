@@ -1,3 +1,4 @@
+import { createDominoTrigger, enqueueDominoTrigger } from "../province/domino.js";
 import { resolveVariants } from "../variants/resolver.js";
 import { resolveEffectiveUnitTemplate } from "../../core/unit-resolve.js";
 import { creditProvinceForcePoints, debitProvinceForcePoints, getAuthoritativeForcePoints } from "../province/economy.js";
@@ -367,6 +368,14 @@ function captureOperativeById(
   return { state: ev.state, events: [ev.event] };
 }
 
+function enqueueLoyaltyDomino(state: GameState, ctx: EffectEvalContext, planetId: PlanetId, delta: number): GameState {
+  if (!state.board?.province || Math.abs(delta) < 2 || (ctx.missionCode !== "D" && ctx.missionCode !== "C")) return state;
+  const alloc = allocateId(state, "frame", "domino");
+  const board = requireBoard(alloc.state) as ProvinceBoard;
+  const trigger = createDominoTrigger(board, ctx.ruleContext, alloc.id, 1, ctx.actorRole, planetId);
+  return { ...alloc.state, board: enqueueDominoTrigger(board, ctx.ruleContext, trigger) };
+}
+
 function executeSingleEffect(
   effect: Effect,
   state: GameState,
@@ -488,6 +497,7 @@ function executeSingleEffect(
         },
       };
       nextState = enforceCampRemovalForPlanet(nextState, planetId);
+      nextState = enqueueLoyaltyDomino(nextState, ctx, planetId, nextLoyalty - planet.loyalty);
       const ev = appendDomainEvent(nextState, "planet.loyalty_shifted", ctx.actorRole, "public", {
         planetId,
         from: planet.loyalty,
@@ -517,6 +527,7 @@ function executeSingleEffect(
         },
       };
       nextState = enforceCampRemovalForPlanet(nextState, planetId);
+      nextState = enqueueLoyaltyDomino(nextState, ctx, planetId, effect.level - planet.loyalty);
       const ev = appendDomainEvent(nextState, "planet.loyalty_set", ctx.actorRole, "public", {
         planetId,
         from: planet.loyalty,

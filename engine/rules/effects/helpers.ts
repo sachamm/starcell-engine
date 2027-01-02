@@ -648,6 +648,18 @@ export function resolveChooserRole(
   return actorRole;
 }
 
+function provinceGuardPresent(board: ProvinceBoard, prisoner: OperativeState, guard: OperativeState | UnitState): boolean {
+  if (guard.environId !== null) return guard.environId === prisoner.environId;
+  if (prisoner.environId !== null) return false;
+  if (guard.driftSystemId != null) {
+    return guard.driftSystemId === prisoner.driftSystemId &&
+      Object.values(board.province.driftStacks ?? {}).some(stack =>
+        stack.driftSystemId === guard.driftSystemId && stack.operativeIds.includes(prisoner.id) &&
+        ("lane" in guard ? stack.operativeIds : stack.memberUnitIds).includes(guard.id));
+  }
+  return guard.planetId != null && guard.planetId === prisoner.planetId;
+}
+
 /**
  * Clears `guardedById` to `null` on any prisoner whose guard is no longer a valid
  * co-located (or in-transit) opposing operative or military unit.
@@ -672,14 +684,17 @@ export function clearDanglingPrisonerGuards(state: GameState): GameState {
       valid =
         guardOp.role !== op.role &&
         validLane &&
-        (guardOp.lane === "in_transit" || guardOp.environId === op.environId);
+        (guardOp.lane === "in_transit" || (board.province
+          ? provinceGuardPresent(board as ProvinceBoard, op, guardOp) : guardOp.environId === op.environId));
     } else if (guardUnit !== undefined) {
       const validStatus =
-        guardUnit.status === "on_map" || guardUnit.status === "in_transit";
+        guardUnit.status === "on_map" || guardUnit.status === "in_transit" ||
+        (board.province !== undefined && (guardUnit.status === "in_orbit" || guardUnit.status === "in_drift"));
       valid =
         guardUnit.role !== op.role &&
         validStatus &&
-        (guardUnit.status === "in_transit" || guardUnit.environId === op.environId);
+        (guardUnit.status === "in_transit" || (board.province
+          ? provinceGuardPresent(board as ProvinceBoard, op, guardUnit) : guardUnit.environId === op.environId));
     }
     if (!valid) {
       nextOps[op.id] = { ...op, guardedById: null };

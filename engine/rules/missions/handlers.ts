@@ -1,3 +1,4 @@
+import { resolveProvinceCreatureEncounter } from "../operatives/combat.js";
 import type { ProvinceBoard } from "../province/types.js";
 import { resolveProvincePossessionDurability } from "../queries/possessions.js";
 import { resolveVariants } from "../variants/resolver.js";
@@ -268,6 +269,28 @@ function getSurvivingOperativeGroups(
   });
 }
 
+function missionInterrupt(state: GameState, spawn?: RebellionSpawnFrame) {
+  if (spawn) return { state, child: spawn };
+  if (!state.board?.province?.pendingDominoQueue?.length) return undefined;
+  const alloc = allocateId(state, "frame", "domino_cascade");
+  return { state: alloc.state, child: { kind: "province_domino_cascade" as const, frameId: alloc.id } };
+}
+
+function provinceEncounter(state: GameState, context: RuleContext, environId: EnvironId, role: Role,
+  native: CreatureId | null, effect: { fallbackDroneCount: number; fallbackRequiresOpponentControl: boolean }) {
+  const board = requireBoard(state);
+  const sentries = context.campaign.galaxy.sentryFallbacks;
+  const fallback = effect.fallbackDroneCount > 0
+    ? { kind: "security_drones" as const, creatureId: effect.fallbackDroneCount === 2 ? sentries.two : sentries.one }
+    : null;
+  if (native !== null) return resolveProvinceCreatureEncounter(state, native, environId, role, context, fallback);
+  if (!fallback || !findCreatureDef(context.campaign, fallback.creatureId) ||
+      (effect.fallbackRequiresOpponentControl && getActualController(board, board.environs[environId]!.planetId) !== oppositeRole(role))) {
+    return { kind: "none" as const };
+  }
+  return fallback;
+}
+
 function isPublicItemRespondEligibleForEvent(
   state: GameState,
   eventDef: ActionEventDef,
@@ -276,6 +299,7 @@ function isPublicItemRespondEligibleForEvent(
 ): boolean {
   if (phasingRole !== "insurgent") return false;
   const triggerTags = ["creature", "abort_diplomacy"];
+  if (state.board?.province) triggerTags.push("security_drones");
   const matchedTag = eventDef.tags.find((t) => triggerTags.includes(t));
   if (matchedTag === undefined) return false;
 
@@ -319,7 +343,9 @@ export const handleMissionEnvironFrame: FrameHandler<"mission_environ"> = (
 
   // Handle child frame completions (MissionCardFrame, BonusDrawBatchFrame, MissionCleanupFrame)
   if (input.kind === "child_complete") {
-    if (input.result.kind === "mission_cleanup") {
+    if (input.result.kind === "mission_cleanup" || input.result.kind === "province_domino_cascade") {
+      const interrupt = missionInterrupt(state);
+      if (interrupt) return { state: interrupt.state, step: { kind: "push", parent: frame, child: interrupt.child } };
       return {
         state,
         step: {
@@ -685,6 +711,10 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
   services,
   input,
 ) => {
+  if (input.kind === "child_complete" && input.result.kind === "rebellion_spawn") {
+    const interrupt = missionInterrupt(rawState);
+    if (interrupt) return { state: interrupt.state, step: { kind: "push", parent: frame, child: interrupt.child } };
+  }
   const state = pruneMissionGroupsToActiveMembers(rawState, services.context);
   const extFrame = frame as ExtendedMissionCardFrame;
   const board = requireBoard(state);
@@ -707,7 +737,16 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
   }
 
   const section = cardDef[envDef.actionSection];
-  const eventDef = section.event;
+  let eventDef = section.event;
+  if (board.province) {
+    const effect = eventDef.effects.find(e => e.kind === "trigger_creature_encounter");
+    if (effect) {
+      const encounter = provinceEncounter(state, services.context, frame.environId, phasingRole, envDef.creatureId, effect);
+      if (encounter.kind !== "creature") {
+        eventDef = { ...eventDef, tags: encounter.kind === "security_drones" ? eventDef.fallbackTags ?? [encounter.kind] : [] };
+      }
+    }
+  }
 
   // Handle `item.respond` for tagged events or Hegemony `I` negation (R2-P1-6: requires real possessionId + activatePossessionMode!)
   if (input.kind === "action" && input.action.kind === "item.respond") {
@@ -1044,13 +1083,14 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         },
       );
     }
-    if (carrySpawn !== undefined) {
+    const interrupt = missionInterrupt(stateAfterRes, carrySpawn);
+    if (interrupt) {
       return {
-        state: stateAfterRes,
+        state: interrupt.state,
         step: {
           kind: "push",
           parent: { ...clearCardPendingFields(baseFrame), eventCursor: 1, eventFired: true } as ExtendedMissionCardFrame,
-          child: carrySpawn,
+          child: interrupt.child,
         },
       };
     }
@@ -1177,13 +1217,14 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         },
       };
     }
-    if (carrySpawn !== undefined) {
+    const interrupt = missionInterrupt(stateAfterExec, carrySpawn);
+    if (interrupt) {
       return {
-        state: stateAfterExec,
+        state: interrupt.state,
         step: {
           kind: "push",
           parent: { ...clearCardPendingFields(baseFrame), letterCursor: baseFrame.letterCursor + 1 },
-          child: carrySpawn,
+          child: interrupt.child,
         },
       };
     }
@@ -1342,13 +1383,14 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
         });
         return dispatchEventEffectResult(res, res.state, targetGroup, extFrame);
       }
-      if (extFrame.pendingSpawnFrame !== undefined) {
+      const interrupt = missionInterrupt(nextState, extFrame.pendingSpawnFrame);
+      if (interrupt) {
         return {
-          state: nextState,
+          state: interrupt.state,
           step: {
             kind: "push",
             parent: { ...clearCardPendingFields(extFrame), eventCursor: 1, eventFired: true },
-            child: extFrame.pendingSpawnFrame,
+            child: interrupt.child,
           },
         };
       }
@@ -1381,13 +1423,14 @@ export const handleMissionCardFrame: FrameHandler<"mission_card"> = (
       });
       return dispatchLetterEffectResult(exec, exec.state, group, letters, extFrame);
     }
-    if (extFrame.pendingSpawnFrame !== undefined) {
+    const interrupt = missionInterrupt(nextState, extFrame.pendingSpawnFrame);
+    if (interrupt) {
       return {
-        state: nextState,
+        state: interrupt.state,
         step: {
           kind: "push",
           parent: { ...clearCardPendingFields(extFrame), letterCursor: frame.letterCursor + 1 },
-          child: extFrame.pendingSpawnFrame,
+          child: interrupt.child,
         },
       };
     }
@@ -1997,7 +2040,12 @@ function buildInterruptFrameFromSideEffects(
     if (eff.kind === "trigger_creature_encounter" && envDef !== undefined && targetGroup !== undefined) {
       let creatureId: CreatureId | null = envDef.creatureId;
       let source: "creature" | "security_drones" = "creature";
-      if (creatureId === null && eff.fallbackDroneCount > 0) {
+      if (board.province) {
+        const encounter = provinceEncounter(state, context, environId, phasingRole, creatureId, eff);
+        if (encounter.kind === "none") continue;
+        creatureId = encounter.creatureId;
+        source = encounter.kind;
+      } else if (creatureId === null && eff.fallbackDroneCount > 0) {
         const oppControls =
           env !== undefined && getActualController(board, env.planetId) === enemyRole;
         if (!eff.fallbackRequiresOpponentControl || oppControls) {
@@ -2086,6 +2134,10 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
   services,
   input,
 ) => {
+  if (input.kind === "child_complete" && input.result.kind === "rebellion_spawn") {
+    const interrupt = missionInterrupt(rawState);
+    if (interrupt) return { state: interrupt.state, step: { kind: "push", parent: frame, child: interrupt.child } };
+  }
   const state = pruneMissionGroupsToActiveMembers(rawState, services.context);
   const board = requireBoard(state);
   const group = board.missionGroups[frame.groupId];
@@ -2298,9 +2350,10 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
         };
       }
 
-      if (carrySpawn !== undefined) {
+      const interrupt = missionInterrupt(nextState, carrySpawn);
+      if (interrupt) {
         return {
-          state: nextState,
+          state: interrupt.state,
           step: {
             kind: "push",
             parent: {
@@ -2314,7 +2367,7 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
               pendingSpawnFrame: undefined,
               chosenOptionId: undefined,
             } as ExtendedMissionGroupResolutionFrame,
-            child: carrySpawn,
+            child: interrupt.child,
           },
         };
       }
@@ -2425,9 +2478,10 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
     if (extFrame.pendingRemainingEffects !== undefined && extFrame.pendingRemainingEffects.length > 0) {
       return completeBankWithEffects(nextState);
     }
-    if (extFrame.pendingSpawnFrame !== undefined) {
+    const interrupt = missionInterrupt(nextState, extFrame.pendingSpawnFrame);
+    if (interrupt) {
       return {
-        state: nextState,
+        state: interrupt.state,
         step: {
           kind: "push",
           parent: {
@@ -2441,7 +2495,7 @@ export const handleMissionGroupResolutionFrame: FrameHandler<"mission_group_reso
             pendingSpawnFrame: undefined,
             chosenOptionId: undefined,
           } as ExtendedMissionGroupResolutionFrame,
-          child: extFrame.pendingSpawnFrame,
+          child: interrupt.child,
         },
       };
     }
@@ -2525,6 +2579,10 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
   services,
   input,
 ) => {
+  if (input.kind === "child_complete" && input.result.kind === "rebellion_spawn") {
+    const interrupt = missionInterrupt(rawState);
+    if (interrupt) return { state: interrupt.state, step: { kind: "push", parent: frame, child: interrupt.child } };
+  }
   let state = pruneMissionGroupsToActiveMembers(rawState, services.context);
   const batch = frame as DiceBatch;
   if (state.board?.province && batch.diceCursor) return resumeBonusEvent(state, batch, services, input);
@@ -2727,9 +2785,10 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
         };
       }
 
-      if (carrySpawn !== undefined) {
+      const interrupt = missionInterrupt(nextState, carrySpawn);
+      if (interrupt) {
         return {
-          state: nextState,
+          state: interrupt.state,
           step: {
             kind: "push",
             parent: {
@@ -2744,7 +2803,7 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
               pendingSpawnFrame: undefined,
               chosenOptionId: undefined,
             } as ExtendedBonusDrawBatchFrame,
-            child: carrySpawn,
+            child: interrupt.child,
           },
         };
       }
@@ -2863,9 +2922,10 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
     if (extFrame.pendingRemainingEffects !== undefined && extFrame.pendingRemainingEffects.length > 0) {
       return applyBonusOutcome(nextState, extFrame.pendingLetters ?? frame.resolvedLetters);
     }
-    if (extFrame.pendingSpawnFrame !== undefined) {
+    const interrupt = missionInterrupt(nextState, extFrame.pendingSpawnFrame);
+    if (interrupt) {
       return {
-        state: nextState,
+        state: interrupt.state,
         step: {
           kind: "push",
           parent: {
@@ -2880,7 +2940,7 @@ export const handleBonusDrawBatchFrame: FrameHandler<"bonus_draw_batch"> = (
             pendingSpawnFrame: undefined,
             chosenOptionId: undefined,
           } as ExtendedBonusDrawBatchFrame,
-          child: extFrame.pendingSpawnFrame,
+          child: interrupt.child,
         },
       };
     }
@@ -3040,10 +3100,15 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
   services,
   input,
 ) => {
+  if (input.kind === "child_complete" && input.result.kind === "rebellion_spawn") {
+    const interrupt = missionInterrupt(rawState);
+    if (interrupt) return { state: interrupt.state, step: { kind: "push", parent: frame, child: interrupt.child } };
+  }
   const state = pruneMissionGroupsToActiveMembers(rawState, services.context);
   if (input.kind === "child_complete") {
     // Continue cleanup after a deferred rebellion spawn completes
-    const nextDeferred = frame.deferredCompletionGroupIds.slice(1);
+    const nextDeferred = input.result.kind === "province_domino_cascade"
+      ? frame.deferredCompletionGroupIds : frame.deferredCompletionGroupIds.slice(1);
     return {
       state,
       step: {
@@ -3192,10 +3257,11 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
       ...clearedBase,
       processedCleanupGroupIds: [...processed],
     };
-    if (carrySpawn !== undefined) {
+    const interrupt = missionInterrupt(stateAfterExec, carrySpawn);
+    if (interrupt) {
       return {
-        state: stateAfterExec,
-        step: { kind: "push", parent: doneBase, child: carrySpawn },
+        state: interrupt.state,
+        step: { kind: "push", parent: doneBase, child: interrupt.child },
       };
     }
     return {
@@ -3408,10 +3474,11 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
         pendingSpawnFrame: undefined,
         chosenOptionId: undefined,
       };
-      if (extFrame.pendingSpawnFrame !== undefined) {
+      const interrupt = missionInterrupt(nextState, extFrame.pendingSpawnFrame);
+      if (interrupt) {
         return {
-          state: nextState,
-          step: { kind: "push", parent: doneBase, child: extFrame.pendingSpawnFrame },
+          state: interrupt.state,
+          step: { kind: "push", parent: doneBase, child: interrupt.child },
         };
       }
       return {
@@ -3464,7 +3531,13 @@ export const handleMissionCleanupFrame: FrameHandler<"mission_cleanup"> = (
     )
     .sort(board.province ? byCreation : legacyGroupOrder);
 
+  // Between outcomes, resolve queued shifts before evaluating another group.
+  // The last outcome returns to the enclosing mission frame for the same check.
   for (const group of envGroups) {
+    const interrupt = missionInterrupt(nextState);
+    if (interrupt) return { state: interrupt.state, step: { kind: "push",
+      parent: { ...extFrame, processedCleanupGroupIds: [...processed] } as ExtendedMissionCleanupFrame,
+      child: interrupt.child } };
     const current = requireBoard(nextState).missionGroups[group.id];
     if (board.province && (!current || !isMissionGroupActive(requireBoard(nextState), current))) continue;
     const missionDef = missionForGroup(services.context, group);
