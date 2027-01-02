@@ -59,7 +59,8 @@ export function pruneDanglingRevealGrants(state: GameState): GameState {
   if (!board || !revealGrants?.length) return state;
   const targets = [board.units, board.operatives, board.transports, board.possessions,
     board.missionGroups, board.planets, board.environs];
-  const retained = revealGrants.filter(g => targets.some(table => Object.hasOwn(table, g.targetEntityId)));
+  const retained = revealGrants.filter(g =>
+    targets.some(table => table !== undefined && table !== null && Object.hasOwn(table, g.targetEntityId)));
   return retained.length === revealGrants.length ? state : { ...state, revealGrants: retained };
 }
 
